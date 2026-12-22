@@ -505,8 +505,20 @@ impl Core {
             if self.replay_stuck_fallback(now, head.rid, replica, out) {
                 return;
             }
+            // The position of now, not of the op's first submission (the queue
+            // has none, and `head.deps` names streams only). It decides nothing
+            // here: only an op that was answered comes this far (the others are
+            // settled above, never run), and an answered op is not refused for a
+            // cause that was dropped (`stream_turn`), it would be lost. It waits
+            // for the changes queued ahead of it.
+            let rests_on = match self.named_position(now, replica) {
+                Ok(rests_on) => rests_on,
+                Err(error) => {
+                    tracing::warn!(node = self.cfg.node_id, rid = ?head.rid, %error, "a replay waits: the store could not be read");
+                    return;
+                }
+            };
             self.replay.in_flight = Some(head.queue_seq);
-            let rests_on = self.named_position(now, replica);
             self.submit(
                 now,
                 head.rid,

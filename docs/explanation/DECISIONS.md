@@ -11704,7 +11704,8 @@ keys, because it decides whether the stream may run at all.
 **A change that was taken back** comes again by its request id, or the log refuses
 it. An own op waits until that is decided. It runs if the change is back. It is
 refused if the change was refused and the op was submitted before the refusal:
-its program could have read the change. The op is judged by the journal position
+its program could have read the change. *Submitted* means here and below that the
+op had reached the node's core; what a program or the kernel still holds is not. The op is judged by the journal position
 it named at its submission (`ClientOp::rests_on`), also when it waited and takes
 its `deps` afresh; a peer's op carries that position with it. A refusal whose
 place in the journal of the tenure is not known counts as later than every op.

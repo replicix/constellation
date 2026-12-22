@@ -345,6 +345,7 @@ impl Meta {
         if !self.causes_pending() {
             return Ok(None);
         }
+        super::read_faults::check("past tenure position")?;
         let r = self.db.read_tx();
         let acked = journal::acked_watermark(&r, &self.local)?;
         let jseq = journal::max_seq(&r, &self.journal_ks, &self.local)?;

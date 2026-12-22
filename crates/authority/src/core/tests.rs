@@ -114903,6 +114903,101 @@ mod root_own_sticky {
         }
     }
 
+    /// An op whose position cannot be read when it comes is not taken for one that
+    /// rests on nothing: it ends with `EIO` and does not run, also once the log
+    /// has refused the change it could have read.
+    #[test]
+    fn an_op_whose_position_cannot_be_read_is_refused() {
+        for in_doubt in [false, true] {
+            let (mut h, dirs, _, _) = own_stream_with_all_shipped();
+            lone_mkdir(&h, "cause");
+            tenure_ends(&mut h);
+            let (rid, op, policy) = (h.rid(1), value_of(dirs[0], "marker"), Policy::Client);
+            let tag = Default::default();
+            constellation_meta::fail_reads_on_this_thread_for_tests("past tenure position", 0, 1);
+            let mut all = h.step(if in_doubt {
+                Event::SubmitInDoubt {
+                    rid,
+                    op,
+                    policy,
+                    tag,
+                }
+            } else {
+                Event::Submit {
+                    rid,
+                    op,
+                    policy,
+                    tag,
+                }
+            });
+            assert_eq!(
+                constellation_meta::armed_read_faults_for_tests("past tenure position"),
+                0,
+                "premise: the read failed"
+            );
+            all.extend(strand_after_the_tenure(&mut h));
+            let refused = LogRecord::Refused {
+                rid: h.meta.pending_replays().unwrap()[0].rid,
+                code: Code::Exists,
+            };
+            let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+            Replica::apply_segment(&h.meta, seq, 2, 1_000, &[], &[], &[refused]).unwrap();
+            for _ in 0..20 {
+                all.extend(some_ticks(&mut h));
+            }
+            assert_eq!(value_at(&h, dirs[0]), None, "{in_doubt}: it ran");
+            let answers = replies(&all);
+            assert_eq!(answers.len(), 1, "{in_doubt}: {answers:?}");
+            let said_in_doubt = matches!(answers[0].1, ClientReply::InDoubt);
+            assert_eq!((answers[0].0, said_in_doubt), (rid, in_doubt));
+            assert!(!accepted(&all, rid));
+        }
+    }
+
+    /// A queued op is drained after a change it could rest on was dropped. An
+    /// answered one runs, once: it is not lost with the change. One in doubt never
+    /// runs. A new process does the same.
+    #[test]
+    fn a_queued_op_is_drained_the_same_way_after_a_drop() {
+        for (answered, restarted) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut h, dirs, _, _) = own_stream_with_all_shipped();
+            let file = a_write_to_drop(&mut h);
+            let rid = h.rid(9);
+            let op = value_of(dirs[0], "queued");
+            h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+            if !answered {
+                let entry = h.meta.pending_replays().unwrap()[0].queue_seq;
+                Replica::mark_replay_unacked(&h.meta, entry).unwrap();
+                h.core.replay.unacked.insert(rid);
+            }
+            drop_and_ship(&mut h, file);
+            h.meta.create(ROOT_INO, "later", 0o644, 0, 0).unwrap();
+            if restarted {
+                h.core = Core::new(h.core.cfg.clone());
+                let mut out = Vec::new();
+                h.core.start(h.clk(), &h.meta, &mut out);
+                h.hold(1, None);
+                h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            }
+            let mut ran = 0;
+            for _ in 0..60 {
+                drain_for(&mut h, 1);
+                some_ticks(&mut h);
+                ran = ran.max(runs_of(&h, rid));
+                h.archive_lands();
+                ship_all(&mut h);
+            }
+            let what = (answered, restarted);
+            assert_eq!(ran, usize::from(answered), "{what:?}");
+            assert_eq!(value_at(&h, dirs[0]).is_some(), answered, "{what:?}");
+            // (A new process gives the client's own retries their time before it
+            // settles an op in doubt.)
+            let queued = h.meta.pending_replays().unwrap();
+            let waits = queued.iter().any(|q| q.rid == rid);
+            assert_eq!(waits, !answered && restarted, "{what:?}");
+        }
+    }
+
     /// The same for a peer's op: its requester says what the op named when it
     /// was submitted, beside the `deps` it goes by now.
     #[test]

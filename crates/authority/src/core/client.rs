@@ -1053,7 +1053,27 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let rests_on = self.named_position(now, replica);
+        let rests_on = match self.named_position(now, replica) {
+            Ok(rests_on) => rests_on,
+            // (The op's record is here, or its replay's, with its own position.)
+            Err(_) if self.clients.contains_key(&rid) => None,
+            // What the op rests on is not known, and it must not run as one that
+            // rests on nothing: `EIO`, and nothing of this attempt runs.
+            Err(error) => {
+                tracing::warn!(node = self.cfg.node_id, ?rid, %error, "an op is refused: what it rests on cannot be read");
+                let reply = if self.in_doubt_rids.contains(&rid) {
+                    ClientReply::InDoubt
+                } else {
+                    ClientReply::Outcome(MutateOutcome::Abandoned)
+                };
+                out.push(Action::Reply {
+                    rid,
+                    reply,
+                    source: AnswerSource::None,
+                });
+                return;
+            }
+        };
         let origin = Origin::Client;
         self.submit(now, rid, op, policy, tag, rests_on, origin, replica, out);
     }
@@ -1766,7 +1786,11 @@ impl Core {
                 }
             }
         }
-        let here = self.position_here(now, replica);
+        let here = self.position_here(now, replica).unwrap_or_else(|error| {
+            // (The op's own premise reads the same rows, and waits.)
+            tracing::warn!(node = self.cfg.node_id, %error, "cannot read the last tenure's rows");
+            None
+        });
         if here > deps.pending {
             deps.pending = here;
             if let Some(w) = wide.as_mut() {
@@ -1784,15 +1808,11 @@ impl Core {
         &self,
         now: Now,
         replica: &dyn Replica,
-    ) -> Option<constellation_meta::JournalPos> {
+    ) -> Result<Option<constellation_meta::JournalPos>, MetaError> {
         match self.lease.ship_epoch(now, &self.cfg) {
-            Some(epoch) => replica.journal_position(epoch),
-            None if !self.cfg.delegation => None,
-            None => replica.past_tenure_position().unwrap_or_else(|error| {
-                // (The op's own premise reads the same rows, and waits.)
-                tracing::warn!(node = self.cfg.node_id, %error, "cannot read the last tenure's rows");
-                None
-            }),
+            Some(epoch) => Ok(replica.journal_position(epoch)),
+            None if !self.cfg.delegation => Ok(None),
+            None => replica.past_tenure_position(),
         }
     }
 
@@ -1802,12 +1822,12 @@ impl Core {
         &self,
         now: Now,
         replica: &dyn Replica,
-    ) -> Option<constellation_meta::JournalPos> {
+    ) -> Result<Option<constellation_meta::JournalPos>, MetaError> {
         let session = match replica.deps() {
             Some(deps) => deps.pending,
             None => replica.deps_wide().pending,
         };
-        session.max(self.position_here(now, replica))
+        Ok(session.max(self.position_here(now, replica)?))
     }
 
     /// The unshipped appends of the streams this node does not execute
