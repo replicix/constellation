@@ -30,6 +30,16 @@ fn leave_tick(h: &mut Harness, ms: u64) -> Vec<Action> {
     }
 }
 
+/// `h` is a member of an active epoch, on its disk too (ADR-99).
+fn enter_epoch(h: &mut Harness) {
+    h.meta
+        .persist_epoch("1-1", &[1, 2], &Default::default(), 0, "active", None)
+        .unwrap();
+    h.core.pr.epoch_id = Some("1-1".into());
+    h.core.epoch.open = true;
+    h.core.epoch.active = true;
+}
+
 /// The rids of the rows `b` holds as node 1's backup.
 fn tail_rids(b: &Harness) -> Vec<Rid> {
     Replica::backup_tail(&b.meta, 1)
@@ -596,6 +606,103 @@ fn a_leave_does_not_drop_the_copies_of_an_earlier_group() {
     assert_eq!(control_answer(&out, 5), Some(Ok(())));
 }
 
+/// Rows acknowledged as a member of a continuation epoch, which are streamed
+/// copies and no backup's tail: the hold's owner answers clients on that
+/// acknowledgement, too. From the leave's start none is given; what was
+/// acknowledged before is waited for until the log has it, and what the owner
+/// streams later is not. Fails before: the leave was answered at once.
+#[test]
+fn a_leave_waits_for_what_an_epochs_member_acknowledged() {
+    let (mut owner, mut h, req) = stream_pair();
+    h.core.cfg.delegation = false;
+    submit_create(&mut owner, 1, "a");
+    let (segment, _) = holder_ship(&mut owner, 1, 100);
+    h.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 1, 1, segment),
+    });
+    // The owner streams all its journal has: what a member acknowledges.
+    let stream = |owner: &mut Harness, h: &mut Harness| {
+        let out = h.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::StreamAhead {
+                epoch: 1,
+                base: 1,
+                txs: Replica::journal_txs_from(&owner.meta, 1, 100),
+                committed: true,
+            },
+        });
+        sends(&out).into_iter().find_map(|(_, m)| match m {
+            PeerMsg::StreamAheadAck { through, .. } => Some(*through),
+            _ => None,
+        })
+    };
+    submit_create(&mut owner, 2, "b");
+    // In no epoch it is one more reader, and nobody is answered on its copy.
+    assert_eq!(stream(&mut owner, &mut h), None);
+    let extent = Replica::streamed_extent(&h.meta).unwrap();
+    assert_eq!(extent, Default::default());
+
+    enter_epoch(&mut h);
+    constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(1_000);
+    assert_eq!(stream(&mut owner, &mut h), None, "not on disk");
+    constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(0);
+    let acknowledged = stream(&mut owner, &mut h);
+    assert!(acknowledged.is_some());
+
+    let out = release_grants(&mut h, 5);
+    assert_eq!(control_answer(&out, 5), None);
+    let waits = h.core.dl.leave_waits_on.clone().unwrap();
+    assert!(waits.contains("the continuation epoch"), "{waits}");
+    let (first, _) = holder_ship(&mut owner, 2, 100);
+    submit_create(&mut owner, 3, "c");
+    assert_eq!(
+        stream(&mut owner, &mut h),
+        None,
+        "acknowledged while leaving"
+    );
+
+    h.core.epoch.open = false;
+    let out = leave_tick(&mut h, 500);
+    assert_eq!(control_answer(&out, 5), None);
+    let waits = h.core.dl.leave_waits_on.clone().unwrap();
+    assert_eq!(waits, "1 rows the root of lease epoch 1 streamed to it");
+    constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(1_000);
+    let out = leave_tick(&mut h, 500);
+    constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(0);
+    assert_eq!(control_answer(&out, 5), None, "unreadable");
+
+    // The log has "b", not "c".
+    let out = h.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 2, 2, first),
+    });
+    assert_eq!(control_answer(&out, 5), Some(Ok(())));
+
+    // The leave fails after all: the member acknowledges again, "c" too.
+    h.step(Event::Control {
+        op: OpId(6),
+        req: Control::LeaveFailed,
+    });
+    h.core.epoch.open = true;
+    assert!(stream(&mut owner, &mut h) > acknowledged);
+
+    // The next leave waits for "c", and while it cannot tell.
+    h.core.epoch.open = false;
+    let noted = h.meta.kv_get("stream_acked").unwrap().unwrap();
+    h.meta.kv_set("stream_acked", "?").unwrap();
+    let mut out = release_grants(&mut h, 7);
+    for waits in [
+        "the rows it holds of other nodes' streams (unreadable)",
+        "1 rows the root of lease epoch 1 streamed to it",
+    ] {
+        out.extend(leave_tick(&mut h, 500));
+        assert_eq!(control_answer(&out, 7), None);
+        assert_eq!(h.core.dl.leave_waits_on.as_deref(), Some(waits));
+        h.meta.kv_set("stream_acked", &noted).unwrap();
+    }
+}
+
 fn stream_tx(idx: u64) -> constellation_meta::DelegateTx {
     let rid = Rid {
         node: 3,
@@ -729,7 +836,8 @@ fn a_leaving_backup_of_a_delegate_waits_for_the_streams_rows() {
     assert_eq!(sealed, Some(vec![1, 2]));
 
     // The rows reach the log, then the group without it.
-    let steps: [(&[(u64, u64)], LogRecord, &str); 3] = [
+    type Step<'a> = (&'a [(u64, u64)], LogRecord, &'a str);
+    let steps: [Step; 3] = [
         (&[(7, 1)], group(1, &[4]), "1 rows of node 3's stream"),
         (&[(7, 2)], group(1, &[4]), "drop it as the backup"),
         (&[], group(2, &[]), ""),

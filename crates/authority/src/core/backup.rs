@@ -1010,6 +1010,9 @@ pub(crate) struct BackupState {
     /// `(epoch, jseq)` — contiguity with what the log and earlier batches
     /// gave us.
     pub(crate) ahead_next: Option<(Epoch, u64)>,
+    /// The lease epoch last noted on disk as one whose streamed rows this
+    /// node acknowledges (`Core::stream_ack_noted`).
+    stream_acked: Option<Epoch>,
     /// Subscriber: `StreamAhead` batches that arrived before the log
     /// segment they follow (`base`) — the holder streams them right after
     /// shipping it, on another QUIC stream, so they often overtake it.
@@ -8738,9 +8741,11 @@ impl Core {
             } else {
                 true
             };
-            if promoted && replica.may_be_retired() {
+            // (Nor does a node that leaves: no claimant can ask it for the rows
+            // later. Taken back, it is sent them again.)
+            if promoted && (self.dl.leave_self || replica.may_be_retired()) {
                 self.stats.backup_acks_withheld += 1;
-            } else if promoted {
+            } else if promoted && self.stream_ack_noted(epoch, replica) {
                 out.push(Action::Send {
                     to: from,
                     msg: PeerMsg::StreamAheadAck { epoch, through },
@@ -8751,6 +8756,25 @@ impl Core {
         // effect here now.
         if !completed.is_empty() {
             self.answer_awaiting_streamed(now, &completed, replica, out);
+        }
+    }
+
+    /// Whether it is on disk that this node acknowledges the stream of lease
+    /// `epoch`: a leave counts what it holds of it. Written once per epoch.
+    fn stream_ack_noted(&mut self, epoch: Epoch, replica: &dyn Replica) -> bool {
+        if self.bk.stream_acked == Some(epoch) {
+            return true;
+        }
+        match replica.note_stream_acked(epoch) {
+            Ok(()) => {
+                self.bk.stream_acked = Some(epoch);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(node = self.cfg.node_id, %error, "streamed rows not acknowledged");
+                self.stats.backup_acks_withheld += 1;
+                false
+            }
         }
     }
 

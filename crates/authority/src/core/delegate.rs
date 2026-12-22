@@ -2059,6 +2059,10 @@ pub(crate) struct DelegationState {
     /// (its refusal would stop the stream). What it holds is counted only
     /// after this: nothing acknowledged is missing from the count.
     pub leave_silent: bool,
+    /// What this node held of other nodes' streams when its leave began: from
+    /// then on it acknowledges none of them, and what it acknowledged before,
+    /// as a member of a continuation epoch, is part of this. `None`: not read.
+    pub leave_streamed: Option<constellation_meta::StreamedExtent>,
     /// The root that acknowledged this node's leave note (`LEAVE_NOTE_GEN`):
     /// the leave counts only once the current root is that one.
     pub leave_told: Option<NodeId>,
@@ -12878,7 +12882,26 @@ impl Core {
             Ok(held) => held,
             Err(_) => return Some("the rows it holds for other nodes (unreadable)".into()),
         };
+        let streamed = self.dl.leave_streamed.as_ref();
+        let Some(Ok(streamed)) = streamed.map(|extent| replica.streamed_left(extent)) else {
+            return Some("the rows it holds of other nodes' streams (unreadable)".into());
+        };
         let mut parts = Vec::new();
+        if self.epoch.open {
+            parts.push(match self.pr.carried {
+                Some(c) if c.node != self.me() => format!(
+                    "the continuation epoch to close whose lease node {n} carries (if node {n} is \
+                     gone for good, `leave --node-id {n}` here first)",
+                    n = c.node
+                ),
+                _ => "the continuation epoch it is in to close".into(),
+            });
+        }
+        for (epoch, rows) in &streamed {
+            parts.push(format!(
+                "{rows} rows the root of lease epoch {epoch} streamed to it"
+            ));
+        }
         match self.bk.role {
             Some(role) if held.root > 0 => parts.push(format!(
                 "{} rows of node {}, whose backup it is",
@@ -20486,6 +20509,7 @@ impl Core {
         self.dl.leave_self = false;
         self.dl.leave_waits_on = None;
         self.dl.leave_silent = false;
+        self.dl.leave_streamed = None;
         let own = self.dl.leave_own.take();
         if self.root_usable(now) {
             // S-3: keyed on the log's row, not on this tenure's journaling:
@@ -20700,6 +20724,9 @@ impl Core {
             }
             if w.who == me {
                 self.dl.leave_silent |= self.leave_told_ok(now);
+                if self.dl.leave_streamed.is_none() {
+                    self.dl.leave_streamed = replica.streamed_extent().ok();
+                }
                 self.dl.leave_waits_on = self.leave_waits_for_owners(replica);
             }
             let done = if w.who == me {

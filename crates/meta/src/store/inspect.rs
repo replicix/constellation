@@ -8,7 +8,7 @@ use super::Meta;
 use crate::error::MetaError;
 use crate::MetaStore as _;
 use fjall::Readable;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// fjall's version marker: without it an open makes a new, empty database
@@ -20,6 +20,10 @@ const VERSION_MARKER: &str = "version";
 /// cleared once its outcome is known: while it is set the node may be retired
 /// already.
 pub const LEAVE_UNSETTLED: &str = "leave_unsettled";
+
+/// The lease epochs, comma-separated, whose streamed rows this node
+/// acknowledged ([`Meta::note_stream_acked`]).
+const STREAM_ACKED: &str = "stream_acked";
 
 /// What a store holds that the log does not carry yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -74,6 +78,11 @@ impl HeldForOthers {
         self.root + self.epochs.values().sum::<u64>() + self.streams.values().sum::<u64>()
     }
 }
+
+/// What a node held at one moment of the rows other nodes streamed to it
+/// ([`Meta::streamed_extent`]): the last journal seq, by lease epoch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamedExtent(BTreeMap<u64, u64>);
 
 /// What [`inspect_store`] read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -216,6 +225,58 @@ impl Meta {
         Ok(held)
     }
 
+    /// Record, on disk, that this node acknowledges rows streamed to it under
+    /// lease `epoch` (as a member of a continuation epoch). Before the first
+    /// such acknowledgement: what it holds of that epoch counts from then on.
+    pub fn note_stream_acked(&self, epoch: u64) -> Result<(), MetaError> {
+        let mut acked = self.stream_acked()?;
+        if acked.contains(&epoch) {
+            return Ok(());
+        }
+        // (An epoch of which nothing is left here is done with.)
+        let held = self.committed_streamed()?;
+        acked.retain(|e| held.iter().any(|(of, _)| of == e));
+        acked.insert(epoch);
+        let list: Vec<String> = acked.iter().map(u64::to_string).collect();
+        self.kv_set_durable(STREAM_ACKED, &list.join(","))
+    }
+
+    fn stream_acked(&self) -> Result<BTreeSet<u64>, MetaError> {
+        let Some(list) = self.kv_get(STREAM_ACKED)? else {
+            return Ok(BTreeSet::new());
+        };
+        let bad = |_| MetaError::Invalid(format!("{STREAM_ACKED} is not a list of epochs: {list}"));
+        list.split(',').map(|e| e.parse().map_err(bad)).collect()
+    }
+
+    /// How far this node's copies of the rows streamed to it as committed reach
+    /// now, by lease epoch: of the epochs it acknowledged rows of
+    /// ([`Self::note_stream_acked`]). Any other copy is one more reader's, on
+    /// which nobody was answered.
+    pub fn streamed_extent(&self) -> Result<StreamedExtent, MetaError> {
+        let acked = self.stream_acked()?;
+        let mut through = BTreeMap::new();
+        for (epoch, last) in self.committed_streamed()? {
+            if acked.contains(&epoch) {
+                let to = through.entry(epoch).or_insert(0);
+                *to = last.max(*to);
+            }
+        }
+        Ok(StreamedExtent(through))
+    }
+
+    /// The copies of `extent` the log does not carry yet, by lease epoch. (What
+    /// a busy node streamed since is not counted: the count reaches 0.)
+    pub fn streamed_left(&self, extent: &StreamedExtent) -> Result<BTreeMap<u64, u64>, MetaError> {
+        let mut left = BTreeMap::new();
+        for (epoch, last) in self.committed_streamed()? {
+            if extent.0.get(&epoch).is_some_and(|through| last <= *through) {
+                *left.entry(epoch).or_default() += 1;
+            }
+        }
+        Ok(left)
+    }
+
     /// Whether this node may be retired in the registry: it has left, or a
     /// retirement of it was sent and S3 has not told how it ended
     /// ([`LEAVE_UNSETTLED`]). Such a node vouches for nothing.
@@ -254,6 +315,47 @@ mod tests {
         assert_eq!(inspect_store(&db).unwrap(), None);
         std::fs::create_dir(&db).unwrap();
         assert_eq!(inspect_store(&db).unwrap(), None);
+    }
+
+    /// Copies count only of the lease epochs this node acknowledged rows of,
+    /// after a restart too; an epoch nothing is left of is forgotten.
+    #[test]
+    fn a_streamed_copy_counts_once_its_epoch_is_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        let stream = |meta: &Meta, epoch: u64, jseq: u64, committed: bool| {
+            let rid = crate::Rid {
+                node: 2,
+                incarnation: 1,
+                seq: epoch * 10 + jseq,
+            };
+            let records = [crate::LogRecord::Completed { rid }];
+            meta.install_streamed_committed(epoch, 2, jseq, jseq, &records, committed, (0, 0))
+                .unwrap();
+        };
+        meta.note_stream_acked(1).unwrap();
+        stream(&meta, 2, 1, true);
+        stream(&meta, 3, 1, true);
+        stream(&meta, 3, 2, false);
+        assert_eq!(meta.streamed_extent().unwrap(), StreamedExtent::default());
+        meta.note_stream_acked(2).unwrap();
+        assert_eq!(meta.stream_acked().unwrap(), BTreeSet::from([2]));
+        meta.note_stream_acked(3).unwrap();
+        drop(meta);
+
+        let meta = Meta::open(&db).unwrap();
+        let extent = meta.streamed_extent().unwrap();
+        assert_eq!(extent, StreamedExtent(BTreeMap::from([(2, 1), (3, 1)])));
+        stream(&meta, 3, 3, true);
+        let left = meta.streamed_left(&extent).unwrap();
+        assert_eq!(
+            left,
+            BTreeMap::from([(2, 1), (3, 1)]),
+            "not what came since"
+        );
+        meta.kv_set(STREAM_ACKED, "3,x").unwrap();
+        assert!(meta.streamed_extent().is_err());
     }
 
     #[test]

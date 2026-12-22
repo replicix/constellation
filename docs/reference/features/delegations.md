@@ -1072,9 +1072,9 @@ every grant it holds
   `--force` skips none of this. A chunk that is lost for good is settled
   with `repair drop-held` first;
 - its own leave waits, too, for what it holds for other nodes: as the root's
-  backup, a delegate's backup or a member of an earlier group it acknowledged
-  rows on which their owners answered clients, and it may have the only other
-  copy. From the leave's start it takes no more rows of the root, which drops
+  backup, a delegate's backup, a member of an earlier group or a member of a
+  continuation epoch it acknowledged rows on which their owners answered
+  clients, and it may have the only other copy. From the leave's start it takes no more rows of the root, which drops
   it from the lease once the log or another backup has what rested on it; the
   delegates drop it once the log says that it leaves, and the root answers the
   leave only when no lease and no group names the node. The leave then waits
@@ -1085,6 +1085,14 @@ every grant it holds
   back as a backup without a restart. Copies whose owner is gone are never
   dropped silently: the leave is refused until a node has taken over and
   shipped them;
+- a node in a continuation epoch does not begin to leave, and one that leaves
+  neither proposes an epoch nor joins one (S3 away during a leave: with
+  `epoch_slack` 0 no epoch forms until the leave gives up, after 30 s). The
+  leave waits until the log has all it held, when it began, of the streams it
+  acknowledged as a member (noted on disk once per lease epoch, before the first
+  acknowledgement).
+  Not covered yet: an epoch the node promised to and never heard of again keeps
+  it a member until that epoch closes;
 - `leave --node-id N` is for a node that is gone. What only that node has is
   lost with it, and no other node can say what that is: if it can come back,
   start it and run the leave there. The root refuses without `--force` a node

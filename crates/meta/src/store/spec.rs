@@ -5991,6 +5991,25 @@ impl Meta {
         Ok(promoted)
     }
 
+    /// The committed streamed transactions this replica still holds ahead of
+    /// the log ([`Self::kept_streamed`] of every epoch and source): each one's
+    /// epoch and last journal seq.
+    pub(crate) fn committed_streamed(&self) -> Result<Vec<(u64, u64)>, MetaError> {
+        #[cfg(any(test, feature = "test-util"))]
+        super::backup::injected_read_fault()?;
+        let live = read_live(&self.db.read_tx(), self)?;
+        let of = |(_, entry)| match entry {
+            LiveEntry::Streamed {
+                epoch,
+                last,
+                gated: true,
+                ..
+            } => Some((epoch, last)),
+            _ => None,
+        };
+        Ok(live.into_iter().filter_map(of).collect())
+    }
+
     /// ADR-51: the committed (`gated`) streamed transactions of `epoch` that
     /// node `source` streamed and this replica still holds ahead of the log,
     /// in journal order: the rows an epoch member kept after its hold owner's

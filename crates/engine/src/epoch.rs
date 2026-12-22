@@ -103,6 +103,20 @@ pub struct EpochManager {
     /// nothing and answers nothing about them. (One that cannot be read at
     /// start stops the process: a store fault, ADR-65.)
     fault: Mutex<Option<String>>,
+    /// The leaves of this node under way ([`Leaving`]). Changed, and read
+    /// before an epoch is promised, under the machine lock.
+    leaving: AtomicU32,
+}
+
+/// While this is held the node, which leaves, enters no epoch: a member
+/// acknowledges the hold owner's rows, and no claimant asks a retired node
+/// for them.
+pub struct Leaving(Arc<EpochManager>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0.leaving.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A member's question about the epoch it is promised to
@@ -205,6 +219,7 @@ impl EpochManager {
             left: AtomicBool::new(!unresolved.is_empty()),
             left_from: Default::default(),
             fault: Mutex::new(None),
+            leaving: AtomicU32::new(0),
         };
         for (id, _) in unresolved {
             if proposer_of(&id) == Some(node_id) {
@@ -248,6 +263,20 @@ impl EpochManager {
             }
         }
         r
+    }
+
+    /// This node begins to leave. `None`: it is in an epoch.
+    pub fn begin_leave(self: &Arc<Self>) -> Option<Leaving> {
+        let m = self.machine.lock().unwrap();
+        if m.is_open() || self.is_open() {
+            return None;
+        }
+        self.leaving.fetch_add(1, Ordering::SeqCst);
+        Some(Leaving(self.clone()))
+    }
+
+    fn is_leaving(&self) -> bool {
+        self.leaving.load(Ordering::SeqCst) > 0
     }
 
     /// Set the flags the data path reads from the machine, under its lock.
@@ -562,6 +591,9 @@ impl EpochManager {
         if self.meta.may_be_retired().unwrap_or(true) {
             return refuse("this node may be retired: a leave's outcome is unknown");
         }
+        if self.is_leaving() {
+            return refuse("this node is leaving");
+        }
         let own = self.slack();
         if proposer_slack > own && !self.quorum_ok(&members) {
             return refuse("not a quorum under this node's slack");
@@ -585,6 +617,10 @@ impl EpochManager {
         // epoch's beside a just-activated one.
         let (accepted, open) = {
             let mut m = self.machine.lock().unwrap();
+            // (Asked again: a leave may have begun since.)
+            if self.is_leaving() {
+                return refuse("this node is leaving");
+            }
             // The join gate is taken under the machine lock, as `publish`
             // gives it back: a close that ran between the gate and the
             // promise would leave this node promised with the gate open.
@@ -985,7 +1021,7 @@ impl EpochManager {
             return Ok(self.is_active());
         }
         // (The proposer counts itself as a member.)
-        if self.faulted() || self.meta.may_be_retired()? {
+        if self.faulted() || self.meta.may_be_retired()? || self.is_leaving() {
             return Ok(false);
         }
         if self
@@ -1176,6 +1212,10 @@ impl EpochManager {
         let p = EpochPromise::new(epoch_id.clone(), members.clone(), base.clone(), now_ms());
         let last_closed = {
             let mut m = self.machine.lock().unwrap();
+            // (Asked again: a leave may have begun during the pings.)
+            if self.is_leaving() {
+                return Ok(None);
+            }
             // (Under the lock: see `handle_propose_checked`.)
             if !self
                 .meta
@@ -1706,6 +1746,30 @@ mod tests {
         meta.kv_del(constellation_meta::LEAVE_UNSETTLED).unwrap();
         assert!(m.maybe_propose(BTreeMap::new()).await.unwrap());
         assert!(m.is_open());
+    }
+
+    /// A node that leaves enters no epoch, asked or by itself, until every
+    /// leave under way is over; and one in an epoch does not begin to leave.
+    #[tokio::test]
+    async fn a_node_that_leaves_enters_no_epoch() {
+        let (m, meta) = manager(1, 0);
+        let m = Arc::new(m);
+        m.set_roster(vec![1]);
+        m.set_propose_grace(std::time::Duration::ZERO);
+        *m.s3_failure_since.lock().unwrap() = Some(std::time::Instant::now());
+        let join = || accepted(&m.handle_propose("1-1".into(), vec![1], vec![], 1, 0));
+        let leaves = [m.begin_leave().unwrap(), m.begin_leave().unwrap()];
+        for leaving in leaves {
+            assert!(!join());
+            assert!(!m.maybe_propose(BTreeMap::new()).await.unwrap());
+            assert!(!m.is_open());
+            // (The join gate was not left shut.)
+            let now = constellation_platform::clock::protocol().now();
+            assert!(meta.promise_issue(0, now).unwrap());
+            drop(leaving);
+        }
+        assert!(join() && m.is_open());
+        assert!(m.begin_leave().is_none());
     }
 
     /// Plan 30 §M10: the members of an epoch whose carrier was retired

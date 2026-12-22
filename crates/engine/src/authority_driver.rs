@@ -760,11 +760,13 @@ enum ControlReply {
     LeaveFlush(oneshot::Sender<std::result::Result<(), String>>),
     /// A leave's first half: its grants released and ended. On success the
     /// flush follows ([`ControlReply::LeaveFlush`]).
-    /// (With the token of the leave, freed when the answer is dropped; the
-    /// second sender goes as soon as the core has answered.)
+    /// (With the token of the leave, freed when the answer is dropped, and what
+    /// keeps the node out of continuation epochs until then; the last sender
+    /// goes as soon as the core has answered.)
     LeaveGrants(
         oneshot::Sender<std::result::Result<String, String>>,
         crate::leave::Leaving,
+        crate::epoch::Leaving,
         oneshot::Sender<()>,
     ),
     /// `repair drop-held`: what the core's drop did, in words.
@@ -4879,10 +4881,10 @@ impl Driver {
                         return None;
                     }
                 };
-                if let Err(e) = crate::leave::refuse_open_epoch(&self.deps.epochs) {
-                    let _ = reply.send(Err(e.to_string()));
+                let Some(apart) = self.deps.epochs.begin_leave() else {
+                    let _ = reply.send(Err(crate::leave::LeaveError::OpenEpoch.to_string()));
                     return None;
-                }
+                };
                 if let Err(e) = crate::leave::pre_leave_checks(
                     &self.deps.meta,
                     &self.deps.designations,
@@ -4926,7 +4928,7 @@ impl Driver {
                             let (waiting, answered) = oneshot::channel();
                             let _ = tx.send(Internal::Control {
                                 req: Control::ReleaseGrants,
-                                reply: ControlReply::LeaveGrants(reply, leaving, waiting),
+                                reply: ControlReply::LeaveGrants(reply, leaving, apart, waiting),
                             });
                             // (Too late, it changes nothing: the core knows.)
                             tokio::select! {
@@ -7542,7 +7544,7 @@ impl Driver {
                     let _ = tx.send(Err(e));
                 }
             },
-            ControlReply::LeaveGrants(tx, leaving, waiting) => match result {
+            ControlReply::LeaveGrants(tx, leaving, apart, waiting) => match result {
                 Ok(_) => {
                     drop(waiting);
                     let leaving = Arc::new(leaving);
@@ -7560,7 +7562,9 @@ impl Driver {
                     let int_tx = self.int_tx.clone();
                     let gate_meta = meta.clone();
                     let view = self.deps.view.clone();
+                    let epochs = self.deps.epochs.clone();
                     tokio::spawn(async move {
+                        let _apart = apart;
                         // What moves while the flush works: this node's rows
                         // shipped (the acknowledged watermark) and its own
                         // chunk uploads completing (a flush of a large
@@ -7596,7 +7600,7 @@ impl Driver {
                             let settled = crate::leave::settle_shut(
                                 first,
                                 &shut,
-                                (leaving.clone(), gate_meta.clone()),
+                                (leaving.clone(), gate_meta.clone(), epochs),
                                 Duration::from_millis(2 * crate::lease::lease_ttl_ms()),
                                 || {
                                     let leases =

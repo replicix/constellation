@@ -4600,6 +4600,18 @@ fn note_non_stealable(cluster: &Cluster, root: &NodeHandle, gens: &[u64]) {
     }
 }
 
+/// Whether nothing of a leaving node's own is left that only it has (the
+/// engine's `leave::Owed`: journal rows, operations to run again, forwarded
+/// ones the log does not show). An unreadable store is not settled.
+fn own_rows_settled(meta: &Meta) -> bool {
+    use constellation_meta::FwdKind;
+    let (Ok(held), Ok(awaiting)) = (meta.unshipped(), meta.forwarded_awaiting_log()) else {
+        return false;
+    };
+    let waits = |kind: &FwdKind| matches!(kind, FwdKind::Shadow | FwdKind::StreamedOwn);
+    held.journal == 0 && held.replays == 0 && !awaiting.iter().any(|(_, kind)| waits(kind))
+}
+
 async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<Vec<String>>>) {
     tokio::time::sleep(Duration::from_millis(fault.at_ms)).await;
     let note = |s: String| log.lock().unwrap().push(s);
@@ -4954,13 +4966,36 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                     };
                     match r {
                         Ok(Ok(Ok(answer))) => {
-                            let flushed = tokio::time::timeout(
-                                Duration::from_secs(10),
-                                n.control(constellation_authority::Control::Flush),
-                            )
-                            .await;
+                            // (As the engine: nothing is settled without S3,
+                            // which the leave waits for, 30 s at most.)
+                            for _ in 0..300 {
+                                if !cluster.env.bucket.is_cut(node) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            // (A flush releases the lease. The engine's driver
+                            // refuses that while the journal has rows, as after
+                            // an outage longer than the lease, `release_guard`;
+                            // the simulated one does not, so it is not asked to.)
+                            for _ in 0..100 {
+                                if own_rows_settled(&n.meta) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            let mut flushed = None;
+                            if own_rows_settled(&n.meta) {
+                                let flush = n.control(constellation_authority::Control::Flush);
+                                flushed = Some(
+                                    tokio::time::timeout(Duration::from_secs(10), flush).await,
+                                );
+                            }
                             // As the engine: a node whose journal did not go
-                            // out, or that the lease still names, stays.
+                            // out, that the lease still names or that is in
+                            // a continuation epoch stays. (What it holds for
+                            // others is the core's to wait for, and not looked
+                            // at here.)
                             // (A lease that cannot be read may name it.)
                             let named = read_lease(&cluster.env.bucket).await.is_none_or(|l| {
                                 let tail = l.inherited_tail.iter().flat_map(|t| &t.members);
@@ -4968,10 +5003,16 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                                     && (l.holder == node
                                         || l.backups.iter().chain(tail).any(|n| *n == node))
                             });
-                            if !matches!(flushed, Ok(Ok(Ok(_)))) || named {
+                            let in_epoch = n.shared.epoch.lock().unwrap().open;
+                            let settled = own_rows_settled(&n.meta);
+                            if !matches!(flushed, Some(Ok(Ok(Ok(_)))))
+                                || !settled
+                                || named
+                                || in_epoch
+                            {
                                 ask_note(format!(
-                                    "node {node}'s leave: {flushed:?}, named by the lease: \
-                                     {named} (asking again)"
+                                    "node {node}'s leave: {flushed:?}, settled: {settled}, named \
+                                     by the lease: {named}, in an epoch: {in_epoch} (asking again)"
                                 ));
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(5),
@@ -7810,6 +7851,11 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                     let now_ms = cluster.env.clock.elapsed_ms();
                     let view = n.view();
                     if let Some(w) = view.ack.waiting_for_group {
+                        // (A wait begun anew: the claim of the last abandon
+                        // did not land.)
+                        if w.waited_ms < after_ms {
+                            done.remove(&(id, w.epoch));
+                        }
                         if w.waited_ms >= after_ms && done.insert((id, w.epoch)) {
                             fault_log.lock().unwrap().push(format!(
                                 "t={now_ms} node {id}: repair abandon --epoch {}",

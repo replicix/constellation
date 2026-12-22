@@ -87,7 +87,7 @@ impl fmt::Display for LeaveError {
         match self {
             Self::OpenEpoch => write!(
                 f,
-                "cannot leave while a continuation epoch is open; wait for S3 to return and the epoch to drain"
+                "cannot leave while a continuation epoch is open; wait for S3 to return and the epoch to drain (if the node that carries its lease is gone for good, run `leave --node-id` for that node here first, then this again)"
             ),
             Self::LiveGrant {
                 node_id,
@@ -426,7 +426,8 @@ pub struct Owed {
     /// Operations another node answered that the log does not show yet.
     pub awaiting_log: u64,
     /// Rows other nodes answered clients on because this node has a copy, that
-    /// the log does not have yet.
+    /// the log does not have yet: as their backup, or streamed to it as a
+    /// member of a continuation epoch.
     pub held_for_others: u64,
     /// The lease as last read ([`LeaveGate::set_named`]) is this node's or
     /// names it as a member: whoever claims it waits for this node's answer.
@@ -435,15 +436,26 @@ pub struct Owed {
 
 impl Owed {
     /// Read from the store. An error is not "nothing": the leave fails.
-    pub fn read(meta: &Meta, view: &crate::lease::LeaseView) -> Result<Self, String> {
+    /// `streamed`: what the node held of other nodes' streams when it had
+    /// acknowledged the last of them.
+    pub fn read(
+        meta: &Meta,
+        view: &crate::lease::LeaseView,
+        streamed: &constellation_meta::StreamedExtent,
+    ) -> Result<Self, String> {
         // (Before the store: an operation that ends after this reading has
         // its rows counted below or is counted here.)
         let running = view.running();
         let failed = |e| format!("cannot read what this node still holds: {e}");
-        let held = meta.unshipped().map_err(failed)?;
+        // (In this order, each from a snapshot of its own: a takeover makes
+        // streamed copies part of a tail, and a tail part of this node's
+        // journal. Read the other way round, rows on their way from one to the
+        // next are in neither count; this way they are in one or in both.)
+        let streamed = meta.streamed_left(streamed).map_err(failed)?;
         let others = meta.held_for_others().map_err(failed)?;
+        let held = meta.unshipped().map_err(failed)?;
         Ok(Self {
-            held_for_others: others.total(),
+            held_for_others: others.total() + streamed.values().sum::<u64>(),
             named: view.leave_gate.named.load(Ordering::SeqCst).into(),
             running,
             journal: held.journal,
@@ -745,7 +757,7 @@ pub fn refuse_lost_chunks(
 pub async fn settle_shut<D, F>(
     first: tokio::sync::oneshot::Receiver<Result<(), String>>,
     shut: &std::sync::OnceLock<Shut>,
-    (leaving, meta): (Arc<Leaving>, Arc<Meta>),
+    (leaving, meta, epochs): (Arc<Leaving>, Arc<Meta>, Arc<EpochManager>),
     bound: Duration,
     drain: D,
 ) -> Result<(), String>
@@ -759,7 +771,17 @@ where
         Err(_) => return Err("the flush was dropped; run the leave again".into()),
     }
     let _ = shut.set(Shut::new(leaving.clone(), meta.clone()));
-    settle(bound, drain, || Owed::read(&meta, &leaving.0)).await
+    // (The core has acknowledged no row of another node since the leave began.)
+    let streamed = meta
+        .streamed_extent()
+        .map_err(|e| format!("cannot read what this node still holds: {e}"))?;
+    settle(bound, drain, || {
+        // (A member of an epoch entered in spite of the leave is asked for its
+        // rows by whoever takes over.)
+        refuse_open_epoch(&epochs).map_err(|e| e.to_string())?;
+        Owed::read(&meta, &leaving.0, &streamed)
+    })
+    .await
 }
 
 /// The note of [`finish_leave`].
@@ -934,7 +956,7 @@ mod tests {
             assert_eq!(Leaving::begin(&view).unwrap_err(), "leave: under way");
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
             let shut = std::sync::OnceLock::new();
-            let own = (first.clone(), meta.clone());
+            let own = (first.clone(), meta.clone(), no_epoch());
             let tail = settle_shut(rx, &shut, own, bound, || async { Ok(()) });
             match end {
                 "failed" => {
@@ -1098,6 +1120,14 @@ mod tests {
             let again = settle_leave(store.clone(), &meta, id).await.unwrap();
             assert_eq!(again, landed);
         }
+    }
+
+    fn read_owed(meta: &Meta, view: &crate::lease::LeaseView) -> Owed {
+        Owed::read(meta, view, &meta.streamed_extent().unwrap()).unwrap()
+    }
+
+    fn no_epoch() -> Arc<EpochManager> {
+        Arc::new(EpochManager::new(2, open_meta(), Peers::disabled()))
     }
 
     /// A lost chunk refuses the leave, with the count of the files to settle.
@@ -1616,7 +1646,7 @@ mod tests {
     }
 
     fn owed_now(meta: &Meta) -> Owed {
-        Owed::read(meta, &crate::lease::LeaseView::default()).unwrap()
+        read_owed(meta, &crate::lease::LeaseView::default())
     }
 
     /// Each kind of thing that would be gone with the node is counted under
@@ -1713,9 +1743,9 @@ mod tests {
 
         let view = crate::lease::LeaseView::default();
         let entered = view.leave_gate.enter(Duration::ZERO);
-        assert_eq!(Owed::read(&open_meta(), &view).unwrap().running, 1);
+        assert_eq!(read_owed(&open_meta(), &view).running, 1);
         drop(entered);
-        assert!(Owed::read(&open_meta(), &view).unwrap().is_empty());
+        assert!(read_owed(&open_meta(), &view).is_empty());
     }
 
     /// The leave goes on only once a look after a drain finds nothing: what
@@ -1796,7 +1826,7 @@ mod tests {
         let shut = std::sync::OnceLock::new();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(Err("s3 down".to_string())).unwrap();
-        let both = || (leaving(&view), meta.clone());
+        let both = || (leaving(&view), meta.clone(), no_epoch());
         let e = settle_shut(rx, &shut, both(), bound, || async { Ok(()) })
             .await
             .unwrap_err();
@@ -1919,10 +1949,14 @@ mod tests {
     async fn a_leave_waits_for_the_rows_it_holds_for_other_nodes() {
         let bound = Duration::from_secs(20);
         let settled = |view: Arc<crate::lease::LeaseView>, meta: Arc<Meta>| async move {
+            let epochs = no_epoch();
             let shut = std::sync::OnceLock::new();
             let (tx, rx) = tokio::sync::oneshot::channel();
             tx.send(Ok(())).unwrap();
-            settle_shut(rx, &shut, (view, meta), bound, || async { Ok(()) }).await
+            settle_shut(rx, &shut, (leaving(&view), meta, epochs), bound, || async {
+                Ok(())
+            })
+            .await
         };
         let view = Arc::new(crate::lease::LeaseView::default());
         let meta = open_meta();
@@ -1947,6 +1981,54 @@ mod tests {
         assert!(why.contains("lease that still names this node"), "{why}");
         view.leave_gate.set_named(false);
         settled(view, open_meta()).await.unwrap();
+    }
+
+    /// So are the rows a hold's owner streamed to this node before the gate was
+    /// shut, not the ones it streams on; and a member of an epoch stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_leave_waits_for_the_rows_streamed_to_it() {
+        let bound = Duration::from_secs(20);
+        let view = Arc::new(crate::lease::LeaseView::default());
+        let meta = open_meta();
+        let stream = |jseq: u64, committed: bool| {
+            let rid = constellation_meta::Rid {
+                node: 2,
+                incarnation: 1,
+                seq: jseq,
+            };
+            let records = [constellation_meta::LogRecord::Completed { rid }];
+            meta.install_streamed_committed(1, 2, jseq, jseq, &records, committed, (0, 0))
+                .unwrap();
+        };
+        let run = |epochs: Arc<EpochManager>| {
+            let (view, meta) = (view.clone(), meta.clone());
+            async move {
+                let shut = std::sync::OnceLock::new();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tx.send(Ok(())).unwrap();
+                settle_shut(rx, &shut, (leaving(&view), meta, epochs), bound, || async {
+                    Ok(())
+                })
+                .await
+            }
+        };
+        let extent = meta.streamed_extent().unwrap();
+        stream(1, true);
+        stream(2, false);
+        assert_eq!(meta.streamed_extent().unwrap(), extent, "not acknowledged");
+        meta.note_stream_acked(1).unwrap();
+        let held = |extent: &_| Owed::read(&meta, &view, extent).unwrap().held_for_others;
+        assert_eq!(held(&extent), 0, "streamed since");
+        assert_eq!(held(&meta.streamed_extent().unwrap()), 1);
+        let why = run(no_epoch()).await.unwrap_err();
+        assert!(why.contains("1 rows held for other nodes"), "{why}");
+
+        let epochs = no_epoch();
+        epochs.set_roster(vec![2]);
+        epochs.handle_propose("2-1".into(), vec![2], vec![], 2, 0);
+        assert!(epochs.is_open());
+        let why = run(epochs).await.unwrap_err();
+        assert!(why.contains("a continuation epoch is open"), "{why}");
     }
 
     /// Whoever would be waited for by a claimant of the lease.

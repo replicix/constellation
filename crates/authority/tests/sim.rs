@@ -385,6 +385,8 @@ fn replay_seed() {
         Ok("leave-holds") => leave_holds_config(),
         Ok("leave-holds-deleg") => leave_holds_deleg_config(),
         Ok("leave-holds-both-gone") => leave_holds_both_gone_config(),
+        Ok("leave-holds-epoch") => leave_holds_epoch_config(5_000),
+        Ok("leave-holds-epoch-blip") => leave_holds_epoch_config(1_300),
         Ok("sticky-stale-route") => sticky_stale_route_config(),
         Ok("sticky-root-designee-inbox") => sticky_root_designee_inbox_config(),
         Ok("fresh-taker") => fresh_taker_config(),
@@ -2719,8 +2721,9 @@ fn leave_holds_config() -> SimConfig {
                 },
             },
         ],
-        // (A late client has a survivor take the lease and ship.)
-        client_plan: vec![(3, 6_000, 12)],
+        // (A late client has a survivor take the lease and ship. Node 2 writes
+        // nothing, or its leave would wait for its own rows.)
+        client_plan: vec![(2, 0, 0), (3, 6_000, 12)],
         ..backup_config()
     }
 }
@@ -2763,6 +2766,74 @@ fn leave_holds_deleg_config() -> SimConfig {
         // operator's to give up, or no root ends its stream.)
         abandon_after_ms: Some(20_000),
         ..delegated_backup_config()
+    }
+}
+
+/// The same for a member of a continuation epoch, whose acknowledgement is what
+/// the hold's owner answers on: nodes 1 (the root) and 2 are in one from about
+/// 1.5 s to 4.2 s. Node 1 takes its lease again and closes it, but its log PUTs
+/// fail, and it dies for good, its disk lost. Node 2 leaves from `leave_ms` on:
+/// 5,000, it has the only copy; 1,300, its leave began before the epoch did
+/// (here it joins in spite of that, as one whose promise was out already), and
+/// what node 1 answers must not rest on it.
+fn leave_holds_epoch_config(leave_ms: u64) -> SimConfig {
+    SimConfig {
+        nodes: 3,
+        ops_per_client: 24,
+        chunk_writes: 0.0,
+        // (With delegation a leave waits for the root's word, which that root
+        // cannot make durable while its log PUTs fail.)
+        core: std::sync::Arc::new(|node, incarnation| {
+            let mut c = sim::run::flex_core_config(node, incarnation);
+            c.delegation = false;
+            c
+        }),
+        faults: vec![
+            ScheduledFault {
+                at_ms: 1_200,
+                kind: FaultKind::EpochOutage {
+                    members: 2,
+                    for_ms: 3_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 1_200,
+                kind: FaultKind::S3RuleFor {
+                    rule: Rule::new(
+                        Some(1),
+                        OpKind::Put,
+                        "log/",
+                        When::From(1),
+                        Fault::Status(500),
+                    ),
+                    for_ms: 60_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: leave_ms,
+                kind: FaultKind::LeaveNode {
+                    node: 2,
+                    admin: false,
+                    within_ms: 90_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 9_000,
+                kind: FaultKind::CrashNode {
+                    node: 1,
+                    restart_ms: None,
+                    keep_journal: false,
+                },
+            },
+        ],
+        // (Node 1 is the first to write, so the root; node 2 writes nothing, or
+        // its leave would wait for its own rows; a late client has a survivor
+        // take the lease and ship. No clock steps: with its clock set
+        // back node 1 is dead before it has its lease again, and the epoch
+        // stays open until an operator fences it.)
+        clock_faults: false,
+        client_plan: vec![(1, 0, 24), (2, 0, 0), (3, 11_000, 12)],
+        ..flex_config()
     }
 }
 
@@ -9813,6 +9884,8 @@ fn base_config(label: &str) -> SimConfig {
         "leave-holds" => leave_holds_config(),
         "leave-holds-deleg" => leave_holds_deleg_config(),
         "leave-holds-both-gone" => leave_holds_both_gone_config(),
+        "leave-holds-epoch" => leave_holds_epoch_config(5_000),
+        "leave-holds-epoch-blip" => leave_holds_epoch_config(1_300),
         "sticky-stale-route" => sticky_stale_route_config(),
         "sticky-root-designee-inbox" => sticky_root_designee_inbox_config(),
         "fresh-taker" => fresh_taker_config(),
@@ -28179,6 +28252,20 @@ fn a_dead_root_and_its_dead_backup_can_both_be_retired() {
     }
     assert!(both > 0, "in no seed did both leave");
     assert!(refused > 0, "no refusal named the abandon");
+}
+
+/// What a node acknowledged as a member of a continuation epoch is not lost
+/// with its leave, whether the leave begins after the epoch or before it.
+/// Fails before: the node was retired with the only copy.
+#[test]
+fn a_leave_does_not_take_an_epochs_rows_with_it() {
+    for leave_ms in [5_000, 1_300] {
+        for seed in [1, 4, 5] {
+            let r = run_seed(seed, leave_holds_epoch_config(leave_ms))
+                .unwrap_or_else(|e| panic!("leave at {leave_ms}, seed {seed}: {e}"));
+            assert_eq!(r.epochs_formed, 1, "leave at {leave_ms}, seed {seed}");
+        }
+    }
 }
 
 /// ADR-61: the root's own leave while it holds its own sticky stream. Three
