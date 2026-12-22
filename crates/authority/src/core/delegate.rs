@@ -2937,7 +2937,13 @@ impl Core {
         let mut turn = self.judge_stream_op(gen, from, deps, Some(op), replica);
         let held_by_rule =
             turn == StreamTurn::Unproven || (turn != StreamTurn::Run && self.is_own_stream(gen));
-        if held_by_rule && Self::decided_here(rid, replica) {
+        // (Unlike `decided_here`, an outcome that cannot be read releases
+        // nothing.)
+        let decided = || {
+            replica.recent_outcome(rid).is_some()
+                || matches!(replica.completed_outcome(rid), Ok(Some(_)))
+        };
+        if held_by_rule && decided() {
             turn = StreamTurn::Run;
         }
         let strands = self.stats.local_rolled_back + self.stats.rows_member_copied;

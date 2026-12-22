@@ -5294,10 +5294,12 @@ without that row, the answered op was lost.
 - Such a read is meant to wait for the row's commit (`Meta::durability_pending`).
   It does not when its wait runs out of budget (a default read is then served, a
   strict one fails), or between the loss of the lease and the strand.
-- An op that was waiting elsewhere (sent to a root that is gone, or held for the
+- **Open defect**, in every stream and not only the own one: an op that was
+  waiting elsewhere (sent to a root that is gone, or held for the
   cap of its `deps`) when a row it names was lost, and comes to the own stream
-  after that: it takes its `deps` afresh, as in any other stream
-  (`Core::hold_for_lost_deps`).
+  after that. It takes its `deps` afresh (`Core::hold_for_lost_deps`), which
+  forgets the row, and its client can have read the row before it submitted the
+  op: the effect is then in the log without its cause.
 - A deposed root asked to seal a peer's stream answers "nothing held" while the
   append is still in its journal, because the seal reads the copies and the
   strand has not run (`Core::on_deleg_seal`). No own-stream op answered under

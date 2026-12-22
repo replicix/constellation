@@ -12,8 +12,9 @@ use super::local::{
 use super::{journal, kv_get_tx, Meta};
 use crate::error::MetaError;
 use crate::mutate::MutateOp;
-use crate::replay::TouchSet;
+use crate::replay::{NamePrefix, TouchSet};
 use crate::session::Position;
+use constellation_fs_core::types::ROOT_INO;
 use fjall::Readable;
 
 /// Whether a stream row may be journaled now ([`Meta::stream_premise`]).
@@ -179,10 +180,12 @@ impl Meta {
                 let Some(op) = op else {
                     break;
                 };
+                let keys = match &mut keys {
+                    Some(keys) => keys,
+                    none => none.insert(self.touch_set_of_op(&r, op)?),
+                };
                 let rows = journal_records(&r, self, first, head.last)?;
-                if TouchSet::from_records(rows.iter().map(|(_, rec)| rec))
-                    .overlaps(keys.get_or_insert_with(|| self.touch_set_of_op(op)))
-                {
+                if TouchSet::from_records(rows.iter().map(|(_, rec)| rec)).overlaps(keys) {
                     return Ok(StreamPremise::Unproven);
                 }
             }
@@ -196,18 +199,31 @@ impl Meta {
     }
 
     /// The keys `op` reads or writes, with the inodes it takes away or moves
-    /// looked up here.
-    pub fn touch_set_of_op(&self, op: &MutateOp) -> TouchSet {
-        TouchSet::from_op_in_names(
+    /// looked up in the snapshot `r`.
+    ///
+    /// # Errors
+    /// A name that could not be read: the keys are not known.
+    fn touch_set_of_op(&self, r: &impl Readable, op: &MutateOp) -> Result<TouchSet, MetaError> {
+        let failed = std::cell::Cell::new(None);
+        let keys = TouchSet::from_op_in_names(
             op,
             &|parent, name| {
-                crate::MetaStore::lookup(self, parent, name)
-                    .ok()
-                    .flatten()
-                    .map(|a| a.ino)
+                key_read(|| self.child_ino_at(r, parent, name)).unwrap_or_else(|error| {
+                    failed.set(Some(error));
+                    None
+                })
             },
-            &|ino, limit| self.names_of_ino(ino, limit),
-        )
+            &|ino, limit| {
+                if limit == 0 || ino == ROOT_INO || !self.delegations_any() {
+                    return NamePrefix::none();
+                }
+                key_read(|| self.names_prefix_at(r, ino, limit)).unwrap_or_else(|error| {
+                    failed.set(Some(error));
+                    NamePrefix::none()
+                })
+            },
+        );
+        failed.take().map_or(Ok(keys), Err)
     }
 
     /// The highest stream index of each generation this node appended as the
@@ -324,6 +340,13 @@ impl Meta {
     }
 }
 
+/// A read of one of an op's keys, which tests can fail.
+fn key_read<T>(read: impl FnOnce() -> Result<T, MetaError>) -> Result<T, MetaError> {
+    #[cfg(any(test, feature = "test-util"))]
+    super::backup::injected_read_fault()?;
+    read()
+}
+
 /// The lowest delegation generation above `after` with a row in the journal.
 fn next_origin_gen(r: &impl Readable, meta: &Meta, after: u64) -> Result<Option<u64>, MetaError> {
     let Some(from) = after.checked_add(1) else {
@@ -344,7 +367,6 @@ mod tests {
     use crate::locks::LockTag;
     use crate::rid::Rid;
     use crate::{LogRecord, MetaStore};
-    use constellation_fs_core::types::ROOT_INO;
     use constellation_types::clock::Now;
     use constellation_types::Code;
 
@@ -555,6 +577,41 @@ mod tests {
         }
         let _d = journal::PendingDelegate::set_without_op(OWN, Position::ZERO);
         assert!(journal().is_ok());
+    }
+
+    /// The names an op takes away cannot be read: what it touches is not known,
+    /// so it does not run beside an append (the row it acts on may be that
+    /// one). Each of the reads, failed in turn.
+    #[test]
+    fn an_op_whose_keys_cannot_be_read_does_not_run() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        let dir = meta.mkdir(ROOT_INO, "d", 0o755, 0, 0).unwrap().ino;
+        let grant = LogRecord::delegate_one(2, FAR, dir, crate::SubtreeKind::Sticky);
+        meta.apply_records(&[grant]).unwrap();
+        assert!(meta.delegations_any(), "premise: names are looked up");
+        meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+        append_at(&meta, FAR, 1);
+        let op = MutateOp::Unlink {
+            parent: ROOT_INO,
+            name: "f".into(),
+        };
+        let judge = || meta.stream_premise(OWN, &Position::ZERO, Some(&op), 0);
+        assert_eq!(judge().unwrap(), StreamPremise::Holds);
+        for read in 0..2 {
+            crate::fail_store_reads_after_on_this_thread_for_tests(read, 1);
+            let got = judge();
+            crate::fail_store_reads_after_on_this_thread_for_tests(0, 0);
+            assert!(matches!(got, Err(MetaError::Io(_))), "read {read}: {got:?}");
+            crate::fail_store_reads_after_on_this_thread_for_tests(read, 1);
+            let ran = {
+                let _core = AppendGuardScope::core(0);
+                run(&meta, &op, 1, Position::ZERO)
+            };
+            crate::fail_store_reads_after_on_this_thread_for_tests(0, 0);
+            assert!(ran.is_err(), "read {read}: ran");
+            assert!(meta.lookup(ROOT_INO, "f").unwrap().is_some());
+        }
     }
 
     /// A refusal runs no op and rests on nothing: it is journaled while an
