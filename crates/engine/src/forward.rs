@@ -43,6 +43,8 @@ pub const SYSTEM_RID_FLAG: u32 = 1 << 31;
 pub struct ForwardState {
     pub ok: AtomicU64,
     pub err: AtomicU64,
+    /// Conflict copy attempts that failed on an error (`recovery`).
+    pub copy_errors: AtomicU64,
     pub latencies_us: Mutex<Vec<u64>>,
     /// This mount's incarnation (`Meta::adopt_mount`), folded into every
     /// [`ForwardState::next_system_rid`] so system rids never repeat across
@@ -61,6 +63,7 @@ impl ForwardState {
         Arc::new(Self {
             ok: AtomicU64::new(0),
             err: AtomicU64::new(0),
+            copy_errors: AtomicU64::new(0),
             latencies_us: Mutex::new(Vec::new()),
             mount_incarnation,
             system_rid_seq: AtomicU64::new(0),

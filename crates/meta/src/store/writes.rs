@@ -1488,6 +1488,7 @@ fn complete_noop_tx(
 
 impl MetaStore for Meta {
     fn lookup(&self, parent: Ino, name: &str) -> Result<Option<FileAttr>, MetaError> {
+        super::read_faults::check("lookup")?;
         let r = self.db.read_tx();
         let Some(d) = ns::get_dentry_record(&r, &self.ns, parent, name)? else {
             return Ok(None);
@@ -1532,6 +1533,7 @@ impl MetaStore for Meta {
     }
 
     fn readlink(&self, ino: Ino) -> Result<Option<String>, MetaError> {
+        super::read_faults::check("readlink")?;
         let r = self.db.read_tx();
         let Some(rec) = ns::get_inode_any(&r, &self.ns, &self.orphans, ino)? else {
             return Ok(None);
@@ -1585,6 +1587,7 @@ impl MetaStore for Meta {
     }
 
     fn list_xattrs(&self, ino: Ino) -> Result<Vec<String>, MetaError> {
+        super::read_faults::check("list_xattrs")?;
         let r = self.db.read_tx();
         let Some(rec) = ns::get_inode_record(&r, &self.ns, ino)? else {
             if r.get(&self.orphans, ino.to_be_bytes())?.is_none() {

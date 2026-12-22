@@ -20,12 +20,14 @@
 
 use crate::forward::ForwardState;
 use crate::sync::SyncRequest;
+use anyhow::Context as _;
 use constellation_authority::{ClientReply, Policy};
 use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::{Ino, InodeKind};
 use constellation_meta::reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 use constellation_meta::{Meta, MetaStore, MutateOp, MutateOutcome, Refusal, Rid};
 use constellation_types::Code;
+use std::sync::atomic::Ordering;
 
 /// Send `op` down the ordinary submit path (holder-local execution, or a
 /// forward to the holder) and wait for the outcome. `None` if the sync
@@ -68,11 +70,13 @@ struct ConflictCopy {
 
 /// The conflict copy for `op`, mirroring `reintegrate::materialize`'s
 /// choices. `None` for ops that leave nothing worth copying (a rename, an
-/// xattr edit, an atime batch): those are counted and logged only. `Err`:
-/// the copy cannot be made whole now; the entry stays queued and is tried
-/// again, for its copy is what is left of the op.
+/// xattr edit, an atime batch): those are counted and logged only.
+///
+/// An `Err` is a read that failed: the copy it would have described may be
+/// incomplete, so there is none yet and the entry stays queued.
 fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCopy>> {
     let at_ino = |ino: Ino, manifest: Option<(Vec<u8>, u64)>| -> anyhow::Result<ConflictCopy> {
+        // No parent: unlinked since.
         let parent = meta.parent_of(ino)?.unwrap_or(ROOT_INO);
         let path = meta.path_of(ino)?;
         // (No name: the inode is gone, or unlinked. Its path is the root's.)
@@ -169,8 +173,16 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             ..
         } => at_ino(*ino, Some((manifest.clone(), *size)))?,
         MutateOp::Setattr { ino, .. } => {
-            let size = meta.getattr(*ino)?.map_or(0, |a| a.size);
-            at_ino(*ino, meta.manifest(*ino)?.map(|m| (m, size)))?
+            let manifest = match meta.manifest(*ino)? {
+                Some(manifest) => {
+                    let attr = meta
+                        .getattr(*ino)?
+                        .with_context(|| format!("inode {ino} went away while being exported"))?;
+                    Some((manifest, attr.size))
+                }
+                None => None,
+            };
+            at_ino(*ino, manifest)?
         }
         MutateOp::Unlink { .. }
         | MutateOp::Rmdir { .. }
@@ -380,8 +392,35 @@ fn inspect<'a>(
 /// replayed by rid; refused over a file written since, the replay is
 /// exported in its turn (`conflict_copy` of a `SetManifest`), so the entry
 /// need not be kept until the row ships.
+///
+/// `Ok(false)` and `Err` keep the entry for a later attempt: a read that
+/// failed never stands for "there is nothing there". `Err`s are counted
+/// ([`ForwardState::copy_errors`]) and logged here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn materialize_remote(
+    meta: &Meta,
+    sync_tx: &tokio::sync::mpsc::UnboundedSender<SyncRequest>,
+    forward: &ForwardState,
+    node_id: u64,
+    rid: Rid,
+    op: &MutateOp,
+    refusal: &Refusal,
+    roots: &[Ino],
+) -> anyhow::Result<bool> {
+    export(meta, sync_tx, forward, node_id, rid, op, refusal, roots)
+        .await
+        .inspect_err(|error| {
+            forward.copy_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                ?rid,
+                "conflict copy failed; its entry is kept and retried"
+            );
+        })
+}
+
+#[allow(clippy::too_many_arguments)] // `materialize_remote`'s
+async fn export(
     meta: &Meta,
     sync_tx: &tokio::sync::mpsc::UnboundedSender<SyncRequest>,
     forward: &ForwardState,
@@ -1348,5 +1387,101 @@ mod tests {
             conflict_dentry_name(&name, 2, 9, lost.rid.seq)
         );
         assert_eq!(successor.manifest(copies[0].ino).unwrap(), some(EXPORT));
+    }
+
+    /// A queued refused entry about `vol/d/f`, a local file with content.
+    fn local_file(kind: &str) -> Export {
+        let mut x = Export::new();
+        let d = x.meta.mkdir(x.parent, "d", 0o755, 1000, 1000).unwrap().ino;
+        let ino = x.meta.create(d, "f", 0o640, 1000, 1001).unwrap().ino;
+        write(&x.meta, ino, EXPORT);
+        x.op = match kind {
+            "setattr" => MutateOp::Setattr {
+                ino,
+                mode: Some(0o600),
+                uid: None,
+                gid: None,
+                size: None,
+                atime_ns: None,
+                mtime_ns: None,
+            },
+            _ => MutateOp::SetManifest {
+                ino,
+                base_manifest: None,
+                manifest: EXPORT.to_vec(),
+                size: EXPORT.len() as u64,
+                mtime_ns: None,
+                ctime_ns: None,
+            },
+        };
+        x
+    }
+
+    /// The one copy of [`local_file`]'s entry is complete: under the view
+    /// root, its owner's, holding the content, and there is no other.
+    fn assert_exported_once(x: &Export, what: &str) {
+        let name = conflict_dentry_name("d%2Ff", 2, 7, x.rid.seq);
+        assert_eq!(x.copies(), vec![(name.clone(), some(EXPORT))], "{what}");
+        let ino = x.meta.lookup(x.dir(), &name).unwrap().unwrap().ino;
+        let a = x.meta.getattr(ino).unwrap().unwrap();
+        assert_eq!((a.uid, a.gid, a.size), (1000, 1001, 17), "{what}");
+        let d = x.meta.lookup(x.parent, "d").unwrap().unwrap().ino;
+        for elsewhere in [ROOT_INO, d] {
+            assert!(
+                x.meta.lookup(elsewhere, CONFLICT_DIR).unwrap().is_none(),
+                "{what}"
+            );
+        }
+    }
+
+    async fn run_locked(x: &Export) -> anyhow::Result<bool> {
+        let refusal = Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        let core = x.core(At::Content);
+        let roots = [ROOT_INO, x.parent];
+        materialize_remote(
+            &x.meta, &core, &x.forward, 2, x.rid, &x.op, &refusal, &roots,
+        )
+        .await
+    }
+
+    /// Whichever read fails, an export says done only with the whole copy,
+    /// and otherwise the next attempt makes it.
+    #[tokio::test]
+    async fn a_failed_read_never_completes_an_export() {
+        for kind in ["setattr", "set_manifest"] {
+            for read in ["lookup", "getattr", "manifest", "parent_of", "path_of"] {
+                let mut fired = 0;
+                for skip in 0..12 {
+                    let x = local_file(kind);
+                    constellation_meta::fail_reads_on_this_thread_for_tests(read, skip, 1);
+                    let first = run_locked(&x).await;
+                    let unfired = constellation_meta::armed_read_faults_for_tests(read) > 0;
+                    constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, 0);
+                    if unfired {
+                        break;
+                    }
+                    fired += 1;
+                    let what = format!("{kind} {read:?} {skip}");
+                    if !matches!(first, Ok(true)) {
+                        assert!(run_locked(&x).await.unwrap(), "{what}");
+                    }
+                    assert_exported_once(&x, &what);
+                }
+                assert!(fired > 0, "{kind} {read:?} never read");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_export_is_counted() {
+        let x = local_file("setattr");
+        constellation_meta::fail_reads_on_this_thread_for_tests("manifest", 0, 1);
+        assert!(run_locked(&x).await.is_err());
+        assert_eq!(x.forward.copy_errors.load(Ordering::Relaxed), 1);
+        assert!(run_locked(&x).await.unwrap());
+        assert_eq!(x.forward.copy_errors.load(Ordering::Relaxed), 1);
     }
 }

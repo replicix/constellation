@@ -85,6 +85,7 @@ impl Meta {
     }
 
     pub fn parent_of(&self, ino: Ino) -> Result<Option<Ino>, MetaError> {
+        super::read_faults::check("parent_of")?;
         let r = self.db.read_tx();
         self.parent_of_at(&r, ino)
     }
@@ -146,6 +147,7 @@ impl Meta {
     /// stops (returning a partial path) on a broken parent chain,
     /// matching the old engine.
     pub fn path_of(&self, ino: Ino) -> Result<String, MetaError> {
+        super::read_faults::check("path_of")?;
         if ino == ROOT_INO {
             return Ok("/".to_string());
         }
