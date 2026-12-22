@@ -946,7 +946,7 @@ mod tests {
                         At::Content | At::ReplyLost | At::UserFirst => {
                             match execute_mutate(&holder, &op, Some(rid)) {
                                 Ok(records) => {
-                                    if !Arc::ptr_eq(&holder, &meta) {
+                                    if now != At::ReplyLost && !Arc::ptr_eq(&holder, &meta) {
                                         meta.apply_records(&records).unwrap();
                                     }
                                     MutateOutcome::Accepted { epoch: 1, records }
@@ -985,6 +985,14 @@ mod tests {
             .await
         }
 
+        /// Another node's replica, with everything journaled here applied.
+        fn successor(&self) -> Arc<Meta> {
+            let successor = Arc::new(Meta::open_in_memory().unwrap());
+            successor.set_node_prefix(3).unwrap();
+            successor.apply_records(&records(&self.meta)).unwrap();
+            successor
+        }
+
         fn rows(&self) -> usize {
             self.meta.peek_journal_after(0).unwrap().len()
         }
@@ -1012,6 +1020,11 @@ mod tests {
             let ino = self.meta.lookup(self.dir(), &name).unwrap();
             (name, ino.expect("first copy").ino)
         }
+    }
+
+    fn records(meta: &Meta) -> Vec<constellation_meta::LogRecord> {
+        let rows = meta.peek_journal_after(0).unwrap();
+        rows.into_iter().map(|(_, r)| r).collect()
     }
 
     fn write(meta: &Meta, ino: Ino, manifest: &[u8]) {
@@ -1181,13 +1194,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_lost_after_the_step_is_found_done() {
+        // Seen in this replica: done at once, and a later attempt sends
+        // nothing.
         let x = Export::new();
-        assert!(!x.run(At::ReplyLost, 7).await);
+        assert!(x.run(At::ReplyLost, 7).await);
         let (name, _) = x.first();
         let rows = x.rows();
         assert!(x.run(At::Content, 8).await);
         assert_eq!(x.rows(), rows);
         assert_eq!(x.copies(), vec![(name, some(EXPORT))]);
+        // Not seen (the holder is elsewhere and this replica lags): sent
+        // again, and the holder takes what it already has.
+        let mut x = Export::new();
+        x.holder = x.successor();
+        assert!(!x.run(At::ReplyLost, 7).await);
+        assert!(x.run(At::Content, 8).await);
+        assert_eq!(x.copies().len(), 1);
+        assert_eq!(x.holder.readdir(x.dir()).unwrap().len(), 1);
     }
 
     /// Only `Accepted`, or the export seen there, ends the content step.
@@ -1263,11 +1286,9 @@ mod tests {
         x.meta.set_holder_epoch(2);
         assert!(!x.run(At::Crash, 7).await);
         // Everything up to the empty copy ships; the successor applies it.
-        let successor = Arc::new(Meta::open_in_memory().unwrap());
-        successor.set_node_prefix(3).unwrap();
+        let successor = x.successor();
         for (_, batch) in x.meta.take_journal_grouped(10_000).unwrap() {
-            let (seqs, records): (Vec<u64>, Vec<_>) = batch.into_iter().unzip();
-            successor.apply_records(&records).unwrap();
+            let seqs: Vec<u64> = batch.iter().map(|(seq, _)| *seq).collect();
             x.meta.ack_journal_rows_at(&seqs, 1).unwrap();
         }
         assert!(x.run(At::Content, 7).await);
@@ -1291,13 +1312,7 @@ mod tests {
 
         successor.set_holder_epoch(3);
         write(&successor, ino, USER);
-        let user: Vec<_> = successor
-            .peek_journal_after(0)
-            .unwrap()
-            .into_iter()
-            .map(|(_, r)| r)
-            .collect();
-        x.meta.apply_records(&user).unwrap();
+        x.meta.apply_records(&records(&successor)).unwrap();
         let refused = execute_mutate(&successor, &lost.op, Some(lost.rid)).unwrap_err();
         assert!(matches!(
             constellation_authority::refused_outcome(&refused),
