@@ -1162,6 +1162,15 @@ Visible as `status.fsync` (`waiting`, `longest_wait_ms`, `retries`,
 on `/metrics`; a wait past 10 s logs "fsync: S3 unreachable, still trying"
 once per inode, and "done waiting" when it ends.
 
+### What to alert on
+
+Alert on `constellation_staging_damaged_files_total > 0` (`/metrics`): the
+node's local disk lost bytes of a file staged for upload, so the disk is
+probably failing. Nothing damaged was uploaded, but writes that had not reached
+S3 are lost, and their `fsync` or close answered `EIO`. `constellation status`
+names the latest files (`cache.staging_damaged_latest`). The number counts from
+the daemon's start, so a restart clears the alert, not the cause.
+
 ### When to use `--write-mode back`
 
 For bulk imports of many small files — `tar x`, `rsync`, `cp -r`,

@@ -728,6 +728,67 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.cache.memory_evictions
     );
     gauge!(
+        "constellation_staging_damaged_files_total",
+        "Files with staged bytes the local disk lost since the daemon started (alert on any).",
+        status.cache.staging_damaged_files
+    );
+    gauge!(
+        "constellation_writeback_dirty_bytes",
+        "Bytes of chunks not uploaded yet.",
+        status.writeback.dirty_bytes
+    );
+    gauge!(
+        "constellation_writeback_pending_uploads",
+        "Chunks waiting for their upload.",
+        status.writeback.pending_uploads
+    );
+    gauge!(
+        "constellation_forwarded_ok_total",
+        "Mutations forwarded to the lease holder that succeeded.",
+        status.forwarded_ok
+    );
+    gauge!(
+        "constellation_forwarded_err_total",
+        "Mutations forwarded to the lease holder that failed.",
+        status.forwarded_err
+    );
+    gauge!(
+        "constellation_s3_get_total",
+        "S3 GET requests.",
+        status.s3.get
+    );
+    gauge!(
+        "constellation_s3_put_total",
+        "S3 PUT requests.",
+        status.s3.put
+    );
+    gauge!(
+        "constellation_s3_list_total",
+        "S3 LIST requests.",
+        status.s3.list
+    );
+    gauge!(
+        "constellation_s3_delete_total",
+        "S3 DELETE requests.",
+        status.s3.delete
+    );
+    gauge!(
+        "constellation_fuse_requests_in_flight",
+        "FUSE requests being handled now.",
+        status.fuse_requests.in_flight
+    );
+    gauge!(
+        "constellation_fuse_requests_stalled",
+        "FUSE requests in flight past the stall threshold.",
+        status.fuse_requests.stalled
+    );
+    gauge!(
+        "constellation_fuse_requests_stalled_total",
+        "FUSE requests ever reported as stalled.",
+        status.fuse_requests.stalled_total
+    );
+    gauge!("constellation_views", "Mounted views.", status.mounts.len());
+    gauge!(
         "constellation_coop_peer_hits_total",
         "Cooperative cache peer hits.",
         status.coop.peer_hits

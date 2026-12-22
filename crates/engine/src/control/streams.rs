@@ -163,7 +163,9 @@ fn wanted(topics: &[String], topic: &str) -> bool {
         })
 }
 
-/// The gauges and counters of a status report, by the `/metrics` names.
+/// The gauges and counters of a status report, by the `/metrics` names: the
+/// numbers of `node.status` meant for monitoring. Each must be on the page too
+/// (`every_sampled_number_is_on_the_metrics_page`).
 pub(crate) fn sample_of(status: &StatusReport) -> StatsSample {
     let mut counters = BTreeMap::new();
     let mut gauges = BTreeMap::new();
@@ -416,4 +418,75 @@ pub(super) fn register_browse_read(r: &mut Router, svc: &Arc<EngineControl>) {
             }))
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use constellation_control::web::render_metrics;
+
+    /// Sampled numbers `/metrics` does not have under the same name, and why.
+    const NOT_ON_THE_PAGE: &[(&str, &str)] = &[(
+        "constellation_vfs_ops_refused_total",
+        "the page has it as constellation_vfs_ops_total's series with an outcome other than ok",
+    )];
+
+    /// Different numbers in fields that are easily mixed up, so that a metric
+    /// that shows another field's number is seen.
+    fn status_with_distinct_numbers() -> StatusReport {
+        let mut status = StatusReport::default();
+        let mut next = 100;
+        let mut number = || {
+            next += 1;
+            next
+        };
+        status.cache.staging_damaged_files = number();
+        status.writeback.dirty_bytes = number();
+        status.writeback.pending_uploads = number();
+        status.forwarded_ok = number();
+        status.forwarded_err = number();
+        status.s3.get = number();
+        status.s3.put = number();
+        status.s3.list = number();
+        status.s3.delete = number();
+        status.fuse_requests.in_flight = number();
+        status.fuse_requests.stalled = number();
+        status.fuse_requests.stalled_total = number();
+        status
+    }
+
+    /// A number added to the stream but not to the page is one no alert can
+    /// use. Labelled metrics are compared by name only.
+    #[test]
+    fn every_sampled_number_is_on_the_metrics_page() {
+        let status = status_with_distinct_numbers();
+        let page = render_metrics(&status, None);
+        let sample = sample_of(&status);
+        let numbers = sample
+            .counters
+            .iter()
+            .map(|(name, v)| (name, *v as f64))
+            .chain(sample.gauges.iter().map(|(name, v)| (name, *v)));
+        let mut wrong = Vec::new();
+        for (name, sampled) in numbers {
+            let on_page = page.contains(&format!("# TYPE {name} "));
+            let excepted = NOT_ON_THE_PAGE.iter().any(|(n, _)| n == name);
+            if on_page == excepted {
+                wrong.push(format!(
+                    "{name}: on the page {on_page}, excepted {excepted}"
+                ));
+            }
+            let shown = page
+                .lines()
+                .find_map(|l| l.strip_prefix(name.as_str())?.strip_prefix(' '));
+            if let Some(shown) = shown {
+                if shown.parse::<f64>().unwrap() != sampled {
+                    wrong.push(format!(
+                        "{name}: the page has {shown}, the sample {sampled}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
