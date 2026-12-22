@@ -172,6 +172,8 @@ mod qos_tests;
 #[cfg(test)]
 mod quota_tests;
 #[cfg(test)]
+mod size_tests;
+#[cfg(test)]
 mod staging_code_tests;
 #[cfg(test)]
 mod strict_sites_tests;

@@ -2880,3 +2880,28 @@ fn a_file_is_not_gone_because_its_record_cannot_be_read() {
     assert!(c.view.unlinked(ino + 1), "never was there");
     c.close(ino, o.fh).unwrap();
 }
+
+/// A plain allocation of a file that another mount's `truncate` made longer
+/// than its manifest does not cut it to the end of the allocation.
+#[test]
+fn an_allocation_inside_a_file_grown_by_a_truncate_never_shrinks_it() {
+    let c = client();
+    let cs = c.view.chunk_size as u64;
+    let ino = c.put(ROOT_INO, "f", &vec![7u8; cs as usize]);
+    // What replaying another node's `truncate` does: the row alone grows.
+    c._meta
+        .setattr(ino, None, None, None, Some(8 * cs), None, None)
+        .unwrap();
+    assert_eq!(c.getattr(ino).unwrap().size, 8 * cs);
+    let o = c.open(ino, OpenFlags::WRITE).unwrap();
+    Blocking::run(|r| {
+        let cx = c.cx(OpKind::Fallocate);
+        c.view
+            .fallocate(&cx, ino, o.fh, 0, 2 * cs, FallocateMode::empty(), r)
+    })
+    .unwrap();
+    let pending = c.getattr(ino).unwrap().size;
+    c.close(ino, o.fh).unwrap();
+    let committed = c.getattr(ino).unwrap().size;
+    assert_eq!((pending / cs, committed / cs), (8, 8), "chunks");
+}

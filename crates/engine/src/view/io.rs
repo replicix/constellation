@@ -805,12 +805,11 @@ impl View {
         // lock is re-entrant on this thread).
         let _op = self.inode_ops.lock(ino);
         let manifest = self.load_manifest(ino)?;
-        let old_size = self
-            .writes
-            .lock(ino)
-            .get(&ino)
-            .map(|state| state.file_len)
-            .unwrap_or(manifest.file_len);
+        let session = self.writes.lock(ino).get(&ino).map(|state| state.file_len);
+        let old_size = match session {
+            Some(len) => len,
+            None => self.committed_size(ino, &manifest)?,
+        };
         let new_size = if keep_size {
             old_size
         } else {
@@ -900,6 +899,13 @@ impl View {
             )?;
         }
         stamp()
+    }
+
+    /// The size of `ino` with no write session: the inode's. A `truncate`
+    /// that made the file longer leaves its manifest's length as it was.
+    fn committed_size(&self, ino: Ino, manifest: &Manifest) -> Result<u64, Code> {
+        let attr = self.meta.getattr(ino).map_err(|e| e.code())?;
+        Ok(attr.map_or(manifest.file_len, |a| a.size))
     }
 
     pub(super) fn seek_sparse(

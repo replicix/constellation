@@ -1286,6 +1286,7 @@ dependencies = [
  "criterion",
  "fjall",
  "futures",
+ "libc",
  "memchr",
  "object_store",
  "postcard",
