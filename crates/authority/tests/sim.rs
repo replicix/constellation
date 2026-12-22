@@ -28477,7 +28477,14 @@ fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     let (mut failed, mut asks) = (Vec::new(), 0);
     // (Seed 38 gave way to 71 under ADR-90, as avail2's pin: a settle probed
     // beside the lease path, by the finder, of seeds 0..399.)
-    for seed in [2, 212, 19, 25, 71] {
+    // (A drained inbox batch is kept until its rows are in the log: seed 19's
+    // takeover gate reads two more batches, and the one op that settled on the
+    // lease path is answered 1 ms before its deadline, so nothing settles
+    // there. 1973 takes its place: 30 probes before and after that change, and
+    // of 0 to 1,999 it is the seed that probes here and tells the I4 violation
+    // again, `Root(2)` reachable for 1.4 s, with the tick and the second
+    // deadline's ask taken out.)
+    for seed in [2, 212, 1973, 25, 71] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")
@@ -28830,6 +28837,12 @@ fn i4_a_root_run_too_short_to_commit_is_none_in_time_not_a_violation() {
 /// judgement (a root run of about 1.1 s at lr is under one slow commit), so
 /// "main's judgement" is `None` now; the fence is still asked, as the dropped
 /// run was a sequencer before, and finds the lease path: the violation stays.)
+/// (A drained inbox batch is kept until its rows are in the log. Seed 634's
+/// next takeover reads six kept batches again, its gate opens 28 ms later and
+/// a settle that was held on the other schedule is answered: its run passes.
+/// The schedule moved; the fault this control needs is not gone. Of seeds
+/// 0..1,999 the finder gives 234, 506, 1040, 1345, 1587 and 1784; the pin runs
+/// 1040, whose span is the same before and after that change.)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -28837,10 +28850,10 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    let e = run_seed(634, config).expect_err("seed 634 still tells a violation");
+    let e = run_seed(1040, config).expect_err("seed 1040 still tells a violation");
     assert!(
         e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [33590, 34691]")
+            && e.contains("LeasePath during [27676, 28757]")
             && e.contains("(1 I4 "),
         "{e}"
     );
@@ -28852,9 +28865,10 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
 
 /// Re-pin helper for `oradoubt_the_fence_hides_no_other_reachable_span`: lists
 /// the seeds of `flex-tight-late-applied+unsettled` at lr whose run tells one
-/// `LeasePath` violation after main's judgement had found a root reachable
-/// (the root the in-doubt fence took out). `AUTHORITY_SIM_START` /
-/// `AUTHORITY_SIM_SEEDS` as for `long_random`; `AUTHORITY_SIM_THREADS` threads.
+/// `LeasePath` violation where main's judgement had found none (only the
+/// in-doubt fence's re-judgement tells it: what the control asserts).
+/// `AUTHORITY_SIM_START` / `AUTHORITY_SIM_SEEDS` as for `long_random`;
+/// `AUTHORITY_SIM_THREADS` threads.
 #[test]
 #[ignore]
 fn find_fenced_root_lease_path_seeds() {
@@ -28882,7 +28896,7 @@ fn find_fenced_root_lease_path_seeds() {
                 };
                 if e.contains("although a sequencer was reachable")
                     && e.contains("LeasePath during")
-                    && e.contains("main's judgement: Some(Root(")
+                    && e.contains("main's judgement: None")
                     && e.contains("(1 I4 ")
                     && !e.contains(sim::reach::WHY_HOLDER_IN_DOUBT)
                 {
