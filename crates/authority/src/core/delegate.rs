@@ -498,6 +498,10 @@ pub(crate) struct GenState {
     /// Every attempt of the recall still registered in `dl.by_req` (an answer
     /// to any of them counts; `recall_req` is the newest).
     pub recall_tries: Vec<OpId>,
+    /// Every release request this process sent for the generation while it
+    /// was the root of this tenure: a note that names one
+    /// (`ReleaseNote::asked`) was made for it.
+    pub release_asks: BTreeSet<OpId>,
     /// When the recall started (the stall `deleg_recall_ms_*` measures).
     pub recall_started: Option<WaitMs>,
     /// Why the root recalled the stream (`None`: it did not; the holder's
@@ -875,6 +879,13 @@ impl PendingRelease {
         note.end_at = match (note.end_at, new.end_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        };
+        // The request the grants were taken for. Taken for different ones, or
+        // some for none, the note names none.
+        note.asked = match (note.locks.grants.is_empty(), new.locks.grants.is_empty()) {
+            (_, true) => note.asked,
+            (true, false) => new.asked,
+            (false, false) => note.asked.filter(|a| new.asked == Some(*a)),
         };
         // Each grant once, as the later release handed it back: a grant in
         // both was handed back, granted to the stream again and handed back
@@ -2650,7 +2661,14 @@ impl Core {
         // floor. The refused batch never installed them, and no batch
         // carries the note again (its rows left the journal): skipped, the
         // end and the carry would be lost.
-        self.lock_install_returned(now, now.wait, gen, note.locks.clone(), &note.dirs, replica);
+        self.lock_install_returned(
+            now,
+            now.wait,
+            gen,
+            (note.locks.clone(), note.asked_alone()),
+            &note.dirs,
+            replica,
+        );
         if let Some(g) = self.dl.gens.get_mut(&gen) {
             g.cursor = replica.stream_fills_past(gen, row);
         }
@@ -4440,6 +4458,7 @@ impl Core {
                         expiry: None,
                         recall_req: None,
                         recall_tries: Vec::new(),
+                        release_asks: BTreeSet::new(),
                         recall_started: None,
                         recall_cause: None,
                         release_resends: 0,
@@ -4894,7 +4913,7 @@ impl Core {
             dropped = rest;
             if !kept.is_empty() {
                 let kept = kept.iter().map(|g| g.to_wire(now)).collect();
-                self.lock_install_leaving(now, now.wait, gen, kept, replica);
+                self.lock_install_leaving(now, now.wait, gen, (kept, None), replica);
             }
         }
         if !dropped.is_empty() {
@@ -11658,7 +11677,7 @@ impl Core {
         &mut self,
         now: Now,
         from: NodeId,
-        _req: OpId,
+        req: OpId,
         gen: u64,
         dirs: Vec<Ino>,
         why: ReleaseWhy,
@@ -11698,17 +11717,17 @@ impl Core {
         } else {
             dirs
         };
-        self.release_subtrees(now, from, gen, dirs, replica, out);
+        self.release_subtrees(now, (from, Some(req)), gen, dirs, replica, out);
     }
 
     /// The release itself (see [`Self::on_release_request`]): `from` is the
-    /// root the note goes to. Also the holder's own, once it has drained
-    /// ([`Self::sticky_release_progress`]).
+    /// root the note goes to, `req` its request. Also the holder's own, once
+    /// it has drained ([`Self::sticky_release_progress`]): no request.
     #[allow(clippy::too_many_arguments)]
     fn release_subtrees(
         &mut self,
         now: Now,
-        from: NodeId,
+        (from, req): (NodeId, Option<OpId>),
         gen: u64,
         dirs: Vec<Ino>,
         replica: &dyn Replica,
@@ -11791,6 +11810,8 @@ impl Core {
                 no_stream: seal && !runs,
                 // (No state: what was granted under the stream went with it.)
                 locks_unknown: seal,
+                // (It names no lock grant.)
+                asked: None,
             };
             self.send_release_cut(gen, from, note, out);
             if rows {
@@ -12099,6 +12120,9 @@ impl Core {
             seal,
             no_stream: false,
             locks_unknown: false,
+            // (The grants left this node's table for this request, above:
+            // until then nobody else could grant there.)
+            asked: req.map(|r| (from, r.0)),
         };
         let parked = {
             let d = self.dl.mine.get_mut(&gen).expect("present");
@@ -12611,6 +12635,9 @@ impl Core {
                 seal,
                 no_stream: false,
                 locks_unknown: false,
+                // (Taken now, for no request: with grants in both notes, the
+                // two together name none.)
+                asked: None,
             };
             let base = PendingRelease {
                 note,
@@ -14008,6 +14035,7 @@ impl Core {
         let gs = self.dl.gens.get_mut(&gen).expect("present");
         gs.recall_req = Some(req);
         gs.recall_tries.push(req);
+        gs.release_asks.insert(req);
         gs.recall_started.get_or_insert(now.wait);
         gs.recall_backoff_ms = back_off;
         gs.recall_resend = Some(timer);
@@ -14316,6 +14344,7 @@ impl Core {
             let g = self.dl.gens.get_mut(&gen).expect("present");
             g.recall_req = Some(req);
             g.recall_tries.push(req);
+            g.release_asks.insert(req);
             if g.recall == RecallPhase::None && !dirs.is_empty() {
                 g.release_resends += 1;
                 self.stats.deleg_release_partial_resent += 1;
@@ -16795,7 +16824,14 @@ impl Core {
         let mut cut_seen = false;
         if let Some(note) = &released {
             let dirs: Vec<Ino> = note.dirs.clone();
-            self.lock_install_returned(now, received, gen, note.locks.clone(), &dirs, replica);
+            self.lock_install_returned(
+                now,
+                received,
+                gen,
+                (note.locks.clone(), note.asked_alone()),
+                &dirs,
+                replica,
+            );
             // (A note that comes with release rows is judged at them, below.
             // But a row the log brought here first is appended by no batch.)
             if note.locks_unknown && note.end_at.is_some() {
@@ -16949,7 +16985,7 @@ impl Core {
         // Grants on inodes the batch takes out of the subtree: this
         // table's from the step its rows are applied in.
         if !leaving.is_empty() && cursor >= batch_last {
-            self.lock_install_leaving(now, received, gen, leaving, replica);
+            self.lock_install_leaving(now, received, gen, (leaving, None), replica);
         }
         if !leaving_barriers.is_empty() && cursor >= batch_last {
             self.lock_install_leaving_barriers(leaving_barriers, replica);
@@ -17467,6 +17503,7 @@ impl Core {
                 expiry: None,
                 recall_req: None,
                 recall_tries: Vec::new(),
+                release_asks: BTreeSet::new(),
                 recall_started: None,
                 recall_cause: None,
                 release_resends: 0,
@@ -19270,7 +19307,7 @@ impl Core {
             }
             self.stats.deleg_sticky_release_undrained += 1;
         }
-        self.release_subtrees(now, root, gen, still, replica, out);
+        self.release_subtrees(now, (root, None), gen, still, replica, out);
         if let Some(d) = self.dl.mine.get(&gen) {
             if dirs.iter().all(|x| !d.dirs.contains(x)) {
                 self.stats.deleg_sticky_releases += 1;

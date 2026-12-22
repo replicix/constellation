@@ -826,6 +826,7 @@ fn release_answer(
         seal: false,
         no_stream: false,
         locks_unknown: false,
+        asked: None,
     };
     deliver_stream(h, node, gen, vec![row], Some(note))
 }
@@ -847,6 +848,7 @@ fn release_note_only(
         seal: false,
         no_stream: false,
         locks_unknown: false,
+        asked: None,
     };
     deliver_stream(h, node, gen, Vec::new(), Some(note))
 }
@@ -41808,6 +41810,7 @@ mod locks {
                     seal: false,
                     no_stream: false,
                     locks_unknown,
+                    asked: None,
                 }),
                 stamp: None,
             },
@@ -42861,6 +42864,21 @@ mod locks {
         had: Had,
         before: impl FnOnce(&mut Harness, u64, GrantId),
     ) -> (LockRenewResult, bool) {
+        asked_note_then_renew(inherited, way, had, false, |h, gen, id| {
+            before(h, gen, id);
+            None
+        })
+    }
+
+    /// [`release_note_then_renew`] where the step before the note says which
+    /// request the note was made for (`ReleaseNote::asked`).
+    fn asked_note_then_renew(
+        inherited: bool,
+        way: NoteWay,
+        had: Had,
+        locks_unknown: bool,
+        before: impl FnOnce(&mut Harness, u64, GrantId) -> Option<(u64, u64)>,
+    ) -> (LockRenewResult, bool) {
         let mut h = Harness::new(1);
         h.core.cfg.delegation = true;
         h.core.cfg.p2p = true;
@@ -42982,7 +43000,7 @@ mod locks {
             settled: true,
             lapsed: false,
         };
-        before(&mut h, gen, id);
+        let asked = before(&mut h, gen, id);
         let (grants, leaving) = match way {
             NoteWay::Leaving => (Vec::new(), vec![wire]),
             _ => (vec![wire], Vec::new()),
@@ -42998,6 +43016,8 @@ mod locks {
             leaving: false,
             seal: false,
             no_stream: false,
+            locks_unknown,
+            asked,
         });
         // `Ahead`: the batch carries the row with its note.
         let txs = if way == NoteWay::Ahead {
@@ -43018,7 +43038,11 @@ mod locks {
                 stamp: None,
             },
         });
-        let installed = h.meta.locks().get(id).is_some();
+        let record = h.meta.locks().get(id);
+        if locks_unknown {
+            assert!(record.is_some_and(|g| !g.settled), "{way:?}: {record:?}");
+        }
+        let installed = record.is_some();
         (renew_from(&mut h, 3, 30, f, id, true), installed)
     }
 
@@ -43036,6 +43060,151 @@ mod locks {
                 assert!(installed, "{way:?} {had:?}: the grant was not installed");
                 assert_eq!(r, LockRenewResult::Lost, "{way:?} {had:?}");
             }
+        }
+    }
+
+    /// A root that took its own generation up again (it restarted inside its
+    /// lease, or re-adopted it) vouches for a note made for its own request:
+    /// the grants were in the holder's table until then. Not for one made for
+    /// another request or none, which may have been with another root since.
+    /// In a later epoch likewise.
+    #[test]
+    fn a_root_vouches_for_a_note_made_for_its_own_request() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Case {
+            Own,
+            OtherRequest,
+            OtherRoot,
+            NoRequest,
+            LaterEpoch,
+            // Its own, but the note was with another root meanwhile.
+            AnotherSince,
+        }
+        use Case::*;
+        for way in [NoteWay::Ahead, NoteWay::Behind] {
+            for case in [
+                Own,
+                OtherRequest,
+                OtherRoot,
+                NoRequest,
+                LaterEpoch,
+                AnotherSince,
+            ] {
+                let (r, installed) = asked_note_then_renew(
+                    false,
+                    way,
+                    Had::Nothing,
+                    case == AnotherSince,
+                    |h, gen, _| {
+                        let now = h.clk();
+                        let mut out = Vec::new();
+                        let epoch = if case == LaterEpoch { 3 } else { 1 };
+                        h.core.deposed(now, 2, 2, 1, &h.meta, &mut out);
+                        h.core.lease.clear_lost();
+                        h.hold(epoch, None);
+                        h.core.delegation_sync(now, &h.meta, &mut out);
+                        assert!(h.core.dl.gens[&gen].inherited);
+                        let mut out = Vec::new();
+                        h.core.start_recall(now, gen, &mut out);
+                        let req = sends(&out)
+                            .into_iter()
+                            .find_map(|(to, m)| match m {
+                                PeerMsg::ReleaseRequest { req, .. } if to == 3 => Some(req.0),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| panic!("{case:?}: not asked: {out:?}"));
+                        match case {
+                            OtherRequest => Some((1, req - 1)),
+                            OtherRoot => Some((2, req)),
+                            NoRequest => None,
+                            _ => Some((1, req)),
+                        }
+                    },
+                );
+                assert!(installed, "{way:?} {case:?}");
+                assert_eq!(
+                    matches!(r, LockRenewResult::Ok { .. }),
+                    matches!(case, Own | LaterEpoch),
+                    "{way:?} {case:?}: {r:?}"
+                );
+            }
+        }
+    }
+
+    /// A generation that has ended vouches for nothing: what its holder still
+    /// hands back may have been outwaited and granted to others since.
+    #[test]
+    fn an_ended_generation_vouches_for_no_note() {
+        let (mut r, _, f, recall) = recalling_root(5_000);
+        for ended in [false, true] {
+            let g = r.core.dl.gens.get_mut(&7).expect("live");
+            g.inherited = true;
+            g.ended = ended;
+            let mut grants = handed(9, f, 4_000).grants;
+            assert!(grants[0].settled);
+            r.core
+                .lock_unsettle_inherited_note(7, Some((1, recall.0)), &mut grants, &r.meta);
+            assert_eq!(grants[0].settled, !ended, "ended {ended}");
+        }
+    }
+
+    /// A holder's note names the request its grants left the table for, and
+    /// keeps it: a repeated request hands the same copy back.
+    #[test]
+    fn a_release_note_names_the_request_it_was_made_for() {
+        let (mut d, dir, f, _) = carry_delegate(5_000);
+        delegation_left(&mut d, 60_000);
+        let g = unused_grant(&mut d, f);
+        for req in [5, 6] {
+            let out = d.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::ReleaseRequest {
+                    why: ReleaseWhy::Recall,
+                    req: OpId(req),
+                    gen: 7,
+                    dirs: vec![dir],
+                },
+            });
+            d.advance(1_000);
+            let mut note = release_note_to(&out, 1);
+            if note.is_none() {
+                note = d.core.dl.mine[&7].release.as_ref().map(|r| r.note.clone());
+            }
+            let note = note.unwrap_or_else(|| panic!("no note: {out:?}"));
+            assert_eq!(note.locks.grants[0].id, g);
+            assert_eq!(note.asked, Some((1, 5)), "after request {req}");
+        }
+    }
+
+    /// One note for two releases names a request only if every grant in it
+    /// was taken for that one.
+    #[test]
+    fn a_merged_release_note_names_one_request_or_none() {
+        let part = |seq: Option<u64>, asked| super::super::delegate::PendingRelease {
+            note: constellation_meta::locks::ReleaseNote {
+                locks: seq.map(|s| handed(s, s, 100)).unwrap_or_default(),
+                asked,
+                ..Default::default()
+            },
+            row: Some(1),
+            first_row: Some(1),
+            held: false,
+            holds: 0,
+            left_at: WaitMs(0),
+            to: 1,
+            ends: false,
+        };
+        let (a, b) = (Some((1, 5)), Some((1, 6)));
+        for (old, new, want) in [
+            (part(Some(1), a), part(Some(2), a), a),
+            (part(Some(1), a), part(Some(2), b), None),
+            (part(Some(1), a), part(Some(2), None), None),
+            (part(Some(1), None), part(Some(2), b), None),
+            (part(Some(1), a), part(None, b), a),
+            (part(None, a), part(Some(2), b), b),
+        ] {
+            let why = format!("{:?} then {:?}", old.note.asked, new.note.asked);
+            assert_eq!(old.merge(new, WaitMs(0)).note.asked, want, "{why}");
         }
     }
 
@@ -43092,7 +43261,8 @@ mod locks {
         let now = h.clk();
         // (Of this tenure's epoch, and no state for it.)
         let gen = (1 << constellation_meta::delegation::GEN_EPOCH_SHIFT) | 9;
-        h.core.lock_install_leaving(now, gen, vec![wire], &h.meta);
+        h.core
+            .lock_install_leaving(now, now.wait, gen, (vec![wire], None), &h.meta);
         assert!(h.meta.locks().get(id).is_some(), "not installed");
         assert_eq!(
             renew_from(&mut h, 3, 30, ino, id, true),
@@ -47211,6 +47381,7 @@ mod s3_no_loops {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            asked: None,
         };
         deliver_stream(&mut h, 3, gen, Vec::new(), Some(note));
         h.archive_lands();
@@ -47251,6 +47422,7 @@ mod s3_no_loops {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            asked: None,
         };
         deliver_stream(&mut h, 3, gen, Vec::new(), Some(note));
         h.archive_lands();
@@ -90493,6 +90665,7 @@ mod step9_one_stream_per_node {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            asked: None,
         };
         deliver_stream(&mut h, 3, gen, vec![row], Some(note));
         assert!(
@@ -90614,6 +90787,7 @@ mod step9_one_stream_per_node {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            asked: None,
         };
         // The release row alone: the delegate's earlier row is missing (a
         // batch lost), so nothing is appended.
@@ -93390,6 +93564,7 @@ mod step9_one_stream_per_node {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            asked: None,
         };
         deliver_stream(&mut r, 3, gen, Vec::new(), Some(note));
         let out = r.step(Event::Control {
@@ -94126,6 +94301,7 @@ mod step9_one_stream_per_node {
                 seal: false,
                 no_stream: false,
                 locks_unknown: false,
+                asked: None,
             },
             row: Some(4),
             first_row: Some(4),
@@ -103870,6 +104046,7 @@ mod step14_release_seal {
             seal,
             no_stream: false,
             locks_unknown: false,
+            asked: None,
         };
         deliver_stream(h, 3, 7, Vec::new(), Some(note))
     }
@@ -104176,6 +104353,7 @@ mod step14_release_seal {
             seal: true,
             no_stream: true,
             locks_unknown: false,
+            asked: None,
         };
         let out = deliver_stream(&mut h, 3, 7, Vec::new(), Some(note));
         let req = seal_reqs(&out, 4)[0];
@@ -112066,7 +112244,7 @@ mod root_own_sticky {
         let wire = g.to_wire(h.clk());
         let now = h.clk();
         h.core
-            .lock_install_leaving(now, now.wait, d.gen, vec![wire], &h.meta);
+            .lock_install_leaving(now, now.wait, d.gen, (vec![wire], None), &h.meta);
         // The root acknowledged it: the stream drops what left its subtree.
         h.core.dl.mine.get_mut(&d.gen).unwrap().leaving = Some((0, vec![f]));
         h.core.deleg_drop_left(d.gen, &h.meta);
@@ -112324,7 +112502,7 @@ mod root_own_sticky {
         h.meta.locks().forget(released.id);
         let now = h.clk();
         h.core
-            .lock_install_returned(now, now.wait, d.gen, back, &[d.dir], &h.meta);
+            .lock_install_returned(now, now.wait, d.gen, (back, None), &[d.dir], &h.meta);
         let (gen, end) = in_table(&h, &kept).expect("the record is gone");
         assert_eq!(gen, 0, "not the root's");
         assert!(end >= until, "the record was shortened");
@@ -112358,7 +112536,7 @@ mod root_own_sticky {
         let wire = g.to_wire(h.clk());
         let now = h.clk();
         h.core
-            .lock_install_leaving(now, now.wait, d.gen, vec![wire], &h.meta);
+            .lock_install_leaving(now, now.wait, d.gen, (vec![wire], None), &h.meta);
         h.core.dl.mine.get_mut(&d.gen).unwrap().leaving = Some((0, vec![f]));
         h.core.deleg_drop_left(d.gen, &h.meta);
         let kept = h
@@ -112382,7 +112560,7 @@ mod root_own_sticky {
         let wire = g.to_wire(h.clk());
         let now = h.clk();
         h.core
-            .lock_install_leaving(now, now.wait, d.gen, vec![wire], &h.meta);
+            .lock_install_leaving(now, now.wait, d.gen, (vec![wire], None), &h.meta);
         let kept = h.meta.locks().get(g.id).expect("the record stays");
         assert_eq!(kept.gen, 0, "not re-tagged");
         assert_eq!(kept.until, until, "the end was shortened");
@@ -113808,7 +113986,7 @@ mod root_own_sticky {
         let wire = h.meta.locks().get(id).unwrap().to_wire(h.clk());
         let now = h.clk();
         h.core
-            .lock_install_leaving(now, now.wait, gen, vec![wire], &h.meta);
+            .lock_install_leaving(now, now.wait, gen, (vec![wire], None), &h.meta);
         assert_eq!(h.meta.locks().get(id).map(|g| g.gen), Some(0));
         assert!(
             !h.core.lock_handed_ids(gen).contains(&id),
@@ -114224,6 +114402,7 @@ mod root_own_sticky {
             seal: true,
             no_stream: true,
             locks_unknown: false,
+            asked: None,
         };
         h.step(Event::Peer {
             from: 1,

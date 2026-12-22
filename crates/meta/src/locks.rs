@@ -654,6 +654,21 @@ pub struct ReleaseNote {
     /// release and may have granted there. The root installs `locks` and
     /// makes no new grant for as long as one may be honoured.
     pub locks_unknown: bool,
+    /// The root and its request (`ReleaseRequest`) for which every grant in
+    /// `locks` left the holder's table. A copy of the note keeps it, whichever
+    /// root it is sent to; `None`: for no request, or for several. That root
+    /// alone may take it for a proof that nobody granted against them since
+    /// (`Core::lock_unsettle_inherited_note`).
+    pub asked: Option<(u64, u64)>,
+}
+
+impl ReleaseNote {
+    /// [`Self::asked`], unless the note was on its way to another root since:
+    /// that one may have had the grants back and granted against them, so the
+    /// request proves nothing any more, not even to the root that sent it.
+    pub fn asked_alone(&self) -> Option<(u64, u64)> {
+        self.asked.filter(|_| !self.locks_unknown)
+    }
 }
 
 /// Stream entries a floor join still left out after the applied log's were
@@ -7509,17 +7524,18 @@ mod tests {
             leaving: bool,
             seal: bool,
             no_stream: bool,
+            locks_unknown: bool,
         }
         let old = postcard::to_allocvec(&Before::default()).unwrap();
         assert!(crate::from_bytes_exact::<Before>(&old).is_ok());
         assert!(crate::from_bytes_exact::<ReleaseNote>(&old).is_err());
-        for locks_unknown in [false, true] {
-            let new = postcard::to_allocvec(&ReleaseNote {
-                locks_unknown,
+        for asked in [None, Some((1, 7))] {
+            let note = ReleaseNote {
+                asked,
                 ..Default::default()
-            })
-            .unwrap();
-            assert!(crate::from_bytes_exact::<ReleaseNote>(&new).is_ok());
+            };
+            let new = postcard::to_allocvec(&note).unwrap();
+            assert_eq!(crate::from_bytes_exact::<ReleaseNote>(&new).unwrap(), note);
             assert!(crate::from_bytes_exact::<Before>(&new).is_err());
         }
     }

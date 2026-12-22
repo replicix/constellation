@@ -8104,11 +8104,11 @@ impl Core {
         now: Now,
         received: WaitMs,
         gen: u64,
-        leaving: Vec<GrantWire>,
+        // With the request the note that carried them was made for, if any.
+        (mut leaving, asked): (Vec<GrantWire>, Option<(u64, u64)>),
         replica: &dyn Replica,
     ) {
-        let mut leaving = leaving;
-        self.lock_unsettle_inherited_note(gen, &mut leaving, replica);
+        self.lock_unsettle_inherited_note(gen, asked, &mut leaving, replica);
         let until = self.restamp_from(received);
         let final_blocks = self.lock_final_blocks();
         let mut n = 0;
@@ -8644,25 +8644,36 @@ impl Core {
     }
 
     /// Root: the grants a release note or batch `leaving` list of generation
-    /// `gen` carries, as this tenure may keep them. Only the tenure that
-    /// granted the generation has seen everything since: the number carries
-    /// that lease epoch, and the state must not be one re-read from the table
-    /// (`GenState::inherited`). Any other (a predecessor's, one re-taken, one
-    /// this root does not know or has forgotten) may have been released to a
-    /// root that then outwaited a grant, granted its inode, saw that one
-    /// released, and died; the delegate re-sends the same copy, `settled` as
-    /// it was. Such a copy stays settled only where this table proves it
+    /// `gen` carries, as this tenure may keep them. A tenure that granted the
+    /// generation has seen everything since: the number carries its lease
+    /// epoch, and the state is not one re-read from the table
+    /// (`GenState::inherited`). Any other root may keep them `settled` if the
+    /// note was made for a request of this process (`asked`) and it has not
+    /// ended the generation: the grants were in the holder's table until then,
+    /// so no earlier root had them back, and the holder says `settled` only
+    /// while its window has held, within which no root can have granted
+    /// against them ([`Core::deleg_judge_locks`]). Else (a note made for a
+    /// predecessor or for no request) they may have been released to a root
+    /// that then outwaited a grant, granted its inode, saw that one released,
+    /// and died; the delegate re-sends the same copy, `settled` as it was.
+    /// Such a copy stays settled only where this table proves it
     /// ([`constellation_meta::locks::LockTables::vouches`]).
     pub(crate) fn lock_unsettle_inherited_note(
         &mut self,
         gen: u64,
+        asked: Option<(u64, u64)>,
         grants: &mut [GrantWire],
         replica: &dyn Replica,
     ) {
-        let granted_here = self.lease.held_epoch()
-            == Some(constellation_meta::delegation::gen_epoch(gen))
-            && self.dl.gens.get(&gen).is_some_and(|g| !g.inherited);
-        if granted_here {
+        let epoch = constellation_meta::delegation::gen_epoch(gen);
+        let me = self.cfg.node_id;
+        let trusted = self.dl.gens.get(&gen).is_some_and(|g| {
+            let granted_here = !g.inherited && self.lease.held_epoch() == Some(epoch);
+            let asked_here =
+                asked.is_some_and(|(n, r)| n == me && g.release_asks.contains(&OpId(r)));
+            granted_here || (asked_here && !g.ended)
+        });
+        if trusted {
             return;
         }
         for g in grants.iter_mut().filter(|g| g.settled) {
@@ -8682,7 +8693,8 @@ impl Core {
         now: Now,
         received: WaitMs,
         gen: u64,
-        back: constellation_meta::locks::LockHandback,
+        // With the request it was made for (`ReleaseNote::asked`).
+        (back, asked): (constellation_meta::locks::LockHandback, Option<(u64, u64)>),
         dirs: &[Ino],
         replica: &dyn Replica,
     ) {
@@ -8734,7 +8746,7 @@ impl Core {
             }
             return;
         }
-        self.lock_unsettle_inherited_note(gen, &mut grants, replica);
+        self.lock_unsettle_inherited_note(gen, asked, &mut grants, replica);
         // Each grant of the generation once, whichever try of the recall
         // brought it: a duplicate of the answer brings back nothing the
         // first did not (a record released or superseded since stays
@@ -8811,7 +8823,7 @@ impl Core {
             )
         });
         if !left.is_empty() {
-            self.lock_install_leaving(now, received, gen, left, replica);
+            self.lock_install_leaving(now, received, gen, (left, asked), replica);
         }
         if !grants.is_empty() {
             self.lock_install_moved_from(now, received, 0, grants, &carry, None, replica);

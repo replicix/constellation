@@ -849,10 +849,20 @@ under it, or a write made under it that may not be published yet — is
   body, a renewed lease) is installed unsettled as before and a late
   renewal of its records is refused. A final mirror that arrives after the
   takeover is ignored.
+  Only the records the old root alone could grant against keep their flag:
+  its own grants on inodes that were in no subtree. As the holder of a stream
+  it goes on granting there after its last mirror.
 - The grace in which owners reclaim starts when the successor's epoch marker
   lands. A renewal it gets between its claim and that marker is answered "ask
   again", as before its mirror is installed: that extends nothing, the grant's
   window ends by its holder's own clock.
+- A delegate that releases a subtree hands its grants back with their flags,
+  and sends the same note to the next root if the first is gone. A root keeps
+  the flags of a generation it granted itself, in the same lease, and of any
+  other if the note names a release request of its own process and was with no
+  other root since: until that request the grants were in the delegate's table,
+  which vouches for them only while its window has held. Otherwise the grants
+  are installed unsettled, unless the root's own table proves them.
 - Admitted, the grant is honoured again from the late renewal's send
   (`sent + ttl − margin`, the usual rule); the parked I/O runs. Refused, the
   owner is fenced as a lapse always did it, from the end of the grant's
