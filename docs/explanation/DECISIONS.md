@@ -10175,6 +10175,12 @@ any abandoned holder that returns.
   delivered after it counts as contact, so a grant to a node that is gone stays
   possible. It costs waiting only: the generation has no holder and executes
   nothing, and a second abandon ends it.
+- *A new root.* The mark is not in the ending root's memory alone: every node
+  that applies the log's `GroupAbandoned { gen }` beside the generation's end
+  keeps it, so the next root refuses the same grants until it has heard from N
+  itself. No row or field is added. A node that applied the rows before its last
+  restart, or started from a checkpoint past them, has no mark: as root it
+  grants to N as before, at the cost of the wait above.
 
 See: `crates/authority/src/core/delegate.rs` (`deleg_read_route`,
 `own_read_fresh`, `abandon_floor`), `crates/authority/src/core/readindex.rs`

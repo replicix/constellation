@@ -1375,6 +1375,7 @@ impl Core {
                 // sent to the root whose segment carried the cut.)
                 self.settles_cut_seen(now, &cut_nodes, &waiting_cut, alive, replica, out);
             }
+            self.note_abandoned_nodes(now, &seg.records);
             if seg.records.iter().any(|r| {
                 matches!(
                     r,
@@ -1400,6 +1401,25 @@ impl Core {
         // a sequence it knows.
         self.stream_passed(now, seq, seg.epoch, payload, out);
         Ok(())
+    }
+
+    /// ADR-90 (amendment of 2026-12-22): the nodes whose stream a root's
+    /// operator abandoned, from the log's `GroupAbandoned { gen }` beside the
+    /// generation's end. This node may be the next root, and must grant them
+    /// nothing either until it has heard from them itself.
+    fn note_abandoned_nodes(&mut self, now: Now, records: &[LogRecord]) {
+        for r in records {
+            let LogRecord::GroupAbandoned { gen: given_up, .. } = r else {
+                continue;
+            };
+            for e in records {
+                if let LogRecord::DelegateNodeEnded { node, gen, .. } = e {
+                    if gen == given_up && *node != self.cfg.node_id {
+                        self.dl.abandoned_at.insert(*node, now.wait);
+                    }
+                }
+            }
+        }
     }
 
     /// Take the next batch (with ride-along atime) and PUT it. `false`

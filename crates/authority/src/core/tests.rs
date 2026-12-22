@@ -91253,6 +91253,51 @@ mod step4_sticky {
         assert!(!ok, "granted to a node not heard from since the second abandon");
     }
 
+    /// The mark of an abandoned node was the ending root's memory: the next
+    /// root granted to the node again. A node that applies the abandon's rows
+    /// from the log keeps the mark itself, and refuses such a grant when it is
+    /// the root, until it has heard from the node. The end of another
+    /// generation in the same segment marks nobody. Fails on the parent.
+    #[test]
+    fn a_new_root_grants_nothing_to_a_node_abandoned_under_the_previous_one() {
+        let (mut h, d1, d2) = root_with_two_dirs();
+        h.step(roster_ev(vec![1, 2, 3, 4], WaitMs(i64::MAX)));
+        h.core.lease.held = None;
+        let records = [
+            LogRecord::DelegateNodeEnded {
+                node: 4,
+                gen: 8,
+                through: 0,
+            },
+            LogRecord::DelegateNodeEnded {
+                node: 3,
+                gen: 9,
+                through: 0,
+            },
+            LogRecord::GroupAbandoned {
+                epoch: 0,
+                gen: 9,
+                through_known: 0,
+            },
+        ];
+        let payload = crate::segment::encode(2, 2, 0, &[], &[], &records).unwrap();
+        let (seq, mut out) = (h.core.ship.next_seq, Vec::new());
+        h.core
+            .apply_incoming(h.clk(), seq, &payload, &h.meta, &mut out)
+            .unwrap();
+        h.hold(3, None);
+        let (_, out) = control_delegate(&mut h, 920, d1, 3, true);
+        assert!(
+            matches!(answer_of(&out, 920), Some(Err(e)) if e.contains("was abandoned")),
+            "{out:?}"
+        );
+        let (ok, out) = control_delegate(&mut h, 921, d2, 4, true);
+        assert!(ok, "node 4 was not abandoned: {out:?}");
+        node_3_is_heard(&mut h);
+        let (ok, out) = control_delegate(&mut h, 922, d1, 3, true);
+        assert!(ok, "{out:?}");
+    }
+
     /// During an abandon's wait the root refuses the stream's renewals (with
     /// `ends`): the deadline assumes the holder grants nothing after the
     /// command. Fails without the refusal: the renewal is granted.
