@@ -36,11 +36,9 @@ pub struct Unshipped {
     pub replays: u64,
     /// Transactions held for other nodes (backup tails, member copies, streams
     /// acknowledged in a continuation epoch).
-    /// Not counted once the node has left: nobody can ask it for them.
     pub held_for_others: u64,
     /// Operations another node answered that the log does not show yet
-    /// ([`Meta::forwarded_awaiting_log`], without the replays). Not counted
-    /// once the node has left.
+    /// ([`Meta::forwarded_awaiting_log`], without the replays).
     pub awaiting_log: u64,
 }
 
@@ -93,6 +91,25 @@ pub struct StoreSummary {
     /// The node left the cluster (or was retired).
     pub left: bool,
     pub unshipped: Unshipped,
+}
+
+impl StoreSummary {
+    /// What may be lost with this store, for a message. `None`: nothing.
+    pub fn would_lose(&self) -> Option<String> {
+        if self.unshipped.is_empty() {
+            return None;
+        }
+        // (After a leave of its own a store holds nothing.)
+        Some(if self.left {
+            format!(
+                "its node was retired by others, so it can't be told whether these reached the \
+                 bucket: {}",
+                self.unshipped
+            )
+        } else {
+            format!("not in the bucket: {}", self.unshipped)
+        })
+    }
 }
 
 /// Why a store could not be read: nothing about it is known.
@@ -162,29 +179,21 @@ pub fn inspect_store(db: &Path) -> Result<Option<StoreSummary>, InspectError> {
 }
 
 impl Meta {
-    /// What this store holds that the log does not carry yet.
+    /// What this store holds that the log, as far as this store knows it, does
+    /// not carry yet: also of a node that has left, for it goes with the store.
+    /// After a leave of its own nothing is left ([`Self::note_left`]). A node
+    /// retired by others may count rows that reached the log since: its store
+    /// cannot tell.
     pub fn unshipped(&self) -> Result<Unshipped, MetaError> {
-        let mut held_for_others = 0;
-        let mut awaiting_log = 0;
-        if !self.left()? {
-            // (First: a takeover makes these copies part of a tail, and a tail
-            // part of the journal. Counted twice on their way, never not.)
-            let streamed = self.streamed_left(&self.streamed_extent()?)?;
-            held_for_others += streamed.values().sum::<u64>();
-            awaiting_log = self
-                .forwarded_awaiting_log()?
-                .iter()
-                .filter(|(_, kind)| matches!(kind, FwdKind::Shadow | FwdKind::StreamedOwn))
-                .count() as u64;
-            let r = self.db.read_tx();
-            for guard in r.iter(&self.backup_tail) {
-                let (key, value) = guard.into_inner()?;
-                if !super::backup::is_hole(&key, &value)? {
-                    held_for_others += 1;
-                }
-            }
-            drop(r);
-        }
+        // (The streams first: a takeover makes these copies part of a tail, and
+        // a tail part of the journal. Counted twice on their way, never not.)
+        let streamed = self.streamed_left(&self.streamed_extent()?)?;
+        let held_for_others = streamed.values().sum::<u64>() + self.held_for_others()?.total();
+        let awaiting_log = self
+            .forwarded_awaiting_log()?
+            .iter()
+            .filter(|(_, kind)| matches!(kind, FwdKind::Shadow | FwdKind::StreamedOwn))
+            .count() as u64;
         Ok(Unshipped {
             journal: self.journal_len()?,
             uploads: self.pending_upload_count()?,
@@ -202,6 +211,9 @@ impl Meta {
         let r = self.db.read_tx();
         let mut held = HeldForOthers::default();
         let mut logged = (0, 0);
+        // (A tail is trimmed after its segment is applied, not with it.)
+        let applied = super::applied_pos_at(&r, &self.local)?;
+        let in_log = |epoch, last| applied.is_some_and(|p| p.epoch == epoch && last <= p.jseq);
         for guard in r.iter(&self.backup_tail) {
             let (key, value) = guard.into_inner()?;
             let (slot, idx) = super::backup::decode_tail_key(&key)?;
@@ -224,8 +236,12 @@ impl Meta {
                         .entry(slot - super::member::MEMBER_COPY_BASE)
                         .or_default() += 1;
                 }
-            } else if !super::backup::is_hole(&key, &value)? {
-                held.root += 1;
+            } else {
+                // (No records: a row a `drop-held` or a trim made a hole.)
+                let tx: crate::BackupTx = crate::record::from_bytes_exact(&value)?;
+                if !tx.records.is_empty() && !in_log(slot, tx.last) {
+                    held.root += 1;
+                }
             }
         }
         Ok(held)
@@ -282,6 +298,19 @@ impl Meta {
             }
         }
         Ok(left)
+    }
+
+    /// This node's own leave has retired it. The leave waited until the log had
+    /// every row it had acknowledged, and it acknowledged none since: copies
+    /// that were streamed to it meanwhile are one more reader's again.
+    pub fn note_left(&self) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        super::kv_set_tx(&mut tx, &self.local, "left", "1");
+        tx.remove(&self.local, STREAM_ACKED.as_bytes());
+        tx.commit()?;
+        self.sync()?;
+        // (Last: until then a restart asks again how the leave ended.)
+        self.kv_del(LEAVE_UNSETTLED)
     }
 
     /// Whether this node may be retired in the registry: it has left, or a
@@ -367,8 +396,36 @@ mod tests {
         meta.kv_set(STREAM_ACKED, "3,x").unwrap();
         assert!(meta.streamed_extent().is_err());
         assert!(meta.unshipped().is_err());
-        meta.kv_set("left", "1").unwrap();
-        assert_eq!(meta.unshipped().unwrap().held_for_others, 0);
+    }
+
+    /// After a node's own leave its store holds nothing, whatever was streamed
+    /// to it while it left; a node that others retired still holds what it
+    /// acknowledged. (Counted wrongly, a pod is kept for ever, or its volume
+    /// deleted with the last copy.)
+    #[test]
+    fn what_was_streamed_during_a_nodes_own_leave_is_not_held() {
+        for own in [true, false] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.note_stream_acked(1).unwrap();
+            let rid = crate::Rid {
+                node: 2,
+                incarnation: 1,
+                seq: 1,
+            };
+            let records = [crate::LogRecord::Completed { rid }];
+            meta.install_streamed_committed(1, 2, 1, 1, &records, true, (0, 0))
+                .unwrap();
+            assert_eq!(meta.unshipped().unwrap().held_for_others, 1);
+            meta.kv_set(LEAVE_UNSETTLED, "1").unwrap();
+            if own {
+                meta.note_left().unwrap();
+                assert!(meta.kv_get(LEAVE_UNSETTLED).unwrap().is_none());
+            } else {
+                meta.kv_set("left", "1").unwrap();
+            }
+            assert!(meta.left().unwrap());
+            assert_eq!(meta.unshipped().unwrap().held_for_others, u64::from(!own));
+        }
     }
 
     /// An epoch that is in the list without a sync of its own (that sync failed,
@@ -482,10 +539,11 @@ mod tests {
         assert_eq!(read(&db).unshipped.replays, 1);
     }
 
-    /// A backup's tail is another node's data until the log carries it; a
-    /// node that left can no longer be asked for it.
+    /// A backup's tail is another node's data until the log carries it, whether
+    /// or not the node has left. A row the store knows to be in the log does not
+    /// count, though it is not trimmed yet.
     #[test]
-    fn rows_held_for_another_node_count_until_the_node_has_left() {
+    fn rows_held_for_another_node_count_until_they_are_in_the_log() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("meta.db");
         let meta = Meta::open(&db).unwrap();
@@ -508,7 +566,18 @@ mod tests {
         assert_eq!(read(&db).unshipped.held_for_others, 1);
         Meta::open(&db).unwrap().kv_set("left", "1").unwrap();
         let s = read(&db);
-        assert!(s.left && s.unshipped.is_empty(), "{s:?}");
+        assert!(s.left && s.unshipped.held_for_others == 1, "{s:?}");
+        let why = s.would_lose().unwrap();
+        assert!(why.contains("can't be told whether"), "{why}");
+        assert!(why.contains("1 transactions held for other nodes"), "{why}");
+        let meta = Meta::open(&db).unwrap();
+        for (epoch, jseq, held) in [(1, 0, 1), (1, 1, 0), (2, 1, 1)] {
+            let pos = crate::JournalPos { epoch, jseq };
+            meta.note_applied_pos(pos).unwrap();
+            assert_eq!(meta.backup_tail(1).unwrap().len(), 1);
+            let unshipped = meta.unshipped().unwrap();
+            assert_eq!(unshipped.held_for_others, held, "{epoch}:{jseq}");
+        }
     }
 
     #[test]
@@ -554,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answered_operation_not_in_the_log_is_counted_until_the_node_has_left() {
+    fn an_answered_operation_not_in_the_log_is_counted_left_or_not() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("meta.db");
         let meta = Meta::open(&db).unwrap();
@@ -590,7 +659,7 @@ mod tests {
             .installed());
         assert_eq!(meta.unshipped().unwrap().awaiting_log, 1);
         meta.kv_set("left", "1").unwrap();
-        assert_eq!(meta.unshipped().unwrap().awaiting_log, 0);
+        assert_eq!(meta.unshipped().unwrap().awaiting_log, 1);
     }
 
     /// An answered operation whose record cannot be read is an error, not

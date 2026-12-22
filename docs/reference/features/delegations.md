@@ -1086,7 +1086,10 @@ every grant it holds
   dropped silently: the leave is refused until a node has taken over (a write
   on this one has it do so) and shipped them. `constellation export` of a node
   that does not run counts them too, and refuses without `--force`; and a node
-  id that is used up is not replaced while the directory holds such rows;
+  id that is used up is not replaced while the directory holds such rows. After
+  its own leave a node's directory holds none. A node that others retired still
+  counts what its store does not know to be in the log, even if it is by now: a
+  stopped node cannot tell;
 - a node in a continuation epoch does not begin to leave, and one that leaves
   neither proposes an epoch nor joins one (S3 away during a leave: with
   `epoch_slack` 0 no epoch forms until the leave gives up, 30 s after it began

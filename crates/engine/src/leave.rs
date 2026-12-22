@@ -852,8 +852,7 @@ pub async fn finish_leave(
 }
 
 fn mark_left(meta: &Meta) -> Result<(), LeaveError> {
-    meta.kv_set_durable("left", "1").map_err(persisting)?;
-    meta.kv_del(UNSETTLED).map_err(persisting)
+    meta.note_left().map_err(persisting)
 }
 
 /// Whether a self-leave whose [`finish_leave`] failed, timed out or was cut
@@ -1092,8 +1091,19 @@ mod tests {
             b,
         );
         pre_leave_checks(&meta, &designations, b, false).unwrap();
+        // (Streamed while it left: nobody was answered on it.)
+        meta.note_stream_acked(1).unwrap();
+        let rid = constellation_meta::Rid {
+            node: a,
+            incarnation: 1,
+            seq: 1,
+        };
+        let records = [constellation_meta::LogRecord::Completed { rid }];
+        meta.install_streamed_committed(1, a, 1, 1, &records, true, (0, 0))
+            .unwrap();
         finish_leave(store.clone(), &meta, b).await.unwrap();
 
+        assert!(meta.unshipped().unwrap().is_empty());
         assert_eq!(write_eligible_roster(store.clone()).await.unwrap(), [a]);
         assert!(get_node(store, b).await.unwrap().unwrap().retired);
         assert_eq!(meta.kv_get("left").unwrap().as_deref(), Some("1"));

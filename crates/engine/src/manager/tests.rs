@@ -959,6 +959,22 @@ fn export_keeps_a_dead_daemons_unshipped_changes_and_does_not_retire_it() {
     }
 }
 
+/// A node that others retired may hold the last copy of a change, and its store
+/// can't tell: it is kept, and the refusal does not advise to mount it again.
+#[test]
+fn export_of_a_node_retired_by_others_keeps_what_it_may_be_the_last_to_hold() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    unshipped_store(&dir, Some("42"));
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.kv_set_durable("left", "1").unwrap();
+    drop(meta);
+    let e = f.export("fs", false, &gone()).unwrap_err();
+    assert!(e.message.contains("retired by others"), "{e:?}");
+    assert!(e.message.contains("can't be mounted again"), "{e:?}");
+    kept(&f, &dir, "fs");
+}
+
 /// The daemon says it left, and what it holds is read all the same.
 #[test]
 fn export_reads_the_store_after_the_daemon_left() {

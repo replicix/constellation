@@ -126,15 +126,14 @@ impl Manager {
                     .as_ref()
                     .is_some_and(|s| s.node_id.is_some() && !s.left);
                 claimed = claimed_and_here;
-                if let Some(s) = store.as_ref().filter(|s| !s.unshipped.is_empty()) {
-                    lost = Some(s.unshipped.to_string());
-                }
+                lost = store.as_ref().and_then(|s| s.would_lose());
                 if !claimed && !force {
                     if registry::daemon_lock_held(&dir) {
                         return Err(starting(name));
                     }
                     if let Some(lost) = &lost {
-                        return Err(holds_unshipped(name, &dir, lost));
+                        let left = store.as_ref().is_some_and(|s| s.left);
+                        return Err(holds_unshipped(name, &dir, lost, left));
                     }
                 }
             }
@@ -176,7 +175,7 @@ impl Manager {
                         // Before the node is retired: a retired node can no
                         // longer ship.
                         if let Some(lost) = &lost {
-                            return Err(holds_unshipped(name, &dir, lost));
+                            return Err(holds_unshipped(name, &dir, lost, false));
                         }
                     }
                     let node_id = self.retire(&entry, &db_path).await?;
@@ -194,20 +193,23 @@ impl Manager {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             match inspect_store(&db_path) {
-                Ok(Some(s)) if !s.unshipped.is_empty() => {
-                    return Err(holds_unshipped(name, &dir, &s.unshipped.to_string()));
+                Ok(store) => {
+                    if let Some((lost, left)) = store.and_then(|s| Some((s.would_lose()?, s.left)))
+                    {
+                        return Err(holds_unshipped(name, &dir, &lost, left));
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => return Err(unread(name, &dir, &e)),
             }
         } else {
             // What --force throws away, as far as it can be told.
             if claimed && !left {
                 match inspect_store(&db_path) {
-                    Ok(Some(s)) if !s.unshipped.is_empty() => {
-                        lost = Some(s.unshipped.to_string());
+                    Ok(store) => {
+                        if let Some(now) = store.and_then(|s| s.would_lose()) {
+                            lost = Some(now);
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => lost = Some(format!("a store that could not be read ({e})")),
                 }
             }
@@ -326,10 +328,17 @@ fn starting(name: &str) -> ControlError {
     ))
 }
 
-fn holds_unshipped(name: &str, dir: &Path, what: &str) -> ControlError {
+fn holds_unshipped(name: &str, dir: &Path, what: &str, left: bool) -> ControlError {
+    let way_out = if left {
+        "That node can't be mounted again; --force deletes them for good".to_string()
+    } else {
+        format!(
+            "Mount {name:?} so that they are shipped, then export again; --force deletes them \
+             for good"
+        )
+    };
     ControlError::failed(format!(
-        "nothing removed: {} holds changes that are not in the bucket ({what}). Mount {name:?} \
-         so that they are shipped, then export again; --force deletes them for good",
+        "nothing removed: {} holds changes that would be lost with it ({what}). {way_out}",
         dir.display()
     ))
 }
