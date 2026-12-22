@@ -114251,6 +114251,87 @@ mod root_own_sticky {
         assert_eq!(submitted(&h), [false, true], "the second is stuck");
     }
 
+    /// `repair drop-held` on a row of the root's own stream queues the rows that
+    /// need the lost bytes for replay, and the stream goes on. The replay may have
+    /// run elsewhere, so the stream asked the root, which is this node and held
+    /// the op for the stream: it never ran, nothing behind it did, and every op of
+    /// the stream waited for it. The root has looked for its outcome: that is the
+    /// answer.
+    #[test]
+    fn the_replays_of_a_drop_in_the_own_stream_run_in_it() {
+        use constellation_fs_core::{ChunkInfo, Manifest};
+        use replicix_chunkfmt::{ChunkHash, ChunkLayout};
+        let (mut h, dirs, own, _far) = own_stream_beside_an_unshipped_append();
+        let run = |h: &Harness, seq: u64, op: &MutateOp| {
+            let _off = constellation_meta::AppendGuardScope::off();
+            let _class =
+                constellation_meta::PendingClass::set(constellation_meta::RowCommit::FINAL);
+            let (tag, none) = (Default::default(), constellation_meta::Position::ZERO);
+            Replica::delegate_execute(&h.meta, op, Some(h.rid(seq)), own, none, &tag, h.clk())
+                .unwrap();
+        };
+        let made = create_in(&h, dirs[0], "f");
+        run(&h, 1, &made);
+        let tip = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
+        let f = h.meta.lookup(dirs[0], "f").unwrap().unwrap().ino;
+        let lost = ChunkHash::of(b"bytes that are gone");
+        h.meta.add_pending_upload(&lost, f).unwrap();
+        let manifest = Manifest {
+            layout: ChunkLayout::new(4096),
+            file_len: 19,
+            chunks: ChunkInfo::Inline([(0u64, lost)].into_iter().collect()),
+        }
+        .encode();
+        let seed = MutateOp::SetManifest {
+            ino: f,
+            base_manifest: None,
+            manifest,
+            size: 19,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        run(&h, 2, &seed);
+        let cut = MutateOp::Setattr {
+            ino: f,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: Some(3),
+            atime_ns: None,
+            mtime_ns: None,
+        };
+        run(&h, 3, &cut);
+        h.meta
+            .note_unrecoverable_chunks(&[(lost, f)], true)
+            .unwrap();
+        h.meta.drop_held(f, h.now.0 / 1000).unwrap();
+        let queue = h.meta.pending_replays().unwrap();
+        let waits = |q: &constellation_meta::StrandedOp| q.refused.is_none();
+        assert_eq!(
+            queue
+                .iter()
+                .filter(|q| waits(q))
+                .map(|q| q.rid)
+                .collect::<Vec<_>>(),
+            [h.rid(3)],
+            "premise: {queue:?}"
+        );
+        assert!(
+            own_grant_of(&h, dirs[0]).is_some(),
+            "premise: the stream is live"
+        );
+        for _ in 0..200 {
+            h.advance(h.core.cfg.replay_drain_ms);
+            let mut out = Vec::new();
+            h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+            fire_due_waits(&mut h);
+        }
+        let left = h.meta.pending_replays().unwrap();
+        assert!(!left.iter().any(waits), "the replay never ran: {left:?}");
+        assert!(h.meta.stream_causes_shipped(), "the stream still waits");
+    }
+
     /// A replay is an op this node may have acknowledged. One that waits in the
     /// own stream when the log ends the stream of a row it names is not refused
     /// for good: it takes its `deps` afresh and runs, as a replay anywhere does.
