@@ -1114,10 +1114,10 @@ pub struct Meta {
     /// Through this journal seq no row that is not a delegate-stream row and
     /// changed a name is left unshipped (`Meta::unshipped_root_change`'s memo).
     pub(crate) root_changes_clear: AtomicU64,
-    /// By tenure and journal seq, the rid of each such row a strand took back
+    /// By tenure and journal seq, each such row a strand took back
     /// (`Meta::stranded_causes`). (In memory: so are the ops that rest on it.)
     pub(crate) root_changes_stranded: std::sync::Mutex<
-        std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, crate::rid::Rid>>,
+        std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, premise::TakenBack>>,
     >,
     pub(crate) root_changes_were_stranded: AtomicBool,
     /// Whether the replay queue may hold an undecided change of this node's own

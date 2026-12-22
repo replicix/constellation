@@ -48,6 +48,15 @@ struct RootRow {
     epoch: u64,
 }
 
+/// A change of the root's own that a strand took back
+/// ([`Meta::stranded_causes`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TakenBack {
+    rid: Rid,
+    /// The journal seq of its refusal, once the log has that.
+    refused_at: Option<u64>,
+}
+
 /// The oldest unshipped row ops of a held stream may wait for
 /// ([`Meta::oldest_cause`]), for a person to find.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,7 +421,11 @@ impl Meta {
             return;
         }
         let mut stranded = self.root_changes_stranded.lock().unwrap();
-        stranded.entry(epoch).or_default().insert(first, rid);
+        let row = TakenBack {
+            rid,
+            refused_at: None,
+        };
+        stranded.entry(epoch).or_default().insert(first, row);
         // (No op waits through as many tenures.)
         while stranded.len() > 8 {
             stranded.pop_first();
@@ -423,8 +436,10 @@ impl Meta {
 
     /// Whether every change of this root's own that `deps` reach and that a
     /// strand took back is there again: in the log, by its rid, or in stream
-    /// `gen` itself. `Absent` until then; `Lost` once the log refused one. (One
-    /// load while no strand took any.)
+    /// `gen` itself. `Absent` until then; `Lost` once the log refused one, for
+    /// `deps` from before the refusal. Every later op of the tenure names the
+    /// change too (`deps` are a watermark), and rests on the state without it.
+    /// (One load while no strand took any.)
     ///
     /// # Errors
     /// A store read that failed.
@@ -442,14 +457,24 @@ impl Meta {
         };
         let mut premise = StreamPremise::Holds;
         let mut back = Vec::new();
-        for (first, rid) in rows.range(..=at.jseq) {
-            let outcome = self.completed_outcome(*rid)?;
-            // (An outcome whose row is not in this journal is the log's.)
-            match (outcome, self.outcome_row(*rid)?) {
-                (Some(CompletedOutcome::Refused { .. }), None) => return Ok(StreamPremise::Lost),
-                (Some(CompletedOutcome::Executed { .. }), None) => back.push(*first),
-                (Some(CompletedOutcome::Executed { .. }), Some(row)) if row.gen == gen => {}
-                _ => premise = StreamPremise::Absent,
+        for (first, row) in rows.range_mut(..=at.jseq) {
+            if row.refused_at.is_none() {
+                let entry = self.completed_entry(row.rid)?;
+                // (An outcome whose row is not in this journal is the log's.)
+                match (entry, self.outcome_row(row.rid)?) {
+                    (Some((CompletedOutcome::Refused { .. }, seq)), None) => {
+                        // (Seq 0: a later tenure's refusal, after every op of
+                        // this one.)
+                        row.refused_at = Some(if seq == 0 { u64::MAX } else { seq });
+                    }
+                    (Some((CompletedOutcome::Executed { .. }, _)), None) => back.push(*first),
+                    (Some((CompletedOutcome::Executed { .. }, _)), Some(row)) if row.gen == gen => {
+                    }
+                    _ => premise = StreamPremise::Absent,
+                }
+            }
+            if row.refused_at.is_some_and(|refused| at.jseq < refused) {
+                return Ok(StreamPremise::Lost);
             }
         }
         for first in back {
@@ -1035,6 +1060,45 @@ mod tests {
         }
         let after = meta.queue_looks.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(after, looks, "an empty queue costs a look");
+    }
+
+    /// `repair drop-held` takes a change of the root's own back and the log
+    /// refuses it, in one tenure. An op whose `deps` are from before the refusal
+    /// rests on the change; a later op, which names it as well, does not. (All
+    /// of them were lost: the node refused its own changes until the end of the
+    /// tenure and held those of the others.)
+    #[test]
+    fn a_refused_change_is_lost_to_the_ops_from_before_the_refusal_only() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        let cause = [LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "cause".into(),
+            ino: (1 << 40) | 99,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 5,
+        }];
+        let judge = |jseq| {
+            let mut p = Position::ZERO;
+            p.pending = Some(JournalPos { epoch: 1, jseq });
+            meta.stranded_causes(OWN, &p).unwrap()
+        };
+        let first = meta.journal_tip().unwrap() + 1;
+        meta.mkdir(ROOT_INO, "other", 0o755, 0, 0).unwrap();
+        meta.note_root_row_stranded(1, first, rid(1, 1), &cause);
+        assert_eq!(judge(first - 1), StreamPremise::Holds, "does not name it");
+        assert_eq!(judge(first), StreamPremise::Absent, "undecided");
+        meta.journal_refusal(rid(1, 1), Code::Io, None).unwrap();
+        let refused = meta.journal_tip().unwrap();
+        assert!(refused > first, "premise");
+        assert_eq!(judge(refused), StreamPremise::Absent, "not in the log yet");
+        meta.ack_journal(refused).unwrap();
+        assert_eq!(judge(refused - 1), StreamPremise::Lost, "from before");
+        assert_eq!(judge(refused), StreamPremise::Holds, "after the refusal");
+        assert_eq!(judge(refused + 9), StreamPremise::Holds, "and later");
+        assert_eq!(judge(refused - 1), StreamPremise::Lost, "still");
     }
 
     /// A queue drained through a stream held here: the judgement of each write
