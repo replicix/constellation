@@ -240,9 +240,14 @@ fn cell(fs: &str, root: &Path, endpoint: &str) -> Result<()> {
 
 pub fn staging_writeback_lost(_seed: u64) -> Result<()> {
     let (env, root) = setup("staging-writeback-lost")?;
+    // Each has its own way to lose the pages: one's failure hides no other's.
+    let mut failed = Vec::new();
     for fs in FILE_SYSTEMS {
         eprintln!("    staging-writeback-lost: {fs}");
-        cell(fs, root.path(), &env.direct_endpoint).with_context(|| fs.to_string())?;
+        if let Err(error) = cell(fs, root.path(), &env.direct_endpoint) {
+            failed.push(format!("{fs}: {error:#}"));
+        }
     }
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
     Ok(())
 }
