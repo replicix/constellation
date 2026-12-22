@@ -4881,6 +4881,7 @@ impl Driver {
                 let tx = self.int_tx.clone();
                 let upload = self.uploader();
                 let store = self.deps.store_inner.clone();
+                let meta = self.deps.meta.clone();
                 let node_id = self.node_id;
                 tokio::spawn(async move {
                     // Nothing can be settled without S3: say so now, before
@@ -4891,8 +4892,16 @@ impl Driver {
                         let _ = reply.send(Err(e));
                         return;
                     }
-                    match upload.run(None).await {
-                        Ok(_) => {
+                    let uploaded = match upload.run(None).await {
+                        // (A full pass: what it did not find is recorded.)
+                        Ok(()) => meta
+                            .unrecoverable_chunks()
+                            .map_err(|e| format!("cannot read which chunks are lost: {e}"))
+                            .and_then(|lost| crate::leave::refuse_lost_chunks(&lost)),
+                        Err(e) => Err(format!("cannot upload dirty chunks before leave: {e:#}")),
+                    };
+                    match uploaded {
+                        Ok(()) => {
                             // Leave ends grants first (plan 46 M1.2 step
                             // 11): the grants this node holds are released
                             // and ended in the log before the journal flush
@@ -4903,9 +4912,7 @@ impl Driver {
                             });
                         }
                         Err(e) => {
-                            let _ = reply.send(Err(format!(
-                                "cannot upload dirty chunks before leave: {e:#}"
-                            )));
+                            let _ = reply.send(Err(e));
                         }
                     }
                 });

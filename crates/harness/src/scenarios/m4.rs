@@ -674,6 +674,136 @@ pub(super) fn poison_record_isolation(seed: u64) -> Result<()> {
     Ok(())
 }
 
+/// A node may leave only when nothing is left that would be gone with it. A's
+/// upload pass loses the one chunk of `broken` (the fault knob of
+/// [`poison_record_isolation`]), so its manifest is held for good.
+///
+/// Checked: A's leave is refused and names the chunk; A stays enrolled, still
+/// holds the record, and a writer that ran through the refusal lost no write
+/// and got no error; after `repair drop-held` the leave succeeds, B has every
+/// file and the conflict copy, and A's directory does not mount again.
+pub(super) fn leave_with_work_left(seed: u64) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (env, root) = setup("leave-with-work-left")?;
+    let _proxy = env.s3_proxy()?;
+    let backend = format!("s3://{BUCKET}/leaveleft-{}", ts());
+    let lost = super::pattern(seed, 64 * 1024);
+    let lost_hex = blake3::hash(&lost).to_hex().to_string();
+    let mut a = Client::new(root.path(), "leaveleft-a", &env.endpoint, &backend)?
+        .with_own_node_key()
+        .with_write_mode("back")
+        .with_env("CONSTELLATION_LEASE_PLACEMENT", "off")
+        .with_env("CONSTELLATION_FAULT_LOSE_CHUNKS", &lost_hex);
+    let mut b =
+        Client::new(root.path(), "leaveleft-b", &env.endpoint, &backend)?.with_own_node_key();
+    a.fs_create()?;
+    a.mount()?;
+    b.mount()?;
+    wait_for_p2p(&[&a, &b])?;
+    // (Without a backup the write below is answered by the log only, which
+    // never has it: see `poison_record_isolation`.)
+    std::fs::write(a.mnt.join("before"), b"shipped")?;
+    let b_id = b.control_status()?["node_id"].as_u64();
+    eventually("A lists B as its backup", Duration::from_secs(30), || {
+        let ack = a.control_status()?["ack"].clone();
+        anyhow::ensure!(
+            b_id.is_some() && ack["backups"][0].as_u64() == b_id,
+            "A's backup is not B: {ack}"
+        );
+        Ok(())
+    })?;
+    std::fs::write(a.mnt.join("broken"), &lost)?;
+    let held_inode = |a: &Client| -> Result<u64> {
+        let held = a.control_status()?["held"].clone();
+        held["inodes"]
+            .as_array()
+            .and_then(|i| i.first())
+            .and_then(|i| i["ino"].as_u64())
+            .with_context(|| format!("no inode is held: {held}"))
+    };
+    eventually("A holds the record", Duration::from_secs(60), || {
+        held_inode(&a).map(|_| ())
+    })?;
+    let ino = held_inode(&a)?;
+
+    let stop = AtomicBool::new(false);
+    let dir = a.mnt.clone();
+    let (refused, took, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| -> Result<u32> {
+            let mut n = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let name = format!("during-{n}");
+                std::fs::write(dir.join(&name), &name).with_context(|| name.clone())?;
+                n += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(n)
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        let asked = std::time::Instant::now();
+        let refused = a.leave(None, false);
+        let took = asked.elapsed();
+        std::thread::sleep(Duration::from_secs(1));
+        stop.store(true, Ordering::Relaxed);
+        (refused, took, writer.join().expect("the writer"))
+    });
+    let Err(refused) = refused else {
+        anyhow::bail!("A left with a record that nobody else has");
+    };
+    let refused = format!("{refused:#}");
+    eprintln!("    leave-with-work-left: {refused}");
+    anyhow::ensure!(refused.contains("1 chunks not uploaded"), "{refused}");
+    // (The lost chunk is known before the flush that could never end.)
+    anyhow::ensure!(took < Duration::from_secs(60), "refused after {took:?}");
+    let written = written.context("a write during the refused leave")?;
+    anyhow::ensure!(written > 0, "the writer never ran");
+    let status = a.control_status()?;
+    anyhow::ensure!(
+        status["enrolled"] == true && status["leave"].is_null(),
+        "A is not simply a member again: {} / {}",
+        status["enrolled"],
+        status["leave"]
+    );
+    anyhow::ensure!(held_inode(&a)? == ino, "the held record is gone");
+    std::fs::write(a.mnt.join("afterwards"), b"still a member")?;
+
+    a.control("locks.drop_held", serde_json::json!({ "ino": ino }))
+        .context("drop-held failed")?;
+    // (The conflict copy still has to be made: until then the leave says so.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while let Err(e) = a.leave(None, false) {
+        let e = format!("{e:#}");
+        anyhow::ensure!(
+            e.contains("would be lost") || e.contains("wait to run again"),
+            "refused for another reason: {e}"
+        );
+        anyhow::ensure!(std::time::Instant::now() < deadline, "never left: {e}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    eventually("B has everything", Duration::from_secs(60), || {
+        for n in 0..written {
+            let name = format!("during-{n}");
+            anyhow::ensure!(
+                std::fs::read(b.mnt.join(&name))? == name.as_bytes(),
+                "{name}"
+            );
+        }
+        anyhow::ensure!(std::fs::read(b.mnt.join("afterwards"))? == b"still a member");
+        let copies = std::fs::read_dir(b.mnt.join(".constellation-conflict"))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("broken@"))
+            .count();
+        anyhow::ensure!(copies == 1, "{copies} conflict copies of broken");
+        Ok(())
+    })?;
+    anyhow::ensure!(
+        a.mount().is_err(),
+        "the directory of a node that left mounted"
+    );
+    b.unmount()?;
+    Ok(())
+}
+
 /// Plan 46 M0.2 (C2g′): `repair drop-held` and another node's rows.
 ///
 /// The `poison-record-isolation` fault on a lone holder A (no backups, so

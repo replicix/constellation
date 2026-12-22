@@ -634,6 +634,25 @@ where
     }
 }
 
+/// `lost`: the pending chunks that a full upload pass did not find in the
+/// cache. The records that need them never ship, so no flush would end: the
+/// leave is refused at once, before a grant is given back.
+pub fn refuse_lost_chunks(
+    lost: &[(replicix_chunkfmt::ChunkHash, constellation_fs_core::Ino)],
+) -> Result<(), String> {
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let files: std::collections::BTreeSet<_> = lost.iter().map(|(_, ino)| *ino).collect();
+    Err(format!(
+        "this node still has what would be lost with it: {} chunks not uploaded that are gone \
+         from its cache, of {} files; it stays a member; settle them with `repair drop-held` \
+         (`status` lists them as held), then run the leave again",
+        lost.len(),
+        files.len()
+    ))
+}
+
 /// The end of a self-leave's flush: once `first` (the bulk, with the mounts
 /// writing) is through, shut the gate and [`settle`] the rest. The gate is
 /// left in `shut`, still shut: the caller drops it when the leave is over.
@@ -878,6 +897,19 @@ mod tests {
             let again = settle_leave(store.clone(), &meta, id).await.unwrap();
             assert_eq!(again, landed);
         }
+    }
+
+    /// A lost chunk refuses the leave, with the count of the files to settle.
+    #[test]
+    fn a_leave_is_refused_for_the_chunks_the_upload_pass_lost() {
+        assert_eq!(refuse_lost_chunks(&[]), Ok(()));
+        let lost: Vec<_> = [(1, 5), (2, 5), (3, 6)]
+            .iter()
+            .map(|(byte, ino)| (replicix_chunkfmt::ChunkHash([*byte; 32]), *ino))
+            .collect();
+        let e = refuse_lost_chunks(&lost).unwrap_err();
+        assert!(e.contains("3 chunks not uploaded"), "{e}");
+        assert!(e.contains("of 2 files"), "{e}");
     }
 
     /// Asking goes on for as long as S3 is away, however long that is.

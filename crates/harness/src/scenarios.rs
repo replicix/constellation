@@ -1037,6 +1037,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: m4::poison_record_isolation,
     },
     Scenario {
+        name: "leave-with-work-left",
+        desc: "a node that holds back records behind a lost chunk is refused its own leave, which names what is left; it stays a member, the writes made meanwhile succeed and reach the other node, and nothing it had is gone; after `repair drop-held` it leaves, everything it wrote is on the other node, and it does not remount",
+        requires: &[],
+        caps: &[],
+        run: m4::leave_with_work_left,
+    },
+    Scenario {
         name: "drop-held-remote-dependents",
         desc: "plan 46 M0.2: `repair drop-held` on a lone holder whose held chain holds another node's unanswered rows (its mkdir in the directory the dropped file's rename touched): those rows are placeholders, their requester's retries run in their place, its writes succeed, and every node converges byte for byte with exactly one conflict copy and no late landing",
         requires: &[],
