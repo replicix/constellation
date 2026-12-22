@@ -11719,6 +11719,11 @@ restart, and until then this node's later ops that waited for it ended with
 `EIO`. A change that the log says is not run again (`Unvouched`) counts as
 refused.
 
+**Known defect**: on a node that works alone, changes made after the one that
+`repair drop-held` dropped can end up in the wrong order. A replay that ran there
+leaves the queue at once; if the drop takes its row back, it is queued again
+behind the later ones.
+
 **Known limit**: a position is one node's, not one program's. An op submitted after
 the refusal runs, also if its program read the change before. The log then holds
 the op without the change it was based on. In a running tenure only
