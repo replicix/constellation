@@ -105,9 +105,18 @@ impl Bucket {
         let dir = tempfile::tempdir().unwrap();
         let platter = Arc::new(Mutex::new(Platter::default()));
         let disk = platter.clone();
+        // The directories above are other tests' too: what they list may be
+        // gone before it is looked at. No power cut reaches them.
+        let own = dir.path().canonicalize().unwrap();
         let store = LocalDirStore::open_with(
             dir.path().join("bucket").to_str().unwrap(),
-            Box::new(move |p| disk.lock().unwrap().sync(p)),
+            Box::new(move |p| {
+                if p.starts_with(&own) {
+                    disk.lock().unwrap().sync(p)
+                } else {
+                    Ok(())
+                }
+            }),
         )
         .unwrap();
         Self {
