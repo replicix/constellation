@@ -502,7 +502,7 @@ impl LeaveGate {
             constellation_vfs::watch::stage("leave gate");
             let mut left = self.lock();
             // (A leave is bounded and wakes this when it ends, however it
-            // ends (`Shut`'s drop), and when its outcome is unknown.)
+            // ends: `Shut`'s drop.)
             while self.shut.load(Ordering::SeqCst) && !*left {
                 let rest = patience.saturating_sub(since.elapsed());
                 if self.unknown.load(Ordering::SeqCst) && rest.is_zero() {
@@ -565,11 +565,9 @@ impl Shut {
     /// The retirement's outcome is unknown: whoever has waited long enough
     /// is refused now.
     pub fn outcome_unknown(&self) {
-        let gate = &self.view.leave_gate;
-        let left = gate.lock();
-        gate.unknown.store(true, Ordering::SeqCst);
-        drop(left);
-        gate.moved.notify_all();
+        // (Wakes nobody: a waiter looks when its patience ends, and every
+        // 100 ms after that.)
+        self.view.leave_gate.unknown.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1605,6 +1603,34 @@ mod tests {
         assert!(is_shut(&view), "open between the check and the end");
         drop(shut);
         assert!(!is_shut(&view) && view.leave_gate.enter(Duration::ZERO).is_some());
+    }
+
+    /// The end of a leave wakes whoever waits at the gate, long before their
+    /// patience ends, and an outcome that was unknown is forgotten with it:
+    /// the next leave is only under way.
+    #[test]
+    fn the_end_of_a_leave_wakes_the_waiters_and_forgets_what_was_unknown() {
+        let view = Arc::new(crate::lease::LeaseView::default());
+        let meta = open_meta();
+        let patience = Duration::from_secs(30);
+        for left in [false, true] {
+            let shut = Shut::new(view.clone(), meta.clone()).unwrap();
+            assert_eq!(view.leave_gate.state(), Some("leave: under way"));
+            shut.outcome_unknown();
+            let started = std::time::Instant::now();
+            let passed = std::thread::scope(|scope| {
+                let waits = scope.spawn(|| view.leave_gate.enter(patience).is_some());
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!waits.is_finished(), "passed a shut gate");
+                if left {
+                    meta.kv_set("left", "1").unwrap();
+                }
+                drop(shut);
+                waits.join().unwrap()
+            });
+            assert_eq!(passed, !left);
+            assert!(started.elapsed() < patience / 2, "nobody woke the waiter");
+        }
     }
 
     /// A store that does not answer refuses the leave within the bound.
