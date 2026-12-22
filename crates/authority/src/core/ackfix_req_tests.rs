@@ -1034,6 +1034,49 @@ fn u12c_i_a_probe_ends_the_wait_after_an_abandon() {
     );
 }
 
+/// U12c (i), an old table (`sticky-holder-abandoned-s3less` seed 1482, idle
+/// release on): the requester's own S3 is down, so its table still lists
+/// generation 7 while H answers for 8. The root is probed in turn all the same,
+/// the wait stays H's while 8 is live, and the root's final answer after the
+/// abandon ends the op within one probe interval. Fails on the parent: H alone
+/// is asked, for as long as it answers.
+#[test]
+fn u12c_i_b_a_table_that_lists_an_older_generation_probes_the_root_too() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 8);
+    let abandon_at = 3_000;
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 8)),
+        1 if s.at < abandon_at => Some((
+            MutateOutcome::HolderUnreachable {
+                gen: 8,
+                retry_ms: 100,
+            },
+            0,
+        )),
+        1 => Some((final_outcome(), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, abandon_at - 500, &mut script);
+    assert!(sim.told.is_none(), "told {:?}", sim.told);
+    let aw = sim.op(&r).archive_wait.expect("the wait");
+    assert_eq!((aw.node, aw.gen), (3, 8), "the probe took the wait");
+    let targets = sim.targets_since(0);
+    assert!(targets.contains(&(3, 8)), "{targets:?}");
+    assert!(
+        targets.contains(&(1, 0)),
+        "the root was not probed: {targets:?}"
+    );
+    sim.run(&mut r, abandon_at + 5_000, &mut script);
+    let Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) = sim.told.clone() else {
+        panic!("the op did not end with the root's answer: {:?}", sim.told);
+    };
+    let retry = r.core.cfg.delegation_stream_tick_ms.max(10);
+    assert!(at <= abandon_at + 4 * retry, "ended at {at}");
+}
+
 /// U12c (ii) (M25d): the root cannot be probed, but this node applies the
 /// segment carrying `DelegateNodeEnded` of the generation: the wait clears
 /// and the next send is routed afresh (to the root, routed 0), not to the

@@ -91175,7 +91175,7 @@ mod step4_sticky {
     }
 
     /// `repair abandon --node 3 --force`, the readers' answers included.
-    fn abandon_node_3(h: &mut Harness, op: u64, gen: u64) {
+    pub(super) fn abandon_node_3(h: &mut Harness, op: u64, gen: u64) {
         h.advance_to_abandon_floor(gen);
         let out = abandon_node(h, op, 3, None, true);
         for (from, req, _) in void_reqs(&out) {
@@ -91250,7 +91250,10 @@ mod step4_sticky {
         abandon_node_3(&mut h, 930, gen);
         assert_eq!(live_of(&h, 3), 0, "the second abandon ended the stream");
         let (ok, _) = control_delegate(&mut h, 940, d1, 3, true);
-        assert!(!ok, "granted to a node not heard from since the second abandon");
+        assert!(
+            !ok,
+            "granted to a node not heard from since the second abandon"
+        );
     }
 
     /// The mark of an abandoned node was the ending root's memory: the next
@@ -100847,6 +100850,71 @@ mod route_fence_root {
                 "only the untouched rid is refused: {refused:?}"
             );
         }
+    }
+
+    /// The holder and the root both get one rid: the holder ran it and waits
+    /// for the archive, and the requester probes the root (ADR-87). While the
+    /// holder's generation is live the root holds the rid and journals nothing.
+    /// Once an abandon ended the generation (the holder's row is void) the root
+    /// runs it, once: the requester's next copy and the holder's own copy of
+    /// the rid (its replay when it returns) get the same answer and no row.
+    #[test]
+    fn a_rid_the_holder_ran_is_run_by_the_root_only_after_the_abandon_and_once() {
+        let (mut h, d1, gen) = sticky_root();
+        let op = create_in(&h, d1, "f1");
+        let rows = |h: &Harness| {
+            Replica::journal_txs_from(&h.meta, 0, usize::MAX)
+                .iter()
+                .flat_map(|t| &t.records)
+                .filter(|r| matches!(r, LogRecord::Create { name, .. } if name == "f1"))
+                .count()
+        };
+        for req in 1..=2 {
+            let out = forward(&mut h, 2, req, 1, op.clone(), false, (0, gen));
+            assert!(
+                matches!(
+                    outcome_to(&out, 2),
+                    Some(MutateOutcome::HolderUnreachable { gen: g, .. }) if g == gen
+                ),
+                "{out:?}"
+            );
+            assert!(
+                !has_outcome(&h, 2, 1),
+                "the root decided a live holder's rid"
+            );
+            assert_eq!(rows(&h), 0);
+        }
+        super::step4_sticky::abandon_node_3(&mut h, 910, gen);
+        assert!(h.core.dl.gens[&gen].ended, "the abandon ended the stream");
+        let mut answers = Vec::new();
+        for (from, req) in [(2, 3), (2, 4), (3, 5)] {
+            let mut out = h.step(Event::Peer {
+                from,
+                msg: PeerMsg::MutateRequest {
+                    req: OpId(req),
+                    rid: rid_of(2, 1),
+                    op: op.clone(),
+                    acked_through: 0,
+                    deps: Position::ZERO,
+                    applied: 0,
+                    tag: Default::default(),
+                    settle: false,
+                    routed_gen: 0,
+                    touched_gen: gen,
+                    inbox_ever: false,
+                    echo: None,
+                    df: Default::default(),
+                },
+            });
+            out.extend(h.archive_lands());
+            answers.push(outcome_to(&out, from));
+            assert_eq!(rows(&h), 1, "copy {req} of the rid: {out:?}");
+        }
+        assert!(
+            matches!(answers[0], Some(MutateOutcome::Accepted { .. })),
+            "{answers:?}"
+        );
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
     }
 
     /// Plan 46 M1.3 step 7 (D-c, ADR-47 rule 2): a rid whose requester sent

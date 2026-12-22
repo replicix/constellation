@@ -9718,7 +9718,9 @@ were done were lost with it. Then:
   for a few seconds that comes back keeps its op. A `Held` of any kind from
   that node refreshes the wait the same way in time, for a settle as for any
   op. The refresh is the whole of it: no bound is added.
-- The requester of a write that waits probes the lease holder too. When the
+- The requester of a write that waits probes the lease holder too, also when
+  its table lists an older generation for the op's keys than the one it waits
+  for (its S3 is down, so it would never read of an abandon). When the
   lease holder it has cached is unreachable (a root lost for good while the
   sticky holder, which cannot renew, keeps answering `AwaitingArchive`), the
   probe takes the lease path, so the normal acquisition claims the lease if it
