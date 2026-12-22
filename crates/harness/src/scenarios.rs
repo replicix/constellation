@@ -102,6 +102,8 @@ mod snapsched;
 mod snapsparse;
 /// Plan 32 §11: an active policy's cost to the sequencer's writes.
 mod snapwrite;
+#[cfg(target_os = "linux")]
+mod staginglost;
 /// stress-ng's filesystem stressors, all at once, with verification.
 mod stressfs;
 /// Plan 38 §6/§3(e): the transport a mount negotiates, and whether a
@@ -717,6 +719,14 @@ pub const SCENARIOS: &[Scenario] = &[
         requires: &[],
         caps: &[],
         run: fsync::fsync_hard_outage,
+    },
+    #[cfg(target_os = "linux")]
+    Scenario {
+        name: "staging-writeback-lost",
+        desc: "the state dir's disk fails (a loop device under dm-flakey, on ext4, xfs and btrfs) while the kernel writes staged bytes back, and gives back older bytes with no error: read, fsync and close answer EIO, node.status says so, and this node and a fresh one read the last committed content; needs root or sudo -n",
+        requires: &["dmsetup", "losetup", "mkfs.ext4", "mkfs.xfs", "mkfs.btrfs"],
+        caps: &[],
+        run: staginglost::staging_writeback_lost,
     },
     Scenario {
         name: "fsync-soft-timeout",
