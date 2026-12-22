@@ -475,12 +475,16 @@ impl Meta {
         let replays = self.pending_replays()?.len();
         let speculation = self.speculation_counts()?.outstanding;
         let uploads = self.pending_upload_count()?;
-        if journal == 0 && replays == 0 && speculation == 0 && uploads == 0 {
+        // (Whoever takes over from their owner asks for them under the old id,
+        // and asks no retired node. What was streamed here is speculation.)
+        let held = self.held_for_others()?.total();
+        if journal == 0 && replays == 0 && speculation == 0 && uploads == 0 && held == 0 {
             return Ok(None);
         }
         Ok(Some(format!(
             "unshipped work ({journal} journal rows, {replays} queued replays, \
-             {speculation} speculative effects, {uploads} pending uploads)"
+             {speculation} speculative effects, {uploads} pending uploads, {held} rows held for \
+             other nodes)"
         )))
     }
 
@@ -489,7 +493,8 @@ impl Meta {
     pub fn check_can_reenroll(&self, old: u64) -> Result<(), MetaError> {
         if let Some(work) = self.unshipped_work()? {
             return Err(MetaError::Invalid(format!(
-                "node {old} holds {work}; it cannot take a new node id until they are shipped"
+                "node {old} holds {work}; it cannot take a new node id until they are shipped \
+                 (or, if they may be lost, `constellation export --force` gives the directory up)"
             )));
         }
         Ok(())
@@ -1192,6 +1197,29 @@ mod tests {
         m.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
         let work = m.unshipped_work().unwrap().expect("a journal row");
         assert!(work.contains("journal rows"), "{work}");
+    }
+
+    /// Fails before: the old id was retired, and with it the copy that a
+    /// takeover from the rows' owner asks it for.
+    #[test]
+    fn rows_held_for_another_node_keep_the_node_id() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        let rid = crate::Rid {
+            node: 1,
+            incarnation: 1,
+            seq: 1,
+        };
+        let row = crate::BackupTx {
+            first: 1,
+            last: 1,
+            records: vec![crate::LogRecord::Completed { rid }],
+            origin: (0, 0),
+        };
+        m.backup_append(4, &[row]).unwrap();
+        let work = m.unshipped_work().unwrap().expect("a held row");
+        assert!(work.contains("1 rows held for other nodes"), "{work}");
+        m.check_can_reenroll(3).unwrap_err();
     }
 
     /// SHOULD (range-boundary race): creators that all pass the room check

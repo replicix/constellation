@@ -1083,8 +1083,10 @@ every grant it holds
   for the log meanwhile. A leave that runs out of time, or finds S3 silent for
   30 s, fails with the counts: the node stays a member, and its owners take it
   back as a backup without a restart. Copies whose owner is gone are never
-  dropped silently: the leave is refused until a node has taken over and
-  shipped them;
+  dropped silently: the leave is refused until a node has taken over (a write
+  on this one has it do so) and shipped them. `constellation export` of a node
+  that does not run counts them too, and refuses without `--force`; and a node
+  id that is used up is not replaced while the directory holds such rows;
 - a node in a continuation epoch does not begin to leave, and one that leaves
   neither proposes an epoch nor joins one (S3 away during a leave: with
   `epoch_slack` 0 no epoch forms until the leave gives up, after 30 s). The

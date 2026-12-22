@@ -34,7 +34,8 @@ pub struct Unshipped {
     pub uploads: u64,
     /// Stranded operations waiting to be run again.
     pub replays: u64,
-    /// Transactions held for other nodes (backup tails, member copies).
+    /// Transactions held for other nodes (backup tails, member copies, streams
+    /// acknowledged in a continuation epoch).
     /// Not counted once the node has left: nobody can ask it for them.
     pub held_for_others: u64,
     /// Operations another node answered that the log does not show yet
@@ -166,6 +167,10 @@ impl Meta {
         let mut held_for_others = 0;
         let mut awaiting_log = 0;
         if !self.left()? {
+            // (First: a takeover makes these copies part of a tail, and a tail
+            // part of the journal. Counted twice on their way, never not.)
+            let streamed = self.streamed_left(&self.streamed_extent()?)?;
+            held_for_others += streamed.values().sum::<u64>();
             awaiting_log = self
                 .forwarded_awaiting_log()?
                 .iter()
@@ -178,6 +183,7 @@ impl Meta {
                     held_for_others += 1;
                 }
             }
+            drop(r);
         }
         Ok(Unshipped {
             journal: self.journal_len()?,
@@ -347,6 +353,9 @@ mod tests {
         let meta = Meta::open(&db).unwrap();
         let extent = meta.streamed_extent().unwrap();
         assert_eq!(extent, StreamedExtent(BTreeMap::from([(2, 1), (3, 1)])));
+        // (A state directory is deleted, and its node retired, on this count.)
+        assert_eq!(meta.unshipped().unwrap().held_for_others, 2);
+        assert!(meta.unshipped_work().unwrap().is_some());
         stream(&meta, 3, 3, true);
         let left = meta.streamed_left(&extent).unwrap();
         assert_eq!(
