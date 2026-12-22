@@ -663,12 +663,6 @@ pub trait Replica {
     fn reaches(&self, deps: &Position) -> bool;
     /// The streams part of [`Self::reaches`] (the root's check).
     fn reaches_streams(&self, deps: &Position) -> bool;
-    /// [`Self::reaches`], where a stream position above `cap(gen)` is not
-    /// reached: the index of `gen` below this node's own unshipped appends
-    /// of it (`u64::MAX`: none), which raised the session as if the log
-    /// carried them. A void generation is capped too: its rows above an unshipped append of
-    /// this node are not the log's until the strand has run.
-    fn reaches_capped(&self, deps: &Position, cap: &dyn Fn(u64) -> u64) -> bool;
     /// This replica holds stream `gen` through `idx` (executed here or
     /// appended here).
     fn note_stream(&self, gen: u64, idx: u64);
@@ -762,6 +756,16 @@ pub trait Replica {
     /// Plan 43 C3: an upper bound of the journal seqs of this node's holder
     /// appends of delegation rows, 0 for none (`Meta::holder_append_tip`).
     fn holder_append_tip(&self) -> u64;
+    /// ADR-55: whether an op of stream `gen` may run now
+    /// (`Meta::stream_premise`).
+    fn stream_premise(
+        &self,
+        gen: u64,
+        deps: &Position,
+        keys: Option<&TouchSet>,
+        mark: u64,
+        group_through: u64,
+    ) -> Result<constellation_meta::StreamPremise, MetaError>;
     /// The highest journal seq of this node's unshipped journal, 0 for
     /// none (`Meta::max_journal_seq`); `None` when it cannot be read.
     fn max_journal_seq(&self) -> Option<u64>;
@@ -2133,15 +2137,6 @@ impl Replica for Meta {
         self.reaches_streams_deps(deps)
     }
 
-    fn reaches_capped(&self, deps: &Position, cap: &dyn Fn(u64) -> u64) -> bool {
-        // (`reaches_deps` first: it voids the generations the table ended.)
-        self.reaches_deps(deps)
-            && deps
-                .streams
-                .iter()
-                .all(|(gen, idx)| idx == 0 || idx <= cap(gen))
-    }
-
     fn note_stream(&self, gen: u64, idx: u64) {
         self.session().note_stream(gen, idx)
     }
@@ -2156,6 +2151,17 @@ impl Replica for Meta {
 
     fn holder_append_tip(&self) -> u64 {
         Meta::holder_append_tip(self)
+    }
+
+    fn stream_premise(
+        &self,
+        gen: u64,
+        deps: &Position,
+        keys: Option<&TouchSet>,
+        mark: u64,
+        group_through: u64,
+    ) -> Result<constellation_meta::StreamPremise, MetaError> {
+        Meta::stream_premise(self, gen, deps, keys, mark, group_through)
     }
 
     fn max_journal_seq(&self) -> Option<u64> {

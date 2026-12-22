@@ -1499,6 +1499,9 @@ pub struct Stats {
     pub deleg_forwarded: u64,
     pub deleg_deps_waits: u64,
     pub deleg_parked_expired: u64,
+    /// Stream ops the core had judged runnable and the store refused at the
+    /// write (`Meta::begin_local`): nothing ran, they are asked again.
+    pub deleg_not_admitted: u64,
     /// Delegate: grants given up unrenewed past the root's reclaim
     /// horizon (the root is dead or cut off).
     pub deleg_lapsed: u64,
@@ -3131,9 +3134,9 @@ pub struct Stats {
     pub member_copies_dropped: u64,
     /// Plan 43 C1-4: member-copy rows an operator's abandon queued.
     pub member_copies_abandoned: u64,
-    /// Fix 1810: a dependency check of a stream this node does not hold that
-    /// the session would have reached and this node's own unshipped appends
-    /// of the generation (`Core::unshipped_append_cap`) did not: the cap bound.
+    /// Fix 1810, ADR-55: a check of a stream op whose `deps` the session
+    /// reached and that rests on this node's own unshipped append
+    /// (`StreamPremise::Unproven`).
     pub deps_capped: u64,
     /// Fix 1810: distinct ops the cap held (a first binding check each), and
     /// the ms from that check to the first check that reached, split by what
@@ -3153,6 +3156,9 @@ pub struct Stats {
     pub deps_cap_max_ms_left: u64,
     /// Ops the cap holds now (gauge, set at every event).
     pub deps_cap_open: u64,
+    /// Own ops the cap holds that no armed deadline ends, counted at each
+    /// event (the simulation's oracle: always 0).
+    pub deps_cap_undated: u64,
     /// Plan 43 C1-4: this node's committed unshipped transactions moved to
     /// a member copy (a deposition, a takeover's strand) instead of queued.
     pub rows_member_copied: u64,
@@ -5068,6 +5074,7 @@ impl Core {
                         echo,
                         run_by: None,
                         from_journal: df.from_journal,
+                        append_mark: None,
                     },
                     replica,
                     out,

@@ -730,7 +730,7 @@ fn first_origin_idx(
 
 /// The [`Meta::journal_origin`] key of the transaction at journal seq
 /// `first` of delegation origin `(gen, idx)`.
-fn journal_origin_key(gen: u64, idx: u64, first: u64) -> Vec<u8> {
+pub(crate) fn journal_origin_key(gen: u64, idx: u64, first: u64) -> Vec<u8> {
     let mut k = Vec::with_capacity(24);
     k.extend_from_slice(&gen.to_be_bytes());
     k.extend_from_slice(&idx.to_be_bytes());
@@ -738,7 +738,7 @@ fn journal_origin_key(gen: u64, idx: u64, first: u64) -> Vec<u8> {
     k
 }
 
-fn decode_journal_origin_key(k: &[u8]) -> Result<(u64, u64, u64), MetaError> {
+pub(crate) fn decode_journal_origin_key(k: &[u8]) -> Result<(u64, u64, u64), MetaError> {
     if k.len() != 24 {
         return Err(MetaError::Invalid("journal_origin key".into()));
     }
@@ -972,6 +972,17 @@ impl Meta {
                     || kv_get_tx(tx, &self.local, &deleg_ended_at_gate_key(d.gen))?.is_some())
             {
                 return Err(MetaError::NotAdmitted);
+            }
+        }
+        // ADR-55: no op runs in a stream on another delegate's row that only
+        // this root's journal holds (a refusal, a release or a cut runs
+        // none). Here, whoever executes it.
+        if let Some(d) = journal::PendingDelegate::peek() {
+            if d.idx.is_none() && !d.is_release_only() {
+                journal::PendingLocalOp::with(|op| {
+                    self.check_stream_premise_at_write(d.gen, &d.deps, op)
+                })
+                .transpose()?;
             }
         }
         journal::PendingLockTag::check_at_write(&self.locks)?;
@@ -1282,6 +1293,7 @@ impl Meta {
     ) -> Result<(Vec<LogRecord>, u64), MetaError> {
         let _admission = journal::PendingAdmission::set(still_admitted);
         let _class = journal::ClassAtJournal::set();
+        let _appends = super::premise::AppendGuardScope::any();
         self.delegate_execute(op, rid, gen, deps, tag, now)
     }
 
@@ -2443,26 +2455,14 @@ impl Meta {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Whether every stream row `deps` names that this node appended as the
-    /// root has shipped (a store error: no). A deposition strands one that
-    /// has not, so an op of a stream this node holds that rests on it is not
-    /// for the fast path: the core parks it (`Core::stream_deps_reached`).
-    /// One atomic load for a node that never appended.
-    pub fn appends_shipped(&self, deps: &crate::Position) -> bool {
-        let tip = self.holder_append_tip();
-        if tip == 0 {
-            return true;
-        }
-        let Ok(shipped) = self.journal_acked_seq() else {
-            return false;
-        };
-        tip <= shipped
-            || deps.streams.iter().all(|(gen, idx)| {
-                self.holder_appends(gen).is_ok_and(|rows| {
-                    rows.iter()
-                        .all(|(row, last)| *row > idx || *last <= shipped)
-                })
-            })
+    /// Whether every row this node appended as the root has shipped (a store
+    /// error: no). While one has not, an op of a stream this node holds is
+    /// not for the fast path: the core orders it
+    /// ([`Self::stream_premise`]). An early look; the store judges again
+    /// under its writer lock.
+    pub fn appends_shipped(&self) -> bool {
+        self.journal_acked_seq()
+            .is_ok_and(|shipped| self.holder_append_tip() <= shipped)
     }
 
     /// Plan 43 C3: this node's unshipped transactions of delegation origin
@@ -6388,6 +6388,8 @@ mod origin_index_tests {
     }
 
     fn run(seed: u64, steps: usize) {
+        // (The walk under test reads the journal; its rows need no premise.)
+        let _off = crate::AppendGuardScope::off();
         let meta = Meta::open_in_memory().unwrap();
         let tag = crate::locks::LockTag::NONE;
         let (d, d2, c, e, f) = (2 << 40, 5 << 40, 6 << 40, 3 << 40, 4 << 40);

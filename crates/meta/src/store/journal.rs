@@ -141,6 +141,11 @@ impl PendingLocalOp {
         PendingLocalOpGuard
     }
 
+    /// The op of the execution under way, if it is one.
+    pub(crate) fn with<R>(f: impl FnOnce(&crate::mutate::MutateOp) -> R) -> Option<R> {
+        PENDING_OP.with(|c| c.borrow().as_ref().and_then(|(_, op)| op.as_ref()).map(f))
+    }
+
     /// Taken by the first journaled transaction that finishes while it is
     /// set, so a second transaction in the same call (none today) could
     /// not claim the same op.

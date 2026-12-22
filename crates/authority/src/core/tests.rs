@@ -23920,9 +23920,13 @@ mod locks {
             seq: 1,
         };
         let tag = constellation_meta::locks::LockTag::NONE;
-        h.meta
-            .delegate_execute(&op, Some(rid), 7, deps, &tag, Now::same(0))
-            .unwrap();
+        {
+            // (The row of a holder that did not know its dependency lost.)
+            let _off = constellation_meta::AppendGuardScope::off();
+            h.meta
+                .delegate_execute(&op, Some(rid), 7, deps, &tag, Now::same(0))
+                .unwrap();
+        }
         // Generation 5 ended at 2: a dependency on its row 3 is lost.
         crate::replica::Replica::void_stream(&h.meta, 5, 2);
         crate::replica::Replica::note_void_cut(&h.meta, 5, 2);
@@ -106492,6 +106496,7 @@ mod route_fence_executor {
             echo: None,
             run_by: None,
             from_journal: false,
+            append_mark: None,
         };
         let now = h.clk();
         assert!(
@@ -106536,6 +106541,7 @@ mod route_fence_executor {
             echo: None,
             run_by: None,
             from_journal: false,
+            append_mark: None,
         };
         let now = h.clk();
         for routed in [0, 7] {
@@ -106606,6 +106612,7 @@ mod route_fence_executor {
             echo: None,
             run_by: None,
             from_journal: false,
+            append_mark: None,
         };
         assert!(h
             .core
@@ -107608,6 +107615,7 @@ mod route_fence_executor {
             echo: h.auto_echo.then(|| h.echo_now(h.core.dl_t().settle_window)),
             run_by: None,
             from_journal: false,
+            append_mark: None,
         };
         let mut out = Vec::new();
         let now = h.clk();
@@ -113495,9 +113503,11 @@ mod root_own_sticky {
         );
         let tip = h.meta.journal_tip().unwrap();
         constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
-        let mut out = archive_and_step(&mut h);
-        h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
-        out.extend(archive_and_step(&mut h));
+        // (No timer runs: the acknowledgement itself wakes the op.)
+        let out = h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: vec![tip],
+        });
         assert!(accepted(&out, rid), "still parked after the ship: {out:?}");
     }
 
@@ -113509,9 +113519,7 @@ mod root_own_sticky {
         let (mut h, dirs, own, _far) = own_stream_beside_an_unshipped_append();
         let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
         assert!(!accepted(&out, rid), "premise: the op waits");
-        h.advance(h.core.cfg.forward_timeout_ms);
-        let mut out = Vec::new();
-        h.core.on_client_deadline(h.clk(), rid, &h.meta, &mut out);
+        let out = fire_until_answered(&mut h, rid);
         assert!(
             replies(&out).iter().any(|(r, reply)| *r == rid
                 && matches!(reply, ClientReply::Outcome(MutateOutcome::Abandoned))),
@@ -113530,45 +113538,218 @@ mod root_own_sticky {
         );
     }
 
+    /// Advances to each armed timer in turn, at most 60 s, until `rid` is
+    /// answered; everything the core did.
+    fn fire_until_answered(h: &mut Harness, rid: Rid) -> Vec<Action> {
+        let until = h.clk().wait.plus(60_000);
+        let mut all = Vec::new();
+        while !replies(&all).iter().any(|(r, _)| *r == rid) {
+            let next = h.core.timers.iter().filter_map(|(id, (_, at))| match at {
+                TimerAt::Wait(w) => Some((*w, *id)),
+                _ => None,
+            });
+            let Some((at, id)) = next.min_by_key(|(w, id)| (*w, id.0)) else {
+                break;
+            };
+            if at > until {
+                break;
+            }
+            let ahead = at.since(h.clk().wait).max(0);
+            h.advance(ahead as u64);
+            all.extend(h.step(Event::Timer { id }));
+        }
+        all
+    }
+
     /// The loss itself: the root is deposed before the append ships and node
-    /// 2's generation ends without the row. No op answered in the own stream
-    /// may then be taken back: neither stopped before nor queued for replay.
+    /// 2's generation ends without the row. The op that rested on it is never
+    /// accepted, in any output from its submission on, and it does not hang:
+    /// it ends with an outcome that says so.
     #[test]
     fn a_deposition_takes_back_no_answered_op_of_the_own_stream() {
-        let (mut h, dirs, own, far) = own_stream_beside_an_unshipped_append();
-        let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
-        let answered = accepted(&out, rid);
-        depose_to_node_2(&mut h);
-        let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
-        let ends = |node, gen| LogRecord::DelegateNodeEnded {
-            node,
-            gen,
-            through: 0,
-        };
-        Replica::apply_segment(&h.meta, seq, 2, 0, &[], &[], &[ends(2, far)]).unwrap();
-        for _ in 0..4 {
-            h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
-            h.step(Event::Activity {
-                last_write: WaitMs(0),
-                acked_seqs: Vec::new(),
-            });
-            if let Some(id) = h.core.dl.stream_timer {
-                h.step(Event::Timer { id });
+        for ended in [true, false] {
+            let (mut h, dirs, own, far) = own_stream_beside_an_unshipped_append();
+            let (rid, mut all) = submit_in(&mut h, 1, dirs[0], "marker");
+            all.extend(depose_to_node_2(&mut h));
+            assert!(!h.meta.appends_shipped(), "premise: still journaled");
+            // The new root's first segment: node 2's generation ends without
+            // the row, or goes on.
+            let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+            let end = LogRecord::DelegateNodeEnded {
+                node: 2,
+                gen: far,
+                through: 0,
+            };
+            let records = if ended { vec![end] } else { Vec::new() };
+            Replica::apply_segment(&h.meta, seq, 2, 0, &[], &[], &records).unwrap();
+            h.meta.strand_appended_below(2).unwrap();
+            assert!(
+                h.meta.holder_appends(far).unwrap().is_empty(),
+                "premise: stranded"
+            );
+            assert!(
+                h.meta.deps_lost_deps(&deps_on(far, 1))
+                    || !h.meta.reaches_streams_deps(&deps_on(far, 1)),
+                "premise: the strand took the append out of the session"
+            );
+            for _ in 0..4 {
+                h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+                all.extend(h.step(Event::Activity {
+                    last_write: WaitMs(0),
+                    acked_seqs: Vec::new(),
+                }));
+                if let Some(id) = h.core.dl.stream_timer {
+                    all.extend(h.step(Event::Timer { id }));
+                }
             }
+            all.extend(fire_until_answered(&mut h, rid));
+            assert!(
+                !accepted(&all, rid),
+                "answered on a row the log never carries (ended {ended})"
+            );
+            assert!(
+                replies(&all).iter().any(|(r, _)| *r == rid),
+                "the op hangs (ended {ended})"
+            );
+            assert!(
+                h.meta.lookup(dirs[0], "marker").unwrap().is_none(),
+                "the op ran (ended {ended})"
+            );
+            assert!(
+                h.core
+                    .dl
+                    .mine
+                    .get(&own)
+                    .is_none_or(|d| d.parked.is_empty()),
+                "still parked (ended {ended})"
+            );
         }
-        let stopped = h.core.dl.mine.get(&own).and_then(|d| d.lost_from);
-        // The new root ends the stopped stream at what its log holds.
-        Replica::apply_segment(&h.meta, seq + 1, 2, 0, &[], &[], &[ends(1, own)]).unwrap();
-        let replayed = h
-            .meta
-            .pending_replays()
-            .unwrap()
-            .iter()
-            .any(|q| q.rid == rid);
+    }
+
+    /// Every wait-clock timer that is due, fired.
+    fn fire_due_waits(h: &mut Harness) -> Vec<Action> {
+        let now = h.clk().wait;
+        let mut due: Vec<TimerId> = (h.core.timers.iter())
+            .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now))
+            .map(|(id, _)| *id)
+            .collect();
+        due.sort_unstable_by_key(|id| id.0);
+        due.into_iter()
+            .flat_map(|id| h.step(Event::Timer { id }))
+            .collect()
+    }
+
+    fn deps_on(gen: u64, idx: u64) -> constellation_meta::Position {
+        let mut deps = constellation_meta::Position::ZERO;
+        assert!(deps.streams.raise(gen, idx));
+        deps
+    }
+
+    /// A peer's op forwarded into the root's own stream waits by the same
+    /// rule. Its requester gives up and settles: the settle is refused for
+    /// good without waiting for the append, and the parked attempt does not
+    /// run when the append ships.
+    #[test]
+    fn a_forwarded_op_that_waits_on_an_append_never_runs_after_its_settle() {
+        let (mut h, dirs, own, far) = own_stream_beside_an_unshipped_append();
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 50,
+        };
+        let op = MutateOp::Create {
+            parent: dirs[0],
+            name: "forwarded".into(),
+            ino: (2 << 40) | 50,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let request = |req: u64, settle: bool| Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(req),
+                rid,
+                op: op.clone(),
+                acked_through: 0,
+                deps: deps_on(far, 1),
+                applied: 0,
+                tag: Default::default(),
+                settle,
+                routed_gen: own,
+                touched_gen: 0,
+                inbox_ever: false,
+                echo: None,
+                df: Default::default(),
+            },
+        };
+        let answers = |out: &[Action]| -> Vec<MutateOutcome> {
+            sends(out)
+                .into_iter()
+                .filter_map(|(to, m)| match m {
+                    PeerMsg::MutateReply { outcome, .. } if to == 2 => Some(outcome.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let out = h.step(request(1, false));
+        assert!(answers(&out).is_empty(), "not parked: {out:?}");
+        assert_eq!(h.core.dl.mine[&own].parked.len(), 1, "premise: parked");
+        let mut out = h.step(request(2, true));
+        for _ in 0..40 {
+            if !answers(&out).is_empty() {
+                break;
+            }
+            h.advance(250);
+            out.extend(fire_due_waits(&mut h));
+        }
+        let settled = answers(&out);
         assert!(
-            !answered || (stopped.is_none() && !replayed),
-            "an answered op was taken back: stopped before {stopped:?}, replayed {replayed}"
+            !settled.is_empty()
+                && settled
+                    .iter()
+                    .all(|o| !matches!(o, MutateOutcome::Accepted { .. })),
+            "the settle is not refused: {out:?}"
         );
+        let tip = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
+        let mut out = h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: vec![tip],
+        });
+        out.extend(archive_and_step(&mut h));
+        assert!(
+            answers(&out)
+                .iter()
+                .all(|o| !matches!(o, MutateOutcome::Accepted { .. })),
+            "ran after its settle: {out:?}"
+        );
+        assert!(h.meta.lookup(dirs[0], "forwarded").unwrap().is_none());
+    }
+
+    /// A subtree that came from another stream whose last rows are appended
+    /// and not shipped: an op on what those rows made waits, whether or not
+    /// its `deps` name them.
+    #[test]
+    fn an_own_stream_op_waits_for_the_append_it_acts_on() {
+        let (h, _dirs, own, _far) = own_stream_beside_an_unshipped_append();
+        let ino = (2 << 40) | 1;
+        let chmod = |ino| MutateOp::Setattr {
+            ino,
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+        };
+        let none = constellation_meta::Position::ZERO;
+        let reached = |op: &MutateOp| {
+            h.core
+                .stream_deps_reached_for(own, &none, Some((op, 0)), &h.meta, None)
+        };
+        assert!(!reached(&chmod(ino)), "acts on an unshipped row");
+        assert!(reached(&chmod(ROOT_INO)), "waits for a row it does not touch");
     }
 
     /// Test 7 (breakdown Q4): a deposed root that is alive keeps its grant:
@@ -123198,6 +123379,7 @@ mod echo_holder {
                     echo: None,
                     run_by: None,
                     from_journal: false,
+                    append_mark: None,
                 },
                 held: false,
                 arrived,
@@ -123258,6 +123440,7 @@ mod echo_holder {
                         touched_gen: 7,
                         inbox_ever: false,
                         echo: Some(echo),
+                        append_mark: None,
                         run_by: run_by.map(|(future, d)| {
                             let at = h.core.fresh_now().honour;
                             if future {
@@ -123343,6 +123526,7 @@ mod echo_holder {
                         echo: None,
                         run_by: Some(run_by),
                         from_journal: false,
+                        append_mark: None,
                     },
                 ),
                 false,

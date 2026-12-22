@@ -413,6 +413,9 @@ pub(crate) struct ClientOp {
     /// Plan 43 C7b: the deadline was moved once to cover this node's own
     /// claim of the lease ([`Core::on_client_deadline_timer`]).
     pub deadline_extended: bool,
+    /// This node's append tip when the op was submitted
+    /// (`Fence::append_mark`).
+    pub append_mark: u64,
     /// ADR-79, ADR-83: an outwait moved the deadline before its plan 43 C7b
     /// claim extension was spent (in any phase): the next firing of the
     /// deadline takes it, whatever the phase then, while this node's claim
@@ -1417,6 +1420,7 @@ impl Core {
                 acquire_retries: 0,
                 deadline,
                 deadline_extended: false,
+                append_mark: replica.holder_append_tip(),
                 claim_owed: false,
                 outwaited: false,
                 timer: None,
@@ -5805,6 +5809,7 @@ impl Core {
                     echo: None,
                     run_by: None,
                     from_journal: matches!(c.origin, Origin::Replay { .. }),
+                    append_mark: Some(c.append_mark),
                 },
             )
         }) else {

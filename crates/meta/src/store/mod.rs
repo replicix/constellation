@@ -133,6 +133,7 @@ pub mod mount;
 pub(crate) mod ns;
 #[cfg(test)]
 mod originwalk_tests;
+pub mod premise;
 pub(crate) mod primaries;
 #[cfg(test)]
 mod primaries_tests;
@@ -890,6 +891,8 @@ pub struct Meta {
     /// and its journal held none then. A cheap gate for
     /// [`Self::holder_append_of`]: a plain delegate never pays its seek.
     pub(crate) holder_append_tip: AtomicU64,
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) append_rule_off: std::sync::atomic::AtomicBool,
     /// ADR-59 part B (D3): whether a drop plan may be stored here, as
     /// `generation << 1 | maybe`. Every write of a plan bumps the generation
     /// and sets `maybe` twice: in its transaction, before the commit, and
@@ -1914,6 +1917,8 @@ impl Meta {
             recent_over_cap: AtomicU64::new(0),
             holder_epoch: Arc::new(AtomicU64::new(0)),
             holder_append_tip: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-util"))]
+            append_rule_off: std::sync::atomic::AtomicBool::new(false),
             drop_plans_state: AtomicU64::new(1),
             drop_plan_written: AtomicBool::new(false),
             drop_plan_read_warned: AtomicBool::new(false),

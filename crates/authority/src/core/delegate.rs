@@ -2888,7 +2888,7 @@ impl Core {
         deps: &Position,
         replica: &dyn Replica,
     ) -> bool {
-        self.stream_deps_reached_for(gen, deps, replica, None)
+        self.stream_deps_reached_for(gen, deps, None, replica, None)
     }
 
     /// [`Self::stream_deps_reached`] for the op `(wait-clock ms now, from,
@@ -2898,12 +2898,13 @@ impl Core {
         &self,
         gen: u64,
         deps: &Position,
+        run: Option<(&MutateOp, u64)>,
         replica: &dyn Replica,
         op: Option<(i64, NodeId, Rid)>,
     ) -> bool {
         self.last_cap_bound
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let reached = self.stream_deps_reached_inner(gen, deps, replica);
+        let reached = self.stream_deps_reached_inner(gen, deps, run, replica);
         if let Some((at, from, rid)) = op {
             let strands = self.stats.local_rolled_back + self.stats.rows_member_copied;
             let capped = !reached
@@ -2940,6 +2941,19 @@ impl Core {
                 .values()
                 .flat_map(|d| d.parked.iter().map(|p| (p.from, p.rid)))
                 .collect();
+            for (_, rid) in ops
+                .open
+                .keys()
+                .filter(|k| k.0 == 0 && parked.contains(*k))
+            {
+                let armed = self
+                    .clients
+                    .get(rid)
+                    .is_some_and(|c| self.timers.contains_key(&c.deadline));
+                if !armed {
+                    self.stats.deps_cap_undated += 1;
+                }
+            }
             let left: Vec<(NodeId, Rid)> = ops
                 .open
                 .keys()
@@ -2977,36 +2991,70 @@ impl Core {
         self.stats.deps_cap_open = ops.open.len() as u64;
     }
 
-    fn stream_deps_reached_inner(&self, gen: u64, deps: &Position, replica: &dyn Replica) -> bool {
-        // A stream this node does not hold counts only below this
-        // node's own unshipped appends of it: a restarted old root's
-        // appended rows raised its session, and the newer tenure's log
-        // may never carry them (fix 1810). Its own streams and the ones
-        // it holds are the replica's.
-        let cap = |g: u64| {
-            if self.dl.mine.contains_key(&g) || self.is_own_stream(g) {
-                u64::MAX
-            } else {
-                self.unshipped_append_cap(g, replica)
-            }
-        };
-        let (reached, here) = if self.is_own_stream(gen) && self.root_tenure() {
-            // The same cap under a tenure: a deposition strands the append,
-            // while the stream's row, answered at once, stays.
-            let here = replica.reaches_streams(deps) && !replica.deps_lost(deps);
-            let shipped = || deps.streams.iter().all(|(g, i)| i == 0 || i <= cap(g));
-            (here && shipped(), here)
+    fn stream_deps_reached_inner(
+        &self,
+        gen: u64,
+        deps: &Position,
+        run: Option<(&MutateOp, u64)>,
+        replica: &dyn Replica,
+    ) -> bool {
+        use constellation_meta::StreamPremise;
+        let own = self.is_own_stream(gen) && self.root_tenure();
+        let here = if own {
+            replica.reaches_streams(deps)
         } else {
-            let reached = replica.reaches_capped(deps, &cap);
-            (reached, reached || replica.reaches(deps))
+            replica.reaches(deps)
         };
-        if !reached && here {
-            self.deps_capped
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.last_cap_bound
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+        if !here {
+            return false;
         }
-        reached
+        // No append of this node's own as the root counts before the log or
+        // its group has it: a restarted old root's appended rows raised its
+        // session, and the newer tenure's log may never carry them (fix
+        // 1810); under a tenure, a deposition strands the append, while the
+        // stream's row, answered at once, stays.
+        let group = self.group_through();
+        // (No op given: the `deps` alone. A journal with no append needs no
+        // keys.)
+        let keys = run
+            .filter(|_| replica.holder_append_tip() != 0)
+            .map(|(op, _)| super::holder::keys_of_op_in(op, replica));
+        let mark = run.map_or(0, |(_, mark)| mark);
+        let premise = replica
+            .stream_premise(gen, deps, keys.as_ref(), mark, group)
+            .unwrap_or_else(|error| {
+                tracing::warn!(node = self.me(), %error, "cannot judge a stream op's premise; it waits");
+                StreamPremise::Unproven
+            });
+        match premise {
+            StreamPremise::Holds => true,
+            // The own stream's premise is gone with its generation (R-H),
+            // under a tenure or after it: the op does not run on `deps`
+            // taken afresh, which would forget the row its client may have
+            // read. Its deadline refuses it for good. Elsewhere the
+            // execution refuses the op or takes its `deps` afresh
+            // (`delegate_execute_inner`).
+            StreamPremise::Lost => !self.is_own_stream(gen),
+            StreamPremise::Absent => false,
+            StreamPremise::Unproven => {
+                self.deps_capped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.last_cap_bound
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// The last journal seq this node's group holds under its own root
+    /// tenure (0: no group, or no tenure).
+    fn group_through(&self) -> u64 {
+        let durable = self.durable_jseq();
+        if self.lease.held.is_some() && !self.lease.lost && durable != u64::MAX {
+            durable
+        } else {
+            0
+        }
     }
 
     /// ADR-55: the index of stream `gen`'s release row that ends the stream,
@@ -5154,10 +5202,19 @@ impl Core {
         acked_through: u64,
         tag: &LockTag,
         settle: bool,
-        fence: super::holder::Fence,
+        mut fence: super::holder::Fence,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> bool {
+        // ADR-55: the appends the op's client can have read (this node's own
+        // op carries the mark of its submission).
+        let mark = match self.clients.get(&rid) {
+            Some(c) if from == 0 => c.append_mark,
+            _ => fence
+                .append_mark
+                .unwrap_or_else(|| replica.holder_append_tip()),
+        };
+        fence.append_mark = Some(mark);
         // ADR-69: an op of this node held for its `deps` overflow is not
         // run here (the guard of every path that runs a client op).
         if from == 0 && self.held_for_overflow(now, rid, replica, out) {
@@ -5300,7 +5357,7 @@ impl Core {
         // The model's rule 1: the delegate waits for `deps` too.
         let reaches = settle_like
             || self.cfg.skip_deleg_dep_wait
-            || self.stream_deps_reached_for(gen, &deps, replica, Some((now.wait.0, from, rid)));
+            || self.stream_deps_reached_for(gen, &deps, Some((op, mark)), replica, Some((now.wait.0, from, rid)));
         // Phase 2b (M8): the read delegations this delegate granted on
         // what the op touches are recalled first.
         let recalling = !settle_like
@@ -6361,7 +6418,17 @@ impl Core {
                 MutateOutcome::Busy
             }
         } else {
-            let executed = replica.delegate_execute(op, Some(rid), gen, deps, tag, now);
+            let executed = {
+                let _appends = if self.cfg.skip_deleg_dep_wait {
+                    constellation_meta::AppendGuardScope::off()
+                } else {
+                    constellation_meta::AppendGuardScope::core(
+                        fence.append_mark.unwrap_or(u64::MAX),
+                        self.group_through(),
+                    )
+                };
+                replica.delegate_execute(op, Some(rid), gen, deps, tag, now)
+            };
             self.stats.deleg_exec_in_cut += replica.take_deleg_exec_in_cut();
             match executed {
                 Ok((records, idx)) => {
@@ -6450,6 +6517,13 @@ impl Core {
                     let refused = self.unvouched(rid, replica.delegate_unvouched(rid, gen));
                     exec_idx = Some(replica.delegate_idx(gen));
                     refused
+                }
+                // The store refused it at the write (`Meta::begin_local`):
+                // nothing ran, so there is no outcome to journal; the op
+                // is asked again.
+                Err(MetaError::NotAdmitted) => {
+                    self.stats.deleg_not_admitted += 1;
+                    MutateOutcome::Busy
                 }
                 Err(e) => {
                     let code = e.code();
@@ -8641,6 +8715,7 @@ impl Core {
                             && self.stream_deps_reached_for(
                                 gen,
                                 &p.deps,
+                                Some((&p.op, p.fence.append_mark.unwrap_or(u64::MAX))),
                                 replica,
                                 Some((now.wait.0, p.from, p.rid)),
                             )
