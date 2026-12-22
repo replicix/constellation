@@ -727,6 +727,58 @@ fn grant_to_renew(h: &mut Harness, ino: Ino, left_ms: u64) {
     h.meta.locks().local_set(ino, local, now);
 }
 
+/// The renewals of a grant whose root cannot be reached read the lease ever
+/// later, up to a forward's timeout: at every answer before.
+#[test]
+fn renewals_without_an_owner_do_not_read_the_lease_in_a_loop() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    lapsing_grant(&mut h, dir);
+    let start = h.now.0;
+    let mut out = Vec::new();
+    h.core.lock_arm_renew_tick(h.clk(), &h.meta, &mut out);
+    let r = alone(&mut h, out, 10_000, 10, |t| {
+        Some(root_lease(start + t as i64 + TTL_MS as i64))
+    });
+    assert!(
+        (10..=30).contains(&r.renewals.len()),
+        "{} reads in 10 s",
+        r.renewals.len()
+    );
+    assert!(r.renewals[1] < 200, "the second waits: {:?}", r.renewals);
+
+    // A grant still good, due since: between the reads the tick keeps to the
+    // owner-poll cadence.
+    let (mut g, dir) = delegate_of_a_dead_root();
+    grant_to_renew(&mut g, dir, 60_000);
+    let start = g.now.0;
+    let mut out = Vec::new();
+    g.core.lock_arm_renew_tick(g.clk(), &g.meta, &mut out);
+    let w = alone(&mut g, out, 10_000, 10, |t| {
+        Some(root_lease(start + t as i64 + TTL_MS as i64))
+    });
+    assert!((5..=30).contains(&w.renewals.len()), "{:?}", w.renewals);
+    assert!(w.steps < 500, "{} steps in 10 s", w.steps);
+
+    // An owner is found and asked, never answers and is out of reach too: the
+    // lease is read soon again, as at first.
+    let now = h.clk();
+    h.core.dl.handed_back.insert(GEN, (2, now.wait, true));
+    let mut out = Vec::new();
+    h.core.on_lock_renew_tick(now, &h.meta, &mut out);
+    assert!(
+        sends(&out)
+            .iter()
+            .any(|(to, m)| *to == 2 && matches!(m, PeerMsg::LockRenew { .. })),
+        "{out:?}"
+    );
+    h.core.note_p2p_result(now, 2, false);
+    let start = h.now.0;
+    let r = alone(&mut h, out, 1_000, 10, |t| {
+        Some(root_lease(start + t as i64 + TTL_MS as i64))
+    });
+    assert!(r.renewals.len() >= 3, "{:?}", r.renewals);
+}
+
 /// A request behind a lapsing grant looks at the lease also when this node
 /// names no root, and when the root it can reach has let the lease go.
 #[test]
