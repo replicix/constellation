@@ -80,8 +80,11 @@ Mutation bodies use postcard encoding.
   pending uploads it awaits from the requester *before* it executes the
   op, so nothing naming them ships, or streams ahead to another node,
   until they are in S3. The requester reports them with
-  `ChunksDurable { from, hashes }` once they are up; the recipient
-  checks S3 itself if that report never comes. Computed when the
+  `ChunksDurable { from, hashes, proven_under }` once they are up;
+  `proven_under` is the condemned pointer it had read before it asked S3.
+  The recipient acknowledges them if it has read the same pointer itself,
+  recently, and it does not list them; else, or if that report never comes,
+  it checks S3 itself. Computed when the
   request is sent, so a retry or a replay by rid names what is pending
   then. The inbox path carries no such list: a manifest goes there only
   after its chunks are up. See

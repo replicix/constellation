@@ -351,7 +351,9 @@ The sequencer enrolls them as pending uploads it awaits from that node,
 ship plan defers the transaction and what depends on it, a delegate's
 stream and backup feed stop before it, and the pre-S3 stream (§4) stops
 before it for every subscriber except the forwarder, which has the bytes.
-The forwarder reports the chunks once they are up (`ChunksDurable`); if
+The forwarder reports the chunks once they are up (`ChunksDurable`), with
+the condemned pointer it had read before; the sequencer takes that only
+under the same pointer read by itself (§14, rule 3). If it does not, or
 the report never comes, the sequencer checks S3 itself (2 s, doubling to
 16 s). Readers on the sequencer, the only node that sees the manifest
 early, wait for the chunk (`CONSTELLATION_REMOTE_CHUNK_WAIT_S`, 60 s).
@@ -3015,9 +3017,11 @@ create a committed reference to nothing. Defense in depth:
    windows, epoch flushes).
 2. **Condemned-list handshake**: before deleting, the round CAS-publishes
    its candidates as the condemned pointer (`gc/condemned.json`, with an
-   epoch) and announces it over gossip, waits one full lease TTL, tails
+   epoch) and announces it over gossip, waits the grace, tails
    the log to head again and re-checks liveness. A writer that is not
    authoritative by then can no longer commit.
+   The grace is the larger of the round's own lease TTL and the one the
+   pointer names, which `fs create` sets and no round lowers.
    **Writers read the pointer only after a dedup hit.** If the upload
    found its object absent (the create created it, or a `HEAD` missed and
    the bytes were PUT), the pointer is not read at all: with the object
@@ -3026,7 +3030,13 @@ create a committed reference to nothing. Defense in depth:
    there, the writer reads the pointer *after* that answer (`If-None-Match`
    on the last ETag, so usually a bodyless `304`):
    - the hash is listed → upload the bytes anyway;
-   - no pointer was ever published → the hit is sound;
+   - there is no pointer → an error, never a sound hit: `fs create` writes
+     it (epoch 0, before `meta.json`) and nothing deletes it, so it was
+     lost, with whatever was condemned in it. The upload fails, its row
+     stays pending, and no round deletes, until an operator restores it
+     with every node stopped (`fs restore-gc-pointer`; the argument is at
+     `restore_condemned_pointer` in `engine/src/gc.rs`);
+   - the pointer names no grace → as if the hash were listed;
    - the hash is not listed and the pointer is the same one the writer
      had read before it sent its existence request → sound: no round
      published in between, so the round whose list was current deletes
@@ -3034,22 +3044,32 @@ create a committed reference to nothing. Defense in depth:
    - otherwise (the pointer moved, or nothing was read before: the first
      hit after a mount) → a `HEAD` sent after the read decides.
 
+   **While no chunk is deleted (ADR-95)** none of this decides anything: an
+   existing chunk is relied on, and is never written over. A node replaces a
+   pointer that is missing, lists chunks or names no grace (an older
+   version's) by an empty one, when it starts and at each round. It may do so
+   only because nothing is deleted, and the code asks the delete switch, not
+   this text (`gc::replace_old_pointer`).
+
    Every execution of this order is one the older "read the pointer
    first" order could produce, so the argument above carries over, and a
    unique small file costs one S3 request instead of two.
 
-   The premise of that argument is that **a hash absent from the current
-   pointer is deleted by no round at all**. Two things hold it up, and
-   neither depends on timing: the lease fencing above (a round deletes
-   only while its own list is current, or at most one fenced batch past
-   the moment another round took the lease), and the carry-over (the new
-   round's pointer lists every still-present, still-unprotected hash the
-   old pointer listed, so whatever that batch deletes is on the new list
-   too — or was found protected by the new round, in which case the
-   committing writer's dedup hit either preceded the old round's
-   publication, and so its commit preceded the old round's post-wait
-   re-check, or saw the old pointer and re-uploaded, which rule 3
-   catches).
+   That argument takes for granted that a hash absent from the current
+   pointer is deleted by no round. **This does not hold with two
+   collectors**: a delete that an old round had sent, or was about to send,
+   when another round took over can still land after a newer list has
+   dropped the hash. A model of two collectors shows it. The lease fencing
+   (a round deletes only while its own list is current, or at most one
+   fenced batch past the moment another round took the lease) and the
+   carry-over (the new round's pointer lists every still-present,
+   still-unprotected hash the old pointer listed) make it rare; they do not
+   exclude it. A `HEAD` sent after such a delete finds the chunk gone; a
+   judgement by the pointer alone does not. So a read of the pointer
+   replaces the `HEAD` only while no delete can hit an unlisted chunk
+   (`gc::unlisted_chunks_are_safe`): today because no chunk is deleted at all
+   (ADR-95), later because a chunk leaves the list only when no delete of it
+   can land any more ([ADR-96](DECISIONS.md#adr-96-a-proof-that-s3-holds-a-chunk-expires-and-a-peers-report-is-one-only-under-the-same-condemned-pointer)).
 3. **Re-upload guard**: an identical-content PUT "resurrects" a condemned
    chunk only if it lands after the delete. So the delete loop `HEAD`s
    each candidate first and keeps any object whose `Last-Modified` moved
@@ -3058,7 +3078,24 @@ create a committed reference to nothing. Defense in depth:
    dangle anything. Portable S3 has no conditional DELETE, so a write
    landing in the `HEAD`→`DELETE` gap remains possible: it needs a
    condemned hit re-PUT in that very gap *and* a commit after the round's
-   second tail.
+   second tail. This is open: the chunk is lost (an ignored test shows it).
+   **A proof expires.** A write skips the upload of a cached chunk only on a
+   proof younger than half the grace that S3 holds it: this node's own PUT,
+   or a hit judged as above, stamped before the request on the HONOUR clock
+   (which counts suspend; WAIT does not). Older or none, the chunk is a
+   pending upload again: one `HEAD` and one pointer read, and the bytes only
+   if S3 lacks them. An S3 GET is no proof (it did not read the pointer), nor
+   is a peer's report by itself: it counts only if this node's own last read
+   of the pointer found the same publication (epoch, publication time, ETag)
+   the peer had read before its request, that one does not list the chunk,
+   and the read is young enough; the proof is then as old as that read. A chunk that only an
+   open session or a scratch file names is evictable under a good proof
+   alone, and a watch renews these proofs with one pointer read (a `HEAD`
+   each where unlisted chunks can be deleted) and uploads a
+   condemned chunk again, from S3 itself if need be. The proof is judged when the row is made; a row that
+   reaches the log later than the other half of the grace is still open. The
+   argument and the open cases are in `engine/src/s3_proof.rs` and
+   `engine/src/chunk_claims.rs`.
 4. **Open-handle holds**: chunks named by a live `holds/*` record are
    exempt (§3, unlink while open), at the mark and again at the re-check
    right before deletion — the TTL wait between the two is the window a

@@ -7657,8 +7657,11 @@ no slot and so could not wait for one in any order.
   time (the holder serves each connection's streams from 32 permits that its
   renewals, heartbeats and settles share), and a body longer than the file
   system's chunk size plus its E2E envelope is refused before it is allocated.
-- Peer bytes never mark a chunk S3-proven: only a spill written by an S3 GET
-  does, and a spill claiming a peer as its source is refused.
+- Peer bytes never mark a chunk S3-proven, and a spill claiming a peer as its
+  source is refused. (Until 2026-12-22 a spill written by an S3 GET did mark
+  it. A GET does not say whether GC has condemned the chunk, so only this
+  node's own PUT or a judged probe does now, and the proof expires: DESIGN
+  §14, rule 3.)
 
 **Rejected**: tuning the counts per chunk size (a table that rots); a floor
 of 16 MiB in flight (quadruples a 1 MiB file system's window and passes the
@@ -7720,7 +7723,7 @@ the control slot holds an open connection, on their own ALPN
   (no fetch for the path idle timeout) is closed by the requester, under the
   lane lock. The holder's endpoint keeps every path pinged, so an idle lane
   would otherwise live for ever.
-- Peer bytes never set `s3_proven`, on a lane or anywhere (ADR-72).
+- Peer bytes never prove that S3 holds a chunk, on a lane or anywhere (ADR-72).
 
 **Rejected**: all connections the same ALPN (the holder could not allow-list,
 cap or skip the restart probe for them); K as a knob (the knee is measured, and
@@ -10880,3 +10883,75 @@ mount (a round warns from 10000), a round reads LISTs that only lengthen,
 and `fsck` reads the whole log. Snapshot reclaim estimates promise space
 that is not freed. Binaries older than this decision still delete, so every
 node that can run GC must be upgraded.
+
+## ADR-96: A proof that S3 holds a chunk expires, and a peer's report is one only under the same condemned pointer
+
+**Status**: decided December 2026.
+
+**Context**: a write skipped the upload of a chunk once S3 had been known to
+hold it, for ever. Bucket GC deletes what no manifest names and tells no
+cache, so a file deleted, collected and written again was published naming a
+chunk the bucket lacked. A peer's report acknowledged rows in the same way,
+although it does not say when S3 answered.
+
+**Decision**
+
+- A proof is this node's own PUT, or a hit that the condemned pointer judged,
+  stamped before the request on the HONOUR clock. It is good for less than
+  half the grace that every GC round waits. `fs create` writes the pointer
+  with that grace; no round lowers it, and one with a shorter TTL waits it.
+- Without a good proof the chunk is a pending upload again.
+- Where chunks are deleted, a missing pointer is an error, never "no round has
+  run", and only `fs restore-gc-pointer` puts it back, with every node stopped.
+  While deletes are off (ADR-95) a node or a round writes it, and gives an old
+  pointer its grace; until then a proof lives half the node's own TTL. The
+  delete switch decides which of the two holds.
+- While no chunk is deleted, an upload that finds its chunk in S3 relies on it
+  without reading the pointer, and does not write it again. The read only told
+  a chunk that a round may delete from one that stays; now all stay, listed or
+  not. Where chunks are deleted (`ChunkStore::resurrecting`) the read is back,
+  with the re-upload it asks for.
+- An older version's round, seen by a newer pointer without a grace, ends every
+  proof of the node that sees it. That limits the harm and does not make old
+  and new versions safe side by side: ADR-95's upgrade rule stands (stop every
+  node, upgrade all, and never run an older `gc run` on the bucket).
+- A peer's report names the pointer the peer had read before its request. It is
+  a proof if this node's own last read found the same publication (epoch,
+  publication time and, where both have it, ETag), that one does not list the
+  chunk, and the read is still young enough. The proof is stamped with the
+  start of **this node's read**. Anything else costs the `HEAD`.
+- A chunk that only an open session or a scratch file names is evictable only
+  under a good proof, and a watch renews these proofs.
+
+**Depends on ADR-95.** The rule for reports is as safe as a `HEAD` only while
+no DELETE can hit a chunk that the current pointer does not list. A model with
+two collectors refutes that premise for the GC described in DESIGN §14: a
+delayed DELETE of the older round can land after a newer list has dropped the
+chunk. If it lands between the peer's PUT and this node's decision, a `HEAD`
+finds the chunk gone and the report rule does not. ADR-95 makes the premise true,
+because no chunk is deleted at all. The design that brings deletes back must
+restore it: a chunk leaves the list only once it is a tombstone or its ETag has
+changed. The code ties the two together (`gc::unlisted_chunks_are_safe`): with
+chunk deletes switched on and without that list rule, a report costs the `HEAD`
+again. The watch over unpublished chunks depends on it in the same way. This
+decision must not be deployed without ADR-95.
+
+**Open.** A proof is judged when a row is made or acknowledged, not again when
+the row ships. A row that waits longer than the proof lives (an outage, a
+suspended machine) can name a chunk deleted meanwhile. Only ADR-95, not this
+decision, keeps that from losing data today.
+
+**Rejected**: stamping a report at its arrival (a report delayed past a newer
+publication would pass just before that round's delete); comparing the epoch
+alone (a restored pointer starts again at 0); trusting the peer's clock; a
+`HEAD` per reported chunk (up to 2.75 per chunk measured, against none
+before); a proof that survives a restart (nothing says what ran meanwhile).
+
+**Verification**: `crates/engine/src/s3_proof.rs` (the rule, and each rejected
+variant as a test that fails under it), `crates/engine/src/upload.rs` (reports),
+`crates/engine/src/view/pending_row_tests/{gc_tests,claim_tests}.rs` (two nodes
+and a GC round), `crates/store-s3/src/gc.rs` (pointer and grace), harness
+`small-file-write-path` (request ceilings).
+
+See: `crates/engine/src/s3_proof.rs`, `crates/engine/src/chunk_claims.rs`,
+`crates/store-s3/src/gc.rs`.

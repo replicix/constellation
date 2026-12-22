@@ -148,6 +148,14 @@ as another directory's, and the message is then the one for an older copy.
 - **Upgrading: a new bucket prefix.** The conditional-update probe writes and
   deletes objects under `mount-probes/`; a deployment whose IAM policy is scoped
   to `mounts/` fails every mount closed until `mount-probes/` is allowed too.
+- **Upgrading: the GC pointer.** Nothing to do. `gc/condemned.json` now names
+  how long GC waits before it deletes. The first node that starts writes the
+  object if an older version left it out, or left the time out. Stop every node
+  before you upgrade and never run an older version, `gc run` included, on the
+  bucket again: it still deletes chunks and does not wait that time.
+  `constellation doctor` and `status` (`gc.condemned_pointer_lost`) tell if the
+  object is missing. `fs restore-gc-pointer` is for a later version that deletes
+  chunks again; this one does not need it.
 - **Upgrading.** A directory that has never mounted under a binary with the
   record has no nonce. It mounts if the node has no record yet; a copy of it is
   refused once the node has mounted under the new binary. Two such copies cannot
