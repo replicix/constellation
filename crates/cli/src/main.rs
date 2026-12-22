@@ -1125,6 +1125,20 @@ enum FsCommand {
         #[arg(long)]
         s3: Option<String>,
     },
+    /// Repair: write `gc/condemned.json`, the list of chunks GC is about to
+    /// delete, for a filesystem that has lost it. NOT NEEDED with this
+    /// version: it deletes no chunk, and every node writes the object itself
+    /// when it starts. STOP EVERY NODE FIRST (every mount, `serve` and
+    /// `gc run`, on every host): a GC round that is still running could go on
+    /// deleting chunks the new, empty list does not name, which loses data.
+    /// Refused when the object exists, while any lease lasts, and for a lease
+    /// TTL after a node's last heartbeat; a node that is suspended or cut off
+    /// is not noticed. Takes one lease TTL.
+    RestoreGcPointer {
+        target: String,
+        #[arg(long)]
+        s3: Option<String>,
+    },
     /// List every registered filesystem and its views.
     List,
 }
@@ -1785,6 +1799,25 @@ fn run() -> Result<()> {
             Ok(())
         }
         Command::Fs {
+            command: FsCommand::RestoreGcPointer { target, s3 },
+        } => {
+            let t = resolve(&target)?;
+            let s3 = target::s3_url(s3, &t)?;
+            eprintln!("this takes one lease TTL");
+            let grace_ms = rt.block_on(async {
+                let backend = backend::open_backend(&s3).await?;
+                let chunks = ChunkStore::new(backend.clone());
+                chunks.load_fs().await?;
+                let mode = lease_mode(&chunks).await?;
+                gc::restore_condemned_pointer(backend, mode).await
+            })?;
+            println!(
+                "gc/condemned.json written, with a grace of {grace_ms} ms; the nodes can be \
+                 started again"
+            );
+            Ok(())
+        }
+        Command::Fs {
             command: FsCommand::Passwd { target, s3 },
         } => {
             let t = resolve(&target)?;
@@ -1889,6 +1922,12 @@ fn run() -> Result<()> {
                     format_version,
                 } => println!("ok ({uuid}, format v{format_version})"),
                 manager::FsState::Unreadable(e) => bail!(e),
+            }
+            if let Some(pointer) = report.gc_pointer {
+                println!(
+                    "gc/condemned.json ................. {}",
+                    pointer.map_or_else(|e| format!("NOT READABLE: {e}"), |()| "ok".into())
+                );
             }
             Ok(())
         }
@@ -3931,6 +3970,16 @@ fn cmd_fs_list(rt: &tokio::runtime::Runtime) -> Result<()> {
     Ok(())
 }
 
+/// How a one-shot command takes a lease on this store.
+async fn lease_mode(chunks: &ChunkStore) -> Result<replicix_objcas::LeaseMode> {
+    let caps = chunks.probe_conditional_writes().await?;
+    Ok(if caps.etag_cas {
+        replicix_objcas::LeaseMode::Cas
+    } else {
+        replicix_objcas::LeaseMode::SingleWriter
+    })
+}
+
 async fn run_gc_cli(
     s3: &str,
     pin: &e2e_pin::PinTarget,
@@ -3976,12 +4025,7 @@ async fn run_gc_cli(
         shipper::bootstrap(&db, &logs).await?;
     }
     let meta = std::sync::Arc::new(Meta::open(db)?);
-    let caps = chunks.probe_conditional_writes().await?;
-    let mode = if caps.etag_cas {
-        replicix_objcas::LeaseMode::Cas
-    } else {
-        replicix_objcas::LeaseMode::SingleWriter
-    };
+    let mode = lease_mode(&chunks).await?;
     let tail = gc::GcTail::standalone(logs, &meta)?;
     gc::run(backend, chunks, meta, mode, verify_only, None, &tail).await
 }

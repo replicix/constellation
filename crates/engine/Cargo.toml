@@ -64,8 +64,11 @@ zeroize = "1.9.0"
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+# A GC round's grace period passes at once in the tests.
+tokio = { workspace = true, features = ["test-util"] }
 # The F1 seams the view tests park writes with (`test-util`).
 constellation-meta = { workspace = true, features = ["test-util"] }
+# Its counting, failing object store.
 constellation-store-s3 = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 # The conformance kit (plan 31 C6), run against the engine by

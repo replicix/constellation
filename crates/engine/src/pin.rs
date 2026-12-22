@@ -290,10 +290,6 @@ impl PinManager {
             match data {
                 Ok(d) => match self.cache.insert(&h, &d, ChunkState::Pinned) {
                     Ok(()) => {
-                        if self.coop.is_none() {
-                            // Straight from an S3 GET (hashed by the store).
-                            self.cache.mark_s3_proven(&h);
-                        }
                         fetched += 1;
                     }
                     Err(e) => {

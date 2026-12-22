@@ -347,19 +347,18 @@ impl Scheduler {
                         // §2.3) — the entry this leaves is `verified`,
                         // and the demand read that follows loads it once
                         // without a second hash.
-                        match scheduler
-                            .cache
-                            .commit_spill(&hash, spill, ChunkState::Clean)
+                        // No S3 proof: the GET did not read the condemned
+                        // pointer (`crate::s3_proof`).
+                        if let Err(error) =
+                            scheduler
+                                .cache
+                                .commit_spill(&hash, spill, ChunkState::Clean)
                         {
-                            // Fetched from S3 and hashed in flight.
-                            Ok(()) => {
-                                scheduler.cache.mark_s3_proven(&hash);
-                            }
-                            Err(error) => tracing::debug!(
+                            tracing::debug!(
                                 chunk = %hash.to_hex(),
                                 %error,
                                 "prefetch cache commit failed"
-                            ),
+                            );
                         }
                         Ok::<_, anyhow::Error>(Some((bytes, service_time)))
                     }

@@ -578,6 +578,7 @@ fn doctor_reports_each_step() {
         Some(FsState::Present { uuid, .. }) => assert_eq!(*uuid, created.meta.uuid.to_string()),
         other => panic!("{other:?}"),
     }
+    assert_eq!(report.gc_pointer, Some(Ok(())));
     assert!(report.cas.unwrap().unwrap().probes.len() > 1);
 }
 

@@ -21,6 +21,12 @@ struct Shared {
 
 fn shared() -> Shared {
     let dir = TempDir::new().unwrap();
+    let store = Arc::new(ChunkStore::new(Arc::new(InMemory::new())));
+    futures::executor::block_on(constellation_store_s3::create_pointer(
+        store.inner(),
+        60_000,
+    ))
+    .unwrap();
     Shared {
         meta: Arc::new(Meta::open_in_memory().unwrap()),
         // With the memory tier on, as in production: a read's shared
@@ -30,7 +36,7 @@ fn shared() -> Shared {
                 .unwrap()
                 .with_memory_cache(64 << 20),
         ),
-        store: Arc::new(ChunkStore::new(Arc::new(InMemory::new()))),
+        store,
         dir,
     }
 }

@@ -863,9 +863,10 @@ impl Vfs for View {
             // and `rmdir` of one answered `EISDIR`).
             match self.meta.scratch_lookup(parent, &name) {
                 Ok(Some(attr)) if attr.kind == InodeKind::Dir => Err(Code::IsDir),
-                Ok(Some(_)) => self
+                Ok(Some(attr)) => self
                     .meta
                     .scratch_unlink(parent, &name)
+                    .map(|()| self.scratch_gone(attr.ino))
                     .map_err(|e| e.code()),
                 Ok(None) => Err(Code::NotFound),
                 Err(e) => Err(e.code()),
@@ -1091,10 +1092,6 @@ impl Vfs for View {
                 r.done(err(error));
                 return;
             }
-            if let Err(error) = self.drain_inode(attr.ino) {
-                r.done(err(error));
-                return;
-            }
             let manifest = match self.meta.scratch_manifest(attr.ino) {
                 Ok(Some(manifest)) => manifest,
                 Ok(None) => Manifest::empty(self.chunk_size).encode(),
@@ -1103,6 +1100,15 @@ impl Vfs for View {
                     return;
                 }
             };
+            // The file's chunks may have gone up long ago, and no log record
+            // names a scratch file: GC may have collected them since.
+            let enrolled = Manifest::decode(&manifest)
+                .map_err(|_| Code::Io)
+                .and_then(|manifest| self.enrol_unproven_chunks(attr.ino, &manifest));
+            if let Err(error) = enrolled.and_then(|()| self.drain_inode(attr.ino)) {
+                r.done(err(error));
+                return;
+            }
             let xattrs = match self.meta.scratch_xattrs(attr.ino) {
                 Ok(xattrs) => xattrs,
                 Err(error) => {
@@ -1139,6 +1145,8 @@ impl Vfs for View {
                     if let Some(attr) = replaced {
                         self.reap_after_unlink(attr.ino);
                     }
+                    // The log names its chunks now.
+                    self.scratch_gone(attr.ino);
                     match self.meta.scratch_unlink(parent, &name) {
                         Ok(()) => r.done(Ok(Renamed {
                             moved: Some(self.out_ino(attr.ino)),

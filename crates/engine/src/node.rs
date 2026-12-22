@@ -985,10 +985,12 @@ impl Engine {
             rt.spawn(async move {
                 // At the start, not only with the first round a day later:
                 // an older version may have left chunks listed.
-                if let Err(error) =
-                    crate::gc::replace_old_pointer(&object_store, crate::lease::lease_ttl_ms())
-                        .await
-                {
+                let replaced = crate::gc::replace_old_pointer(
+                    &object_store,
+                    crate::lease::lease_ttl_ms(),
+                    crate::gc::Deletes::production(),
+                );
+                if let Err(error) = replaced.await {
                     tracing::warn!(%error, "GC: could not replace the condemned pointer");
                 }
                 let mut timer =

@@ -700,6 +700,10 @@ pub enum Payload {
     ChunksDurable {
         from: u64,
         hashes: Vec<[u8; 32]>,
+        /// The condemned pointer (epoch, publication time, ETag) `from` had
+        /// read before it asked S3 for or PUT any of them. `None`: it cannot
+        /// say, and the recipient asks S3 itself.
+        proven_under: Option<(u64, i64, Option<String>)>,
     },
     /// Gossiped RTT vector for holder-driven lease placement.
     PeerRtts {

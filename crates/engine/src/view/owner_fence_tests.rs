@@ -1608,6 +1608,46 @@ fn a_commit_refused_for_an_ended_grant_becomes_a_conflict_copy() {
     );
 }
 
+/// The conflict copy names the chunks of the superseded base as well as the
+/// refused write's own: each one S3 is not known to hold is enrolled.
+#[test]
+fn a_conflict_copy_enrols_the_chunks_of_its_old_base() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let owner = Caller::new(0, 0, Some(me));
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let (file, opened) = f.create(&root, ROOT_INO, "data").unwrap();
+    let ino = file.attr.ino;
+    let size = 2 * u64::from(f.fs.chunk_size);
+    let old = ChunkHash::of(b"a chunk of the base");
+    let (base, _) = Manifest::from_sparse_chunks(
+        f.fs.chunk_size,
+        size,
+        [(1, old)].into_iter().collect(),
+        INLINE_CHUNKS_MAX,
+        ChunkHash::of,
+    );
+    f.meta.set_manifest(ino, &base.encode(), size).unwrap();
+    f.lock(turn.attr.ino, me, crate::locks::now().honour.plus(20_000));
+    let cx = OpCtx::new(OpKind::Write, &owner);
+    assert_eq!(f.write(&cx, ino, opened.fh), Ok(6));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    crate::locks::current_tag().unwrap();
+    crate::locks::advance_test_clock(21_000);
+    assert_eq!(f.fs.flush_inode(ino, false), Err(Code::Io));
+    assert!(
+        f.meta
+            .pending_replays()
+            .unwrap()
+            .iter()
+            .any(|q| q.refused.is_some()),
+        "setup: the copy is queued"
+    );
+    assert_eq!(f.meta.pending_upload_claims(&old, ino).unwrap(), 1);
+}
+
 /// Harness `lock-contention-stalled-owner`: an `fsync` (or a close) whose
 /// own commit is refused for an ended grant — the store read its clock
 /// past the grant's window while the commit waited for the writer lock —

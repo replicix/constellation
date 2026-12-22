@@ -36,6 +36,8 @@ pub struct DoctorReport {
     /// (plan 30 §M4 items 1 and 4).
     pub cas: Option<Result<CasProbeReport, String>>,
     pub filesystem: Option<FsState>,
+    /// Whether the filesystem's `gc/condemned.json` can be read.
+    pub gc_pointer: Option<Result<(), String>>,
 }
 
 impl DoctorReport {
@@ -67,6 +69,7 @@ impl Manager {
                 .map_err(|e| e.to_string()),
             cas: None,
             filesystem: None,
+            gc_pointer: None,
         };
         if !matches!(&report.capabilities, Ok(c) if c.create_if_absent) {
             return Ok(report);
@@ -90,6 +93,10 @@ impl Manager {
             },
             Err(e) => FsState::Unreadable(e.to_string()),
         });
+        if matches!(report.filesystem, Some(FsState::Present { .. })) {
+            let read = store.learn_gc_grace().await;
+            report.gc_pointer = Some(read.map(|_| ()).map_err(|e| e.to_string()));
+        }
         Ok(report)
     }
 }

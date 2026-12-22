@@ -160,6 +160,24 @@ pub const fn deletes_enabled(class: ObjectClass) -> bool {
     }
 }
 
+/// A chunk leaves the condemned list only once no DELETE of it can land any
+/// more. Not so today: a delayed DELETE of an older round can land after a
+/// newer list has dropped the chunk (DESIGN.md §14).
+const LISTED_WHILE_DELETABLE: bool = false;
+
+/// Whether no DELETE can hit a chunk that the current condemned pointer does
+/// not list: what `crate::s3_proof` and `crate::chunk_claims` need to take a
+/// read of the pointer for a look at the chunk. Without it they ask S3 for
+/// the chunk itself, which finds a chunk deleted that late.
+pub(crate) fn unlisted_chunks_are_safe(store: &constellation_store_s3::ChunkStore) -> bool {
+    let chunk_deletes = deletes_enabled(ObjectClass::Chunk) || store.chunks_are_deleted();
+    unlisted_is_safe(chunk_deletes, LISTED_WHILE_DELETABLE)
+}
+
+const fn unlisted_is_safe(chunk_deletes: bool, listed_while_deletable: bool) -> bool {
+    !chunk_deletes || listed_while_deletable
+}
+
 /// Whether a publisher obeys the condemned list of `class`. With the
 /// class off nothing on such a list will be deleted, and a list left over
 /// from an older version must not make anyone defer or upload again.
@@ -286,23 +304,30 @@ async fn take_up_summary(store: &Arc<dyn ObjectStore>, meta: &Meta) -> Result<()
 }
 
 /// While chunks may not be deleted, put an empty condemned pointer with the
-/// grace field where there is none, where one lists chunks (an older
-/// version's round, stopped between condemning and clearing) or where one
-/// lacks the field. A CAS with the next epoch; the pointer is never removed.
-/// Creating a missing one is safe only because no chunk is deleted.
-pub(crate) async fn replace_old_pointer(store: &Arc<dyn ObjectStore>, grace_ms: u64) -> Result<()> {
-    if deletes_enabled(ObjectClass::Chunk) {
+/// grace where there is none, where one lists chunks (an older version's
+/// round, stopped between condemning and clearing) or where one names no
+/// grace. A CAS with the next epoch; the pointer is never removed.
+///
+/// With chunk deletes on this does nothing: what a round is about to delete
+/// is then on the pointer, so only an operator who has stopped every node may
+/// replace a lost one ([`restore_condemned_pointer`]).
+pub(crate) async fn replace_old_pointer(
+    store: &Arc<dyn ObjectStore>,
+    grace_ms: u64,
+    deletes: Deletes,
+) -> Result<()> {
+    if deletes.allows(ObjectClass::Chunk) {
         return Ok(());
     }
-    let current = constellation_store_s3::read_condemned(store).await?;
-    if current.is_none_or(|list| !list.hashes.is_empty() || list.grace_ms.is_none()) {
-        publish_condemned(
-            store,
-            Vec::new(),
-            replicix_objcas::lease::now_unix_ms(),
-            grace_ms,
-        )
-        .await?;
+    match constellation_store_s3::read_condemned(store).await? {
+        None => {
+            constellation_store_s3::create_pointer(store, grace_ms).await?;
+        }
+        Some(list) if !list.hashes.is_empty() || list.grace_ms.is_none() => {
+            let now = replicix_objcas::lease::now_unix_ms();
+            publish_condemned(store, Vec::new(), now, grace_ms).await?;
+        }
+        Some(_) => {}
     }
     Ok(())
 }
@@ -451,14 +476,14 @@ async fn run_held(
     tail: &GcTail,
     lease: &mut crate::singleton::SingletonLease,
 ) -> Result<GcReport> {
-    if !verify_only && !config.deletes.allows(ObjectClass::Chunk) {
+    if !verify_only {
         lease
             .renew()
             .await
             .context("GC stopped before replacing the condemned chunks")?;
         // Another node may have just replaced it, or it may be unreadable:
         // neither is a reason to lose the round.
-        if let Err(error) = replace_old_pointer(&store, config.lease_ttl_ms).await {
+        if let Err(error) = replace_old_pointer(&store, config.lease_ttl_ms, config.deletes).await {
             tracing::warn!(%error, "GC: the old condemned pointer was not replaced");
         }
     }
@@ -655,17 +680,75 @@ async fn run_chunks(
     if let Some(condemned) = &marked.condemned {
         if let Some(peers) = peers {
             peers.announce_condemned(condemned.epoch).await;
+            // This node is not told: what it reports from now on names the round.
+            if let Err(error) = chunks.condemned_now().await {
+                tracing::debug!(%error, "could not read the condemned pointer back");
+            }
         }
         // One complete authority TTL is mandatory. A writer which has not
         // refreshed by then can no longer commit under a valid partition
-        // lease. The `_gc` lease is renewed along the way: it must still
-        // be this round's when the deletes start.
+        // lease. And the published grace, which may be longer than this node's
+        // TTL: writers skip uploads on the strength of it (`crate::s3_proof`).
+        // The `_gc` lease is renewed along the way: it must still be
+        // this round's when the deletes start.
+        let grace_ms = condemned.grace_ms.unwrap_or(0);
         lease
-            .hold_for(std::time::Duration::from_millis(config.lease_ttl_ms))
+            .hold_for(std::time::Duration::from_millis(
+                grace_ms.max(config.lease_ttl_ms),
+            ))
             .await
             .context("waiting out the condemned-list grace period")?;
     }
     sweep_chunks(&store, &chunks, &meta, lease_mode, tail, lease, marked).await
+}
+
+/// One whole chunk round of `meta`'s node under a lease of its own, for
+/// tests outside this module.
+#[cfg(test)]
+pub(crate) async fn round_for_test(
+    store: Arc<dyn ObjectStore>,
+    meta: Arc<Meta>,
+    config: &GcConfig,
+) -> Result<GcReport> {
+    let (report, _) = timed_round_for_test(store, meta, config).await?;
+    Ok(report)
+}
+
+/// [`round_for_test`], and how long the round took on its paused clock.
+#[cfg(test)]
+pub(crate) async fn timed_round_for_test(
+    store: Arc<dyn ObjectStore>,
+    meta: Arc<Meta>,
+    config: &GcConfig,
+) -> Result<(GcReport, std::time::Duration)> {
+    let tail = GcTail::standalone(LogStore::new(store.clone()), &meta)?;
+    let chunks = Arc::new(constellation_store_s3::ChunkStore::new(store.clone()));
+    let mut lease = crate::singleton::SingletonLease::acquire_with_ttl(
+        store.clone(),
+        "_gc",
+        LeaseMode::Cas,
+        60_000,
+    )
+    .await?;
+    // The grace is a real minute: let it pass at once.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let report = run_chunks(
+        store,
+        chunks,
+        meta,
+        LeaseMode::Cas,
+        config,
+        false,
+        None,
+        &tail,
+        &mut lease,
+    )
+    .await;
+    let took = started.elapsed();
+    tokio::time::resume();
+    lease.release().await;
+    Ok((report?, took))
 }
 
 /// The mark phase: tail, reconcile snapshots, list, protect, publish.
@@ -783,6 +866,107 @@ async fn mark_chunks(
         snaps,
         census,
     }))
+}
+
+/// Write the condemned pointer of a file system that has lost it, or was
+/// created before `fs create` wrote one. Refused when there is one. Every
+/// node must be stopped, which this cannot check.
+///
+/// Why it is safe then:
+///
+/// - *No delete is planned.* What a round will delete is in its process
+///   alone. The lost pointer only announced it, and no round resumes from a
+///   pointer: a new one marks afresh, publishes its own list and waits the
+///   whole grace.
+/// - *No delete is on its way.* A round sends its deletes while it holds the
+///   `_gc` lease and gives the lease back after the last was answered. This
+///   takes that lease first, so it waits out one that was killed, and keeps
+///   it for one TTL after the pointer is written: a round that was paused
+///   finds the lease taken when it wants to go on. (S3 executing a killed
+///   round's request later than that is the gap DESIGN.md §14 rule 3 names.)
+/// - *No older proof counts.* Proofs that S3 holds a chunk are in the memory
+///   of the nodes that made them ([`crate::s3_proof`]), so a node started
+///   after this asks S3 again, and learns the grace from this pointer: the
+///   longest lease TTL the bucket names, for the lost one is not known.
+///
+/// A node that keeps running breaks the first point: its round could go on
+/// deleting what the new, empty list does not name. So this refuses while any
+/// node's lease or heartbeat is recent. That finds a node that runs, not one
+/// that is suspended or cut off.
+///
+/// Returns the grace it wrote.
+pub async fn restore_condemned_pointer(
+    store: Arc<dyn ObjectStore>,
+    lease_mode: LeaseMode,
+) -> Result<u64> {
+    restore_with_ttl(store, lease_mode, crate::lease::lease_ttl_ms()).await
+}
+
+async fn restore_with_ttl(
+    store: Arc<dyn ObjectStore>,
+    lease_mode: LeaseMode,
+    ttl_ms: u64,
+) -> Result<u64> {
+    let grace_ms = longest_ttl_of_a_stopped_fs(&store, ttl_ms).await?;
+    let mut lease = crate::singleton::SingletonLease::acquire_with_ttl(
+        store.clone(),
+        "_gc",
+        lease_mode,
+        ttl_ms,
+    )
+    .await
+    .context("no GC round may be running")?;
+    let restored = async {
+        // Again: a node may have started before the lease was taken.
+        longest_ttl_of_a_stopped_fs(&store, ttl_ms).await?;
+        anyhow::ensure!(
+            constellation_store_s3::create_pointer(&store, grace_ms)
+                .await
+                .context("writing gc/condemned.json")?,
+            "gc/condemned.json exists; nothing was changed"
+        );
+        lease
+            .hold_for(std::time::Duration::from_millis(ttl_ms))
+            .await
+            .context("gc/condemned.json is written, but a GC round ran at the same time")
+    }
+    .await;
+    lease.release().await;
+    restored.map(|()| grace_ms)
+}
+
+/// The longest lease TTL any object under `leases/` names, at least `ttl_ms`;
+/// an error if a node seems to run.
+async fn longest_ttl_of_a_stopped_fs(store: &Arc<dyn ObjectStore>, ttl_ms: u64) -> Result<u64> {
+    let now = replicix_objcas::lease::now_unix_ms();
+    let mut longest = ttl_ms;
+    let prefix = Path::from("leases");
+    let objects: Vec<_> = store.list(Some(&prefix)).try_collect().await?;
+    for object in objects {
+        let bytes = store.get(&object.location).await?.bytes().await?;
+        let lease: replicix_objcas::Lease = serde_json::from_slice(&bytes)
+            .with_context(|| format!("reading {}", object.location))?;
+        longest = longest.max(lease.ttl_ms);
+        // Its own error below names the holder of this one.
+        anyhow::ensure!(
+            lease.partition == "_gc" || lease.is_claimable(now),
+            "node {} holds the {} lease: stop every node first",
+            lease.holder,
+            lease.partition
+        );
+    }
+    let recent = now.saturating_sub_unsigned(longest);
+    for (node, promise) in constellation_store_s3::HeartbeatStore::new(store.clone())
+        .read_all()
+        .await?
+    {
+        anyhow::ensure!(
+            promise.written_unix_ms <= recent,
+            "node {node} wrote a heartbeat less than {longest} ms ago: stop every node first, \
+             then try again after that time"
+        );
+    }
+    Ok(longest)
 }
 
 /// The sweep phase, after the grace wait: tail again, re-check liveness,
@@ -1491,6 +1675,80 @@ mod tests {
     use constellation_store_s3::ChunkStore;
     use object_store::memory::InMemory;
 
+    /// A bucket with the condemned pointer a new file system has.
+    async fn bucket() -> Arc<dyn ObjectStore> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        constellation_store_s3::create_pointer(&store, 1)
+            .await
+            .unwrap();
+        store
+    }
+
+    /// Switching chunk deletes on alone must switch the shortcuts off that
+    /// rest on the pointer.
+    #[test]
+    fn chunk_deletes_need_the_list_rule_before_the_pointer_vouches() {
+        assert!(!unlisted_is_safe(true, false));
+        assert!(unlisted_is_safe(true, true));
+        assert!(unlisted_is_safe(false, false));
+        let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let store = || constellation_store_s3::ChunkStore::new(bucket.clone());
+        assert!(unlisted_chunks_are_safe(&store()));
+        assert!(!unlisted_chunks_are_safe(&store().resurrecting()));
+    }
+
+    #[tokio::test]
+    async fn a_pointer_is_restored_only_if_it_is_gone_and_no_round_runs() {
+        use constellation_store_s3::read_condemned;
+        let store = bucket().await;
+        publish_condemned(&store, vec!["aa".into()], 1, 1)
+            .await
+            .unwrap();
+        let restore = || restore_with_ttl(store.clone(), LeaseMode::Cas, 60_000);
+        let error = format!("{:#}", restore().await.unwrap_err());
+        assert!(error.contains("exists"), "{error}");
+        let pointer = read_condemned(&store).await.unwrap().unwrap();
+        assert_eq!((pointer.epoch, pointer.hashes), (1, vec!["aa".to_string()]));
+
+        let key = constellation_store_s3::layout::gc_condemned();
+        store.delete(&key).await.unwrap();
+        let round = gc_lease(&store, 60_000).await;
+        assert!(restore().await.is_err(), "a round holds the lease");
+        assert!(read_condemned(&store).await.unwrap().is_none());
+        round.release().await;
+
+        let leases = replicix_objcas::LeaseStore::new(store.clone(), "p0", LeaseMode::Cas);
+        let held = replicix_objcas::Lease::granted("p0", 9, 1, 90_000);
+        let tag = leases.try_create(&held).await.unwrap();
+        let error = format!("{:#}", restore().await.unwrap_err());
+        assert!(error.contains("node 9 holds the p0 lease"), "{error}");
+        leases.try_swap(&held.released(), &tag).await.unwrap();
+
+        let heartbeats = constellation_store_s3::HeartbeatStore::new(store.clone());
+        let mut beat = constellation_store_s3::Promise::decode(
+            br#"{"v":1,"node":9,"epoch_slack":0,"written_unix_ms":0}"#,
+        )
+        .unwrap();
+        beat.written_unix_ms = replicix_objcas::lease::now_unix_ms();
+        heartbeats.put(&beat).await.unwrap();
+        let error = format!("{:#}", restore().await.unwrap_err());
+        assert!(error.contains("node 9 wrote a heartbeat"), "{error}");
+        beat.written_unix_ms -= 90_001;
+        heartbeats.put(&beat).await.unwrap();
+        assert!(read_condemned(&store).await.unwrap().is_none());
+
+        // It keeps the lease for a TTL after it wrote the pointer.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        assert_eq!(restore().await.unwrap(), 90_000, "the longest TTL");
+        assert!(started.elapsed().as_millis() >= 60_000);
+        tokio::time::resume();
+        let pointer = read_condemned(&store).await.unwrap().unwrap();
+        assert_eq!((pointer.epoch, pointer.hashes), (0, vec![]));
+        assert_eq!(pointer.grace_ms, Some(90_000));
+        gc_lease(&store, 1).await;
+    }
+
     /// A `_gc` lease for a test round, with an explicit TTL.
     async fn gc_lease(
         store: &Arc<dyn ObjectStore>,
@@ -1549,7 +1807,7 @@ mod tests {
     async fn a_round_carries_the_previous_rounds_undeleted_candidates() {
         use constellation_store_s3::read_condemned;
         use replicix_chunkfmt::CompressionSetting;
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         let chunks = Arc::new(ChunkStore::new(store.clone()));
         let old = ChunkHash::of(b"condemned by the previous round");
         let fresh = ChunkHash::of(b"first seen unreferenced by this round");
@@ -1605,7 +1863,7 @@ mod tests {
     #[tokio::test]
     async fn a_paused_round_deletes_nothing_once_another_round_took_the_lease() {
         use replicix_chunkfmt::CompressionSetting;
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         let chunks = Arc::new(ChunkStore::new(store.clone()));
         let x = ChunkHash::of(b"unreferenced everywhere");
         let w = ChunkHash::of(b"referenced by the time the second round marks");
@@ -1714,10 +1972,9 @@ mod tests {
     /// retention pass must mark nothing, however many segments exist.
     #[tokio::test]
     async fn log_retention_prunes_nothing_without_a_commit() {
-        use object_store::memory::InMemory;
         use object_store::PutPayload;
 
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         for seq in 1u64..=300 {
             store
                 .put(
@@ -1748,11 +2005,10 @@ mod tests {
     #[tokio::test]
     async fn log_retention_floors_on_the_head_commits_applied() {
         use constellation_store_s3::{Commit, CommitAgg, Intent};
-        use object_store::memory::InMemory;
         use object_store::PutPayload;
         use std::collections::BTreeMap;
 
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         for seq in 1u64..=300 {
             store
                 .put(
@@ -1890,9 +2146,11 @@ mod tests {
     async fn an_old_condemned_pointer_is_replaced() {
         use constellation_store_s3::read_condemned;
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        replace_old_pointer(&store, 7).await.unwrap();
+        replace_old_pointer(&store, 7, Deletes::production())
+            .await
+            .unwrap();
         let made = read_condemned(&store).await.unwrap().unwrap();
-        assert_eq!((made.epoch, made.grace_ms), (1, Some(7)));
+        assert_eq!((made.epoch, made.grace_ms), (0, Some(7)));
         for old in [
             r#"{"epoch":4,"hashes":["aa"],"published_ms":1}"#,
             r#"{"epoch":4,"hashes":[],"published_ms":1}"#,
@@ -1904,12 +2162,47 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            replace_old_pointer(&store, 7).await.unwrap();
+            replace_old_pointer(&store, 7, Deletes::production())
+                .await
+                .unwrap();
             let now = read_condemned(&store).await.unwrap().unwrap();
             assert_eq!((now.epoch, now.hashes.len(), now.grace_ms), (5, 0, Some(7)));
-            replace_old_pointer(&store, 7).await.unwrap();
+            replace_old_pointer(&store, 7, Deletes::production())
+                .await
+                .unwrap();
             assert_eq!(read_condemned(&store).await.unwrap().unwrap().epoch, 5);
         }
+    }
+
+    /// With chunk deletes on, a lost pointer may have listed what is about to
+    /// be deleted: neither a node's start nor a round may write another.
+    #[tokio::test]
+    async fn a_lost_pointer_is_not_replaced_while_chunks_are_deleted() {
+        use constellation_store_s3::read_condemned;
+        let deletes = Deletes::all_for_tests();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        replace_old_pointer(&store, 7, deletes).await.unwrap();
+        assert!(read_condemned(&store).await.unwrap().is_none());
+        let meta = Arc::new(Meta::open_in_memory().unwrap());
+        let raw = replicix_chunkfmt::CompressionSetting::RAW;
+        constellation_store_s3::ChunkStore::new(store.clone())
+            .put_chunk(&ChunkHash::of(b"garbage"), b"garbage", raw)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let round = round_for_test(store.clone(), meta, &fast_config()).await;
+        let error = format!("{:#}", round.unwrap_err());
+        assert!(error.contains("fs restore-gc-pointer"), "{error}");
+        assert!(read_condemned(&store).await.unwrap().is_none());
+
+        publish_condemned_as(&store, r#"{"epoch":4,"hashes":["aa"],"published_ms":1}"#).await;
+        replace_old_pointer(&store, 7, deletes).await.unwrap();
+        assert_eq!(read_condemned(&store).await.unwrap().unwrap().epoch, 4);
+    }
+
+    async fn publish_condemned_as(store: &Arc<dyn ObjectStore>, json: &'static str) {
+        let key = constellation_store_s3::layout::gc_condemned();
+        store.put(&key, json.into()).await.unwrap();
     }
 
     /// A chunk re-uploaded after it was marked (a writer that found it
@@ -1958,7 +2251,7 @@ mod tests {
             }
         }
 
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         let chunks = Arc::new(ChunkStore::new(store.clone()));
         let content = b"open on node b, unlinked on node a";
         let hash = ChunkHash::of(content);
@@ -2076,7 +2369,6 @@ mod tests {
         use constellation_fs_core::types::ROOT_INO;
         use constellation_meta::MetaStore;
         use constellation_store_s3::{ChunkStore, LogStore};
-        use object_store::memory::InMemory;
         use replicix_chunkfmt::CompressionSetting;
         use replicix_chunkfmt::{ChunkHash, ChunkLayout};
 
@@ -2089,7 +2381,7 @@ mod tests {
             .encode()
         }
 
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         let chunks = Arc::new(ChunkStore::new(store.clone()));
 
         let meta_a = Arc::new(crate::mtree_publish::test_meta());
@@ -2203,7 +2495,7 @@ mod tests {
         use replicix_chunkfmt::CompressionSetting;
         const CS: u32 = 4096;
 
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         let chunks = Arc::new(ChunkStore::new(store.clone()));
         let meta = Arc::new(crate::mtree_publish::test_meta());
         let (manager, _nodes) = crate::snapshot::test_manager(meta.clone(), chunks.clone(), CS);
@@ -2375,7 +2667,7 @@ mod tests {
         use constellation_meta::MetaStore;
         use replicix_chunkfmt::CompressionSetting;
         const CS: u32 = 4096;
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         let chunks = Arc::new(ChunkStore::new(store.clone()));
         let meta = Arc::new(crate::mtree_publish::test_meta());
         let (manager, nodes) = crate::snapshot::test_manager(meta.clone(), chunks.clone(), CS);
@@ -2714,6 +3006,9 @@ mod tests {
             deletes: Deletes::production(),
             ..fast_config()
         };
+        let pointer_key = Path::from("gc/condemned.json");
+        let pointer = fx.store.head(&pointer_key).await.unwrap();
+        assert!(pointer.e_tag.is_some());
         let mut lease = gc_lease(&fx.store, 60_000).await;
         let tail = GcTail::standalone(LogStore::new(fx.store.clone()), &fx.meta).unwrap();
         let report = run_held(
@@ -2993,7 +3288,7 @@ mod tests {
         let touch = knob("CONSTELLATION_BENCH_TOUCH", 20) as usize;
         let full_limit = Duration::from_secs(knob("CONSTELLATION_BENCH_FULL_LIMIT_S", 1800));
 
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = bucket().await;
         let chunks = Arc::new(ChunkStore::new(store.clone()));
         let meta = Arc::new(crate::mtree_publish::test_meta());
         let (manager, _nodes) = crate::snapshot::test_manager(meta.clone(), chunks.clone(), CS);

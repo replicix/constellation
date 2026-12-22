@@ -22,6 +22,7 @@
 pub mod atime;
 pub mod authority_driver;
 pub mod backend;
+mod chunk_claims;
 pub mod completion;
 mod congestion;
 pub mod control;
@@ -69,6 +70,7 @@ pub mod prune;
 mod recovery;
 pub mod registry;
 pub mod reintegrate;
+mod s3_proof;
 pub mod scan;
 pub mod shipper;
 mod singleton;

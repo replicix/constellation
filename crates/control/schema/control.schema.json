@@ -2614,6 +2614,13 @@
         "etag_cas": {
           "type": "boolean"
         },
+        "gc_pointer_error": {
+          "description": "Why `gc/condemned.json` cannot be read, if it cannot.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "versioning": {
           "description": "Plan 30 §M4: bucket versioning as seen on a probe PUT\n(informational).",
           "type": "string"
@@ -3968,6 +3975,10 @@
           "$ref": "#/$defs/GcWaiting",
           "description": "Commits past retention."
         },
+        "condemned_pointer_lost": {
+          "description": "`gc/condemned.json` was missing when this node last read it.",
+          "type": "boolean"
+        },
         "deletion": {
           "description": "The operator's sentence; empty when no class is switched off.",
           "type": "string"
@@ -4009,11 +4020,26 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "unpublished_chunks_lost": {
+          "description": "Chunks of this node's unpublished files (open for writing, scratch)\nthat neither its cache nor S3 has.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unpublished_chunks_unchecked": {
+          "description": "More of them that could not be checked in S3 at the last try.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
         "deletion",
         "switched_off",
+        "condemned_pointer_lost",
+        "unpublished_chunks_lost",
+        "unpublished_chunks_unchecked",
         "last_round_unix_ms",
         "chunks",
         "blobs",

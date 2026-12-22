@@ -288,10 +288,7 @@ impl EngineControl {
                 Some("1")
             );
         api::StatusReport {
-            gc: {
-                crate::gc::refresh_deletion_status(&self.rt, &self.store, &self.meta);
-                crate::gc::deletion_status(&self.meta)
-            },
+            gc: self.gc_status(),
             handover: self.host.handover_status(),
             fs_uuid: self.fs_uuid.clone(),
             backend: self.backend.clone(),
@@ -1967,20 +1964,33 @@ impl EngineControl {
         Ok(text)
     }
 
+    fn gc_status(&self) -> api::GcStatus {
+        crate::gc::refresh_deletion_status(&self.rt, &self.store, &self.meta);
+        let (lost, unchecked) = self.cache.watch_counts();
+        api::GcStatus {
+            condemned_pointer_lost: self.engine.store().pointer_is_lost(),
+            unpublished_chunks_lost: lost,
+            unpublished_chunks_unchecked: unchecked,
+            ..crate::gc::deletion_status(&self.meta)
+        }
+    }
+
     pub(crate) fn doctor(&self) -> std::result::Result<api::DoctorStatus, String> {
         let store = ChunkStore::new(self.store.clone());
         tokio::task::block_in_place(|| {
             self.rt.block_on(async {
                 let caps = store.probe_conditional_writes().await?;
                 let report = replicix_objcas::probe_cas_semantics(store.inner()).await?;
-                Ok::<_, constellation_store_s3::StoreError>((caps, report))
+                let pointer = store.learn_gc_grace().await;
+                Ok::<_, constellation_store_s3::StoreError>((caps, report, pointer))
             })
         })
-        .map(|(caps, report)| api::DoctorStatus {
+        .map(|(caps, report, pointer)| api::DoctorStatus {
             create_if_absent: caps.create_if_absent,
             etag_cas: caps.etag_cas,
             cas_probes: doctor::api_probes(&report),
             versioning: report.versioning.as_str().to_string(),
+            gc_pointer_error: pointer.err().map(|error| error.to_string()),
         })
         .map_err(|error| error.to_string())
     }

@@ -8,6 +8,9 @@ use constellation_fs_core::types::ROOT_INO;
 use object_store::memory::InMemory;
 use tempfile::TempDir;
 
+mod claim_tests;
+mod gc_tests;
+
 const CHUNK: u32 = 1024 * 1024;
 
 struct Env {
@@ -28,16 +31,26 @@ fn env_with(chunk: u32) -> Env {
 }
 
 fn env_with_budget(chunk: u32, staging_budget: u64) -> Env {
+    env_over(Arc::new(InMemory::new()), chunk, staging_budget)
+}
+
+/// A deployment whose GC deletes chunks: the rounds of these tests do.
+fn env_over(bucket: Arc<dyn object_store::ObjectStore>, chunk: u32, staging_budget: u64) -> Env {
+    let store = ChunkStore::new(bucket).resurrecting();
+    env_of(store, chunk, staging_budget, 1 << 30)
+}
+
+fn env_of(store: ChunkStore, chunk: u32, staging_budget: u64, cache_bytes: u64) -> Env {
     let meta = Arc::new(Meta::open_in_memory().unwrap());
     let dir = TempDir::new().unwrap();
     // With the memory tier on: every truncate/clip shape below then also
     // checks that reads never edit (or serve stale) shared chunk bytes.
     let cache = Arc::new(
-        DiskCache::open(dir.path().join("cache"), 1 << 30)
+        DiskCache::open(dir.path().join("cache"), cache_bytes)
             .unwrap()
             .with_memory_cache(64 << 20),
     );
-    let store = Arc::new(ChunkStore::new(Arc::new(InMemory::new())));
+    let store = Arc::new(store);
     let snapshots = Arc::new(crate::snapshot::SnapshotManager::new(
         meta.clone(),
         store.clone(),
@@ -80,6 +93,11 @@ fn env_with_budget(chunk: u32, staging_budget: u64) -> Env {
         .enable_all()
         .build()
         .unwrap();
+    rt.block_on(constellation_store_s3::create_pointer(
+        store.inner(),
+        60_000,
+    ))
+    .unwrap();
     Env {
         fs,
         meta,
@@ -1024,16 +1042,17 @@ fn writing_the_bytes_of_an_unsynced_peer_copy_syncs_the_file_under_the_row() {
     assert_eq!(std::fs::read(e.cache.chunk_path(&hash)).unwrap(), data);
 }
 
-/// Control: an unsynced S3-sourced copy is proven, so no row and no Dirty
+/// Control: an unsynced copy with an S3 proof is durable, so no row and no Dirty
 /// insert: the bytes live in S3 and nothing rests on the local file.
 #[test]
 fn an_unsynced_s3_copy_is_still_known_durable() {
     let e = env();
+    e.rt.block_on(e.store.learn_gc_grace()).unwrap();
     let data = chunk(b'V');
     let hash = ChunkHash::of(&data);
     e.cache.hold_sync(true);
     e.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
-    e.cache.mark_s3_proven(&hash);
+    e.cache.prove_in_s3(&hash, crate::s3_proof::asked_now());
     assert_eq!(e.cache.is_synced(&hash), Some(false));
     assert!(e.fs.chunk_known_durable(&hash).unwrap());
 }
@@ -1052,9 +1071,11 @@ fn a_chunk_this_node_uploaded_is_known_durable() {
     assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
 }
 
-/// Control: a chunk read back from S3 is proven too.
+/// A chunk read back from S3 is not proven: the GET did not ask whether GC
+/// has condemned it. Writing its bytes enrols it, and the pass then finds
+/// it in S3.
 #[test]
-fn a_chunk_read_from_s3_is_known_durable() {
+fn a_chunk_read_from_s3_is_enrolled_when_written_again() {
     let e = env();
     let (ino, bytes) = uploaded_file(&e, "first", 1);
     let hash = ChunkHash::of(&bytes);
@@ -1063,14 +1084,18 @@ fn a_chunk_read_from_s3_is_known_durable() {
     assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
 
     let twin = seal_in(&e, "twin", &bytes);
+    assert_eq!(e.meta.pending_upload_claims(&hash, twin).unwrap(), 1);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Dirty));
+    e.upload_round();
     assert_eq!(e.meta.pending_upload_claims(&hash, twin).unwrap(), 0);
-    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
+    assert!(e.fs.chunk_known_durable(&hash).unwrap());
 }
 
 /// The one predicate behind the four enrolment sites.
 #[test]
 fn known_durable_needs_a_proven_entry_and_no_row() {
     let e = env();
+    e.rt.block_on(e.store.learn_gc_grace()).unwrap();
     let ino = e.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
     let peer = ChunkHash::of(b"peer");
     let proven = ChunkHash::of(b"proven");
@@ -1080,10 +1105,10 @@ fn known_durable_needs_a_proven_entry_and_no_row() {
     e.cache.insert(&peer, b"peer", ChunkState::Clean).unwrap();
     for (h, d) in [(&proven, &b"proven"[..]), (&rowed, b"rowed")] {
         e.cache.insert(h, d, ChunkState::Clean).unwrap();
-        e.cache.mark_s3_proven(h);
+        e.cache.prove_in_s3(h, crate::s3_proof::asked_now());
     }
     e.cache.insert(&dirty, b"dirty", ChunkState::Dirty).unwrap();
-    e.cache.mark_s3_proven(&dirty);
+    e.cache.prove_in_s3(&dirty, crate::s3_proof::asked_now());
     e.meta.add_pending_upload(&rowed, ino).unwrap();
 
     assert!(!e.fs.chunk_known_durable(&peer).unwrap(), "peer copy");
@@ -1096,6 +1121,10 @@ fn known_durable_needs_a_proven_entry_and_no_row() {
         .cache
         .set_state_if(&proven, ChunkState::Clean, ChunkState::Pinned));
     assert!(e.fs.chunk_known_durable(&proven).unwrap(), "Pinned");
+    // The proof expires.
+    e.cache
+        .age_s3_proofs(crate::lease::lease_ttl_ms() as i64 / 2);
+    assert!(!e.fs.chunk_known_durable(&proven).unwrap(), "expired");
 }
 
 // ---- pending chunks stay Dirty across a restart ----

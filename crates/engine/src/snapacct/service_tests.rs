@@ -47,6 +47,8 @@ impl Fixture {
     fn new() -> Fixture {
         let meta = Arc::new(crate::mtree_publish::test_meta());
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        futures::executor::block_on(constellation_store_s3::create_pointer(&store, 60_000))
+            .unwrap();
         let chunks = Arc::new(ChunkStore::new(store.clone()));
         let (manager, nodes) = test_manager(meta.clone(), chunks.clone(), CS);
         Fixture {

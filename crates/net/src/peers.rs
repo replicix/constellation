@@ -1681,6 +1681,7 @@ pub async fn run_gossip<S: PeerService>(
             }
             Payload::CondemnedPublished { epoch } => {
                 tracing::debug!(epoch, "GC condemned pointer was published");
+                service.condemned_published(*epoch);
             }
             Payload::CacheDigest {
                 node_id,
@@ -2178,11 +2179,15 @@ async fn handle_stream<S: PeerService>(
                     .snapshot_batch_requested(requester, req_id, rid, items)
                     .await,
             ),
-            Payload::ChunksDurable { from, hashes } => {
+            Payload::ChunksDurable {
+                from,
+                hashes,
+                proven_under,
+            } => {
                 // Only the node that forwarded the chunks as pending speaks
                 // for them, never a peer on its behalf.
                 if sender_node_id(inner, hex) == Some(from) {
-                    service.chunks_durable(from, hashes).await;
+                    service.chunks_durable(from, hashes, proven_under).await;
                 } else {
                     tracing::warn!(peer = %hex, from, "dropping a chunks-durable report not sent by its node");
                 }
@@ -4550,6 +4555,7 @@ mod tests {
             Payload::ChunksDurable {
                 from: 2,
                 hashes: vec![[1u8; 32]],
+                proven_under: Some((3, 1, Some("e".into()))),
             },
             Payload::LogSubscribe {
                 part: "p".into(),

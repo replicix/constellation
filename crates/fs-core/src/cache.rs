@@ -45,6 +45,7 @@
 use crate::error::CoreError;
 use crate::memcache::{MemCache, MemCacheStats};
 use bytes::Bytes;
+use constellation_types::clock::HonourMs;
 use replicix_chunkfmt::ChunkHash;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -86,17 +87,23 @@ struct Entry {
     /// right in memory once, which says nothing about what a failed
     /// writeback left on the device.
     sync: Durability,
-    /// S3 is known to hold this chunk: the bytes came from an S3 GET of
-    /// it, this node's own PUT or probe of it succeeded, or a durable
-    /// report named it ([`DiskCache::mark_s3_proven`]); never by a tree
-    /// node, which is in S3 only inside a pack. Clear for every
-    /// peer-sourced insert and for a file the startup scan found: a peer
-    /// serves its Dirty writes during a continuation epoch and the
-    /// reader cannot tell, so a peer copy proves nothing about S3, and
-    /// the scan has no memory of what was proven before the restart.
-    /// Only [`DiskCache::s3_backed`] reads it.
-    s3_proven: bool,
-    /// Commits that merged into this entry after it was created. A
+    /// When S3 was last asked about this chunk with the answer that an
+    /// upload may be skipped: this node's own PUT of it, or a probe judged
+    /// by the condemned pointer ([`DiskCache::prove_in_s3`]). The stamp is
+    /// from before the request, and the proof expires: bucket GC deletes a
+    /// chunk no manifest names and tells no cache, so "S3 had it once"
+    /// says nothing (the engine's `s3_proof` module has the rule and the
+    /// argument). `None` for every other source. An S3 GET is not a proof:
+    /// it did not read the pointer, so the chunk may already be condemned.
+    /// A tree node is in S3 only inside a pack. A peer serves its Dirty
+    /// writes during a continuation epoch and the reader cannot tell. The
+    /// startup scan has no memory of what was proven before the restart.
+    s3_proof: Option<HonourMs>,
+    /// The entry was `Pinned` when it became `Dirty`: the upload's
+    /// demotion makes it `Pinned` again ([`DiskCache::demote_uploaded`]).
+    repin: bool,
+    /// Commits that merged into this entry after it was created, and
+    /// changes to `Dirty` ([`DiskCache::make_dirty`]). A
     /// failed directory sync in the creating commit may only undo the
     /// entry while this is still 0: a merger returned `Ok` on the strength
     /// of the entry and may already have written a row for it.
@@ -648,11 +655,44 @@ struct State {
     /// decision that survives restarts, this is "the kernel has a
     /// backing fd on it right now" (plan 38 §3(c)).
     open_pins: HashMap<ChunkHash, u32>,
+    /// Chunks being made `Dirty` for a pending row that is not written
+    /// yet, and by how many callers ([`DiskCache::begin_enrol`]): not
+    /// evictable, and no upload's ack demotes them.
+    enrolling: HashMap<ChunkHash, u32>,
+    /// Chunks something outside the log names ([`DiskCache::name_chunk`]).
+    named: HashMap<ChunkHash, Named>,
+    /// The chunks named for a file rather than by a guard
+    /// ([`DiskCache::keep_named`]).
+    kept: HashMap<u64, Vec<ChunkHash>>,
     used: u64,
     clock: u64,
     digest: DigestLog,
     digest_limit: usize,
 }
+
+/// See [`DiskCache::name_chunk`].
+#[derive(Debug, Default)]
+struct Named {
+    holders: u32,
+    /// The proof of a named chunk that has no entry (it was evicted).
+    proof: Option<HonourMs>,
+}
+
+/// See [`DiskCache::dirty_mark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyMark(u64, u32);
+
+/// One [`DiskCache::named_chunks`] record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedStatus {
+    pub hash: ChunkHash,
+    /// `None`: not cached.
+    pub state: Option<ChunkState>,
+    pub proof: Option<HonourMs>,
+}
+
+/// Tells whether a proof is still good now ([`DiskCache::set_proof_judge`]).
+type ProofJudge = Box<dyn Fn(HonourMs) -> bool + Send + Sync>;
 
 /// Bound so a stalled consumer cannot grow the log without limit.
 /// Past this the log collapses to [`DigestLog::Invalidated`] and the
@@ -735,11 +775,62 @@ fn is_servable(state: ChunkState) -> bool {
     state != ChunkState::Dirty
 }
 
+impl Entry {
+    /// A second commit or a state change of the same content.
+    fn merge(&mut self, state: ChunkState) {
+        let pinned = self.repin || state == ChunkState::Pinned || self.state == ChunkState::Pinned;
+        self.state = merge_state(self.state, state);
+        self.repin = pinned && self.state == ChunkState::Dirty;
+        self.merges = self.merges.saturating_add(1);
+    }
+}
+
 impl State {
+    /// See [`DiskCache::demote_uploaded`].
+    fn demote(&mut self, hash: &ChunkHash, mark: DirtyMark) -> bool {
+        if self.enrolling.contains_key(hash) {
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(hash) else {
+            return false;
+        };
+        if entry.state != ChunkState::Dirty || DirtyMark(entry.id, entry.merges) != mark {
+            return false;
+        }
+        let to = match std::mem::take(&mut entry.repin) {
+            true => ChunkState::Pinned,
+            false => ChunkState::Clean,
+        };
+        entry.state = to;
+        self.note(*hash, Some(ChunkState::Dirty), Some(to));
+        true
+    }
+
+    fn unname(&mut self, hash: &ChunkHash) {
+        if let Some(named) = self.named.get_mut(hash) {
+            named.holders -= 1;
+            if named.holders == 0 {
+                self.named.remove(hash);
+            }
+        }
+    }
+
+    /// Drop an eviction victim's entry; a named chunk keeps its proof.
+    fn evict_entry(&mut self, hash: &ChunkHash) -> Option<Entry> {
+        let entry = self.entries.remove(hash)?;
+        if let Some(named) = self.named.get_mut(hash) {
+            named.proof = entry.s3_proof;
+        }
+        Some(entry)
+    }
+
     fn new(digest_limit: usize) -> Self {
         Self {
             entries: HashMap::new(),
             open_pins: HashMap::new(),
+            enrolling: HashMap::new(),
+            named: HashMap::new(),
+            kept: HashMap::new(),
             used: 0,
             clock: 0,
             digest: DigestLog::default(),
@@ -841,6 +932,12 @@ pub struct DiskCache {
     synced_dirs: Mutex<SyncedDirs>,
     /// Source of [`Entry::id`].
     next_entry_id: AtomicU64,
+    /// Judges the proof of a named chunk that eviction looks at.
+    proof_judge: std::sync::OnceLock<ProofJudge>,
+    /// Someone renews the proofs of the named chunks.
+    watched: std::sync::atomic::AtomicBool,
+    /// See [`Self::watch_counts`].
+    watch_counts: Mutex<(u64, u64)>,
     /// Test-only record of renames and directory fsyncs, in order.
     #[cfg(test)]
     fs_log: Mutex<Vec<FsOp>>,
@@ -931,6 +1028,71 @@ impl Drop for OpenPin {
                 slot.remove();
             } else {
                 *slot.get_mut() -= 1;
+            }
+        }
+    }
+}
+
+/// What a chunk is held for (see the constructors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldKind {
+    /// With the mark of the entry if no row names it: see
+    /// [`ChunkHold::unrowed`].
+    Enrol(Option<DirtyMark>),
+    Name,
+}
+
+/// [`DiskCache::begin_enrol`]'s or [`DiskCache::name_chunk`]'s claim on a
+/// chunk, released when it is dropped. In memory only.
+pub struct ChunkHold {
+    cache: Arc<DiskCache>,
+    hash: ChunkHash,
+    kind: HoldKind,
+}
+
+impl ChunkHold {
+    pub fn hash(&self) -> ChunkHash {
+        self.hash
+    }
+
+    /// For a [`DiskCache::begin_enrol`] guard about to go: no pending row
+    /// names the chunk, looked up after `mark` was read. The last guard to
+    /// go then demotes the entry, as [`DiskCache::demote_uploaded`] does.
+    pub fn unrowed(&mut self, mark: DirtyMark) {
+        if let HoldKind::Enrol(unrowed) = &mut self.kind {
+            *unrowed = Some(mark);
+        }
+    }
+}
+
+impl std::fmt::Debug for ChunkHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkHold")
+            .field("hash", &self.hash.to_hex())
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl Drop for ChunkHold {
+    fn drop(&mut self) {
+        let mut st = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *st;
+        match self.kind {
+            HoldKind::Enrol(unrowed) => {
+                let last = st.enrolling.get_mut(&self.hash).is_none_or(|count| {
+                    *count -= 1;
+                    *count == 0
+                });
+                if last {
+                    st.enrolling.remove(&self.hash);
+                    if let Some(mark) = unrowed {
+                        st.demote(&self.hash, mark);
+                    }
+                }
+            }
+            HoldKind::Name => {
+                st.unname(&self.hash);
             }
         }
     }
@@ -1077,6 +1239,9 @@ impl DiskCache {
             disk_read_bytes: AtomicU64::new(0),
             synced_dirs: Mutex::new(SyncedDirs::default()),
             next_entry_id: AtomicU64::new(0),
+            proof_judge: std::sync::OnceLock::new(),
+            watched: std::sync::atomic::AtomicBool::new(false),
+            watch_counts: Mutex::new((0, 0)),
             #[cfg(test)]
             fs_log: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1188,7 +1353,8 @@ impl DiskCache {
                             // Nobody in this process synced it: after a
                             // restart that says nothing about the device.
                             sync: Durability::Unsynced,
-                            s3_proven: false,
+                            s3_proof: None,
+                            repin: false,
                             merges: 0,
                             id: self.next_entry_id.fetch_add(1, Ordering::Relaxed),
                             damage_logged: false,
@@ -1333,6 +1499,130 @@ impl DiskCache {
             cache: Arc::clone(self),
             hash: *hash,
         })
+    }
+
+    /// Announce that the caller makes `hash` `Dirty` ([`Self::insert`],
+    /// [`Self::make_dirty`]) and then writes a pending row for it. Until
+    /// the guard goes the entry stays: it is not evicted, and
+    /// [`Self::demote_uploaded`] leaves it. Whoever drops the guard without
+    /// having written the row must demote the entry itself.
+    pub fn begin_enrol(self: &Arc<Self>, hash: &ChunkHash) -> ChunkHold {
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .enrolling
+            .entry(*hash)
+            .or_insert(0) += 1;
+        ChunkHold {
+            cache: Arc::clone(self),
+            hash: *hash,
+            kind: HoldKind::Enrol(None),
+        }
+    }
+
+    /// Something that is not in the log names `hash` (an open write
+    /// session, a scratch file): bucket GC does not know that the chunk is
+    /// needed. While a guard lives, the entry is evictable only as long as
+    /// its proof is good ([`Self::set_proof_judge`]), and the proof outlives
+    /// the entry ([`Self::named_chunks`]), so that whoever renews proofs can
+    /// go on watching the evicted chunk in S3.
+    pub fn name_chunk(self: &Arc<Self>, hash: &ChunkHash) -> ChunkHold {
+        self.state
+            .lock()
+            .unwrap()
+            .named
+            .entry(*hash)
+            .or_default()
+            .holders += 1;
+        ChunkHold {
+            cache: Arc::clone(self),
+            hash: *hash,
+            kind: HoldKind::Name,
+        }
+    }
+
+    /// Name `hashes` for the file `owner`, in place of what was named for
+    /// it, until the next call. For a file that outlives every guard, whoever
+    /// removes it: the views of one node share this cache. No hashes: it is
+    /// gone.
+    pub fn keep_named(&self, owner: u64, hashes: Vec<ChunkHash>) {
+        let mut st = self.state.lock().unwrap();
+        for hash in &hashes {
+            st.named.entry(*hash).or_default().holders += 1;
+        }
+        let old = if hashes.is_empty() {
+            st.kept.remove(&owner)
+        } else {
+            st.kept.insert(owner, hashes)
+        };
+        for hash in old.unwrap_or_default() {
+            st.unname(&hash);
+        }
+    }
+
+    /// Every chunk [`Self::name_chunk`] or [`Self::keep_named`] names.
+    pub fn named_chunks(&self) -> Vec<NamedStatus> {
+        let st = self.state.lock().unwrap();
+        st.named
+            .iter()
+            .map(|(hash, named)| {
+                let entry = st.entries.get(hash);
+                NamedStatus {
+                    hash: *hash,
+                    state: entry.map(|e| e.state),
+                    proof: entry.map_or(named.proof, |e| e.s3_proof),
+                }
+            })
+            .collect()
+    }
+
+    /// How to tell whether a proof is still good; the first caller wins.
+    /// Without it no named chunk is evictable.
+    pub fn set_proof_judge(&self, judge: impl Fn(HonourMs) -> bool + Send + Sync + 'static) {
+        let _ = self.proof_judge.set(Box::new(judge));
+    }
+
+    /// Whether the caller is to renew the named chunks' proofs from now on:
+    /// nobody does yet.
+    pub fn begin_watch(&self) -> bool {
+        !self.watched.swap(true, Ordering::SeqCst)
+    }
+
+    /// Of the named chunks, at the watcher's last round: how many neither the
+    /// cache nor S3 had, and how many more it could not renew. For status.
+    pub fn watch_counts(&self) -> (u64, u64) {
+        *self.watch_counts.lock().unwrap()
+    }
+
+    pub fn note_watch(&self, lost: u64, unrenewed: u64) {
+        *self.watch_counts.lock().unwrap() = (lost, unrenewed);
+    }
+
+    /// The watcher died: the next chunk that is named starts another.
+    pub fn abandon_watch(&self) {
+        self.watched.store(false, Ordering::SeqCst);
+    }
+
+    /// The watcher saw no named chunk and wants to stop. `false`: one was
+    /// named meanwhile, and it must go on.
+    pub fn end_watch(&self) -> bool {
+        // Under the lock a chunk is named under, so that a chunk named
+        // after this finds no watcher and starts one.
+        let st = self.state.lock().unwrap();
+        if st.named.is_empty() {
+            self.watched.store(false, Ordering::SeqCst);
+            self.note_watch(0, 0);
+            return true;
+        }
+        false
+    }
+
+    fn proof_is_good(&self, proof: Option<HonourMs>) -> bool {
+        match (proof, self.proof_judge.get()) {
+            (Some(asked), Some(judge)) => judge(asked),
+            _ => false,
+        }
     }
 
     /// [`OpenPin`]s over every chunk (`node.status`'s `cache.open_pins`).
@@ -1925,8 +2215,7 @@ impl DiskCache {
                 }
                 let entry = st.entries.get_mut(hash).expect("checked above");
                 let old = entry.state;
-                entry.state = merge_state(entry.state, state);
-                entry.merges = entry.merges.saturating_add(1);
+                entry.merge(state);
                 let now = entry.state;
                 if replace {
                     entry.size = size;
@@ -1942,7 +2231,7 @@ impl DiskCache {
                 // does: this caller is about to write a row for it.
                 return self.sync_if_durable(state, durable, &path);
             }
-            let victims = plan_eviction(&mut st, size, self.budget, self.memory.as_deref())?;
+            let victims = self.plan_eviction(&mut st, size)?;
             for (victim, _) in &victims {
                 st.note(*victim, Some(ChunkState::Clean), None);
                 self.drop_memory(victim, &mut dropped);
@@ -1952,6 +2241,8 @@ impl DiskCache {
             let atime = st.clock;
             let created = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
             created_id = created;
+            // What S3 holds does not depend on this copy.
+            let named_proof = st.named.get(hash).and_then(|named| named.proof);
             st.entries.insert(
                 *hash,
                 Entry {
@@ -1969,7 +2260,8 @@ impl DiskCache {
                     } else {
                         Durability::Synced
                     },
-                    s3_proven: false,
+                    s3_proof: named_proof,
+                    repin: false,
                     merges: 0,
                     id: created,
                     damage_logged: false,
@@ -2246,8 +2538,7 @@ impl DiskCache {
             if st.entries.get(hash).is_some_and(|e| !needs_own_copy(e)) {
                 let entry = st.entries.get_mut(hash).expect("checked above");
                 let old = entry.state;
-                entry.state = merge_state(entry.state, state);
-                entry.merges = entry.merges.saturating_add(1);
+                entry.merge(state);
                 let now = entry.state;
                 st.note(*hash, Some(old), Some(now));
                 if now == ChunkState::Pinned {
@@ -2276,11 +2567,62 @@ impl DiskCache {
         self.set_state_locked(&mut st, hash, state)
     }
 
+    /// Make the resident copy of `hash` `Dirty` for a pending row the caller
+    /// is about to write (under [`Self::begin_enrol`]). `Ok(false)`: no copy
+    /// is resident. On `Ok(true)` the bytes are on the device: a copy whose
+    /// background sync has not finished is written again, as
+    /// [`Self::insert`] does it.
+    pub fn make_dirty(&self, hash: &ChunkHash) -> Result<bool, CoreError> {
+        {
+            let mut st = self.state.lock().unwrap();
+            let Some(entry) = st.entries.get_mut(hash) else {
+                return Ok(false);
+            };
+            if entry.sync == Durability::Synced {
+                let old = entry.state;
+                entry.merge(ChunkState::Dirty);
+                st.note(*hash, Some(old), Some(ChunkState::Dirty));
+                drop(st);
+                // A Clean commit does not sync its rename.
+                self.sync_if_durable(ChunkState::Dirty, true, &self.path_for(hash))?;
+                return Ok(true);
+            }
+        }
+        match self.get_verified(hash)? {
+            Some(data) => self.insert(hash, &data, ChunkState::Dirty).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Which commit or change to `Dirty` of `hash` was the last one: read it
+    /// before looking for pending rows, then pass it to
+    /// [`Self::demote_uploaded`].
+    pub fn dirty_mark(&self, hash: &ChunkHash) -> Option<DirtyMark> {
+        let st = self.state.lock().unwrap();
+        st.entries.get(hash).map(|e| DirtyMark(e.id, e.merges))
+    }
+
+    /// `hash` has no pending row (left): a `Dirty` entry becomes evictable,
+    /// or `Pinned` again if it was. Nothing changes if the entry was made
+    /// `Dirty` once more since `mark`, or if someone is enrolling it: that
+    /// one's row, or its own demotion, follows.
+    pub fn demote_uploaded(&self, hash: &ChunkHash, mark: DirtyMark) -> bool {
+        self.state.lock().unwrap().demote(hash, mark)
+    }
+
     /// Change a chunk's state only if it is `from` now. Pin and unpin
     /// use it so they never overwrite `Dirty`: a chunk leaves `Dirty`
     /// only through an upload ack ([`Self::set_state`] by the uploader).
     pub fn set_state_if(&self, hash: &ChunkHash, from: ChunkState, to: ChunkState) -> bool {
         let mut st = self.state.lock().unwrap();
+        // Unpinned while it is Dirty: its upload leaves it Clean.
+        if (from, to) == (ChunkState::Pinned, ChunkState::Clean) {
+            if let Some(entry) = st.entries.get_mut(hash) {
+                if entry.state == ChunkState::Dirty {
+                    return std::mem::take(&mut entry.repin);
+                }
+            }
+        }
         if !st.entries.get(hash).is_some_and(|e| e.state == from) {
             return false;
         }
@@ -2302,6 +2644,7 @@ impl DiskCache {
         };
         let old = entry.state;
         entry.state = state;
+        entry.repin = state == ChunkState::Dirty && (entry.repin || old == ChunkState::Pinned);
         st.note(*hash, Some(old), Some(state));
         if state == ChunkState::Pinned {
             self.confirm_promoted(st, hash);
@@ -2378,29 +2721,50 @@ impl DiskCache {
         }
     }
 
-    /// Record that S3 holds `hash` (see `Entry::s3_proven` for who may
-    /// say so). `false`: no such entry.
-    pub fn mark_s3_proven(&self, hash: &ChunkHash) -> bool {
+    /// Record that S3 holds `hash` and that GC had not condemned it, as a
+    /// request sent at `asked` or later answered (see `Entry::s3_proof` for
+    /// who may say so). Keeps the newer of two proofs. `false`: no such
+    /// entry, and nothing names the chunk ([`Self::name_chunk`]).
+    pub fn prove_in_s3(&self, hash: &ChunkHash, asked: HonourMs) -> bool {
         let mut st = self.state.lock().unwrap();
-        let Some(entry) = st.entries.get_mut(hash) else {
-            return false;
+        let st = &mut *st;
+        let proof = match (st.entries.get_mut(hash), st.named.get_mut(hash)) {
+            (Some(entry), _) => &mut entry.s3_proof,
+            (None, Some(named)) => &mut named.proof,
+            (None, None) => return false,
         };
-        entry.s3_proven = true;
+        *proof = (*proof).max(Some(asked));
         true
     }
 
-    /// Whether the cache entry for `hash` proves S3 has the chunk: it is
-    /// `Clean` or `Pinned` and `s3_proven`. A caller deciding to skip
-    /// enrolling an upload must also find no pending row for the hash.
-    pub fn s3_backed(&self, hash: &ChunkHash) -> bool {
+    /// The stamp of the last proof that S3 holds `hash`, if its entry is
+    /// `Clean` or `Pinned`. The caller judges its age, and must also find no
+    /// pending row for the hash before it skips an upload.
+    pub fn s3_proof(&self, hash: &ChunkHash) -> Option<HonourMs> {
         self.state
             .lock()
             .unwrap()
             .entries
             .get(hash)
-            .is_some_and(|e| {
-                e.s3_proven && matches!(e.state, ChunkState::Clean | ChunkState::Pinned)
-            })
+            .filter(|e| matches!(e.state, ChunkState::Clean | ChunkState::Pinned))
+            .and_then(|e| e.s3_proof)
+    }
+
+    /// Whether `hash` has a proof of any age ([`Self::s3_proof`]). For tests
+    /// and reports: never a reason to skip an upload.
+    pub fn s3_backed(&self, hash: &ChunkHash) -> bool {
+        self.s3_proof(hash).is_some()
+    }
+
+    /// Make every proof `by_ms` older, as if that much time had passed.
+    #[doc(hidden)]
+    pub fn age_s3_proofs(&self, by_ms: i64) {
+        let mut st = self.state.lock().unwrap();
+        let st = &mut *st;
+        let entries = st.entries.values_mut().map(|e| &mut e.s3_proof);
+        for proof in entries.chain(st.named.values_mut().map(|n| &mut n.proof)) {
+            *proof = proof.map(|p| HonourMs(p.0.saturating_sub(by_ms)));
+        }
     }
 
     /// At open, before anything reads or serves: re-mark as `Dirty` every
@@ -2497,7 +2861,7 @@ impl DiskCache {
             let mut st = self.state.lock().unwrap();
             let before = st.used;
             let need = st.used.saturating_sub(target_used);
-            let clean = clean_by_recency(&st, self.memory.as_deref());
+            let clean = self.clean_by_recency(&st);
             let mut freed = 0u64;
             let mut victims = Vec::new();
             for (h, sz, _) in clean {
@@ -2508,7 +2872,7 @@ impl DiskCache {
                 victims.push((h, sz));
             }
             for (h, sz) in &victims {
-                st.entries.remove(h);
+                st.evict_entry(h);
                 st.used -= sz;
                 st.note(*h, Some(ChunkState::Clean), None);
                 self.drop_memory(h, &mut dropped);
@@ -2537,6 +2901,69 @@ impl DiskCache {
         };
         self.unlink_absent(&victims);
         Ok(report)
+    }
+
+    /// Clean entries, least recently used first. A chunk resident in the
+    /// memory tier counts as more recent than any that is not: its reads are
+    /// served from memory and so never bump its disk `atime`, and it is by
+    /// construction among the most recently read (the memory budget is a
+    /// small fraction of the disk's).
+    ///
+    /// A chunk whose file someone holds open ([`DiskCache::pin_open`]) is not
+    /// a candidate at all, exactly as a `Pinned` or `Dirty` one is not: this
+    /// is the one filter every eviction path shares ([`DiskCache::prune_to`]
+    /// and [`plan_eviction`] both select through it), so "pin while open"
+    /// (plan 38 §3(c)) is enforced in one place and the cache's `used`
+    /// accounting keeps covering every byte that is still on disk. Neither
+    /// is one that is being enrolled ([`DiskCache::begin_enrol`]), nor a
+    /// named one without a good proof ([`DiskCache::name_chunk`]).
+    fn clean_by_recency(&self, st: &State) -> Vec<(ChunkHash, u64, u64)> {
+        let memory = self.memory.as_deref();
+        let mut clean: Vec<(ChunkHash, u64, u64, bool)> = st
+            .entries
+            .iter()
+            .filter(|(h, e)| {
+                e.state == ChunkState::Clean
+                    && !st.open_pins.contains_key(*h)
+                    && !st.enrolling.contains_key(*h)
+                    && (!st.named.contains_key(*h) || self.proof_is_good(e.s3_proof))
+            })
+            .map(|(h, e)| (*h, e.size, e.atime, memory.is_some_and(|m| m.contains(h))))
+            .collect();
+        clean.sort_by_key(|(_, _, atime, resident)| (*resident, *atime));
+        clean
+            .into_iter()
+            .map(|(h, size, atime, _)| (h, size, atime))
+            .collect()
+    }
+
+    /// Pick clean LRU victims to fit `size`; error if impossible.
+    fn plan_eviction(&self, st: &mut State, size: u64) -> Result<Vec<(ChunkHash, u64)>, CoreError> {
+        if st.used + size <= self.budget {
+            return Ok(Vec::new());
+        }
+        let need = st.used + size - self.budget;
+        let clean = self.clean_by_recency(st);
+        let mut freed = 0u64;
+        let mut victims = Vec::new();
+        for (h, sz, _) in clean {
+            if freed >= need {
+                break;
+            }
+            freed += sz;
+            victims.push((h, sz));
+        }
+        if freed < need {
+            return Err(CoreError::CacheFull {
+                needed: size,
+                available: self.budget.saturating_sub(st.used - freed),
+            });
+        }
+        for (h, sz) in &victims {
+            st.evict_entry(h);
+            st.used -= sz;
+        }
+        Ok(victims)
     }
 
     fn forget(&self, hash: &ChunkHash) {
@@ -2628,66 +3055,6 @@ fn merge_state(old: ChunkState, new: ChunkState) -> ChunkState {
         (Pinned, _) | (_, Pinned) => Pinned,
         _ => Clean,
     }
-}
-
-/// Clean entries, least recently used first. A chunk resident in the
-/// memory tier counts as more recent than any that is not: its reads are
-/// served from memory and so never bump its disk `atime`, and it is by
-/// construction among the most recently read (the memory budget is a
-/// small fraction of the disk's).
-///
-/// A chunk whose file someone holds open ([`DiskCache::pin_open`]) is not
-/// a candidate at all, exactly as a `Pinned` or `Dirty` one is not: this
-/// is the one filter every eviction path shares ([`DiskCache::prune_to`]
-/// and [`plan_eviction`] both select through it), so "pin while open"
-/// (plan 38 §3(c)) is enforced in one place and the cache's `used`
-/// accounting keeps covering every byte that is still on disk.
-fn clean_by_recency(st: &State, memory: Option<&MemCache>) -> Vec<(ChunkHash, u64, u64)> {
-    let mut clean: Vec<(ChunkHash, u64, u64, bool)> = st
-        .entries
-        .iter()
-        .filter(|(h, e)| e.state == ChunkState::Clean && !st.open_pins.contains_key(*h))
-        .map(|(h, e)| (*h, e.size, e.atime, memory.is_some_and(|m| m.contains(h))))
-        .collect();
-    clean.sort_by_key(|(_, _, atime, resident)| (*resident, *atime));
-    clean
-        .into_iter()
-        .map(|(h, size, atime, _)| (h, size, atime))
-        .collect()
-}
-
-/// Pick clean LRU victims to fit `size`; error if impossible.
-fn plan_eviction(
-    st: &mut State,
-    size: u64,
-    budget: u64,
-    memory: Option<&MemCache>,
-) -> Result<Vec<(ChunkHash, u64)>, CoreError> {
-    if st.used + size <= budget {
-        return Ok(Vec::new());
-    }
-    let need = st.used + size - budget;
-    let clean = clean_by_recency(st, memory);
-    let mut freed = 0u64;
-    let mut victims = Vec::new();
-    for (h, sz, _) in clean {
-        if freed >= need {
-            break;
-        }
-        freed += sz;
-        victims.push((h, sz));
-    }
-    if freed < need {
-        return Err(CoreError::CacheFull {
-            needed: size,
-            available: budget.saturating_sub(st.used - freed),
-        });
-    }
-    for (h, sz) in &victims {
-        st.entries.remove(h);
-        st.used -= sz;
-    }
-    Ok(victims)
 }
 
 fn read_dirs(path: &Path) -> Result<Vec<PathBuf>, CoreError> {
@@ -2922,7 +3289,7 @@ mod tests {
     }
 
     #[test]
-    fn s3_proven_is_set_only_by_the_mark_and_lost_on_rescan() {
+    fn an_s3_proof_is_set_only_by_prove_in_s3_and_lost_on_rescan() {
         let dir = TempDir::new().unwrap();
         let (h, d) = chunk(1, 64);
         let (dirty_h, dirty_d) = chunk(2, 64);
@@ -2931,18 +3298,25 @@ mod tests {
             assert!(!c.s3_backed(&h), "absent");
             c.insert(&h, &d, ChunkState::Clean).unwrap();
             assert!(!c.s3_backed(&h), "an insert proves nothing");
-            assert!(c.mark_s3_proven(&h));
+            assert!(c.prove_in_s3(&h, HonourMs(10)));
             assert!(c.s3_backed(&h));
             c.insert(&h, &d, ChunkState::Clean).unwrap();
             assert!(c.s3_backed(&h), "a merging insert keeps the proof");
+            c.prove_in_s3(&h, HonourMs(7));
+            assert_eq!(c.s3_proof(&h), Some(HonourMs(10)), "an older one");
+            c.prove_in_s3(&h, HonourMs(12));
+            assert_eq!(c.s3_proof(&h), Some(HonourMs(12)), "a newer one");
             c.set_state(&h, ChunkState::Pinned);
             assert!(c.s3_backed(&h), "Pinned keeps it");
             c.insert(&dirty_h, &dirty_d, ChunkState::Dirty).unwrap();
-            assert!(c.mark_s3_proven(&dirty_h));
+            assert!(c.prove_in_s3(&dirty_h, HonourMs(10)));
             assert!(!c.s3_backed(&dirty_h), "Dirty is never backed");
             c.set_state(&dirty_h, ChunkState::Clean);
             assert!(c.s3_backed(&dirty_h), "demoted after the upload ack");
-            assert!(!c.mark_s3_proven(&chunk(3, 64).0), "no entry, no mark");
+            assert!(
+                !c.prove_in_s3(&chunk(3, 64).0, HonourMs(10)),
+                "no entry, no mark"
+            );
             c.remove(&h).unwrap();
             c.insert(&h, &d, ChunkState::Clean).unwrap();
             assert!(!c.s3_backed(&h), "a reinserted entry starts unproven");
@@ -2950,6 +3324,117 @@ mod tests {
         let c = DiskCache::open(dir.path(), 4096).unwrap();
         assert!(c.contains(&dirty_h));
         assert!(!c.s3_backed(&dirty_h), "a scanned entry proves nothing");
+    }
+
+    /// A one-chunk cache: what a second insert must evict.
+    fn full(dir: &TempDir) -> (Arc<DiskCache>, ChunkHash, ChunkHash, Vec<u8>) {
+        let c = Arc::new(DiskCache::open(dir.path(), 100).unwrap());
+        let (h, d) = chunk(1, 64);
+        let (other, other_d) = chunk(2, 64);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        (c, h, other, other_d)
+    }
+
+    /// Between the guard and `make_dirty` the entry is still `Clean`.
+    #[test]
+    fn a_chunk_about_to_be_enrolled_is_not_evicted() {
+        let dir = TempDir::new().unwrap();
+        let (c, h, other, d) = full(&dir);
+        let enrol = c.begin_enrol(&h);
+        assert_eq!(c.prune_to(0).unwrap().freed_chunks, 0);
+        assert!(c.insert(&other, &d, ChunkState::Clean).is_err());
+        drop(enrol);
+        c.insert(&other, &d, ChunkState::Clean).unwrap();
+    }
+
+    #[test]
+    fn a_chunk_named_for_a_file_stays_until_the_file_names_others() {
+        let dir = TempDir::new().unwrap();
+        let (c, h, other, d) = full(&dir);
+        c.keep_named(7, vec![h]);
+        c.keep_named(8, vec![h]);
+        c.keep_named(7, vec![h]);
+        c.keep_named(8, Vec::new());
+        assert_eq!(c.prune_to(0).unwrap().freed_chunks, 0);
+        assert_eq!(c.named_chunks().len(), 1);
+        c.keep_named(7, vec![other]);
+        assert_eq!(c.named_chunks()[0].hash, other);
+        c.insert(&other, &d, ChunkState::Clean).unwrap();
+        c.keep_named(7, Vec::new());
+        assert!(c.named_chunks().is_empty());
+        assert_eq!(c.prune_to(0).unwrap().freed_chunks, 1);
+    }
+
+    #[test]
+    fn a_named_chunk_is_evicted_only_under_a_good_proof_and_keeps_it() {
+        let dir = TempDir::new().unwrap();
+        let (c, h, other, d) = full(&dir);
+        c.prove_in_s3(&h, HonourMs(10));
+        let name = c.name_chunk(&h);
+        assert!(c.insert(&other, &d, ChunkState::Clean).is_err(), "no judge");
+        c.set_proof_judge(|asked| asked >= HonourMs(20));
+        assert!(c.insert(&other, &d, ChunkState::Clean).is_err(), "expired");
+        c.prove_in_s3(&h, HonourMs(20));
+        c.insert(&other, &d, ChunkState::Clean).unwrap();
+        let status = |state, proof| NamedStatus {
+            hash: h,
+            state,
+            proof: Some(HonourMs(proof)),
+        };
+        assert_eq!(c.named_chunks(), [status(None, 20)]);
+        assert!(c.prove_in_s3(&h, HonourMs(30)), "renewed while it is away");
+        c.insert(&h, &chunk(1, 64).1, ChunkState::Clean).unwrap();
+        assert_eq!(c.named_chunks(), [status(Some(ChunkState::Clean), 30)]);
+        drop(name);
+        assert!(c.named_chunks().is_empty());
+        assert_eq!(c.prune_to(0).unwrap().freed_chunks, 1);
+    }
+
+    #[test]
+    fn a_dirty_copy_is_demoted_once_and_a_pinned_one_stays_pinned() {
+        let dir = TempDir::new().unwrap();
+        let (c, h, ..) = full(&dir);
+        let mark = |c: &DiskCache| c.dirty_mark(&h).unwrap();
+        for state in [ChunkState::Clean, ChunkState::Pinned] {
+            c.set_state(&h, state);
+            assert!(c.make_dirty(&h).unwrap());
+            assert_eq!(c.state_of(&h), Some(ChunkState::Dirty));
+            let before = mark(&c);
+            assert!(c.make_dirty(&h).unwrap());
+            assert!(!c.demote_uploaded(&h, before), "enrolled again since");
+            let enrol = c.begin_enrol(&h);
+            assert!(!c.demote_uploaded(&h, mark(&c)), "being enrolled");
+            let mut unrowed = c.begin_enrol(&h);
+            unrowed.unrowed(mark(&c));
+            drop(unrowed);
+            assert_eq!(c.state_of(&h), Some(ChunkState::Dirty), "not the last");
+            drop(enrol);
+            assert!(c.demote_uploaded(&h, mark(&c)));
+            assert_eq!(c.state_of(&h), Some(state));
+            assert!(!c.demote_uploaded(&h, mark(&c)));
+        }
+        // Unpinned while it was Dirty.
+        assert!(c.make_dirty(&h).unwrap());
+        assert!(c.set_state_if(&h, ChunkState::Pinned, ChunkState::Clean));
+        assert!(c.demote_uploaded(&h, mark(&c)));
+        assert_eq!(c.state_of(&h), Some(ChunkState::Clean));
+        assert!(!c.make_dirty(&chunk(9, 64).0).unwrap(), "no copy");
+    }
+
+    /// A copy just fetched waits for its background sync; a row must not
+    /// rest on it.
+    #[test]
+    fn a_copy_that_is_not_on_the_device_yet_is_written_again_to_become_dirty() {
+        let dir = TempDir::new().unwrap();
+        let c = DiskCache::open(dir.path(), 4096).unwrap();
+        c.hold_sync(true);
+        let (h, d) = chunk(1, 64);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        assert_eq!(c.state.lock().unwrap().entries[&h].sync, Durability::Queued);
+        assert!(c.make_dirty(&h).unwrap());
+        let st = c.state.lock().unwrap();
+        assert_eq!(st.entries[&h].state, ChunkState::Dirty);
+        assert_eq!(st.entries[&h].sync, Durability::Synced);
     }
 
     #[test]

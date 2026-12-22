@@ -1661,9 +1661,13 @@ pub trait PeerService: Send + Sync + 'static {
         &self,
         _from: u64,
         _hashes: Vec<[u8; 32]>,
+        _proven_under: Option<(u64, i64, Option<String>)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {})
     }
+    /// A GC round published the condemned pointer `_epoch`
+    /// ([`Payload::CondemnedPublished`]). Default: ignored.
+    fn condemned_published(&self, _epoch: u64) {}
     /// Plan 30 §M11, one way: a delegate's stream batch for the root
     /// ([`Payload::DelegateStream`]; acknowledged by the root's own
     /// [`Payload::DelegateStreamAck`]). Default: ignored.

@@ -390,14 +390,9 @@ impl View {
                 spill
                     .read_to_end(&mut bytes)
                     .map_err(|e| format!("spill read_to_end: {e}"))?;
-                if self
-                    .cache
-                    .commit_spill(hash, spill, ChunkState::Clean)
-                    .is_ok()
-                {
-                    // Just fetched from S3 and hashed in flight.
-                    self.cache.mark_s3_proven(hash);
-                }
+                // No S3 proof: the GET did not read the condemned pointer
+                // (`crate::s3_proof`).
+                let _ = self.cache.commit_spill(hash, spill, ChunkState::Clean);
                 // Hashed in flight by `get_chunk_to_writer` on their way
                 // into the spill: the first read of this chunk is a
                 // memory hit rather than a whole-file read and a second
@@ -544,6 +539,8 @@ impl View {
                 file_len: size,
                 base: Some(manifest.clone()),
                 sealed: HashMap::new(),
+                sealed_names: HashMap::new(),
+                enrolling: Mutex::default(),
                 enrolled: HashSet::new(),
                 holes: crate::staging::DirtyRuns::default(),
                 zeroed: crate::staging::DirtyRuns::default(),
@@ -760,10 +757,12 @@ impl View {
                 sealed_any = true;
                 continue;
             }
+            let name = self.name_chunk(&hash);
             let known_durable = self
                 .chunk_known_durable(&hash)
                 .map_err(|error| error.code())?;
             if !known_durable {
+                let _enrol = Enrol::begin(&self.cache, &self.meta, &hash);
                 self.cache
                     .insert(&hash, &data, ChunkState::Dirty)
                     .map_err(|_| Code::NoSpace)?;
@@ -778,6 +777,7 @@ impl View {
                 ws.sealed_base.insert(idx, used);
             }
             ws.sealed.insert(idx, hash);
+            ws.sealed_names.insert(idx, name);
             data.clear();
             ws.seal_buffer = data;
             sealed_any = true;
@@ -806,29 +806,125 @@ impl View {
     ) -> Result<Option<ChunkHash>, Code> {
         ws.enrolled.remove(&idx);
         ws.sealed_base.remove(&idx);
+        ws.sealed_names.remove(&idx);
         Ok(ws.sealed.remove(&idx))
     }
 
     /// Whether S3 is known to hold `hash`: the cache entry is `Clean` or
-    /// `Pinned` and S3-proven ([`DiskCache::s3_backed`]), and no pending
-    /// row names the hash. Presence in the cache is not enough: a peer
-    /// serves its `Dirty` writes during an epoch and the reader stores
-    /// them `Clean`, and a `Dirty` entry may not have its row yet. The
-    /// one predicate every "skip the enrolment" site uses.
+    /// `Pinned` with a proof that has not expired ([`crate::s3_proof`]: GC
+    /// may have deleted the chunk since an older one), and no pending row
+    /// names the hash. Presence in the cache is not enough: a peer serves
+    /// its `Dirty` writes during an epoch and the reader stores them
+    /// `Clean`, and a `Dirty` entry may not have its row yet. The one
+    /// predicate every "skip the enrolment" site uses.
     pub(super) fn chunk_known_durable(&self, hash: &ChunkHash) -> Result<bool, MetaError> {
-        Ok(self.cache.s3_backed(hash) && !self.meta.upload_pending_for_hash(hash)?)
+        Ok(crate::s3_proof::is_fresh(&self.cache, &self.store, hash)
+            && !self.meta.upload_pending_for_hash(hash)?)
+    }
+
+    /// Hold `hash`, which only this node's own state names, until the guard
+    /// goes ([`crate::chunk_claims`]).
+    pub(super) fn name_chunk(&self, hash: &ChunkHash) -> ChunkHold {
+        let hold = self.cache.name_chunk(hash);
+        if self.cache.begin_watch() {
+            self.rt.spawn(crate::chunk_claims::watch_named(
+                Arc::downgrade(&self.cache),
+                self.store.clone(),
+                self.compression,
+            ));
+        }
+        hold
+    }
+
+    /// Whether a manifest about to name `hash`, a chunk cached earlier (a
+    /// sealed one, a scratch file's), must enrol it: it is pending, or its
+    /// proof has expired. The cached copy is then `Dirty` and on the device,
+    /// so that it stays until the upload pass has asked S3, and the caller
+    /// drops the guard once the row is written. A copy already evicted is
+    /// enrolled all the same: the pass finds the chunk in S3, or records it
+    /// lost and holds the manifest back.
+    fn must_enrol(&self, hash: &ChunkHash) -> Result<Option<Enrol>, Code> {
+        let known = self.chunk_known_durable(hash);
+        if known.map_err(|error| error.code())? {
+            return Ok(None);
+        }
+        let enrol = Enrol::begin(&self.cache, &self.meta, hash);
+        self.cache.make_dirty(hash).map_err(|error| {
+            tracing::warn!(%hash, %error, "could not keep a chunk for its upload");
+            match error {
+                constellation_fs_core::CoreError::CacheFull { .. } => Code::NoSpace,
+                _ => Code::Io,
+            }
+        })?;
+        Ok(Some(enrol))
+    }
+
+    /// Enrol for `ino` every chunk `manifest` names that S3 is not known to
+    /// hold: for a manifest composed some time ago, whose chunks went up
+    /// then and which nothing in the log has named since.
+    pub(super) fn enrol_unproven_chunks(&self, ino: Ino, manifest: &Manifest) -> Result<(), Code> {
+        let mut enrols = Vec::new();
+        for hash in &self.named_by(manifest)? {
+            enrols.extend(self.must_enrol(hash)?);
+        }
+        let hashes: Vec<ChunkHash> = enrols.iter().map(Enrol::hash).collect();
+        self.meta
+            .add_pending_uploads(&hashes, ino)
+            .map_err(|error| error.code())
+    }
+
+    /// Every chunk object `manifest` needs in S3: its chunks, and the blob
+    /// its chunk list spilled into, which is stored as a chunk too.
+    fn named_by(&self, manifest: &Manifest) -> Result<BTreeSet<ChunkHash>, Code> {
+        let mut named: BTreeSet<ChunkHash> = self.chunk_list(manifest)?.into_values().collect();
+        if let ChunkInfo::Spilled(blob) = &manifest.chunks {
+            named.insert(*blob);
+        }
+        Ok(named)
+    }
+
+    /// Make `manifest` the scratch file's: its chunks, which no log record
+    /// names, are held until the file goes or is published
+    /// ([`Self::scratch_gone`]), and those of its old manifest until the new
+    /// one is in place.
+    fn set_scratch_manifest(&self, ino: Ino, manifest: &[u8], ws: &WriteState) -> Result<(), Code> {
+        let names = self.named_by(&Manifest::decode(manifest).map_err(|_| Code::Io)?)?;
+        let holds: Vec<ChunkHold> = names.iter().map(|hash| self.name_chunk(hash)).collect();
+        self.meta
+            .scratch_set_manifest(ino, manifest, ws.file_len, ws.mtime_ns, ws.commit_ctime())
+            .map_err(|error| error.code())?;
+        self.cache.keep_named(ino, names.into_iter().collect());
+        drop(holds);
+        // Unlinked since, perhaps through another view: whoever did it may
+        // have let go of the names before they were taken here.
+        if !matches!(self.meta.scratch_getattr(ino), Ok(Some(_)) | Err(_)) {
+            self.scratch_gone(ino);
+        }
+        Ok(())
+    }
+
+    /// The scratch file `ino` was removed or published.
+    pub(super) fn scratch_gone(&self, ino: Ino) {
+        self.cache.keep_named(ino, Vec::new());
     }
 
     /// Insert content as Dirty unless the local durable-set rung proves
     /// S3 already has it. Returns whether this inode must enrol a
-    /// pending row.
-    pub(super) fn cache_for_upload(&self, hash: &ChunkHash, data: &[u8]) -> Result<bool, Code> {
+    /// pending row; `ws` keeps the chunk `Dirty` until then.
+    pub(super) fn cache_for_upload(
+        &self,
+        ws: &WriteState,
+        hash: &ChunkHash,
+        data: &[u8],
+    ) -> Result<bool, Code> {
         let known_durable = self
             .chunk_known_durable(hash)
             .map_err(|error| error.code())?;
         if known_durable {
             return Ok(false);
         }
+        let enrol = Enrol::begin(&self.cache, &self.meta, hash);
+        ws.enrolling.lock().unwrap().push(enrol);
         self.cache
             .insert(hash, data, ChunkState::Dirty)
             .map_err(|_| Code::NoSpace)?;
@@ -1141,20 +1237,11 @@ impl View {
             .compose_manifest(&ws, &base, ws.file_len)
             .map_err(dropped)?;
         if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
-            for hash in &dirty_hashes {
-                self.meta
-                    .add_pending_upload(hash, ino)
-                    .map_err(|e| dropped(e.code()))?;
-            }
             self.meta
-                .scratch_set_manifest(
-                    ino,
-                    &manifest_bytes,
-                    ws.file_len,
-                    ws.mtime_ns,
-                    ws.commit_ctime(),
-                )
+                .add_pending_uploads(&dirty_hashes, ino)
                 .map_err(|e| dropped(e.code()))?;
+            self.set_scratch_manifest(ino, &manifest_bytes, &ws)
+                .map_err(dropped)?;
             ws.staging.discard();
             return Ok(force_through);
         }
@@ -1216,11 +1303,10 @@ impl View {
             if idx >= n_chunks {
                 continue;
             }
-            if self
-                .meta
-                .upload_pending_for_hash(hash)
-                .map_err(|error| error.code())?
-            {
+            // Uploaded since it was sealed is not enough: no manifest has
+            // named the chunk yet, and the session may be days old.
+            if let Some(enrol) = self.must_enrol(hash)? {
+                ws.enrolling.lock().unwrap().push(enrol);
                 dirty_hashes.push(*hash);
             }
             new_hashes.insert(idx, *hash);
@@ -1266,7 +1352,7 @@ impl View {
                 return Ok(None);
             }
             let hash = self.store.hash(&data);
-            let dirty = self.cache_for_upload(&hash, &data)?;
+            let dirty = self.cache_for_upload(ws, &hash, &data)?;
             Ok(Some((hash, dirty)))
         })?;
         for (idx, outcome) in jobs.into_iter().zip(outcomes) {
@@ -1309,7 +1395,7 @@ impl View {
                             new_hashes.remove(&idx);
                         } else {
                             let hash = self.store.hash(&data);
-                            if self.cache_for_upload(&hash, &data)? {
+                            if self.cache_for_upload(ws, &hash, &data)? {
                                 dirty_hashes.push(hash);
                             }
                             new_hashes.insert(idx, hash);
@@ -1329,7 +1415,7 @@ impl View {
         );
         if let Some(blob) = spill {
             let bh = self.store.hash(&blob);
-            if self.cache_for_upload(&bh, &blob)? {
+            if self.cache_for_upload(ws, &bh, &blob)? {
                 dirty_hashes.push(bh);
             }
         }
@@ -1803,13 +1889,26 @@ impl View {
             return false;
         };
         for hash in &c.dirty {
-            let durable = self.chunk_known_durable(hash).unwrap_or(false);
-            if !durable {
-                if let Err(error) = self.meta.add_pending_upload(hash, c.ino) {
-                    tracing::warn!(ino = c.ino, %error, "enrolling a refused commit's chunk failed");
-                    return false;
-                }
+            let enrolled = self.must_enrol(hash).and_then(|enrol| match enrol {
+                Some(_row_follows) => self
+                    .meta
+                    .add_pending_upload(hash, c.ino)
+                    .map_err(|error| error.code()),
+                None => Ok(()),
+            });
+            if let Err(error) = enrolled {
+                tracing::warn!(ino = c.ino, %error, "enrolling a refused commit's chunk failed");
+                return false;
             }
+        }
+        // The rest too: the base the image was composed on is superseded, so
+        // nothing live may name its chunks. If the list cannot be read the
+        // copy is still queued: dropping it would lose the writes for sure.
+        let rest = Manifest::decode(&c.manifest)
+            .map_err(|_| Code::Io)
+            .and_then(|manifest| self.enrol_unproven_chunks(c.ino, &manifest));
+        if let Err(error) = rest {
+            tracing::warn!(ino = c.ino, %error, "could not check the older chunks of a conflict copy in S3");
         }
         let rid = constellation_meta::Rid {
             node: h.node_id,

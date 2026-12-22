@@ -15,6 +15,13 @@ pub(super) struct WriteState {
     pub(super) file_len: u64,
     pub(super) base: Option<Manifest>,
     pub(super) sealed: HashMap<u64, ChunkHash>,
+    /// The cache's hold on each sealed chunk: nothing else names it until a
+    /// flush commits ([`crate::chunk_claims`]).
+    pub(super) sealed_names: HashMap<u64, ChunkHold>,
+    /// The chunks a flush of this session makes `Dirty`, until the commit
+    /// has written their pending rows or the flush has failed. (A lock: the
+    /// compose's workers add to it.)
+    pub(super) enrolling: Mutex<Vec<Enrol>>,
     /// The sealed indices whose seal enrolled a pending-upload claim
     /// (`seal_crossed_chunks` skips the claim for content already known
     /// durable). Unsealing withdraws exactly that claim and no other:
@@ -491,7 +498,8 @@ impl WriteShards {
     }
 
     /// Put a detached session back.
-    pub(super) fn reattach(&self, ino: Ino, ws: WriteState) {
+    pub(super) fn reattach(&self, ino: Ino, mut ws: WriteState) {
+        ws.enrolling.get_mut().unwrap().clear();
         let mut shard = self.lock(ino);
         self.detached[ino as usize % WRITE_SHARDS]
             .lock()

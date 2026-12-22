@@ -152,6 +152,9 @@ fn doctor_checks(fs: &str, report: &DoctorReport, checks: &mut Vec<FsDoctorCheck
             },
         );
     }
+    if let Some(pointer) = &report.gc_pointer {
+        check("gc/condemned.json", pointer.clone().map(|()| "ok".into()));
+    }
 }
 
 impl EngineControl {

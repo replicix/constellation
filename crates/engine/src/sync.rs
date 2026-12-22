@@ -371,10 +371,13 @@ pub enum SyncRequest {
         reply: tokio::sync::oneshot::Sender<crate::authority_driver::MutateReplyParts>,
     },
     /// `from` reports chunks it forwarded as pending durable in S3: ack
-    /// the rows this node awaits for them (`meta::store::remote`).
+    /// the rows this node awaits for them (`meta::store::remote`), if this
+    /// node finds so too (`crate::upload::ack_reported`).
     ChunksDurable {
         from: u64,
         hashes: Vec<ChunkHash>,
+        /// The condemned pointer `from` had read before its requests.
+        proven_under: Option<constellation_store_s3::PointerSeen>,
         reply: tokio::sync::oneshot::Sender<()>,
     },
     /// This node's own mutation, when the FUSE fast path could not

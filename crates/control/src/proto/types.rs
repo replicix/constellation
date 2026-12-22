@@ -131,6 +131,8 @@ pub struct DoctorStatus {
     /// Plan 30 §M4: bucket versioning as seen on a probe PUT
     /// (informational).
     pub versioning: String,
+    /// Why `gc/condemned.json` cannot be read, if it cannot.
+    pub gc_pointer_error: Option<String>,
 }
 
 /// One conditional-write probe (plan 30 §M4).
@@ -1524,6 +1526,13 @@ pub struct GcStatus {
     pub deletion: String,
     /// The classes GC deletes nothing of.
     pub switched_off: Vec<String>,
+    /// `gc/condemned.json` was missing when this node last read it.
+    pub condemned_pointer_lost: bool,
+    /// Chunks of this node's unpublished files (open for writing, scratch)
+    /// that neither its cache nor S3 has.
+    pub unpublished_chunks_lost: u64,
+    /// More of them that could not be checked in S3 at the last try.
+    pub unpublished_chunks_unchecked: u64,
     /// When the counts were taken; 0 = this node has run no round.
     pub last_round_unix_ms: i64,
     pub chunks: GcWaiting,

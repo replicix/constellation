@@ -555,12 +555,24 @@ impl constellation_net::PeerService for P2pBridge {
         self.node_id
     }
 
+    fn condemned_published(&self, epoch: u64) {
+        let coop = self.coop.clone();
+        tokio::spawn(async move { coop.look_at_pointer(epoch).await });
+    }
+
     fn chunks_durable(
         &self,
         from: u64,
         hashes: Vec<[u8; 32]>,
+        proven_under: Option<(u64, i64, Option<String>)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
+            let proven_under = proven_under.map(|(epoch, published_ms, e_tag)| {
+                constellation_store_s3::PointerSeen {
+                    id: constellation_store_s3::PointerId::from_parts((epoch, published_ms)),
+                    e_tag,
+                }
+            });
             let (reply, done) = tokio::sync::oneshot::channel();
             let hashes = hashes
                 .into_iter()
@@ -571,6 +583,7 @@ impl constellation_net::PeerService for P2pBridge {
                 .send(sync::SyncRequest::ChunksDurable {
                     from,
                     hashes,
+                    proven_under,
                     reply,
                 })
                 .is_ok()

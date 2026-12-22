@@ -4003,47 +4003,39 @@ impl Driver {
             SyncRequest::ChunksDurable {
                 from,
                 hashes,
+                proven_under,
                 reply,
             } => {
-                self.deps.upload.note_reported(&hashes);
-                match self.deps.meta.ack_remote_chunks(&hashes) {
-                    Ok(acked) => {
-                        for (hash, _) in &acked {
-                            // The reporter put it in S3 (or found it there).
-                            self.deps.cache.mark_s3_proven(hash);
-                            // Content this node also held dirty (it wrote the
-                            // same bytes) is durable now: evictable again.
-                            if !self.deps.meta.upload_pending_for_hash(hash).unwrap_or(true)
-                                && self.deps.cache.state_of(hash)
-                                    == Some(constellation_fs_core::cache::ChunkState::Dirty)
-                            {
-                                self.deps.cache.set_state(
-                                    hash,
-                                    constellation_fs_core::cache::ChunkState::Clean,
-                                );
-                            }
-                            self.deps.upload.forget_remote_poll(hash);
-                        }
-                        tracing::debug!(
-                            from,
-                            reported = hashes.len(),
-                            acked = acked.len(),
-                            "forwarded chunks reported durable"
-                        );
-                        let _ = reply.send(());
-                        if acked.is_empty() {
-                            None
-                        } else {
-                            // Ship what they held back.
-                            control(Control::Nudge, ControlReply::None)
-                        }
+                // Taken at once, so that the sender does not wait for S3 and
+                // send it again; judged by this node's own look at S3, off
+                // the driver. What fails here is polled for (`upload`).
+                let _ = reply.send(());
+                let Uploader {
+                    cache,
+                    meta,
+                    store,
+                    upload,
+                    ..
+                } = self.uploader();
+                let sync_tx = self.sync_tx.clone();
+                tokio::spawn(async move {
+                    let reported = hashes.len();
+                    let acked = crate::upload::ack_reported(
+                        &cache,
+                        &meta,
+                        &store,
+                        &upload,
+                        hashes,
+                        proven_under,
+                    )
+                    .await;
+                    tracing::debug!(from, reported, acked, "forwarded chunks reported durable");
+                    if acked > 0 {
+                        // Ship what they held back.
+                        let _ = sync_tx.send(SyncRequest::Nudge);
                     }
-                    Err(error) => {
-                        tracing::warn!(%error, from, "could not ack reported chunks");
-                        let _ = reply.send(());
-                        None
-                    }
-                }
+                });
+                None
             }
             SyncRequest::DrainInode { ino, fsync, reply } => {
                 let upload = self.uploader();
@@ -4132,11 +4124,9 @@ impl Driver {
                 // await them here — enrolled before the op can execute,
                 // so no row of this node naming them is ever releasable
                 // without them (`meta::store::remote`). An op that ends
-                // up refused or executed elsewhere leaves rows the
-                // requester's report (or this node's S3 check) acks.
-                // A report that overtook this forward already covers
-                // what it names.
-                let pending = self.deps.upload.not_reported(pending);
+                // up refused or executed elsewhere leaves rows
+                // this node's S3 check acks (at once after the requester's
+                // report, also one that overtook this forward).
                 if !pending.is_empty() {
                     if let MutateOp::SetManifest { ino, .. } = &op {
                         if let Err(error) = self
@@ -6291,7 +6281,7 @@ impl Driver {
                 // above found no forward to report it to: owe it now.
                 for hash in &pending {
                     if !self.deps.meta.upload_pending_for_hash(hash).unwrap_or(true) {
-                        self.deps.upload.note_up(hash);
+                        self.deps.upload.note_up(hash, None);
                     }
                 }
                 let pending: Vec<[u8; 32]> = pending.iter().map(|h| h.0).collect();
@@ -7783,14 +7773,31 @@ impl Uploader {
             } else {
                 self.upload.report_delivered(crate::upload::REPORT_TO_ALL);
                 for peer in known {
-                    reports.entry(peer.node_id).or_default().extend(&all);
+                    reports
+                        .entry(peer.node_id)
+                        .or_default()
+                        .extend(all.iter().cloned());
                 }
             }
         }
-        let sends = reports.into_iter().map(|(node, hashes)| {
+        // One message per node and condemned pointer (nearly always one).
+        let mut messages: Vec<(u64, Vec<crate::upload::Durable>)> = Vec::new();
+        for (node, mut chunks) in reports {
+            while let Some((_, seen)) = chunks.first().cloned() {
+                let (same, rest) = chunks.into_iter().partition(|(_, s)| *s == seen);
+                messages.push((node, same));
+                chunks = rest;
+            }
+        }
+        let sends = messages.into_iter().map(|(node, chunks)| {
+            let seen = chunks.first().and_then(|(_, seen)| seen.clone());
             let payload = Payload::ChunksDurable {
                 from: self.node_id,
-                hashes: hashes.iter().map(|h| h.0).collect(),
+                hashes: chunks.iter().map(|(h, _)| h.0).collect(),
+                proven_under: seen.map(|seen| {
+                    let (epoch, published_ms) = seen.id.to_parts();
+                    (epoch, published_ms, seen.e_tag)
+                }),
             };
             async move {
                 let sent = tokio::time::timeout(
@@ -7803,10 +7810,10 @@ impl Uploader {
                 } else {
                     tracing::debug!(
                         node,
-                        chunks = hashes.len(),
+                        chunks = chunks.len(),
                         "durable report not delivered; retried at the next pass"
                     );
-                    self.upload.requeue_report(node, hashes);
+                    self.upload.requeue_report(node, chunks);
                 }
             }
         });
@@ -8354,6 +8361,9 @@ impl ChunkHandoff {
         }
         let req_id = replicix_objcas::lease::now_unix_ms() as u64;
         'peer: for peer in targets {
+            // The peer asks S3 only once this request has reached it.
+            let seen = self.store.pointer_seen();
+            let asked = crate::s3_proof::asked_now();
             for batch in hashes.chunks(CHUNK_HANDOFF_BATCH) {
                 let payload = constellation_net::Payload::ChunkHandoff {
                     requester: self.node_id,
@@ -8386,11 +8396,12 @@ impl ChunkHandoff {
             .await;
             for hash in &hashes {
                 self.upload.existence.insert(hash);
-                self.upload.note_up(hash);
-                self.cache.mark_s3_proven(hash);
-                if !self.meta.upload_pending_for_hash(hash).unwrap_or(true) {
-                    self.cache
-                        .set_state(hash, constellation_fs_core::cache::ChunkState::Clean);
+                self.upload.note_up(hash, seen.clone());
+                self.cache.prove_in_s3(hash, asked);
+                if let Err(error) =
+                    crate::chunk_claims::demote_if_settled(&self.cache, &self.meta, hash)
+                {
+                    tracing::warn!(%hash, %error, "could not look for a chunk's pending rows");
                 }
             }
             self.upload.handoff.ok.fetch_add(1, Relaxed);
@@ -8443,11 +8454,13 @@ impl ChunkHandoff {
             return false;
         };
         let uploaded = hashes.clone();
+        let proven_under = self.store.pointer_seen();
         let results: Vec<Result<()>> = futures::stream::iter(hashes.into_iter().map(|hash| {
             let coop = coop.clone();
             async move {
                 let data = coop.fetch_handed_off(requester, &hash).await?;
                 let mode = self.upload.put_mode(&hash, data.len());
+                let asked = crate::s3_proof::asked_now();
                 self.store
                     .put_chunk_mode(&hash, &data, self.compression, mode)
                     .await?;
@@ -8460,7 +8473,7 @@ impl ChunkHandoff {
                     );
                 }
                 // The PUT above succeeded.
-                self.cache.mark_s3_proven(&hash);
+                self.cache.prove_in_s3(&hash, asked);
                 self.upload
                     .handoff
                     .accepted
@@ -8490,6 +8503,7 @@ impl ChunkHandoff {
             .send(SyncRequest::ChunksDurable {
                 from: requester,
                 hashes: uploaded,
+                proven_under,
                 reply,
             })
             .is_ok()
@@ -11691,8 +11705,13 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
-        /// Node 2: accepts every handoff, records every durable report.
-        struct Sequencer(Mutex<Vec<[u8; 32]>>);
+        /// Node 2: accepts every handoff, records every durable report,
+        /// and when the last handoff arrived.
+        #[derive(Default)]
+        struct Sequencer(
+            Mutex<Vec<[u8; 32]>>,
+            Mutex<Option<constellation_types::clock::HonourMs>>,
+        );
         impl constellation_net::PeerService for Sequencer {
             fn segment_published(&self, _part: &str, _seq: u64, _epoch: u64) {}
             fn lease_requested(
@@ -11720,6 +11739,8 @@ mod tests {
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>>
             {
                 Box::pin(async move {
+                    *self.1.lock().unwrap() = Some(crate::s3_proof::asked_now());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                     Payload::ChunkHandoffReply {
                         req_id,
                         uploaded: true,
@@ -11730,6 +11751,7 @@ mod tests {
                 &self,
                 _from: u64,
                 hashes: Vec<[u8; 32]>,
+                _proven_under: Option<(u64, i64, Option<String>)>,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
                 Box::pin(async move { self.0.lock().unwrap().extend(hashes) })
             }
@@ -11760,7 +11782,7 @@ mod tests {
         let peers_b = Peers::new(pb, 2);
         peers_a.refresh_registry(registry.clone());
         peers_b.refresh_registry(registry);
-        let sequencer = Arc::new(Sequencer(Mutex::new(Vec::new())));
+        let sequencer = Arc::new(Sequencer::default());
         {
             let (peers_b, sequencer) = (peers_b.clone(), sequencer.clone());
             tokio::spawn(async move { peers_b.serve(sequencer).await });
@@ -11783,6 +11805,7 @@ mod tests {
                     &Payload::ChunksDurable {
                         from: 1,
                         hashes: Vec::new(),
+                        proven_under: None,
                     },
                 ),
             )
@@ -11825,7 +11848,7 @@ mod tests {
         let handoff = ChunkHandoff {
             node_id: 1,
             meta: meta.clone(),
-            cache,
+            cache: cache.clone(),
             store,
             compression: CompressionSetting::RAW,
             upload: upload.clone(),
@@ -11842,6 +11865,9 @@ mod tests {
             "the chunk went up through the peer"
         );
         assert!(!meta.upload_pending_for_ino(ino).unwrap());
+        let proof = cache.s3_proof(&hash).expect("the peer's PUT is a proof");
+        let arrived = sequencer.1.lock().unwrap().unwrap();
+        assert!(proof <= arrived, "stamped before the peer was asked");
         assert_eq!(
             *sequencer.0.lock().unwrap(),
             vec![hash.0],

@@ -195,11 +195,12 @@ use write_gate::*;
 
 pub(crate) use synthetic::SyntheticNode;
 
+use crate::chunk_claims::Enrol;
 use crate::staging::{GenCounter, Staging, StagingBudget};
 use crate::sync::SyncRequest;
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use constellation_fs_core::cache::{CacheVerify, ChunkState, DiskCache, OpenPin};
+use constellation_fs_core::cache::{CacheVerify, ChunkHold, ChunkState, DiskCache, OpenPin};
 use constellation_fs_core::manifest::{decode_chunk_list, ChunkInfo, Manifest, SparseChunks};
 use constellation_fs_core::{FileAttr, Ino, InodeKind, INLINE_CHUNKS_MAX};
 use constellation_meta::{Meta, MetaError, MetaStore, ReadKey};
@@ -211,7 +212,7 @@ use constellation_vfs::{
 };
 use replicix_chunkfmt::ChunkHash;
 use replicix_chunkfmt::CompressionSetting;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -403,6 +404,8 @@ pub struct View {
     cache: Arc<DiskCache>,
     rt: Handle,
     chunk_size: u32,
+    /// Of a condemned chunk that is uploaded again ([`crate::chunk_claims`]).
+    compression: CompressionSetting,
     writes: WriteShards,
     /// Per-inode ordering of write-session operations (see [`InodeOps`]).
     inode_ops: InodeOps,
@@ -569,7 +572,10 @@ fn staging_code(e: &crate::staging::StagingError) -> Code {
 }
 
 impl View {
-    pub fn new(deps: FsDependencies, chunk_size: u32, _compression: CompressionSetting) -> Self {
+    pub fn new(deps: FsDependencies, chunk_size: u32, compression: CompressionSetting) -> Self {
+        let judge = deps.store.clone();
+        deps.cache
+            .set_proof_judge(move |asked| crate::s3_proof::is_good(asked, &judge));
         let prefetch = crate::prefetch::Prefetcher::new(
             deps.rt.clone(),
             deps.store.clone(),
@@ -583,6 +589,7 @@ impl View {
             cache: deps.cache,
             rt: deps.rt,
             chunk_size,
+            compression,
             writes: WriteShards::new(),
             inode_ops: InodeOps::new(),
             opens: Mutex::new(HashMap::new()),

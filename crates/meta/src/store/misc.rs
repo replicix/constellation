@@ -446,8 +446,18 @@ impl Meta {
     /// An upload satisfies every claim at once ([`Self::ack_upload`]
     /// removes the row).
     pub fn add_pending_upload(&self, hash: &ChunkHash, ino: Ino) -> Result<(), MetaError> {
+        self.add_pending_uploads(std::slice::from_ref(hash), ino)
+    }
+
+    /// [`Self::add_pending_upload`] for each of `hashes`, in one transaction.
+    pub fn add_pending_uploads(&self, hashes: &[ChunkHash], ino: Ino) -> Result<(), MetaError> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.db.write_tx();
-        add_pending_claim_tx(&mut tx, self, hash, ino)?;
+        for hash in hashes {
+            add_pending_claim_tx(&mut tx, self, hash, ino)?;
+        }
         tx.commit()?;
         Ok(())
     }

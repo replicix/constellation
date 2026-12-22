@@ -450,6 +450,18 @@ struct Fetched {
 }
 
 impl Coop {
+    /// A GC round published the condemned pointer `epoch`. Know it from now
+    /// on, so that this node's reports name the pointer the others see
+    /// (`crate::s3_proof`). Not vital: they ask S3 otherwise.
+    pub(crate) async fn look_at_pointer(&self, epoch: u64) {
+        let look = self
+            .store
+            .look_unless(|look| look.seen.id.to_parts().0 >= epoch);
+        if let Err(error) = look.await {
+            tracing::debug!(%error, epoch, "could not read the announced condemned pointer");
+        }
+    }
+
     pub fn new(
         cache: Arc<DiskCache>,
         store: Arc<ChunkStore>,
@@ -1357,9 +1369,8 @@ impl Coop {
                 total_ms,
             } => {
                 debug_assert_eq!(&hash, requested);
-                // Only an S3 GET writes a spill, and only S3 is proof the
-                // chunk is durable. Bytes from a peer never are: refuse a
-                // spill that claims a peer as its source.
+                // Only an S3 GET writes a spill: refuse one that claims a
+                // peer as its source.
                 if src != SourceId::S3 {
                     tracing::error!(?src, chunk = %requested.to_hex(), "refusing a spilled chunk from a peer source");
                     return None;
@@ -1373,8 +1384,8 @@ impl Coop {
                     .cache
                     .commit_spill_read(requested, spill, ChunkState::Clean, read_back)
                     .ok()?;
-                // This spill is an S3 GET (peer data arrives as `Data`).
-                self.cache.mark_s3_proven(requested);
+                // No S3 proof, although this is an S3 GET: it did not read
+                // the condemned pointer (`crate::s3_proof`).
                 // Nothing to admit to the memory tier here: a prefetch's
                 // bytes went straight from the decoder into the spill file
                 // and are not in hand (reading them back only to admit
@@ -2432,7 +2443,8 @@ mod tests {
         );
         assert!(got.is_none(), "a peer-sourced spill was accepted");
         assert!(!c.cache.s3_backed(&hb), "a peer-sourced spill proved S3");
-        // The control: the same spill from S3 is taken and proven.
+        // The control: the same spill from S3 is taken. It proves nothing
+        // either: the GET did not read the condemned pointer.
         let spill = spill_of(&c, &b);
         let got = c.settle(
             &hb,
@@ -2448,7 +2460,8 @@ mod tests {
             None,
         );
         assert!(got.is_some(), "setup: the S3 spill was taken");
-        assert!(c.cache.s3_backed(&hb), "an S3 GET must prove S3 holds it");
+        assert!(c.cache.contains(&hb), "setup: it is in the cache");
+        assert!(!c.cache.s3_backed(&hb), "an S3 GET is no proof");
     }
 
     /// The window follows the source's aggregate rate, not one stream's
@@ -3499,11 +3512,12 @@ mod tests {
 
     /// What a fetch tells the cache about S3: bytes a peer served (an
     /// epoch member serves its Dirty writes, and the reader cannot tell)
-    /// prove nothing, bytes read from S3 do. The real settle path, both
+    /// prove nothing, and bytes read from S3 say nothing of a GC round that has
+    /// condemned the chunk. The real settle path, both
     /// arms: the peer's chunk exists in no bucket, so only the peer can
     /// have served it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_peer_fetch_is_not_s3_proven_and_an_s3_fetch_is() {
+    async fn no_fetch_proves_that_s3_holds_the_chunk() {
         const CHUNK: usize = 64 * 1024;
         let dir = tempfile::tempdir().unwrap();
         let topic = constellation_net::topic_for(Some(&[5u8; 32]), "coop-proven");
@@ -3578,7 +3592,7 @@ mod tests {
 
         assert_eq!(&b.fetch(&s3_h).await.expect("S3 fetch"), &from_s3);
         assert!(cache_b.contains(&s3_h));
-        assert!(cache_b.s3_backed(&s3_h), "an S3 read proves S3 has it");
+        assert!(!cache_b.s3_backed(&s3_h), "an S3 read is no proof");
         assert_eq!(
             cache_b.is_synced(&s3_h),
             Some(false),
