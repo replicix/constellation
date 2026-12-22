@@ -132,6 +132,7 @@ use constellation_control::proto::types::{
 use constellation_control::proto::{ControlError, ErrorKind};
 use constellation_control::transport::StreamTransport;
 use constellation_control::{Client, ClientOptions, Principal};
+use constellation_meta::inspect_store;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, Container, EmptyDirVolumeSource, EnvVar, ExecAction,
@@ -2313,6 +2314,39 @@ fn unix_ms() -> u128 {
         .unwrap_or(0)
 }
 
+/// The unit and the time (unix ms) of a spent identity's name,
+/// `.left-<unit>-<ms>-<which>`.
+fn parse_spent(name: &str) -> Option<(&str, i128)> {
+    let mut parts = name.strip_prefix(".left-")?.rsplitn(3, '-');
+    let (_which, at, unit) = (parts.next()?, parts.next()?, parts.next()?);
+    Some((unit, at.parse().ok()?))
+}
+
+/// Remove the node identity at `dir`, which no pod will run on again, if its
+/// store was read and holds nothing that is not in the bucket, or there is no
+/// store ([`inspect_store`]). Otherwise it stays, and the error says why.
+async fn remove_spent(dir: &std::path::Path) -> Result<(), String> {
+    let path = dir.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || match inspect_store(&path.join("meta.db")) {
+        Ok(Some(s)) if !s.unshipped.is_empty() => Err(format!(
+            "it holds changes that are not in the bucket ({})",
+            s.unshipped
+        )),
+        Ok(_) => std::fs::remove_dir_all(&path).map_err(|e| format!("removing it: {e}")),
+        Err(e) => Err(e.to_string()),
+    })
+    .await
+    .map_err(|e| format!("the task that reads it: {e}"))
+    .and_then(|r| r);
+    removed.map_err(|why| {
+        format!(
+            "the spent node identity {} is kept: {why}. It is removed once it reads as holding \
+             nothing; delete it by hand only if what it holds may be lost",
+            dir.display()
+        )
+    })
+}
+
 /// A controller-owned pod about to be deleted on purpose leaves the
 /// pool's registry first (its state is an `emptyDir`: whatever runs next
 /// under its name is a new node). Best effort: a refusal (an open epoch, a
@@ -3017,9 +3051,10 @@ impl NodeEngines for NodeEnginePods {
                 .is_none_or(|t| t.0.as_second() <= since)
         });
         if !older {
-            if let Err(e) = std::fs::remove_dir_all(&spent) {
-                tracing::warn!(path = %spent.display(), error = %e,
-                    "removing a superseded node identity");
+            // Kept or removed, it is superseded; a kept one is logged and
+            // tried again by `sweep_spent`.
+            if let Err(why) = remove_spent(&spent).await {
+                tracing::warn!("{why}");
             }
         }
         Ok(true)
@@ -3082,14 +3117,18 @@ impl NodeEngines for NodeEnginePods {
         });
         // The old identities of this unit, now that no pod mounts them
         // (`remove_dir_all` never follows a link it meets).
+        let dir = std::fs::read_dir(&identities).map_err(|e| {
+            ControlError::failed(format!(
+                "listing the spent node identities in {}: {e}",
+                identities.display()
+            ))
+        })?;
         let prefix = format!(".left-{unit}-");
-        if let Ok(dir) = std::fs::read_dir(&identities) {
-            for entry in dir.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                    if let Err(e) = std::fs::remove_dir_all(entry.path()) {
-                        tracing::warn!(path = %entry.path().display(), error = %e,
-                            "removing a spent node identity");
-                    }
+        let mut kept = Vec::new();
+        for entry in dir.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                if let Err(why) = remove_spent(&entry.path()).await {
+                    kept.push(why);
                 }
             }
         }
@@ -3097,7 +3136,42 @@ impl NodeEngines for NodeEnginePods {
             unit,
             "node identity retired; the unit's next pod is a new node"
         );
-        Ok(())
+        if kept.is_empty() {
+            Ok(())
+        } else {
+            Err(ControlError::failed(kept.join("; ")))
+        }
+    }
+
+    async fn sweep_spent(&self) {
+        let Ok(dir) = std::fs::read_dir(self.identities_dir()) else {
+            return;
+        };
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((unit, at_ms)) = parse_spent(&name) else {
+                continue;
+            };
+            // As in `discard_superseded_aside`: a pod as old as the move may
+            // still mount it.
+            let may_mount = match self.unit_pods(unit).await {
+                Ok(pods) => pods.iter().any(|p| {
+                    p.metadata
+                        .creation_timestamp
+                        .as_ref()
+                        .is_none_or(|t| i128::from(t.0.as_second()) * 1000 <= at_ms)
+                }),
+                Err(e) => {
+                    tracing::warn!(unit, error = %e.message, "listing the pods of a spent node identity");
+                    true
+                }
+            };
+            if !may_mount {
+                if let Err(why) = remove_spent(&entry.path()).await {
+                    tracing::warn!("{why}");
+                }
+            }
+        }
     }
 
     async fn start_replacement(&self, unit: &str) -> Result<Replacement, ControlError> {
@@ -3427,6 +3501,103 @@ mod tests {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             && !s.starts_with('-')
             && !s.ends_with('-')
+    }
+
+    /// A plugin over `root`, on a node with no engine pods.
+    async fn plugin_at(root: &std::path::Path) -> NodeEnginePods {
+        let service = tower::service_fn(|_: http::Request<kube::client::Body>| async {
+            let list = serde_json::json!({
+                "apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [],
+            });
+            Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
+                list.to_string().into_bytes(),
+            )))
+        });
+        let client = kube::Client::new(service, "constellation-csi");
+        let mut cfg = cfg();
+        cfg.host_root = root.display().to_string();
+        NodeEnginePods::new(client, cfg, "node-a".into()).await
+    }
+
+    /// A node identity whose store holds a change that is not in the bucket.
+    fn identity_with_unshipped(dir: &std::path::Path) {
+        use constellation_meta::MetaStore;
+        std::fs::create_dir_all(dir).unwrap();
+        let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+        MetaStore::mkdir(&meta, 1, "acked", 0o755, 0, 0).unwrap();
+        assert!(!meta.journal_is_empty().unwrap());
+    }
+
+    fn entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_identity_with_unshipped_changes_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let identities = root.path().join("node-identity");
+        let plugin = plugin_at(root.path()).await;
+        identity_with_unshipped(&identities.join("unit-a"));
+        let e = plugin.forget_unit("unit-a").await.unwrap_err();
+        assert!(e.message.contains("is kept"), "{}", e.message);
+        let kept = entries(&identities);
+        assert!(
+            kept.len() == 1 && kept[0].starts_with(".left-unit-a-"),
+            "{kept:?}"
+        );
+        assert!(e.message.contains(&kept[0]), "{}", e.message);
+        plugin.sweep_spent().await;
+        assert_eq!(entries(&identities), kept);
+
+        // One that cannot be read stays too, and goes once it can.
+        let dir = identities.join(&kept[0]);
+        std::fs::remove_dir_all(dir.join("meta.db")).unwrap();
+        drop(constellation_meta::Meta::open(dir.join("meta.db")).unwrap());
+        let held = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+        plugin.sweep_spent().await;
+        assert_eq!(entries(&identities), kept);
+        drop(held);
+        plugin.sweep_spent().await;
+        assert!(entries(&identities).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_identity_with_nothing_of_its_own_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let identities = root.path().join("node-identity");
+        let plugin = plugin_at(root.path()).await;
+        std::fs::create_dir_all(identities.join("unit-a")).unwrap();
+        plugin.forget_unit("unit-a").await.unwrap();
+        plugin.forget_unit("unit-a").await.unwrap();
+        assert!(entries(&identities).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_superseded_identity_with_unshipped_changes_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let identities = root.path().join("node-identity");
+        let plugin = plugin_at(root.path()).await;
+        std::fs::create_dir_all(identities.join("unit-a")).unwrap();
+        identity_with_unshipped(&identities.join(leaving_name("unit-a")));
+        assert!(plugin.discard_superseded_aside("unit-a").await.unwrap());
+        let names = entries(&identities);
+        assert!(
+            names.len() == 2 && names[0].starts_with(".left-unit-a-"),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_spent_identitys_name_gives_its_unit_and_time() {
+        assert_eq!(parse_spent(".left-unit-a-12-0"), Some(("unit-a", 12)));
+        assert_eq!(parse_spent(".left-unit-a-12-s"), Some(("unit-a", 12)));
+        assert_eq!(parse_spent(".leaving-unit-a"), None);
+        assert_eq!(parse_spent("unit-a"), None);
     }
 
     #[test]

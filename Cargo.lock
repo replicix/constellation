@@ -1239,6 +1239,7 @@ dependencies = [
  "blake3",
  "clap",
  "constellation-control",
+ "constellation-meta",
  "constellation-platform",
  "constellation-types",
  "futures",

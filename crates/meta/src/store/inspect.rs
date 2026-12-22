@@ -1,0 +1,267 @@
+//! What a store holds that exists nowhere else: asked before a state
+//! directory is removed (`constellation export`, the CSI plugin's retired
+//! node identities). A directory is removed only when this shows that
+//! nothing is lost with it; every error means "keep it".
+
+use super::Meta;
+use crate::error::MetaError;
+use crate::MetaStore as _;
+use fjall::Readable;
+use std::path::{Path, PathBuf};
+
+/// fjall's version marker: without it an open makes a new, empty database
+/// where the old one was, so a directory with files and no marker is never
+/// opened.
+const VERSION_MARKER: &str = "version";
+
+/// What a store holds that the log does not carry yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unshipped {
+    /// Journal rows.
+    pub journal: u64,
+    /// Chunks owed to the bucket.
+    pub uploads: u64,
+    /// Stranded operations waiting to be run again.
+    pub replays: u64,
+    /// Transactions held for other nodes (backup tails, member copies).
+    /// Not counted once the node has left: nobody can ask it for them.
+    pub held_for_others: u64,
+}
+
+impl Unshipped {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl std::fmt::Display for Unshipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} journal rows, {} chunks not uploaded, {} operations to run again, {} \
+             transactions held for other nodes",
+            self.journal, self.uploads, self.replays, self.held_for_others
+        )
+    }
+}
+
+/// What [`inspect_store`] read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoreSummary {
+    /// The node id the store claimed, as recorded.
+    pub node_id: Option<String>,
+    /// The node left the cluster (or was retired).
+    pub left: bool,
+    pub unshipped: Unshipped,
+}
+
+/// Why a store could not be read: nothing about it is known.
+#[derive(Debug, thiserror::Error)]
+pub enum InspectError {
+    #[error("cannot look at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{} has files but no {VERSION_MARKER} file: a damaged store", path.display())]
+    Damaged { path: PathBuf },
+    #[error("cannot read the store {}: {source}", path.display())]
+    Store { path: PathBuf, source: MetaError },
+}
+
+impl InspectError {
+    /// The store stands refused for a fault: its directory is not removed,
+    /// forced or not.
+    pub fn is_store_fault(&self) -> bool {
+        matches!(
+            self,
+            Self::Store {
+                source: MetaError::StoreFault(_),
+                ..
+            }
+        )
+    }
+}
+
+/// Read the store at `db`. `Ok(None)`: there is no store (nothing at `db`,
+/// or an empty directory). Every doubt is an error.
+pub fn inspect_store(db: &Path) -> Result<Option<StoreSummary>, InspectError> {
+    let io = |path: &Path, source| InspectError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    match std::fs::symlink_metadata(db) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(db, e)),
+        Ok(_) => {}
+    }
+    // A link that leads nowhere fails here: what it named may come back.
+    let mut entries = std::fs::read_dir(db).map_err(|e| io(db, e))?;
+    match entries.next() {
+        None => return Ok(None),
+        Some(Err(e)) => return Err(io(db, e)),
+        Some(Ok(_)) => {}
+    }
+    let marker = db.join(VERSION_MARKER);
+    if !marker.try_exists().map_err(|e| io(&marker, e))? {
+        return Err(InspectError::Damaged {
+            path: db.to_path_buf(),
+        });
+    }
+    let failed = |source| InspectError::Store {
+        path: db.to_path_buf(),
+        source,
+    };
+    match Meta::open(db) {
+        Ok(meta) => meta.summary().map(Some).map_err(failed),
+        // A first load from the bucket that never finished: the node never
+        // served, so all of it is the bucket's.
+        Err(MetaError::BootstrapInterrupted) => Ok(Some(StoreSummary::default())),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+impl Meta {
+    /// [`inspect_store`]'s reading of an open store.
+    fn summary(&self) -> Result<StoreSummary, MetaError> {
+        let left = self.kv_get("left")?.as_deref() == Some("1");
+        let mut held_for_others = 0;
+        if !left {
+            let r = self.db.read_tx();
+            for guard in r.iter(&self.backup_tail) {
+                let (key, value) = guard.into_inner()?;
+                if !super::backup::is_hole(&key, &value)? {
+                    held_for_others += 1;
+                }
+            }
+        }
+        Ok(StoreSummary {
+            node_id: self.kv_get("node_id")?,
+            left,
+            unshipped: Unshipped {
+                journal: self.journal_len()?,
+                uploads: self.pending_upload_count()?,
+                replays: self.pending_replays()?.len() as u64,
+                held_for_others,
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MetaStore;
+    use constellation_fs_core::types::ROOT_INO;
+
+    fn read(db: &Path) -> StoreSummary {
+        inspect_store(db).expect("read").expect("a store")
+    }
+
+    #[test]
+    fn no_store_is_nothing_there_or_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        assert_eq!(inspect_store(&db).unwrap(), None);
+        std::fs::create_dir(&db).unwrap();
+        assert_eq!(inspect_store(&db).unwrap(), None);
+    }
+
+    #[test]
+    fn a_fresh_store_holds_nothing_and_a_write_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        drop(Meta::open(&db).unwrap());
+        assert!(read(&db).unshipped.is_empty());
+        let meta = Meta::open(&db).unwrap();
+        meta.kv_set("node_id", "7").unwrap();
+        MetaStore::mkdir(&meta, ROOT_INO, "d", 0o755, 0, 0).unwrap();
+        drop(meta);
+        let s = read(&db);
+        assert_eq!(s.node_id.as_deref(), Some("7"));
+        assert!(s.unshipped.journal > 0, "{s:?}");
+        assert!(!s.unshipped.is_empty());
+    }
+
+    #[test]
+    fn a_chunk_owed_to_the_bucket_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        meta.add_pending_upload(&replicix_chunkfmt::ChunkHash([1; 32]), 2)
+            .unwrap();
+        drop(meta);
+        assert_eq!(read(&db).unshipped.uploads, 1);
+    }
+
+    /// A backup's tail is another node's data until the log carries it; a
+    /// node that left can no longer be asked for it.
+    #[test]
+    fn rows_held_for_another_node_count_until_the_node_has_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        let tx = crate::BackupTx {
+            first: 1,
+            last: 1,
+            records: vec![crate::record::LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino: 2,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 0,
+            }],
+            origin: (0, 0),
+        };
+        meta.backup_append(1, std::slice::from_ref(&tx)).unwrap();
+        drop(meta);
+        assert_eq!(read(&db).unshipped.held_for_others, 1);
+        Meta::open(&db).unwrap().kv_set("left", "1").unwrap();
+        let s = read(&db);
+        assert!(s.left && s.unshipped.is_empty(), "{s:?}");
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_opened_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let held = Meta::open(&db).unwrap();
+        assert!(inspect_store(&db).is_err(), "held by another");
+        drop(held);
+        assert!(inspect_store(&db).is_ok());
+
+        // Without the marker fjall would make a new, empty database.
+        let marker = db.join(VERSION_MARKER);
+        let kept = std::fs::read(&marker).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert!(matches!(
+            inspect_store(&db),
+            Err(InspectError::Damaged { .. })
+        ));
+        assert!(!marker.exists(), "nothing was made anew");
+
+        // A newer format.
+        std::fs::write(&marker, b"no such format").unwrap();
+        assert!(matches!(
+            inspect_store(&db),
+            Err(InspectError::Store { .. })
+        ));
+        std::fs::write(&marker, kept).unwrap();
+
+        std::fs::write(db.join("store-fault.json"), b"{").unwrap();
+        assert!(inspect_store(&db).unwrap_err().is_store_fault());
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_not_an_absent_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        std::os::unix::fs::symlink(dir.path().join("unmounted"), &db).unwrap();
+        assert!(inspect_store(&db).is_err());
+        std::fs::remove_file(&db).unwrap();
+        std::fs::write(&db, b"not a directory").unwrap();
+        assert!(inspect_store(&db).is_err());
+    }
+}

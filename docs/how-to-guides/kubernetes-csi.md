@@ -457,4 +457,5 @@ gone (step 9).
 | Pod `ContainerCreating`, `MountVolume.MountDevice failed … UNAVAILABLE` | The engine pod is not ready: its image pull, or credentials it has not got. `kubectl describe` the engine pod; with `static-ephemeral`, name the Secret as the node-publish secret too |
 | Engine pod waiting, log says the credentials were refused | Wrong key pair or passphrase in the Secret. The pod keeps waiting and never starts on bad credentials |
 | `kubectl drain` waits on engine pods | Expected while their volumes are still mounted: the workload pods go first, then the node plugin removes the idle engine pods (`node.drain.*`) |
+| Node plugin logs `the spent node identity ... is kept` | The retired engine's state dir (under `<hostRoot>/node-identity/`) holds changes that are not in the bucket, or cannot be read. The plugin deletes it only once it reads as holding nothing (looked at again on each idle-GC pass); delete it by hand only if that data may be lost |
 | Deleted volumes' space comes back late | The purge worker empties `/.trash` every `purge.interval` after `purge.grace`, within `purge.opsPerSecond` / `bytesPerSecond`, then bucket GC reclaims the chunks |

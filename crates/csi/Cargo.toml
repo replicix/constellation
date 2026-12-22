@@ -18,6 +18,8 @@ replicix-platform-lite.workspace = true
 replicix-csi-common.workspace = true
 constellation-control.workspace = true
 constellation-types.workspace = true
+# Reading a retired node identity's store before it is removed.
+constellation-meta.workspace = true
 # `fuse_mount_fd`, the node plugin's staging mount (plan 37 K3).
 constellation-platform.workspace = true
 libc.workspace = true

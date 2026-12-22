@@ -88,6 +88,17 @@ pub struct BackupTx {
     pub origin: (u64, u64),
 }
 
+/// Whether a `backup_tail` row holds no records: a holder's tail row that a
+/// `drop-held` made a hole ([`hole_tail_rolled_back_tx`]).
+pub(super) fn is_hole(key: &[u8], value: &[u8]) -> Result<bool, MetaError> {
+    let (epoch, _) = decode_tail_key(key)?;
+    if epoch >= super::member::MEMBER_COPY_BASE {
+        return Ok(false);
+    }
+    let t: BackupTx = crate::record::from_bytes_exact(value)?;
+    Ok(t.records.is_empty())
+}
+
 /// Plan 46 M0.2 follow-up (defect B): the backup-tail transactions of the
 /// identities `idents` (`LogRecord::RolledBack`: the holder's `repair
 /// drop-held` rolled them back) become holes, in the caller's transaction:

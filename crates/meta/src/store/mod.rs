@@ -118,6 +118,7 @@ mod close_tests;
 pub mod held;
 mod held_reads;
 pub mod inbox;
+pub mod inspect;
 pub(crate) mod journal;
 #[cfg(test)]
 mod live_scan_tests;

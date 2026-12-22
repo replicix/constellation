@@ -3911,6 +3911,9 @@ async fn cmd_export(name: String, force: bool) -> Result<()> {
         manager::ExportNote::Retired(node_id) => {
             println!("retired node {node_id} in the registry (daemon was unreachable)")
         }
+        manager::ExportNote::Discarded(what) => {
+            eprintln!("--force: deleting what is not in the bucket: {what}")
+        }
     };
     manager()
         .export(&name, force, &control::CliDaemons, &mut notes)

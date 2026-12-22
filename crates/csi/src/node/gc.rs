@@ -178,6 +178,7 @@ impl NodeService {
                 return Vec::new();
             }
         };
+        engines.sweep_spent().await;
         let mut done = self.settle_aside(engines.as_ref(), &units, now).await;
         let settled: Vec<String> = done.iter().map(|(u, _)| u.clone()).collect();
         for pod in units.iter().filter(|p| !settled.contains(&p.unit)) {

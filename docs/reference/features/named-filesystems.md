@@ -285,15 +285,23 @@ The only way to remove a registered name:
 constellation export NAME [--force]
 ```
 
-1. If the name was never mounted (`fs create` only), just drops the
-   registry row.
+1. If the name was never mounted (`fs create` only), or its node already
+   left, just deletes the state dir and the registry row.
 2. If the daemon is reachable, sends `Leave` — drains the journal,
    releases leases, tombstones the node's cluster registry record, and
-   detaches every view — then waits for the socket to close.
+   detaches every view — then waits for it to close.
 3. If the daemon is unreachable but a `node_id` was claimed, retires it
    from the cluster registry directly (the admin-leave path); refuses if
-   `daemon.lock` is still held by a live process unless `--force`.
+   `daemon.lock` is still held by a live process.
 4. Deletes the state dir and the registry row.
+
+The state dir is deleted only when its store was read and holds nothing that
+is not in the bucket, or there is no store at all. Otherwise (unshipped
+changes, or a store that cannot be opened: in use, permissions, disk errors,
+damage, a newer format) nothing is removed, the node is not retired, and the
+error names the directory and what to do; run `export` again afterwards.
+`--force` deletes anyway and prints what it throws away. A store refused for
+a fault is not removed even then.
 
 Before any of this, `export` refuses a name whose state dir holds (or is)
 another registered name's state or cache dir, the registry, or the data,

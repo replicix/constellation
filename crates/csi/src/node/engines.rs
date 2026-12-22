@@ -117,11 +117,16 @@ pub trait NodeEngines: Send + Sync {
     /// `unit`'s engine has left the pool's registry: retire its node
     /// identity (whether still in place or aside), delete every pod of the
     /// unit, and remove the old identity once they are gone. The unit's
-    /// next pod starts as a fresh node.
+    /// next pod starts as a fresh node. An old identity that holds, or may
+    /// hold, changes that are not in the bucket stays, and is the error.
     async fn forget_unit(&self, unit: &str) -> Result<(), ControlError> {
         let _ = unit;
         Ok(())
     }
+
+    /// Remove the spent identities an earlier [`Self::forget_unit`] or
+    /// [`Self::discard_superseded_aside`] kept, once they can be.
+    async fn sweep_spent(&self) {}
 
     // ---- plan 37 §8: rollouts (crate::node::rollout) ----
 
