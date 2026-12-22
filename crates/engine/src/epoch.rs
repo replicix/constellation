@@ -3109,7 +3109,7 @@ mod tests {
                     }
                     if !accepted {
                         let named = p.last_closed.clone();
-                        let answer = Ok(ack.clone());
+                        let answer = Ok((**ack).clone());
                         match self.at(to).closed_since(&answer, named.as_ref()) {
                             Some(over) => {
                                 self.send(to, from, Msg::Propose(epoch_id.clone(), Some(over)));
