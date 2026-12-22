@@ -43919,6 +43919,109 @@ mod locks {
         }
     }
 
+    /// The root needs nobody's answer to vouch for its own sticky stream: while
+    /// its lease lasts, nobody else can end it. A stealable stream it can end
+    /// itself, whatever its lease.
+    #[test]
+    fn a_root_vouches_for_its_own_sticky_stream_while_its_lease_lasts() {
+        for (sticky, holds, proven) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let mut h = if sticky {
+                sticky_delegate().0
+            } else {
+                carry_delegate(3_000).0
+            };
+            h.advance(60_000);
+            if holds {
+                h.hold(1, None);
+            }
+            assert_eq!(
+                h.core.deleg_locks_proven(h.clk(), 7),
+                proven,
+                "sticky {sticky}, holds the lease {holds}"
+            );
+        }
+    }
+
+    /// A renewal sent after the window had run out may open the next one even
+    /// if its answer comes after the delegate stopped waiting for it. What was
+    /// granted before the gap is no better for that.
+    #[test]
+    fn a_late_answer_that_opens_a_window_vouches_for_nothing_before_it() {
+        let (mut d, _, f, req) = carry_delegate(3_000);
+        handoff_to(&mut d, req, Vec::new(), Vec::new());
+        let out = request(&mut d, 2, 7, f, X, false);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        delegation_left(&mut d, 4_000);
+        d.advance(4_500);
+        let PeerMsg::DelegRenew { req, .. } = asks_to_renew(&mut d) else {
+            unreachable!()
+        };
+        d.advance(d.core.deleg_request_timeout_ms());
+        let mut out = Vec::new();
+        d.core.deleg_renew_now(d.clk(), 7, &mut out);
+        let waited_for = d.core.dl.mine[&7].renew.map(|(r, _)| r);
+        assert_ne!(waited_for, Some(req), "not given up");
+        let answer = super::renewed(&d, req, 7, 20_000);
+        d.step(answer);
+        assert!(d.core.dl.mine[&7].until > d.honour(), "opened no window");
+        let late = renew_from(&mut d, 2, 20, f, g2, true);
+        assert!(!matches!(late, LockRenewResult::Ok { .. }), "{late:?}");
+    }
+
+    /// A grant handed over with the answer that opens the window again is not
+    /// the first word on its inode: this node served it before the gap. For a
+    /// subtree the stream grows by after that, it is.
+    #[test]
+    fn a_grant_handed_over_after_a_gap_is_not_the_first_word() {
+        let (mut d, f, round) = sticky_delegate_answered();
+        // Whether node `holder`'s grant is settled that the next answer brings.
+        let handed_over = |d: &mut Harness, holder, ino| {
+            d.advance(2);
+            let PeerMsg::DelegRenew { req, .. } = asks_to_renew(d) else {
+                unreachable!()
+            };
+            let wire = GrantWire {
+                mode: S,
+                ..handoff_wire(d, holder, holder, ino)
+            };
+            d.step(renewed_answer(1, req, round, 20_000, vec![wire]));
+            let id = GrantId {
+                node: 1,
+                seq: holder,
+            };
+            d.meta.locks().get(id).expect("handed over").settled
+        };
+        // (A stream's first handoff is settled whatever came before.)
+        assert!(handed_over(&mut d, 2, f));
+        d.advance(60_000);
+        assert!(!handed_over(&mut d, 4, f), "vouched for across the gap");
+        let (_, grown, _) = grow_sticky(&mut d);
+        assert!(handed_over(&mut d, 5, grown), "the gap is over");
+    }
+
+    /// A delegate that wins the lease after its window ran out vouches for its
+    /// own stream from then on, but not for what it granted before: the root it
+    /// follows may have ended the stream and granted the lock to others.
+    #[test]
+    fn a_delegate_that_becomes_the_root_after_a_gap_does_not_vouch_across_it() {
+        for gap in [false, true] {
+            let (mut d, f, _) = sticky_delegate_answered();
+            let out = request(&mut d, 2, 7, f, X, false);
+            let (g2, _) = granted(&lock_replies(&out)[0].2);
+            d.advance(if gap { 60_000 } else { 10 });
+            let mut prev = lease_of(1, 1, d.now.0 + 5_000);
+            prev.released = true;
+            claim_over(&mut d, &prev, false);
+            assert!(d.core.deleg_locks_proven(d.clk(), 7), "not its own root");
+            let grant = d.meta.locks().get(g2).expect("still in the table");
+            assert_eq!(grant.settled, !gap, "after a gap: {gap}");
+        }
+    }
+
     /// What a delegate hands back is what it can still vouch for: past its
     /// window the root may have granted the lock to another node already, and
     /// a root that lost the end of the stream must not take the grant for
