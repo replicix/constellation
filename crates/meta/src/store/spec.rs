@@ -2359,7 +2359,7 @@ fn strand_local_tx(
     }
     meta.ship_holds_stale
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    super::journal::note_rows_stranded_tx(tx, &meta.local, rows.iter().map(|(s, r)| (*s, r)))?;
+    super::journal::note_rows_stranded_tx(tx, meta, rows.iter().map(|(s, r)| (*s, r)))?;
     tx.remove(&meta.journal_tx, local::tx_key(first));
     local::remove_journal_origin(tx, meta, row.gen, row.idx, first);
     let count = if row.spec_seq.is_some() {

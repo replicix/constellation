@@ -22,7 +22,10 @@
 use crate::error::MetaError;
 use crate::record::LogRecord;
 use crate::rid::Rid;
-use crate::store::{journal, kv_get_tx, kv_get_u64, kv_set_tx, Meta};
+use crate::store::{
+    counter_add_tx, counter_get, journal, kv_get_tx, kv_get_u64, kv_set_tx, Meta,
+    KV_UNVOUCHED_UNSHIPPED,
+};
 use fjall::{Readable, SingleWriterTxKeyspace, SingleWriterWriteTx};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -119,7 +122,8 @@ fn raise_mark_tx(
     Ok(())
 }
 
-/// An `Unvouched` of `rid` was journaled at `seq`, unless one is here already.
+/// An `Unvouched` of `rid` was journaled at `seq`. A row that is here already
+/// stays: it is the log's, or that of another record in the journal.
 pub(crate) fn note_unvouched_journaled_tx(
     tx: &mut SingleWriterWriteTx,
     local: &SingleWriterTxKeyspace,
@@ -130,25 +134,65 @@ pub(crate) fn note_unvouched_journaled_tx(
     if kv_get_tx(&*tx, local, &key)?.is_none() {
         kv_set_tx(tx, local, &key, &seq.to_string());
     }
-    Ok(())
+    counter_add_tx(tx, local, KV_UNVOUCHED_UNSHIPPED, 1)
 }
 
 /// The `Unvouched` row of `rid` at `seq` was stranded: the log does not have
-/// it.
+/// it. Another one of the rid in the journal stands for it from here on.
 pub(crate) fn forget_stranded_unvouched_tx(
     tx: &mut SingleWriterWriteTx,
-    local: &SingleWriterTxKeyspace,
+    meta: &Meta,
     rid: Rid,
     seq: u64,
 ) -> Result<(), MetaError> {
+    counter_add_tx(tx, &meta.local, KV_UNVOUCHED_UNSHIPPED, -1)?;
     let key = unvouched_key(rid);
-    if kv_get_u64(&*tx, local, &key)? == Some(seq) {
-        tx.remove(local, key);
+    if kv_get_u64(&*tx, &meta.local, &key)? != Some(seq) {
+        return Ok(());
+    }
+    let mut other = None;
+    if counter_get(&*tx, &meta.local, KV_UNVOUCHED_UNSHIPPED)? > 0 {
+        let record = LogRecord::Unvouched { rid }.to_postcard()?;
+        for guard in tx.range(&meta.journal_ks, journal::seq_key(seq + 1)..) {
+            let (k, v) = guard.into_inner()?;
+            if *v == record[..] {
+                other = Some(journal::decode_row(&k, &v)?.0);
+                break;
+            }
+        }
+    }
+    match other {
+        Some(at) => kv_set_tx(tx, &meta.local, &key, &at.to_string()),
+        None => tx.remove(&meta.local, key),
     }
     Ok(())
 }
 
 impl Meta {
+    /// The rows `seqs` are in the log (before they go): what the `Unvouched`
+    /// among them say is the log's word, whichever record of the rid the row
+    /// here stood for.
+    pub(crate) fn note_shipped_unvouched_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        seqs: &[u64],
+    ) -> Result<(), MetaError> {
+        if counter_get(&*tx, &self.local, KV_UNVOUCHED_UNSHIPPED)? == 0 {
+            return Ok(());
+        }
+        let mut shipped = 0;
+        for seq in seqs {
+            let Some(v) = tx.get(&self.journal_ks, journal::seq_key(*seq))? else {
+                continue;
+            };
+            if let LogRecord::Unvouched { rid } = LogRecord::from_postcard(&v)? {
+                kv_set_tx(tx, &self.local, &unvouched_key(rid), LOGGED);
+                shipped += 1;
+            }
+        }
+        counter_add_tx(tx, &self.local, KV_UNVOUCHED_UNSHIPPED, -shipped)
+    }
+
     /// Reads what this store knows, at open. A store without the entry is new
     /// (it has applied and recorded nothing) or from a version before it.
     pub(crate) fn init_trims(&self) -> Result<(), MetaError> {
@@ -280,8 +324,9 @@ impl Meta {
         Ok(self.recent_outcome(rid).is_none() && r.get(&self.completed, rid.to_key())?.is_none())
     }
 
-    pub(crate) fn set_unvouched_tx(&self, tx: &mut SingleWriterWriteTx, rid: Rid, at: u64) {
-        kv_set_tx(tx, &self.local, &unvouched_key(rid), &at.to_string());
+    /// The log says that `rid` is not run again.
+    pub(crate) fn set_unvouched_tx(&self, tx: &mut SingleWriterWriteTx, rid: Rid) {
+        kv_set_tx(tx, &self.local, &unvouched_key(rid), LOGGED);
         self.any_unvouched.store(true, Ordering::Release);
     }
 
@@ -302,7 +347,8 @@ impl Meta {
             journal::seq_key(seq),
             LogRecord::Unvouched { rid }.to_postcard()?,
         );
-        self.set_unvouched_tx(&mut tx, rid, seq);
+        note_unvouched_journaled_tx(&mut tx, &self.local, rid, seq)?;
+        self.any_unvouched.store(true, Ordering::Release);
         self.finish_local(&mut tx, local)?;
         tx.commit()?;
         Ok(())
@@ -334,11 +380,6 @@ impl Meta {
             return Ok(false);
         }
         let r = self.db.read_tx();
-        let Some(at) = kv_get_u64(&r, &self.local, &unvouched_key(rid))? else {
-            return Ok(false);
-        };
-        // (A row leaves the journal when it ships; a strand takes what is
-        // here with it.)
-        Ok(at == 0 || !r.contains_key(&self.journal_ks, journal::seq_key(at))?)
+        Ok(kv_get_tx(&r, &self.local, &unvouched_key(rid))?.as_deref() == Some(LOGGED))
     }
 }

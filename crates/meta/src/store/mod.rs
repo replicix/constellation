@@ -307,6 +307,9 @@ pub(crate) const KV_DELEGATE_ENDS_UNACKED: &str = "delegate_ends_unacked";
 /// ship path reads its rows (to note the positions the log now says are
 /// answered) only while this is nonzero.
 pub(crate) const KV_INBOX_ACKS_UNSHIPPED: &str = "inbox_acks_unshipped";
+/// `Unvouched` records this node journaled and not yet shipped or stranded,
+/// counted for the same reason.
+pub(crate) const KV_UNVOUCHED_UNSHIPPED: &str = "unvouched_unshipped";
 /// ADR-59: how many acknowledged operations `repair drop-held` rolled
 /// back for good (`held::DroppedHeld::acked_lost`), for `status`.
 pub(crate) const KV_ACKED_LOST_TOTAL: &str = "acked_lost_total";

@@ -3437,7 +3437,7 @@ fn strand_named_leftovers(
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 journal::note_rows_stranded_tx(
                     tx,
-                    &meta.local,
+                    meta,
                     [(*first, &LogRecord::from_postcard(&v)?)],
                 )?;
             }
@@ -3455,7 +3455,7 @@ fn strand_named_leftovers(
             continue;
         }
         let rows = local::journal_records(&*tx, meta, *first, row.last)?;
-        journal::note_rows_stranded_tx(tx, &meta.local, rows.iter().map(|(s, r)| (*s, r)))?;
+        journal::note_rows_stranded_tx(tx, meta, rows.iter().map(|(s, r)| (*s, r)))?;
         for seq in *first..=row.last {
             tx.remove(&meta.journal_ks, journal::seq_key(seq));
         }

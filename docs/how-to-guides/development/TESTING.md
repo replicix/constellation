@@ -4278,6 +4278,7 @@ retention to have outcomes trimmed in one.
 | `unvouched_not_applied` | an `Unvouched` of the log is not kept | `an_unvouched_rid_keeps_its_outcome_and_runs_nowhere` |
 | `unshipped_unvouched_counts` | an `Unvouched` that has not shipped settles the op | `an_unvouched_row_counts_once_the_log_has_it` |
 | `taken_over_is_logged`, `strand_leaves_it`, `strand_takes_the_logs` | an `Unvouched` that came with another node's rows counts before it ships, or stays when it is stranded; one the log had goes with a second row's strand | `an_unvouched_row_taken_over_counts_once_it_shipped` |
+| `shipped_unvouched_unnoted`, `strand_forgets_the_second` | of two `Unvouched` of one rid in the journal, the one that ships counts for nothing once the other is stranded | `one_of_two_unvouched_rows_that_ships_counts` |
 | `refusal_hides_the_logs` | a second refusal of a rid takes the log's out of the commit | `a_second_refusal_does_not_hide_the_logs` |
 | `rebuild_skips_index`, `fact_reads_as_zero`, `text_reads_lossy` | a rebuild goes on past a fact that does not decode | `a_rebuild_fails_on_a_fact_that_does_not_decode` |
 | `stranded_unvouched_stays` | one that never reached the log stays | `an_unvouched_row_counts_once_the_log_has_it` |

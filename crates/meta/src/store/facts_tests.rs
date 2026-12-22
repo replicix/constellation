@@ -893,6 +893,50 @@ fn an_unvouched_row_taken_over_counts_once_it_shipped() {
     }
 }
 
+/// Of two refusals to vouch for a rid in the journal, the one that ships is
+/// the log's word, whatever becomes of the other and in whatever order.
+#[test]
+fn one_of_two_unvouched_rows_that_ships_counts() {
+    let refused = [LogRecord::Unvouched { rid: rid(1) }];
+    for stranded_first in [false, true] {
+        for ships in [false, true] {
+            let what = format!("stranded first {stranded_first}, ships {ships}");
+            let a = Meta::open_in_memory().expect("open");
+            for epoch in [3, 4] {
+                a.set_holder_epoch(epoch);
+                let deps = crate::session::Position::ZERO;
+                a.apply_delegate_tx(&refused, None, (epoch << 32) | 1, 1, deps)
+                    .expect("append");
+            }
+            let rows = a.take_journal(usize::MAX).expect("journal");
+            let second = rows.last().expect("two rows").0;
+            assert!(rows.len() == 2, "setup: {rows:?}");
+            let strand = |below| {
+                let _ = a.strand_deposed(below).expect("strand");
+            };
+            if stranded_first {
+                strand(4);
+                assert!(a.unvouched(rid(1)).expect("read"), "{what}: the second");
+                assert!(!a.unvouched_in_log(rid(1)).expect("read"), "{what}");
+            }
+            if ships {
+                a.ack_journal_rows_at(&[second], 1).expect("ship");
+            }
+            strand(5);
+            assert!(a.journal_is_empty().expect("read"), "setup");
+            assert_eq!(a.unvouched(rid(1)).expect("read"), ships, "{what}");
+            assert_eq!(a.unvouched_in_log(rid(1)).expect("read"), ships, "{what}");
+            let at = a.applied_seq().expect("read");
+            let b = load(at, publish(&a, None).as_ref());
+            assert_eq!(b.unvouched(rid(1)).expect("read"), ships, "{what}");
+            let r = a.db.read_tx();
+            let left =
+                crate::store::counter_get(&r, &a.local, crate::store::KV_UNVOUCHED_UNSHIPPED);
+            assert_eq!(left.expect("read"), 0, "{what}");
+        }
+    }
+}
+
 /// The log's refusal of a rid stays the log's when the rid is refused again.
 #[test]
 fn a_second_refusal_does_not_hide_the_logs() {

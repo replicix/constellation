@@ -1304,7 +1304,7 @@ fn apply_one(
         }
         LogRecord::Unvouched { .. } if !durable => Ok(Applied::Done),
         LogRecord::Unvouched { rid } => {
-            meta.set_unvouched_tx(tx, *rid, 0);
+            meta.set_unvouched_tx(tx, *rid);
             Ok(Applied::Done)
         }
         LogRecord::InboxAck { .. } if !durable => Ok(Applied::Done),

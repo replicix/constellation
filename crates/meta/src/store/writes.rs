@@ -124,6 +124,7 @@ impl Meta {
         // journaled and not acked.
         self.clear_marks_of_shipped_ends_tx(tx, journal_seqs)?;
         self.note_shipped_inbox_acks_tx(tx, journal_seqs)?;
+        self.note_shipped_unvouched_tx(tx, journal_seqs)?;
         crate::store::member::note_shipped_tails_tx(tx, self, journal_seqs)?;
         // ADR-59 part B (D2): a `DropHeld` this node shipped retires what it
         // names, as it does on every replica that applies it from the log.

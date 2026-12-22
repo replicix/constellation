@@ -1137,6 +1137,7 @@ pub(crate) fn ack_upto(
         .collect::<Result<_, _>>()?;
     if crate::store::counter_get(&*tx, &meta.local, crate::store::KV_DELEGATE_ENDS_UNACKED)? > 0
         || crate::store::counter_get(&*tx, &meta.local, crate::store::KV_INBOX_ACKS_UNSHIPPED)? > 0
+        || crate::store::counter_get(&*tx, &meta.local, crate::store::KV_UNVOUCHED_UNSHIPPED)? > 0
     {
         let seqs = keys
             .iter()
@@ -1149,6 +1150,7 @@ pub(crate) fn ack_upto(
             .collect::<Result<Vec<u64>, _>>()?;
         meta.clear_marks_of_shipped_ends_tx(tx, &seqs)?;
         meta.note_shipped_inbox_acks_tx(tx, &seqs)?;
+        meta.note_shipped_unvouched_tx(tx, &seqs)?;
     }
     for k in keys {
         tx.remove(&meta.journal_ks, k);
@@ -1288,19 +1290,21 @@ pub(crate) fn conflict_count(
 /// WP6.2b: `records` leave the journal without an ack (a strand): the
 /// `DelegateNodeEnded` among them leave the count of ends not yet acked, the
 /// `InboxAck` that of positions not yet shipped, and an `Unvouched` or a tail
-/// they would have noted is not the log's word.
+/// they would have noted is not the log's word. (A row leaves the journal here
+/// or by the two acks above, and nowhere else.)
 pub(crate) fn note_rows_stranded_tx<'a>(
     tx: &mut SingleWriterWriteTx,
-    local: &SingleWriterTxKeyspace,
+    meta: &Meta,
     rows: impl IntoIterator<Item = (u64, &'a LogRecord)>,
 ) -> Result<(), MetaError> {
+    let local = &meta.local;
     let (mut ends, mut acks) = (0, 0);
     for (seq, record) in rows {
         match record {
             LogRecord::DelegateNodeEnded { .. } => ends += 1,
             LogRecord::InboxAck { .. } => acks += 1,
             LogRecord::Unvouched { rid } => {
-                crate::store::trims::forget_stranded_unvouched_tx(tx, local, *rid, seq)?;
+                crate::store::trims::forget_stranded_unvouched_tx(tx, meta, *rid, seq)?;
             }
             LogRecord::TailOf { .. } => tx.remove(local, tail_unnoted_key(seq)),
             _ => {}
