@@ -435,3 +435,70 @@ fn a_store_with_no_lease_object_is_not_claimed_by_the_holder() {
     });
     assert!(!h.core.acquiring());
 }
+
+/// The answer of an unmount, S3 answering nothing: none of these nodes has a
+/// lease to ship under, so nothing is asked of it.
+fn unmount(h: &mut Harness) -> Result<(), String> {
+    let stop = OpId(905);
+    let mut out = h.step(Event::Control {
+        op: stop,
+        req: Control::Shutdown,
+    });
+    let uploads = out.iter().find_map(|a| match a {
+        Action::UploadDirtyChunks { op, .. } => Some(*op),
+        _ => None,
+    });
+    if let Some(op) = uploads {
+        out = h.step(Event::UploadsDone {
+            op,
+            result: UploadResult::Done { held: 0 },
+        });
+    }
+    out.iter()
+        .find_map(|a| match a {
+            Action::ControlDone { op, result } if *op == stop => Some(result.clone().map(|_| ())),
+            _ => None,
+        })
+        .expect("not answered")
+}
+
+/// A node without the lease that still has rows the log lacks is not cleanly
+/// unmounted: a sticky holder whose root is gone, a deposed root before its
+/// recovery, and one after it, its rows queued for replay.
+#[test]
+fn an_unmount_that_leaves_rows_the_log_lacks_does_not_answer_clean() {
+    let _lone = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+    let nodes = [
+        ("a sticky holder without a root", sticky_holder(true)),
+        ("deposed", op_submitted_while_deposed().0),
+        (
+            "deposed and recovered",
+            deposed_with_stranded_rows(["x", "y"]).0,
+        ),
+    ];
+    let mut clean = Vec::new();
+    for (name, mut h) in nodes {
+        let answer = unmount(&mut h);
+        let left = h.meta.unshipped().unwrap();
+        assert!(!left.own_is_empty(), "{name}: nothing left (vacuous)");
+        if answer.is_ok() {
+            clean.push(format!("{name}: {left}"));
+        }
+    }
+    assert!(clean.is_empty(), "answered clean: {clean:#?}");
+}
+
+/// With nothing of its own left the answer is clean, lease or not; with a
+/// journal or a replay queue that cannot be read it is not.
+#[test]
+fn an_unmount_without_the_lease_is_clean_when_nothing_is_left() {
+    assert_eq!(unmount(&mut sticky_holder(false)), Ok(()));
+    let mut h = sticky_holder(false);
+    h.meta.fail_journal_emptiness_reads_for_tests(u32::MAX);
+    assert!(unmount(&mut h).is_err(), "the journal cannot be read");
+    let mut h = sticky_holder(false);
+    constellation_meta::fail_reads_on_this_thread_for_tests("replay queue", 0, u32::MAX);
+    let answer = unmount(&mut h);
+    constellation_meta::fail_reads_on_this_thread_for_tests("replay queue", 0, 0);
+    assert!(answer.is_err(), "the replay queue cannot be read");
+}

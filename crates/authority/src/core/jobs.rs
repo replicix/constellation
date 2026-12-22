@@ -495,6 +495,14 @@ fn records_within_cap(records: &[LogRecord], cap: usize) -> Result<usize, String
     Ok(records.len())
 }
 
+/// Whether the log carries everything this node wrote: no journal row and no
+/// operation waiting to run again. What cannot be read is not known to be
+/// there.
+fn own_rows_shipped(replica: &dyn Replica) -> bool {
+    matches!(replica.journal_is_empty(), Ok(true))
+        && replica.pending_replays().is_ok_and(|q| q.is_empty())
+}
+
 impl Core {
     // ---- the slot ----
 
@@ -6576,7 +6584,10 @@ impl Core {
                     self.lease.releasing = true;
                     self.release_after_atime(now, replica, out);
                 } else {
-                    self.finish_flush_job(now, true, replica, out);
+                    // Without the lease nothing shipped: an unmount that
+                    // leaves rows here is not a clean one.
+                    let clean = !self.job_is_stop_flush() || own_rows_shipped(replica);
+                    self.finish_flush_job(now, clean, replica, out);
                 }
             }
             Err(error) => {

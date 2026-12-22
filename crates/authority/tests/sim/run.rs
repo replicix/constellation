@@ -56,6 +56,9 @@ pub enum FaultKind {
     /// journal after `restart_ms`. The next holder takes over a released,
     /// unexpired lease: a lock grace on the whole namespace.
     ShutdownHolder { restart_ms: u64 },
+    /// Unmount node `node`, which need not hold the lease, and start it
+    /// again on the same disk.
+    ShutdownNode { node: NodeId, restart_ms: u64 },
     /// The current lease holder flushes and releases the lease, and runs on
     /// (`Control::Flush`: what it does before its host suspends).
     FlushHolder,
@@ -2140,6 +2143,8 @@ pub struct Report {
     /// that gave up; and, last, the handovers the oracle judged (grants by
     /// handover in the run's record).
     pub handover_core: [u64; 12],
+    /// Unmounts that left rows of the node's own on its disk.
+    pub unmounts_with_rows: u64,
     /// `handover_tenure`: the shortest time between a grant of a directory and
     /// the handover grant that followed it (ms; `0`: no handover).
     pub handover_min_gap_ms: u64,
@@ -2393,6 +2398,8 @@ pub struct Cluster {
     /// `no_live_grant_off_roster` violations: a node was retired (or stayed
     /// retired) while the log lists a live stream of it.
     pub leave_violations: Mutex<Vec<String>>,
+    /// Unmounts that left rows of the node's own on its disk.
+    unmounts_with_rows: std::sync::atomic::AtomicU64,
     /// Q-INCARNATION-REUSE: the copies of a node's state directory
     /// [`FaultKind::SnapshotState`] took, for [`FaultKind::RestoreState`].
     pub state_copies: Mutex<BTreeMap<NodeId, Arc<Meta>>>,
@@ -2792,6 +2799,23 @@ impl Cluster {
                      node {root}'s generation {gen} of it has not ended (subtrees {dirs:?})"
                 ));
             }
+        }
+    }
+
+    /// `clean_unmount`: a node whose unmount answered `clean` has nothing of
+    /// its own that only its disk holds.
+    fn judge_unmount(&self, node: NodeId, clean: bool) {
+        let left = self.get(node).meta.unshipped();
+        let own_left = !left.as_ref().is_ok_and(|left| left.own_changes() == 0);
+        if own_left {
+            self.unmounts_with_rows
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if clean && own_left {
+            self.leave_violations.lock().unwrap().push(format!(
+                "clean_unmount: node {node} answered a clean unmount and has rows the log \
+                 lacks: {left:?}"
+            ));
         }
     }
 
@@ -4661,6 +4685,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 tokio::time::timeout(Duration::from_secs(10), done).await,
                 Ok(Ok(Ok(_)))
             );
+            cluster.judge_unmount(holder, released);
             note(format!(
                 "t={} shut down holder {holder} (released {released}; restart after {restart_ms}ms)",
                 cluster.env.clock.elapsed_ms()
@@ -4676,6 +4701,32 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             tokio::time::sleep(Duration::from_millis(restart_ms)).await;
             cluster.host_resumed(holder).await;
             cluster.restart(holder, Some(meta));
+        }
+        FaultKind::ShutdownNode { node, restart_ms } => {
+            let h = cluster.get(node);
+            if !h.alive() {
+                note(format!("t={} unmount: node {node} not alive", fault.at_ms));
+                return;
+            }
+            let done = h.control(constellation_authority::Control::Shutdown);
+            let clean = matches!(
+                tokio::time::timeout(Duration::from_secs(10), done).await,
+                Ok(Ok(Ok(_)))
+            );
+            cluster.judge_unmount(node, clean);
+            note(format!(
+                "t={} unmounted node {node} (clean {clean})",
+                cluster.env.clock.elapsed_ms()
+            ));
+            if !h.alive() {
+                return;
+            }
+            let back = cluster.env.clock.wall().0 + restart_ms as i64;
+            cluster.note_takedown(node, Some(back), fault.at_ms).await;
+            let meta = cluster.crash(node);
+            tokio::time::sleep(Duration::from_millis(restart_ms)).await;
+            cluster.host_resumed(node).await;
+            cluster.restart(node, Some(meta));
         }
         FaultKind::FlushHolder => {
             let holder = read_lease(&cluster.env.bucket)
@@ -7543,6 +7594,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         operator_failures: Mutex::new(Vec::new()),
         retired: Mutex::new(BTreeMap::new()),
         leave_violations: Mutex::new(Vec::new()),
+        unmounts_with_rows: std::sync::atomic::AtomicU64::new(0),
         state_copies: Mutex::new(BTreeMap::new()),
         leave_driver: Mutex::new(LeaveDriver::default()),
         leave_keeps_grants: cfg.leave_keeps_grants,
@@ -10412,6 +10464,9 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         cfg.fast_inflight_ms,
     );
     report.handover_core[11] = handover.handovers;
+    report.unmounts_with_rows = cluster
+        .unmounts_with_rows
+        .load(std::sync::atomic::Ordering::Relaxed);
     report.handover_min_gap_ms = handover.min_gap_ms;
     report.sticky_driver = *cluster.sticky_driver.lock().unwrap();
     report.leave_driver = *cluster.leave_driver.lock().unwrap();

@@ -46,6 +46,19 @@ impl Unshipped {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The changes made on this node that only it has (without the chunks,
+    /// which belong to them).
+    pub fn own_changes(&self) -> u64 {
+        self.journal + self.replays
+    }
+
+    /// Nothing of this node's own is left that only it has. Other nodes have
+    /// the rest: the owners what is held for them, the one that answered an
+    /// operation its row.
+    pub fn own_is_empty(&self) -> bool {
+        self.own_changes() == 0 && self.uploads == 0
+    }
 }
 
 impl std::fmt::Display for Unshipped {

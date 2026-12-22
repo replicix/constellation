@@ -3768,11 +3768,14 @@ async fn umount_resolved(
         }
     };
     match exit {
-        Some(node_runtime::ShutdownResult::Clean) => {
+        Some(node_runtime::ShutdownResult::Clean(note)) => {
             eprintln!(
                 "drain complete: every pending upload is in the backend and the journal is \
                  shipped; the daemon has exited"
             );
+            if !note.is_empty() {
+                eprintln!("{note}");
+            }
             Ok(())
         }
         Some(node_runtime::ShutdownResult::Unshipped(why)) => {
@@ -5723,6 +5726,7 @@ mod umount_tests {
                     &Err(anyhow::anyhow!(
                         "final flush failed: 1 pending chunk upload(s) left on disk"
                     )),
+                    None,
                 );
                 forget_socket(&dir);
                 let _ = unmounted.send(StandIn::Unmounted);

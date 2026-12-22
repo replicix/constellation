@@ -1324,8 +1324,8 @@ What `back` gives up, and what it keeps:
   data is in the bucket and the daemon has exited, so nothing that
   happens to the node afterwards (a `kill -9`, a reboot, losing its
   disk) loses it. A drain that cannot finish (the bucket unreachable
-  until `CONSTELLATION_SHUTDOWN_STALL_S`, a lost queued chunk) makes
-  `umount` fail, naming what stays queued on the node for its next
+  until `CONSTELLATION_SHUTDOWN_STALL_S`, a lost queued chunk, no lease
+  to ship the journal under) makes `umount` fail, naming what stays queued on the node for its next
   mount. `umount --no-wait`, or a Ctrl-C while it waits, leaves the
   drain running in the background with the durability described above
   until it is done; a `mount` issued meanwhile waits for the drain to

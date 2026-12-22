@@ -137,6 +137,15 @@ fails, quoting what the daemon left behind (it stays in the state dir
 and ships at the next mount). It fails the same way if the daemon dies
 during the drain.
 
+A node that has no lease and cannot get one (its sequencer is gone, or it
+lost the lease itself) still ends its unmount, and the unmount is not
+clean if changes made there are only on its disk. `umount` and the daemon
+then exit non-zero and say how many changes are left. Keep the state
+directory and start the node again: it ships them then. An engine pod of
+the CSI driver restarts on the same state dir by itself after such an
+exit. What the node holds for other nodes does not make the unmount fail;
+one line says how much it is.
+
 - **Ctrl-C** stops the waiting, not the drain: the daemon drains on in
   the background and exits when it is done (`umount` says so and exits
   non-zero).

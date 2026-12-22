@@ -32651,3 +32651,62 @@ fn a_restored_state_dir_is_refused_or_mounted_as_its_label_says() {
     }
     assert!(mounted_plain >= 6, "{mounted_plain} mounted");
 }
+
+/// The root is gone for good and the holder of a sticky subtree is unmounted
+/// while it writes there: its rows cannot reach the log any more, and the
+/// answer says so (`clean_unmount`), with S3 reachable and without. Started
+/// again on the same disk the node ships them, also when it is then told to
+/// leave (the oracles for lost writes).
+#[test]
+fn an_unmount_with_rows_the_log_lacks_is_not_clean() {
+    for (cut_s3, leave) in [(false, false), (true, false), (false, true)] {
+        let mut with_rows = 0;
+        for seed in 0..10u64 {
+            let mut config = sticky_handover_ping_pong_config();
+            // (A leave ends once the log has the node's rows: node 3's window
+            // makes it the root that ships them.)
+            config.writer_phases.truncate(if leave { 2 } else { 1 });
+            config.faults.push(ScheduledFault {
+                at_ms: 4_000,
+                kind: FaultKind::CrashNode {
+                    node: 1,
+                    restart_ms: None,
+                    keep_journal: true,
+                },
+            });
+            if cut_s3 {
+                config.faults.push(ScheduledFault {
+                    at_ms: 4_000,
+                    kind: FaultKind::CutS3 {
+                        node: 2,
+                        for_ms: 20_000,
+                    },
+                });
+            }
+            config.faults.push(ScheduledFault {
+                at_ms: 5_100,
+                kind: FaultKind::ShutdownNode {
+                    node: 2,
+                    restart_ms: 4_000,
+                },
+            });
+            if leave {
+                config.faults.push(ScheduledFault {
+                    at_ms: 9_500,
+                    kind: FaultKind::LeaveNode {
+                        node: 2,
+                        admin: false,
+                        within_ms: 30_000,
+                    },
+                });
+            }
+            let report = run_seed(seed, config)
+                .unwrap_or_else(|e| panic!("cut {cut_s3} leave {leave} seed {seed}: {e}"));
+            with_rows += report.unmounts_with_rows;
+        }
+        assert!(
+            with_rows > 0,
+            "cut {cut_s3} leave {leave}: no unmount left a row (vacuous)"
+        );
+    }
+}

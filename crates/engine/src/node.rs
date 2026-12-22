@@ -415,6 +415,8 @@ pub struct Engine {
     drop_sessions_deferred: AtomicU64,
     /// Why the shutdown could not ship everything, when it could not.
     shutdown_error: Mutex<Option<String>>,
+    /// [`Self::shutdown_note`].
+    shutdown_note: Mutex<Option<String>>,
     /// Plan 31 C8: the host's lifecycle events, applied.
     lifecycle: Arc<crate::lifecycle::Lifecycle>,
 }
@@ -2037,6 +2039,7 @@ impl Engine {
             shutdown_started: AtomicBool::new(false),
             drop_sessions_deferred: AtomicU64::new(0),
             shutdown_error: Mutex::new(None),
+            shutdown_note: Mutex::new(None),
         })
     }
 
@@ -2638,26 +2641,35 @@ impl Engine {
         if self.shutdown_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let result = match self.drain_for_shutdown(withdraw_holds) {
-            Ok(()) => Ok(()),
-            Err(error) => match self.unshipped_summary() {
-                None => {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "final flush failed, but nothing is left unshipped; exiting cleanly"
-                    );
-                    Ok(())
-                }
-                Some(left) => {
-                    let message = format!(
-                        "final flush failed: {error:#}; left on disk for the next mount \
-                         of this state dir: {left}"
-                    );
-                    tracing::error!("{message}");
-                    *self.shutdown_error.lock().unwrap() = Some(message.clone());
-                    Err(anyhow::anyhow!(message))
-                }
-            },
+        // The store says what is left, whatever the drain answered.
+        let drained = self.drain_for_shutdown(withdraw_holds);
+        let result = match (drained, self.left_unshipped()) {
+            (Ok(()), None) => Ok(()),
+            (Err(error), None) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "final flush failed, but nothing is left unshipped; exiting cleanly"
+                );
+                Ok(())
+            }
+            (drained, Some(left)) => {
+                let why = match drained {
+                    Err(error) => format!("final flush failed: {error:#}"),
+                    Ok(()) => "the final flush did not ship everything".to_string(),
+                };
+                let next = if matches!(self.meta.kv_get("left"), Ok(Some(v)) if v == "1") {
+                    "the node has left the cluster and cannot ship them"
+                } else {
+                    "start the node again: it ships them then"
+                };
+                let message = format!(
+                    "{why}; {left}. Keep the state directory {}; {next}",
+                    self.state_dir.display()
+                );
+                tracing::error!("{message}");
+                *self.shutdown_error.lock().unwrap() = Some(message.clone());
+                Err(anyhow::anyhow!(message))
+            }
         };
         // The final exit (not a handover: its successor opens this very
         // state dir, and the handover's window is not the place for a
@@ -2672,30 +2684,61 @@ impl Engine {
         result
     }
 
+    /// What a clean node-wide shutdown left here for other nodes, if anything.
+    pub fn shutdown_note(&self) -> Option<String> {
+        self.shutdown_note.lock().unwrap().clone()
+    }
+
     /// Why the node-wide shutdown left something unshipped, if it did.
     pub fn shutdown_error(&self) -> Option<String> {
         self.shutdown_error.lock().unwrap().clone()
     }
 
-    /// What an exiting node leaves for its next mount, or `None` when
-    /// the journal and the pending uploads are both empty.
-    fn unshipped_summary(&self) -> Option<String> {
-        let backlog = constellation_meta::MetaStore::journal_len(&*self.meta).unwrap_or(u64::MAX);
-        let pending = self.meta.pending_upload_count().unwrap_or(u64::MAX);
-        if backlog == 0 && pending == 0 {
+    /// What an exiting node leaves of its own for its next mount, or `None`
+    /// when nothing is left. What cannot be read counts as left.
+    fn left_unshipped(&self) -> Option<String> {
+        let held = match self.meta.unshipped() {
+            Ok(held) => held,
+            Err(e) => {
+                return Some(format!(
+                    "whether changes are only on this node's disk cannot be read ({e})"
+                ))
+            }
+        };
+        let mut others = String::new();
+        if held.held_for_others > 0 {
+            others = format!(
+                "{} transaction(s) held here for other nodes are not in the log yet",
+                held.held_for_others
+            );
+        }
+        if held.own_is_empty() {
+            if !others.is_empty() {
+                tracing::warn!("{others}");
+                *self.shutdown_note.lock().unwrap() = Some(others);
+            }
             return None;
         }
-        let held = self.meta.held_summary();
-        let mut left =
-            format!("journal backlog {backlog} record(s), {pending} pending chunk upload(s)");
-        if held.transactions > 0 {
+        let mut left = format!(
+            "{} change(s) are only on this node's disk: journal backlog {} record(s), {} \
+             operation(s) to run again, {} pending chunk upload(s)",
+            held.own_changes(),
+            held.journal,
+            held.replays,
+            held.uploads
+        );
+        let lost = self.meta.held_summary();
+        if lost.transactions > 0 {
             left.push_str(&format!(
                 ", {} transaction(s) held back behind unrecoverable chunks of inode(s) {:?} \
                  (`constellation status` lists them; `constellation repair drop-held <ino>` \
                  discards them into a conflict copy)",
-                held.transactions,
-                held.inodes.keys().collect::<Vec<_>>()
+                lost.transactions,
+                lost.inodes.keys().collect::<Vec<_>>()
             ));
+        }
+        if !others.is_empty() {
+            left.push_str(&format!("; {others}"));
         }
         Some(left)
     }
@@ -3503,6 +3546,117 @@ mod tests {
             "no views once shutting down"
         );
         assert_eq!(engine.shutdown_error(), None);
+    }
+
+    /// A node that cannot get the lease (the lease is a peer's, and a local
+    /// backend has no conditional overwrite) with a change of its own: its
+    /// unmount ends, and says what is left and what to do. So does an upgrade
+    /// in place, whose next image finds the change on the same disk.
+    #[test]
+    fn a_shutdown_that_leaves_changes_here_says_so() {
+        use constellation_meta::MetaStore as _;
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let rt = runtime();
+        create_fs(&rt, &backend);
+        let start = |rt: &tokio::runtime::Runtime, state: &str| {
+            Engine::start(
+                config(rt, &backend, root.path().join(state)),
+                HostServices::native(),
+                offline(),
+            )
+            .expect("Engine::start")
+        };
+        let holder = start(&rt, "holder");
+        let caps = FrontendCaps::linux_fuse(holder.locks_cluster());
+        let view = holder
+            .open_view(ViewSpec::new("/"), caps, DeferredEvents::new())
+            .unwrap();
+        let caller = Caller::root();
+        let cx = OpCtx::new(OpKind::Mkdir, &caller);
+        Blocking::run(|r| view.mkdir(&cx, ROOT_INO, Name::new("d"), 0o755, r)).unwrap();
+
+        let old_rt = runtime();
+        let old = start(&old_rt, "node");
+        old.meta().mkdir(ROOT_INO, "mine", 0o755, 0, 0).unwrap();
+        let left = old.meta().unshipped().unwrap();
+        assert!(left.journal > 0);
+        old.shutdown_for_handover()
+            .expect_err("the drain cannot ship without the lease");
+        drop(old);
+        // The old image's exit: its tasks let go of the store.
+        old_rt.shutdown_timeout(Duration::from_secs(10));
+
+        let node = start(&rt, "node");
+        assert_eq!(
+            node.meta().unshipped().unwrap(),
+            left,
+            "the next image has it"
+        );
+        let said = node.shutdown().expect_err("not clean").to_string();
+        for part in [
+            format!("{} change(s) are only on this node's disk", left.journal),
+            format!("Keep the state directory {}", node.state_dir().display()),
+            "start the node again".to_string(),
+        ] {
+            assert!(said.contains(&part), "{said}");
+        }
+        assert_eq!(node.shutdown_error(), Some(said));
+        assert_eq!(node.meta().unshipped().unwrap(), left);
+        holder.shutdown().expect("a clean shutdown");
+    }
+
+    /// What is held for other nodes is said and is no failure; what cannot be
+    /// read counts as left.
+    #[test]
+    fn a_shutdown_tells_its_own_changes_from_other_nodes() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let engine = Engine::start(
+            config(&rt, &backend, root.path().join("state")),
+            HostServices::native(),
+            offline(),
+        )
+        .expect("Engine::start");
+        constellation_meta::fail_store_reads_after_on_this_thread_for_tests(0, 1);
+        let unread = engine
+            .left_unshipped()
+            .expect("an unreadable store counts as left");
+        assert!(unread.contains("cannot be read"), "{unread}");
+
+        let row = constellation_meta::BackupTx {
+            first: 1,
+            last: 1,
+            records: vec![constellation_meta::LogRecord::Completed {
+                rid: constellation_meta::Rid {
+                    node: 9,
+                    incarnation: 1,
+                    seq: 1,
+                },
+            }],
+            origin: (0, 0),
+        };
+        engine.meta().member_copy_put(1 << 40, 9, &[row]).unwrap();
+        engine.shutdown().expect("nothing of its own is left");
+        assert_eq!(engine.shutdown_error(), None);
+        let note = engine.shutdown_note().expect("the rows held are said");
+        assert!(
+            note.contains("1 transaction(s) held here for other nodes"),
+            "{note}"
+        );
     }
 
     /// Plan 40 §4.9: a view whose frontend is gone (the kernel aborted the
