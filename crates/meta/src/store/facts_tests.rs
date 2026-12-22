@@ -165,6 +165,33 @@ fn an_unshipped_first_position_of_a_batch_leaves_the_batch_before() {
     assert_eq!(b.inbox_ack(3, 7).expect("read"), None);
 }
 
+/// The keys are spelled out here: a comparison of two replicas' facts does
+/// not see a row that neither carries.
+#[test]
+fn every_kind_of_tail_and_stream_row_is_carried() {
+    let rows = [
+        "deleg_fill:5:2",
+        "deleg_log_idx:5",
+        "deleg_void_cut:5",
+        "member_extent:3",
+        "member_named:3",
+        "member_reship:3",
+        "member_reshipped:3",
+        "member_settled_below",
+        "member_shipped:3",
+        "member_through:3",
+        "retired:3:9",
+    ];
+    let a = Meta::open_in_memory().expect("open");
+    for key in rows {
+        a.kv_set(key, "1").expect("set");
+    }
+    let b = load(0, publish(&a, None).as_ref());
+    for key in rows {
+        assert_eq!(b.kv_get(key).expect("read").as_deref(), Some("1"), "{key}");
+    }
+}
+
 /// A delegate's stream reaches as far as the log has it, not as far as the
 /// root has appended it; and a generation is over once the log ends it.
 #[test]
