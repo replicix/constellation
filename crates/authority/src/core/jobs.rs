@@ -4699,6 +4699,7 @@ impl Core {
             return;
         }
         let can_ship = self.lease.journal_ship_epoch(now, &self.cfg).is_some();
+        let mut lacks_rows = false;
         let barriers = std::mem::take(&mut self.barriers);
         for mut barrier in barriers {
             let step = match barrier.phase {
@@ -4712,21 +4713,28 @@ impl Core {
                 Some(BarrierStep::Done) => Ok(ControlOk::Done),
                 Some(BarrierStep::Fail(error)) => Err(error),
                 Some(BarrierStep::Wait) => {
+                    lacks_rows = true;
                     self.barriers.push(barrier);
                     continue;
                 }
-                None => match self.unshipped_barrier_result(&barrier, failed, can_ship, replica) {
-                    Some(result) => Err(result),
-                    None => {
-                        self.barriers.push(barrier);
-                        continue;
+                None => {
+                    lacks_rows = true;
+                    match self.unshipped_barrier_result(&barrier, failed, can_ship, replica) {
+                        Some(result) => Err(result),
+                        None => {
+                            self.barriers.push(barrier);
+                            continue;
+                        }
                     }
-                },
+                }
             };
             out.push(Action::ControlDone {
                 op: barrier.op,
                 result,
             });
+        }
+        if lacks_rows {
+            self.fsync_seeks_root(now, out);
         }
     }
 

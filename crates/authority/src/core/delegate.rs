@@ -1971,6 +1971,8 @@ pub(crate) struct DelegationState {
     /// When a delegate that knows no root may read the lease for it again
     /// ([`Core::deleg_learn_root`]): once a stream tick.
     root_read_after: Option<WaitMs>,
+    /// The lease is read for an fsync ([`Core::fsync_seeks_root`]).
+    root_read_waited: bool,
     /// The lease read [`Core::deleg_learn_root`] has out and when it went
     /// (one at a time: a slow answer would otherwise find several in
     /// flight, landing out of order), until its answer or error, or twice
@@ -9339,12 +9341,14 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        let waited_for = std::mem::take(&mut self.dl.root_read_waited);
         if !self.lease.claimable_observed(now, &self.cfg)
-            || !self
-                .dl
-                .mine
-                .iter()
-                .any(|(gen, d)| d.strands_rows(replica.delegate_idx(*gen)))
+            || !(waited_for
+                || self
+                    .dl
+                    .mine
+                    .iter()
+                    .any(|(gen, d)| d.strands_rows(replica.delegate_idx(*gen))))
         {
             return;
         }
@@ -9357,6 +9361,28 @@ impl Core {
             replica,
             out,
         );
+    }
+
+    /// An fsync lacks rows in the log: this node's own, or a write another
+    /// node answered it for. Only a root puts them there, and it may be
+    /// dead. An operation would look at the lease; with none, the fsync is the
+    /// demand. The lease is read once a read can say something new: when the
+    /// holder's ttl has passed since this node first saw the lease as it is
+    /// (`LeaseState::claim_due`), so a root that lives costs one read per ttl.
+    /// [`Self::deleg_rootless_acquire`] takes a free one.
+    pub(super) fn fsync_seeks_root(&mut self, now: Now, out: &mut Vec<Action>) {
+        if self.lease.held.is_some()
+            || self.acquiring()
+            || self
+                .lease
+                .claim_due(&self.cfg)
+                .is_some_and(|due| now.wait < due)
+        {
+            return;
+        }
+        if self.deleg_learn_root(now, out) {
+            self.dl.root_read_waited = true;
+        }
     }
 
     /// The answer (or error) of a `RefreshHolder` read: the one

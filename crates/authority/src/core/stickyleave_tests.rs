@@ -541,3 +541,236 @@ fn an_unmount_without_the_lease_is_clean_when_nothing_is_left() {
     constellation_meta::fail_reads_on_this_thread_for_tests("replay queue", 0, 0);
     assert!(answer.is_err(), "the replay queue cannot be read");
 }
+
+/// What a holder did after `before` over `ms` in which nothing answers at the root (its
+/// messages vanish: no transport failure) and no operation comes: every timer
+/// fires when due, and the store holds `lease` at each time. An fsync that
+/// waits for the bucket, when `waits`, is asked again a second after it
+/// failed, as its caller does. The times (from the start) of the lease reads, and
+/// of the first acquisition.
+fn alone_with_a_silent_root(
+    h: &mut Harness,
+    mut before: Vec<Action>,
+    waits: bool,
+    ms: u64,
+    lease: impl Fn(u64) -> Lease,
+) -> (Vec<u64>, Option<u64>) {
+    let (mut reads, mut asked, mut streamed) = (Vec::new(), 0, 0);
+    for t in (0..ms).step_by(100) {
+        let mut out = std::mem::take(&mut before);
+        if waits && t % 1_000 == 0 && h.core.barriers.is_empty() {
+            asked += 1;
+            out.extend(h.step(Event::Control {
+                op: OpId((1 << 50) + asked),
+                req: Control::Barrier {
+                    ino: None,
+                    forwarded: true,
+                },
+            }));
+        }
+        let due: Vec<TimerId> = h
+            .core
+            .timers
+            .iter()
+            .filter(|(_, (_, at))| match at {
+                TimerAt::Wait(w) => *w <= h.clk().wait,
+                TimerAt::Honour(w) => *w <= h.clk().honour,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            out.extend(h.step(Event::Timer { id }));
+        }
+        while !out.is_empty() {
+            let mut next = Vec::new();
+            for action in &out {
+                match action {
+                    Action::UploadDirtyChunks { op, .. } => {
+                        next.extend(h.step(Event::UploadsDone {
+                            op: *op,
+                            result: UploadResult::Done { held: 0 },
+                        }));
+                    }
+                    Action::SyncDelegStream { gen, through } => {
+                        next.extend(h.step(Event::DelegStreamSynced {
+                            gen: *gen,
+                            through: *through,
+                            ok: true,
+                        }));
+                    }
+                    Action::Send {
+                        msg: PeerMsg::DelegateStream { .. },
+                        ..
+                    } => streamed += 1,
+                    Action::S3 { op, req } => {
+                        let result = match req {
+                            S3Op::LeaseGet => {
+                                reads.push(t);
+                                assert!(reads.len() < 1_000, "reads without a pause");
+                                S3Result::LeaseGet(Ok(Some((lease(t), tag()))))
+                            }
+                            S3Op::HeartbeatRead => S3Result::Heartbeats(Ok(Vec::new())),
+                            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                            S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+                            other => panic!("unexpected request at {t}: {other:?}"),
+                        };
+                        next.extend(h.step(Event::S3 { op: *op, result }));
+                    }
+                    _ => {}
+                }
+            }
+            if h.core.acquiring() {
+                return (reads, Some(t));
+            }
+            out = next;
+        }
+        h.advance(100);
+    }
+    let rows = h.meta.delegate_idx(7).unwrap() > 0;
+    assert_eq!(streamed > 1, rows, "{streamed} batches offered to the root");
+    (reads, None)
+}
+
+/// The root died without a word, and its messages are lost, not refused: the
+/// holder's rows wait for a root, an fsync waits for the rows, and no
+/// operation comes that would look for one. The lease is seen once, and again
+/// when it has run out. Without the fsync nothing is read.
+#[test]
+fn an_fsync_alone_finds_the_root_dead() {
+    for kind in [SubtreeKind::Sticky, SubtreeKind::Placed] {
+        for waits in [true, false] {
+            let (mut h, dir) = holder(kind);
+            let (out, _) = forward(&mut h, dir, 2, (1, 500), "f");
+            let ttl = h.core.cfg.ttl_ms;
+            let dead = lease_of(1, 1, h.now.0 + ttl as i64);
+            let (reads, acquired) =
+                alone_with_a_silent_root(&mut h, out, waits, 10 * ttl, |_| dead.clone());
+            let what = format!("{kind:?}, waits {waits}: reads at {reads:?}");
+            assert_eq!(acquired.is_some(), waits, "{what}");
+            assert_eq!(reads.len(), if waits { 2 } else { 0 }, "{what}");
+        }
+    }
+}
+
+/// A root that lives and renews its lease, out of this node's reach, keeps
+/// it: one read per ttl. With every row acknowledged the fsync reads nothing.
+#[test]
+fn an_fsync_leaves_a_live_root_its_lease() {
+    for unacked in [true, false] {
+        let (mut h, dir) = holder(SubtreeKind::Sticky);
+        let mut out = Vec::new();
+        if unacked {
+            out = forward(&mut h, dir, 2, (1, 500), "f").0;
+        }
+        let (start, ttl) = (h.now.0, h.core.cfg.ttl_ms);
+        let (reads, acquired) = alone_with_a_silent_root(&mut h, out, true, 10 * ttl, |t| {
+            lease_of(1, 1, start + (t + ttl) as i64)
+        });
+        assert_eq!(acquired, None, "claimed a lease that is renewed");
+        let most = if unacked { 10 } else { 0 };
+        assert!(reads.len() <= most, "unacked {unacked}: reads at {reads:?}");
+        assert_eq!(reads.is_empty(), !unacked);
+    }
+}
+
+/// As [`an_fsync_alone_finds_the_root_dead`] and
+/// [`an_fsync_leaves_a_live_root_its_lease`], for an fsync that waits for a
+/// write the root answered this node for, and whose row it never shipped.
+#[test]
+fn an_fsync_of_a_write_the_dead_root_answered_finds_it_dead() {
+    for lives in [false, true] {
+        let (mut h, _) = super::ackfix_barrier::requester_with_shadows(&["a"]);
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let (start, ttl) = (h.now.0, h.core.cfg.ttl_ms);
+        let (reads, acquired) = alone_with_a_silent_root(&mut h, Vec::new(), true, 10 * ttl, |t| {
+            lease_of(1, 1, start + (if lives { t } else { 0 } + ttl) as i64)
+        });
+        let what = format!("lives {lives}: reads at {reads:?}");
+        assert_eq!(acquired.is_none(), lives, "{what}");
+        assert!((2..=10).contains(&reads.len()), "{what}");
+    }
+}
+
+/// The root took the holder's rows into its journal and died before it shipped
+/// them: no row is unanswered, and the fsync waits for the log all the same.
+#[test]
+fn an_fsync_of_rows_the_dead_root_took_finds_it_dead() {
+    let (mut h, dir) = holder(SubtreeKind::Sticky);
+    let mut out = forward(&mut h, dir, 2, (1, 500), "f").0;
+    out.extend(poke(&mut h));
+    let mut offered = None;
+    while offered.is_none() {
+        let gen = 7;
+        let through = h.meta.delegate_idx(gen).unwrap();
+        out = h.step(Event::DelegStreamSynced {
+            gen,
+            through,
+            ok: true,
+        });
+        offered = sends(&out).into_iter().find_map(|(_, m)| match m {
+            PeerMsg::DelegateStream { req, round, .. } => Some((*req, *round, through)),
+            _ => None,
+        });
+    }
+    let (req, round, through) = offered.unwrap();
+    out = h.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::DelegateStreamAck {
+            req,
+            gen: 7,
+            round,
+            through,
+            committed: 0,
+            refused: false,
+            archive_bound: false,
+            committed_on_group: 0,
+        },
+    });
+    assert_eq!(h.core.dl.mine[&7].streamed_through, through, "setup");
+    let ttl = h.core.cfg.ttl_ms;
+    let dead = lease_of(1, 1, h.now.0 + ttl as i64);
+    let (reads, acquired) = alone_with_a_silent_root(&mut h, out, true, 10 * ttl, |_| dead.clone());
+    assert!(acquired.is_some(), "reads at {reads:?}");
+}
+
+/// A read for an fsync that found the root alive is no demand of a later read:
+/// with the fsync given up, a stealable holder leaves the released lease free.
+#[test]
+fn a_read_for_an_fsync_counts_once() {
+    let (mut h, dir) = holder(SubtreeKind::Placed);
+    let _ = forward(&mut h, dir, 2, (1, 500), "f");
+    let mut out = Vec::new();
+    h.core.fsync_seeks_root(h.clk(), &mut out);
+    let reads = lease_gets(&out);
+    assert_eq!(reads.len(), 1, "no read for the fsync");
+    lease_read(&mut h, reads[0], false);
+    h.core.lease.cached_holder = None;
+    h.core.lease.last_seen = None;
+    h.advance(h.core.cfg.ttl_ms);
+    let reads = lease_gets(&poke(&mut h));
+    assert_eq!(reads.len(), 1, "no lease read for want of a root");
+    lease_read(&mut h, reads[0], true);
+    assert!(!h.core.acquiring());
+}
+
+/// The root itself, and a node that is becoming it, look for no root, whatever
+/// their fsyncs wait for.
+#[test]
+fn an_fsync_reads_no_lease_at_the_root_or_its_successor() {
+    let mut root = Harness::new(1);
+    let ttl = root.core.cfg.ttl_ms;
+    let lease = lease_of(1, 1, root.now.plus(ttl).0);
+    root.core.lease.adopt(root.clk(), lease, tag(), None);
+    let mut successor = sticky_holder(true);
+    let reads = lease_gets(&renewal_fails(&mut successor));
+    lease_read(&mut successor, reads[0], true);
+    assert!(root.core.lease.held.is_some() && successor.core.acquiring());
+    for h in [&mut root, &mut successor] {
+        h.advance(ttl);
+        let mut out = Vec::new();
+        h.core.fsync_seeks_root(h.clk(), &mut out);
+        assert!(lease_gets(&out).is_empty());
+    }
+}

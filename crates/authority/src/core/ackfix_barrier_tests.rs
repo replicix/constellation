@@ -24,7 +24,7 @@ struct Sequencer {
 }
 
 /// What the sequencer did with one op of node 2.
-struct Executed {
+pub(super) struct Executed {
     rid: Rid,
     op: MutateOp,
     records: Vec<LogRecord>,
@@ -83,7 +83,7 @@ fn segment(records: &[LogRecord]) -> Vec<u8> {
 
 /// The requester, node 2 (no lease, an empty journal), with a shadow of each
 /// of the sequencer's ops installed, as the accepted replies leave it.
-fn requester_with_shadows(names: &[&str]) -> (Harness, Vec<Executed>) {
+pub(super) fn requester_with_shadows(names: &[&str]) -> (Harness, Vec<Executed>) {
     let (h, _seq, ex) = requester_and_sequencer(names);
     (h, ex)
 }
