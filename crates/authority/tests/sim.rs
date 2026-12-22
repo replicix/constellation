@@ -9440,6 +9440,11 @@ fn base_config(label: &str) -> SimConfig {
         "fast-takeover-skewed-successor-credited" => {
             fast_takeover_skewed_successor_credited_config()
         }
+        "fast-takeover-skewed-successor-long" => fast_takeover_skewed_successor_long_config(),
+        "fast-takeover-skewed-successor-long-credited" => SimConfig {
+            beats_credited: true,
+            ..fast_takeover_skewed_successor_long_config()
+        },
         "fast-takeover-skewed-holder" => fast_takeover_skewed_holder_config(),
         "locks-s3-cut-holder-alive" => locks_s3_cut_holder_alive_config(),
         "locks-s3-cut-holder-lapse" => locks_s3_cut_holder_lapse_config(),
@@ -9505,6 +9510,15 @@ fn base_config(label: &str) -> SimConfig {
         "locks-writer-hold-delegated-unsettled-own-clock" => {
             locks_writer_hold_delegated_unsettled_own_clock_config()
         }
+        "locks-writer-hold-delegated-dense" => locks_writer_hold_delegated_dense_config(),
+        "locks-writer-hold-delegated-dense-unsettled" => SimConfig {
+            settle_tagged_writes: false,
+            ..locks_writer_hold_delegated_dense_config()
+        },
+        "locks-writer-hold-delegated-dense-unsettled-own-clock" => head_at_own_clock(SimConfig {
+            settle_tagged_writes: false,
+            ..locks_writer_hold_delegated_dense_config()
+        }),
         "locks-writer-hold-delegated-doubt" => locks_writer_hold_delegated_doubt_config(),
         "locks-writer-hold-delegated-group" => locks_writer_hold_delegated_group_config(false),
         "locks-writer-hold-delegated-backup" => locks_writer_hold_delegated_group_config(true),
@@ -16626,6 +16640,26 @@ fn fast_takeover_skewed_successor_credited_config() -> SimConfig {
     }
 }
 
+/// [`fast_takeover_skewed_successor_config`] with grants of 5 s and every
+/// client on one lock file: the old root's last grants outlive the takeover
+/// by seconds, not by a fraction of one, so a floor that ends 4 s early
+/// (`fast-takeover-skewed-successor-long-credited`) meets a live grant on
+/// many seeds instead of one in thousands.
+fn fast_takeover_skewed_successor_long_config() -> SimConfig {
+    let base = fast_takeover_skewed_successor_config();
+    let inner = base.core.clone();
+    SimConfig {
+        core: std::sync::Arc::new(move |id, inc| {
+            let mut c = inner(id, inc);
+            c.lock_ttl_ms = 5_000;
+            c
+        }),
+        lock_files: 1,
+        lock_ios: (10, 30),
+        ..base
+    }
+}
+
 /// Plan 43 C7-F F-a: the other way round, the old holder's clock ahead of
 /// its successors' by 4 s (the cap's lag is negative: the beats' arrival
 /// is on the successors' earlier clocks). One failover only: with a second
@@ -19643,6 +19677,28 @@ fn a_credited_arrival_cap_splits() {
     }
 }
 
+/// The same control with 5 s grants on one lock file
+/// ([`fast_takeover_skewed_successor_long_config`]), as the sweep runs it:
+/// 56 of the seeds 0..2,000 fail with the credited cap, none with the real
+/// one, so a sweep of 2,000 shows whether the control still bites (the label
+/// above fails on about one seed in a thousand, on none of 0..2,000).
+#[test]
+fn a_credited_arrival_cap_splits_long_grants() {
+    for seed in [1, 32, 66] {
+        let e = run_clocked_seed(
+            seed,
+            SimConfig {
+                beats_credited: true,
+                ..fast_takeover_skewed_successor_long_config()
+            },
+        )
+        .expect_err("a cap counted from the credit never failed: no control");
+        assert!(e.contains("mutual exclusion violated"), "seed {seed}: {e}");
+        run_clocked_seed(seed, fast_takeover_skewed_successor_long_config())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
 /// The end of the first failover's floor window in
 /// `fast-takeover-skewed-successor` (the cut at 1 s, the successor's floor a
 /// lease TTL and margin later: about 3 to 4 s of simulated time; the second
@@ -20909,6 +20965,44 @@ fn locks_writer_hold_delegated_unsettled_own_clock_config() -> SimConfig {
     }
 }
 
+/// `Config::deleg_head_at_own_clock` on every node of `base`.
+fn head_at_own_clock(base: SimConfig) -> SimConfig {
+    let inner = base.core.clone();
+    SimConfig {
+        core: std::sync::Arc::new(move |node, inc| {
+            let mut c = inner(node, inc);
+            c.deleg_head_at_own_clock = true;
+            c
+        }),
+        ..base
+    }
+}
+
+/// [`locks_writer_hold_delegated_config`] with one lock file, turns only, and
+/// a held write every 4 s, each cut off for another time: the renewal that
+/// reports the head beside the pinned write falls into the few hundred
+/// milliseconds between the end of the cut and the next grant on more seeds.
+fn locks_writer_hold_delegated_dense_config() -> SimConfig {
+    let hold = |(i, partition_ms): (u64, u64)| ScheduledFault {
+        at_ms: 400 + 4_000 * i,
+        kind: FaultKind::DelegateWriteHold {
+            node: 3,
+            partition_ms,
+            after_ms: 8_000,
+        },
+    };
+    SimConfig {
+        lock_files: 1,
+        lock_ratio: 1.0,
+        ops_per_client: 20,
+        faults: (0u64..)
+            .zip([1_200, 1_600, 2_000, 2_400, 2_800, 3_200])
+            .map(hold)
+            .collect(),
+        ..locks_writer_hold_delegated_config()
+    }
+}
+
 /// The negative control of the landing check (`LockGhost::check_landings`):
 /// with the settle off and the head stamped by the delegate's clock, a head
 /// is reported while a pinned write is still committing and claimed for it,
@@ -20970,6 +21064,25 @@ fn locks_writer_hold_delegated_own_clock_without_the_settle_is_caught() {
         },
     )
     .unwrap_or_else(|e| panic!("seed 2332: the settled run is not clean: {e}"));
+}
+
+/// The same control on the dense schedule
+/// ([`locks_writer_hold_delegated_dense_config`]), as the sweep runs it: 22
+/// of the seeds 0..2,000 fail on the delegate's own clock, none on the
+/// root's (the label above fails on about 3 seeds in a thousand, on none of
+/// 0..2,000).
+#[test]
+fn locks_writer_hold_delegated_dense_needs_the_roots_clock() {
+    let unsettled = || SimConfig {
+        settle_tagged_writes: false,
+        ..locks_writer_hold_delegated_dense_config()
+    };
+    for seed in [17, 46, 70] {
+        let e = run_clocked_seed(seed, head_at_own_clock(unsettled()))
+            .expect_err("clean on the delegate's own clock: no control");
+        assert!(e.contains("held write"), "seed {seed}: {e}");
+        run_clocked_seed(seed, unsettled()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
 }
 
 /// `run_seed` as the sweeps run it (the default clock-fault mix). It exists
