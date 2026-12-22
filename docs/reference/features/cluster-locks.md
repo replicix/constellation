@@ -613,6 +613,27 @@ node holds it. It must unlock (or close), lock again, and redo its work
 from what the next holder left. With no local lock anywhere on the
 node, each fence check is a single atomic load.
 
+#### What a program sees when its lock is lost
+
+- **It works on the mount under the lock**: its next operation that reads or
+  changes data or names fails with `EIO`, on any file, and so do the ones after
+  it until it unlocks or closes. While the owner has not answered yet, the
+  operation waits first ([below](#a-lapsed-grant-is-asked-for-back)).
+- **It does nothing like that on the mount** (the lock guards something
+  elsewhere, or the program computes for a long time): **nobody tells it**. It
+  goes on as if it had the lock, and another node may be granted it. Its next
+  lock call does not report the loss either: it asks for a new grant, and
+  succeeds if the lock is free.
+
+If a lock guards something outside the mount, call `fsync` on the lock file
+just before each step that must not run twice, and check the result. It needs
+nothing to have been written, and after a loss it fails with `EIO`. (A `write`
+to the lock file fails too.) Then unlock, lock again, and check the state again
+before going on. This narrows the gap and does not close it: the lock can be
+lost between the check and the step, for example if the host is suspended just
+then. If that would do damage, the resource itself must refuse a late writer,
+for example by a version number that each holder raises.
+
 Data written under a grant that ended without its release's flush is
 **never published**. That covers a grant that lapsed with local locks
 under it, a lapsed or lost grant the node was caching with no lock under

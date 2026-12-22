@@ -517,6 +517,59 @@ fn a_fenced_owners_fsync_reports_a_pending_discard_once() {
     assert_eq!(fsync(&other, theirs.fh), Ok(()));
 }
 
+/// What the documentation tells a program to do whose lock guards something
+/// outside the mount: an `fsync` or a write of the lock file before the step
+/// that needs the lock. Nothing has to be written for that. Both fail once the
+/// lock is lost, and the owner's own next lock call does not say so.
+#[test]
+fn an_fsync_or_a_write_of_the_lock_file_tells_its_owner_that_the_lock_is_lost() {
+    for ran_out in [false, true] {
+        let f = fenced_fs();
+        let me = std::process::id();
+        let owner = Caller::new(0, 0, Some(me));
+        let (turn, open) = f.create(&Caller::root(), ROOT_INO, "turn.lock").unwrap();
+        let ino = turn.attr.ino;
+        let fsync = || {
+            Blocking::run(|r| {
+                f.fs.fsync(
+                    &OpCtx::new(OpKind::Fsync, &owner),
+                    ino,
+                    open.fh,
+                    constellation_vfs::Durability::Configured,
+                    r,
+                )
+            })
+            .map_err(|e| e.code())
+        };
+        let write = || {
+            f.write(&OpCtx::new(OpKind::Write, &owner), ino, open.fh)
+                .map_err(|e| e.code())
+        };
+        f.lock(ino, me, crate::locks::now().honour.plus(20_000));
+        assert_eq!(fsync(), Ok(()), "the lock is held");
+
+        if ran_out {
+            crate::locks::advance_test_clock(21_000);
+        } else {
+            let id = f.meta.locks().held(ino).unwrap().id;
+            assert!(f.meta.locks().lost(ino, id, crate::locks::now()));
+        }
+        assert_eq!(fsync(), Err(Code::Io), "ran out: {ran_out}");
+        assert_eq!(write(), Err(Code::Io), "ran out: {ran_out}");
+        assert_eq!(fsync(), Err(Code::Io), "not only once");
+
+        // A new grant: the lock call succeeds, and the owner is still told.
+        let id = GrantId { node: 9, seq: 2 };
+        f.lock_under(ino, me, id, crate::locks::now().honour.plus(20_000));
+        assert_eq!(fsync(), Err(Code::Io), "locked again without an unlock");
+
+        f.unlock(&owner, ino).unwrap();
+        f.lock_under(ino, me, id, crate::locks::now().honour.plus(20_000));
+        assert_eq!(fsync(), Ok(()), "unlocked and locked again");
+        assert_eq!(write(), Ok(6));
+    }
+}
+
 /// A blocked lock wait ends with `Intr` when its op is cancelled (the
 /// FUSE adapter cancels a blocking `setlk` on any signal, as POSIX has
 /// `F_SETLKW` return `EINTR`): stress-ng's `lockf`/`lockmix` workers,
