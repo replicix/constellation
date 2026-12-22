@@ -17,8 +17,9 @@ struct Platter {
     dirs: BTreeMap<PathBuf, BTreeSet<(String, u64)>>,
     /// Fail the next sync, once.
     fail: bool,
-    /// Remove the next file asked to be synced, once.
+    /// Remove the next file, or directory, asked to be synced, once.
     vanish: bool,
+    vanish_dir: bool,
 }
 
 impl Platter {
@@ -29,6 +30,10 @@ impl Platter {
         let meta = std::fs::metadata(path)?;
         if meta.is_file() && std::mem::take(&mut self.vanish) {
             std::fs::remove_file(path)?;
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if meta.is_dir() && std::mem::take(&mut self.vanish_dir) {
+            std::fs::remove_dir_all(path)?;
             return Err(io::ErrorKind::NotFound.into());
         }
         if meta.is_dir() {
@@ -277,6 +282,10 @@ async fn a_write_that_is_gone_before_its_sync_is_an_error() {
         let r = b.store.put_opts(&key.into(), BODY.into(), opts).await;
         assert!(r.is_err(), "{key}: {r:?}");
     }
+    // The object and its directory, after the object was synced.
+    b.platter.lock().unwrap().vanish_dir = true;
+    let r = b.store.put(&"gc/a/b".into(), BODY.into()).await;
+    assert!(r.is_err(), "{r:?}");
     // Not a failed sync: the store goes on.
     b.store.put(&"holds/2".into(), BODY.into()).await.unwrap();
 }
