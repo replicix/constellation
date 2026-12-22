@@ -1013,6 +1013,131 @@ fn a_second_refusal_does_not_hide_the_logs() {
     assert!(is(&a), "after the strand");
 }
 
+/// Of two refusals of a rid in the journal, the one that ships is the log's
+/// word, in this node's next commit too, whichever it is and whatever becomes
+/// of the other. While one of them stands here, the rid is refused here.
+#[test]
+fn one_of_two_refusals_that_ships_counts() {
+    let refused = |m: &Meta| {
+        let outcome = m.completed_outcome(rid(1)).expect("read");
+        matches!(outcome, Some(CompletedOutcome::Refused { code }) if code == Code::Exists)
+    };
+    for ships in [Some(0), Some(1), None] {
+        for first_left in [0, 1] {
+            let what = format!("ships {ships:?}, first left {first_left}");
+            let a = Meta::open_in_memory().expect("open");
+            // (Each in an epoch of its own, to strand one without the other.)
+            let epochs = if first_left == 0 { [3, 4] } else { [4, 3] };
+            for (epoch, code) in epochs.into_iter().zip([Code::Exists, Code::NotFound]) {
+                a.set_holder_epoch(epoch);
+                a.journal_refusal(rid(1), code, None).expect("refuse");
+            }
+            let rows = a.take_journal(usize::MAX).expect("journal");
+            let rows: Vec<u64> = rows.into_iter().map(|(seq, _)| seq).collect();
+            assert_eq!(rows.len(), 2, "setup");
+            if let Some(ship) = ships {
+                a.ack_journal_rows_at(&[rows[ship]], 1).expect("ship");
+                let b = load(1, publish(&a, None).as_ref());
+                assert!(refused(&b), "{what}: in the commit");
+            }
+            a.strand_below_epoch(4).expect("strand");
+            assert!(refused(&a), "{what}: the other stands");
+            a.strand_below_epoch(5).expect("strand");
+            assert!(a.journal_is_empty().expect("read"), "setup");
+            assert_eq!(refused(&a), ships.is_some(), "{what}: at the end");
+            let at = a.applied_seq().expect("read");
+            let b = load(at, publish(&a, None).as_ref());
+            assert_eq!(refused(&b), ships.is_some(), "{what}: in the last commit");
+            let r = a.db.read_tx();
+            let marks = r.prefix(&a.local, b"refused_again:").count();
+            assert_eq!(marks, 0, "{what}");
+        }
+    }
+}
+
+/// A refusal that shipped stays the log's when the rid is refused again, here
+/// or in a holder's stream (with a code of its own), and that row is stranded.
+/// If the row ships, its code is the log's, as at every replica.
+#[test]
+fn a_shipped_refusal_outlives_a_second_one() {
+    let gen = 7;
+    let row = |n, code| LogRecord::Refused { rid: rid(n), code };
+    let stream = [row(2, Code::Exists), row(1, Code::NotFound)];
+    for (in_a_stream, ships) in [(false, false), (true, false), (true, true)] {
+        let what = format!("in a stream {in_a_stream}, ships {ships}");
+        let a = Meta::open_in_memory().expect("open");
+        a.set_holder_epoch(3);
+        a.journal_refusal(rid(1), Code::Exists, None)
+            .expect("refuse");
+        ship(&a, 1);
+        if in_a_stream {
+            a.apply_delegate_tx(&stream, None, gen, 1, crate::Position::ZERO)
+                .expect("append");
+        } else {
+            a.journal_refusal(rid(1), Code::Exists, None)
+                .expect("refuse");
+        }
+        let code = |m: &Meta| m.refused_code(rid(1)).expect("read");
+        assert_eq!(code(&a), Some(Code::Exists), "{what}: unshipped");
+        if ships {
+            ship(&a, 2);
+        } else {
+            a.strand_deposed(4).expect("strand");
+        }
+        assert!(a.journal_is_empty().expect("read"), "setup: {what}");
+        let expected = Some(if ships { Code::NotFound } else { Code::Exists });
+        assert_eq!(code(&a), expected, "{what}: here");
+        let at = if ships { 2 } else { 1 };
+        let b = load(at, publish(&a, None).as_ref());
+        assert_eq!(code(&b), expected, "{what}: in the commit");
+        let r = a.db.read_tx();
+        assert_eq!(r.prefix(&a.local, b"refused_again:").count(), 0, "{what}");
+    }
+}
+
+/// The root refused a rid, and then the rid's holder in its stream: the
+/// stream's row is journaled too, alone or with others, so that no commit says
+/// the log has its index before the row ships. What shipped last is the log's
+/// word, with its own code.
+#[test]
+fn a_holders_refusal_of_a_refused_rid_keeps_its_index() {
+    let gen = 7;
+    let refusal = |n, code| LogRecord::Refused { rid: rid(n), code };
+    let alone = vec![refusal(1, Code::NotFound)];
+    let with_another = vec![refusal(2, Code::Exists), refusal(1, Code::NotFound)];
+    for (records, same_code) in [(alone, true), (with_another, false)] {
+        for stream_first in [false, true] {
+            let what = format!("{} rows, stream first {stream_first}", records.len());
+            let a = Meta::open_in_memory().expect("open");
+            a.journal_refusal(rid(1), Code::Exists, None)
+                .expect("refuse");
+            let own = a.take_journal(usize::MAX).expect("journal")[0].0;
+            let applied = a.apply_delegate_tx(&records, None, gen, 1, crate::Position::ZERO);
+            assert!(applied.expect("append"), "{what}: appended");
+            let rows = a.take_journal(usize::MAX).expect("journal");
+            let rows = rows.into_iter().map(|(seq, _)| seq);
+            let stream: Vec<u64> = rows.filter(|seq| *seq != own).collect();
+            let mut ships = [(vec![own], 0), (stream, 1)];
+            if stream_first {
+                ships.reverse();
+            }
+            let mut index = 0;
+            for (seq, (rows, idx)) in (1..).zip(ships) {
+                a.ack_journal_rows_at(&rows, seq).expect("ship");
+                index = index.max(idx);
+                let b = load(seq, publish(&a, None).as_ref());
+                let code = if idx == 0 || same_code {
+                    Code::Exists
+                } else {
+                    Code::NotFound
+                };
+                assert_eq!(b.refused_code(rid(1)).expect("read"), Some(code), "{what}");
+                assert_eq!(b.log_stream_idx(gen).expect("read"), index, "{what}");
+            }
+        }
+    }
+}
+
 /// A rebuild adopts the position of the store it is loaded from, so a fact
 /// there that does not decode fails it: the rows that said so do not come
 /// again.

@@ -1163,6 +1163,7 @@ pub(crate) fn ack_upto(
     meta.note_shipped_inbox_acks_tx(tx, &seqs)?;
     meta.note_shipped_unvouched_tx(tx, &seqs)?;
     meta.note_shipped_drops_tx(tx, &seqs)?;
+    meta.note_shipped_refusals_tx(tx, &seqs)?;
     for k in keys {
         tx.remove(&meta.journal_ks, k);
     }
@@ -1315,6 +1316,9 @@ pub(crate) fn note_rows_stranded_tx<'a>(
             LogRecord::DelegateNodeEnded { .. } => ends += 1,
             LogRecord::InboxAck { .. } => acks += 1,
             LogRecord::DropHeld { .. } => tx.remove(local, drop_row_key(seq)),
+            LogRecord::Refused { .. } => {
+                tx.remove(local, crate::store::inbox::refused_again_key(seq))
+            }
             LogRecord::Unvouched { rid } => {
                 crate::store::trims::forget_stranded_unvouched_tx(tx, meta, *rid, seq)?;
             }

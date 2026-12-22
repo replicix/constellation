@@ -2384,9 +2384,7 @@ fn strand_local_tx(
     };
     // (A rid-less transaction's replay rid carries a `completed` row too
     // when it journaled its own marker — the holder's manifest commit.)
-    if !log_carries(&*tx, meta, &rid)? {
-        meta.completed.drop_row(tx, rid);
-    }
+    meta.forget_stranded_outcome_tx(tx, rid, first..=row.last)?;
     meta.forget_recent(rid);
     let records: Vec<LogRecord> = rows.into_iter().map(|(_, rec)| rec).collect();
     // Plan 30 §M13: a refusal this tenure journaled but never shipped was
@@ -2395,9 +2393,7 @@ fn strand_local_tx(
     // from a decision the log never carried.
     for rec in &records {
         if let LogRecord::Refused { rid, .. } = rec {
-            if !log_carries(&*tx, meta, rid)? {
-                meta.completed.drop_row(tx, *rid);
-            }
+            meta.forget_stranded_outcome_tx(tx, *rid, first..=row.last)?;
         }
         // Plan 43 C2: the same goes for a generation's end that this root
         // journaled but never shipped. Its persisted cut goes with it, or a

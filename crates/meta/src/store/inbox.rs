@@ -197,6 +197,48 @@ pub(crate) fn completed_outcome_tx(
     }
 }
 
+/// The position of `rid`'s `completed` row: this node's journal seq, 0 for an
+/// outcome from the log.
+fn outcome_position_tx(r: &impl Readable, meta: &Meta, rid: Rid) -> Result<Option<u64>, MetaError> {
+    let Some(v) = r.get(&meta.completed, rid.to_key())? else {
+        return Ok(None);
+    };
+    let position = v.get(0..8).and_then(|s| s.try_into().ok());
+    let position = position.ok_or_else(|| MetaError::Invalid("completed row".into()))?;
+    Ok(Some(u64::from_be_bytes(position)))
+}
+
+/// `local`: this, then a journal seq (big endian), to a rid's key: an unshipped
+/// `Refused` row of a rid with more than one. The rid's `completed` row names
+/// one of them, or the log's. The mark goes with the row.
+const REFUSED_AGAIN: &[u8] = b"refused_again:";
+
+pub(crate) fn refused_again_key(seq: u64) -> Vec<u8> {
+    [REFUSED_AGAIN, &journal::seq_key(seq)].concat()
+}
+
+/// The code of the `Refused` row at `seq` of the journal.
+fn refusal_code_tx(r: &impl Readable, meta: &Meta, seq: u64) -> Result<Code, MetaError> {
+    let row = r.get(&meta.journal_ks, journal::seq_key(seq))?;
+    match row.map(|v| LogRecord::from_postcard(&v)).transpose()? {
+        Some(LogRecord::Refused { code, .. }) => Ok(code),
+        _ => Err(MetaError::Invalid("no refusal at its journal row".into())),
+    }
+}
+
+fn refused_again_tx(r: &impl Readable, meta: &Meta) -> Result<Vec<(u64, Rid)>, MetaError> {
+    let mut out = Vec::new();
+    for guard in r.prefix(&meta.local, REFUSED_AGAIN) {
+        let (k, v) = guard.into_inner()?;
+        let seq = <[u8; 8]>::try_from(&k[REFUSED_AGAIN.len()..]).ok();
+        let (Some(seq), Some(rid)) = (seq, Rid::from_key(&v)) else {
+            return Err(MetaError::Invalid("a repeated refusal's row".into()));
+        };
+        out.push((u64::from_be_bytes(seq), rid));
+    }
+    Ok(out)
+}
+
 /// The journal transaction of this node's own that holds `rid`'s `completed`
 /// row, as `(first journal seq, the epoch it was journaled under, last journal seq)`: what
 /// [`Meta::outcome_row`] finds, in the caller's transaction. `None`: no
@@ -396,12 +438,9 @@ impl Meta {
         // One outcome per rid, whoever writes the refusal: a rid refused
         // already keeps its first code (apply is last-wins). The row is
         // journaled all the same.
-        // The row is not the outcome's if the log has that already.
-        let (code, logged) = match completed_outcome_tx(tx, self, rid)? {
-            Some(CompletedOutcome::Refused { code: first }) => {
-                (first, outcome_row_tx(&*tx, self, rid)?.is_none())
-            }
-            Some(CompletedOutcome::Executed { .. }) | None => (code, false),
+        let code = match completed_outcome_tx(tx, self, rid)? {
+            Some(CompletedOutcome::Refused { code: first }) => first,
+            Some(CompletedOutcome::Executed { .. }) | None => code,
         };
         let local = self.begin_local(tx)?;
         let position = journal::append_tx(
@@ -411,15 +450,88 @@ impl Meta {
             &self.completed,
             &LogRecord::Refused { rid, code },
         )?;
-        if !logged {
-            let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-            self.completed.put(
-                tx,
-                rid,
-                Meta::encode_refused_row(position, now_ms, code, &self.local),
-            );
-        }
+        self.note_refusal_journaled_tx(tx, rid, code, position)?;
         self.finish_local(tx, local)
+    }
+
+    /// The `Refused` row of `rid` was journaled at `seq`: the rid's outcome is
+    /// that row's, unless the log has a refusal of it already. The rid can have
+    /// a refusal in the journal: the root's own, before the row of a holder's
+    /// stream, which is journaled for its index. Either can reach the log and
+    /// either can be stranded, so both are marked ([`REFUSED_AGAIN`]). So is
+    /// one journaled after the log had a refusal: its code counts if it ships.
+    pub(crate) fn note_refusal_journaled_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        rid: Rid,
+        code: Code,
+        seq: u64,
+    ) -> Result<(), MetaError> {
+        let mut outcome = (seq, code);
+        if let Some(CompletedOutcome::Refused { code: first }) =
+            completed_outcome_tx(&*tx, self, rid)?
+        {
+            let earlier = outcome_position_tx(&*tx, self, rid)?.unwrap_or(0);
+            if tx.contains_key(&self.journal_ks, journal::seq_key(earlier))? {
+                tx.insert(&self.local, refused_again_key(earlier), rid.to_key());
+            } else {
+                outcome = (0, first);
+            }
+            tx.insert(&self.local, refused_again_key(seq), rid.to_key());
+        }
+        self.put_refusal_tx(tx, rid, outcome);
+        Ok(())
+    }
+
+    fn put_refusal_tx(&self, tx: &mut SingleWriterWriteTx, rid: Rid, (seq, code): (u64, Code)) {
+        let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
+        let row = Meta::encode_refused_row(seq, now_ms, code, &self.local);
+        self.completed.put(tx, rid, row);
+    }
+
+    /// The rows `seqs` are in the log (before they go): a rid with a marked
+    /// refusal among them is refused by the log from here on, whatever becomes
+    /// of the other row. A ship while no rid has two (nearly every one) pays
+    /// one seek.
+    pub(crate) fn note_shipped_refusals_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        seqs: &[u64],
+    ) -> Result<(), MetaError> {
+        for (seq, rid) in refused_again_tx(&*tx, self)? {
+            if seqs.contains(&seq) {
+                tx.remove(&self.local, refused_again_key(seq));
+                let code = refusal_code_tx(&*tx, self, seq)?;
+                self.put_refusal_tx(tx, rid, (0, code));
+            }
+        }
+        Ok(())
+    }
+
+    /// The journal rows `rows` were stranded (they are gone): the outcome of
+    /// `rid` goes if it was one of theirs. Another refusal of the rid that is
+    /// still in the journal stands for it from here on.
+    pub(crate) fn forget_stranded_outcome_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        rid: Rid,
+        rows: std::ops::RangeInclusive<u64>,
+    ) -> Result<(), MetaError> {
+        let position = outcome_position_tx(&*tx, self, rid)?;
+        if !position.is_some_and(|p| rows.contains(&p)) {
+            return Ok(());
+        }
+        let other = refused_again_tx(&*tx, self)?
+            .into_iter()
+            .find(|(seq, r)| *r == rid && !rows.contains(seq));
+        match other {
+            Some((seq, _)) => {
+                let code = refusal_code_tx(&*tx, self, seq)?;
+                self.put_refusal_tx(tx, rid, (seq, code));
+            }
+            None => self.completed.drop_row(tx, rid),
+        }
+        Ok(())
     }
 
     /// An inbox position whose op was deduplicated (its rid already had

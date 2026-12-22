@@ -734,7 +734,8 @@ pub(crate) struct ApplyCx<'a> {
     pub durable: bool,
     /// The records are read from the log, not journaled here (a tail this
     /// node re-ships, a stream's rows it appends) nor redone: only the log
-    /// says that an inbox position is answered (`Meta::inbox_ack`).
+    /// says that an inbox position is answered (`Meta::inbox_ack`) or a rid
+    /// refused.
     pub logged: bool,
 }
 
@@ -749,10 +750,11 @@ pub(crate) fn apply_record(
     rec: &LogRecord,
     staged: &crate::store::UsageTracker,
 ) -> Result<Option<&'static str>, MetaError> {
-    // (The row of an `Unvouched` journaled here is `journal::append_tx`'s.)
+    // (The row of an `Unvouched` journaled here is `journal::append_tx`'s, that
+    // of a `Refused` `Meta::note_refusal_journaled_tx`'s.)
     if matches!(
         rec,
-        LogRecord::InboxAck { .. } | LogRecord::Unvouched { .. }
+        LogRecord::InboxAck { .. } | LogRecord::Unvouched { .. } | LogRecord::Refused { .. }
     ) && !cx.logged
     {
         if matches!(rec, LogRecord::Unvouched { .. }) && cx.durable {

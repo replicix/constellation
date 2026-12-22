@@ -1971,10 +1971,11 @@ impl Meta {
         // stream's origin.
         if let [LogRecord::Refused { rid: r, code }] = records {
             if self.completed_position(*r)?.is_some() {
-                // The row is skipped, not lost: its index is appended all
-                // the same (plan 46 M1.3 step 9: a root that is the holder
-                // of its own stream finds its own refusal here already,
-                // and its cursor would stall at it).
+                // The rid ran: the row is skipped, not lost, and its index is
+                // appended all the same. (A rid refused here already is
+                // journaled once more: a refusal of the root's own that never
+                // ships would leave the index over a row the log lacks, which
+                // the delegate does not stream again.)
                 self.note_log_idx(gen, idx)?;
                 return Ok(false);
             }
@@ -3165,12 +3166,7 @@ impl Meta {
                             &self.completed,
                             rec,
                         )?;
-                        let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-                        self.completed.put(
-                            tx,
-                            *rid,
-                            Meta::encode_refused_row(seq, now_ms, *code, &self.local),
-                        );
+                        self.note_refusal_journaled_tx(tx, *rid, *code, seq)?;
                     }
                     _ => {
                         journal::append_tx(
@@ -3250,12 +3246,7 @@ impl Meta {
                             &self.completed,
                             rec,
                         )?;
-                        let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-                        self.completed.put(
-                            tx,
-                            *rid,
-                            Meta::encode_refused_row(seq, now_ms, *code, &self.local),
-                        );
+                        self.note_refusal_journaled_tx(tx, *rid, *code, seq)?;
                     }
                     LogRecord::InboxAck { .. } => {
                         journal::append_tx(
