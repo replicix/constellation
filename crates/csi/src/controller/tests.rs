@@ -1,7 +1,7 @@
 use super::*;
 use crate::control_client::{InMemoryControl, InMemoryEngines, SizeIndex};
 use constellation_control::proto::types::{
-    CloneParams, FsCreateParams, SnapshotCreateParams, SnapshotHoldParams,
+    CloneParams, FsCreateParams, SnapshotCreateParams, SnapshotHoldParams, SnapshotListParams,
 };
 use replicix_csi_common::proto::csi::v1::volume_capability::{
     AccessMode, BlockVolume, MountVolume,
@@ -1115,6 +1115,37 @@ async fn size_bytes_is_the_live_refer_once_the_index_is_ok() {
         0,
         "no snapshot call asks for sizes, so none waits on the index"
     );
+}
+
+/// While the engine cannot say that a snapshot, or its deletion, is safe, the
+/// driver does not say so either, whatever the listing shows: the sidecar
+/// keeps asking, and is answered once the engine is sure.
+#[tokio::test]
+async fn an_unconfirmed_snapshot_is_not_answered_from_the_listing() {
+    let f = fixture();
+    let v = f.create(create_req("pvc-1", GIB)).await.unwrap();
+    let fs = f.fs_of(&v.volume_id).await;
+    let listed = || async {
+        let listing = fs.snapshot_list(SnapshotListParams::default());
+        listing.await.unwrap().snapshots.len()
+    };
+
+    fs.leave_unconfirmed(2);
+    for attempt in ["the first", "a retry"] {
+        let e = f.snapshot("snap-1", &v.volume_id).await.unwrap_err();
+        assert_eq!(e.code(), GrpcCode::Unavailable, "{attempt}: {e}");
+        assert_eq!(listed().await, 1, "{attempt}: the row is there");
+    }
+    let s = f.snapshot("snap-1", &v.volume_id).await.unwrap();
+    assert_eq!(listed().await, 1);
+
+    fs.leave_unconfirmed(2);
+    for attempt in ["the first", "a retry"] {
+        let e = f.delete_snapshot(&s.snapshot_id).await.unwrap_err();
+        assert_eq!(e.code(), GrpcCode::Unavailable, "{attempt}: {e}");
+        assert_eq!(listed().await, 0, "{attempt}: the row is gone");
+    }
+    f.delete_snapshot(&s.snapshot_id).await.unwrap();
 }
 
 #[tokio::test]

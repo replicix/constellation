@@ -137,6 +137,9 @@ pub struct InMemoryControl {
     clones: AtomicU64,
     /// How many of the next `clone.create` calls fail.
     clone_failures: AtomicU32,
+    /// How many of the next snapshot creates and deletes nobody confirms in
+    /// time ([`Self::leave_unconfirmed`]).
+    unconfirmed: AtomicU32,
     /// Every `snapshot.list` call.
     snapshot_lists: AtomicU64,
     sized_snapshot_lists: AtomicU64,
@@ -233,6 +236,7 @@ impl InMemoryControl {
             calls: Mutex::new(Vec::new()),
             clones: AtomicU64::new(0),
             clone_failures: AtomicU32::new(0),
+            unconfirmed: AtomicU32::new(0),
             snapshot_lists: AtomicU64::new(0),
             sized_snapshot_lists: AtomicU64::new(0),
             size_index: Mutex::new(None),
@@ -630,6 +634,23 @@ impl InMemoryControl {
             ));
         }
         Ok(())
+    }
+
+    /// The next `n` answers to `snapshot.create` and `snapshot.delete` that
+    /// rest on a row, one they wrote or one they found, are the engine's
+    /// "the outcome is unknown": the row is there and is not safe yet.
+    pub fn leave_unconfirmed(&self, n: u32) {
+        self.unconfirmed.store(n, Ordering::SeqCst);
+    }
+
+    fn confirm(&self) -> Result<(), ControlError> {
+        match self
+            .unconfirmed
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        {
+            Ok(_) => Err(ControlError::unavailable("the outcome is unknown")),
+            Err(_) => Ok(()),
+        }
     }
 
     /// An engine serving filesystem `uuid` (what `fs.list` reports).
@@ -1297,6 +1318,7 @@ impl ControlClient for InMemoryControl {
             .iter()
             .any(|s| s.status.path == path && s.status.name == name)
         {
+            self.confirm()?;
             return Err(ControlError::failed(format!(
                 "snapshot {path}@{name} already exists"
             )));
@@ -1333,6 +1355,7 @@ impl ControlClient for InMemoryControl {
             status: status.clone(),
             frozen,
         });
+        self.confirm()?;
         Ok(SnapshotCreated {
             detail: format!("created snapshot {path}@{name}"),
             snapshot: status,
@@ -1344,13 +1367,16 @@ impl ControlClient for InMemoryControl {
         self.gate_check()?;
         let (path, name) = split_selector(&params.selector)?;
         let mut state = self.state.lock().unwrap();
-        let idx = state
+        let Some(idx) = state
             .snapshots
             .iter()
             .position(|s| s.status.path == path && s.status.name == name)
-            .ok_or_else(|| {
-                ControlError::failed(format!("snapshot {path}@{name} does not exist"))
-            })?;
+        else {
+            self.confirm()?;
+            return Err(ControlError::failed(format!(
+                "snapshot {path}@{name} does not exist"
+            )));
+        };
         let status = &state.snapshots[idx].status;
         if status.held && !params.force {
             return Err(ControlError::failed(format!(
@@ -1359,6 +1385,7 @@ impl ControlClient for InMemoryControl {
             )));
         }
         state.snapshots.remove(idx);
+        self.confirm()?;
         Ok(Ack::new(format!("deleted snapshot {path}@{name}")))
     }
 

@@ -307,7 +307,11 @@ impl ControllerService {
             .await
             .map_err(|e| status("reaching the source volume's engine", e))?;
         let path = id.volume.subtree();
-        if let Some(row) = find(fs.as_ref(), &path, &id.name).await? {
+        // Listed already: perhaps by an attempt whose answer was that the
+        // outcome is unknown, and the engine may still lose it. Asking for it
+        // again is what waits until the row is safe.
+        if find(fs.as_ref(), &path, &id.name).await?.is_some() {
+            let row = create_or_find(fs.as_ref(), &id).await?;
             return Ok(snapshot_of(&id, &row));
         }
         // The same name taken by a snapshot of another volume (module docs):
@@ -339,22 +343,7 @@ impl ControllerService {
                 id.volume
             )));
         }
-        let created = fs
-            .snapshot_create(SnapshotCreateParams {
-                selector: id.selector(),
-                held_by: Some(owner_of(&id)),
-                ..Default::default()
-            })
-            .await;
-        let row = match created {
-            Ok(c) => c.snapshot,
-            // The engine says "already exists" (or anything) as `Failed`: a
-            // create that raced another process's is the same snapshot.
-            Err(e) => match find(fs.as_ref(), &path, &id.name).await? {
-                Some(row) => row,
-                None => return Err(status(&format!("snapshot.create {}", id.selector()), e)),
-            },
-        };
+        let row = create_or_find(fs.as_ref(), &id).await?;
         tracing::info!(snapshot_id = %id, "created snapshot");
         Ok(snapshot_of(&id, &row))
     }
@@ -777,12 +766,56 @@ async fn taken_by_other(
         .find(|other| other != id))
 }
 
+/// `snapshot.create` of `id`, or the snapshot of that name that is there.
+///
+/// The engine says "already exists" (or anything it refuses) as `Failed`, once
+/// the row it found is safe: a create that raced another process's is the same
+/// snapshot. After any other error (`Unavailable`: the outcome is unknown) a
+/// listed row proves nothing, and the sidecar has to ask again.
+async fn create_or_find(fs: &dyn ControlClient, id: &SnapshotId) -> Result<SnapshotStatus, Status> {
+    let error = match fs
+        .snapshot_create(SnapshotCreateParams {
+            selector: id.selector(),
+            held_by: Some(owner_of(id)),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(created) => return Ok(created.snapshot),
+        Err(error) => error,
+    };
+    if error.kind == ErrorKind::Failed {
+        if let Some(row) = find(fs, &id.volume.subtree(), &id.name).await? {
+            return Ok(row);
+        }
+    }
+    Err(status(&format!("snapshot.create {}", id.selector()), error))
+}
+
+/// `snapshot.delete` of an `id` that is not listed. An earlier attempt may
+/// have deleted it with an unknown outcome; the engine says "does not exist"
+/// (`Failed`) once that delete is safe.
+async fn confirm_gone(fs: &dyn ControlClient, id: &SnapshotId) -> Result<(), Status> {
+    let params = SnapshotDeleteParams {
+        selector: id.selector(),
+        force: false,
+    };
+    let Err(error) = fs.snapshot_delete(params).await else {
+        return Ok(());
+    };
+    if error.kind == ErrorKind::Failed && find(fs, &id.volume.subtree(), &id.name).await?.is_none()
+    {
+        return Ok(());
+    }
+    Err(status(&format!("snapshot.delete {}", id.selector()), error))
+}
+
 /// Release this driver's hold on `id` and delete it, unless another hold
 /// remains (module docs). Missing → `OK`.
 async fn delete_held(fs: &dyn ControlClient, id: &SnapshotId) -> Result<(), Status> {
     let path = id.volume.subtree();
     let Some(row) = find(fs, &path, &id.name).await? else {
-        return Ok(());
+        return confirm_gone(fs, id).await;
     };
     let owner = owner_of(id);
     if row.held {
@@ -800,7 +833,12 @@ async fn delete_held(fs: &dyn ControlClient, id: &SnapshotId) -> Result<(), Stat
             })
             .await
         {
-            // Gone meanwhile, or taken over by a human: both end here.
+            // Refused: gone meanwhile, or taken over by a human; both end
+            // here. After any other error the listing proves nothing.
+            if e.kind != ErrorKind::Failed {
+                let what = format!("snapshot.hold release {}", id.selector());
+                return Err(status(&what, e));
+            }
             return match find(fs, &path, &id.name).await? {
                 None => Ok(()),
                 Some(r) if r.held && r.held_by.as_deref() != Some(owner.as_str()) => Ok(()),
@@ -821,6 +859,10 @@ async fn delete_held(fs: &dyn ControlClient, id: &SnapshotId) -> Result<(), Stat
         Ok(_) => {
             tracing::info!(snapshot_id = %id, "deleted snapshot");
             Ok(())
+        }
+        // (The outcome is unknown: "not listed" is not "deleted" yet.)
+        Err(e) if e.kind != ErrorKind::Failed => {
+            Err(status(&format!("snapshot.delete {}", id.selector()), e))
         }
         Err(e) => match find(fs, &path, &id.name).await? {
             None => Ok(()),
