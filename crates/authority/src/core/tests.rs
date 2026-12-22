@@ -42325,33 +42325,43 @@ mod locks {
     /// inside it keeps it. A row that no note names is the same.
     #[test]
     fn a_root_restarted_inside_the_fence_of_unknown_locks_keeps_it() {
-        for named in [true, false] {
-            let why = format!("named by a note: {named}");
-            let (mut r, _, f, _) = recalling_root(5_000);
+        for why in ["a note", "a stream's row", "a subtree's row"] {
+            let (mut r, dir, f, _) = recalling_root(5_000);
             r.manual_horizon = true;
             let until = r.clk().wait.plus(5_000);
-            let out = if named {
+            let out = if why == "a note" {
                 release_batch(&mut r, 100, Default::default(), true)
             } else {
                 let cursor = r.core.dl.gens[&7].cursor;
-                let row = constellation_meta::DelegateTx {
-                    idx: cursor + 1,
-                    rid: None,
-                    records: vec![LogRecord::StreamReleased {
+                let released = if why == "a subtree's row" {
+                    LogRecord::SubtreeReleased {
+                        node: 3,
+                        gen: 7,
+                        dir,
+                        at: 4,
+                    }
+                } else {
+                    LogRecord::StreamReleased {
                         node: 3,
                         gen: 7,
                         through: cursor,
-                    }],
+                    }
+                };
+                let row = constellation_meta::DelegateTx {
+                    idx: cursor + 1,
+                    rid: None,
+                    records: vec![released],
                     deps: Position::ZERO,
                 };
                 deliver_stream(&mut r, 3, 7, vec![row], None)
             };
+            assert!(stream_acks(&out).is_empty(), "{why}: not held: {out:?}");
             assert!(!generation_ended(&r), "{why}: not held");
             let out = horizon_lands(&mut r, &out, true);
             assert_eq!(stream_acks(&out).len(), 1, "{why}: {out:?}");
             assert!(generation_ended(&r), "{why}");
             r.advance(300);
-            restarted_root_waits(&r, 200, f, until, &why);
+            restarted_root_waits(&r, 200, f, until, why);
         }
     }
 
