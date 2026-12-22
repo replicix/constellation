@@ -1372,7 +1372,7 @@ mod tests {
     use constellation_fs_core::types::ROOT_INO;
     use constellation_meta::{LogRecord, MetaStore, SetXattrMode};
     use constellation_mtree::{Hasher, Payload};
-    use constellation_store_s3::PackStore;
+    use constellation_store_s3::{PackCatalog, PackHash, PackStore};
     use object_store::memory::InMemory;
     use object_store::{ObjectStore, ObjectStoreExt};
     use std::collections::BTreeSet;
@@ -2156,19 +2156,24 @@ mod tests {
             .is_none());
     }
 
-    /// What `commit` says of the log, read by a node with nothing cached:
-    /// the requests of node 9 it knows to be answered.
+    /// The pack that holds the root of `commit`'s facts, and whether the
+    /// commit names it.
+    async fn pack_of_facts(fx: &mut Fixture, commit: &Commit) -> (PackHash, bool) {
+        let cache = fx.cache(Arc::clone(&fx.store));
+        cache.refresh_catalog().await.unwrap();
+        let root = commit.root(LOG_FACTS).unwrap();
+        let pack = cache.location_of(&root).expect("a pack holds it").pack;
+        (pack, commit.pack_hashes().unwrap().contains(&pack))
+    }
+
+    /// What `commit` says of the log, read by a node with nothing cached but
+    /// the packs the commit names: the requests of node 9 it knows to be
+    /// answered.
     async fn answered(fx: &mut Fixture, commit: &Commit) -> Vec<u64> {
         let cache = fx.cache(Arc::clone(&fx.store));
         let named = commit.pack_hashes().unwrap();
         cache.load_pack_indices(&named).await.unwrap();
         let root = commit.root(LOG_FACTS).unwrap();
-        // (A read would look for the pack in the whole bucket.)
-        assert!(
-            cache.location_of(&root).is_some(),
-            "the commit does not name the pack of its facts"
-        );
-        cache.refresh_catalog().await.unwrap();
         let tree = Tree::with_config(cache, record::config()).unwrap();
         let mut entries = Vec::new();
         let mut cursor = tree.cursor(&root).unwrap();
@@ -2244,8 +2249,15 @@ mod tests {
         answer(&loser.meta, 2, da);
         let raced = loser.publisher.publish(1).await.unwrap();
         assert!(raced.is_none(), "facts of a replaced parent were committed");
+        let packs = PackStore::new(Arc::clone(&fx.store));
+        let stored = PackCatalog::load(&packs).await.unwrap();
         let landed = loser.publisher.publish(1).await.unwrap().unwrap();
         assert_eq!(landed.parent, won.seq);
+        // The same facts, so the pack the lost try stored holds them; the
+        // commit names only packs of its own (`NodeCache::dedup_is_sound`
+        // vouches for the others), and a reader finds it all the same.
+        let (pack, named) = pack_of_facts(&mut fx, &landed).await;
+        assert!(stored.get(&pack).is_some() && !named);
         assert_eq!(answered(&mut fx, &landed).await, [1, 2]);
     }
 
@@ -2269,6 +2281,7 @@ mod tests {
         answer(&loser.meta, 1, db);
         let landed = loser.publisher.publish(1).await.unwrap().expect("spliced");
         assert_eq!(landed.parent, won.seq);
+        assert!(pack_of_facts(&mut fx, &landed).await.1);
         assert_eq!(answered(&mut fx, &landed).await, [1]);
     }
 
