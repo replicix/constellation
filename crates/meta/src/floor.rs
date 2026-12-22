@@ -107,7 +107,7 @@ impl FloorPins {
     }
 
     /// [`Self::encode`]'s inverse; `None` for anything that is not one.
-    pub(crate) fn decode(s: &str) -> Option<Self> {
+    pub fn decode(s: &str) -> Option<Self> {
         let (floor, pins) = s.split_once(':')?;
         let floor = floor.parse().ok()?;
         let mut out = Vec::new();

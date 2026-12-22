@@ -81,6 +81,8 @@ pub struct CommitRecord {
     pub seq: u64,
     pub applied: Seq,
     pub dump: Vec<(Vec<u8>, Vec<u8>)>,
+    /// What it says of the log beside the namespace (ADR-97).
+    pub facts: super::facts::Facts,
 }
 
 /// What the tests can observe of a node's core, refreshed after every
@@ -648,6 +650,8 @@ pub struct NodeEnv {
     pub oracles: Arc<super::oracle::Oracles>,
     /// See `SimConfig::rebuild_stub`.
     pub rebuild_stub: bool,
+    /// See `SimConfig::join_from_commit`.
+    pub join_from_commit: Option<super::run::JoinFrom>,
     /// See `SimConfig::plant_ungated_fast_path`.
     pub plant_ungated_fast_path: bool,
     /// Test-only (`release_fence_is_judged_not_assumed`): the node's
@@ -5785,16 +5789,25 @@ impl Driver {
         let node = self.id;
         let now = self.clock.now();
         tokio::spawn(async move {
-            let snapshot =
-                meta.read_consistent(|snap| -> Result<_, constellation_meta::MetaError> {
+            let snapshot = meta.read_for_publish(
+                |snap, changed| -> Result<_, constellation_meta::MetaError> {
                     let applied = meta.applied_seq_at(snap)?;
                     let basis = meta.publish_basis_at(snap)?;
                     let dump = meta.ns_dump_at(snap)?;
-                    Ok((applied, basis, dump))
-                });
-            let (applied, dump) = match snapshot {
-                Ok((applied, PublishBasis::AsIs, dump)) => (applied, dump),
-                Ok((applied, PublishBasis::Substituted(view), dump)) => {
+                    let facts = meta.log_facts_at(snap, changed, true)?;
+                    Ok((applied, basis, dump, facts))
+                },
+            );
+            let (applied, dump, facts) = match snapshot {
+                Ok((_, _, _, None)) => {
+                    // (`TreePublisher::publish`: no commit, and no error.)
+                    let _ = tx.send(Event::PublishDone { op, ok: true });
+                    return;
+                }
+                Ok((applied, PublishBasis::AsIs, dump, Some(facts))) => {
+                    (applied, dump, super::facts::entries(facts))
+                }
+                Ok((applied, PublishBasis::Substituted(view), dump, Some(facts))) => {
                     let mut map: BTreeMap<Vec<u8>, Vec<u8>> = dump.into_iter().collect();
                     for (key, before) in view.iter() {
                         match before {
@@ -5806,9 +5819,13 @@ impl Driver {
                             }
                         }
                     }
-                    (applied, map.into_iter().collect())
+                    (
+                        applied,
+                        map.into_iter().collect(),
+                        super::facts::entries(facts),
+                    )
                 }
-                Ok((_, PublishBasis::Defer, _)) | Err(_) => {
+                Ok((_, PublishBasis::Defer, _, _)) | Err(_) => {
                     let _ = tx.send(Event::PublishDone { op, ok: false });
                     return;
                 }
@@ -5844,6 +5861,7 @@ impl Driver {
                             seq: commit.seq,
                             applied,
                             dump,
+                            facts,
                         });
                         ok = true;
                         break;

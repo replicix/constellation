@@ -17,6 +17,7 @@ mod sim {
     pub mod cto;
     pub mod cut;
     pub mod epochs;
+    pub mod facts;
     pub mod history;
     pub mod locks;
     pub mod node;

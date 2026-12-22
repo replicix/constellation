@@ -524,6 +524,16 @@ pub struct ScheduledFault {
     pub kind: FaultKind,
 }
 
+/// See `SimConfig::join_from_commit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinFrom {
+    /// The newest commit, as a mount does.
+    Commit,
+    /// Negative control: its namespace only, as before ADR-97
+    /// (`AUTHORITY_SIM_JOIN_NAMESPACE_ONLY=1`).
+    NamespaceOnly,
+}
+
 #[derive(Clone)]
 pub struct SimConfig {
     /// The `Deadlines::check` warnings (`"D3"`, ...) this configuration
@@ -872,6 +882,9 @@ pub struct SimConfig {
     /// node enrolled during an epoch is plan 30 §M10's documented gap
     /// (`flex_node_enrolled_during_an_epoch_is_the_known_gap`).
     pub join_fresh: bool,
+    /// What a node that joins (`JoinFresh`) starts from, once there is a
+    /// commit; `None`: from the log's first segment.
+    pub join_from_commit: Option<JoinFrom>,
     /// Fix "capture under an epoch hold": after a `Create`, with this
     /// probability the client writes the file — one fresh chunk, dirty on
     /// its node until its upload pass (`chunks.rs`).
@@ -1706,6 +1719,7 @@ impl Default for SimConfig {
             strict_lone: false,
             strict_lease_claims: true,
             rebuild_stub: false,
+            join_from_commit: None,
             plant_ungated_fast_path: false,
             plant_release_admits: false,
             skip_deleg_dep_wait: false,
@@ -5754,7 +5768,14 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
         FaultKind::JoinFresh => {
             let id = cluster.ids().into_iter().max().unwrap_or(0) + 1;
             note(format!("t={} fresh node {id} joins", fault.at_ms));
-            cluster.restart(id, None);
+            let meta = match cluster.env.join_from_commit {
+                Some(start) => {
+                    let bare = start == JoinFrom::NamespaceOnly;
+                    super::facts::replica_from_newest_commit(&cluster.env, id, bare).await
+                }
+                None => None,
+            };
+            cluster.restart(id, meta);
         }
         FaultKind::CrashBackup { restart_ms } => {
             let Some(lease) = read_lease(&cluster.env.bucket).await else {
@@ -7223,6 +7244,12 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         skip_close_on_recall: cfg.skip_close_on_recall,
         oracles: oracles.clone(),
         rebuild_stub: cfg.rebuild_stub,
+        join_from_commit: cfg.join_from_commit.map(|from| {
+            match std::env::var_os("AUTHORITY_SIM_JOIN_NAMESPACE_ONLY") {
+                Some(_) => JoinFrom::NamespaceOnly,
+                None => from,
+            }
+        }),
         plant_ungated_fast_path: cfg.plant_ungated_fast_path,
         plant_release_admits: cfg.plant_release_admits,
         skip_deleg_dep_wait: cfg.skip_deleg_dep_wait,
@@ -9404,6 +9431,12 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     // A convergence miss names an inode; the history says which ops
     // made it (M12 round 2, seed 10146 of the long-sessions configuration).
     check::check_commits(&commit_list, &oracle).map_err(|e| format!("{e}{context}"))?;
+    super::facts::check(
+        constellation_store_s3::LogStore::new(bucket.raw()),
+        &commit_list,
+    )
+    .await
+    .map_err(|e| format!("{e}{context}"))?;
 
     let lease = read_lease(&bucket).await;
     let failover_pending = lease.as_ref().is_some_and(|l| {
