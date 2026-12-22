@@ -26,6 +26,7 @@
 
 use super::run::Cluster;
 use constellation_authority::{resolve_epoch_claims, NodeId};
+use constellation_net::{EpochMachine, EpochPromise};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -133,6 +134,155 @@ pub async fn holder_cut_epoch(
     unfreeze_after_heal(&cluster, &candidates).await;
 }
 
+/// What a member of the holder's epoch meets beside it
+/// (`FaultKind::LateProposal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherProposal {
+    /// A proposal the holder had given up before it formed this epoch, and
+    /// then its abort, both handled after the epoch's activation.
+    LateActive,
+    /// The same between the member's ack and the activation.
+    LatePromised,
+    /// The member's own: it acked the holder's while it pinged its peers.
+    /// The holder has activated by then and declines it.
+    Own,
+}
+
+/// The fault: see `FaultKind::LateProposal`. What the member does is the
+/// daemon's machine's answer (`EpochMachine`).
+pub async fn late_proposal(
+    cluster: Arc<Cluster>,
+    at_ms: u64,
+    other: OtherProposal,
+    (for_ms, holder_ms): (u64, u64),
+    log: Arc<Mutex<Vec<String>>>,
+) {
+    let note = |s: String| log.lock().unwrap().push(s);
+    let Some(lease) = super::node::read_lease(&cluster.env.bucket).await else {
+        note(format!("t={at_ms} late-proposal: no lease yet"));
+        return;
+    };
+    let ids = cluster.ids();
+    let Some(slow) = ids.iter().copied().find(|n| *n != lease.holder) else {
+        return;
+    };
+    if !ids.contains(&lease.holder) {
+        return;
+    }
+    note(format!(
+        "t={at_ms} bucket outage for {for_ms}ms, {holder_ms}ms more for the holder {}; node \
+         {slow} meets another proposal: {other:?}",
+        lease.holder
+    ));
+    for n in &ids {
+        cluster.env.bucket.set_cut(*n, true);
+    }
+    let mut elapsed = 0;
+    let mut formed = None;
+    while elapsed < for_ms {
+        tokio::time::sleep(FORM_EVERY).await;
+        elapsed += FORM_EVERY.as_millis() as u64;
+        if elapsed < 300 || formed.is_some() {
+            continue;
+        }
+        if let Formation::Formed(members, _) = try_form(
+            &cluster,
+            &ids,
+            (other != OtherProposal::LateActive).then_some(slow),
+        ) {
+            note(format!("t={} epoch formed: {members:?}", at_ms + elapsed));
+            if members.contains(&slow) && members.contains(&lease.holder) {
+                other_proposal(&cluster, slow, lease.holder, &members, other, &note);
+            }
+            formed = Some(members);
+        }
+    }
+    for n in ids.iter().filter(|n| **n != lease.holder) {
+        cluster.env.bucket.set_cut(*n, false);
+    }
+    note(format!(
+        "t={} S3 is back but for the holder",
+        at_ms + for_ms
+    ));
+    // The carried lease ends about a TTL after the cut. Then the slow member
+    // cannot reach the holder for a while, so its writes need the lease; the
+    // epoch freezes meanwhile and thaws.
+    let third = holder_ms / 3;
+    for part in [None, Some(true), Some(false)] {
+        if let (Some(cut), Some(members)) = (part, &formed) {
+            note(format!("node {slow} loses the holder: {cut}"));
+            cluster.env.bus.set_partition(slow, lease.holder, cut);
+            tokio::time::sleep(FORM_EVERY).await;
+            set_frozen(&cluster, members, cut);
+        }
+        tokio::time::sleep(Duration::from_millis(third)).await;
+    }
+    cluster.env.bucket.set_cut(lease.holder, false);
+    note(format!("t={} healed", at_ms + for_ms + holder_ms));
+    unfreeze_after_heal(&cluster, &ids).await;
+}
+
+/// `slow`, a member of the epoch `proposer` just formed, meets `other`, and
+/// then, if it has not had it, that epoch's activation.
+fn other_proposal(
+    cluster: &Cluster,
+    slow: NodeId,
+    proposer: NodeId,
+    members: &[NodeId],
+    other: OtherProposal,
+    note: &impl Fn(String),
+) {
+    let node = cluster.get(slow);
+    let was = node.shared.epoch.lock().unwrap().clone();
+    let promise = |id: &str| EpochPromise::new(id, members.to_vec(), Default::default(), 0);
+    let formed = format!("{proposer}-2");
+    let mut machine = EpochMachine::new();
+    machine.persist_promise(promise(&formed)).expect("acked");
+    if was.active {
+        machine.activate(&formed).expect("activated");
+    }
+    let took = if other == OtherProposal::Own {
+        let own = promise(&format!("{slow}-3"));
+        machine.propose(own)
+    } else {
+        machine.persist_promise_proposed(
+            promise(&format!("{proposer}-1")),
+            proposer,
+            was.carrier.map(|c| c.node),
+            node.view().epoch_held,
+            None,
+        )
+    }
+    .is_ok();
+    note(format!(
+        "node {slow} met the other proposal: took it: {took}"
+    ));
+    let shared = |n: NodeId| cluster.get(n).shared.epoch.lock().unwrap().clone();
+    let now = if took {
+        machine.close();
+        super::node::SimEpoch {
+            open: false,
+            active: false,
+            frozen: false,
+            ..was
+        }
+    } else {
+        machine.activate(&formed).expect("still promised");
+        let e = shared(proposer);
+        super::node::SimEpoch {
+            active: true,
+            carrier: e.carrier,
+            stale_below: e.stale_below,
+            ..was
+        }
+    };
+    if !now.open {
+        let _ = node.meta.promise_join_end();
+    }
+    *node.shared.epoch.lock().unwrap() = now;
+    node.report_epoch();
+}
+
 /// How often `drive_epoch` tries to form an epoch.
 const FORM_EVERY: Duration = Duration::from_millis(100);
 
@@ -163,7 +313,7 @@ async fn drive_epoch(
             continue;
         }
         if follow.is_none() || continuing {
-            match try_form(cluster, cut) {
+            match try_form(cluster, cut, None) {
                 Formation::Formed(members, replaced) => {
                     let how = if replaced {
                         // It met an open epoch, as a continued one did.
@@ -220,25 +370,30 @@ async fn drive_epoch(
         });
         if all_live == frozen {
             frozen = !all_live;
-            for m in &members {
-                let node = cluster.get(*m);
-                if !node.alive() {
-                    continue;
-                }
-                let changed = {
-                    let mut e = node.shared.epoch.lock().unwrap();
-                    if e.open {
-                        e.frozen = frozen;
-                        e.active = !frozen;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if changed {
-                    node.report_epoch();
-                }
+            set_frozen(cluster, &members, frozen);
+        }
+    }
+}
+
+/// Every open member's liveness check: the epoch freezes, or thaws.
+fn set_frozen(cluster: &Cluster, members: &[NodeId], frozen: bool) {
+    for m in members {
+        let node = cluster.get(*m);
+        if !node.alive() {
+            continue;
+        }
+        let changed = {
+            let mut e = node.shared.epoch.lock().unwrap();
+            if e.open {
+                e.frozen = frozen;
+                e.active = !frozen;
+                true
+            } else {
+                false
             }
+        };
+        if changed {
+            node.report_epoch();
         }
     }
 }
@@ -313,7 +468,10 @@ enum Formation {
 /// go, so the new epoch carries that lease again and the carrier holds
 /// it. Without this, no epoch could form until the re-claim, and the
 /// lease and the lock grants it kept lapsed at its expiry.
-fn try_form(cluster: &Cluster, cut: &[NodeId]) -> Formation {
+///
+/// `unheard`: a member that acks and has not had the activation yet: it is
+/// promised to the epoch, beside the carrier it knew before.
+fn try_form(cluster: &Cluster, cut: &[NodeId], unheard: Option<NodeId>) -> Formation {
     let roster = cluster.ids();
     let f = cluster.slack as usize;
     // A paused node answers no ping and acks no proposal (the daemon's
@@ -434,14 +592,15 @@ fn try_form(cluster: &Cluster, cut: &[NodeId]) -> Formation {
     // member persists it before it acts on the epoch.
     let epoch_id = format!("sim-{}", cluster.epochs.lock().unwrap().len());
     for n in &nodes {
+        let heard = unheard != Some(n.id);
         n.meta
             .persist_epoch(
                 &epoch_id,
                 &members,
                 &Default::default(),
                 0,
-                "active",
-                carrier.map(|c| (c.node, c.epoch)),
+                if heard { "active" } else { "promised" },
+                carrier.filter(|_| heard).map(|c| (c.node, c.epoch)),
             )
             .expect("persist the epoch row");
     }
@@ -453,12 +612,14 @@ fn try_form(cluster: &Cluster, cut: &[NodeId]) -> Formation {
                 e.base = n.view().applied_seq;
             }
             e.open = true;
-            e.active = true;
+            e.active = unheard != Some(n.id);
             e.frozen = false;
             e.flushing = false;
             e.members = members.clone();
-            e.carrier = carrier;
-            e.stale_below = stale_below;
+            if e.active {
+                e.carrier = carrier;
+                e.stale_below = stale_below;
+            }
         }
         n.report_epoch();
     }

@@ -1489,6 +1489,7 @@ pub trait PeerService: Send + Sync + 'static {
         _base: Vec<(String, u64)>,
         _proposer: u64,
         _epoch_slack: u32,
+        _closed: Option<String>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
         Box::pin(async move {
             Payload::EpochAck {
@@ -1497,6 +1498,7 @@ pub trait PeerService: Send + Sync + 'static {
                 accepted: false,
                 claim: None,
                 known: 0,
+                open: None,
             }
         })
     }

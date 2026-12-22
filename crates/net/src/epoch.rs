@@ -65,53 +65,83 @@ impl Promise {
 #[derive(Debug, Clone, Default)]
 pub struct Machine {
     current: Option<Promise>,
+    /// The id of this node's own proposal ([`Self::propose`]), while it is
+    /// `current` and this process collects its acks. Not persisted: after a
+    /// restart nobody collects them.
+    own: Option<String>,
 }
 
 impl Machine {
     pub fn new() -> Self {
-        Self { current: None }
+        Self::default()
     }
 
     pub fn from_promise(p: Promise) -> Self {
-        Self { current: Some(p) }
+        Self {
+            current: Some(p),
+            own: None,
+        }
     }
 
     pub fn current(&self) -> Option<&Promise> {
         self.current.as_ref()
     }
 
-    /// Persist a promise. Refusing a *different* open epoch is load-
-    /// bearing: a node cannot be in two epochs at once, and a crash
-    /// mid-propose must resume the one already on disk.
+    /// This node's own proposal, only while it is in no open epoch. A
+    /// proposer checks that before it pings its peers and may ack another
+    /// node's proposal meanwhile; that ack stands (ADR-98).
+    pub fn propose(&mut self, p: Promise) -> Result<(), &'static str> {
+        if self.is_open() {
+            return Err("an open epoch promise already exists");
+        }
+        self.own = Some(p.epoch_id.clone());
+        self.current = Some(p);
+        Ok(())
+    }
+
+    /// Persist a promise to another node's proposal. Refusing a *different*
+    /// open epoch is load-bearing: a node cannot be in two epochs at once,
+    /// and a crash mid-propose must resume the one already on disk.
+    ///
+    /// That holds for a merely promised epoch too: once this node has
+    /// acked it, its proposer may have activated it, and the activation
+    /// may still be on its way (ADR-98). The one promise given up for
+    /// another is this node's *own* proposal, which only this node could
+    /// activate.
     pub fn persist_promise(&mut self, p: Promise) -> Result<(), &'static str> {
         match &self.current {
-            None => {
-                self.current = Some(p);
-                Ok(())
-            }
             Some(cur) if cur.epoch_id == p.epoch_id => {
+                if cur.state == EpochState::Closed {
+                    // An ack would promise what this node has let go.
+                    return Err("this epoch is closed here");
+                }
                 // Idempotent replay of the same propose.
-                Ok(())
+                return Ok(());
             }
-            Some(cur) if cur.state == EpochState::Promised && p.epoch_id < cur.epoch_id => {
+            Some(cur)
+                if cur.state == EpochState::Promised
+                    && self.own.as_ref() == Some(&cur.epoch_id)
+                    && p.epoch_id < cur.epoch_id =>
+            {
                 // Concurrent proposers deterministically converge on the
                 // lexicographically smallest id before either activates.
-                self.current = Some(p);
-                Ok(())
             }
-            Some(cur) if cur.state == EpochState::Closed => {
-                self.current = Some(p);
-                Ok(())
+            Some(cur) if cur.state != EpochState::Closed => {
+                return Err("an open epoch promise already exists");
             }
-            Some(_) => Err("an open epoch promise already exists"),
+            None | Some(_) => {}
         }
+        self.own = None;
+        self.current = Some(p);
+        Ok(())
     }
 
     /// [`Self::persist_promise`] for a proposal from `proposer`, which may
     /// also replace this node's open epoch: the closed hold owner's fresh
     /// epoch (chunk epoch-liveness-gap). `carrier` is the node whose lease
     /// the open epoch carries (`None` if unknown), `holds` whether this
-    /// node owns that epoch's hold.
+    /// node owns that epoch's hold, `closed` the epoch the proposal says
+    /// its proposer has closed.
     ///
     /// The members of an epoch carrying another node's lease stay in it
     /// until the carried lease has moved in S3 (the core's
@@ -120,12 +150,16 @@ impl Machine {
     /// the re-claim lands, every other member is still in the last epoch,
     /// so no new one can form and the lease, with the lock grants it kept,
     /// lapses at its expiry. So an activated (active or frozen) epoch is
-    /// replaced by a proposal from its carrier, when this node does not
-    /// own the hold itself. That is safe because:
+    /// replaced by a proposal from its carrier that names it as closed,
+    /// when this node does not own the hold itself. That is safe because:
     ///
-    /// - The proposer is in no open epoch (`maybe_propose` returns while
-    ///   one is), so it closed this one, which leaves no hold of it
-    ///   anywhere. A carrier that owned the hold ended it at its close. A
+    /// - The proposer closed this epoch, which leaves no hold of it
+    ///   anywhere. That it proposes does not show it: the proposer was in
+    ///   no open epoch when it *sent* the proposal, but a proposal can be
+    ///   handled late, after the proposer gave it up and activated a later
+    ///   epoch, which is then the open one here (ADR-98). `closed` shows
+    ///   it, however late it arrives: a closed epoch never opens again.
+    ///   A carrier that owned the hold ended it at its close. A
     ///   carrier that had handed the hold on closes only once the carried
     ///   lease has moved, and that lease moves only by the hold owner's
     ///   flush after its own close (the members promise nothing while
@@ -161,6 +195,7 @@ impl Machine {
         proposer: u64,
         carrier: Option<u64>,
         holds: bool,
+        closed: Option<&str>,
     ) -> Result<(), &'static str> {
         let refused = match self.persist_promise(p.clone()) {
             Ok(()) => return Ok(()),
@@ -168,6 +203,7 @@ impl Machine {
         };
         let succeeds = self.current.as_ref().is_some_and(|cur| {
             matches!(cur.state, EpochState::Active | EpochState::Frozen)
+                && closed == Some(cur.epoch_id.as_str())
                 && carrier == Some(proposer)
                 && !holds
                 && cur.members.contains(&proposer)
@@ -176,6 +212,7 @@ impl Machine {
         if !succeeds {
             return Err(refused);
         }
+        self.own = None;
         self.current = Some(p);
         Ok(())
     }
@@ -368,7 +405,7 @@ mod tests {
                 m.note_live_members(&[2, 3]);
                 assert!(m.is_frozen());
             }
-            m.persist_promise_proposed(proposal("e2", &[1, 2, 3]), 1, Some(1), false)
+            m.persist_promise_proposed(proposal("e2", &[1, 2, 3]), 1, Some(1), false, Some("e1"))
                 .unwrap();
             let cur = m.current().unwrap();
             assert_eq!(
@@ -392,39 +429,142 @@ mod tests {
         let mut m = active(&[1, 2, 3]);
         let p = proposal("e2", &[1, 2, 3]);
         assert_eq!(
-            m.persist_promise_proposed(p.clone(), 3, Some(1), false),
+            m.persist_promise_proposed(p.clone(), 3, Some(1), false, Some("e1")),
             refused
         );
         assert_eq!(
-            m.persist_promise_proposed(p.clone(), 1, None, false),
+            m.persist_promise_proposed(p.clone(), 1, None, false, Some("e1")),
             refused
         );
         assert_eq!(
-            m.persist_promise_proposed(p.clone(), 1, Some(1), true),
+            m.persist_promise_proposed(p.clone(), 1, Some(1), true, Some("e1")),
             refused
         );
         assert_eq!(m.current().unwrap().epoch_id, "e1");
         assert!(m.is_active());
         let mut m = promised(&[1, 2, 3]);
         assert_eq!(
-            m.persist_promise_proposed(proposal("e2", &[1, 2, 3]), 1, Some(1), false),
+            m.persist_promise_proposed(proposal("e2", &[1, 2, 3]), 1, Some(1), false, Some("e1")),
             refused
         );
         let mut m = active(&[2, 3]);
         assert_eq!(
-            m.persist_promise_proposed(proposal("e2", &[1, 2, 3]), 1, Some(1), false),
+            m.persist_promise_proposed(proposal("e2", &[1, 2, 3]), 1, Some(1), false, Some("e1")),
             refused
         );
         // The ordinary rules are unchanged: the same id is idempotent, and
         // a closed epoch takes anyone's proposal.
         let mut m = active(&[1, 2, 3]);
-        m.persist_promise_proposed(proposal("e1", &[1, 2, 3]), 3, Some(1), false)
+        m.persist_promise_proposed(proposal("e1", &[1, 2, 3]), 3, Some(1), false, None)
             .unwrap();
         assert!(m.is_active());
         m.close();
-        m.persist_promise_proposed(proposal("e3", &[2, 3]), 3, Some(1), true)
+        m.persist_promise_proposed(proposal("e3", &[2, 3]), 3, Some(1), true, None)
             .unwrap();
         assert_eq!(m.current().unwrap().epoch_id, "e3");
+    }
+
+    /// ADR-98: node 1 closed "e1", proposed "e2", gave it up and activated
+    /// "e3"; "e2" is handled only now. Its proposer is the carrier of the
+    /// open epoch, but it closed "e1", not "e3".
+    #[test]
+    fn a_late_proposal_never_replaces_a_later_activated_epoch() {
+        for frozen in [false, true] {
+            for closed in [None, Some("e1"), Some("e2")] {
+                let mut m = Machine::new();
+                m.persist_promise(proposal("e3", &[1, 2, 3])).unwrap();
+                m.activate("e3").unwrap();
+                if frozen {
+                    m.note_live_members(&[2, 3]);
+                }
+                let before = m.current().cloned();
+                assert_eq!(
+                    m.persist_promise_proposed(
+                        proposal("e2", &[1, 2, 3]),
+                        1,
+                        Some(1),
+                        false,
+                        closed
+                    ),
+                    Err("an open epoch promise already exists"),
+                    "{closed:?}"
+                );
+                assert_eq!(m.current(), before.as_ref());
+            }
+        }
+    }
+
+    /// ADR-98: the same late proposal, handled between this node's ack of
+    /// "e3" and its activation. Its id is the smaller one, which used to
+    /// win: "e3" then activated without this node, whose ack it counted.
+    #[test]
+    fn an_acked_promise_is_not_given_up_for_a_smaller_id() {
+        let mut m = Machine::new();
+        m.persist_promise(proposal("e3", &[1, 2, 3])).unwrap();
+        for proposer in [1, 3] {
+            assert_eq!(
+                m.persist_promise_proposed(
+                    proposal("e2", &[1, 2, 3]),
+                    proposer,
+                    Some(1),
+                    false,
+                    Some("e1")
+                ),
+                Err("an open epoch promise already exists")
+            );
+        }
+        m.activate("e3").unwrap();
+        assert!(m.is_active());
+    }
+
+    /// ADR-98: this node acked "e2" while it pinged its peers for its own
+    /// proposal "e1": its own must not displace the ack.
+    #[test]
+    fn an_own_proposal_never_displaces_an_open_epoch() {
+        let mut m = Machine::new();
+        m.persist_promise(proposal("e2", &[1, 2])).unwrap();
+        let refused = Err("an open epoch promise already exists");
+        assert_eq!(m.propose(proposal("e1", &[1, 2])), refused);
+        m.activate("e2").unwrap();
+        assert_eq!(m.propose(proposal("e1", &[1, 2])), refused);
+        assert_eq!(m.current().unwrap().epoch_id, "e2");
+        m.close();
+        m.propose(proposal("e1", &[1, 2])).unwrap();
+        assert!(m.is_open());
+    }
+
+    /// Concurrent proposers still converge on the smallest id: a node
+    /// gives up its own proposal, which it alone could activate, but not
+    /// once activated, and not the one it took instead.
+    #[test]
+    fn an_own_proposal_gives_way_to_a_smaller_id_until_activated() {
+        let refused = Err("an open epoch promise already exists");
+        let mut m = Machine::new();
+        m.propose(proposal("e5", &[1, 2])).unwrap();
+        assert_eq!(m.persist_promise(proposal("e6", &[1, 2])), refused);
+        m.persist_promise(proposal("e4", &[1, 2])).unwrap();
+        assert_eq!(
+            m.activate("e5"),
+            Err("activate for a different epoch"),
+            "the own proposal cannot be activated any more"
+        );
+        assert_eq!(m.persist_promise(proposal("e3", &[1, 2])), refused);
+        let mut m = Machine::new();
+        m.propose(proposal("e5", &[1, 2])).unwrap();
+        m.activate("e5").unwrap();
+        assert_eq!(m.persist_promise(proposal("e4", &[1, 2])), refused);
+    }
+
+    /// A replay of a proposal this node has closed since is not acked.
+    #[test]
+    fn a_closed_epoch_is_not_acked_again() {
+        let mut m = promised(&[1, 2]);
+        m.close();
+        assert_eq!(
+            m.persist_promise(proposal("e1", &[1, 2])),
+            Err("this epoch is closed here")
+        );
+        assert!(!m.is_open());
     }
 
     /// Discipline rule 1: lose any member → freeze (read-only).

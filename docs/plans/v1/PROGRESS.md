@@ -73621,3 +73621,50 @@ Related, open only until the node lease's seal at mount lands (a restart then ta
 - Not kept as an orphan: an inode an outstanding transaction here created (`spec::unsettled_creates_tx`). The log did not unlink it, it may not have it yet, and as an orphan its writes would be dropped at the last close. Its handle answers as before until the replay creates it again.
 - Tests: meta `a_rebuild_keeps_an_open_file_that_was_unlinked_in_the_part_it_missed`; engine `a_rebuild_keeps_an_open_file_unlinked_in_the_gap`; harness `log-retention-gap-unlinked-in-gap` (B frozen before the unlink). `log-retention-gap-open-orphan` waits for the hold that names its file.
 - Left: a file opened while the swap runs, after the open files were listed, and unlinked in the gap is still lost to that handle.
+
+## epochlate: a late or competing proposal took a member out of an active epoch (2026-12-22)
+
+Rule and reasons: ADR-98. The argument in `epoch-liveness-gap` above ("the
+proposer is in no open epoch, so it closed this one") was true only when the
+proposal was sent.
+
+Failing seeds of 300 per label, two authorities at once, before | after:
+
+| other proposal | 2 nodes | 3 nodes |
+|---|---|---|
+| given up earlier, handled after the activation | 282 \| 0 | 0 \| 0 |
+| the same, between ack and activation | 279 \| 0 | 292 \| 0 |
+| the member's own, over its ack | 134 \| 0 | 205 \| 0 |
+
+The fault is built for this case (S3 returns to the member 30 s before the
+holder, and the two cannot reach each other for 10 s), so these are no field
+rates. With the authority sampler off, three nodes still failed 114 and 75 of
+300 in the last two rows, mostly on answered ops that the log lacks; two nodes
+failed none, because the claimant itself holds the rows the hold's group rule
+waited for (with `hold_answers_uncommitted`, 289 of 300 lose one).
+
+Why no label showed it: the simulator forms an epoch in one step, every member
+acking and activating at once, and does not run the daemon's machine. The new
+labels run it for the member in question, and store the row of a member that
+has not heard the activation as the daemon does (promised, no carrier).
+
+Open: a lost activation (ADR-98, "Not closed"), and running the machine in
+every label that forms epochs.
+
+Mutations, each turned red by the named tests in `crates/net/src/epoch.rs` and
+`crates/engine/src/epoch.rs`:
+
+| mutation | killed by |
+|---|---|
+| a proposal replaces the open epoch without naming it | a_late_proposal_never_replaces_a_later_activated_epoch, a_late_proposal_and_its_abort_leave_the_later_epoch_alone |
+| any acked promise gives way to a smaller id | an_acked_promise_is_not_given_up_for_a_smaller_id, an_own_proposal_gives_way_to_a_smaller_id_until_activated and two more |
+| an own proposal over an open epoch | an_own_proposal_never_displaces_an_open_epoch, concurrent_proposers_never_leave_an_acked_epoch |
+| a closed epoch is acked again | a_closed_epoch_is_not_acked_again |
+| no second ask | a_proposer_names_a_closed_epoch_a_member_is_still_in, a_carrier_gets_its_member_back_in_one_attempt |
+| the second ask names an epoch not on record as closed | a_proposer_names_a_closed_epoch_a_member_is_still_in |
+| a refusal names no epoch | the two above and two more |
+| an overtaken proposer tells nobody | an_overtaken_proposal_is_withdrawn_at_the_members |
+| the short backoff never, or always | the_smaller_of_two_colliding_proposers_asks_again_first |
+
+The join gate under the machine's lock has no test of its own: the race it
+closes needs a close between two adjacent calls.

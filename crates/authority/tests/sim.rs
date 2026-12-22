@@ -445,6 +445,16 @@ fn replay_seed() {
         Ok("drop-held-chain-requester-dies") => drop_held_chain_requester_dies_config(),
         Ok("drop-held-chain-backed") => drop_held_chain_backed_config(),
         Ok("flex-tight") => flex_tight_config(),
+        Ok("late-proposal") => late_proposal_config(2, sim::epochs::OtherProposal::LateActive),
+        Ok("late-proposal-3") => late_proposal_config(3, sim::epochs::OtherProposal::LateActive),
+        Ok("late-proposal-promised") => {
+            late_proposal_config(2, sim::epochs::OtherProposal::LatePromised)
+        }
+        Ok("late-proposal-promised-3") => {
+            late_proposal_config(3, sim::epochs::OtherProposal::LatePromised)
+        }
+        Ok("two-proposers") => late_proposal_config(2, sim::epochs::OtherProposal::Own),
+        Ok("two-proposers-3") => late_proposal_config(3, sim::epochs::OtherProposal::Own),
         Ok("flex-long") => flex_config(),
         Ok("flex-backup") => flex_backup_config(),
         Ok("flex-zero") => flex_zero_config(),
@@ -8001,6 +8011,49 @@ fn flex_tight_config() -> SimConfig {
     }
 }
 
+/// ADR-98: a member of the holder's epoch meets another proposal beside it
+/// and gets S3 back long before the holder does: past the carried lease's
+/// end the holder still acknowledges under the epoch. With three nodes the
+/// rows it acknowledges may be on the third one alone.
+fn late_proposal_config(nodes: u64, other: sim::epochs::OtherProposal) -> SimConfig {
+    SimConfig {
+        nodes,
+        ops_per_client: 64,
+        random_faults: 0,
+        idle_gaps: true,
+        strict_commit: true,
+        strict_identity: true,
+        strict_settle: true,
+        strict_durability: true,
+        faults: vec![ScheduledFault {
+            at_ms: 1_200,
+            kind: FaultKind::LateProposal {
+                other,
+                for_ms: 1_500,
+                holder_ms: 30_000,
+            },
+        }],
+        ..SimConfig::default()
+    }
+}
+
+/// ADR-98: one authority, and every answered op in the log, whatever other
+/// proposal a member meets beside the holder's epoch. Before it, seed 1
+/// failed in five of the six cells (`late-proposal-3` passed).
+#[test]
+fn another_proposal_beside_an_epoch_leaves_one_authority() {
+    use sim::epochs::OtherProposal::{LateActive, LatePromised, Own};
+    for nodes in [2, 3] {
+        for other in [LateActive, LatePromised, Own] {
+            for seed in 0..6 {
+                let report = run_seed(seed, late_proposal_config(nodes, other))
+                    .unwrap_or_else(|e| panic!("{nodes} nodes, {other:?}, seed {seed}: {e}"));
+                assert_eq!(report.epochs_formed, 1, "{nodes} nodes, {other:?}, {seed}");
+            }
+        }
+    }
+}
+
 /// `f = 0`: a short two-member outage (not a quorum, no epoch forms, the cut
 /// nodes stall and the third takes over), then one of all three while the
 /// clients write (a full epoch forms at slack 0, so the label's answers
@@ -9599,6 +9652,16 @@ fn base_config(label: &str) -> SimConfig {
         "drop-held-chain-requester-dies" => drop_held_chain_requester_dies_config(),
         "drop-held-chain-backed" => drop_held_chain_backed_config(),
         "flex-tight" => flex_tight_config(),
+        "late-proposal" => late_proposal_config(2, sim::epochs::OtherProposal::LateActive),
+        "late-proposal-3" => late_proposal_config(3, sim::epochs::OtherProposal::LateActive),
+        "late-proposal-promised" => {
+            late_proposal_config(2, sim::epochs::OtherProposal::LatePromised)
+        }
+        "late-proposal-promised-3" => {
+            late_proposal_config(3, sim::epochs::OtherProposal::LatePromised)
+        }
+        "two-proposers" => late_proposal_config(2, sim::epochs::OtherProposal::Own),
+        "two-proposers-3" => late_proposal_config(3, sim::epochs::OtherProposal::Own),
         "metered-shared" => metered_shared_config(),
         "metered-shared-unbacked" => metered_shared_unbacked_config(),
         // The lock configurations (`long_locks` runs them in sequence).

@@ -11371,3 +11371,72 @@ to its position.
 
 See: `crates/meta/src/store/facts.rs`, `crates/engine/src/mtree_publish.rs`,
 `crates/engine/src/mtree_read.rs`, `crates/engine/src/shipper.rs`.
+
+## ADR-98: An open epoch gives way only to a proposal that names it as closed
+
+**Status**: decided on 2026-12-22 (chunk epochlate). Amends
+[ADR-22](#adr-22-flexible-quorum-continuation-epochs-with-promises) and the
+carrier's replacement of an open epoch (chunk epoch-liveness-gap).
+
+**Context**: a member of an open epoch took the carrier's next proposal in its
+place, on the ground that a node proposes only while it is in no open epoch,
+so it had closed that one. That holds when the proposal is *sent*. Handled
+late, after its proposer gave it up and formed a later epoch, it replaced that
+later epoch, under which the proposer acknowledges past its lease's end. With
+the abort that followed, the member was in no epoch.
+
+A merely promised epoch was also given up for any proposal with a smaller id,
+although its proposer may count the ack and activate it. That needs no late
+frame: a node pings its peers before it proposes, may ack another node's
+proposal meanwhile, and then put its own over it.
+
+Either way one member was outside an active epoch without knowing it. It could
+take the lease beside the hold (two authorities). With three nodes, ops the
+hold owner had answered were lost too: their rows were on the third node, and
+the claimant did not wait for it, because with `f = 0` a claim is complete on
+the claimant's own evidence
+([ADR-51](#adr-51-a-takeover-collects-the-tenures-kept-rows-before-it-serves)),
+which assumes that it knows of every epoch that carried the tenure.
+
+**Decision**:
+
+- A proposal names the epoch its proposer closed last (`EpochPropose.closed`).
+  A member replaces an active or frozen epoch only if that is the very epoch
+  it is in; the earlier conditions stay (the proposer is its carrier, this
+  node does not own the hold). A closed epoch never opens again, so the proof
+  does not age.
+- A refusal names the epoch the member is in (`EpochAck.open`). If the
+  proposer's own rows say that it closed that one, it asks once more and names
+  it. This covers a restart, and a member that missed an epoch in between. If
+  they do not, the proposal is given up as before.
+- An acked promise stands until its activation, or the abort of that very id.
+  Only a node's own proposal, which nobody else can activate, gives way to one
+  with a smaller id; its proposer then tells the members that acked.
+- A node makes a proposal only while it is in no open epoch, checked again
+  after the pings under the machine's lock. A proposal for an epoch this node
+  has closed is refused.
+- The join gate is taken under the machine's lock, directly before the
+  promise. Taken before it, a close in between gave the gate back and left the
+  node promised with the gate open.
+- Of two proposers that collide, the one with the smaller id asks again after
+  1 s instead of 5 s.
+
+**Consequences**: one more round trip to a member that is in an epoch older
+than the proposer's last one. Two nodes that propose at once may both be
+refused, and the epoch then forms at the next attempt. No compatibility with
+the earlier messages.
+
+**Not closed**: a member that acked and never hears the activation (it and the
+gossip are lost) still closes at its first S3 round and is then outside an
+active epoch, with the consequences above. A member that hears an abort before
+the late proposal it belongs to stays promised to an epoch nobody will
+activate until S3 is back; it refuses writes meanwhile, nothing more.
+
+**Rejected**: ordering proposals by the time in their ids (a proposer's clock
+may step back); refusing every proposal while an epoch is open (the carrier
+would be left without members after a second cut).
+
+See: `crates/net/src/epoch.rs` (`propose`, `persist_promise_proposed`),
+`crates/engine/src/epoch.rs` (`handle_propose_checked`, `maybe_propose`,
+`closed_since`), the sim labels `late-proposal`, `late-proposal-promised` and
+`two-proposers`, each also with `-3`.

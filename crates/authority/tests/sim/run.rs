@@ -322,6 +322,16 @@ pub enum FaultKind {
     /// the rule's absence, every live peer joins). See
     /// `epochs::holder_cut_epoch`.
     HolderCutEpoch { for_ms: u64, decline: bool },
+    /// ADR-98: a bucket outage for every node. The epoch it forms meets
+    /// another proposal at one member (`other`). The other nodes get S3
+    /// back after `for_ms`, the holder `holder_ms` later; in the middle
+    /// third of that the member cannot reach the holder. See
+    /// `epochs::late_proposal`.
+    LateProposal {
+        other: super::epochs::OtherProposal,
+        for_ms: u64,
+        holder_ms: u64,
+    },
     /// `who`'s runtime is held up for a seeded `for_ms` (a busy host, or
     /// every worker inside a slow blocking call) while its clock, its
     /// other threads and everyone else run on: its core handles nothing,
@@ -6311,6 +6321,20 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
         FaultKind::EpochOutage { members, for_ms } => {
             super::epochs::epoch_outage(cluster.clone(), fault.at_ms, members, for_ms, log.clone())
                 .await;
+        }
+        FaultKind::LateProposal {
+            other,
+            for_ms,
+            holder_ms,
+        } => {
+            super::epochs::late_proposal(
+                cluster.clone(),
+                fault.at_ms,
+                other,
+                (for_ms, holder_ms),
+                log.clone(),
+            )
+            .await;
         }
         FaultKind::HolderCutEpoch { for_ms, decline } => {
             super::epochs::holder_cut_epoch(

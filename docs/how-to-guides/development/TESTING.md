@@ -3638,7 +3638,13 @@ open epoch's carrier once it has closed (chunk epoch-liveness-gap): a
 cut that begins inside the hold owner's re-claim window finds the others
 still in the last epoch, and they take the carrier's fresh epoch in its
 place (`epochs_superseded`), which carries the lease the close let go
-again. `locks-blips-tight` (`locks_survive_s3_blips`, 6 s lease) requires
+again. `late-proposal`, `late-proposal-promised` and `two-proposers`
+(two nodes; three with `-3`) put another proposal beside the holder's epoch
+at one member, answered by the daemon's own `EpochMachine`: one the holder
+had given up, after or before the activation, and the member's own. That
+member then gets S3 back 30 s before the holder. Before ADR-98 every one but
+`late-proposal-3` had two authorities at once
+(`another_proposal_beside_an_epoch_leaves_one_authority`). `locks-blips-tight` (`locks_survive_s3_blips`, 6 s lease) requires
 no fenced I/O, at least one replaced epoch and one re-held closed lease
 (`epoch_closed_leases_reheld`); seeds 8, 66 and 568 are pinned
 (`locks_blips_tight_seeds_8_66_and_568_no_grant_lapses`). Sweep-only

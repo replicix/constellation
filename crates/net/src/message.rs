@@ -221,6 +221,9 @@ pub enum Payload {
         /// Plan 30 §M10: the proposer's `epoch_slack`; `members` is at
         /// least `N − f` of the write-eligible roster (all of it at 0).
         epoch_slack: u32,
+        /// ADR-98: an epoch the proposer has closed. A member may take this
+        /// proposal in place of that very epoch, and of no other.
+        closed: Option<String>,
     },
     /// Signed ack of an [`Payload::EpochPropose`]. The ack is only sent
     /// after the promise is durable on the member's local disk.
@@ -234,6 +237,9 @@ pub enum Payload {
         /// exists.
         claim: Option<EpochClaim>,
         known: u64,
+        /// ADR-98: refused because the member is in this open epoch. The
+        /// proposer asks again if it has closed it.
+        open: Option<String>,
     },
     /// All members have acked: the epoch is now the authority root.
     /// Redistributed by the proposer; also gossiped so a late joiner of

@@ -856,6 +856,16 @@ impl Meta {
         Ok(best.map(|(id, row)| (id, row.members, row.base, row.promised_at, row.state)))
     }
 
+    /// Whether this node has the epoch `epoch_id` on record as closed
+    /// (ADR-98). Rows are never pruned, and a closed epoch never opens
+    /// again.
+    pub fn epoch_closed(&self, epoch_id: &str) -> Result<bool, MetaError> {
+        Ok(match self.epochs.get(epoch_id.as_bytes())? {
+            Some(v) => postcard::from_bytes::<EpochRowEnc>(&v)?.state == "closed",
+            None => false,
+        })
+    }
+
     pub fn set_epoch_state(&self, epoch_id: &str, state: &str) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         if let Some(v) = tx.get(&self.epochs, epoch_id.as_bytes())? {

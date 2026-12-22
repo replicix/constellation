@@ -1830,6 +1830,11 @@ What an epoch may carry:
   asks for it, and a sole writer's lease; either way the next cut finds
   the node holding a lease, not an epoch with none that refuses writes
   ([ADR-67](DECISIONS.md#adr-67-an-epoch-flush-keeps-its-own-re-claimed-tenure-nobody-wants-and-a-sole-writers-lease)).
+- A member leaves an open epoch for another only if its carrier proposes
+  that one and names the open epoch as closed; a proposal handled late
+  changes nothing. An acked promise stands until its activation or its own
+  abort
+  ([ADR-98](DECISIONS.md#adr-98-an-open-epoch-gives-way-only-to-a-proposal-that-names-it-as-closed)).
 - A member that can still reach S3 declines to join. A node whose own S3
   fails first asks every member to probe S3; if any does reach it, the
   outage is its own and it proposes nothing (its closes hand their chunks

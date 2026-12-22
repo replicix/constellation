@@ -2637,9 +2637,10 @@ async fn handle_stream<S: PeerService>(
                 base,
                 proposer,
                 epoch_slack,
+                closed,
             } => Some(
                 service
-                    .epoch_proposed(epoch_id, members, base, proposer, epoch_slack)
+                    .epoch_proposed(epoch_id, members, base, proposer, epoch_slack, closed)
                     .await,
             ),
             Payload::EpochAbort { epoch_id, proposer } => {
@@ -2673,6 +2674,7 @@ async fn handle_stream<S: PeerService>(
                     accepted: true,
                     claim: None,
                     known: 0,
+                    open: None,
                 })
             }
             Payload::PromiseRequest {
