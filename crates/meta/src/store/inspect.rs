@@ -194,6 +194,25 @@ mod tests {
         assert_eq!(read(&db).unshipped.uploads, 1);
     }
 
+    #[test]
+    fn an_operation_to_run_again_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        let rid = crate::rid::Rid {
+            node: 1,
+            incarnation: 1,
+            seq: 1,
+        };
+        let op = crate::mutate::MutateOp::Rmdir {
+            parent: ROOT_INO,
+            name: "d".into(),
+        };
+        meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        drop(meta);
+        assert_eq!(read(&db).unshipped.replays, 1);
+    }
+
     /// A backup's tail is another node's data until the log carries it; a
     /// node that left can no longer be asked for it.
     #[test]
