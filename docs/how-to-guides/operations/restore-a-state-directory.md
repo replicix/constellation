@@ -7,51 +7,57 @@ node identity. This note says what is safe to do with one, and what is not.
 ## What is safe
 
 - **Restart, crash, kill -9, a pod restart on the same volume.** Nothing to do.
-- **Put the directory back to an older copy** (a backup, a file-system or
-  volume snapshot, a persistent volume that failed over to a lagging replica),
-  then mount it again under the same node id, **with the other copy gone**,
-  when the copy holds nothing that has not been shipped (an empty journal, no
-  queued replays, no pending uploads). The mount takes its incarnation and its
-  range of inode numbers from the bucket's record for the node
-  (`mounts/<node>.json`), above everything any earlier process of that node
-  used, whatever the restored directory says, and the node does not resume the
-  lease epoch of the process it replaces. The log line `this state directory is
-  older than the registry's record of the node` (error level) says it happened.
+- **Move the newest directory** to another host or volume, with the node
+  stopped, and mount it there. Nothing is lost.
+- **Mount a copy taken while the node was stopped**, if the node has not
+  mounted again since. The first of the two directories to mount is the node
+  from then on; never go back to the other one.
 
-What the restored copy lacks is whatever the lost process had not yet shipped:
-writes it acknowledged and held only in its own journal are gone with it.
-Restoring does not bring them back.
+What a copy lacks is whatever the node had not yet shipped after the copy was
+taken: writes it acknowledged and held only in its own journal. Mounting the
+copy does not bring them back, which is why the newest directory is the one to
+mount.
 
 ## When the mount refuses a restored directory
 
-Every write of the bucket's record for the node carries a nonce that the state
-directory stores before the write is sent. A directory whose last nonce is not
-the record's was left behind by a later mount (or extension) of the node id: a
-restored copy, or a second process. If such a directory also holds unshipped
-work (journal rows, queued replays, speculative effects or pending uploads),
-the mount **refuses**, writes nothing, and says so:
+Every write of the bucket's record for the node (`mounts/<node>.json`) carries a
+nonce that the state directory stores before the write is sent. A directory that
+does not hold the record's nonce was left behind by a later mount (or range
+extension) of the node id: it is an older copy. The mount **refuses** it,
+changes nothing in the bucket, and says so:
 
-    node N's state directory is older than the registry's record of the node ...
-    and holds unshipped work (...); refusing to mount it
+    node N's state directory is older than the registry's record of the node: a
+    newer copy of this directory has mounted since (...)
 
-It refuses because the lost process may already have executed that work (its
-record of having done so is gone with it); running it again could repeat a
-write over newer data.
+This is so whether or not the copy holds unshipped work. The newer directory may
+hold writes it acknowledged that are nowhere else, and the old one would answer
+new writes in their place. A restart, a crash, a power loss or a pod restart on
+the same volume is never refused.
 
-**Salvage.**
+You meet this after restoring a backup, a volume snapshot or a machine image of
+a node that has mounted since, and with a machine image that contains a node's
+state directory and is started more than once. (Never put a state directory in
+an image: let each machine create its own.)
 
-1. Stop the daemon. Move the directory aside whole and keep it; nothing in it is
-   modified by the refused mount.
+**If the newer directory still exists**, mount that one. Nothing else is needed.
+
+**If it is gone for good:**
+
+1. Move the refused directory aside whole and keep it.
 2. Mount with a fresh `--state-dir`. It claims a new node id and enrolls.
-3. Retire the old node id (`leave --node-id <old>` from a running member), so
-   the roster does not wait for it.
-4. The writes the aside copy held are not applied by anyone, and no tool
-   replays its journal. The copy is kept so they can be recovered by hand if
-   they matter: check against the current tree what the lost process already
-   did before redoing any of them.
-
-A directory that is behind the record but holds nothing unshipped is not
-refused (see above).
+3. Retire the old node id from there: `constellation leave <target> --node-id
+   <old>`, so that the roster does not wait for it.
+4. If that says the old node holds a sticky grant, the directories under the
+   grant are still reserved for it. On the node that holds the lease, run
+   `constellation repair abandon <target> --node <old> --force`, then step 3
+   again. The abandon **gives up every write the old node acknowledged to its
+   own clients under those directories that never reached the lease holder**; do
+   not run it while the newer directory may still turn up. Designated
+   directories are ended the same way.
+5. If the refusal named unshipped work, the writes the aside copy held are not
+   applied by anyone, and no tool replays its journal. Recover them by hand if
+   they matter: check against the current tree what the node already did before
+   redoing any of them.
 
 ## What is not safe, or not detected
 
@@ -65,10 +71,12 @@ refused (see above).
   but what is **not** covered is a queued replay in the copy that the lost
   process executed after the copy was taken and whose completion record has
   since been pruned (older than `CONSTELLATION_COMPLETION_RETENTION_S`, 900 s by
-  default), and a journal position under the lease epoch the lost process
-  held. Until a decision is made (see ADR-93, "Not built, and open"), restore a
-  directory that holds queued writes only by the salvage steps above, with a
-  fresh `--state-dir`.
+  default), a journal position under the lease epoch the lost process held, and
+  the positions of its sticky and designated grants: writes it answered after
+  the copy can be lost, and replicas can differ. Do not copy, snapshot or roll
+  back the directory of a running node. If you have only such a copy, use a
+  fresh `--state-dir`, by the steps above for a directory that is gone (see
+  ADR-93, "Not built, and open").
 - **Never run two copies of one state directory at the same time**, on one host
   or two (a clone started beside the original, a pod scheduled twice, a
   directory copied to a second host and mounted there while the first still
@@ -81,9 +89,9 @@ refused (see above).
   counters, and no mount happens that could notice. If it happened, stop the
   daemon at once and treat the state directory as a restored copy (above); a
   restart is not enough.
-- **Do not edit or delete `mounts/` in the bucket.** A record deleted by hand
-  reads as a first mount of the node, and the incarnation then follows the
-  state directory alone.
+- **Do not edit or delete `mounts/` in the bucket.** A node whose
+  record is gone is refused at its next mount like an older copy, since nothing
+  shows any more which directory ran last.
 - **The bucket's store must enforce conditional writes (`If-Match`).** The mount
   tests this at start (it writes and deletes an object under `mount-probes/`, a prefix of its own, so the mount credentials need write and delete there too) and
   refuses to mount when the store accepts an update over a version that is not
@@ -94,9 +102,9 @@ refused (see above).
   deletes objects under `mount-probes/`; a deployment whose IAM policy is scoped
   to `mounts/` fails every mount closed until `mount-probes/` is allowed too.
 - **Upgrading.** A directory that has never mounted under a binary with the
-  record has no nonce, so before its first such mount a restore of an older copy
-  cannot be recognised as behind. Restore only after the node has mounted once
-  under the new binary.
+  record has no nonce. It mounts if the node has no record yet; a copy of it is
+  refused once the node has mounted under the new binary. Two such copies cannot
+  be told apart before that: mount only the newest.
 
 ## When a node id runs out
 
@@ -107,5 +115,5 @@ moves to the new one) and logs that it did; with unshipped work it keeps
 mounting and logs a warning, so let the node ship (stay mounted until `status`
 shows an empty journal) and restart. At the limit itself a mount that would pass
 it enrolls a new id if it can, and refuses, with a message, if the directory
-still holds unshipped work under the old id: ship it, or use the salvage steps
-above.
+still holds unshipped work under the old id: ship it, or start with a fresh
+directory by the steps above.

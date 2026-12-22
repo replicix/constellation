@@ -2993,7 +2993,9 @@ fn sticky_abandon_holder_restart_config() -> SimConfig {
 /// same node id. Every acknowledged write must be in the final tree, no op may
 /// be answered with another's outcome, no two creates may share an ino, and
 /// no replica may diverge. `b` (`restore-old-state-dir-b`): the copy is older
-/// still, two incarnations behind (node 2 restarts once, at 7 s, after it).
+/// still, two incarnations behind (node 2 restarts once, at 7 s, after it), so
+/// its mount is refused (ADR-93) and node 2 stays down for good; without `b`
+/// the copy mounts unless the node extended its ino range after it.
 fn restore_old_state_dir_config(b: bool) -> SimConfig {
     let mut faults = vec![ScheduledFault {
         at_ms: if b { 3_000 } else { 4_000 },

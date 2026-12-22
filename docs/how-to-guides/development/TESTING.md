@@ -4083,6 +4083,35 @@ it too. With these client layers off the scenario fails with the authority's
 refusal of a lapsed holder's writes (`check_tag*`, late renewals) intact, so
 those checks are not what decides it.
 
+## A directory behind its mount record (ADR-93): mutation rows
+
+The rule of [ADR-93](../../explanation/DECISIONS.md#adr-93-a-mounts-incarnation-and-ino-range-come-from-the-registry-q-incarnation-reuse)
+that only the directory that ran last mounts. The tests are in
+`crates/authority/src/mount.rs`, `crates/authority/src/core/coldcopy_tests.rs`
+(the real cores of a holder and its root around the real admission),
+`crates/store-s3/src/mount.rs` and `crates/meta/src/store/mount.rs`. Each row is
+one mutation, killed (its named test fails); the first three are the rules this
+replaced.
+
+| mutation | killer |
+|---|---|
+| a directory behind its record mounts when it holds no unshipped work | the four `coldcopy_tests`, `a_restored_directory_without_work_is_refused_and_a_current_one_never` |
+| a directory with no nonce and incarnation 0 mounts beside a record | `a_copy_from_before_the_first_mount_is_refused` |
+| the pending nonces are bounded at 1024, the oldest go | `a_write_that_lands_after_a_thousand_failed_ones_is_still_ours`, `the_pending_set_keeps_every_write_in_doubt` |
+| the note is not synced before the PUT | `a_directory_that_died_at_any_step_of_a_write_is_never_refused` (power loss) |
+| a pending nonce is not the directory's own | the same, and `an_interrupted_first_mount_goes_on` |
+| a nonce noted earlier in the same call is not the directory's own | `a_write_noted_earlier_in_the_same_mount_is_not_a_strangers` |
+| a missing record is no refusal | `a_directory_whose_record_was_removed_is_refused` |
+| the directory is judged after the record is written | `a_directory_behind_the_record_is_judged_before_any_write`, the four `coldcopy_tests` |
+
+The sim labels `restore-old-state-dir` and `restore-old-state-dir-b` restart
+node 2 over an older copy of its directory. A copy that is behind is refused
+(`SWEEP-RESTORE node 2: refused`) and node 2 stays down; one taken after the
+node's last mount and extension is not behind and mounts, which is what still
+exercises a restored counter, ino range and epoch. A run that wipes a node's
+directory keeps its id and hands the empty directory the record's nonce (the
+daemon would claim a new id).
+
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 
 The requirement: under CPU starvation, scheduling delays, process pauses,

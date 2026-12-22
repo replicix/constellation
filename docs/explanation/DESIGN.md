@@ -858,7 +858,15 @@ replay and path (P2P, inbox, lease). The incarnation is set at every
 mount, above every incarnation any earlier process of the node id used: the
 registry's mount record (`mounts/<node>.json`, conditional PUT) holds it, so a
 state directory restored from an older copy cannot repeat one
-([ADR-93](DECISIONS.md#adr-93-a-mounts-incarnation-and-ino-range-come-from-the-registry-q-incarnation-reuse)). Executing an op appends `Completed { rid }` in the same
+([ADR-93](DECISIONS.md#adr-93-a-mounts-incarnation-and-ino-range-come-from-the-registry-q-incarnation-reuse)).
+The record is also the admission test of a mount: it carries the nonce of its
+last write, noted and synced in the state directory that made it before the
+write is sent, and a directory that does not hold that nonce is refused before
+it writes, claims or serves anything, with or without unshipped work. A newer
+directory of the node has mounted since, and may hold acknowledged rows that
+are nowhere else; the older one would also resume the node's sticky and
+designated generations and answer other rows at stream positions already used.
+Executing an op appends `Completed { rid }` in the same
 transaction; a definitive refusal appends `Refused { rid, errno }`. Every
 replica folds these into `completed`, and a sequencer answers a rid it
 already executed from there (or from an in-memory map of recent

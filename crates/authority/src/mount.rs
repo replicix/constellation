@@ -8,13 +8,11 @@
 //! - the directory's nonces go to the registry, and the registry's record is
 //!   compared with them before anything is written;
 //! - a directory **behind** the record (a restored copy, or a second process
-//!   of the node id) that holds unshipped work is refused whole: replaying
-//!   that work could run again what the lost process already executed;
-//! - a directory behind the record **without** such work mounts, but never
-//!   resumes the holder epoch its lost process had: the node seals the epoch
-//!   of the lease it still holds, so its claim is a takeover at a fresh
-//!   epoch, and no position `(epoch, jseq)` the lost process shipped or
-//!   acknowledged is minted again for other records.
+//!   of the node id) is refused whole, with or without unshipped work: the
+//!   directory that mounted since may hold rows it answered that are in no log
+//!   and that only it can ship. Mounted, the copy would resume the node's
+//!   delegated generations (a sticky or designated one is honoured from disk)
+//!   and answer other rows at the stream positions those rows have.
 
 use constellation_meta::{Meta, INC_LIMIT, INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 use constellation_store_s3::mount::{
@@ -22,7 +20,6 @@ use constellation_store_s3::mount::{
 };
 use constellation_store_s3::StoreError;
 use object_store::ObjectStore;
-use replicix_objcas::{LeaseMode, LeaseStore};
 use std::sync::Arc;
 
 /// The numbers `meta`'s state directory brings to the registry.
@@ -42,25 +39,6 @@ pub fn mount_params(meta: &Meta, backend: Backend) -> Result<MountParams, StoreE
     })
 }
 
-/// The epoch of the lease `node` still holds (named, unreleased), if any.
-async fn own_lease_epoch(
-    store: &Arc<dyn ObjectStore>,
-    node: u64,
-) -> Result<Option<u64>, StoreError> {
-    let lease = LeaseStore::new(
-        store.clone(),
-        constellation_store_s3::log::PARTITION,
-        LeaseMode::Cas,
-    )
-    .get()
-    .await
-    .map_err(|e| StoreError::Registry(format!("reading the lease: {e}")))?;
-    Ok(lease
-        .map(|(l, _)| l)
-        .filter(|l| l.holder == node && !l.released)
-        .map(|l| l.epoch))
-}
-
 /// Take this mount's incarnation and ino range from the registry and adopt
 /// them into `meta`, before anything is minted. See the module notes.
 ///
@@ -68,9 +46,9 @@ async fn own_lease_epoch(
 /// What `constellation_store_s3::mount::adopt_mount` refuses
 /// ([`StoreError::IncarnationExhausted`], [`StoreError::InoSpaceExhausted`],
 /// [`StoreError::NoConditionalUpdate`]); [`StoreError::RestoredWithWork`]
-/// when the directory is behind the registry and holds unshipped work (nothing
-/// is written); [`StoreError::LocalState`] when the directory cannot record
-/// the grant.
+/// when the directory is behind the registry, whatever it holds (nothing is
+/// written, in the bucket or in the directory); [`StoreError::LocalState`] when
+/// the directory cannot record the grant.
 pub async fn adopt_in_registry(
     store: Arc<dyn ObjectStore>,
     meta: &Meta,
@@ -81,44 +59,12 @@ pub async fn adopt_in_registry(
     let (confirmed, pending) = meta
         .mount_nonces()
         .map_err(|e| StoreError::LocalState(format!("the mount nonces: {e}")))?;
-    // Read before the registry is written, since the seal must precede the
-    // write. A failed read matters only to a directory that is behind (the
-    // closure below): a current one mounts without it.
-    let own_epoch = own_lease_epoch(&store, node).await;
     let restored = || -> Result<(), StoreError> {
         let work = meta
             .unshipped_work()
-            .map_err(|e| StoreError::LocalState(format!("looking for unshipped work: {e}")))?;
-        if let Some(work) = work {
-            return Err(StoreError::RestoredWithWork { node, work });
-        }
-        tracing::error!(
-            node,
-            "this state directory is older than the registry's record of the node: it was \
-             restored from a copy, or another process mounted the node id since; it holds no \
-             unshipped work, so mounting above everything the registry has seen, at a fresh \
-             holder epoch"
-        );
-        let own_epoch = match &own_epoch {
-            Ok(e) => *e,
-            Err(e) => {
-                return Err(StoreError::Registry(format!(
-                    "this directory is behind the registry and the lease that may still name \
-                     the node could not be read to seal it: {e}"
-                )))
-            }
-        };
-        if let Some(epoch) = own_epoch {
-            // The lost process may have shipped and acknowledged positions
-            // of this epoch that this directory never saw: never resume it.
-            meta.backup_seal(epoch)
-                .map_err(|e| StoreError::LocalState(format!("sealing the lost epoch: {e}")))?;
-        }
-        // The nonces of the copy's era are held by every other copy of it
-        // too: the record is written with a new one.
-        meta.forget_mount_nonces()
-            .map_err(|e| StoreError::LocalState(format!("forgetting the old nonces: {e}")))?;
-        Ok(())
+            .map_err(|e| StoreError::LocalState(format!("looking for unshipped work: {e}")))?
+            .unwrap_or_else(|| "no unshipped work".into());
+        Err(StoreError::RestoredWithWork { node, work })
     };
     let holds = |nonce: &str| -> Result<(), StoreError> {
         meta.note_mount_holds(nonce)
@@ -152,7 +98,7 @@ mod tests {
     use super::*;
     use constellation_meta::MetaStore;
     use object_store::memory::InMemory;
-    use replicix_objcas::Lease;
+    use replicix_objcas::{Lease, LeaseMode, LeaseStore};
 
     const ROOT: u64 = constellation_fs_core::types::ROOT_INO;
 
@@ -220,24 +166,295 @@ mod tests {
         );
     }
 
-    /// M1: the same directory with nothing unshipped mounts, above everything,
-    /// and says it was behind. A directory that wrote the record last is
-    /// never refused, work or not (an ordinary restart).
+    /// The registry's record of node 1.
+    async fn record(store: &Arc<dyn ObjectStore>) -> constellation_store_s3::mount::MountRecord {
+        replicix_objcas::control::get_json(store.as_ref(), &record_key())
+            .await
+            .unwrap()
+            .expect("a record")
+            .0
+    }
+
+    fn record_key() -> object_store::path::Path {
+        object_store::path::Path::from("mounts/0000000000000001.json")
+    }
+
+    /// Put `rec` as node 1's record, whatever is there.
+    async fn put_record(
+        store: &Arc<dyn ObjectStore>,
+        rec: &constellation_store_s3::mount::MountRecord,
+    ) {
+        let body = serde_json::to_vec(rec).unwrap();
+        object_store::ObjectStoreExt::put(store.as_ref(), &record_key(), body.into())
+            .await
+            .unwrap();
+    }
+
+    fn refused(r: &Result<MountGrant, StoreError>) -> bool {
+        matches!(r, Err(StoreError::RestoredWithWork { node: 1, .. }))
+    }
+
+    /// The same directory with nothing unshipped is refused too, and the
+    /// refusal says what to do. A directory that wrote the record last is
+    /// never refused, work or not (an ordinary restart), before the copy's
+    /// attempt and after it. Red before: the copy mounted, and the original
+    /// was refused from then on.
     #[tokio::test]
-    async fn a_restored_directory_without_work_mounts_and_a_current_one_is_never_refused() {
+    async fn a_restored_directory_without_work_is_refused_and_a_current_one_never() {
         let store = store();
         let live = meta(1);
         mount(&store, &live).await.unwrap();
         let copy = live.fork_for_tests().unwrap();
+        assert_eq!(copy.unshipped_work().unwrap(), None, "premise: no work");
         // An ordinary restart with queued work: the record is its own.
         live.create(ROOT, "queued", 0o644, 0, 0).unwrap();
         let g = mount(&store, &live).await.unwrap();
         assert!(!g.state_behind);
         assert!(live.unshipped_work().unwrap().is_some(), "premise: work");
-        // The copy holds nothing unshipped: it mounts, above everything.
-        let g = mount(&store, &copy).await.unwrap();
-        assert!(g.state_behind);
+        let before = record(&store).await;
+        let err = mount(&store, &copy).await;
+        assert!(refused(&err), "{err:?}");
+        let text = err.unwrap_err().to_string();
+        for part in [
+            "no unshipped work",
+            "newer",
+            "--state-dir",
+            "leave <target> --node-id 1",
+            "repair abandon <target> --node 1 --force",
+        ] {
+            assert!(text.contains(part), "`{part}` is not in: {text}");
+        }
+        assert_eq!(record(&store).await, before, "the registry is untouched");
+        let g = mount(&store, &live).await.unwrap();
+        assert!(!g.state_behind, "the original is still the node");
         assert_eq!(g.incarnation, 3);
+    }
+
+    /// A directory that holds a node id and no nonce, beside a record of that
+    /// id: a copy taken before the node's first mount. Every write of the
+    /// record is noted, synced, in the directory that makes it, so whoever
+    /// wrote this one is another directory. Red before: a directory with no
+    /// nonce and no incarnation passed as new.
+    #[tokio::test]
+    async fn a_copy_from_before_the_first_mount_is_refused() {
+        let store = store();
+        let live = meta(1);
+        let copy = live.fork_for_tests().unwrap();
+        mount(&store, &live).await.unwrap();
+        assert_eq!(copy.mount_nonces().unwrap(), (None, vec![]), "premise");
+        let err = mount(&store, &copy).await;
+        assert!(refused(&err), "{err:?}");
+        assert!(!mount(&store, &live).await.unwrap().state_behind);
+    }
+
+    /// The legitimate first mounts: an id claimed and never mounted has no
+    /// record; a first mount whose write landed unseen, or never landed, left
+    /// its nonce in the directory.
+    #[tokio::test]
+    async fn an_interrupted_first_mount_goes_on() {
+        use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
+        for fault in [Fault::AppliedThenTimeout, Fault::Status(503)] {
+            let faulty = FaultyStore::new();
+            let store: Arc<dyn ObjectStore> = faulty.clone();
+            let m = meta(1);
+            faulty.script(OpKind::Put, "mounts/0", Calls::Every, fault);
+            fail_reads_after_the_first(&faulty);
+            assert!(mount(&store, &m).await.is_err(), "premise, {fault:?}");
+            faulty.clear();
+            let g = mount(&store, &m).await.unwrap();
+            assert!(!g.state_behind, "{fault:?}");
+        }
+    }
+
+    /// A write whose reply never came stays this directory's however many
+    /// attempts fail after it: the version it names is still the record's, so
+    /// it can land after all of them. Red before: the 1025th attempt dropped
+    /// its nonce, and the true directory was refused.
+    #[tokio::test]
+    async fn a_write_that_lands_after_a_thousand_failed_ones_is_still_ours() {
+        use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let m = meta(1);
+        mount(&store, &m).await.unwrap();
+        faulty.script(OpKind::Put, "mounts/0", Calls::Every, Fault::Timeout);
+        assert!(mount(&store, &m).await.is_err(), "premise: in doubt");
+        let first = m.mount_nonces().unwrap().1[0].clone();
+        for _ in 0..1100 {
+            assert!(mount(&store, &m).await.is_err());
+        }
+        faulty.clear();
+        let mut late = record(&store).await;
+        late.incarnation += 1;
+        late.ino_hwm += INO_RESERVE;
+        late.nonce = first;
+        put_record(&store, &late).await;
+        let g = mount(&store, &m).await.expect("the write is its own");
+        assert!(!g.state_behind);
+        assert_eq!(g.incarnation, late.incarnation + 1);
+        assert_eq!(m.mount_nonces().unwrap(), (Some(g.nonce), vec![]));
+    }
+
+    /// The refusal comes before the limits of the node id: a copy whose node
+    /// ran out of incarnations is not re-enrolled (which would retire the id
+    /// the original's rows are under).
+    #[tokio::test]
+    async fn a_copy_behind_a_record_at_its_limit_is_refused_not_re_enrolled() {
+        let store = store();
+        let live = meta(1);
+        mount(&store, &live).await.unwrap();
+        let copy = live.fork_for_tests().unwrap();
+        mount(&store, &live).await.unwrap();
+        let mut at_limit = record(&store).await;
+        at_limit.incarnation = INC_LIMIT;
+        put_record(&store, &at_limit).await;
+        let err = mount(&store, &copy).await;
+        assert!(refused(&err), "{err:?}");
+        let err = mount(&store, &live).await;
+        assert!(
+            matches!(err, Err(StoreError::IncarnationExhausted { node: 1 })),
+            "the original is judged by the limit: {err:?}"
+        );
+    }
+
+    /// A record that is gone proves nothing about which directory ran last:
+    /// refused, and nothing is written. (Only an edit of the bucket does it.)
+    #[tokio::test]
+    async fn a_directory_whose_record_was_removed_is_refused() {
+        let store = store();
+        let m = meta(1);
+        mount(&store, &m).await.unwrap();
+        object_store::ObjectStoreExt::delete(store.as_ref(), &record_key())
+            .await
+            .unwrap();
+        let err = mount(&store, &m).await;
+        assert!(refused(&err), "{err:?}");
+        assert!(
+            matches!(
+                object_store::ObjectStoreExt::head(store.as_ref(), &record_key()).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "nothing was written"
+        );
+    }
+
+    /// The registry half of a range extension and its local half, as a
+    /// running mount's extender does them.
+    async fn extend(
+        store: &Arc<dyn ObjectStore>,
+        m: &Meta,
+        incarnation: u32,
+    ) -> Result<(), StoreError> {
+        let local = |e: constellation_meta::MetaError| StoreError::LocalState(e.to_string());
+        let hi = m.ino_reserved_hi().unwrap().unwrap();
+        let (hi, nonce) = constellation_store_s3::mount::extend_ino_reserve(
+            store.clone(),
+            1,
+            Backend::Conditional,
+            incarnation,
+            hi,
+            hi + 1,
+            INO_RESERVE,
+            1u64 << INO_PREFIX_SHIFT,
+            &RecordNotes {
+                holds: &|n: &str| m.note_mount_holds(n).map_err(local),
+                will_write: &|n: &str| m.note_mount_write(n).map_err(local),
+            },
+        )
+        .await?;
+        m.extend_ino_reserve(hi, &nonce).map_err(local)
+    }
+
+    /// The directory that ran last is never refused: the process dies, or the
+    /// machine loses power (every commit not synced is gone), at each step of
+    /// a mount and of a range extension, with and without queued work, twice
+    /// in a row. The steps: the nonce noted and the PUT never landed; the PUT
+    /// landed and its reply (and the read-back) lost, so nothing was adopted;
+    /// the reply lost but read back; the step complete. (A death between the
+    /// adoption's commit and its sync leaves what one before the commit, or
+    /// one after the sync, leaves.) Red without the sync of the note before
+    /// the PUT.
+    #[tokio::test]
+    async fn a_directory_that_died_at_any_step_of_a_write_is_never_refused() {
+        use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Step {
+            NotLanded,
+            LandedUnseen,
+            LandedReadBack,
+            Complete,
+        }
+        let mut cells = 0;
+        for step in [
+            Step::NotLanded,
+            Step::LandedUnseen,
+            Step::LandedReadBack,
+            Step::Complete,
+        ] {
+            for (extension, power, work) in (0..8).map(|b| (b & 1 != 0, b & 2 != 0, b & 4 != 0)) {
+                let cell = format!("{step:?} extension {extension} power {power} work {work}");
+                let faulty = FaultyStore::new();
+                let store: Arc<dyn ObjectStore> = faulty.clone();
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("meta.db");
+                let mut m = Meta::open(&path).unwrap();
+                m.set_node_prefix(1).unwrap();
+                m.arm_power_loss_for_tests().unwrap();
+                let mut g = mount(&store, &m).await.unwrap();
+                if work {
+                    m.create(ROOT, "queued", 0o644, 0, 0).unwrap();
+                    m.sync().unwrap();
+                }
+                for round in 0..2 {
+                    let before = record(&store).await;
+                    match step {
+                        Step::NotLanded => {
+                            faulty.script(OpKind::Put, "mounts/0", Calls::Every, Fault::Status(503))
+                        }
+                        Step::LandedUnseen | Step::LandedReadBack => faulty.script(
+                            OpKind::Put,
+                            "mounts/0",
+                            Calls::Nth(1),
+                            Fault::AppliedThenTimeout,
+                        ),
+                        Step::Complete => {}
+                    }
+                    if step == Step::LandedUnseen {
+                        fail_reads_after_the_first(&faulty);
+                    }
+                    let done = if extension {
+                        extend(&store, &m, g.incarnation).await
+                    } else {
+                        mount(&store, &m).await.map(|_| ())
+                    };
+                    faulty.clear();
+                    assert_eq!(
+                        done.is_ok(),
+                        matches!(step, Step::LandedReadBack | Step::Complete),
+                        "premise, {cell}: {done:?}"
+                    );
+                    assert_eq!(
+                        record(&store).await != before,
+                        step != Step::NotLanded,
+                        "premise, {cell}: whether the write landed"
+                    );
+                    if power {
+                        m.drop_losing_unsynced_for_tests();
+                    } else {
+                        drop(m);
+                    }
+                    m = Meta::open(&path).unwrap();
+                    m.arm_power_loss_for_tests().unwrap();
+                    assert_eq!(m.unshipped_work().unwrap().is_some(), work, "{cell}");
+                    g = mount(&store, &m)
+                        .await
+                        .unwrap_or_else(|e| panic!("{cell}, round {round}: {e}"));
+                    assert!(!g.state_behind, "{cell}, round {round}");
+                    cells += 1;
+                }
+            }
+        }
+        assert_eq!(cells, 64);
     }
 
     /// M1: a mount that died between the registry's write and its own local
@@ -328,13 +545,11 @@ mod tests {
         assert_eq!(m.local_incarnation().unwrap(), g.incarnation);
     }
 
-    /// MUST (a long brownout, more attempts than the pending set keeps): one
-    /// write lands behind a lost reply and an unreadable record, then the PUT
-    /// is refused for more than 1024 attempts. The first attempt that reads
-    /// the record sees the landed write and confirms it, so no eviction can
-    /// lose it: the store recovers and the current directory, with its queued
-    /// work, is not refused. Red when a read does not confirm a pending nonce
-    /// the record holds: the landed nonce was evicted by the 1025th.
+    /// MUST (a long brownout): one write lands behind a lost reply and an
+    /// unreadable record, then the PUT is refused for more than 1024
+    /// attempts. The store recovers and the current directory, with its
+    /// queued work, is not refused. (Red when the pending set was bounded and
+    /// a read did not confirm the landed nonce.)
     #[tokio::test]
     async fn a_long_brownout_after_a_landed_write_never_refuses_the_current_directory() {
         use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
@@ -405,15 +620,13 @@ mod tests {
         );
     }
 
-    /// M2: a restored directory never resumes the holder epoch its lost
-    /// process held: the epoch of the lease still naming the node is sealed,
-    /// so the claim is a takeover at a fresh one. A current directory seals
-    /// nothing (an ordinary restart re-adopts its lease), and a lease of
-    /// another node is none of its business. Red before: nothing was sealed.
+    /// A refused copy leaves the lease that names its node alone, and seals
+    /// nothing in itself: the original goes on under its epoch.
     #[tokio::test]
-    async fn a_restored_holder_seals_the_epoch_it_never_saw_the_end_of() {
+    async fn a_refused_copy_of_the_holder_touches_no_lease_and_seals_nothing() {
         let store = store();
-        replicix_objcas::LeaseStore::new(store.clone(), "p0", LeaseMode::Cas)
+        let leases = LeaseStore::new(store.clone(), "p0", LeaseMode::Cas);
+        leases
             .try_create(&Lease::granted("p0", 1, 7, 60_000))
             .await
             .unwrap();
@@ -421,27 +634,11 @@ mod tests {
         mount(&store, &live).await.unwrap();
         let copy = live.fork_for_tests().unwrap();
         mount(&store, &live).await.unwrap();
-        assert_eq!(
-            live.backup_sealed_epoch().unwrap(),
-            0,
-            "a restart seals nothing"
-        );
-        mount(&store, &copy).await.unwrap();
-        assert_eq!(copy.backup_sealed_epoch().unwrap(), 7);
-    }
-
-    #[tokio::test]
-    async fn a_restored_node_that_holds_no_lease_seals_nothing() {
-        let store = store();
-        replicix_objcas::LeaseStore::new(store.clone(), "p0", LeaseMode::Cas)
-            .try_create(&Lease::granted("p0", 2, 9, 60_000))
-            .await
-            .unwrap();
-        let live = meta(1);
-        mount(&store, &live).await.unwrap();
-        let copy = live.fork_for_tests().unwrap();
-        mount(&store, &live).await.unwrap();
-        mount(&store, &copy).await.unwrap();
+        let before = leases.get().await.unwrap().unwrap().0;
+        let err = mount(&store, &copy).await;
+        assert!(refused(&err), "{err:?}");
+        assert_eq!(leases.get().await.unwrap().unwrap().0, before);
         assert_eq!(copy.backup_sealed_epoch().unwrap(), 0);
+        assert_eq!(live.backup_sealed_epoch().unwrap(), 0);
     }
 }

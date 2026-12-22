@@ -10493,7 +10493,9 @@ See: `crates/vfs/src/events.rs` (`FrontendEvents::launder`),
 
 **Status**: decided by the maintainer in December 2026. Option A (a registry
 mount record) with W (the width fixes); the replay fence R of the same
-spec was not built (see "Not built"). Amends the incarnation rule of plan 30
+spec was not built (see "Not built"). Changed in December 2026: a directory
+behind its record is refused whatever it holds (it was admitted when it held no
+unshipped work). Amends the incarnation rule of plan 30
 §M2 and the incarnation sentence of ADR-88.
 
 **Context**: the incarnation (the second field of every `Rid`, and the seed
@@ -10563,42 +10565,63 @@ repeated its inos:
   since. The directory's own crash between the PUT and its local write
   leaves the record's nonce as *pending*, so it is not taken for a restore.
   Every write has a nonce of its own and the unconfirmed ones are a set
-  (oldest first, bounded at 1024, then the oldest go, which can only make the
-  directory's own record look foreign and refuse a mount): a write that landed
+  (oldest first, without a bound: any of them may still land, and one dropped
+  before that would make the directory's own record look foreign and refuse
+  the true directory for good): a write that landed
   behind a lost reply is never forgotten by the next attempt (an S3 brownout
   over three mounts would otherwise refuse a current directory), and a nonce
   still names one write, so a backup taken while some are pending does not own
   the record a later mount writes (reusing the pending nonce had blinded
   that). A confirmation drops the confirmed nonce and the older ones; the
   ones noted after it may still be in flight. An extension confirms the nonce
-  the record holds (the extender returns it), not whatever is pending. A
-  restored copy that mounts without work forgets the nonces of its era
-  (`Meta::forget_mount_nonces`) so two copies of one era do not both own the
-  next record. A directory with no nonce and
-  no incarnation (new or wiped) is not behind.
+  the record holds (the extender returns it), not whatever is pending.
+- **The nonce is the admission test, for a directory without one too.** A
+  record that exists was written by the directory that holds its nonce, since
+  the note is synced there before the PUT. So a directory that holds a node id
+  and no nonce beside a record of that id is a copy from before the node's
+  first mount, and is refused. The legitimate first mounts are told apart by
+  the record, not by the directory: an id that was claimed and never mounted
+  (an interrupted registration, a re-enrollment, which claims a new id) has no
+  record, and a first mount whose write is in doubt left its nonce in the
+  directory. An empty directory claims a new id. A record that is gone while
+  the directory remembers one is refused as well.
 - **Upgrade note.** The binary that preceded the nonce (never deployed) wrote
   records without local nonces; no backward compatibility is kept for it. The
   conditional-update probe uses the bucket prefix `mount-probes/`: a deployment
   whose IAM policy is scoped to `mounts/` fails every mount closed until that
   prefix is allowed too.
-- **A directory behind the record that holds unshipped work is refused**
-  (`StoreError::RestoredWithWork`, before anything is written): unshipped
-  journal rows, queued replays, speculative effects or pending uploads
-  (`Meta::unshipped_work`), because the lost process may have executed them
-  (H7). The operator's way out is the salvage procedure in the how-to (a fresh
-  state directory). The alternative, quarantining those rows into conflict
-  copies, was not built: a journal row names inos, parents and before-images
-  of the lost tree, and turning it into a conflict copy needs a new record
-  kind and its own oracle; refusing is the same safety at no new mechanism.
-- **A directory behind the record without such work mounts, at a fresh holder
-  epoch**: the node seals the epoch of the lease that still names it
-  (`Meta::backup_seal`, before the registry is written), so its claim is a
-  takeover at the next epoch (the path a sealed own epoch already takes) and no
-  position `(epoch, jseq)` the lost process shipped or handed to a backup is
-  minted again for other records. This holds for a **detected** restore only:
-  an ordinary restart still re-adopts its own lease at its epoch (plan 37 §8's
-  successor on the same state dir depends on it), see "Not built, and open".
-- The mount logs, at error level, when it mounts a directory that is behind.
+- **A directory behind the record is refused, whatever it holds**
+  (`StoreError::RestoredWithWork`, before anything is written, a claim made or
+  a generation installed). With unshipped work (unshipped journal rows, queued
+  replays, speculative effects or pending uploads, `Meta::unshipped_work`), the
+  lost process may have executed it (H7). Without any, the directory is still
+  not the one that ran last, and two things go wrong if it mounts:
+  - It resumes the node's own delegated generations from disk. A sticky or
+    designated one is honoured whatever the root says, and the counter its
+    stream positions `(generation, index)` come from is the directory's own:
+    applying the log does not raise it. So the copy answers rows at positions
+    the original used. The root takes the first row it sees at a position and
+    acknowledges the other as appended: an acknowledged write is lost without
+    an error, and the replicas differ.
+  - Its mount moves the record on, so the original, which may hold rows it
+    acknowledged and nobody else has, is refused from then on.
+
+  This holds for a copy taken while the node was down, with everything shipped.
+  The operator mounts the newest directory, or, if that is gone for good, a
+  fresh one; the how-to has the steps, with what an abandon of the old id's
+  sticky grants gives up. The alternative for unshipped rows, quarantining them
+  into conflict copies, was not built: a journal row names inos, parents and
+  before-images of the lost tree, and turning it into a conflict copy needs a
+  new record kind and its own oracle; refusing is the same safety at no new
+  mechanism.
+- **Who meets the refusal.** Any volume, disk image or backup of a node that is
+  put back after the node mounted again: the daemon exits with the message. A
+  restart, a crash, a power loss and a container restart on the same volume do
+  not: the directory holds the record's nonce at every step. The CSI driver
+  keeps a node-owned engine's directory on the host, and an `emptyDir` engine
+  that lost its directory enrolls under a new id. Before, such a copy without
+  work mounted at a fresh holder epoch (its lease epoch sealed), which guarded
+  the holder's positions but not the generations'.
 - **The record needs a store that enforces `If-Match`.** A backend that returns
   `NotImplemented` for a conditional update fails the mount, except the
   engine's local file backend (`Backend::LocalFile`, explicit), which records
@@ -10643,10 +10666,10 @@ repeated its inos:
 
 **Rejected**:
 
-- *Refuse every mount whose directory is behind the registry* (option B whole):
-  the same safety, a manual step after every restore, and a salvage path for the
-  old journal. Taken only for a directory that holds unshipped work; one without
-  mounts above everything the registry saw.
+- *Admit a directory that is behind when it holds no unshipped work*, at a
+  fresh holder epoch: decided first, and withdrawn (see above). Dropping its
+  sticky generations at the mount would not repair it: the copy may not know a
+  grant made after it was taken, and the original would still be refused.
 - *A wide random mount nonce in every id* (option C): about 3,000 lines for
   no more coverage; it leaves inos and the journal untouched.
 - *Recover from detected rollback only*: a copy taken after the lost process
@@ -10670,8 +10693,9 @@ repeated its inos:
   mount or range extension of the lost process followed the copy, so the record
   shows nothing newer. The new mount is still granted a fresh incarnation and
   range (H1-H6 closed), but H7 (a queued replay the lost process executed after
-  the copy and whose `completed` row was pruned) and the holder-epoch position
-  reuse (the restart re-adopts its own lease epoch) are not covered for it. The
+  the copy and whose `completed` row was pruned), the holder-epoch position
+  reuse (the restart re-adopts its own lease epoch) and the stream positions of
+  the node's own generations are not covered for it. The
   safe options, with their costs, are written up in the plan's triage
   (mount-time log witness: the log's own-node segments past the copy's journal;
   a node-identity lease; a fresh holder epoch at every mount; restore only by
@@ -10685,8 +10709,9 @@ repeated its inos:
   that needs the same mechanism. Until then: never run two copies of a state
   directory, and do not resume a node from a memory snapshot (see the
   operator note on restoring a state directory).
-- A mount record deleted by hand is read as a first mount: the incarnation
-  then follows the directory alone. The registry is the authority; the bucket
+- A mount record deleted by hand refuses the node's directory at the next
+  mount (nothing shows any more which directory ran last), and one restored by
+  hand to an older version does too. The registry is the authority; the bucket
   must not be edited.
 
 **Consequences**: a mount reads and writes one more S3 object (a GET and a
@@ -10694,9 +10719,11 @@ conditional PUT, one round trip each; a mount already needs S3 for the
 registry). Ino locality restarts per mount: each directory's first child after
 a mount draws a fresh block, bounded as before. One node id spends about 2^20
 inos of its 2^40 space per mount, so about a million mounts and extensions
-before it re-enrolls. A node that wipes its state directory and re-mounts
-under the same id (the sim does; the daemon claims a new id) now gets a
-higher incarnation than before, not 1.
+before it re-enrolls. A node that wipes its state directory gets a new id
+from the daemon; the sim keeps the id and hands the empty directory the
+record's nonce, so it gets a higher incarnation than before, not 1. A restored
+directory that is behind is refused, so a restore costs a fresh directory and
+a new node id unless it is the newest copy.
 
 **Verification**: `crates/store-s3/src/mount.rs` (T1: restored directory,
 lost reply, concurrent adopters, limits, extension), `crates/meta/src/store/mount.rs`
@@ -10705,7 +10732,11 @@ premise), `crates/engine/src/mount_adopt.rs` and `forward.rs` (T6: re-enrol at
 the limit, system-rid counter), the sim labels `restore-old-state-dir` and
 `restore-old-state-dir-b` (node 2 restarts over an older copy of its state
 directory; the existing `inode_numbers_unique` oracle and the acknowledged-write
-oracles judge it). Mutation rows in TESTING.md.
+oracles judge it; a copy that is behind takes the refusal and node 2 stays
+down), `crates/authority/src/mount.rs` (the refusal; the true directory over a
+crash and a power loss at every step) and
+`crates/authority/src/core/coldcopy_tests.rs` (a cold copy against the node's
+own generation, with the real cores). Mutation rows in TESTING.md.
 
 See: `crates/store-s3/src/mount.rs`, `crates/meta/src/store/mount.rs`,
 `crates/engine/src/mount_adopt.rs`, `crates/engine/src/forward.rs`

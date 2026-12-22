@@ -26,12 +26,9 @@ pub type InoExtender = std::sync::Arc<
     dyn Fn(u64, u64, NoteWrite<'_>) -> Result<(u64, String), MetaError> + Send + Sync,
 >;
 
-/// How many unconfirmed nonces a directory keeps (see
-/// [`Meta::note_mount_write`]).
-#[cfg(not(test))]
-const MAX_PENDING_NONCES: usize = 1024;
-#[cfg(test)]
-const MAX_PENDING_NONCES: usize = 16;
+/// A directory with this many unconfirmed nonces, and at each multiple of it,
+/// logs a warning (see [`Meta::note_mount_write`]).
+const MANY_PENDING_NONCES: usize = 1024;
 
 /// How many confirmed nonces a directory remembers (see `KV_MOUNT_RECENT`).
 const MAX_RECENT_NONCES: usize = 64;
@@ -86,21 +83,30 @@ impl Meta {
     /// while some are pending does not own the record a later mount writes.
     /// A write that landed is confirmed by the next read that sees it
     /// ([`Self::note_mount_holds`]), before another nonce is noted, so the
-    /// set holds only writes never seen to land. It is bounded
-    /// ([`MAX_PENDING_NONCES`]): past it the oldest go, which could only turn
-    /// the directory's own record into a refusal.
+    /// set holds only writes never seen to land. It has no bound: any of them
+    /// may still land (the version it names is the record's until another
+    /// write lands), and a nonce dropped before that would have the next
+    /// mount take this directory's own record for a stranger's and refuse the
+    /// one directory that must mount. Only a later write's confirmation drops
+    /// the older ones, which cannot land any more. A directory gathers many
+    /// only when the record's write fails attempt after attempt while the
+    /// store otherwise answers, at some 37 bytes each.
     pub fn note_mount_write(&self, nonce: &str) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         let mut pending = pending_nonces(kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?);
         if !pending.iter().any(|n| n == nonce) {
             pending.push(nonce.to_owned());
         }
-        if pending.len() > MAX_PENDING_NONCES {
-            pending.drain(..pending.len() - MAX_PENDING_NONCES);
+        if pending.len().is_multiple_of(MANY_PENDING_NONCES) {
+            tracing::warn!(
+                unconfirmed = pending.len(),
+                "the writes of this node's mount record keep failing; each one is remembered \
+                 until a later one is confirmed"
+            );
         }
         kv_set_tx(&mut tx, &self.local, KV_MOUNT_PENDING, &pending.join(","));
         tx.commit()?;
-        self.db.persist(fjall::PersistMode::SyncAll)?;
+        self.sync()?;
         Ok(())
     }
 
@@ -111,7 +117,7 @@ impl Meta {
         let mut tx = self.db.write_tx();
         if self.confirm_nonce_tx(&mut tx, nonce)? {
             tx.commit()?;
-            self.db.persist(fjall::PersistMode::SyncAll)?;
+            self.sync()?;
         }
         Ok(())
     }
@@ -145,20 +151,6 @@ impl Meta {
             kv_set_tx(tx, &self.local, KV_MOUNT_PENDING, &rest);
         }
         Ok(true)
-    }
-
-    /// Forget every nonce: this directory is a restored copy that a mount
-    /// just judged (no work to lose), and the nonces it holds are those of
-    /// an older era that another copy of it also holds. The mount writes the
-    /// record with a fresh one.
-    pub fn forget_mount_nonces(&self) -> Result<(), MetaError> {
-        let mut tx = self.db.write_tx();
-        tx.remove(&self.local, KV_MOUNT_NONCE.as_bytes().to_vec());
-        tx.remove(&self.local, KV_MOUNT_RECENT.as_bytes().to_vec());
-        tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
-        tx.commit()?;
-        self.db.persist(fjall::PersistMode::SyncAll)?;
-        Ok(())
     }
 
     /// Adopt the incarnation and ino range the registry granted this mount,
@@ -228,7 +220,7 @@ impl Meta {
         self.confirm_nonce_tx(&mut tx, nonce)?;
         clear_ino_cursors(&mut tx, &self.ino_alloc)?;
         tx.commit()?;
-        self.db.persist(fjall::PersistMode::SyncAll)?;
+        self.sync()?;
         Ok(())
     }
 
@@ -453,7 +445,7 @@ impl Meta {
         );
         clear_ino_cursors(&mut tx, &self.ino_alloc)?;
         tx.commit()?;
-        self.db.persist(fjall::PersistMode::SyncAll)?;
+        self.sync()?;
         Ok(())
     }
 
@@ -468,7 +460,7 @@ impl Meta {
         let mut tx = self.db.write_tx();
         tx.remove(&self.local, KV_RETIRE_AFTER_REENROLL.as_bytes().to_vec());
         tx.commit()?;
-        self.db.persist(fjall::PersistMode::SyncAll)?;
+        self.sync()?;
         Ok(())
     }
 
@@ -824,17 +816,24 @@ mod tests {
         );
     }
 
-    /// The set is bounded: past the bound the oldest go.
+    /// No pending nonce is dropped for want of room: any of the writes may
+    /// still land. A later one's confirmation drops them all.
     #[test]
-    fn the_pending_set_is_bounded() {
+    fn the_pending_set_keeps_every_write_in_doubt() {
         let m = Meta::open_in_memory().unwrap();
         m.set_node_prefix(3).unwrap();
-        for i in 0..MAX_PENDING_NONCES + 5 {
+        let n = MANY_PENDING_NONCES + 5;
+        for i in 0..n {
             m.note_mount_write(&format!("n{i}")).unwrap();
         }
         let (_, pending) = m.mount_nonces().unwrap();
-        assert_eq!(pending.len(), MAX_PENDING_NONCES);
-        assert_eq!(pending[0], "n5");
+        assert_eq!(pending.len(), n);
+        assert_eq!(pending[0], "n0");
+        m.note_mount_holds(&format!("n{}", n - 1)).unwrap();
+        assert_eq!(
+            m.mount_nonces().unwrap(),
+            (Some(format!("n{}", n - 1)), vec![])
+        );
     }
 
     /// An extension confirms the nonce the record holds, never a pending one

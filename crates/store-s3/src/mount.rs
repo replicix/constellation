@@ -23,7 +23,9 @@
 //! **before** the PUT and keeps after it ([`LocalNonces`]). A directory whose
 //! last nonce is not the record's was left behind by a later writer: a restore
 //! (or a second live process), which the caller may refuse
-//! ([`MountHooks::restored`]) before anything is written. A directory that
+//! ([`MountHooks::restored`]) before anything is written. So was one with no
+//! nonce at all beside a record: whoever wrote it noted its nonce elsewhere,
+//! and an id that never mounted has no record. A directory that
 //! died between the PUT and its own write holds the record's nonce as
 //! *pending*, so its own crash is not mistaken for a restore. What no nonce
 //! can show is a copy taken after the record's last write, with the process
@@ -311,6 +313,8 @@ pub async fn adopt_mount(
     if p.backend == Backend::Conditional {
         probe_conditional_update(store.as_ref(), node).await?;
     }
+    // The directory's nonces, with the ones this call notes.
+    let mut known = hooks.known.clone();
     for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
         let current = read_record(store.as_ref(), node).await?;
         if let Some((r, _)) = &current {
@@ -320,15 +324,17 @@ pub async fn adopt_mount(
             Some((r, v)) => (r.incarnation, r.ino_hwm, Some(v.clone())),
             None => (0, 0, None),
         };
-        // A record this directory never saw is a later writer's; a record
-        // that is gone, when the directory remembers one, is a registry
-        // that is not the one it belonged to.
+        // Every write of the record is noted, synced, in the directory that
+        // makes it, before it is sent. So a record with a nonce this
+        // directory does not hold is another directory's write, and that
+        // includes a directory with no nonce at all: a node id that was
+        // claimed and never mounted (an interrupted registration, a
+        // re-enrollment) has no record. A record that is gone, when the
+        // directory remembers one, is a registry that is not the one it
+        // belonged to.
         let state_behind = match &current {
-            // A directory with no nonce at all and no incarnation is a new
-            // or wiped one: it holds nothing a restore could repeat.
-            Some(_) if hooks.known == LocalNonces::default() && p.local_incarnation == 0 => false,
-            Some((r, _)) => !hooks.known.owns(&r.nonce),
-            None => hooks.known.confirmed.is_some(),
+            Some((r, _)) => !known.owns(&r.nonce),
+            None => known.confirmed.is_some(),
         };
         if state_behind {
             (hooks.restored)()?;
@@ -348,6 +354,7 @@ pub async fn adopt_mount(
         // write, and a landed nonce names one write.
         let nonce = uuid::Uuid::new_v4().to_string();
         (hooks.notes.will_write)(&nonce)?;
+        known.pending.push(nonce.clone());
         let next = MountRecord {
             incarnation,
             ino_hwm: ino_hi,
@@ -1097,6 +1104,58 @@ mod tests {
 
     async fn record(store: &Arc<dyn ObjectStore>) -> MountRecord {
         read_record(store.as_ref(), 1).await.unwrap().unwrap().0
+    }
+
+    /// A write of this same call is the directory's own too: one that is in
+    /// the record although its attempt was told it lost is not taken for a
+    /// stranger's. Red without the call's own nonces in the judgement.
+    #[tokio::test]
+    async fn a_write_noted_earlier_in_the_same_mount_is_not_a_strangers() {
+        let store = mem();
+        let dir = Dir::new(None, None).refusing();
+        dir.adopt(&store, 0).await.unwrap();
+        let known = dir.nonces.lock().unwrap().clone();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let at = store.clone();
+        let grant = super::adopt_mount(
+            store.clone(),
+            1,
+            &params(1, 1),
+            &MountHooks {
+                known,
+                restored: &|| {
+                    Err(StoreError::RestoredWithWork {
+                        node: 1,
+                        work: "test".into(),
+                    })
+                },
+                notes: RecordNotes {
+                    holds: &|_| Ok(()),
+                    will_write: &|n| {
+                        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            let landed = MountRecord {
+                                incarnation: 2,
+                                ino_hwm: 2 * RESERVE,
+                                nonce: n.to_string(),
+                                updated_unix: 0,
+                            };
+                            let body = serde_json::to_vec(&landed).unwrap();
+                            futures::executor::block_on(object_store::ObjectStoreExt::put(
+                                at.as_ref(),
+                                &mount_key(1),
+                                body.into(),
+                            ))
+                            .unwrap();
+                        }
+                        Ok(())
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!grant.state_behind);
+        assert_eq!(grant.incarnation, 3);
     }
 
     /// M1: a copy of a directory taken after one mount, put back after the

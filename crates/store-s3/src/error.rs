@@ -64,15 +64,20 @@ pub enum StoreError {
     NoConditionalUpdate { node: u64 },
 
     /// `node`'s state directory is older than the registry's record of it
-    /// (restored from a copy, or another process mounted the node id since)
-    /// and holds work a mount would run again or strand: refused before
-    /// anything is written, with the salvage path in the how-to.
+    /// (restored from a copy, or another process mounted the node id since):
+    /// refused before anything is written, whatever it holds (`work`), with
+    /// the way out in the how-to.
     #[error(
-        "node {node}'s state directory is older than the registry's record of the node (a \
-         restored copy, or another process mounted it) and holds {work}; refusing to mount it, \
-         because replaying that work could repeat writes the lost process already executed. \
-         Save the directory aside and mount with a fresh --state-dir (see the how-to guide on \
-         restoring a state directory, section Salvage)"
+        "node {node}'s state directory is older than the registry's record of the node: a newer \
+         copy of this directory has mounted since (or the bucket's record was removed or \
+         replaced). This directory holds {work}. Refusing to mount it; the bucket was not changed. The \
+         newer directory may hold acknowledged writes that are nowhere else: mount node {node} \
+         with that one. If it is gone for good, keep this directory aside, mount with a fresh \
+         --state-dir (it gets a new node id), and retire the old id from there: `constellation \
+         leave <target> --node-id {node}`. If that says node {node} holds a sticky grant, first \
+         run `constellation repair abandon <target> --node {node} --force` on the node that holds \
+         the lease: it gives up every write node {node} acknowledged to its own clients that never \
+         reached the lease holder. See the how-to guide on restoring a state directory"
     )]
     RestoredWithWork { node: u64, work: String },
 

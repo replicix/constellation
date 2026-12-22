@@ -869,6 +869,19 @@ impl NodeHandle {
             None => {
                 let m = Meta::open_in_memory().expect("meta");
                 m.set_node_prefix(id).expect("prefix");
+                // The daemon claims a new node id for an empty directory; a
+                // run keeps the id over a wipe. The mount refuses a directory
+                // that does not hold the record's nonce (ADR-93), so the
+                // wiped one is told it: here it does go on as the node.
+                let key = object_store::path::Path::from(format!("mounts/{id:016x}.json"));
+                let raw = env.bucket.raw();
+                let record = futures::executor::block_on(replicix_objcas::control::get_json::<
+                    constellation_store_s3::mount::MountRecord,
+                >(raw.as_ref(), &key))
+                .expect("read the mount record");
+                if let Some((record, _)) = record {
+                    m.note_mount_write(&record.nonce).expect("note the nonce");
+                }
                 // Plan 46 M1.2 step 14's negative control.
                 m.set_deleg_append_replay((env.config)(id, 0).deleg_append_replay);
                 let drops = env.recall_drops.clone();

@@ -112400,6 +112400,8 @@ mod ackfix_barrier;
 mod ackfix_mut;
 #[path = "ackfix_req_tests.rs"]
 mod ackfix_req;
+#[path = "coldcopy_tests.rs"]
+mod coldcopy;
 #[path = "lockspan_model_tests.rs"]
 mod lockspan_model;
 #[path = "notholder_tests.rs"]
