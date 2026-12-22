@@ -558,6 +558,10 @@ impl EpochManager {
         if member_reaches_s3 {
             return refuse("this member reaches S3: not a bucket outage");
         }
+        // (An unreadable store is not a member in good standing either.)
+        if self.meta.may_be_retired().unwrap_or(true) {
+            return refuse("this node may be retired: a leave's outcome is unknown");
+        }
         let own = self.slack();
         if proposer_slack > own && !self.quorum_ok(&members) {
             return refuse("not a quorum under this node's slack");
@@ -980,7 +984,8 @@ impl EpochManager {
         if self.is_open() {
             return Ok(self.is_active());
         }
-        if self.faulted() {
+        // (The proposer counts itself as a member.)
+        if self.faulted() || self.meta.may_be_retired()? {
             return Ok(false);
         }
         if self
@@ -1665,6 +1670,14 @@ mod tests {
                 .unwrap(),
             "gated"
         );
+        // A leave whose outcome is unknown: this node may be no member.
+        let (m, meta) = manager(1, 1);
+        meta.kv_set(constellation_meta::LEAVE_UNSETTLED, "1")
+            .unwrap();
+        let propose = || m.handle_propose("2-1".into(), vec![1, 2], vec![], 2, 1);
+        assert!(!accepted(&propose()) && !m.is_open());
+        meta.kv_del(constellation_meta::LEAVE_UNSETTLED).unwrap();
+        assert!(accepted(&propose()));
         // Not advertised yet: refused.
         let (m, _) = manager(1, 1);
         m.set_claim_view(EpochClaimView::default());
@@ -1675,6 +1688,24 @@ mod tests {
             2,
             1
         )));
+    }
+
+    /// A node that may be retired proposes no epoch: it would count itself as
+    /// a member.
+    #[tokio::test]
+    async fn a_node_that_may_be_retired_proposes_no_epoch() {
+        let (m, meta) = manager(1, 0);
+        m.set_roster(vec![1]);
+        m.set_propose_grace(std::time::Duration::ZERO);
+        // S3 has failed for longer than the grace.
+        let grace = *m.propose_grace.lock().unwrap();
+        *m.s3_failure_since.lock().unwrap() = std::time::Instant::now().checked_sub(grace);
+        meta.kv_set(constellation_meta::LEAVE_UNSETTLED, "1")
+            .unwrap();
+        assert!(!m.maybe_propose(BTreeMap::new()).await.unwrap());
+        meta.kv_del(constellation_meta::LEAVE_UNSETTLED).unwrap();
+        assert!(m.maybe_propose(BTreeMap::new()).await.unwrap());
+        assert!(m.is_open());
     }
 
     /// Plan 30 §M10: the members of an epoch whose carrier was retired

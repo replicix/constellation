@@ -1064,7 +1064,9 @@ every grant it holds
   answer the retirement itself, nobody knows whether the node has left:
   `status` says `leave: outcome unknown, waiting for S3`, writes wait (as long
   as for a foreign holder) and then fail with `EIO`, and the node asks until
-  S3 answers. It then has left, or it is a member again and a late arrival of
+  S3 answers. Meanwhile it vouches for no other node's rows: as a backup or an
+  epoch member it answers nothing, and their owner drops it like an
+  unreachable backup. It then has left, or it is a member again and a late arrival of
   the old retirement is refused. A restart in between settles this first, and
   does not mount without S3.
   `--force` skips none of this. A chunk that is lost for good is settled

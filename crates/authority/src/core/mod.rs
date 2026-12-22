@@ -2127,6 +2127,9 @@ pub struct Stats {
     /// ... and persists of the previous-roots set that failed (the set is then
     /// only in memory).
     pub deleg_prev_roots_persist_failed: u64,
+    /// Acknowledgements of other nodes' rows (as a backup, a delegate's
+    /// backup or an epoch member) not given because this node may be retired.
+    pub backup_acks_withheld: u64,
     /// Backup of a delegate: transactions persisted, seals.
     pub deleg_backup_persisted: u64,
     pub deleg_backup_seals: u64,

@@ -15074,6 +15074,89 @@ mod epoch_rules {
         assert_eq!(h.core.answer_need_of(rows[1].0, &position, &h.meta), None);
     }
 
+    /// The holder's backup sent its own retirement and does not know whether
+    /// it landed: no later takeover may ask it for rows, so it answers no
+    /// append, not even with a refusal, and the holder answers no operation
+    /// on it. What was answered at a takeover is all in the backup's tail or
+    /// waits; the silent backup is dropped as an unreachable one.
+    #[test]
+    fn a_backup_that_may_be_retired_counts_for_no_answer() {
+        let mut h = super::deleg_group::root_backed_by_node_2();
+        let mut b = Harness::new(2);
+        let mut answered = Vec::new();
+        // Everything the holder says to the backup reaches it, and back.
+        let mut talk = |h: &mut Harness, b: &mut Harness, out: Vec<Action>| -> usize {
+            let (mut out, mut acks) = (out, 0);
+            for _ in 0..8 {
+                answered.extend(replies(&out).into_iter().filter_map(|(rid, r)| {
+                    matches!(r, ClientReply::Outcome(MutateOutcome::Accepted { .. })).then_some(rid)
+                }));
+                let mut next = Vec::new();
+                for (to, msg) in sends(&out) {
+                    if to != 2 {
+                        continue;
+                    }
+                    let back = b.step(Event::Peer {
+                        from: 1,
+                        msg: msg.clone(),
+                    });
+                    for (to, msg) in sends(&back) {
+                        acks += usize::from(matches!(msg, PeerMsg::BackupAck { .. }));
+                        assert_eq!(to, 1);
+                        next.extend(h.step(Event::Peer {
+                            from: 2,
+                            msg: msg.clone(),
+                        }));
+                    }
+                }
+                out = next;
+            }
+            acks
+        };
+        let submit = |h: &mut Harness, n: u64, name: &str| {
+            let (rid, op) = (h.rid(n), h.create(name));
+            let out = h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            });
+            (rid, out)
+        };
+        let (one, out) = submit(&mut h, 1, "a");
+        assert!(talk(&mut h, &mut b, out) > 0, "a member's acknowledgement");
+        b.meta
+            .kv_set(constellation_meta::LEAVE_UNSETTLED, "1")
+            .unwrap();
+        let (_, out) = submit(&mut h, 2, "b");
+        assert_eq!(talk(&mut h, &mut b, out), 0, "it vouched for a row");
+        assert_eq!(b.core.stats.backup_acks_withheld, 1);
+        // Nor to an append it would refuse.
+        b.core.bk.sealed = 1;
+        let (_, out) = submit(&mut h, 3, "c");
+        assert_eq!(talk(&mut h, &mut b, out), 0, "it refused a row");
+        let start = h.now;
+        while h.now.since(start) < 4 * h.core.cfg.backup_ack_timeout_ms as i64 {
+            h.advance(50);
+            if let Some(id) = h.core.ack.tick_timer {
+                let out = h.step(Event::Timer { id });
+                assert_eq!(talk(&mut h, &mut b, out), 0);
+            }
+        }
+        assert!(h.core.stats.backup_ack_timeouts >= 1, "still counted on");
+        let tail: Vec<Rid> = Replica::backup_tail(&b.meta, 1)
+            .unwrap()
+            .into_iter()
+            .flat_map(|t| t.records)
+            .filter_map(|r| match r {
+                LogRecord::Completed { rid } => Some(rid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answered, vec![one], "answered on a backup that was silent");
+        assert!(answered.iter().all(|rid| tail.contains(rid)), "{tail:?}");
+    }
+
     /// `epoch-member-lost`: the activation carrying this node's lease can
     /// arrive after the lease entered its expiry margin (the claim was
     /// usable when acked). The hold is adopted anyway — before, it was
@@ -74447,6 +74530,37 @@ mod c2g_settle {
         assert_eq!(acked(&out), Some(2), "{out:?}");
     }
 
+    /// A delegate's backup that may be retired answers no append: the delegate
+    /// drops it as an unreachable one.
+    #[test]
+    fn a_delegates_backup_that_may_be_retired_answers_nothing() {
+        for (key, value) in [(constellation_meta::LEAVE_UNSETTLED, "1"), ("left", "1")] {
+            let (mut h, _dir) = gated_root_with_gen_at_4(true);
+            let append = |h: &mut Harness| {
+                let out = h.step(Event::Peer {
+                    from: 4,
+                    msg: PeerMsg::DelegBackupAppend {
+                        req: OpId(40),
+                        gen: 7,
+                        txs: vec![constellation_meta::DelegateTx {
+                            idx: 1,
+                            rid: Some(rid4(1)),
+                            records: vec![LogRecord::Completed { rid: rid4(1) }],
+                            deps: Default::default(),
+                        }],
+                    },
+                });
+                sends(&out)
+                    .iter()
+                    .any(|(_, m)| matches!(m, PeerMsg::DelegBackupAck { .. }))
+            };
+            assert!(append(&mut h), "a member answers");
+            h.meta.kv_set(key, value).unwrap();
+            assert!(!append(&mut h), "{key}: vouched for a row");
+            assert_eq!(h.core.stats.backup_acks_withheld, 1);
+        }
+    }
+
     /// Review of S5: `root_log_floor` held only while this node had the
     /// generation's `GenState`. A deposed root drops it
     /// (`deleg_on_lease_gone`) but keeps its unshipped appends in the
@@ -80738,6 +80852,20 @@ mod hold_ack {
         assert_eq!(sub.core.stats.streamed_installed, 2);
         // The hold forms and sends the batch as committed: held already.
         sub.in_epoch("1-1");
+        // (Not from a node that may be retired.)
+        sub.meta
+            .kv_set(constellation_meta::LEAVE_UNSETTLED, "1")
+            .unwrap();
+        let out = sub.step(Event::Peer {
+            from: 1,
+            msg: batch(true),
+        });
+        let acked = |(_, m): &(NodeId, &PeerMsg)| matches!(m, PeerMsg::StreamAheadAck { .. });
+        assert!(!sends(&out).iter().any(acked), "{out:?}");
+        assert_eq!(sub.core.stats.backup_acks_withheld, 1);
+        sub.meta
+            .kv_del(constellation_meta::LEAVE_UNSETTLED)
+            .unwrap();
         let out = sub.step(Event::Peer {
             from: 1,
             msg: batch(true),

@@ -679,10 +679,8 @@ where
     settle(bound, drain, || Owed::read(&meta, &view)).await
 }
 
-/// Set, on stable storage, before a self-leave's retirement is sent, and
-/// cleared once its outcome is known: while it is set the node may be retired
-/// already, and answers nothing.
-const UNSETTLED: &str = "leave_unsettled";
+/// The note of [`finish_leave`].
+const UNSETTLED: &str = constellation_meta::LEAVE_UNSETTLED;
 
 fn persisting(e: constellation_meta::MetaError) -> LeaveError {
     LeaveError::Other(format!("persisting the leave: {e}"))

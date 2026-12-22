@@ -6540,9 +6540,43 @@ impl Core {
 
     // --------------------------------------------------- the backup side
 
-    /// The holder streams to this node.
+    /// The holder streams to this node. A node that may be retired takes the
+    /// append and says nothing, no refusal either: the holder drops it as an
+    /// unreachable backup. (Asked after the append is in the store, right
+    /// before the answer goes: the note comes before the retirement.)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_backup_append(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        req: OpId,
+        config: (Epoch, NodeId, u64, u64),
+        from_jseq: u64,
+        txs: Vec<BackupTx>,
+        cover: (u64, (u64, i64, i64)),
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let before = out.len();
+        self.take_backup_append(now, from, req, config, from_jseq, txs, cover, replica, out);
+        let is_ack = |a: &Action| {
+            matches!(
+                a,
+                Action::Send {
+                    msg: PeerMsg::BackupAck { .. },
+                    ..
+                }
+            )
+        };
+        if out[before..].iter().any(is_ack) && replica.may_be_retired() {
+            let answered = out.split_off(before);
+            out.extend(answered.into_iter().filter(|a| !is_ack(a)));
+            self.stats.backup_acks_withheld += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_backup_append(
         &mut self,
         now: Now,
         from: NodeId,
@@ -8647,7 +8681,9 @@ impl Core {
             } else {
                 true
             };
-            if promoted {
+            if promoted && replica.may_be_retired() {
+                self.stats.backup_acks_withheld += 1;
+            } else if promoted {
                 out.push(Action::Send {
                     to: from,
                     msg: PeerMsg::StreamAheadAck { epoch, through },

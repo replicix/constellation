@@ -784,6 +784,11 @@ pub trait Replica {
     /// `None`: the flag could not be read (not "not sealed": the caller
     /// takes no append, plan 43 C2e).
     fn deleg_backup_sealed(&self, gen: u64) -> Option<bool>;
+    /// Whether this node may be retired in the registry
+    /// (`Meta::may_be_retired`; a store that can't be read: yes). Nothing it
+    /// says about another node's rows may then be counted, so it says nothing:
+    /// no later takeover asks a retired node for them.
+    fn may_be_retired(&self) -> bool;
     fn deleg_backup_clear(&self, gen: u64);
     /// Plan 46 M1.2 step 7 (c3-spec D6): the previous roots the next root of
     /// `gen` still has to seal (persisted); `None`: unreadable.
@@ -2189,6 +2194,13 @@ impl Replica for Meta {
                 None
             }
         }
+    }
+
+    fn may_be_retired(&self) -> bool {
+        Meta::may_be_retired(self).unwrap_or_else(|error| {
+            tracing::warn!(%error, "reading whether this node was retired failed");
+            true
+        })
     }
 
     fn deleg_backup_sealed(&self, gen: u64) -> Option<bool> {

@@ -7637,6 +7637,12 @@ impl Core {
         if !sealed {
             self.dl.backing.insert(gen, (from, acked));
         }
+        // (No answer, not a refusal: the delegate drops this backup as an
+        // unreachable one.)
+        if replica.may_be_retired() {
+            self.stats.backup_acks_withheld += 1;
+            return;
+        }
         out.push(Action::Send {
             to: from,
             msg: PeerMsg::DelegBackupAck {

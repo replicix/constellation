@@ -15,6 +15,11 @@ use std::path::{Path, PathBuf};
 /// opened.
 const VERSION_MARKER: &str = "version";
 
+/// Set, on stable storage, before a self-leave's retirement is sent, and
+/// cleared once its outcome is known: while it is set the node may be retired
+/// already.
+pub const LEAVE_UNSETTLED: &str = "leave_unsettled";
+
 /// What a store holds that the log does not carry yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Unshipped {
@@ -152,6 +157,13 @@ impl Meta {
             held_for_others,
             awaiting_log,
         })
+    }
+
+    /// Whether this node may be retired in the registry: it has left, or a
+    /// retirement of it was sent and S3 has not told how it ended
+    /// ([`LEAVE_UNSETTLED`]). Such a node vouches for nothing.
+    pub fn may_be_retired(&self) -> Result<bool, MetaError> {
+        Ok(self.left()? || self.kv_get(LEAVE_UNSETTLED)?.is_some())
     }
 
     fn left(&self) -> Result<bool, MetaError> {
