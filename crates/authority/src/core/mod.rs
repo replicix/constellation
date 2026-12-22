@@ -49,6 +49,14 @@
 mod backup;
 mod client;
 pub use client::MAX_LATE_REQS;
+
+/// What a requester is told when a sequencer's execution of its op failed:
+/// the outcome of the journaled refusal, as a dedup of the rid answers it (a
+/// stale manifest base is a `Conflict`). The sequencer's direct answer names
+/// the same variant, with the current manifest where it has one.
+pub fn refused_outcome(error: &constellation_meta::MetaError) -> constellation_meta::MutateOutcome {
+    client::refused_as_outcome(replay::refusal_code(error))
+}
 mod deleg_windows;
 mod delegate;
 mod hold;

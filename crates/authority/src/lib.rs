@@ -45,10 +45,10 @@ pub use action::{
     TimerKind,
 };
 pub use core::{
-    beat_sent_ms, lease_may_carry, resolve_epoch_claims, BeyondGapClass, BeyondGapNote, Config,
-    Core, DelegRenewCert, EchoBound, EpochClaimView, EpochState, HandEvent, InboxView, LockView,
-    ShipState, Stats, StickyEnd, ABANDONED_CODE, DELEG_READ_EPOCH_BASE, MAX_LATE_REQS,
-    MAX_RELAYED_STAMPS,
+    beat_sent_ms, lease_may_carry, refused_outcome, resolve_epoch_claims, BeyondGapClass,
+    BeyondGapNote, Config, Core, DelegRenewCert, EchoBound, EpochClaimView, EpochState, HandEvent,
+    InboxView, LockView, ShipState, Stats, StickyEnd, ABANDONED_CODE, DELEG_READ_EPOCH_BASE,
+    MAX_LATE_REQS, MAX_RELAYED_STAMPS,
 };
 pub use event::{
     AbandonTarget, AheadGrants, Carrier, CasFailure, Control, DoubtFence, Echo, Event,

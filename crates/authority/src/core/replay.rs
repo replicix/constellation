@@ -1794,11 +1794,7 @@ impl Core {
                 // check) was executed later and overwrote what this refusal
                 // kept out (load campaign seed 61: the conflict-copied
                 // commit landed in the file anyway).
-                let code = match error {
-                    constellation_meta::MetaError::Conflict => Code::Stale,
-                    constellation_meta::MetaError::LockLapsed => super::client::LAPSED_CODE,
-                    ref e => e.code(),
-                };
+                let code = refusal_code(&error);
                 // (`NotAdmitted` is no outcome: nothing ran, and it never
                 // answers anyone.)
                 if !matches!(error, constellation_meta::MetaError::NotAdmitted) {
@@ -1814,6 +1810,15 @@ impl Core {
             }
         }
         Ok(())
+    }
+}
+
+/// The code a refused mutation is journaled under: its rid's outcome.
+pub(super) fn refusal_code(error: &constellation_meta::MetaError) -> Code {
+    match error {
+        constellation_meta::MetaError::Conflict => Code::Stale,
+        constellation_meta::MetaError::LockLapsed => super::client::LAPSED_CODE,
+        e => e.code(),
     }
 }
 
