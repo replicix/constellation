@@ -83,7 +83,30 @@ pub async fn run(
     check_gc_journal(&store, &meta, &mut issues).await?;
 
     let tail = gc::GcTail::standalone(logs.clone(), &meta)?;
-    let orphan_report = gc::run(store, chunks, meta, lease_mode, !repair, None, &tail).await?;
+    let orphan_report = match gc::run(store, chunks, meta, lease_mode, !repair, None, &tail).await {
+        Ok(report) => report,
+        // The orphan pass replays the log, so a segment reported above can
+        // stop it. The report must still reach the operator.
+        Err(error)
+            if issues
+                .iter()
+                .any(|i| i.class == "invalid_segment" || i.class == "segment_not_checked") =>
+        {
+            issues.push(FsckIssue {
+                class: "orphan_check_not_run".into(),
+                key: None,
+                detail: format!("not checked: {error:#}"),
+                repaired: false,
+                unrepairable: false,
+            });
+            return Ok(FsckReport {
+                clean: false,
+                repair_requested: repair,
+                issues,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let waiting = orphan_report
         .deletion
         .switched_off
@@ -197,6 +220,32 @@ async fn record_missing(
     Ok(())
 }
 
+/// Attempts at fetching a segment before it is reported as not checked,
+/// on top of the object store client's own retries.
+const FETCH_ATTEMPTS: u32 = 3;
+
+/// The segment's bytes, `None` when it no longer exists. An error says
+/// nothing about the object itself.
+async fn fetch_segment(
+    store: &Arc<dyn ObjectStore>,
+    key: &Path,
+) -> Result<Option<bytes::Bytes>, object_store::Error> {
+    let mut attempt = 1;
+    loop {
+        let body = async { store.get(key).await?.bytes().await };
+        match body.await {
+            Ok(body) => return Ok(Some(body)),
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) if attempt >= FETCH_ATTEMPTS => return Err(error),
+            Err(error) => {
+                tracing::warn!(%key, %error, attempt, "fsck: fetching a log segment failed; retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(200) * attempt).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
 async fn check_metadata_objects(
     store: &Arc<dyn ObjectStore>,
     logs: &LogStore,
@@ -224,20 +273,42 @@ async fn check_metadata_objects(
             continue;
         };
         let part = parts.get(1).cloned().unwrap_or_else(|| "p0".into());
-        if logs.with_partition(&part).get_segment(seq).await.is_err() {
-            let repaired = if repair {
-                quarantine(store, &object.location).await?;
-                true
-            } else {
-                false
-            };
-            issues.push(FsckIssue {
-                class: "invalid_segment".into(),
+        match fetch_segment(store, &object.location).await {
+            // Pruned since the listing.
+            Ok(None) => {}
+            Ok(Some(body)) => {
+                let Err(error) = logs.with_partition(&part).open_segment(seq, &body) else {
+                    continue;
+                };
+                let kept = if repair {
+                    let copy = quarantine_copy(store, &object.location, body).await?;
+                    format!("copied to {copy} and left in place")
+                } else {
+                    "left in place".into()
+                };
+                issues.push(FsckIssue {
+                    class: "invalid_segment".into(),
+                    key: Some(object.location.to_string()),
+                    detail: format!(
+                        "segment is corrupt, its bytes cannot be opened: {error}. It is {kept}: \
+                         fsck has no repair for it and never deletes one. A node already past it, \
+                         or starting from a commit that covers it, does not need it; a node that \
+                         must replay it stops there. Restore the object from a bucket version or \
+                         a backup"
+                    ),
+                    repaired: false,
+                    unrepairable: repair,
+                });
+            }
+            Err(error) => issues.push(FsckIssue {
+                class: "segment_not_checked".into(),
                 key: Some(object.location.to_string()),
-                detail: "segment cannot be authenticated/decompressed".into(),
-                repaired,
+                detail: format!(
+                    "not checked: it could not be fetched in {FETCH_ATTEMPTS} attempts: {error}"
+                ),
+                repaired: false,
                 unrepairable: false,
-            });
+            }),
         }
     }
     Ok(())
@@ -549,12 +620,16 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-async fn quarantine(store: &Arc<dyn ObjectStore>, key: &Path) -> Result<()> {
-    let bytes = store.get(key).await?.bytes().await?;
+/// Keep a copy of a bad object under `quarantine/`. The original is never
+/// deleted: a freed log slot can be filled by a late PUT (ADR-95).
+async fn quarantine_copy(
+    store: &Arc<dyn ObjectStore>,
+    key: &Path,
+    bytes: bytes::Bytes,
+) -> Result<Path> {
     let target = Path::from(format!("quarantine/{}", key.as_ref()));
     store.put(&target, PutPayload::from(bytes)).await?;
-    store.delete(key).await?;
-    Ok(())
+    Ok(target)
 }
 
 async fn check_leases(
@@ -672,7 +747,115 @@ mod tests {
     use super::*;
     use constellation_fs_core::{DEFAULT_CHUNK_SIZE, INLINE_CHUNKS_MAX};
     use constellation_meta::MetaStore;
+    use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
     use object_store::memory::InMemory;
+
+    /// One segment in slot 1 of a log over a scripted store.
+    async fn one_segment() -> (Arc<FaultyStore>, Arc<dyn ObjectStore>, LogStore, Path) {
+        let faulty = FaultyStore::new();
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let logs = LogStore::new(store.clone());
+        logs.put_segment(1, b"records").await.unwrap();
+        let key = constellation_store_s3::layout::log_segment("p0", 1);
+        (faulty, store, logs, key)
+    }
+
+    async fn bytes_of(store: &Arc<dyn ObjectStore>, key: &Path) -> Vec<u8> {
+        store
+            .get(key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    fn quarantined(key: &Path) -> Path {
+        Path::from(format!("quarantine/{}", key.as_ref()))
+    }
+
+    /// A segment that cannot be fetched says nothing about the segment: it
+    /// is retried, reported as not checked, and left alone, uncopied.
+    #[tokio::test]
+    async fn repair_leaves_a_segment_it_cannot_fetch() {
+        let (faulty, store, logs, key) = one_segment().await;
+        let before = bytes_of(&store, &key).await;
+        faulty.script(OpKind::Get, "log/", Calls::Every, Fault::Status(503));
+        let mut issues = Vec::new();
+        check_metadata_objects(&store, &logs, true, &mut issues)
+            .await
+            .unwrap();
+        faulty.clear();
+        assert_eq!(bytes_of(&store, &key).await, before);
+        assert!(store.head(&quarantined(&key)).await.is_err());
+        let [issue] = &issues[..] else {
+            panic!("{issues:?}")
+        };
+        assert_eq!(issue.class, "segment_not_checked");
+        assert!(!issue.repaired);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_fails_once_is_retried() {
+        let (faulty, store, logs, _) = one_segment().await;
+        faulty.script(OpKind::Get, "log/", Calls::First(1), Fault::Status(503));
+        let mut issues = Vec::new();
+        check_metadata_objects(&store, &logs, true, &mut issues)
+            .await
+            .unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    /// A corrupt segment is copied to `quarantine/` and stays in its slot.
+    #[tokio::test]
+    async fn repair_copies_a_corrupt_segment_and_keeps_it() {
+        let (_, store, logs, key) = one_segment().await;
+        store
+            .put(&key, PutPayload::from_static(b"torn"))
+            .await
+            .unwrap();
+        let mut issues = Vec::new();
+        check_metadata_objects(&store, &logs, true, &mut issues)
+            .await
+            .unwrap();
+        assert_eq!(bytes_of(&store, &key).await, b"torn");
+        assert_eq!(bytes_of(&store, &quarantined(&key)).await, b"torn");
+        let [issue] = &issues[..] else {
+            panic!("{issues:?}")
+        };
+        assert_eq!(issue.class, "invalid_segment");
+        assert!(!issue.repaired && issue.unrepairable);
+    }
+
+    /// The orphan pass replays the log, which a corrupt segment stops: the
+    /// report that names it must still come back.
+    #[tokio::test]
+    async fn a_corrupt_segment_does_not_cost_the_report() {
+        let (_, store, logs, key) = one_segment().await;
+        store
+            .put(&key, PutPayload::from_static(b"torn"))
+            .await
+            .unwrap();
+        let chunks = Arc::new(constellation_store_s3::ChunkStore::new(store.clone()));
+        let meta = Arc::new(Meta::open_in_memory().unwrap());
+        let report = run(
+            store.clone(),
+            chunks,
+            &logs,
+            meta,
+            None,
+            CompressionSetting::RAW,
+            LeaseMode::Cas,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let classes: Vec<_> = report.issues.iter().map(|i| i.class.as_str()).collect();
+        assert_eq!(classes, ["invalid_segment", "orphan_check_not_run"]);
+        assert_eq!(report.exit_code(), 3);
+    }
 
     #[tokio::test]
     async fn dangling_detector_never_silently_truncates() {

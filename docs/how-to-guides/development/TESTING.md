@@ -1679,9 +1679,14 @@ Phase 8a adds three destructive-integrity scenarios:
   runs. Nothing may be condemned and the completed file must remain
   byte-exact.
 - `fsck-repair` removes a referenced bucket chunk while retaining its local
-  cache copy, uploads an old-enough orphan, and plants a torn log segment. It
-  asserts exit codes 1 (detected), 2 (repaired), then 0 (clean), remounts, and
-  verifies the healed file bytes.
+  cache copy, uploads an old-enough orphan, and plants a torn log segment far
+  past the head. Detection exits 1. `--repair` heals the chunk and exits 3:
+  the segment is copied to `quarantine/` and stays in its slot. The scenario
+  then removes its planted segment by hand, after which only the orphan is
+  reported (exit 1, deletion being off), remounts, and verifies the healed
+  file bytes. The engine's `repair_leaves_a_segment_it_cannot_fetch`,
+  `repair_copies_a_corrupt_segment_and_keeps_it` and
+  `a_corrupt_segment_does_not_cost_the_report` cover the rest.
 - `fsck-while-mounted` (plan 29 M3a) runs `constellation fsck` against a state
   dir a daemon still holds — `fjall`'s single-process lock refuses a second
   process's direct open, so `fsck` must route through the running daemon's

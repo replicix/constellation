@@ -3703,20 +3703,40 @@ fn fsck_repair(_seed: u64) -> Result<()> {
         String::from_utf8_lossy(&detect.stderr)
     );
     let repair = client.fsck(true)?;
+    // 3: the torn segment has no repair; it is copied, never deleted.
     anyhow::ensure!(
-        repair.status.code() == Some(2),
-        "fsck repair exit was not 2: {:?}\n{}{}",
+        repair.status.code() == Some(3),
+        "fsck repair exit was not 3: {:?}\n{}{}",
         repair.status.code(),
         String::from_utf8_lossy(&repair.stdout),
         String::from_utf8_lossy(&repair.stderr)
     );
-    let clean = client.fsck(false)?;
     anyhow::ensure!(
-        clean.status.code() == Some(0),
-        "post-repair fsck not clean: {:?}\n{}{}",
-        clean.status.code(),
-        String::from_utf8_lossy(&clean.stdout),
-        String::from_utf8_lossy(&clean.stderr)
+        raw_exists(&env.direct_endpoint, &torn)
+            && raw_exists(
+                &env.direct_endpoint,
+                &format!("{prefix}/quarantine/log/p0/fffffffffffffffe.zst")
+            ),
+        "the torn segment was removed, or not copied to quarantine/"
+    );
+    // The segment this scenario planted far past the head is removed by
+    // hand, as fsck will not. The orphan chunk stays: deletion is off.
+    crate::s3auth::delete(&raw_key(&env.direct_endpoint, &torn)).call()?;
+    let after = client.fsck(false)?;
+    let left: serde_json::Value = serde_json::from_slice(&after.stdout).with_context(|| {
+        format!(
+            "parsing the fsck report {:?}",
+            String::from_utf8_lossy(&after.stdout)
+        )
+    })?;
+    anyhow::ensure!(
+        after.status.code() == Some(1)
+            && left["issues"].as_array().is_some_and(|issues| {
+                !issues.is_empty() && issues.iter().all(|i| i["class"] == "orphan_chunk")
+            })
+            && raw_exists(&env.direct_endpoint, &orphan_key),
+        "post-repair fsck should report only the waiting orphan: {:?}\n{left}",
+        after.status.code()
     );
     client.mount()?;
     anyhow::ensure!(
