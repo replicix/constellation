@@ -94836,6 +94836,68 @@ mod step5_sticky_release {
         assert!(matches!(result, Some(Ok(_))), "{result:?}");
     }
 
+    /// A release that goes out again to a new root is not acknowledged until
+    /// that root has it; one whose rows the log has is not sent again.
+    #[test]
+    fn a_release_is_pending_at_the_next_root_only_while_the_log_lacks_it() {
+        let (h, ..) = released_to_a_root_that_never_ships();
+        let d = &h.core.dl.mine[&7];
+        assert!(d.release.is_some() && !d.release_acked);
+
+        let (mut h, ..) = answered_and_released_to_root_1(|_, _| ());
+        let (mut recs, mut seqs, mut origins) = (Vec::new(), Vec::new(), Vec::new());
+        for t in rows(&h) {
+            for rec in t.records {
+                recs.push(rec);
+                seqs.push(recs.len() as u64);
+                origins.push((7, t.idx));
+            }
+        }
+        let through = seqs.len() as u64;
+        Replica::apply_segment(&h.meta, 2, 1, through, &seqs, &origins, &recs).unwrap();
+        // The new root and the segment are seen in one step.
+        h.core.lease.cached_holder = Some(2);
+        let out = poke(&mut h);
+        assert!(batch_to(&out, 2).is_none(), "{out:?}");
+        assert_eq!(h.core.stats.deleg_release_repended, 0);
+    }
+
+    /// The probe of an acknowledged release has backed off when the root
+    /// changes and its first batch fails: the resend runs at the tick, not
+    /// when the probe would have been due.
+    #[test]
+    fn a_resend_does_not_wait_for_the_backed_off_probe() {
+        let (mut h, ..) = answered_and_released_to_root_1(|_, _| ());
+        probes_in(&mut h, 60_000, |req, round| {
+            Some(stream_ack_committed(1, req, round, 2, 0))
+        });
+        let tick = h.core.cfg.delegation_stream_tick_ms as i64;
+        let due = |h: &Harness| h.core.dl.stream_due.since(h.clk().wait);
+        // (To between two asks: the last one is still out.)
+        for _ in 0..10 {
+            let d = &h.core.dl.mine[&7];
+            if let (Some((req, _)), round) = (d.ask, d.stream_round) {
+                h.step(stream_ack_committed(1, req, round, 2, 0));
+            }
+            if due(&h) > tick {
+                break;
+            }
+            h.advance(due(&h).max(0) as u64);
+            let id = h.core.dl.stream_timer.expect("no timer");
+            h.step(Event::Timer { id });
+        }
+        assert!(due(&h) > tick, "the probe has not backed off");
+        h.core.lease.cached_holder = Some(2);
+        let out = poke(&mut h);
+        let (req, _, _) = batch_to(&out, 2).expect("no batch to the new root");
+        h.step(Event::PeerFailed {
+            req,
+            to: 2,
+            outage: false,
+        });
+        assert!(due(&h) <= tick, "the resend waits {} ms", due(&h));
+    }
+
     /// The log ended this node's stream below rows it had answered: they wait
     /// in the replay queue, in no log. A leave does not end before they have
     /// run again, and says so when it gives up; the node takes its place back.
@@ -96705,6 +96767,9 @@ mod step5_sticky_release {
         create_in(&mut h, b, 1);
         let d = h.core.dl.mine.get(&7).expect("the state was dropped");
         assert!(d.stopped, "{:?}", d.dirs);
+        // Nor learned: a grow learned takes the lock grants under it out of
+        // the release that is still to go.
+        assert!(!d.dirs.contains(&b) && !d.grown.contains_key(&b));
         assert_eq!(d.executed, 0);
         assert!(
             no_create_journaled(&h),
