@@ -43138,7 +43138,7 @@ mod locks {
     /// delegate heard nothing of it and sends the same note to the next root
     /// (node 5), which knows of none of this. With node 5: the file, node 2's
     /// grant, which is over, and node 4's.
-    fn stale_note_at_the_next_root() -> (Harness, Ino, GrantId, GrantId) {
+    fn stale_note_for_the_next_root() -> (Harness, PeerMsg, Ino, GrantId, GrantId) {
         let batch = |out: &[Action], to: NodeId| {
             sends(out)
                 .into_iter()
@@ -43201,15 +43201,106 @@ mod locks {
         d.now = n.now;
         d.core.lease.cached_holder = Some(5);
         let out = poke(&mut d);
-        n.step(Event::Peer {
-            from: 3,
-            msg: batch(&out, 5),
-        });
+        let note = batch(&out, 5);
+        (n, note, f, g2, *g4)
+    }
+
+    /// [`stale_note_for_the_next_root`], delivered.
+    fn stale_note_at_the_next_root() -> (Harness, Ino, GrantId, GrantId) {
+        let (mut n, note, f, g2, g4) = stale_note_for_the_next_root();
+        n.step(Event::Peer { from: 3, msg: note });
         assert!(
             n.meta.locks().get(g2).is_some(),
             "the note brought no grant back"
         );
-        (n, f, g2, *g4)
+        (n, f, g2, g4)
+    }
+
+    /// The note's grant for node 2 stays out beside node 4's, and node 2 takes it
+    /// up again itself once node 4 is done: now it is a grant like any other,
+    /// and another node's renewal against it is refused.
+    #[test]
+    fn a_grant_its_holder_reclaims_is_no_copy_of_the_note_that_named_it() {
+        let (mut n, note, f, g2, g4) = stale_note_for_the_next_root();
+        // (Node 4's grant is here before the note, as a mirror brings it.)
+        n.meta.locks().install(constellation_meta::locks::Grant {
+            id: g4,
+            node: 4,
+            ino: f,
+            mode: X,
+            until: n.clk().wait.plus(5_000),
+            recalled: false,
+            gen: 0,
+            confirmed: constellation_meta::locks::Grant::UNCONFIRMED,
+            settled: false,
+        });
+        n.step(Event::Peer { from: 3, msg: note });
+        assert!(n.meta.locks().get(g2).is_none(), "beside node 4's grant");
+        n.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::LockReleased {
+                ino: f,
+                grant: g4,
+                position: Position::ZERO,
+            },
+        });
+        let own = renew_from(&mut n, 2, 21, f, g2, false);
+        assert!(matches!(own, LockRenewResult::Ok { .. }), "{own:?}");
+        let unknown = GrantId { node: 1, seq: 999 };
+        let other = renew_from(&mut n, 6, 22, f, unknown, false);
+        assert_eq!(other, LockRenewResult::Lost);
+    }
+
+    /// The delegate sends the same grant again and again, as its
+    /// acknowledgements are lost: the copy ends when it would have.
+    #[test]
+    fn a_note_sent_again_does_not_extend_its_copy() {
+        let (mut n, f, g2, _) = stale_note_at_the_next_root();
+        let until = n.meta.locks().get(g2).expect("the copy").until;
+        n.advance(1_000);
+        let mut again = handed(1, f, 0).grants;
+        again[0].id = g2;
+        let now = n.clk();
+        n.core
+            .lock_install_leaving(now, now.wait, 7, (again, None), &n.meta);
+        assert_eq!(n.meta.locks().get(g2).expect("the copy").until, until);
+    }
+
+    /// Not so for a copy that went to a delegate meanwhile, which renewed it:
+    /// the root's own copy, back with the unlinked file, gets the end the
+    /// delegate's batch brings.
+    #[test]
+    fn a_copy_a_delegate_could_renew_is_extended_by_its_batch() {
+        let (mut r, dir, f, _) = recalling_root(5_000);
+        let back = handed(1, f, 4_000);
+        let again = back.grants.clone();
+        let id = again[0].id;
+        release_note_only(&mut r, 3, 7, back);
+        r.advance(10);
+        r.core.lock_on_delegated(7, &r.meta);
+        let now = r.clk();
+        assert_eq!(r.core.lock_take_handoff(now, 7).0.len(), 1);
+        crate::replica::Replica::apply_segment(
+            &r.meta,
+            2,
+            1,
+            0,
+            &[],
+            &[],
+            &[LogRecord::Unlink {
+                parent: dir,
+                name: "turn.lock".into(),
+                time_ns: 3,
+            }],
+        )
+        .unwrap();
+        r.advance(1_000);
+        let now = r.clk();
+        r.core.lock_take_back_left(now, 7, &r.meta);
+        let until = r.meta.locks().get(id).expect("back").until;
+        r.core
+            .lock_install_leaving(now, now.wait, 7, (again, None), &r.meta);
+        assert!(r.meta.locks().get(id).expect("still").until > until);
     }
 
     /// Node 4 is done with the lock: node 2, stalled all along, does not go on

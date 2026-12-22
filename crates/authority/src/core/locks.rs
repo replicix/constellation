@@ -4689,6 +4689,7 @@ impl Core {
                 grant.confirm(sent.0, sent.1);
             }
             replica.locks().install(grant);
+            self.lk.note_copies.remove(&id);
             self.stats.lock_reclaimed += 1;
             self.lk.mirror_dirty = true;
             tracing::info!(node = self.cfg.node_id, from, ino, "reclaimed a lock grant");
@@ -8117,6 +8118,11 @@ impl Core {
         }
         if !moved.is_empty() {
             self.lk.mirror_dirty = true;
+            // The delegate can renew them from here on: if one comes back, a
+            // later end it brings counts (`lock_install_leaving`).
+            for g in &moved {
+                self.lk.note_copies.remove(&g.id);
+            }
             self.lk.handoff.entry(gen).or_default().extend(moved);
             self.dw.unsettle(gen);
         }
@@ -8334,7 +8340,7 @@ impl Core {
         (mut leaving, asked): (Vec<GrantWire>, Option<(u64, u64)>),
         replica: &dyn Replica,
     ) {
-        self.lock_unsettle_inherited_note(now, gen, asked, &mut leaving, replica);
+        let copies = self.lock_unsettle_inherited_note(now, gen, asked, &mut leaving, replica);
         let until = self.restamp_from(received);
         let final_blocks = self.lock_final_blocks();
         let mut n = 0;
@@ -8357,9 +8363,13 @@ impl Core {
                 // In the final-mirror window the lease's end is fixed: only
                 // the re-tag happens, at the record's own end.
                 let until = if final_blocks { e.until } else { until };
+                // The same note again renews nothing: a copy it brought ends
+                // when it would have (its delegate stopped serving the inode
+                // before it sent the first).
+                let copy = self.lk.note_copies.contains(&e.id);
                 if e.node == g.node
                     && e.ino == g.ino
-                    && (e.gen == gen || (!final_blocks && e.until < until))
+                    && (e.gen == gen || (!final_blocks && !copy && e.until < until))
                 {
                     // Never sooner than the record's end *now* (plan 41
                     // L1): `e` was read above, and the owner's own record
@@ -8411,6 +8421,7 @@ impl Core {
                 n += 1;
             }
         }
+        self.lock_mark_note_copies(copies, replica);
         if retagged {
             // Backups hold the record tagged with the generation otherwise.
             // In the final-mirror window the flag is cleared without a send
@@ -8884,6 +8895,10 @@ impl Core {
     /// and died; the delegate re-sends the same copy, `settled` as it was.
     /// Such a copy stays settled only where this table proves it
     /// ([`constellation_meta::locks::LockTables::vouches`]).
+    ///
+    /// Returns the grants that are copies of such a note if they get in
+    /// ([`Core::lock_mark_note_copies`]).
+    #[must_use]
     pub(crate) fn lock_unsettle_inherited_note(
         &mut self,
         now: Now,
@@ -8891,7 +8906,7 @@ impl Core {
         asked: Option<(u64, u64)>,
         grants: &mut [GrantWire],
         replica: &dyn Replica,
-    ) {
+    ) -> Vec<GrantId> {
         let epoch = constellation_meta::delegation::gen_epoch(gen);
         let me = self.cfg.node_id;
         let trusted = self.dl.gens.get(&gen).is_some_and(|g| {
@@ -8901,9 +8916,10 @@ impl Core {
             granted_here || (asked_here && !g.ended)
         });
         if trusted {
-            return;
+            return Vec::new();
         }
         let locks = replica.locks();
+        let mut copies = Vec::new();
         for g in grants.iter_mut() {
             if locks.vouches(g.id, g.node, g.ino, g.mode, gen) {
                 continue;
@@ -8914,9 +8930,18 @@ impl Core {
             // (Not if the node has a record here already: its own reclaim, or
             // a mirror's.)
             if locks.own_grant(g.ino, g.node, now.wait).is_none() {
-                self.lk.note_copies.insert(g.id);
+                copies.push(g.id);
             }
         }
+        copies
+    }
+
+    /// Root: a note's grants went in; those of `copies` that did are known only
+    /// from it. A mark goes with its record.
+    fn lock_mark_note_copies(&mut self, copies: Vec<GrantId>, replica: &dyn Replica) {
+        self.lk.note_copies.extend(copies);
+        let locks = replica.locks();
+        self.lk.note_copies.retain(|id| locks.get(*id).is_some());
     }
 
     /// Root: a delegate's drained answer handed `grants` back — installed
@@ -8981,9 +9006,7 @@ impl Core {
             }
             return;
         }
-        let locks = replica.locks();
-        self.lk.note_copies.retain(|id| locks.get(*id).is_some());
-        self.lock_unsettle_inherited_note(now, gen, asked, &mut grants, replica);
+        let copies = self.lock_unsettle_inherited_note(now, gen, asked, &mut grants, replica);
         // Each grant of the generation once, whichever try of the recall
         // brought it: a duplicate of the answer brings back nothing the
         // first did not (a record released or superseded since stays
@@ -9065,6 +9088,7 @@ impl Core {
         if !grants.is_empty() {
             self.lock_install_moved_from(now, received, 0, grants, &carry, None, replica);
         }
+        self.lock_mark_note_copies(copies, replica);
     }
 
     /// Delegate: grants that came with a renewal or, root: with a recall
