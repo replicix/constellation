@@ -7,6 +7,7 @@ use constellation_fs_core::Ino;
 use constellation_store_s3::{ChunkStore, DecodePriority};
 use replicix_chunkfmt::ChunkHash;
 use replicix_upload_concurrency::{AdaptiveConcurrency, ConcurrencyGate};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,7 @@ const ABSOLUTE_MAX_CONCURRENCY: usize = 512;
 const INITIAL_CONCURRENCY: usize = 32;
 const QUEUE_ROUNDS: usize = 2;
 
+#[derive(Debug, PartialEq)]
 struct Stream {
     cursor: u64,
     window: u64,
@@ -56,6 +58,144 @@ struct Stream {
     /// re-derive `next_index` from `cursor` after trimming the window
     /// without needing a `read()` to supply it.
     chunk_bytes: u64,
+}
+
+/// The remembered read streams, one per inode. A read must not cost more
+/// when more of them are remembered, so what it needs to know about all of
+/// them is kept up to date here instead of being found by walking the map.
+struct Streams {
+    by_ino: HashMap<Ino, Stream>,
+    /// How many entries have `sequential` set.
+    sequential: usize,
+    /// No entry's `last_hit` is before this, so none can have expired until
+    /// this is `STREAM_IDLE` old.
+    oldest_hit: Instant,
+}
+
+/// What one read did to the streams.
+#[derive(Debug, PartialEq)]
+struct Noted {
+    /// Streams forgotten to make this read's bookkeeping: expired or evicted.
+    dropped: Vec<Ino>,
+    sequential: bool,
+    cursor: u64,
+    window: u64,
+    active_streams: usize,
+}
+
+impl Streams {
+    fn new(now: Instant) -> Self {
+        Self {
+            by_ino: HashMap::new(),
+            sequential: 0,
+            oldest_hit: now,
+        }
+    }
+
+    fn remove(&mut self, ino: Ino) {
+        if let Some(stream) = self.by_ino.remove(&ino) {
+            self.sequential -= usize::from(stream.sequential);
+        }
+    }
+
+    fn expire(&mut self, now: Instant, dropped: &mut Vec<Ino>) {
+        if now.duration_since(self.oldest_hit) <= STREAM_IDLE {
+            return;
+        }
+        let mut oldest = now;
+        for (ino, stream) in &self.by_ino {
+            if now.duration_since(stream.last_hit) > STREAM_IDLE {
+                dropped.push(*ino);
+            } else {
+                oldest = oldest.min(stream.last_hit);
+            }
+        }
+        self.oldest_hit = oldest;
+        for ino in dropped {
+            self.remove(*ino);
+        }
+    }
+
+    /// Record a read of `len` bytes at `offset`: expire idle streams, make
+    /// room for a new one, and advance or restart this inode's.
+    fn note_read(
+        &mut self,
+        now: Instant,
+        ino: Ino,
+        offset: u64,
+        len: u64,
+        chunk_bytes: u64,
+        min_window: u64,
+    ) -> Noted {
+        let mut dropped = Vec::new();
+        self.expire(now, &mut dropped);
+        if self.by_ino.len() >= MAX_STREAMS && !self.by_ino.contains_key(&ino) {
+            if let Some(oldest) = self
+                .by_ino
+                .iter()
+                .min_by_key(|(_, stream)| stream.last_hit)
+                .map(|(ino, _)| *ino)
+            {
+                self.remove(oldest);
+                dropped.push(oldest);
+            }
+        }
+        // `now` is taken before the lock, so it may be older than the bound.
+        self.oldest_hit = self.oldest_hit.min(now);
+        let end = offset.saturating_add(len);
+        let fresh = |sequential| Stream {
+            cursor: end,
+            window: min_window,
+            last_hit: now,
+            sequential,
+            next_index: end / chunk_bytes,
+            chunk_bytes,
+        };
+        let mut was_sequential = false;
+        let stream = match self.by_ino.entry(ino) {
+            Entry::Occupied(entry) => {
+                let stream = entry.into_mut();
+                was_sequential = stream.sequential;
+                if end >= stream.cursor.saturating_sub(REORDER_WINDOW)
+                    && offset <= stream.cursor.saturating_add(REORDER_WINDOW)
+                {
+                    stream.cursor = stream.cursor.max(end);
+                    stream.last_hit = now;
+                    stream.sequential = true;
+                } else {
+                    *stream = fresh(false);
+                }
+                stream
+            }
+            Entry::Vacant(entry) => entry.insert(fresh(offset == 0)),
+        };
+        self.sequential -= usize::from(was_sequential);
+        self.sequential += usize::from(stream.sequential);
+        Noted {
+            dropped,
+            sequential: stream.sequential,
+            cursor: stream.cursor,
+            window: stream.window,
+            active_streams: self.sequential.max(1),
+        }
+    }
+
+    /// Widen this inode's window to `window` and return the chunk indexes
+    /// `first..last` not yet enqueued within it. None if the stream is gone.
+    fn advance(
+        &mut self,
+        ino: Ino,
+        window: u64,
+        cursor: u64,
+        chunk_bytes: u64,
+    ) -> Option<(u64, u64)> {
+        let last = cursor.saturating_add(window).div_ceil(chunk_bytes);
+        let stream = self.by_ino.get_mut(&ino)?;
+        stream.window = stream.window.max(window);
+        let first = stream.next_index.max(cursor.div_ceil(chunk_bytes));
+        stream.next_index = first.max(last);
+        Some((first, last))
+    }
 }
 
 #[derive(Default)]
@@ -388,7 +528,7 @@ impl Scheduler {
 
 pub struct Prefetcher {
     rt: Handle,
-    streams: Arc<Mutex<HashMap<Ino, Stream>>>,
+    streams: Arc<Mutex<Streams>>,
     scheduler: Arc<Scheduler>,
     min_window: u64,
     max_window: u64,
@@ -446,7 +586,7 @@ impl Prefetcher {
             wake: tokio::sync::Notify::new(),
         });
         rt.spawn(scheduler.clone().run());
-        let streams: Arc<Mutex<HashMap<Ino, Stream>>> = Arc::new(Mutex::new(HashMap::new()));
+        let streams = Arc::new(Mutex::new(Streams::new(Instant::now())));
         rt.spawn(sweep_abandoned_streams(streams.clone(), scheduler.clone()));
         Self {
             rt,
@@ -463,75 +603,20 @@ impl Prefetcher {
     pub fn on_read(&self, ino: Ino, offset: u64, len: u64, chunk_size: u32, hashes: &SparseChunks) {
         let now = Instant::now();
         let chunk_bytes = u64::from(chunk_size).max(1);
-        let (sequential, cursor, window, active_streams) = {
+        let Noted {
+            dropped: _,
+            sequential,
+            cursor,
+            window,
+            active_streams,
+        } = {
             let mut streams = self.streams.lock().unwrap();
-            let stale: Vec<Ino> = streams
-                .iter()
-                .filter(|(_, stream)| now.duration_since(stream.last_hit) > STREAM_IDLE)
-                .map(|(ino, _)| *ino)
-                .collect();
-            for stale_ino in stale {
-                streams.remove(&stale_ino);
-                self.stats.windows.lock().unwrap().remove(&stale_ino);
-                self.scheduler.forget(stale_ino);
+            let noted = streams.note_read(now, ino, offset, len, chunk_bytes, self.min_window);
+            for gone in &noted.dropped {
+                self.stats.windows.lock().unwrap().remove(gone);
+                self.scheduler.forget(*gone);
             }
-            if streams.len() >= MAX_STREAMS && !streams.contains_key(&ino) {
-                if let Some(oldest) = streams
-                    .iter()
-                    .min_by_key(|(_, stream)| stream.last_hit)
-                    .map(|(ino, _)| *ino)
-                {
-                    streams.remove(&oldest);
-                    self.stats.windows.lock().unwrap().remove(&oldest);
-                    self.scheduler.forget(oldest);
-                }
-            }
-            let end = offset.saturating_add(len);
-            match streams.get_mut(&ino) {
-                Some(stream)
-                    if end >= stream.cursor.saturating_sub(REORDER_WINDOW)
-                        && offset <= stream.cursor.saturating_add(REORDER_WINDOW) =>
-                {
-                    stream.cursor = stream.cursor.max(end);
-                    stream.last_hit = now;
-                    stream.sequential = true;
-                }
-                Some(stream) => {
-                    *stream = Stream {
-                        cursor: end,
-                        window: self.min_window,
-                        last_hit: now,
-                        sequential: false,
-                        next_index: end / chunk_bytes,
-                        chunk_bytes,
-                    };
-                }
-                None => {
-                    let sequential = offset == 0;
-                    streams.insert(
-                        ino,
-                        Stream {
-                            cursor: end,
-                            window: self.min_window,
-                            last_hit: now,
-                            sequential,
-                            next_index: end / chunk_bytes,
-                            chunk_bytes,
-                        },
-                    );
-                }
-            }
-            let stream = streams.get(&ino).unwrap();
-            (
-                stream.sequential,
-                stream.cursor,
-                stream.window,
-                streams
-                    .values()
-                    .filter(|candidate| candidate.sequential)
-                    .count()
-                    .max(1),
-            )
+            noted
         };
         if !sequential || hashes.is_empty() {
             return;
@@ -546,16 +631,13 @@ impl Prefetcher {
         // Enqueue only the newly exposed leading edge. `next_index` also
         // skips forward past the reader's cursor so a stream that outran its
         // own readahead does not re-offer chunks it has already consumed.
-        let last = cursor.saturating_add(window).div_ceil(chunk_bytes);
-        let first = {
-            let mut streams = self.streams.lock().unwrap();
-            let Some(stream) = streams.get_mut(&ino) else {
-                return;
-            };
-            stream.window = stream.window.max(window);
-            let first = stream.next_index.max(cursor.div_ceil(chunk_bytes));
-            stream.next_index = first.max(last);
-            first
+        let advanced = self
+            .streams
+            .lock()
+            .unwrap()
+            .advance(ino, window, cursor, chunk_bytes);
+        let Some((first, last)) = advanced else {
+            return;
         };
         self.stats.windows.lock().unwrap().insert(ino, window);
         if first >= last {
@@ -571,7 +653,7 @@ impl Prefetcher {
     /// Random-access streams are left alone: a miss there is not evidence
     /// that readahead is running behind.
     pub fn note_stall(&self, ino: Ino) {
-        if let Some(stream) = self.streams.lock().unwrap().get_mut(&ino) {
+        if let Some(stream) = self.streams.lock().unwrap().by_ino.get_mut(&ino) {
             if !stream.sequential {
                 return;
             }
@@ -597,7 +679,7 @@ impl Prefetcher {
 
     /// Forget an inode's cursor (last close).
     pub fn forget(&self, ino: Ino) {
-        self.streams.lock().unwrap().remove(&ino);
+        self.streams.lock().unwrap().remove(ino);
         self.stats.windows.lock().unwrap().remove(&ino);
         self.scheduler.forget(ino);
     }
@@ -655,10 +737,7 @@ impl Prefetcher {
 /// popped into flight are left to finish (see `PREFETCH_ABANDON_IDLE`'s
 /// doc-comment for why), and the stream's cursor/window survive so a reader
 /// that resumes mid-file is still recognized as sequential.
-async fn sweep_abandoned_streams(
-    streams: Arc<Mutex<HashMap<Ino, Stream>>>,
-    scheduler: Arc<Scheduler>,
-) {
+async fn sweep_abandoned_streams(streams: Arc<Mutex<Streams>>, scheduler: Arc<Scheduler>) {
     let tick = (PREFETCH_ABANDON_IDLE / 4).max(Duration::from_millis(1));
     loop {
         tokio::time::sleep(tick).await;
@@ -669,14 +748,11 @@ async fn sweep_abandoned_streams(
 /// One pass of the idle-abandon sweep, factored out so it can be driven
 /// deterministically from tests without needing to wait on a real timer or
 /// spin up the scheduler's fetch loop.
-fn abandon_idle_streams(
-    streams: &Mutex<HashMap<Ino, Stream>>,
-    scheduler: &Scheduler,
-    now: Instant,
-) {
+fn abandon_idle_streams(streams: &Mutex<Streams>, scheduler: &Scheduler, now: Instant) {
     let idle: Vec<Ino> = {
         let streams = streams.lock().unwrap();
         streams
+            .by_ino
             .iter()
             .filter(|(_, stream)| {
                 stream.sequential && now.duration_since(stream.last_hit) > PREFETCH_ABANDON_IDLE
@@ -693,7 +769,7 @@ fn abandon_idle_streams(
         // Rewind next_index to the cursor so a resumed reader is
         // re-offered the chunks we just dropped instead of skipping
         // them as "already enqueued".
-        if let Some(stream) = streams.lock().unwrap().get_mut(&ino) {
+        if let Some(stream) = streams.lock().unwrap().by_ino.get_mut(&ino) {
             stream.next_index = stream.cursor / stream.chunk_bytes.max(1);
         }
         tracing::debug!(
@@ -1004,14 +1080,14 @@ mod tests {
         let hashes = SparseChunks::new();
         prefetch.on_read(7, 0, 128 << 10, 4 << 20, &hashes);
         prefetch.note_stall(7);
-        let grown = prefetch.streams.lock().unwrap()[&7].window;
+        let grown = prefetch.streams.lock().unwrap().by_ino[&7].window;
         prefetch.on_read(7, 256 << 10, 128 << 10, 4 << 20, &hashes);
         prefetch.on_read(7, 128 << 10, 128 << 10, 4 << 20, &hashes);
-        assert_eq!(prefetch.streams.lock().unwrap()[&7].window, grown);
+        assert_eq!(prefetch.streams.lock().unwrap().by_ino[&7].window, grown);
 
         prefetch.on_read(7, 64 << 20, 128 << 10, 4 << 20, &hashes);
         assert_eq!(
-            prefetch.streams.lock().unwrap()[&7].window,
+            prefetch.streams.lock().unwrap().by_ino[&7].window,
             prefetch.min_window
         );
     }
@@ -1077,7 +1153,7 @@ mod tests {
         prefetch.on_read(7, 64 << 20, 128 << 10, 4 << 20, &hashes);
         prefetch.note_stall(7);
         assert_eq!(
-            prefetch.streams.lock().unwrap()[&7].window,
+            prefetch.streams.lock().unwrap().by_ino[&7].window,
             prefetch.min_window
         );
         assert_eq!(prefetch.stats.snapshot().stalls, 0);
@@ -1099,17 +1175,18 @@ mod tests {
         }
         prefetch.on_read(7, 0, 1 << 20, 4 << 20, &hashes);
         prefetch.note_stall(7);
-        let grown = prefetch.streams.lock().unwrap()[&7].window;
+        let grown = prefetch.streams.lock().unwrap().by_ino[&7].window;
         prefetch
             .streams
             .lock()
             .unwrap()
+            .by_ino
             .get_mut(&7)
             .unwrap()
             .last_hit = Instant::now() - Duration::from_secs(5);
 
         prefetch.on_read(7, 1 << 20, 1 << 20, 4 << 20, &hashes);
-        assert!(prefetch.streams.lock().unwrap()[&7].window >= grown);
+        assert!(prefetch.streams.lock().unwrap().by_ino[&7].window >= grown);
     }
 
     /// The idle-abandon sweep must cancel a sequential stream's queued
@@ -1131,10 +1208,10 @@ mod tests {
             "expected the readahead to still be queued, not yet fetched"
         );
 
-        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let streams = Arc::new(Mutex::new(Streams::new(Instant::now())));
         let cursor_before = 4 << 20;
         let window_before = 64 << 20;
-        streams.lock().unwrap().insert(
+        streams.lock().unwrap().by_ino.insert(
             7,
             Stream {
                 cursor: cursor_before,
@@ -1160,7 +1237,7 @@ mod tests {
         // does not cold-start from min_window. next_index rewinds to the
         // cursor so the dropped chunks get re-offered, not skipped.
         let locked = streams.lock().unwrap();
-        let stream = &locked[&7];
+        let stream = &locked.by_ino[&7];
         assert_eq!(stream.cursor, cursor_before);
         assert_eq!(stream.window, window_before);
         assert!(stream.sequential);
@@ -1174,8 +1251,8 @@ mod tests {
     fn idle_stream_with_empty_queue_is_not_counted_as_abandoned() {
         let dir = TempDir::new().unwrap();
         let scheduler = scheduler(Arc::new(DiskCache::open(dir.path(), 1 << 30).unwrap()));
-        let streams = Arc::new(Mutex::new(HashMap::new()));
-        streams.lock().unwrap().insert(
+        let streams = Arc::new(Mutex::new(Streams::new(Instant::now())));
+        streams.lock().unwrap().by_ino.insert(
             7,
             Stream {
                 cursor: 4 << 20,
@@ -1200,8 +1277,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let scheduler = scheduler(Arc::new(DiskCache::open(dir.path(), 1 << 30).unwrap()));
         scheduler.enqueue(7, [hash(1)]);
-        let streams = Arc::new(Mutex::new(HashMap::new()));
-        streams.lock().unwrap().insert(
+        let streams = Arc::new(Mutex::new(Streams::new(Instant::now())));
+        streams.lock().unwrap().by_ino.insert(
             7,
             Stream {
                 cursor: 4 << 20,
@@ -1221,5 +1298,214 @@ mod tests {
             "an actively-read stream's backlog must not be trimmed"
         );
         assert_eq!(scheduler.stats.snapshot().abandoned, 0);
+    }
+
+    /// The stream bookkeeping as it was when every read walked the whole map,
+    /// kept as the reference for what `Streams` must decide.
+    fn note_read_by_walking(
+        streams: &mut HashMap<Ino, Stream>,
+        now: Instant,
+        ino: Ino,
+        offset: u64,
+        len: u64,
+        chunk_bytes: u64,
+        min_window: u64,
+    ) -> Noted {
+        let mut dropped: Vec<Ino> = streams
+            .iter()
+            .filter(|(_, stream)| now.duration_since(stream.last_hit) > STREAM_IDLE)
+            .map(|(ino, _)| *ino)
+            .collect();
+        for stale in &dropped {
+            streams.remove(stale);
+        }
+        if streams.len() >= MAX_STREAMS && !streams.contains_key(&ino) {
+            if let Some(oldest) = streams
+                .iter()
+                .min_by_key(|(_, stream)| stream.last_hit)
+                .map(|(ino, _)| *ino)
+            {
+                streams.remove(&oldest);
+                dropped.push(oldest);
+            }
+        }
+        let end = offset.saturating_add(len);
+        match streams.get_mut(&ino) {
+            Some(stream)
+                if end >= stream.cursor.saturating_sub(REORDER_WINDOW)
+                    && offset <= stream.cursor.saturating_add(REORDER_WINDOW) =>
+            {
+                stream.cursor = stream.cursor.max(end);
+                stream.last_hit = now;
+                stream.sequential = true;
+            }
+            Some(stream) => {
+                *stream = Stream {
+                    cursor: end,
+                    window: min_window,
+                    last_hit: now,
+                    sequential: false,
+                    next_index: end / chunk_bytes,
+                    chunk_bytes,
+                };
+            }
+            None => {
+                let sequential = offset == 0;
+                streams.insert(
+                    ino,
+                    Stream {
+                        cursor: end,
+                        window: min_window,
+                        last_hit: now,
+                        sequential,
+                        next_index: end / chunk_bytes,
+                        chunk_bytes,
+                    },
+                );
+            }
+        }
+        let stream = &streams[&ino];
+        Noted {
+            dropped,
+            sequential: stream.sequential,
+            cursor: stream.cursor,
+            window: stream.window,
+            active_streams: streams.values().filter(|s| s.sequential).count().max(1),
+        }
+    }
+
+    /// Random reads, closes, stalls and abandon rewinds over many files, with
+    /// several read positions per file: `Streams` must decide and remember
+    /// exactly what the walking code did, including what it expires and evicts.
+    #[test]
+    fn stream_bookkeeping_decides_what_walking_every_stream_did() {
+        const CHUNK: u64 = 4 << 20;
+        const MIN_WINDOW: u64 = 8 << 20;
+        let (mut expired, mut evicted, mut restarted, mut enqueued) = (0, 0, 0, 0);
+        for seed in 1..=12u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = move |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            // Few files (many reads each), about the limit, and past it.
+            let files = [8, 200, 530, 700][(seed % 4) as usize];
+            let base = Instant::now();
+            let mut new = Streams::new(base);
+            let mut old: HashMap<Ino, Stream> = HashMap::new();
+            let mut positions = vec![[0u64; 3]; files as usize];
+            let mut nanos = 1_000_000_000u64;
+            // No two reads at one instant: eviction would pick either.
+            let mut taken = HashSet::new();
+            for step in 0..20_000 {
+                nanos += match random(2000) {
+                    0 => (STREAM_IDLE.as_nanos() as u64) + 2 * random(1000),
+                    1..=10 => 2 * random(20_000_000_000),
+                    _ => 2 + 2 * random(1_000_000),
+                };
+                // Sometimes older than an earlier read's, as when two readers
+                // take the lock out of order.
+                let mut at = nanos;
+                if random(8) == 0 {
+                    at -= random(1_000_000_000);
+                }
+                while !taken.insert(at) {
+                    at -= 1;
+                }
+                let now = base + Duration::from_nanos(at);
+                let ino = random(files);
+                match random(20) {
+                    0 => {
+                        new.remove(ino);
+                        old.remove(&ino);
+                    }
+                    1 => {
+                        // A demand stall widens a sequential stream.
+                        for map in [&mut new.by_ino, &mut old] {
+                            if let Some(s) = map.get_mut(&ino).filter(|s| s.sequential) {
+                                s.window *= 2;
+                            }
+                        }
+                    }
+                    2 => {
+                        for map in [&mut new.by_ino, &mut old] {
+                            if let Some(s) = map.get_mut(&ino) {
+                                s.next_index = s.cursor / s.chunk_bytes;
+                            }
+                        }
+                    }
+                    _ => {
+                        let position = &mut positions[ino as usize][random(3) as usize];
+                        let len = 4096 << random(9);
+                        let offset = match random(12) {
+                            0 => 0,
+                            1 => random(1 << 30),
+                            2 => position.saturating_sub(random(2 * REORDER_WINDOW)),
+                            3 => *position + random(2 * REORDER_WINDOW),
+                            _ => *position,
+                        };
+                        *position = offset + len;
+                        let known = old.contains_key(&ino);
+                        let want = note_read_by_walking(
+                            &mut old, now, ino, offset, len, CHUNK, MIN_WINDOW,
+                        );
+                        let mut got = new.note_read(now, ino, offset, len, CHUNK, MIN_WINDOW);
+                        let mut want_dropped = want.dropped.clone();
+                        want_dropped.sort_unstable();
+                        got.dropped.sort_unstable();
+                        assert_eq!(
+                            got,
+                            Noted {
+                                dropped: want_dropped,
+                                ..want
+                            },
+                            "seed {seed} step {step}"
+                        );
+                        let full = got.dropped.len() == 1 && old.len() == MAX_STREAMS;
+                        evicted += usize::from(full);
+                        expired += if full { 0 } else { got.dropped.len() };
+                        restarted += usize::from(known && !got.sequential);
+                        if got.sequential {
+                            let window = scheduled_window(
+                                got.window,
+                                CHUNK,
+                                1 + random(64) as usize,
+                                got.active_streams,
+                                1 << 30,
+                            );
+                            let stream = old.get_mut(&ino).expect("read just noted");
+                            let last = got.cursor.saturating_add(window).div_ceil(CHUNK);
+                            stream.window = stream.window.max(window);
+                            let first = stream.next_index.max(got.cursor.div_ceil(CHUNK));
+                            stream.next_index = first.max(last);
+                            assert_eq!(
+                                new.advance(ino, window, got.cursor, CHUNK),
+                                Some((first, last)),
+                                "seed {seed} step {step}"
+                            );
+                            enqueued += usize::from(first < last);
+                        }
+                    }
+                }
+                assert_eq!(
+                    new.by_ino.get(&ino),
+                    old.get(&ino),
+                    "seed {seed} step {step}"
+                );
+                assert_eq!(new.by_ino.len(), old.len(), "seed {seed} step {step}");
+                assert!(
+                    new.by_ino.values().all(|s| s.last_hit >= new.oldest_hit),
+                    "seed {seed} step {step}: a stream is older than the bound"
+                );
+            }
+            assert_eq!(new.by_ino, old, "seed {seed}");
+        }
+        assert!(
+            expired > 100 && evicted > 100 && restarted > 100 && enqueued > 100,
+            "the sequences did not reach every decision: {expired} expired, \
+             {evicted} evicted, {restarted} restarted, {enqueued} enqueued"
+        );
     }
 }
