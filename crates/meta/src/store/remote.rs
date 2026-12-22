@@ -302,6 +302,27 @@ pub(crate) fn remote_pending_all_tx(
     Ok(out)
 }
 
+/// Per inode, the nodes with a live remote-pending row for it: who is still
+/// to upload its chunks.
+pub(crate) fn remote_uploaders_tx(
+    r: &impl Readable,
+    meta: &Meta,
+) -> Result<std::collections::BTreeMap<Ino, BTreeSet<u64>>, MetaError> {
+    let mut out = std::collections::BTreeMap::<Ino, BTreeSet<u64>>::new();
+    for guard in r.prefix(&meta.local, REMOTE_PREFIX) {
+        let (k, v) = guard.into_inner()?;
+        let Some(mark) = decode_mark(&k, &v) else {
+            continue;
+        };
+        if r.get(&meta.pending_upload, cr_key(&mark.hash, mark.ino))?
+            .is_some()
+        {
+            out.entry(mark.ino).or_default().insert(mark.node);
+        }
+    }
+    Ok(out)
+}
+
 /// What a forwarded op's transaction, and the position it was evaluated
 /// at, wait for from the node that forwarded it
 /// ([`Meta::remote_blockers`]).

@@ -367,6 +367,11 @@ pub struct HeldSummary {
     /// Shared, so that cloning the summary (`Meta::held`) costs nothing per
     /// rid.
     pub rids: std::sync::Arc<BTreeSet<crate::rid::Rid>>,
+    /// Of `rids`, the deferred ones (none of the held), each with the nodes
+    /// still to upload the chunks it waits for: whether such a chunk is lost
+    /// is for those nodes' uploaders to say, and only the caller knows which
+    /// of them are gone. An empty set: the uploader is not known here.
+    pub uploaders: std::sync::Arc<BTreeMap<crate::rid::Rid, BTreeSet<u64>>>,
     /// ADR-58 C5 / FX-3: the rids in `rids` whose hold the apply of a
     /// decided, unapplied drop ends: the drop names their transaction, or
     /// they are held only through transactions it names. As fresh as the
@@ -936,6 +941,8 @@ struct Plan {
     /// The rid of each held transaction, and of each one deferred behind
     /// another node's pending upload, that has one.
     held_rids: Vec<crate::rid::Rid>,
+    /// `HeldSummary::uploaders`.
+    uploaders: BTreeMap<crate::rid::Rid, BTreeSet<u64>>,
     /// With `released_by` ([`plan`]): of `held_rids`, those a decided drop's
     /// apply releases (`HeldSummary::drop_released`).
     drop_released: Vec<crate::rid::Rid>,
@@ -1323,6 +1330,7 @@ fn plan(
         ship: Vec::new(),
         held: Vec::new(),
         held_rids: Vec::new(),
+        uploaders: BTreeMap::new(),
         drop_released: Vec::new(),
         deferred: Vec::new(),
         opaque: false,
@@ -1330,6 +1338,8 @@ fn plan(
         found: None,
         blame_through: BTreeSet::new(),
     };
+    // Read once, and only if some row waits for another node's upload.
+    let mut uploading: Option<BTreeMap<Ino, BTreeSet<u64>>> = None;
     for tx in transactions(r, meta)? {
         let (keys, row) = tx_keys_and_row(r, meta, &tx)?;
         let found = blame
@@ -1390,6 +1400,18 @@ fn plan(
                 // this node's own upload ships by itself and is not counted.)
                 if out.blame.get(&tx.first).is_some_and(|b| !b.is_empty()) {
                     out.held_rids.extend(rid);
+                    if let Some(rid) = rid {
+                        if uploading.is_none() {
+                            uploading = Some(super::remote::remote_uploaders_tx(r, meta)?);
+                        }
+                        let nodes = out.blame[&tx.first]
+                            .iter()
+                            .filter_map(|ino| uploading.as_ref()?.get(ino))
+                            .flatten()
+                            .copied()
+                            .collect();
+                        out.uploaders.insert(rid, nodes);
+                    }
                     if released {
                         out.drop_released.extend(rid);
                     }
@@ -1643,6 +1665,7 @@ fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
         deferred: plan.deferred.len() as u64,
         acked_lost_total: 0,
         rids: std::sync::Arc::new(plan.held_rids.iter().copied().collect()),
+        uploaders: std::sync::Arc::new(plan.uploaders.clone()),
         drop_released: std::sync::Arc::new(plan.drop_released.iter().copied().collect()),
     }
 }
@@ -1959,6 +1982,14 @@ impl Meta {
     /// last ship round.
     pub fn rid_behind_lost_chunk(&self, rid: crate::rid::Rid) -> bool {
         self.held.lock().unwrap().rids.contains(&rid)
+    }
+
+    /// For a row [`Self::rid_behind_lost_chunk`] reports because it is
+    /// deferred: the nodes still to upload what it waits for (empty: not
+    /// known here). `None` for a held row, whose chunk exists nowhere, and
+    /// for a rid not reported.
+    pub fn rid_pending_uploaders(&self, rid: crate::rid::Rid) -> Option<BTreeSet<u64>> {
+        self.held.lock().unwrap().uploaders.get(&rid).cloned()
     }
 
     /// ADR-58 C5 / FX-3: whether the apply of a drop decided and not yet

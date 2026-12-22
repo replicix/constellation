@@ -216,6 +216,9 @@ pub trait Replica {
     /// upload (`Meta::rid_behind_lost_chunk`; a wait for this node's own
     /// upload does not count).
     fn rid_behind_lost_chunk(&self, rid: Rid) -> bool;
+    /// For such a row that is only deferred: the nodes still to upload what
+    /// it waits for (`Meta::rid_pending_uploaders`).
+    fn rid_pending_uploaders(&self, rid: Rid) -> Option<std::collections::BTreeSet<u64>>;
     /// ADR-58 C5 / FX-3: whether the apply of a drop decided and not yet
     /// applied ends the hold `rid_behind_lost_chunk` reports
     /// (`Meta::rid_released_by_decided_drop`).
@@ -1443,6 +1446,10 @@ impl Replica for Meta {
 
     fn rid_behind_lost_chunk(&self, rid: Rid) -> bool {
         Meta::rid_behind_lost_chunk(self, rid)
+    }
+
+    fn rid_pending_uploaders(&self, rid: Rid) -> Option<std::collections::BTreeSet<u64>> {
+        Meta::rid_pending_uploaders(self, rid)
     }
 
     fn rid_released_by_decided_drop(&self, rid: Rid) -> bool {

@@ -75509,6 +75509,85 @@ mod await_retry {
         );
     }
 
+    /// Flex-crash seed 41: a row deferred for a node's pending upload is
+    /// behind a *lost* chunk only once that node is gone. While the root
+    /// reaches the uploader (here the requester itself, then a third node
+    /// asking about it) the `Held` says no lost chunk and holds the settle
+    /// (outwait 0); once it is out of reach it says so. Fails before: the
+    /// live requester was told its own pending chunk is lost.
+    #[test]
+    fn a_row_deferred_for_a_reached_uploaders_chunk_is_not_lost() {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        h.step(Event::Peers {
+            registry_complete: true,
+            links: [2, 3]
+                .into_iter()
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: false,
+                    last_seen: None,
+                    rtt_ms: None,
+                    since: None,
+                })
+                .collect(),
+            lapses: 0,
+        });
+        // (The answer waits for the archive.)
+        if let Some((lease, _)) = h.core.lease.held.as_mut() {
+            lease.ack_policy = replicix_objcas::AckPolicy::S3;
+        }
+        let ino = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        let away = ChunkHash::of(b"only node 2 has it");
+        h.meta.enroll_remote_chunks(ino, &[away], 2).unwrap();
+        let manifest = Manifest {
+            layout: ChunkLayout::new(4096),
+            file_len: 7,
+            chunks: ChunkInfo::Inline([(0u64, away)].into_iter().collect()),
+        }
+        .encode();
+        let rid = rid_of(2, 1);
+        let op = MutateOp::SetManifest {
+            ino,
+            base_manifest: None,
+            manifest,
+            size: 7,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        // `rid`'s ask from `from` once the ship plan has deferred its row:
+        // the first forward executes it and a ship round plans it, the
+        // retry hears the plan's word.
+        let ask = |h: &mut Harness, from: NodeId, req: u64| {
+            forward_raw(h, from, req, rid, &op);
+            let _ = h.meta.take_journal_grouped(usize::MAX).unwrap();
+            let mut out = forward_raw(h, from, req + 100, rid, &op);
+            if reply_to(&out, req + 100).is_none() {
+                let timer = timers(&out, TimerKind::HeldReply)[0];
+                h.advance(h.core.cfg.recall_hold_ms);
+                out = h.step(Event::Timer { id: timer });
+            }
+            match reply_to(&out, req + 100) {
+                Some(MutateOutcome::Held {
+                    lost_chunk,
+                    outwait_ms,
+                    ..
+                }) => (lost_chunk, outwait_ms),
+                other => panic!("expected a Held ({req}): {other:?} {out:?}"),
+            }
+        };
+        assert_eq!(ask(&mut h, 2, 11), (false, Some(0)), "the live uploader");
+        assert!(Replica::rid_behind_lost_chunk(&h.meta, rid));
+        assert_eq!(
+            Replica::rid_pending_uploaders(&h.meta, rid),
+            Some([2].into_iter().collect())
+        );
+        assert_eq!(ask(&mut h, 3, 12), (false, Some(0)), "a third node asks");
+        h.core.note_p2p_result(h.clk(), 2, false);
+        h.advance(h.core.cfg.inbox_p2p_grace_ms + 1);
+        assert_eq!(ask(&mut h, 3, 13), (true, None), "the uploader is gone");
+    }
+
     /// ADR-58 C5b with the requester itself the root (flex-crash 384): its
     /// own plan holds the op's row behind a lost chunk. The hold is read at
     /// a second deadline. If the operator's `drop-held` lands before the

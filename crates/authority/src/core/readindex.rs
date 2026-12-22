@@ -1297,6 +1297,19 @@ impl Core {
         }
     }
 
+    /// ADR-58 C3: whether `rid`'s row is behind a *lost* chunk, the word the
+    /// answer to its requester carries: held on a chunk that exists nowhere,
+    /// or deferred behind the upload of a node that is gone. A node this one
+    /// reaches (the requester itself, say, cut from S3) may still upload, so
+    /// nothing is lost yet. Where the uploader is not known, or without P2P
+    /// (no way to tell that it is gone), the answer claims less: not lost.
+    fn rid_lost_chunk(&self, now: Now, rid: Rid, replica: &dyn Replica) -> bool {
+        replica.rid_behind_lost_chunk(rid)
+            && replica.rid_pending_uploaders(rid).is_none_or(|nodes| {
+                self.cfg.p2p && nodes.iter().any(|node| !self.reach_verdict(now, *node).0)
+            })
+    }
+
     /// Plan 46 M0.2 (R4): `rid`'s answer, executed here and parked for
     /// durability, belongs to a row `repair drop-held` rolled back (its
     /// placeholder is queued): it can never be given. Answered `Busy` now
@@ -2561,7 +2574,9 @@ impl Core {
                 what: ParkedWhat::Reply { rid, gen: 0, .. },
                 durable: Some(_),
                 ..
-            }) if self.commit_wait_holds_settle(now) && !replica.rid_behind_lost_chunk(*rid) => {
+            }) if self.commit_wait_holds_settle(now)
+                && !self.rid_lost_chunk(now, *rid, replica) =>
+            {
                 (Some(0), true)
             }
             _ => (None, false),
@@ -2578,7 +2593,7 @@ impl Core {
                 durable: Some(_),
                 ..
             }) => {
-                let lost = replica.rid_behind_lost_chunk(*rid);
+                let lost = self.rid_lost_chunk(now, *rid, replica);
                 let releasing = lost
                     && (replica.rid_released_by_decided_drop(*rid)
                         || replica.drop_plan_names_rid(*rid));
