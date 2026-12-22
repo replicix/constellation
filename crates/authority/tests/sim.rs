@@ -8876,10 +8876,15 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 /// (The note of an epoch's first acknowledgement, written off the core, moved
 /// 1558 off the path; of seeds 0..2,999 the finder gives 1791, 2052, 2452 and
 /// 2956, and the pin runs 2052, 1791 and 2452.)
+/// (A waiting lock request looking at the lease, and an epoch's flush keeping
+/// it for one, moved 2052, 2452 and 2956 off the path; of the same seeds the
+/// finder gives 1791 (1 unresolved release, 1 renewal), 2248 (1, 2) and 2967
+/// (1, 1), and the pin runs those. Without the wait 2248 leaves 2 unsettled
+/// `EIO`; the other two leave none and only show that the path is taken.)
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
     let mut renewals = 0;
-    for seed in [2052, 1791, 2452] {
+    for seed in [1791, 2248, 2967] {
         let cfg = SimConfig {
             strict_unsettled: true,
             ..locks_unlinked_blips_config()
