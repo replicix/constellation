@@ -987,6 +987,7 @@ impl Core {
                 {
                     *target = (*target).min(self.ship.head_seq);
                 }
+                self.hold_at_head(replica);
                 self.after_tail(now, then, replica, out);
             }
             Some(first) if first <= next => {
@@ -1256,10 +1257,7 @@ impl Core {
             // retire the copy, and they find it there.
             if let Some(role) = self.bk.role.filter(|r| r.epoch < seg.epoch) {
                 if self.keep_tail_as_member_copy(role, replica) {
-                    self.bk.role = None;
-                    self.bk.acked = 0;
-                    self.bk.held.clear();
-                    replica.backup_clear();
+                    self.drop_ended_tail(replica);
                 }
             }
             // ADR-64 (R5b, round 8): a segment that carries the cut row and
@@ -5977,10 +5975,7 @@ impl Core {
         // Plan 43 C1-4: what this gate re-ships reaches `through` (the
         // sealed tail's contiguous hold: its marker says so), and the group
         // the operator gave up, if any, strands its committed entries too.
-        // (Unreadable: the contiguous hold this node keeps of its role's
-        // epoch in memory, the same quantity.)
-        self.bk.tail_through =
-            backup_tail_epoch.map_or(0, |e| replica.backup_acked(e).unwrap_or(self.bk.acked));
+        self.bk.tail_through = backup_tail_epoch.map_or(0, |e| self.gate_hold(e, replica));
         self.bk.gate_tails_kept = !kept_tails.is_empty();
         self.bk.gate_tails = if kept_tails.is_empty() {
             backup_tail_epoch
@@ -6651,6 +6646,8 @@ impl Core {
                 let empty = run.is_empty();
                 let round = matches!(then, TailThen::Round);
                 let probed = self.job.as_ref().map(|j| j.width).unwrap_or(1);
+                // (An empty run is at the head only once the LIST says so.)
+                let short = !empty && run.len() < probed;
                 match self.apply_run(now, run, round, replica, out) {
                     Ok(true) => {
                         let width = self.stream_followup_width(now, probed);
@@ -6659,7 +6656,12 @@ impl Core {
                     Ok(false) if empty && self.gap_check_due(now, then) => {
                         self.issue_gap_check(then, out)
                     }
-                    Ok(false) => self.after_tail(now, then, replica, out),
+                    Ok(false) => {
+                        if short {
+                            self.hold_at_head(replica);
+                        }
+                        self.after_tail(now, then, replica, out)
+                    }
                     Err(error) => self.job_failed(now, error, replica, out),
                 }
             }

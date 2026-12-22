@@ -1248,7 +1248,7 @@ impl Core {
                 self.bk.sealed = self.bk.sealed.max(*e);
             }
             self.bk.role = Some(role);
-            self.bk.acked = replica.backup_acked(*e).unwrap_or(0);
+            self.adopt_hold(*e, replica);
             // Tripwire: the append above committed only on a hold that reached
             // the tip; the store's count after it agrees or it is a bug
             // (counted, fails the sim).

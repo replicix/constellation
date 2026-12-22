@@ -1871,6 +1871,25 @@ What works:
   (take the contiguous prefix, drop the named rows, with an audit) does not
   exist yet, and a lone node with this gap stays without a holder.
 
+### The stored backup tail has a gap
+
+The error log of a backup says "the stored backup tail has a gap the log does
+not carry". A backup stores only what continues the rows it has (a batch that
+arrives ahead of a lost one waits in memory), so this is a store written by an
+older version, which kept such batches: the rows between the log and the
+oldest stored row never arrived. The log line names them, and the rows above.
+
+The rows above the gap are kept, but the backup neither acknowledges them nor
+hands them to a claimant. The answer to a claimant has no field for the gap: it
+ends below it, and the backup logs "answering for a backup tail with a gap" with
+the rows that are not in the answer. While the holder lives it sends the
+missing rows again and the gap closes.
+
+After a restart, a backup whose log has not caught up yet cannot tell. It
+answers no claimant from the tail until it can, and the claimant asks again.
+Once the log carries a later epoch, a restarted node cannot tell either, and
+the tail then counts as it is stored.
+
 ### Writes got slower after a second node joined
 
 A peer within `CONSTELLATION_BACKUP_RTT_BUDGET_MS` became a backup:

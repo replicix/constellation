@@ -6139,6 +6139,26 @@ fn backup_failover_reships_the_tail() {
     );
 }
 
+/// The backup restarts over and over while appends to it are lost, and the
+/// holder then dies without S3. A backup that stored a batch ahead of a lost
+/// one, once the rows below were trimmed, counted the lost row as held after
+/// a restart: the holder never sent it again, and the takeover went on
+/// without it (seed 306: row 40, left in the dead holder's copy alone).
+#[test]
+fn a_backup_that_restarts_under_message_loss_counts_no_lost_row() {
+    let mut waited = 0;
+    for seed in 296u64..316 {
+        let report = run_seed(seed, label_config("backup-crash+backuprestarts"))
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        waited += report
+            .stats
+            .values()
+            .map(|s| s.backup_ahead_waits)
+            .sum::<u64>();
+    }
+    assert!(waited > 0, "no append ever waited for a gap");
+}
+
 /// Plan 30 §M9: `ack=s3` — no backups, acknowledgements wait for the
 /// segment, and a peer takes an unexpired lease over on holder silence;
 /// the log-slot CAS is the only fence.
@@ -18350,6 +18370,22 @@ fn locks_production_ttl_heavy_config() -> SimConfig {
     production_ttl(false, true)
 }
 
+/// See `config_variant`'s `backuprestarts`. The restarts begin with the first
+/// writes and reach past the holder's death of the `backup-crash` family.
+fn backup_restarts(mut cfg: SimConfig) -> SimConfig {
+    cfg.p2p_drop = cfg.p2p_drop.max(0.1);
+    cfg.ops_per_client = cfg.ops_per_client.max(24);
+    for at_ms in (900..2_000).step_by(70) {
+        cfg.faults.push(ScheduledFault {
+            at_ms,
+            kind: FaultKind::CrashBackup {
+                restart_ms: Some(1),
+            },
+        });
+    }
+    cfg
+}
+
 /// A variant of a configuration, named after a `+` in its label
 /// (`locks-delegated-production-ttl+nomove+solo`):
 /// - `nomove`: no rename crossing subtrees, so a delegation is not recalled
@@ -18412,6 +18448,10 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
             }
         }
         "unclocked" => unclocked(cfg),
+        // The backup's process restarts over and over, at once, while the
+        // holder pipelines appends of which some are lost: what it stored of
+        // a batch ahead of a gap is all a restart knows of the gap.
+        "backuprestarts" => backup_restarts(cfg),
         // FX-5: the first answer that hands an epoch hold over is lost in
         // flight (`SimConfig::epoch_hold_answer_lost`).
         "holdloss" => SimConfig {

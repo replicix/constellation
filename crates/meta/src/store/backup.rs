@@ -557,9 +557,11 @@ impl Meta {
         #[cfg(any(test, feature = "test-util"))]
         read_fault::check()?;
         // The highest `last` reached *contiguously* from the oldest held
-        // transaction: the holder pipelines appends, so a batch can be
-        // persisted ahead of a gap, and what a restart reports as held
-        // must not skip the gap (the holder would never fill it).
+        // transaction: what a restart reports as held must not skip a gap
+        // (the holder would never fill it). It cannot see one below the
+        // oldest transaction, where rows may have been trimmed: a backup
+        // stores no batch ahead of a gap, and checks at a start that its
+        // tail continues the log (`prove_hold` in the authority core).
         let r = self.db.read_tx();
         let mut acked = 0;
         let mut prev: Option<u64> = None;

@@ -276,13 +276,10 @@ impl Core {
                 }
                 self.bk.sealed = epoch;
             }
-            let (Some(acked), Some(tail)) =
-                (replica.backup_acked(epoch), replica.backup_tail(epoch))
-            else {
+            let Some((txs, acked)) = self.role_tail(epoch, replica) else {
                 self.bk.seal_unreadable = true;
                 return None;
             };
-            let txs: Vec<BackupTx> = tail.into_iter().filter(|t| t.last <= acked).collect();
             self.stats.seal_tail_backup += 1;
             return Some((txs, acked));
         }
@@ -418,11 +415,9 @@ impl Core {
                 .role
                 .is_some_and(|r| r.epoch == epoch && r.holder == holder)
             {
-                match (replica.backup_acked(epoch), replica.backup_tail(epoch)) {
-                    (Some(acked), Some(tail)) => {
-                        add(tail.into_iter().filter(|t| t.last <= acked).collect())
-                    }
-                    _ => unreadable = true,
+                match self.role_tail(epoch, replica) {
+                    Some((tail, _)) => add(tail),
+                    None => unreadable = true,
                 }
             }
             match replica.member_copy_held(epoch) {
@@ -1064,11 +1059,7 @@ impl Core {
             self.bk.sealed = self.bk.sealed.max(ch.epoch);
         }
         self.bk.role = Some(role);
-        // (Unreadable: what it holds counts from 0, which only ever
-        // acknowledges less; the holder sends again.)
-        let acked = replica.backup_acked(ch.epoch);
-        self.bk.acked = acked.unwrap_or(0);
-        self.bk.held.clear();
+        self.adopt_hold(ch.epoch, replica);
         // The members of the old group: who held the tail a later claimant
         // may ask; this node's copy outlives the fetch.
         let mut members: Vec<NodeId> = match &prev.inherited_tail {
@@ -1399,8 +1390,7 @@ impl Core {
                     return false;
                 }
                 self.bk.role = Some(role);
-                // (Unreadable: counts from 0, which only acknowledges less.)
-                self.bk.acked = replica.backup_acked(prev.epoch).unwrap_or(0);
+                self.adopt_hold(prev.epoch, replica);
                 let mut members: Vec<NodeId> = prev.backups.clone();
                 members.push(me);
                 members.sort_unstable();

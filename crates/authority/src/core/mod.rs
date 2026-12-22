@@ -2941,6 +2941,16 @@ pub struct Stats {
     /// Seals of a claimant left unanswered: this node's store could not be
     /// read (plan 43 C2e review: not an empty tail, not "I hold nothing").
     pub seal_tail_unreadable: u64,
+    /// This node as a backup: transactions received ahead of a gap and kept in
+    /// memory until it closed; stored tails found with a gap the log does not
+    /// carry (a store written before appends were kept contiguous: must stay
+    /// 0 otherwise), and the seals and kept copies answered only below one;
+    /// and the ones put off because the tail was not shown yet to continue
+    /// the log (`HoldProof`).
+    pub backup_ahead_waits: u64,
+    pub backup_tail_gaps: u64,
+    pub backup_gap_answers: u64,
+    pub backup_hold_unproven: u64,
     /// ADR-51: `SealTail { kept }` requests this node answered (it sealed the
     /// hold streams of the tenure and reported its kept rows), and the ones
     /// it refused (its own epoch carries the tenure; a newer renewal seen).

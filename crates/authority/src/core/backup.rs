@@ -920,16 +920,42 @@ pub(crate) enum GateFactCache {
     Unreadable,
 }
 
+/// Whether the tail stored for the role's epoch continues what the log
+/// carries. Its rows below are gone once shipped and trimmed, so the oldest
+/// row left is no proof by itself: a store written before appends were kept
+/// contiguous may hold rows from above a row that never arrived.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HoldProof {
+    /// It does: `acked` counts the stored rows.
+    #[default]
+    Joined,
+    /// Not shown yet (a restart over a log this replica has not caught up
+    /// with): `acked` counts what the log carries, and nobody is told what
+    /// the tail holds.
+    Unproven,
+    /// The log was read to its head and does not reach the oldest stored
+    /// row: the rows above the gap are kept and never counted.
+    Gap,
+}
+
 /// This node as a backup, and as a pre-S3 stream subscriber.
 #[derive(Debug, Default)]
 pub(crate) struct BackupState {
     pub role: Option<BackupRole>,
     /// The journal seq held through *contiguously* for `role`'s epoch.
     pub acked: u64,
-    /// Transactions persisted ahead of a gap (the holder pipelines
-    /// appends, and requests may overtake each other): `first -> last`,
-    /// folded into `acked` as the gap closes.
-    pub(crate) held: BTreeMap<u64, u64>,
+    /// See [`HoldProof`].
+    pub(crate) hold: HoldProof,
+    /// Where the stored tail ends, as far as this process wrote it (0: not
+    /// known): an append that starts past it is stored only if the store
+    /// finds the tail contiguous with it.
+    pub(crate) stored: u64,
+    /// Transactions received ahead of a gap (the holder pipelines appends,
+    /// and requests may overtake each other), by first row. In memory only,
+    /// and in nothing this node says it holds: stored once the gap closes,
+    /// else dropped, and sent again by the holder, whose appends are
+    /// answered short meanwhile.
+    pub(crate) held: BTreeMap<u64, BackupTx>,
     pub last_heard: WaitMs,
     /// The highest epoch sealed (persisted by the replica too).
     pub sealed: Epoch,
@@ -1636,7 +1662,7 @@ impl Core {
                 self.bk.role_unread = false;
                 if let Some(role) = role {
                     self.bk.role = Some(role);
-                    self.bk.acked = replica.backup_acked(role.epoch).unwrap_or(0);
+                    self.load_hold(role.epoch, replica);
                     self.bk.restarted = true;
                     self.lease.name_holder(role.holder, self.clk.honour);
                 }
@@ -1713,8 +1739,7 @@ impl Core {
         };
         if let Some(role) = role {
             self.bk.role = Some(role);
-            // (Unreadable: from 0, which only acknowledges less.)
-            self.bk.acked = replica.backup_acked(role.epoch).unwrap_or(0);
+            self.load_hold(role.epoch, replica);
             self.bk.last_heard = now.wait;
             self.bk.restarted = true;
             self.lease.name_holder(role.holder, self.clk.honour);
@@ -6586,9 +6611,7 @@ impl Core {
                     return;
                 }
                 self.bk.role = Some(role);
-                // (Unreadable: from 0, which only acknowledges less.)
-                self.bk.acked = replica.backup_acked(epoch).unwrap_or(0);
-                self.bk.held.clear();
+                self.load_hold(epoch, replica);
                 self.bk.candidacy = candidacy;
             }
         }
@@ -6604,34 +6627,223 @@ impl Core {
         // rows through the holder's shipped-through seq, `through`, are
         // durable in S3, so a batch may start past them). The holder
         // pipelines appends and requests can overtake each other, so a
-        // batch ahead of a gap is persisted and remembered, and folded
-        // into `acked` once the gap closes; the reply always names the
-        // contiguous hold. (A batch below `acked` is a retransmission:
-        // idempotent inserts, and `acked` never regresses.)
-        if !txs.is_empty() && replica.backup_append(epoch, &txs) {
-            self.stats.backup_persisted += txs.len() as u64;
-            for t in &txs {
-                if t.last > self.bk.acked {
-                    self.bk.held.insert(t.first, t.last);
-                }
-            }
-        }
-        if from_jseq - 1 <= through {
-            self.bk.acked = self.bk.acked.max(from_jseq - 1);
-        }
-        while let Some(last) = self.bk.held.remove(&(self.bk.acked + 1)) {
-            self.bk.acked = self.bk.acked.max(last);
-        }
-        let floor = self.bk.acked;
-        self.bk.held.retain(|_, last| *last > floor);
-        reply(self.bk.acked, false, fresh, out);
+        // batch ahead of a gap waits in memory and is stored once the gap
+        // closes; the reply always names the contiguous hold. (A batch
+        // below `acked` is a retransmission: idempotent inserts, and
+        // `acked` never regresses.)
+        //
         // Rows below the holder's shipped-through are in the log
         // (trimmed exactly by the segments we apply; this is the cheap
-        // bound meanwhile).
+        // bound meanwhile). Trimmed before the batch is stored: a batch
+        // that starts past them leaves no gap in the store then.
         if through > 0 {
             replica.backup_trim(epoch, through, &[]);
         }
+        self.bk.acked = self.bk.acked.max(through);
+        self.prove_hold(epoch, through, false, replica);
+        self.store_append(epoch, txs, replica);
+        // (What it stored may close the gap below rows an earlier process
+        // stored, and those the gap below what waits.)
+        if self.bk.hold != HoldProof::Joined {
+            self.prove_hold(epoch, through, false, replica);
+            self.store_append(epoch, Vec::new(), replica);
+        }
+        reply(self.bk.acked, false, fresh, out);
         self.arm_backup_watch(now, out);
+    }
+
+    /// Stores what of `txs`, and of the transactions waiting for a gap to
+    /// close, continues `acked`, and raises `acked` over it; the rest waits.
+    pub(crate) fn store_append(&mut self, epoch: Epoch, txs: Vec<BackupTx>, replica: &dyn Replica) {
+        let mut reach = self.bk.acked;
+        let mut store: Vec<BackupTx> = Vec::new();
+        for t in txs {
+            if t.first <= reach.saturating_add(1) {
+                reach = reach.max(t.last);
+                store.push(t);
+            } else {
+                self.stats.backup_ahead_waits += 1;
+                self.bk.held.insert(t.first, t);
+            }
+        }
+        while let Some(t) = self.bk.held.remove(&reach.saturating_add(1)) {
+            reach = reach.max(t.last);
+            store.push(t);
+        }
+        if let Some(first) = store.iter().map(|t| t.first).min() {
+            let stored = if first <= self.bk.stored.saturating_add(1) {
+                replica.backup_append(epoch, &store)
+            } else {
+                // The log carried `acked` past what is stored: rows a failed
+                // trim left below must not end up under a gap.
+                matches!(
+                    replica.backup_append_contiguous(epoch, &store),
+                    Some(constellation_meta::TailAppend::Held)
+                )
+            };
+            // (Not stored: answered short, and the holder sends it again.)
+            if stored {
+                self.stats.backup_persisted += store.len() as u64;
+                self.bk.acked = reach;
+                self.bk.stored = self.bk.stored.max(reach);
+            }
+        }
+        let floor = self.bk.acked;
+        self.bk.held.retain(|first, _| *first > floor);
+        // No more than the holder has in flight; the highest go first (the
+        // lowest are the next to be stored).
+        let most = self
+            .cfg
+            .backup_batch_rows
+            .max(1)
+            .saturating_mul(self.cfg.backup_max_inflight.max(1));
+        while self.bk.held.len() > most {
+            self.bk.held.pop_last();
+        }
+    }
+
+    /// The hold of the role's `epoch` begins from the store: at a start, or
+    /// with the role.
+    fn load_hold(&mut self, epoch: Epoch, replica: &dyn Replica) {
+        self.bk.acked = 0;
+        self.bk.stored = 0;
+        self.bk.held.clear();
+        self.bk.hold = HoldProof::Unproven;
+        self.prove_hold(epoch, 0, false, replica);
+    }
+
+    /// The hold of an `epoch` whose tail a claim adopted: its source answered
+    /// for it, and the store took it only contiguous. (Unreadable: counts
+    /// from 0, which only acknowledges less.)
+    pub(crate) fn adopt_hold(&mut self, epoch: Epoch, replica: &dyn Replica) {
+        self.bk.acked = replica.backup_acked(epoch).unwrap_or(0);
+        self.bk.stored = self.bk.acked;
+        self.bk.held.clear();
+        self.bk.hold = HoldProof::Joined;
+    }
+
+    /// Whether the stored tail of the role's `epoch` continues the log, while
+    /// that is not known: its oldest row follows what this replica applied,
+    /// what the holder says it shipped (`through`), or what is acknowledged.
+    /// Then `acked` counts the stored rows; else only what the log carries.
+    /// `at_head`: the log was read to its head since this process started.
+    /// Every row trimmed by an earlier process had shipped by then, so a tail
+    /// that does not continue it has a gap. (No append shows that: one sent
+    /// earlier may arrive later, with a lower `through`.)
+    ///
+    /// A log past the epoch no longer says where the epoch ended (a restart
+    /// or a bootstrap loses it): the tail counts as this node stored it.
+    /// Read as a gap, acknowledged rows would be dropped.
+    fn prove_hold(&mut self, epoch: Epoch, through: u64, at_head: bool, replica: &dyn Replica) {
+        if self.bk.hold == HoldProof::Joined {
+            return;
+        }
+        // (Unreadable: nothing is shown, and no gap either; `acked` stays,
+        // which only acknowledges less.)
+        let (Ok(logged), Some(tail), Some(hold)) = (
+            replica.applied_jseq_of(epoch),
+            replica.backup_tail(epoch),
+            replica.backup_acked(epoch),
+        ) else {
+            return;
+        };
+        let reach = logged.max(through).max(self.bk.acked);
+        let past = self.bk.hold == HoldProof::Unproven && replica.applied_epoch() > epoch;
+        let first = tail.first().map(|t| t.first);
+        if past || first.is_none_or(|first| first <= reach.saturating_add(1)) {
+            self.bk.hold = HoldProof::Joined;
+            self.bk.acked = self.bk.acked.max(hold);
+            self.bk.stored = hold;
+            return;
+        }
+        self.bk.acked = reach;
+        if at_head && self.bk.hold != HoldProof::Gap {
+            self.bk.hold = HoldProof::Gap;
+            self.stats.backup_tail_gaps += 1;
+            tracing::error!(
+                node = self.cfg.node_id,
+                epoch,
+                missing_from = reach.saturating_add(1),
+                missing_to = first.map(|f| f.saturating_sub(1)),
+                rows_above = tail.len(),
+                rows_above_to = tail.last().map(|t| t.last),
+                "the stored backup tail has a gap the log does not carry: the rows above it are \
+                 kept and not counted as held"
+            );
+        }
+    }
+
+    /// The log was read to its head.
+    pub(crate) fn hold_at_head(&mut self, replica: &dyn Replica) {
+        if let Some(role) = self.bk.role {
+            self.prove_hold(role.epoch, 0, true, replica);
+        }
+    }
+
+    /// What this node holds as the backup of the role's `epoch`, for whoever
+    /// acts on it as the group's: the contiguous rows and where they end.
+    /// `None`: unreadable, or not shown yet to continue the log. An answer
+    /// cut short there would drop acknowledged rows; asked again later, the
+    /// log has caught up.
+    pub(crate) fn role_tail(
+        &mut self,
+        epoch: Epoch,
+        replica: &dyn Replica,
+    ) -> Option<(Vec<BackupTx>, u64)> {
+        self.prove_hold(epoch, 0, false, replica);
+        let held = match self.bk.hold {
+            HoldProof::Joined => replica.backup_acked(epoch)?,
+            HoldProof::Unproven => {
+                self.stats.backup_hold_unproven += 1;
+                tracing::info!(
+                    node = self.cfg.node_id,
+                    epoch,
+                    logged = self.bk.acked,
+                    "the stored backup tail is not shown yet to continue the log: not answered from"
+                );
+                return None;
+            }
+            HoldProof::Gap => self.bk.acked,
+        };
+        let mut tail = replica.backup_tail(epoch)?;
+        if self.bk.hold == HoldProof::Gap {
+            self.stats.backup_gap_answers += 1;
+            tracing::warn!(
+                node = self.cfg.node_id,
+                epoch,
+                through = held,
+                rows_above_from = tail.first().map(|t| t.first),
+                rows_above_to = tail.last().map(|t| t.last),
+                "answering for a backup tail with a gap: the rows above it are not in the answer"
+            );
+        }
+        tail.retain(|t| t.last <= held);
+        Some((tail, held))
+    }
+
+    /// The hold a takeover's gate re-ships through (its log is at the head).
+    pub(crate) fn gate_hold(&mut self, epoch: Epoch, replica: &dyn Replica) -> u64 {
+        if self.bk.role.is_some_and(|r| r.epoch == epoch) {
+            self.prove_hold(epoch, 0, true, replica);
+            if self.bk.hold != HoldProof::Joined {
+                return self.bk.acked;
+            }
+        }
+        // (Unreadable: the contiguous hold this node keeps of its role's
+        // epoch in memory, the same quantity.)
+        replica.backup_acked(epoch).unwrap_or(self.bk.acked)
+    }
+
+    /// The role ended with its tail kept elsewhere, or void: the stored rows
+    /// go, but for those above a gap, which nothing else has a trace of (a
+    /// later tenure's trim removes them).
+    pub(crate) fn drop_ended_tail(&mut self, replica: &dyn Replica) {
+        self.bk.role = None;
+        self.bk.acked = 0;
+        self.bk.held.clear();
+        if self.bk.hold != HoldProof::Gap {
+            replica.backup_clear();
+        }
     }
 
     /// Plan 37 §8: the holder this node backs is about to be replaced by
@@ -7546,10 +7758,7 @@ impl Core {
                     epoch = lease.epoch,
                     "no longer a listed backup; discarding the backup tail"
                 );
-                self.bk.role = None;
-                self.bk.acked = 0;
-                self.bk.held.clear();
-                replica.backup_clear();
+                self.drop_ended_tail(replica);
             }
             None => {
                 self.bk.role = None;
@@ -7570,7 +7779,7 @@ impl Core {
         role: BackupRole,
         replica: &dyn Replica,
     ) -> bool {
-        let Some(acked) = replica.backup_acked(role.epoch) else {
+        let Some((tail, acked)) = self.role_tail(role.epoch, replica) else {
             return false;
         };
         // (Not what the log carries already: rows of the epoch this replica
@@ -7582,9 +7791,6 @@ impl Core {
         // carried it: delegated-holder-cut seed 170. A subscriber's committed
         // stream entry of it retires by its rid then.)
         let Ok(shipped) = replica.applied_jseq_of(role.epoch) else {
-            return false;
-        };
-        let Some(tail) = replica.backup_tail(role.epoch) else {
             return false;
         };
         // (Kept contiguous below its top row: a hole, or a delegate's row,
@@ -8014,10 +8220,7 @@ impl Core {
                 // ships); the backup tail itself is void. (Before the trim
                 // below, which drops every older epoch of the tail.)
                 if self.keep_tail_as_member_copy(role, replica) {
-                    self.bk.role = None;
-                    self.bk.acked = 0;
-                    self.bk.held.clear();
-                    replica.backup_clear();
+                    self.drop_ended_tail(replica);
                 }
             } else {
                 replica.backup_trim(epoch, through, rows);
@@ -8153,15 +8356,24 @@ impl Core {
         // after what the store holds of this epoch; the batch must still
         // follow it (anything else is parked as before).
         if self.epoch.open && self.bk.ahead_next.is_none_or(|(e, _)| e != epoch) {
-            let Ok(held) = replica.streamed_tip(epoch) else {
+            let (Ok(held), Ok(shipped)) =
+                (replica.streamed_tip(epoch), replica.applied_jseq_of(epoch))
+            else {
                 self.stats.streamed_dropped += txs.len() as u64;
                 return;
             };
             let lo = held.map_or(1, |t| t + 1);
-            // The rows before the batch's first are in the log (a segment
-            // carries a prefix of an epoch's journal): the batch continues it.
+            // Every row before the batch's first is in the log: the batch
+            // continues it. Every one, not the last alone: a segment may
+            // carry a row ahead of a deferred one, and this node's ack covers
+            // the deferred row too, which it may never have received.
+            let logged = lo.max(shipped.saturating_add(1));
             let next = match txs.first() {
-                Some(t) if t.first > lo && replica.row_in_log(epoch, t.first - 1) => t.first,
+                Some(t)
+                    if t.first > lo && (logged..t.first).all(|s| replica.row_in_log(epoch, s)) =>
+                {
+                    t.first
+                }
                 _ => lo,
             };
             self.bk.ahead_next = Some((epoch, next));
