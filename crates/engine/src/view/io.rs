@@ -928,7 +928,10 @@ impl View {
             }
             state.file_len
         } else {
-            manifest.file_len
+            // A list of its own keeps the chunks a truncate cut off.
+            let cs = u64::from(self.chunk_size);
+            chunks.retain(|index, _| *index * cs < manifest.file_len);
+            self.committed_size(ino, &manifest)?
         };
         if offset >= file_len {
             return Err(Code::NoDeviceOrAddress);

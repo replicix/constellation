@@ -440,6 +440,11 @@ fn compare(seeks: bool, only: impl Fn(&Call) -> bool) {
 }
 
 #[test]
+fn a_truncated_file_seeks_like_a_local_one() {
+    compare(true, |call| matches!(call, Call::Close));
+}
+
+#[test]
 fn fallocate_of_a_truncated_file_goes_by_its_size() {
     compare(false, |call| matches!(call, Call::Fallocate(..)));
 }
