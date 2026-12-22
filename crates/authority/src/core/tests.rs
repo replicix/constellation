@@ -102272,6 +102272,226 @@ mod route_fence_root {
         );
     }
 
+    /// The root's own op `seq`, in doubt, parked unexecuted
+    /// (`ExecuteLocal`) under the sticky generation of node 3, with its
+    /// settle running: nothing ends the park while node 3 renews.
+    fn parked_settle(h: &mut Harness, d1: Ino, seq: u64) -> Rid {
+        let rig = super::echo_holes::Rig::start(h, d1, seq, true);
+        let rid = rig.rid;
+        h.core.clients.get_mut(&rid).expect("parked").settle = true;
+        assert!(h.core.dl.pending_exec.contains(&rid), "the op is parked");
+        assert!(h.core.has_exec_parks());
+        rid
+    }
+
+    /// The settle's ask of node 3, sent while the op stays parked
+    /// (`hold_final_ask` sends it so).
+    fn ask_beside_the_park(h: &mut Harness, rid: Rid, gen: u64) -> OpId {
+        let now = h.clk();
+        let mut out = Vec::new();
+        h.core.send_forward(now, rid, 3, gen, &h.meta, &mut out);
+        let req = sends(&out).into_iter().find_map(|(to, m)| match m {
+            PeerMsg::MutateRequest { req, .. } if to == 3 => Some(*req),
+            _ => None,
+        });
+        assert!(h.core.dl.pending_exec.contains(&rid), "still parked");
+        req.expect("the holder is asked")
+    }
+
+    fn answer_from_3(h: &mut Harness, req: OpId, outcome: MutateOutcome, gen: u64) -> Vec<Action> {
+        h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::MutateReply {
+                req,
+                outcome,
+                base: None,
+                position: Position::ZERO,
+                gen,
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed: false,
+                non_stealable: false,
+                stamp: None,
+            },
+        })
+    }
+
+    fn told(out: &[Action], rid: Rid) -> Vec<ClientReply> {
+        out.iter()
+            .filter_map(|a| match a {
+                Action::Reply { rid: r, reply, .. } if *r == rid => Some(reply.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn abandoned_row(rid: Rid) -> LogRecord {
+        LogRecord::Refused {
+            rid,
+            code: crate::core::client::ABANDONED_CODE,
+        }
+    }
+
+    /// Fires the op's client deadline, at the instant it stands at.
+    fn fire_deadline(h: &mut Harness, rid: Rid) -> Vec<Action> {
+        h.hold(2, None);
+        let now = h.clk();
+        let mut out = Vec::new();
+        h.core.client_deadline(now, rid, false, &h.meta, &mut out);
+        out
+    }
+
+    /// Nothing of `rid` is left behind: no client, no park, no mark that
+    /// drops the outcomes of a later attempt.
+    fn assert_gone(h: &Harness, rid: Rid) {
+        assert!(!h.core.clients.contains_key(&rid));
+        assert!(!h.core.dl.pending_exec.contains(&rid), "the mark leaked");
+        assert!(!h.core.has_exec_parks(), "the park leaked");
+    }
+
+    /// lostreply (`far-root-own-appends` seed 1860): the root's own settle is
+    /// parked unexecuted under a sticky generation and its holder, asked
+    /// beside the park, answers for good. The answer ends the op, and its
+    /// park with it. Fails on the parent: `finish` drops the answer (the
+    /// execution is parked), and the client is never told.
+    #[test]
+    fn a_holders_answer_ends_an_op_whose_execution_is_still_parked() {
+        let (mut h, d1, gen) = sticky_root();
+        let rid = parked_settle(&mut h, d1, 1);
+        peers(&mut h, Some(true));
+        let req = ask_beside_the_park(&mut h, rid, gen);
+        let out = answer_from_3(&mut h, req, MutateOutcome::Abandoned, gen);
+        assert_eq!(
+            told(&out, rid),
+            vec![ClientReply::Outcome(MutateOutcome::Abandoned)]
+        );
+        assert_gone(&h, rid);
+    }
+
+    /// lostreply (`far-root-own-appends-dark` seed 29): the holder's `Held`
+    /// takes the op off `Recalling` with its execution still parked, and the
+    /// log answers the rid by the deadline. The deadline's answer leaves.
+    /// Fails on the parent: dropped, with the last timer of the op spent.
+    #[test]
+    fn a_deadline_answers_from_the_log_an_op_whose_execution_is_still_parked() {
+        let (mut h, d1, gen) = sticky_root();
+        let rid = parked_settle(&mut h, d1, 1);
+        peers(&mut h, Some(true));
+        let req = ask_beside_the_park(&mut h, rid, gen);
+        let out = answer_from_3(&mut h, req, MutateOutcome::held(1_000), gen);
+        assert!(told(&out, rid).is_empty(), "{out:?}");
+        assert!(h.core.dl.pending_exec.contains(&rid), "still parked");
+        let seq = Replica::applied_seq(&h.meta).unwrap() + 1;
+        Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], &[abandoned_row(rid)]).unwrap();
+        let out = fire_deadline(&mut h, rid);
+        assert_eq!(
+            told(&out, rid),
+            vec![ClientReply::Outcome(MutateOutcome::Abandoned)]
+        );
+        assert_gone(&h, rid);
+    }
+
+    /// lostreply: the same op with no outcome anywhere ends in doubt, never
+    /// with an outcome, and leaves neither its park nor its mark, which
+    /// would drop the answers of the client's next attempt by the same rid.
+    /// Fails on the parent: both stay.
+    #[test]
+    fn an_in_doubt_end_leaves_no_parked_execution_behind() {
+        let (mut h, d1, gen) = sticky_root();
+        let rid = parked_settle(&mut h, d1, 1);
+        peers(&mut h, Some(true));
+        let req = ask_beside_the_park(&mut h, rid, gen);
+        answer_from_3(&mut h, req, MutateOutcome::held(1_000), gen);
+        // (The deadline moves while the holder's last word is fresh; then it
+        // ends the op.)
+        let mut heard = Vec::new();
+        for _ in 0..30 {
+            h.advance(4_000);
+            let out = fire_deadline(&mut h, rid);
+            heard.extend(told(&out, rid));
+            if !heard.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(heard, vec![ClientReply::InDoubt]);
+        assert_gone(&h, rid);
+    }
+
+    /// lostreply: an op routed again while parked has one park, the new one,
+    /// and its answer ends it (an older one left behind would hold back every
+    /// re-delegation). Fails on the parent: two parks.
+    #[test]
+    fn an_op_parked_again_has_one_park_and_its_answer_ends_it() {
+        let (mut h, d1, gen) = sticky_root();
+        let rid = parked_settle(&mut h, d1, 1);
+        peers(&mut h, Some(true));
+        let now = h.clk();
+        let wait = BTreeSet::from([crate::core::delegate::wait_id(gen)]);
+        h.core.park_exec_local(now, (wait, None), None, rid, false);
+        let req = ask_beside_the_park(&mut h, rid, gen);
+        let out = answer_from_3(&mut h, req, MutateOutcome::Abandoned, gen);
+        assert_eq!(told(&out, rid).len(), 1);
+        assert_gone(&h, rid);
+    }
+
+    /// lostreply: what is no answer (`Busy`, `Held`) still leaves a parked
+    /// execution alone: the park's own release finishes the op.
+    #[test]
+    fn a_non_answer_leaves_the_parked_execution_alone() {
+        let (mut h, d1, _gen) = sticky_root();
+        let rid = parked_settle(&mut h, d1, 1);
+        let now = h.clk();
+        let mut out = Vec::new();
+        for outcome in [MutateOutcome::Busy, MutateOutcome::held(10)] {
+            h.core.finish(now, rid, outcome, &h.meta, &mut out);
+        }
+        assert!(told(&out, rid).is_empty(), "{out:?}");
+        assert!(h.core.clients.contains_key(&rid));
+        assert!(h.core.dl.pending_exec.contains(&rid));
+        assert!(h.core.has_exec_parks());
+    }
+
+    /// lostreply, the release that was missing: the holder's stream brings
+    /// its *refusal* of the parked op's rid to the root's journal. The park
+    /// is released as for an executed row (`release_exec_parks_completed`),
+    /// and the answer waits for the row's commit: not told while the row is
+    /// in this journal alone, told once the archive has it. Fails on the
+    /// parent: only an executed row released the park.
+    #[test]
+    fn a_streamed_refusal_releases_the_parked_op_once_it_is_archived() {
+        let (mut h, d1, gen) = sticky_root();
+        let rid = parked_settle(&mut h, d1, 1);
+        peers(&mut h, Some(true));
+        let idx = h.core.dl.gens[&gen].cursor + 1;
+        let out = deliver_stream(
+            &mut h,
+            3,
+            gen,
+            vec![constellation_meta::DelegateTx {
+                idx,
+                rid: Some(rid),
+                records: vec![abandoned_row(rid)],
+                deps: Position::ZERO,
+            }],
+            None,
+        );
+        assert!(
+            Replica::completed_outcome(&h.meta, rid).unwrap().is_some(),
+            "the root appended the refusal"
+        );
+        assert!(told(&out, rid).is_empty(), "told uncommitted: {out:?}");
+        assert!(
+            !h.core.dl.pending_exec.contains(&rid),
+            "the park is released"
+        );
+        let out = h.archive_lands();
+        assert_eq!(
+            told(&out, rid),
+            vec![ClientReply::Outcome(MutateOutcome::Abandoned)]
+        );
+        assert_gone(&h, rid);
+    }
+
     /// s3hold (review S2), `ack=s3`: only the reply to a counted send lowers
     /// `ns_open_sends`: a `Fenced` or `Stale` to a send that was not counted
     /// (a routed-0 one) leaves the count of an earlier send that may have run.
