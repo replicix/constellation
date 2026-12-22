@@ -5560,7 +5560,7 @@ impl Core {
         if self.on_release_probe_failed(req) {
             return;
         }
-        if self.on_deleg_request_failed(now, req, out) {
+        if self.on_deleg_request_failed(now, req, replica, out) {
             return;
         }
         if self.on_lock_request_failed(now, req, to, outage, replica, out) {

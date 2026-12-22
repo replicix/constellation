@@ -1353,10 +1353,12 @@ impl DelegateState {
     }
 
     /// A stream that never lapses with rows only a root can acknowledge: it
-    /// runs, and it executed rows the root has not acknowledged
-    /// (`Core::deleg_rootless_acquire`, the failed renewal's lease read).
-    fn strands_rows(&self) -> bool {
-        self.non_stealable && !self.stopped && self.executed > self.streamed_through
+    /// runs, and its last row (`idx`, `Replica::delegate_idx`) is above what
+    /// the root has acknowledged (`Core::deleg_rootless_acquire`, the failed
+    /// renewal's lease read). (Not `executed`: it counts from 0 in a restarted
+    /// process, and leaves out what the engine's fast path ran.)
+    fn strands_rows(&self, idx: u64) -> bool {
+        self.non_stealable && !self.stopped && idx > self.streamed_through
     }
 
     /// A restart's remnant (installed again after the restart for a release
@@ -9338,7 +9340,11 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         if !self.lease.claimable_observed(now, &self.cfg)
-            || !self.dl.mine.values().any(DelegateState::strands_rows)
+            || !self
+                .dl
+                .mine
+                .iter()
+                .any(|(gen, d)| d.strands_rows(replica.delegate_idx(*gen)))
         {
             return;
         }
@@ -10201,6 +10207,7 @@ impl Core {
         &mut self,
         now: Now,
         req: OpId,
+        replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> bool {
         // The off-core lane's request failed at the transport (the
@@ -10271,7 +10278,7 @@ impl Core {
                     .dl
                     .mine
                     .get(&gen)
-                    .is_some_and(DelegateState::strands_rows)
+                    .is_some_and(|d| d.strands_rows(replica.delegate_idx(gen)))
                 {
                     self.deleg_learn_root(now, out);
                 }

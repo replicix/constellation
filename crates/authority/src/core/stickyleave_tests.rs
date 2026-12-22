@@ -355,6 +355,35 @@ fn a_row_the_old_root_logged_is_answered_once_and_not_shipped_again() {
     assert_eq!(shipped, 0, "the logged row shipped again");
 }
 
+/// The holder's process restarted after it wrote the row: it has executed
+/// nothing since, and knows no root to stream to. A row that the log lacks
+/// waits for a root all the same; with none, no lease is taken.
+#[test]
+fn a_restarted_sticky_holder_acquires_the_released_lease_for_a_row_the_log_lacks() {
+    for logged in [false, true] {
+        let mut h = sticky_holder(true);
+        if logged {
+            h.meta
+                .note_log_idx(7, h.meta.delegate_idx(7).unwrap())
+                .unwrap();
+        }
+        h.core = Core::new(h.core.config().clone());
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        out.extend(poke(&mut h));
+        let d = &h.core.dl.mine[&7];
+        assert!(d.non_stealable && !d.stopped, "setup: the stream goes on");
+        let reads = lease_gets(&out);
+        assert_eq!(reads.len(), 1, "a holder without a root reads the lease");
+        lease_read(&mut h, reads[0], true);
+        assert_eq!(
+            h.core.acquiring_for("delegate-rootless"),
+            !logged,
+            "logged {logged}"
+        );
+    }
+}
+
 /// A failed acquisition (the store errs on its read) is asked for again by
 /// the next failed renewal's read, a stream tick later.
 #[test]

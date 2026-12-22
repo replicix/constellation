@@ -29968,13 +29968,16 @@ fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
 /// held a settle), at lr: 412 of 0 to 2,999 takes its place.)
 /// (A stranded sticky holder's lease read moved 412 and 562 off the path, both
 /// at lr: 416 and 538 of 0 to 1,499 take their places.)
+/// (A lease read for the rows of a restarted holder moved 1178 off the path:
+/// 1183 takes its place. Of 0 to 2,999, plain, a gate held a settle in 67 seeds
+/// before and in 65 after.)
 #[test]
 fn gbusy_a_gated_root_holds_a_settle_until_it_opens() {
     let (mut failed, mut held) = (Vec::new(), 0);
     for (seed, lr) in [
         (205, false),
         (1118, false),
-        (1178, false),
+        (1183, false),
         (644, true),
         (416, true),
         (538, true),
@@ -30256,22 +30259,27 @@ fn relunr_a_release_in_doubt_holds_the_settle() {
 /// at lr against the fence's allowance plus floor of 1.8 s); its rules and its wiring into `judge_runs` are pinned by
 /// `sim/reach.rs`'s unit tests. Non-vacuous: the settle-commit cause is
 /// counted; the doubt cause is not; no late landing.
+/// (A lease read for the rows of a restarted holder moved 865 off the path, the
+/// only one of its label's seeds 0 to 2,999 that was on it. Of `flex-tight+unsettled`
+/// at lr, 0 to 399, 161 and 280 are; without the bound both fail.)
 #[test]
 fn i4_a_root_run_too_short_to_commit_is_none_in_time_not_a_violation() {
-    let label = "sticky-s4-root-restart+unsettled";
-    let config = SimConfig {
-        lease_reads: SLOW_LEASE_READS,
-        ..label_config(label)
-    };
-    let report = run_seed(865, config).unwrap_or_else(|e| panic!("{label} seed 865: {e}"));
-    assert_eq!(report.late_landings, 0);
-    let cause = |c: &str| report.unsettled_causes.get(c).copied().unwrap_or(0);
-    assert_eq!(cause(sim::reach::CAUSE_HOLDER_IN_DOUBT), 0);
-    assert!(
-        cause(sim::reach::CAUSE_UNDER_SETTLE_COMMIT) > 0,
-        "nothing counted (vacuous): {:?}",
-        report.unsettled_causes
-    );
+    let label = "flex-tight+unsettled";
+    for seed in [161, 280] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config(label)
+        };
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+        assert_eq!(report.late_landings, 0);
+        let cause = |c: &str| report.unsettled_causes.get(c).copied().unwrap_or(0);
+        assert_eq!(cause(sim::reach::CAUSE_HOLDER_IN_DOUBT), 0);
+        assert!(
+            cause(sim::reach::CAUSE_UNDER_SETTLE_COMMIT) > 0,
+            "nothing counted (vacuous): {:?}",
+            report.unsettled_causes
+        );
+    }
 }
 
 /// ADR-58's in-doubt amendment, the control (review N6): seed 1204 of
@@ -32119,6 +32127,9 @@ fn ackfix_loss_cells_fire_under_the_negative_control() {
 /// `deposed_root_strands_own_stream` off the path: 60 and 215 of 0 to 1,499
 /// took their places; it moved seed 1 of `root_ignores_touched` to an I1r
 /// failure no expected oracle names: 2 of 0 to 119 took its place.)
+/// (A lease read for the rows of a restarted holder moved seed 215 of
+/// `deposed_root_strands_own_stream` off the path: 930 takes its place. Of 0 to
+/// 3,999 the oracle fired in 4 seeds before and in 5 after.)
 #[test]
 fn the_controls_also_fire_under_the_fixes_answers() {
     type Pin = (
@@ -32153,7 +32164,7 @@ fn the_controls_also_fire_under_the_fixes_answers() {
                 ..far_root_writes_paused_config()
             },
             far_root_writes_paused_config(),
-            &[525, 215],
+            &[525, 930],
             &["deposed_root_strands_own_stream"],
         ),
         (
