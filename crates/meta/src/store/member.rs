@@ -2317,15 +2317,17 @@ pub(crate) fn member_rules_tx(
             // stays above it, as for a covered row, or the copy's contiguous
             // hold would stop below the gap and drop the answered rows past
             // it (`tail_answer_gaps`, flex-tight-late-applied seed 1956).
+            // (So with an `Unvouched` row: its requester asks again.)
             if f.first_of_epoch
                 && f.epoch > e
                 && follows.contains(&e)
                 && !row.tx.records.is_empty()
-                && row
-                    .tx
-                    .records
-                    .iter()
-                    .all(|r| matches!(r, LogRecord::RequesterFloor { .. }))
+                && row.tx.records.iter().all(|r| {
+                    matches!(
+                        r,
+                        LogRecord::RequesterFloor { .. } | LogRecord::Unvouched { .. }
+                    )
+                })
             {
                 meta.release_row_tx(tx, member_epoch(e), first);
                 let hole = MemberTx {

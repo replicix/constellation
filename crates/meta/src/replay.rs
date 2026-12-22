@@ -154,6 +154,7 @@ impl TouchSet {
             | LogRecord::Refused { .. }
             | LogRecord::InboxAck { .. }
             | LogRecord::RequesterFloor { .. }
+            | LogRecord::Unvouched { .. }
             | LogRecord::DelegateNode { .. }
             | LogRecord::SubtreeReleased { .. }
             | LogRecord::StreamReleased { .. }
@@ -1290,6 +1291,11 @@ fn apply_one(
                     pins: pins.clone(),
                 },
             )?;
+            Ok(Applied::Done)
+        }
+        LogRecord::Unvouched { .. } if !durable => Ok(Applied::Done),
+        LogRecord::Unvouched { rid } => {
+            meta.set_unvouched_tx(tx, *rid, 0);
             Ok(Applied::Done)
         }
         LogRecord::InboxAck { .. } if !durable => Ok(Applied::Done),

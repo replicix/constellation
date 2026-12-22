@@ -2105,6 +2105,7 @@ impl Core {
                     None => MutateOutcome::Errno(Code::Exists),
                 }
             }
+            Err(MetaError::OutcomeTrimmed) => self.refuse_unvouched(rid, asker, replica),
             Err(e) => {
                 let code = e.code();
                 self.record_refusal(rid, code, Some(op), asker, replica);
@@ -2172,6 +2173,36 @@ impl Core {
         }
         self.stats.refusals_journaled += 1;
         true
+    }
+
+    /// ADR-88: nothing here tells whether `rid` ran (`Meta::outcome_trimmed`):
+    /// it is not run, and the log says so with a row that is no outcome of it
+    /// (`LogRecord::Unvouched`). The log may carry the outcome before that row,
+    /// so the answer decides nothing: a replay's requester looks once it has
+    /// the row from the log (`Core::drain_tick`). `Busy`: not journaled.
+    pub(crate) fn refuse_unvouched(
+        &mut self,
+        rid: Rid,
+        asker: super::Asker,
+        replica: &dyn Replica,
+    ) -> MutateOutcome {
+        let _class = self.journal_class_for(asker);
+        self.unvouched(rid, replica.journal_unvouched(rid))
+    }
+
+    /// The answer to a rid whose [`constellation_meta::LogRecord::Unvouched`]
+    /// was `journaled`.
+    pub(crate) fn unvouched(
+        &mut self,
+        rid: Rid,
+        journaled: Result<(), MetaError>,
+    ) -> MutateOutcome {
+        if let Err(error) = journaled {
+            tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not journal that an operation is not run again");
+            return MutateOutcome::Busy;
+        }
+        self.stats.unvouched_refusals += 1;
+        MutateOutcome::Errno(constellation_meta::OUTCOME_TRIMMED_CODE)
     }
 
     /// Plan 43 C2 (§5.3 item 5): settle `rid` as the root, which has no

@@ -860,7 +860,12 @@ pub struct Meta {
     pub(crate) recent_over_cap: AtomicU64,
     /// ADR-88: outcomes may have been trimmed that this store does not know
     /// of (`store::trims`; the durable entry is in `local`).
-    pub(crate) trims_unknown: AtomicBool,
+    pub(crate) trims_known: std::sync::atomic::AtomicU8,
+    /// `store::trims`: the log or this journal has an `Unvouched` row.
+    pub(crate) any_unvouched: AtomicBool,
+    /// Own ops whose streamed row was adopted in place since the last
+    /// [`Meta::refresh_replayable`].
+    pub(crate) adopted_own: std::sync::Mutex<Vec<crate::rid::Rid>>,
     pub(crate) floors:
         std::sync::Mutex<std::collections::HashMap<(u64, u32), crate::floor::FloorPins>>,
     /// Plan 30 §M3b: the lease epoch this node currently executes under
@@ -1881,7 +1886,9 @@ impl Meta {
             recent: std::sync::Mutex::new(std::collections::HashMap::new()),
             recent_pos: Arc::new(RecentPositions::default()),
             floors: std::sync::Mutex::new(std::collections::HashMap::new()),
-            trims_unknown: AtomicBool::new(true),
+            trims_known: std::sync::atomic::AtomicU8::new(trims::TrimsKnown::Nothing as u8),
+            any_unvouched: AtomicBool::new(false),
+            adopted_own: Default::default(),
             recent_over_cap: AtomicU64::new(0),
             holder_epoch: Arc::new(AtomicU64::new(0)),
             holder_append_tip: AtomicU64::new(0),

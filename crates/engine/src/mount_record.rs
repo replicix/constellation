@@ -65,3 +65,91 @@ pub async fn reassert(
     .await?;
     Ok((node, record))
 }
+
+/// ADR-88: a replica from a commit without the log's facts, or from a version
+/// before the trim marks, does not know which outcomes were trimmed before it.
+/// Tell it whose they can be: the incarnations up to each node's last mount.
+/// `own`: this node and the incarnation of this mount, which began after the
+/// replica was loaded (`None`: a rebuild while mounted, in doubt as any). Node
+/// ids are never used again, so one enrolled later is not among them.
+///
+/// Not told (the registry could not be read), the replica goes on refusing any
+/// replay of a dead rid it has no outcome of; the next mount asks again.
+pub(crate) async fn scope_trims(store: Arc<dyn ObjectStore>, meta: &Meta, own: Option<(u64, u32)>) {
+    if !meta.trims_unscoped() {
+        return;
+    }
+    let scoped = async {
+        let mut existing = Vec::new();
+        for id in constellation_store_s3::list_node_ids(store.clone()).await? {
+            let last = match own.filter(|(node, _)| *node == id) {
+                Some((_, incarnation)) => Some(incarnation.saturating_sub(1)),
+                None => constellation_store_s3::mount::last_incarnation(store.as_ref(), id).await?,
+            };
+            // (Without a record nothing says which there were.)
+            existing.push((id, last.unwrap_or(u32::MAX)));
+        }
+        anyhow::Ok(meta.scope_trims(existing)?)
+    };
+    if let Err(error) = scoped.await {
+        tracing::warn!(%error, "the nodes' last mounts could not be read: a replay whose outcome is unknown stays refused for all of them until the next mount");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only an incarnation that may have begun before the replica was loaded
+    /// is in doubt: this node's own new one is not, nor one of a node that
+    /// enrolled later.
+    #[tokio::test]
+    async fn a_loaded_replica_doubts_only_the_incarnations_before_it() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let id = constellation_store_s3::claim_node_id(store.clone())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        // Node 0 mounted twice, node 1 is this one, node 2 has no record.
+        let other = Meta::open_in_memory().unwrap();
+        for _ in 0..2 {
+            constellation_authority::mount::adopt_in_registry(
+                store.clone(),
+                &other,
+                ids[0],
+                Backend::Conditional,
+            )
+            .await
+            .unwrap();
+        }
+        let meta = Meta::open_in_memory().unwrap();
+        meta.begin_bootstrap().unwrap();
+        meta.finish_bootstrap().unwrap();
+        assert!(meta.trims_unscoped());
+        scope_trims(store.clone(), &meta, Some((ids[1], 5))).await;
+        assert!(!meta.trims_unscoped());
+        let late = constellation_store_s3::claim_node_id(store).await.unwrap();
+        let floor = constellation_meta::FloorPins {
+            floor: 9,
+            pins: Vec::new(),
+        };
+        let in_doubt = |node, incarnation| {
+            meta.journal_requester_floor(node, incarnation, &floor)
+                .unwrap();
+            meta.outcome_trimmed(constellation_meta::Rid {
+                node,
+                incarnation,
+                seq: 3,
+            })
+            .unwrap()
+        };
+        assert!(in_doubt(ids[0], 1) && in_doubt(ids[0], 2));
+        assert!(!in_doubt(ids[0], 3), "it began after the load");
+        assert!(in_doubt(ids[1], 4) && !in_doubt(ids[1], 5));
+        assert!(in_doubt(ids[2], 1), "no record tells");
+        assert!(!in_doubt(late, 1));
+    }
+}

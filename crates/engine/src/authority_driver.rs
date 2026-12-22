@@ -8681,6 +8681,7 @@ pub(crate) async fn rebuild_replica(
         .await
         .context("bootstrapping the shared log for a deposition rebuild")?;
     let side = Meta::open(&view_path)?;
+    crate::mount_record::scope_trims(log.inner().clone(), &side, None).await;
     let keep = keep_orphans().context("listing the open orphans to keep")?;
     meta.replace_ns_from_rebuilt(&side, &keep)?;
     drop(side);

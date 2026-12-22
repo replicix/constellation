@@ -18,10 +18,9 @@ enum Away {
 enum Has {
     /// A shadow of the answer of a designee, whose generation it knows.
     Shadow,
-    /// (With a floor from a version that did not pin it.) An acknowledged op of its own in the replay queue, which the holder
-    /// has just run: the answer did not arrive. It was deposed while the op's
-    /// row was held back (an upload was pending) and a later row of its floor
-    /// had shipped.
+    /// (With a floor from a version that did not pin it.) An acknowledged op
+    /// of its own in the replay queue, which the holder has just run: the
+    /// answer did not arrive.
     Queued,
 }
 
@@ -43,6 +42,17 @@ enum Holder {
     Tailed,
     /// A node that loaded a commit from after the trim.
     Bootstrapped,
+}
+
+/// When the requester gets the log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Log {
+    /// Before anything else once it is back.
+    First,
+    /// After the holder answered its replay.
+    Late,
+    /// As [`Log::Late`], from a commit whose outcomes were trimmed.
+    Pruned,
 }
 
 /// The designee's generation.
@@ -178,8 +188,30 @@ fn fire_due(holder: &mut Harness, requester: &mut Harness, link: Link, sent: &mu
     panic!("the requester's timers never rest");
 }
 
-/// `tails`: the requester gets the log before anything else once it is back.
-fn away_and_back(has: Has, away: Away, back: Holder, tails: bool) {
+/// The rows of `h`'s journal, which are in the log from now on.
+fn ship(h: &mut Harness) -> Vec<LogRecord> {
+    let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
+    let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
+    h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
+/// `(rid, what)`: the row an unvouched refusal leaves, and no outcome.
+fn assert_unvouched(records: &[LogRecord], rid: Rid, case: &str) {
+    let rows: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            matches!(r, LogRecord::Unvouched { rid: x } | LogRecord::Completed { rid: x }
+                | LogRecord::Refused { rid: x, .. } if *x == rid)
+        })
+        .collect();
+    assert!(
+        matches!(rows[..], [LogRecord::Unvouched { .. }]),
+        "{case}: {rows:?}"
+    );
+}
+
+fn away_and_back(has: Has, away: Away, back: Holder, log: Log) {
     let (mut holder, mut requester) = pair();
     requester.make_designated();
     let window = holder.core.dl_t().settle_window;
@@ -231,22 +263,14 @@ fn away_and_back(has: Has, away: Away, back: Holder, tails: bool) {
 
     // The requester is away. Its op is in the log; another node's newer
     // value follows.
-    let rows = MetaStore::take_journal(&holder.meta, usize::MAX).unwrap();
-    let mut records: Vec<_> = rows.iter().map(|(_, r)| r.clone()).collect();
-    let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
-    holder.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+    let mut records = ship(&mut holder);
     let other = Rid {
         node: 3,
         incarnation: 1,
         seq: 1,
     };
     constellation_meta::execute_mutate(&holder.meta, &set("two"), Some(other)).unwrap();
-    records.extend(
-        MetaStore::take_journal(&holder.meta, usize::MAX)
-            .unwrap()
-            .into_iter()
-            .map(|(_, r)| r),
-    );
+    records.extend(ship(&mut holder));
     sent.clear();
     match away {
         Away::Asleep => {
@@ -288,66 +312,108 @@ fn away_and_back(has: Has, away: Away, back: Holder, tails: bool) {
         "the outcome of a pinned rid stays"
     );
 
-    if tails {
-        crate::replica::Replica::apply_segment(&requester.meta, 2, 1, 0, &[], &[], &records)
-            .unwrap();
+    let tail = |r: &Harness, seq, records: &[LogRecord]| {
+        crate::replica::Replica::apply_segment(&r.meta, seq, 1, 0, &[], &[], records).unwrap();
+    };
+    let ran = records
+        .iter()
+        .any(|r| matches!(r, LogRecord::Completed { rid: x } if *x == rid));
+    if log == Log::First {
+        tail(&requester, 2, &records);
     }
-    for _ in 0..40 {
-        fire_due(&mut holder, &mut requester, Link::Up, &mut sent);
-        requester.advance(250);
-        holder.advance(250);
-        holder.hold(1, None);
+    if log == Log::Pruned {
+        records.retain(|r| !matches!(r, LogRecord::Completed { rid: x } if *x == rid));
     }
-    let case = format!("{has:?} {away:?} {back:?} tails {tails}: replayed {sent:?}");
+    let mut turns = |holder: &mut Harness, requester: &mut Harness| {
+        for _ in 0..40 {
+            fire_due(holder, requester, Link::Up, &mut sent);
+            requester.advance(250);
+            holder.advance(250);
+            holder.hold(1, None);
+        }
+    };
+    turns(&mut holder, &mut requester);
+    let case = format!("{has:?} {away:?} {back:?} {log:?}");
     assert_eq!(value(&holder), "two", "{case}: an answered op ran again");
-    if has == Has::Queued && !tails {
-        // Kept whole, out of the way of what follows.
-        assert!(sent.contains(&rid), "{case}");
+    let after = ship(&mut holder);
+    if has == Has::Queued && log != Log::First {
+        // The answer alone decides nothing: the log may know.
+        assert_unvouched(&after, rid, &case);
+        assert_eq!(requester.meta.pending_replays().unwrap().len(), 1, "{case}");
+        assert!(requester.meta.replays_set_aside().unwrap().is_empty());
+        tail(&requester, 2, &records);
+        tail(&requester, 3, &after);
+        turns(&mut holder, &mut requester);
         assert!(requester.meta.pending_replays().unwrap().is_empty());
         let aside = requester.meta.replays_set_aside().unwrap();
-        assert_eq!(aside.len(), 1, "{case}");
-        assert_eq!((aside[0].0, &aside[0].1), (rid, &set("one")));
-        assert_eq!(requester.core.stats.replays_set_aside, 1);
+        if ran && log == Log::Late && back != Holder::Bootstrapped {
+            assert!(aside.is_empty(), "{case}: it landed: {aside:?}");
+        } else {
+            // Kept whole, out of the way of what follows.
+            assert_eq!(aside.len(), 1, "{case}");
+            assert_eq!((aside[0].0, &aside[0].1), (rid, &set("one")));
+            assert_eq!(requester.core.stats.replays_set_aside, 1);
+        }
+    }
+    assert_eq!(value(&holder), "two", "{case}");
+    if has == Has::Queued {
         write(&mut holder, &mut requester, 6, set("three"), 0);
         assert_eq!(value(&holder), "three", "{case}: a later op goes on");
+    }
+    if log == Log::First {
+        assert!(sent.is_empty(), "{case}: replayed {sent:?}");
+    } else if has == Has::Queued {
+        assert!(sent.contains(&rid), "{case}: setup");
     }
 }
 
 #[test]
 fn a_requester_that_slept_does_not_run_an_answered_op_again() {
-    away_and_back(Has::Shadow, Away::Asleep, Holder::Same, false);
+    away_and_back(Has::Shadow, Away::Asleep, Holder::Same, Log::Late);
 }
 
 #[test]
 fn a_requester_that_slept_does_not_run_a_queued_op_again() {
-    away_and_back(Has::Queued, Away::Asleep, Holder::Same, false);
+    away_and_back(Has::Queued, Away::Asleep, Holder::Same, Log::Late);
 }
 
 #[test]
 fn a_requester_that_was_cut_off_does_not_run_an_answered_op_again() {
-    away_and_back(Has::Shadow, Away::CutOff, Holder::Same, false);
+    away_and_back(Has::Shadow, Away::CutOff, Holder::Same, Log::Late);
 }
 
 #[test]
 fn a_holder_that_knows_the_floor_from_the_log_does_not_run_a_queued_op_again() {
-    away_and_back(Has::Queued, Away::Asleep, Holder::Tailed, false);
+    away_and_back(Has::Queued, Away::Asleep, Holder::Tailed, Log::Late);
 }
 
 #[test]
 fn a_holder_loaded_from_a_commit_does_not_run_a_queued_op_again() {
-    away_and_back(Has::Queued, Away::Asleep, Holder::Bootstrapped, false);
+    away_and_back(Has::Queued, Away::Asleep, Holder::Bootstrapped, Log::Late);
+}
+
+/// An outcome the log no longer brings: the op is kept aside.
+#[test]
+fn a_replay_nobody_can_vouch_for_is_kept_aside() {
+    away_and_back(Has::Queued, Away::Asleep, Holder::Same, Log::Pruned);
+    away_and_back(Has::Queued, Away::Asleep, Holder::Tailed, Log::Pruned);
+}
+
+#[test]
+fn an_answered_op_does_not_run_again_at_another_holder() {
+    away_and_back(Has::Shadow, Away::Asleep, Holder::Tailed, Log::Late);
 }
 
 /// The control: a requester that has the log first replays nothing.
 #[test]
 fn a_requester_that_tails_first_replays_nothing() {
-    away_and_back(Has::Shadow, Away::Asleep, Holder::Same, true);
-    away_and_back(Has::Shadow, Away::CutOff, Holder::Same, true);
+    away_and_back(Has::Shadow, Away::Asleep, Holder::Same, Log::First);
+    away_and_back(Has::Shadow, Away::CutOff, Holder::Same, Log::First);
 }
 
-/// The inbox path has the same answer, and it is logged with the position.
+/// The inbox path says the same, with the position answered.
 #[test]
-fn an_inbox_replay_of_a_trimmed_rid_is_refused_in_the_log() {
+fn an_inbox_replay_of_a_trimmed_rid_is_logged_as_unvouched() {
     let mut holder = Harness::new(1);
     holder.hold(1, None);
     let rid = Rid {
@@ -367,10 +433,10 @@ fn an_inbox_replay_of_a_trimmed_rid_is_refused_in_the_log() {
     batch.ops[0].from_journal = true;
     let _ = route_fence_root::drain_poll(&mut holder, batch);
     assert_eq!(value(&holder), "two");
-    assert_eq!(
-        holder.meta.refused_code(rid).unwrap(),
-        Some(constellation_meta::OUTCOME_TRIMMED_CODE)
-    );
+    let records = ship(&mut holder);
+    assert_unvouched(&records, rid, "inbox");
+    let acked = |r: &LogRecord| matches!(r, LogRecord::InboxAck { node: 2, i: 0, .. });
+    assert!(records.last().is_some_and(acked), "{records:?}");
 }
 
 /// A node's own queue, run by itself as the holder: content is copied, any
@@ -399,9 +465,13 @@ fn an_own_trimmed_replay_becomes_a_copy_or_is_kept_aside() {
     h.meta.queue_replay(with, &content, &tag).unwrap();
     h.meta.queue_replay(without, &set("one"), &tag).unwrap();
     let mut copied = Vec::new();
-    for _ in 0..40 {
+    for turn in 0..40 {
         h.advance(250);
         h.hold(1, None);
+        if turn == 20 {
+            assert!(copied.is_empty(), "before the log has the rows");
+            ship(&mut h);
+        }
         let clk = h.clk();
         let due: Vec<_> = h
             .core
@@ -425,12 +495,159 @@ fn an_own_trimmed_replay_becomes_a_copy_or_is_kept_aside() {
             }
         }
     }
-    assert_eq!(copied, [with]);
+    assert_eq!(copied, [with], "{:?}", h.meta.pending_replays());
     let aside = h.meta.replays_set_aside().unwrap();
     assert_eq!(aside.len(), 1);
     assert_eq!(aside[0].0, without);
     assert!(h.meta.pending_replays().unwrap().is_empty());
     assert!(h.meta.get_xattr(ROOT_INO, "user.v").unwrap().is_none());
+}
+
+/// An op nobody was answered for is forgotten, as any refused one is.
+#[test]
+fn an_unvouched_replay_nobody_was_answered_for_is_forgotten() {
+    let mut r = Harness::new(2);
+    let rid = r.rid(3);
+    r.meta
+        .queue_replay(rid, &set("one"), &Default::default())
+        .unwrap();
+    let queue_seq = r.meta.pending_replays().unwrap()[0].queue_seq;
+    r.meta.mark_replay_unacked(queue_seq).unwrap();
+    let row = [LogRecord::Unvouched { rid }];
+    crate::replica::Replica::apply_segment(&r.meta, 1, 1, 0, &[], &[], &row).unwrap();
+    r.core.on_drain_tick(r.clk(), &r.meta, &mut Vec::new());
+    assert!(r.meta.pending_replays().unwrap().is_empty());
+    assert!(r.meta.replays_set_aside().unwrap().is_empty());
+}
+
+/// Whose row of the requester's is held back.
+#[derive(Clone, Copy, Debug)]
+enum Row {
+    /// Its own as the lease holder, with before-images.
+    Captured,
+    /// The same without (no tenure when it was journaled).
+    Uncaptured,
+    /// Its own as a delegate.
+    Delegate,
+}
+
+/// The defect's own shape: this node ran and answered ops 4 and 5; row 4 is
+/// held back (its chunk uploads), row 5 ships with this node's floor. Row 4
+/// goes down with its tenure and is replayed at a node that took over.
+fn a_held_row_is_pinned(row: Row) {
+    let mut h = Harness::new(2);
+    if !matches!(row, Row::Uncaptured) {
+        h.hold(1, None);
+        h.meta.set_holder_epoch(1);
+    }
+    let mut journaled = Vec::new();
+    for seq in 1..=5 {
+        let rid = h.rid(seq);
+        let op = set(&seq.to_string());
+        if matches!(row, Row::Delegate) {
+            let (deps, tag) = (Default::default(), Default::default());
+            crate::replica::Replica::delegate_execute(
+                &h.meta,
+                &op,
+                Some(rid),
+                GEN,
+                deps,
+                &tag,
+                h.clk(),
+            )
+            .unwrap();
+        } else {
+            constellation_meta::execute_mutate(&h.meta, &op, Some(rid)).unwrap();
+        }
+        journaled.push(h.meta.journal_tip().unwrap());
+        h.core.acked.mark_done(seq);
+    }
+    let held = journaled[2] + 1..=journaled[3];
+    let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
+    let seqs = rows.iter().map(|(seq, _)| *seq);
+    let shipped: Vec<u64> = seqs.filter(|seq| !held.contains(seq)).collect();
+    h.meta.ack_journal_rows_at(&shipped, 1).unwrap();
+    let floor = h.core.publish_floor(h.clk(), &h.meta);
+    let case = format!("{row:?}: {floor:?}");
+    assert_eq!(floor.floor, 5, "{case}");
+    assert!(floor.pinned(4) && !floor.pinned(5), "{case}");
+
+    let next = Harness::new(1);
+    next.meta.begin_bootstrap().unwrap();
+    next.meta.finish_bootstrap().unwrap();
+    next.meta.journal_requester_floor(2, 1, &floor).unwrap();
+    constellation_meta::execute_mutate(&next.meta, &set("4"), Some(h.rid(4))).unwrap();
+    assert_eq!(value(&next), "4", "{case}");
+}
+
+#[test]
+fn a_held_row_below_the_floor_is_pinned_and_runs_at_the_next_holder() {
+    a_held_row_is_pinned(Row::Captured);
+    a_held_row_is_pinned(Row::Uncaptured);
+    a_held_row_is_pinned(Row::Delegate);
+}
+
+/// The ops in flight and the rows are named in any order, one in both.
+#[test]
+fn the_pins_of_ops_in_flight_and_of_rows_are_one_ascending_list() {
+    let (_, mut r) = pair();
+    for seq in [3, 7] {
+        r.step(Event::Submit {
+            policy: Policy::Client,
+            rid: r.rid(seq),
+            op: set("x"),
+            tag: Default::default(),
+        });
+    }
+    for seq in [9, 2, 3] {
+        r.meta
+            .queue_replay(r.rid(seq), &set("x"), &Default::default())
+            .unwrap();
+    }
+    for seq in 1..=9 {
+        r.core.acked.mark_done(seq);
+    }
+    let floor = r.core.publish_floor(r.clk(), &r.meta);
+    assert_eq!((floor.floor, floor.pins), (9, vec![(2, 3), (7, 7), (9, 9)]));
+}
+
+/// A row that comes up after the rows were read, with no segment applied: a
+/// late answer to an op decided in doubt.
+#[test]
+fn a_row_of_an_op_decided_before_it_is_pinned() {
+    let mut r = Harness::new(2);
+    r.meta
+        .queue_replay(r.rid(1), &set("x"), &Default::default())
+        .unwrap();
+    for seq in 1..=3 {
+        r.core.acked.mark_done(seq);
+    }
+    let before = r.core.publish_floor(r.clk(), &r.meta);
+    assert_eq!((before.floor, before.pins), (3, vec![(1, 1)]));
+    let records = [LogRecord::SetXattr {
+        ino: ROOT_INO,
+        name: "user.v".into(),
+        value: "x".into(),
+        time_ns: 1,
+    }];
+    let _ = r
+        .meta
+        .install_shadow(r.rid(2), 1, &set("x"), &records)
+        .unwrap();
+    let floor = r.core.publish_floor(r.clk(), &r.meta);
+    assert_eq!((floor.floor, floor.pins), (3, vec![(1, 2)]));
+}
+
+/// Rows that cannot be read let the floor pass nothing.
+#[test]
+fn a_floor_waits_for_rows_that_cannot_be_read() {
+    let mut r = Harness::new(2);
+    r.core.acked.mark_done(1);
+    assert_eq!(r.core.publish_floor(r.clk(), &r.meta).floor, 1);
+    r.core.acked.mark_done(2);
+    constellation_meta::fail_forwarded_awaiting_log_on_this_thread_for_tests(1);
+    assert_eq!(r.core.publish_floor(r.clk(), &r.meta).floor, 1);
+    assert_eq!(r.core.publish_floor(r.clk(), &r.meta).floor, 2);
 }
 
 /// What the next holder knows of a requester whose op was lost.
@@ -499,7 +716,13 @@ fn lost_with_its_holder(next: Next) {
         }
     }
     let mut sent = Vec::new();
-    for _ in 0..40 {
+    for turn in 0..80 {
+        if turn == 40 {
+            // The new holder's log reaches the requester.
+            let log = ship(&mut holder);
+            let tail = crate::replica::Replica::apply_segment;
+            tail(&requester.meta, 2, 2, 0, &[], &[], &log).unwrap();
+        }
         fire_due(&mut holder, &mut requester, Link::Up, &mut sent);
         requester.advance(250);
         holder.advance(250);
@@ -507,6 +730,17 @@ fn lost_with_its_holder(next: Next) {
     }
     assert!(sent.contains(&rid), "setup: the replay went out: {sent:?}");
     assert_eq!(value(&holder), "one", "an acknowledged write is gone");
+    // The older floor killed the op before it, in doubt since: it is kept,
+    // and the next fsync of what it touched fails.
+    let aside = requester.meta.replays_set_aside().unwrap();
+    let aside: Vec<Rid> = aside.into_iter().map(|(rid, ..)| rid).collect();
+    let doubted = (next == Next::LoadedOlderFloor).then(|| requester.rid(1));
+    assert_eq!(aside, Vec::from_iter(doubted));
+    let failed = requester
+        .meta
+        .take_fwd_diverged(Some(ROOT_INO), &[])
+        .unwrap();
+    assert_eq!(failed, doubted);
 }
 
 #[test]

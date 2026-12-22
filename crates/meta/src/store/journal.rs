@@ -1279,7 +1279,8 @@ pub(crate) fn conflict_count(
 
 /// WP6.2b: `records` leave the journal without an ack (a strand): the
 /// `DelegateNodeEnded` among them leave the count of ends not yet acked, the
-/// `InboxAck` that of positions not yet shipped.
+/// `InboxAck` that of positions not yet shipped, and an `Unvouched` is not the
+/// log's word.
 pub(crate) fn note_rows_stranded_tx<'a>(
     tx: &mut SingleWriterWriteTx,
     local: &SingleWriterTxKeyspace,
@@ -1290,6 +1291,9 @@ pub(crate) fn note_rows_stranded_tx<'a>(
         match record {
             LogRecord::DelegateNodeEnded { .. } => ends += 1,
             LogRecord::InboxAck { .. } => acks += 1,
+            LogRecord::Unvouched { rid } => {
+                crate::store::trims::forget_unlogged_unvouched_tx(tx, local, *rid)?;
+            }
             _ => {}
         }
     }

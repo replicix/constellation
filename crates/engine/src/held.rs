@@ -63,6 +63,21 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
             },
         )
         .collect();
+    let (set_aside, set_aside_error) = match meta.replays_set_aside() {
+        Ok(rows) => (rows, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    let set_aside = set_aside
+        .into_iter()
+        .map(
+            |(rid, op, refusal)| constellation_control::proto::types::SetAsideStatus {
+                rid: format!("{}.{}.{}", rid.node, rid.incarnation, rid.seq),
+                op: described(&op),
+                reason: refusal.reason,
+                age_s: (now_ms / 1_000 - refusal.ts_unix).max(0).unsigned_abs(),
+            },
+        )
+        .collect();
     constellation_control::proto::types::HeldStatus {
         unconfirmed,
         transactions: summary.transactions,
@@ -84,19 +99,8 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         acked_lost_total: summary.acked_lost_total,
         remote,
         awaiting,
-        set_aside: meta
-            .replays_set_aside()
-            .unwrap_or_default()
-            .into_iter()
-            .map(
-                |(rid, op, refusal)| constellation_control::proto::types::SetAsideStatus {
-                    rid: format!("{}.{}.{}", rid.node, rid.incarnation, rid.seq),
-                    op: format!("{op:?}"),
-                    reason: refusal.reason,
-                    age_s: (now_ms / 1_000 - refusal.ts_unix).max(0).unsigned_abs(),
-                },
-            )
-            .collect(),
+        set_aside,
+        set_aside_error,
         inodes: inodes
             .into_iter()
             .map(
@@ -108,5 +112,20 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
                 },
             )
             .collect(),
+    }
+}
+
+/// `op` for a person, without the bytes of a value it writes.
+fn described(op: &constellation_meta::MutateOp) -> String {
+    use constellation_meta::MutateOp;
+    match op {
+        MutateOp::SetXattr {
+            ino, name, value, ..
+        } => format!(
+            "SetXattr {{ ino: {ino}, name: {name:?}, {} bytes }}",
+            value.len()
+        ),
+        MutateOp::Records { records } => format!("Records {{ {} records }}", records.len()),
+        op => format!("{op:?}"),
     }
 }

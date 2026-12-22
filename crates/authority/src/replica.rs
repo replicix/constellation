@@ -114,6 +114,16 @@ pub trait Replica {
     /// and not pinned (`Meta::rid_is_dead`): nothing of it can run. A read
     /// error is no answer (the caller holds the copy).
     fn rid_is_dead(&self, rid: Rid) -> Result<bool, MetaError>;
+    /// ADR-88: journals that `rid` was refused because its outcome may have
+    /// been trimmed (`Meta::journal_unvouched`), which is no outcome of it.
+    fn journal_unvouched(&self, rid: Rid) -> Result<(), MetaError>;
+    /// [`Self::journal_unvouched`] as the next transaction of stream `gen`.
+    fn delegate_unvouched(&self, rid: Rid, gen: u64) -> Result<(), MetaError>;
+    /// Whether a row says so of `rid`, in the log or in this journal.
+    fn unvouched(&self, rid: Rid) -> Result<bool, MetaError>;
+    /// Whether the log says so of `rid` up to where this replica has it
+    /// (`Meta::unvouched_in_log`).
+    fn unvouched_in_log(&self, rid: Rid) -> Result<bool, MetaError>;
     /// The log position `rid` completed at, if this replica has applied
     /// (or journaled) its completion.
     fn completed_position(&self, rid: Rid) -> Result<Option<Seq>, MetaError>;
@@ -127,9 +137,14 @@ pub trait Replica {
     /// ADR-87: the writes other sequencers answered this node for whose
     /// outcome the log does not carry yet (`Meta::forwarded_awaiting_log`).
     fn forwarded_awaiting_log(&self) -> Result<Vec<(Rid, FwdKind)>, MetaError>;
-    /// ADR-88: the seqs of `(node, incarnation)` this replica may still
-    /// replay by rid (`Meta::replayable_seqs`).
-    fn replayable_seqs(&self, node: NodeId, incarnation: u32) -> Result<Vec<u64>, MetaError>;
+    /// ADR-88: brings `known`, the seqs of `(node, incarnation)` this replica
+    /// may still replay by rid, up to now (`Meta::refresh_replayable`).
+    fn refresh_replayable(
+        &self,
+        node: NodeId,
+        incarnation: u32,
+        known: &mut constellation_meta::Replayable,
+    ) -> Result<(), MetaError>;
     /// ADR-87: a replay of an acknowledged write settled refused or as a
     /// conflict copy (`Meta::note_fwd_diverged`).
     fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError>;
@@ -1285,6 +1300,24 @@ impl Replica for Meta {
         Meta::rid_is_dead(self, rid)
     }
 
+    fn journal_unvouched(&self, rid: Rid) -> Result<(), MetaError> {
+        Meta::journal_unvouched(self, rid)
+    }
+
+    fn delegate_unvouched(&self, rid: Rid, gen: u64) -> Result<(), MetaError> {
+        let idx = Meta::delegate_unvouched(self, rid, gen)?;
+        self.session().note_stream(gen, idx);
+        Ok(())
+    }
+
+    fn unvouched(&self, rid: Rid) -> Result<bool, MetaError> {
+        Meta::unvouched(self, rid)
+    }
+
+    fn unvouched_in_log(&self, rid: Rid) -> Result<bool, MetaError> {
+        Meta::unvouched_in_log(self, rid)
+    }
+
     fn completed_position(&self, rid: Rid) -> Result<Option<Seq>, MetaError> {
         Meta::completed_position(self, rid)
     }
@@ -1307,8 +1340,13 @@ impl Replica for Meta {
         Meta::forwarded_awaiting_log(self)
     }
 
-    fn replayable_seqs(&self, node: NodeId, incarnation: u32) -> Result<Vec<u64>, MetaError> {
-        Meta::replayable_seqs(self, node, incarnation)
+    fn refresh_replayable(
+        &self,
+        node: NodeId,
+        incarnation: u32,
+        known: &mut constellation_meta::Replayable,
+    ) -> Result<(), MetaError> {
+        Meta::refresh_replayable(self, node, incarnation, known)
     }
 
     fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError> {

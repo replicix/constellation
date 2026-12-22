@@ -2895,6 +2895,16 @@ impl Core {
                 // read back as one (`completed_source`) the lone root's own
                 // op drained in its takeover gate was answered as another
                 // node's, claiming the archive for its singleton row.
+                // (Its requester learns it from the log like an outcome, and
+                // the position is answered in the row after it.)
+                Err(MetaError::OutcomeTrimmed) => {
+                    if self.refuse_unvouched(rid, self.asker_of(batch.node), replica)
+                        == constellation_meta::MutateOutcome::Busy
+                    {
+                        return Err(Halt::Recall);
+                    }
+                    replica.journal_inbox_ack(ack, None)?;
+                }
                 Err(error) => {
                     let code = if matches!(error, MetaError::LockLapsed) {
                         self.stats.lock_lapsed_refusals += 1;

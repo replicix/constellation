@@ -2093,6 +2093,8 @@ struct ArchiveInner {
     /// ADR-88 O7 (inbox): every `InboxAck` position in an applied, unfenced
     /// segment, with the segment.
     inbox_acks: Vec<((u64, u64, u64, u32), Seq)>,
+    /// ADR-88: every `Unvouched` in an applied, unfenced segment.
+    unvouched: Vec<(Rid, Seq)>,
 }
 
 /// `top` raised over the consecutive fills of `gen` right above it.
@@ -2162,6 +2164,9 @@ impl ArchiveIndex {
                     } = rec
                     {
                         g.inbox_acks.push(((*epoch, *node, *n, *at), seq));
+                    }
+                    if let LogRecord::Unvouched { rid } = rec {
+                        g.unvouched.push((*rid, seq));
                     }
                     if let Some((rid, code)) = record_outcome(rec) {
                         match g.outcomes.get(&rid).copied() {
@@ -2273,10 +2278,8 @@ impl ArchiveIndex {
             })
             // (Its requester pinned the rid: the exception is for floors of
             // older versions, and the simulation has none.)
-            .chain(g.outcomes.iter().filter_map(|(rid, (seq, _, code))| {
-                (*code == Some(constellation_meta::OUTCOME_TRIMMED_CODE)).then(|| {
-                    format!("O7 replay_refused_as_trimmed: rid {rid:?} in segment {seq}")
-                })
+            .chain(g.unvouched.iter().map(|(rid, seq)| {
+                format!("O7 replay_refused_as_trimmed: rid {rid:?} in segment {seq}")
             }))
             .collect()
     }
@@ -7092,6 +7095,10 @@ mod tests {
         let found = a.skipped_journal_replays();
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("seq: 3"), "{found:?}");
+        let mut s = seg(1, &[]);
+        s.records.push(LogRecord::Unvouched { rid: rid(2, 4) });
+        a.note_segment(2, s);
+        assert_eq!(a.skipped_journal_replays().len(), 2, "a refused replay");
     }
 
     #[test]

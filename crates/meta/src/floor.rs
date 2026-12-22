@@ -222,6 +222,26 @@ mod tests {
         assert!(f.pins.iter().all(|&(_, b)| b <= f.floor));
     }
 
+    /// At the cap an outcome that splits a range holds the floor back below
+    /// the published one. Whoever heard both keeps the higher floor with its
+    /// pins: nothing that was pinned dies by the lower one.
+    #[test]
+    fn a_floor_held_back_by_a_split_unpins_nothing() {
+        let n = MAX_PIN_RANGES as u64;
+        // Ranges (4k+1 ..= 4k+3).
+        let all: Vec<u64> = (0..n).flat_map(|k| 4 * k + 1..=4 * k + 3).collect();
+        let first = FloorPins::from_seqs(4 * n, all.iter().copied());
+        assert_eq!((first.floor, first.pins.len()), (4 * n, MAX_PIN_RANGES));
+        let left: Vec<u64> = all.iter().copied().filter(|s| *s != 6).collect();
+        let split = FloorPins::from_seqs(4 * n, left.iter().copied());
+        assert!(split.floor < first.floor, "setup");
+        for heard in [first.merge(&split), split.merge(&first)] {
+            assert_eq!(heard.floor, first.floor);
+            assert!(heard.kills(6));
+            assert!(left.iter().all(|s| !heard.kills(*s)));
+        }
+    }
+
     /// S2 of the code review (mutation m52): past [`MAX_PIN_RANGES`]
     /// disjoint ranges the floor is held back below the first seq that
     /// would open one more, so the encoding stays bounded and every seq the

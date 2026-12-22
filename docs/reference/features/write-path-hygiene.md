@@ -129,6 +129,7 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `behind_inbox[]` | per requesting node (`node`), the `transactions` that wait only because an earlier inbox operation of it is held or deferred |
 | `remote[]` | each chunk another node is expected to upload: `ino`, `path`, `node`, `chunk` (hex), `age_s` |
 | `set_aside[]` | each acknowledged operation of this node that may have run before and whose outcome is no longer kept (only after an upgrade from a version whose requesters did not pin such operations): `rid`, `op`, `reason`, `age_s`. It is never run again and holds nothing back; compare it with the file system and repeat it by hand if it is missing |
+| `set_aside_error` | why `set_aside[]` could not be read (it is empty then) |
 | `awaiting[]` | each row of another node that `repair drop-held` rolled back and whose answer was never given, waiting for its requester's retry (see below): `node`, `rid`, `age_s`, `keys` |
 
 **Upgrading from a version before `set_aside`.** Unmount every node cleanly and

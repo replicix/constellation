@@ -6046,6 +6046,11 @@ impl Core {
                         None => MutateOutcome::Errno(code),
                     }
                 }
+                Err(MetaError::OutcomeTrimmed) => {
+                    let refused = self.unvouched(rid, replica.delegate_unvouched(rid, gen));
+                    exec_idx = Some(replica.delegate_idx(gen));
+                    refused
+                }
                 Err(e) => {
                     let code = e.code();
                     self.record_delegate_refusal(rid, code, gen, deps, replica);

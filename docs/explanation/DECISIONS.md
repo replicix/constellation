@@ -9508,23 +9508,16 @@ never fenced.
     the caller is answered, which can be before the log has the outcome: the
     requester keeps the op (a shadow, an unshipped row of its own, an entry of
     its replay queue) and runs it again by rid if the holder's journal is lost.
-    Those rids are pinned (`Meta::replayable_seqs`, `Core::publish_floor`)
+    Those rids are pinned (`Meta::refresh_replayable`, `Core::publish_floor`)
     until the log brings the outcome, so no store trims an outcome its
     requester could still ask for, however long the requester sleeps or is cut
     off. The pins are the rows themselves: they survive a restart of the
     requester in the floors already logged, and they need no bound of their
-    own, since past `MAX_PINS` the floor is held back. The rows are read again
-    only after a segment was applied; until then the floor covers what was
-    decided at the last read.
-  - **A journal replay is never fenced** (`DoubtFence::from_journal`, on every
-    forward of a replayed row): it is the replay of a row that executed and may
-    have been acknowledged. A batch op carries the flag too
-    (`InboxOp::from_journal`, set by its requester, an op's or a settle's): a
-    node deposed in a live process replays its own stranded rows under the
-    incarnation that decided them, so the batch's incarnation tells nothing. A
-    client's own settle of a dead rid in a batch is skipped, as the forward
-    path answers it `Held`. Best-effort atime batches are exempt from the
-    floor as from the echo.
+    own, since past `MAX_PINS` the floor is held back. Whoever hears a floor
+    held back below an earlier one keeps the earlier one's pins
+    (`FloorPins::merge`). Every publication reads the rows recorded since the
+    last one, in one read transaction; all of them are read again only after a
+    segment was applied or the queue changed.
   - **The one exception: an outcome that may have been trimmed.** Versions
     before the pin above logged floors that kill a rid its requester may still
     replay. For such a rid "no outcome" has two readings, never ran and ran
@@ -9537,10 +9530,23 @@ never fenced.
     enough: a trim skips pinned rids, so a lower rid may be pending below it;
     the floor's pins say which. A store loaded from a commit or written by an
     older version does not know what was trimmed and takes every rid a floor
-    killed for one that may have been. The requester keeps the op: content as
-    a conflict copy, any other op whole in `status.held.set_aside[]`; the next
-    `fsync` of what it touched reports it, and later ops go on. With pinned
-    floors the exception never applies, so O7 stands as it is.
+    killed for one that may have been, if its requester incarnation may have
+    begun before that: the engine reads which from the mount records at the next
+    mount or at once after a rebuild (`Meta::scope_trims`). An incarnation that began later has all its
+    outcomes in the log after the load. With pinned floors the exception never
+    applies, so O7 stands as it is.
+
+    The refusal is no outcome: the rid may have a `Completed` in the log that
+    the executor trimmed and its requester has not applied yet. The executor
+    logs `LogRecord::Unvouched { rid }` in its place, and its answer decides
+    nothing. The requester looks once its log has reached that row. If the
+    outcome came before it, the op is done and forgotten. If not, nothing can
+    tell any more, and it keeps the op: content as a conflict copy, any other op
+    whole in `status.held.set_aside[]`. The next `fsync` of what it touched
+    reports it, and later ops go on; until the row arrives only those on its
+    keys wait. No replica runs the rid after the row. `Refused { EALREADY }`, as
+    first built, put two outcomes of one rid into the log (O6) and failed the
+    `fsync` of a write that had landed.
 - **DF4, the echo at every executor.** `echo_governs` covers the root and every
   generation of the node, stealable or not, with no lease-holder exemption.
   The root judges a peer's forward at arrival and again, on a fresh reading,

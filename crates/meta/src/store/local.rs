@@ -428,9 +428,15 @@ struct JournalTxRid {
     rid: Option<Rid>,
 }
 
-/// The rids of the rows [`read_journal_tx_heads`] reads.
-pub(crate) fn read_journal_tx_rids(r: &impl Readable, meta: &Meta) -> Result<Vec<Rid>, MetaError> {
-    let from = journal::acked_watermark(r, &meta.local)?.saturating_add(1);
+/// The rids of the rows [`read_journal_tx_heads`] reads, from journal seq
+/// `from` on.
+pub(crate) fn read_journal_tx_rids(
+    r: &impl Readable,
+    meta: &Meta,
+    from: u64,
+) -> Result<Vec<Rid>, MetaError> {
+    let acked = journal::acked_watermark(r, &meta.local)?;
+    let from = from.max(acked.saturating_add(1));
     let mut out = Vec::new();
     for guard in r.range(&meta.journal_tx, tx_key(from)..) {
         let (_, v) = guard.into_inner()?;
@@ -3189,6 +3195,7 @@ impl Meta {
                             | LogRecord::Refused { .. }
                             | LogRecord::InboxAck { .. }
                             | LogRecord::RequesterFloor { .. }
+                            | LogRecord::Unvouched { .. }
                     )
             })
             .collect();

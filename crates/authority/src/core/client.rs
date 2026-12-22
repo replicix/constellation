@@ -815,15 +815,13 @@ impl Pin {
 /// them: an outcome may be trimmed once the floor kills its rid, and a replay
 /// of the rid after that would run it a second time.
 ///
-/// The rows are read again when a segment was applied since (what retires
-/// them) or when there were none. Until then a floor covers only what was
-/// decided at the read, so a forward does not pay for every row.
+/// A floor covers only what was decided when the rows were last read: each
+/// such op had its row by then.
 #[derive(Debug, Default)]
 pub(crate) struct ReplayPins {
-    applied: Option<u64>,
-    /// The tracker's floor when `seqs` was read.
+    /// The tracker's floor at that read.
     floor: u64,
-    seqs: Vec<u64>,
+    rows: constellation_meta::Replayable,
 }
 
 impl AckTracker {
@@ -6114,6 +6112,11 @@ impl Core {
                     self.record_refusal(rid, LAPSED_CODE, Some(&op), super::Asker::Own, replica);
                     (MutateOutcome::LockLapsed, None)
                 }
+                Err(MetaError::OutcomeTrimmed) => {
+                    self.nudge(now, out);
+                    let refused = self.refuse_unvouched(rid, super::Asker::Own, replica);
+                    (refused, None)
+                }
                 Err(error) => {
                     // Plan 30 §M9: a definitive refusal is journaled as an
                     // outcome (`record_refusal`), for the same reason as a
@@ -10200,22 +10203,13 @@ impl Core {
             .max(self.acked.high());
         let applied = replica.applied_seq().ok();
         let known = &mut self.replay_pins;
-        if known.seqs.is_empty() || applied.is_none() || known.applied != applied {
-            match replica.replayable_seqs(node, incarnation) {
-                Ok(seqs) => {
-                    *known = ReplayPins {
-                        applied,
-                        floor,
-                        seqs,
-                    }
-                }
-                // (The last read's floor stands: it covers nothing new.)
-                Err(error) => {
-                    tracing::warn!(node, %error, "the rows to replay could not be read: the floor waits");
-                }
+        match replica.refresh_replayable(node, incarnation, &mut known.rows) {
+            Ok(()) => known.floor = floor,
+            Err(error) => {
+                tracing::warn!(node, %error, "the rows to replay could not be read: the floor waits");
             }
         }
-        let pinned = in_flight.chain(known.seqs.iter().copied());
+        let pinned = in_flight.chain(known.rows.seqs.iter().copied());
         let fp = self
             .acked
             .publish(now.wait, pinned, applied, |seq| {

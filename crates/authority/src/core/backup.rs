@@ -3459,6 +3459,12 @@ impl Core {
         if !is_answer(outcome) {
             return;
         }
+        // ADR-88: the row behind this one says that it is no outcome.
+        if *outcome == MutateOutcome::Errno(constellation_meta::OUTCOME_TRIMMED_CODE)
+            && replica.unvouched(rid).unwrap_or(false)
+        {
+            return;
+        }
         // The code of the refusal row the answer stands for (and the other
         // code a settled `Abandoned` may carry); `None`: an executed row.
         let want: Option<(constellation_types::Code, Option<constellation_types::Code>)> =

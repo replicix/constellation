@@ -62,6 +62,10 @@ pub(crate) struct ReplayState {
     /// journal `Refused { ABANDONED }` for an op the remote requester's
     /// retry would still have executed.
     foreign_seen: BTreeMap<u64, WaitMs>,
+    /// ADR-88: when each entry (by `queue_seq`) was last answered that its
+    /// outcome may have been trimmed. The log brings the row that decides it;
+    /// asked again after a settle window, in case the row was lost.
+    unvouched: BTreeMap<u64, WaitMs>,
 }
 
 impl ReplayState {
@@ -230,6 +234,9 @@ impl Core {
         self.replay
             .settles
             .retain(|seq, _| queued.iter().any(|q| q.queue_seq == *seq));
+        self.replay
+            .unvouched
+            .retain(|seq, _| queued.iter().any(|q| q.queue_seq == *seq));
         if queued.is_empty() {
             self.replay.stuck_since = None;
             return;
@@ -364,7 +371,7 @@ impl Core {
                     }
                     MutateOutcome::Errno(code) => {
                         let reason = format!("refused with {code} (inbox)");
-                        self.refuse_replay_with(now, head, code, reason, replica, out);
+                        self.refuse_replay(now, head, reason, replica, out);
                     }
                     MutateOutcome::Conflict { .. } => {
                         let reason = "stale manifest base (inbox)".to_string();
@@ -376,6 +383,25 @@ impl Core {
                     }
                     _ => {}
                 }
+                continue;
+            }
+            // (After the outcome: the log's row says only that a sequencer
+            // did not know one. A read error waits for the next tick.)
+            match replica.unvouched_in_log(head.rid) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.take_unvouched(now, head, folded, replica, out);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(node = self.cfg.node_id, rid = ?head.rid, %error, "a replay waits: the store could not be read");
+                    return;
+                }
+            }
+            // (Only the entries on its keys wait with it.)
+            let asked = self.replay.unvouched.get(&head.queue_seq);
+            if asked.is_some_and(|at| now.wait.since(*at) < self.settle_window_ms()) {
+                absorb_keys(&mut behind, &entry_keys(head, replica));
                 continue;
             }
             // Plan 30 §M11 phase 2b round 2: a shadow a delegate accepted
@@ -1218,24 +1244,31 @@ impl Core {
         self.try_copy(now, queued, reason, replica, out);
     }
 
-    /// [`Self::refuse_replay`] for a refusal with `code`. ADR-88: an op that
-    /// may have run before (`OUTCOME_TRIMMED_CODE`) and carries no content of
-    /// its own has nothing to copy: it is kept aside whole, for `status`, and
-    /// holds no later op back.
-    fn refuse_replay_with(
+    /// ADR-88: the log says that `queued` is not run again
+    /// (`Replica::unvouched_in_log`), and has no outcome of it: it may have run
+    /// before. Content is kept as a conflict copy; an op that carries none has
+    /// nothing to copy and is kept aside whole, for `status`. It holds no
+    /// later op back. One nobody was answered for, or another node's, is
+    /// forgotten as any refused one is.
+    fn take_unvouched(
         &mut self,
         now: Now,
         queued: &StrandedOp,
-        code: Code,
-        reason: String,
+        folded: bool,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let content = matches!(
+        self.replay.stuck_since = None;
+        if folded || queued.foreign || self.replay.unacked.contains(&queued.rid) {
+            self.note_unacked_refused(queued);
+            let _ = replica.forget_replay(queued.queue_seq);
+            return;
+        }
+        let reason = "it may have run before: its outcome is no longer kept".to_string();
+        if matches!(
             queued.op,
             MutateOp::SetManifest { .. } | MutateOp::Publish { .. }
-        );
-        if code != constellation_meta::OUTCOME_TRIMMED_CODE || content {
+        ) {
             self.refuse_replay(now, queued, reason, replica, out);
             return;
         }
@@ -1521,12 +1554,15 @@ impl Core {
                 self.replay.stuck_since = None;
                 return;
             }
-            Some(MutateOutcome::Errno(code)) => {
+            // ADR-88: whether it ran is not known where it was sent, and may
+            // be in the log this replica has not applied. The answer's row is
+            // in that log, after any outcome: the drain looks once it is here.
+            Some(MutateOutcome::Errno(constellation_meta::OUTCOME_TRIMMED_CODE)) => {
+                self.replay.unvouched.insert(queue_seq, now.wait);
                 self.replay.stuck_since = None;
-                let reason = format!("refused with {code}");
-                self.refuse_replay_with(now, &queued, code, reason, replica, out);
                 return;
             }
+            Some(MutateOutcome::Errno(code)) => format!("refused with {code}"),
             Some(MutateOutcome::Exists { .. }) => "the name now exists".to_string(),
             Some(MutateOutcome::Conflict { .. }) => "stale manifest base".to_string(),
             // Plan 30 §M14 phase 2: the replay carried the fencing token
@@ -1803,7 +1839,7 @@ impl Core {
                 }
                 MutateOutcome::Errno(code) => {
                     let reason = format!("refused with {code} (inbox)");
-                    self.refuse_replay_with(now, queued, code, reason, replica, out);
+                    self.refuse_replay(now, queued, reason, replica, out);
                 }
                 MutateOutcome::LockLapsed => {
                     let reason = "the lock grant it was issued under has ended".to_string();
@@ -1831,6 +1867,12 @@ impl Core {
                 self.stats.stranded_replayed += 1;
                 replica.forget_replay(queued.queue_seq)?;
             }
+            // (Left queued: the drain takes it aside once the log has the
+            // row. Held, the later entries on its keys wait with it.)
+            Err(constellation_meta::MetaError::OutcomeTrimmed) => {
+                self.refuse_unvouched(queued.rid, asker, replica);
+                held.hold();
+            }
             Err(error) => {
                 // A refusal here is final (the replay is satisfied, or
                 // becomes a conflict copy), so it is the rid's outcome,
@@ -1854,7 +1896,7 @@ impl Core {
                     self.stats.stranded_replayed += 1;
                     replica.forget_replay(queued.queue_seq)?;
                 } else {
-                    self.refuse_replay_with(now, queued, code, error.to_string(), replica, out);
+                    self.refuse_replay(now, queued, error.to_string(), replica, out);
                 }
             }
         }

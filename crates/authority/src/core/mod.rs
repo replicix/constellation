@@ -1067,8 +1067,10 @@ pub struct Stats {
     pub local_rolled_back: u64,
     pub stranded_replayed: u64,
     pub replay_conflicts: u64,
-    /// ADR-88: replays kept aside because they may have run before
-    /// (`Meta::set_replay_aside`).
+    /// ADR-88: ops not run here because they may have run before
+    /// (`Core::refuse_unvouched`), and this node's replays kept aside once
+    /// the log said so of them (`Core::take_unvouched`).
+    pub unvouched_refusals: u64,
     pub replays_set_aside: u64,
     pub epoch_markers: u64,
     pub depositions: u64,

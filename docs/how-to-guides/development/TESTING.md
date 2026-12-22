@@ -6576,13 +6576,16 @@ log without an outcome of its rid (the drain skipped it). Sim pins:
 unjournaled_then_landed` on main).
 
 O7 also counts a replay refused because its outcome may have been trimmed
-(`OUTCOME_TRIMMED_CODE`): with pinned floors the rule never applies.
+(`OUTCOME_TRIMMED_CODE`, `LogRecord::Unvouched`): with pinned floors the rule
+never applies.
 
 Trimmed outcomes, `crates/authority/src/core/deadrid_tests.rs`: a requester that
 slept, or was cut off, for longer than the retention, with an answered op or a
 queued one, against a holder that stayed, one that tailed the log and one loaded
-from a commit; an answered op lost with its holder, which must run; the inbox
-path; an own replay. `crates/meta/src/store/trims_tests.rs` has the marks.
+from a commit; an outcome the requester has from the log before the refusal, and
+one it does not; an answered op lost with its holder, which must run; the inbox
+path; an own replay; a held row of a holder and of a delegate below the
+published floor. `crates/meta/src/store/trims_tests.rs` has the marks.
 `AUTHORITY_SIM_TRIM_MS=<ms>` makes every simulated store trim, that often, each
 outcome ADR-88 lets it trim, without a retention; no label trims otherwise.
 

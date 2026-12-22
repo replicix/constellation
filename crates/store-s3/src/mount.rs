@@ -246,6 +246,17 @@ async fn read_record(
     )
 }
 
+/// The incarnation of `node`'s last mount; `None` without a record.
+///
+/// # Errors
+/// When the store or the record cannot be read.
+pub async fn last_incarnation(
+    store: &dyn ObjectStore,
+    node: u64,
+) -> Result<Option<u32>, StoreError> {
+    Ok(read_record(store, node).await?.map(|(r, _)| r.incarnation))
+}
+
 /// How a mount's registry writes are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {

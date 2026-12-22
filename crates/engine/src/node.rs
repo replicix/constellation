@@ -711,6 +711,12 @@ impl Engine {
         let incarnation = adopted.incarnation;
         let first_mount = first_mount || adopted.reenrolled;
         tracing::info!(node_id, incarnation, "node incarnation");
+        let registry = store.inner().clone();
+        rt.block_on(crate::mount_record::scope_trims(
+            registry,
+            &meta,
+            Some((node_id, incarnation)),
+        ));
         if first_mount {
             // A node id claimed by this very process has granted nothing:
             // nobody holds a read delegation from it, so the delegate

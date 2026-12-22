@@ -1848,6 +1848,7 @@ fn adopt_streamed_tx(
         let mut row: SpecRow = crate::record::from_bytes_exact(&v)?;
         if let SpecKind::Streamed { own, .. } = &mut row.kind {
             *own = Some((rid, op.clone(), tag.clone()));
+            lock(&meta.adopted_own).push(rid);
         }
         put_row(tx, &meta.spec, spec_seq, &row)?;
     }
@@ -2242,6 +2243,7 @@ fn derive_replay_op(records: &[LogRecord]) -> Option<MutateOp> {
                     | LogRecord::Refused { .. }
                     | LogRecord::InboxAck { .. }
                     | LogRecord::RequesterFloor { .. }
+                    | LogRecord::Unvouched { .. }
                     | LogRecord::DelegateNode { .. }
                     | LogRecord::SubtreeReleased { .. }
                     | LogRecord::StreamReleased { .. }
@@ -5294,6 +5296,34 @@ fn op_keys_depend_on_lookup(op: &MutateOp) -> bool {
 
 // ------------------------------------------------------------ Meta API
 
+/// The rows [`Meta::refresh_replayable`] read, and how far.
+#[derive(Clone, Debug, Default)]
+pub struct Replayable {
+    applied: Option<u64>,
+    queue_gen: u64,
+    spec_next: u64,
+    journal_next: u64,
+    /// The seqs, in no order.
+    pub seqs: Vec<u64>,
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tests only: the injected read failure of the forwarded writes.
+fn fwd_read_fault() -> Result<(), MetaError> {
+    #[cfg(any(test, feature = "test-util"))]
+    if FAIL_FWD_READ.with(|c| {
+        let n = c.get();
+        c.set(n.saturating_sub(1));
+        n > 0
+    }) {
+        return Err(MetaError::Invalid("injected forwarded read failure".into()));
+    }
+    Ok(())
+}
+
 impl Meta {
     /// Install a forwarded op's accepted records ahead of the log, as a
     /// `Shadow` entry (`forward::apply_accepted`). Installs nothing, and
@@ -5330,18 +5360,29 @@ impl Meta {
     /// refusals, and the pending replays of acknowledged writes. One read
     /// transaction; one counter read when nothing is outstanding.
     pub fn forwarded_awaiting_log(&self) -> Result<Vec<(Rid, FwdKind)>, MetaError> {
-        #[cfg(any(test, feature = "test-util"))]
-        if FAIL_FWD_READ.with(|c| {
-            let n = c.get();
-            c.set(n.saturating_sub(1));
-            n > 0
-        }) {
-            return Err(MetaError::Invalid("injected forwarded read failure".into()));
-        }
+        fwd_read_fault()?;
         let r = self.db.read_tx();
         let mut out = Vec::new();
-        if counter_get(&r, &self.local, KV_SPEC_LIVE_COUNT)? > 0 {
-            let floor = counter_get(&r, &self.local, KV_SPEC_FLOOR)?;
+        self.forwarded_live(&r, 0, &mut out)?;
+        for queued in read_pending_replays(&r, self)? {
+            if queued.acked {
+                let forgives = queued.op.satisfied_refusal();
+                out.push((queued.rid, FwdKind::Replay { forgives }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The part of [`Self::forwarded_awaiting_log`] in the live speculation,
+    /// from spec seq `from` on.
+    fn forwarded_live(
+        &self,
+        r: &impl Readable,
+        from: u64,
+        out: &mut Vec<(Rid, FwdKind)>,
+    ) -> Result<(), MetaError> {
+        if counter_get(r, &self.local, KV_SPEC_LIVE_COUNT)? > 0 {
+            let floor = counter_get(r, &self.local, KV_SPEC_FLOOR)?.max(from);
             for guard in r.range(&self.spec_live, seq_key(floor)..) {
                 let (k, v) = guard.into_inner()?;
                 let entry: LiveEntry = crate::record::from_bytes_exact(&v)?;
@@ -5376,13 +5417,7 @@ impl Meta {
                 }
             }
         }
-        for queued in read_pending_replays(&r, self)? {
-            if queued.acked {
-                let forgives = queued.op.satisfied_refusal();
-                out.push((queued.rid, FwdKind::Replay { forgives }));
-            }
-        }
-        Ok(out)
+        Ok(())
     }
 
     /// This node's own operations whose outcome the log does not carry yet
@@ -5414,37 +5449,93 @@ impl Meta {
         Ok(out)
     }
 
-    /// ADR-88: the seqs of `(node, incarnation)` this store may still replay
-    /// by rid, because the log has not brought their outcomes here: the
-    /// shadows and adopted stream rows, the replay queue and the unshipped
-    /// journal. Their requester pins them ([`crate::FloorPins`]). Counter
-    /// reads only when nothing is outstanding.
+    /// ADR-88: brings `known` up to now: the seqs of `(node, incarnation)`
+    /// this store may still replay by rid, because the log has not brought
+    /// their outcomes here: the shadows and adopted stream rows, the replay
+    /// queue and the unshipped journal. Their requester pins them
+    /// ([`crate::FloorPins`]).
+    ///
+    /// All in one read transaction. The rows are read anew when a segment was
+    /// applied, which is what retires them, or the queue changed; otherwise
+    /// only those recorded since are added (one that went stays listed until
+    /// then).
     ///
     /// # Errors
-    /// A read error: the caller must not publish a floor over the rows.
-    pub fn replayable_seqs(&self, node: u64, incarnation: u32) -> Result<Vec<u64>, MetaError> {
-        let mut rids: Vec<Rid> = Vec::new();
-        for (rid, kind) in self.forwarded_awaiting_log()? {
-            // (A hint stands behind a refusal: no op of it is replayed.)
-            if kind != FwdKind::Hint {
-                rids.push(rid);
+    /// A read error; `known` is unchanged, and no floor may pass what was
+    /// decided when it was read.
+    pub fn refresh_replayable(
+        &self,
+        node: u64,
+        incarnation: u32,
+        known: &mut Replayable,
+    ) -> Result<(), MetaError> {
+        // (Before the snapshot: a row adopted after it is named next time.)
+        let adopted = std::mem::take(&mut *lock(&self.adopted_own));
+        let (now, anew, mut rids) = match self.read_replayable(known) {
+            Ok(read) => read,
+            Err(error) => {
+                lock(&self.adopted_own).extend(adopted);
+                return Err(error);
             }
-        }
+        };
+        rids.extend(adopted);
+        let mut seqs = if anew {
+            Vec::new()
+        } else {
+            std::mem::take(&mut known.seqs)
+        };
+        seqs.extend(
+            rids.into_iter()
+                .filter(|rid| (rid.node, rid.incarnation) == (node, incarnation))
+                .map(|rid| rid.seq),
+        );
+        *known = Replayable { seqs, ..now };
+        Ok(())
+    }
+
+    /// The rows for [`Self::refresh_replayable`]: how far they go, whether
+    /// they are all there are, and their rids.
+    fn read_replayable(
+        &self,
+        known: &Replayable,
+    ) -> Result<(Replayable, bool, Vec<Rid>), MetaError> {
+        fwd_read_fault()?;
         let r = self.db.read_tx();
-        rids.extend(read_pending_replays(&r, self)?.into_iter().map(|q| q.rid));
-        let own = counter_get(&r, &self.local, KV_LOCAL_SPEC_COUNT)?
-            + counter_get(&r, &self.local, KV_UNCAPTURED_TX_COUNT)?;
-        if own > 0 {
-            rids.extend(local::read_journal_tx_rids(&r, self)?);
+        let now = Replayable {
+            applied: Some(self.applied_seq_at(&r)?),
+            queue_gen: counter_get(&r, &self.local, KV_PENDING_REPLAY_GEN)?,
+            spec_next: match r.get(&self.local, KV_NEXT_SPEC_SEQ.as_bytes())? {
+                Some(v) => decode_seq(&v)?,
+                None => 1,
+            },
+            journal_next: super::journal::peek_next_seq(&r, &self.local)?,
+            seqs: Vec::new(),
+        };
+        let anew = (known.applied, known.queue_gen) != (now.applied, now.queue_gen);
+        let (spec_from, journal_from) = if anew {
+            (0, 0)
+        } else {
+            (known.spec_next, known.journal_next)
+        };
+        let mut rids = Vec::new();
+        if spec_from < now.spec_next {
+            let mut live = Vec::new();
+            self.forwarded_live(&r, spec_from, &mut live)?;
+            // (A hint stands behind a refusal: no op of it is replayed.)
+            let own = live.into_iter().filter(|(_, kind)| *kind != FwdKind::Hint);
+            rids.extend(own.map(|(rid, _)| rid));
         }
-        let mut seqs: Vec<u64> = rids
-            .into_iter()
-            .filter(|rid| (rid.node, rid.incarnation) == (node, incarnation))
-            .map(|rid| rid.seq)
-            .collect();
-        seqs.sort_unstable();
-        seqs.dedup();
-        Ok(seqs)
+        if anew {
+            rids.extend(read_pending_replays(&r, self)?.into_iter().map(|q| q.rid));
+        }
+        if journal_from < now.journal_next
+            && counter_get(&r, &self.local, KV_LOCAL_SPEC_COUNT)?
+                + counter_get(&r, &self.local, KV_UNCAPTURED_TX_COUNT)?
+                > 0
+        {
+            rids.extend(local::read_journal_tx_rids(&r, self, journal_from)?);
+        }
+        Ok((now, anew, rids))
     }
 
     /// ADR-87 (2.4.2): a replay of an acknowledged write settled refused or
@@ -9323,6 +9414,7 @@ impl Meta {
         let key = format!("{SET_ASIDE_PREFIX}{queue_seq:016x}");
         tx.insert(&self.local, key, postcard::to_allocvec(&row)?);
         tx.remove(&self.pending_replay, seq_key(queue_seq));
+        tx.remove(&self.local, replay_dest_key(queue_seq));
         counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_GEN, 1)?;
         counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_COUNT, -1)?;
         tx.commit()?;

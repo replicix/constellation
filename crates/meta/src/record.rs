@@ -473,6 +473,14 @@ pub enum LogRecord {
         floor: u64,
         pins: Vec<(u64, u64)>,
     },
+    /// ADR-88: a sequencer was asked to run `rid` again and did not: an
+    /// outcome of it may have been trimmed (`Meta::outcome_trimmed`), and
+    /// nothing there tells whether it ran. No outcome: a `Completed` of the
+    /// rid before this row stands, and its requester, once it has the log up
+    /// to here, knows which it was. No replica runs the rid after it. Applied
+    /// as node-local state like [`LogRecord::InboxAck`]. Appended at the end
+    /// of the enum (postcard order). Touches no inode or dentry.
+    Unvouched { rid: Rid },
 }
 
 /// What a granted subtree is (§5.2): `Placed` is the placement policy's
