@@ -462,6 +462,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: log_retention_gap_open_orphan,
     },
     Scenario {
+        name: "log-retention-gap-unlinked-in-gap",
+        desc: "DESIGN §3+§14: a file a frozen follower has open is unlinked in the part of the log it misses; its handle keeps reading the right bytes through the retention-gap rebuild, its hold is published, and the close reclaims it",
+        requires: &[],
+        caps: &[Cap::KeepOpenUnlinked],
+        run: log_retention_gap_unlinked_in_gap,
+    },
+    Scenario {
         name: "never-deletes",
         desc: "ADR-95: a life cycle (overwrites, snapshots, their schedule and deletes, prune, a directory removed, gc with compaction, fsck --repair) sends no DELETE and no overwrite for a chunk, blob, pack, snapshot object, log segment or commit",
         requires: &[],
@@ -3555,6 +3562,33 @@ enum GapMode {
     /// freeze: the rebuild must keep the orphan for B's handle (and B's
     /// hold must keep GC off its chunk) until B closes it.
     FrozenWithOpenOrphan,
+    /// `Frozen`, with a file B has open that A unlinks *after* the
+    /// freeze: B never applies the unlink, the rebuild finds the file
+    /// gone from the namespace and must keep it for B's handle as an
+    /// applied unlink would have.
+    FrozenThenUnlinked,
+}
+
+impl GapMode {
+    /// B is stopped (SIGSTOP), not unmounted.
+    fn frozen(self) -> bool {
+        !matches!(self, GapMode::Restarted)
+    }
+}
+
+/// The inodes that the open-orphan holds under `holds_prefix` name.
+fn held_inodes(endpoint: &str, holds_prefix: &str) -> Result<Vec<u64>> {
+    let mut inodes = Vec::new();
+    for key in raw_keys(endpoint, holds_prefix)? {
+        let body = crate::s3auth::get(&raw_key(endpoint, &key))
+            .call()
+            .with_context(|| format!("reading the hold {key}"))?
+            .into_string()?;
+        let body: serde_json::Value = serde_json::from_str(&body)?;
+        let listed = body["inodes"].as_array().context("a hold with no inodes")?;
+        inodes.extend(listed.iter().filter_map(serde_json::Value::as_u64));
+    }
+    Ok(inodes)
 }
 
 fn log_retention_gap_follower(seed: u64) -> Result<()> {
@@ -3563,6 +3597,10 @@ fn log_retention_gap_follower(seed: u64) -> Result<()> {
 
 fn log_retention_gap_open_orphan(seed: u64) -> Result<()> {
     log_retention_gap(seed, GapMode::FrozenWithOpenOrphan)
+}
+
+fn log_retention_gap_unlinked_in_gap(seed: u64) -> Result<()> {
+    log_retention_gap(seed, GapMode::FrozenThenUnlinked)
 }
 
 fn log_retention_gap_taker(seed: u64) -> Result<()> {
@@ -3600,6 +3638,7 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
         GapMode::Frozen => "log-retention-gap-follower",
         GapMode::Restarted => "log-retention-gap-taker",
         GapMode::FrozenWithOpenOrphan => "log-retention-gap-open-orphan",
+        GapMode::FrozenThenUnlinked => "log-retention-gap-unlinked-in-gap",
     };
     let (env, root) = setup(name)?;
     let _proxy = env.s3_proxy()?;
@@ -3639,27 +3678,46 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
     let orphan_bytes = b"unlinked on a, open on b across the rebuild".to_vec();
     let holds_prefix = format!("{prefix}/holds/");
     let mut orphan_handle = None;
+    let mut orphan_ino = 0;
     eprintln!("    {name}: step: converged before the gap");
-    if matches!(mode, GapMode::FrozenWithOpenOrphan) {
+    if matches!(
+        mode,
+        GapMode::FrozenWithOpenOrphan | GapMode::FrozenThenUnlinked
+    ) {
         std::fs::write(a.mnt.join("orphan"), &orphan_bytes)?;
         eventually("B sees the file", Duration::from_secs(30), || {
             anyhow::ensure!(std::fs::read(b.mnt.join("orphan"))? == orphan_bytes);
             Ok(())
         })?;
-        orphan_handle = Some(std::fs::File::open(b.mnt.join("orphan"))?);
+        let handle = std::fs::File::open(b.mnt.join("orphan"))?;
+        orphan_ino = std::os::unix::fs::MetadataExt::ino(&handle.metadata()?);
+        orphan_handle = Some(handle);
         eprintln!("    {name}: step: orphan open on B");
+    }
+    if matches!(mode, GapMode::FrozenWithOpenOrphan) {
         std::fs::remove_file(a.mnt.join("orphan"))?;
         eprintln!("    {name}: step: unlinked on A");
         eventually("B publishes its hold", Duration::from_secs(30), || {
-            let keys = raw_keys(&env.direct_endpoint, &holds_prefix)?;
-            anyhow::ensure!(keys.len() == 1, "holds: {keys:?}");
+            // The hold that names this file: another node's (A's of a
+            // file of the workload) does not say that B applied the
+            // unlink.
+            let held = held_inodes(&env.direct_endpoint, &holds_prefix)?;
+            anyhow::ensure!(held.contains(&orphan_ino), "held inodes: {held:?}");
             Ok(())
         })?;
     }
-    eprintln!("    {name}: step: hold published; B goes away");
-    match mode {
-        GapMode::Frozen | GapMode::FrozenWithOpenOrphan => b.pause()?,
-        GapMode::Restarted => b.unmount()?,
+    eprintln!("    {name}: step: B goes away");
+    if mode.frozen() {
+        b.pause()?;
+    } else {
+        b.unmount()?;
+    }
+    if matches!(mode, GapMode::FrozenThenUnlinked) {
+        if let Err(e) = std::fs::remove_file(a.mnt.join("orphan")) {
+            let _ = b.resume();
+            return Err(e).context("unlinking on A while B is frozen");
+        }
+        eprintln!("    {name}: step: unlinked on A, B frozen");
     }
 
     // A ships a segment per close (paced past the shipper's round trip)
@@ -3678,7 +3736,7 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
     // While B is frozen, any early return must thaw it first: dropping
     // a paused client hangs in its unmount (the daemon cannot answer).
     let thaw = |b: &Client, e: anyhow::Error| -> anyhow::Error {
-        if matches!(mode, GapMode::Frozen | GapMode::FrozenWithOpenOrphan) {
+        if mode.frozen() {
             let _ = b.resume();
         }
         e
@@ -3732,7 +3790,9 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
 
     // B comes back and must converge (a rebuild from the head commit).
     match mode {
-        GapMode::Frozen | GapMode::FrozenWithOpenOrphan => b.resume()?,
+        GapMode::Frozen | GapMode::FrozenWithOpenOrphan | GapMode::FrozenThenUnlinked => {
+            b.resume()?;
+        }
         GapMode::Restarted => {
             // A leaves first: B is the taker at its very first round.
             a.unmount()?;
@@ -3788,7 +3848,7 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
             "the closed orphan's chunk is not waiting: {report}"
         );
     }
-    if matches!(mode, GapMode::Frozen | GapMode::FrozenWithOpenOrphan) {
+    if mode.frozen() {
         a.unmount()?;
     }
 

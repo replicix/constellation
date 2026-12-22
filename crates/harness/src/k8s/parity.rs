@@ -314,6 +314,10 @@ pub const SKIPPED: &[(&str, Skip)] = &[
         Skip::Local(&[STOP, ADMIN, P2P_OFF, "shortens log retention (CONSTELLATION_LOG_RETENTION_SEGMENTS and kin)"]),
     ),
     (
+        "log-retention-gap-unlinked-in-gap",
+        Skip::Local(&[STOP, ADMIN, P2P_OFF, "shortens log retention (CONSTELLATION_LOG_RETENTION_SEGMENTS and kin)"]),
+    ),
+    (
         "never-deletes",
         Skip::Local(&[ADMIN, GC_KNOBS, "counts every request through a local proxy"]),
     ),
