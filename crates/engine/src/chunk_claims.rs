@@ -26,7 +26,7 @@
 //! needs a chunk older than the horizon, and an outage or a suspend that
 //! covers the round's wait but not its sweep.
 
-use constellation_fs_core::cache::{ChunkHold, ChunkState, DirtyMark, DiskCache, NamedStatus};
+use constellation_fs_core::cache::{ChunkHold, ChunkState, DiskCache, NamedStatus};
 use constellation_meta::{Meta, MetaError};
 use constellation_store_s3::{ChunkPutMode, ChunkStore, PointerId, StoreError};
 use replicix_chunkfmt::{ChunkHash, CompressionSetting};
@@ -40,7 +40,8 @@ use std::time::Duration;
 pub(crate) struct Enrol {
     meta: Arc<Meta>,
     cache: Arc<DiskCache>,
-    hold: ChunkHold,
+    hash: ChunkHash,
+    hold: Option<ChunkHold>,
 }
 
 impl Enrol {
@@ -48,53 +49,45 @@ impl Enrol {
         Self {
             meta: meta.clone(),
             cache: cache.clone(),
-            hold: cache.begin_enrol(hash),
+            hash: *hash,
+            hold: Some(cache.begin_enrol(hash)),
         }
     }
 
     pub(crate) fn hash(&self) -> ChunkHash {
-        self.hold.hash()
+        self.hash
     }
 }
 
 impl Drop for Enrol {
     fn drop(&mut self) {
-        let hash = self.hash();
-        match unrowed(&self.cache, &self.meta, &hash) {
-            Ok(Some(mark)) => self.hold.unrowed(mark),
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%hash, %error, "could not look for a chunk's pending rows; it stays Dirty");
-            }
+        // First the hold, then the look at the rows: whoever wrote a row
+        // under a hold of its own has written it by the time the last one
+        // looks. (The others change nothing while a hold is left.)
+        drop(self.hold.take());
+        if let Err(error) = demote_if_settled(&self.cache, &self.meta, &self.hash) {
+            tracing::warn!(hash = %self.hash, %error, "could not look for a chunk's pending rows; it stays Dirty");
         }
     }
 }
 
 /// `hash` lost a pending row: with none left, its `Dirty` copy becomes
 /// evictable (`Pinned` again if it was).
+///
+/// The mark is read before the rows: a row written after this look comes with
+/// a later mark or under a hold, and the demotion is refused.
 pub(crate) fn demote_if_settled(
     cache: &DiskCache,
     meta: &Meta,
     hash: &ChunkHash,
 ) -> Result<(), MetaError> {
-    if let Some(mark) = unrowed(cache, meta, hash)? {
+    let Some(mark) = cache.dirty_mark(hash) else {
+        return Ok(());
+    };
+    if !meta.upload_pending_for_hash(hash)? {
         cache.demote_uploaded(hash, mark);
     }
     Ok(())
-}
-
-/// The mark of a cached chunk that no pending row names. The mark is read
-/// before the rows: a row written after this look comes with a later mark,
-/// and the demotion is refused.
-fn unrowed(
-    cache: &DiskCache,
-    meta: &Meta,
-    hash: &ChunkHash,
-) -> Result<Option<DirtyMark>, MetaError> {
-    let Some(mark) = cache.dirty_mark(hash) else {
-        return Ok(None);
-    };
-    Ok((!meta.upload_pending_for_hash(hash)?).then_some(mark))
 }
 
 /// Whatever ends the watch task early (its runtime goes, a panic): the next

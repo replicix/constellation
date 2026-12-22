@@ -488,3 +488,70 @@ fn without_a_pointer_an_existing_chunk_stays_pending() {
     assert_eq!(e.meta.pending_upload_claims(&hash, ino).unwrap(), 0);
     assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
 }
+
+/// Two writers enrol the same content at the same moment, and nothing has
+/// uploaded it yet. One gives up. The other's row must keep the only copy.
+#[test]
+fn an_enrolment_given_up_does_not_release_the_copy_another_one_enrols() {
+    let e = env();
+    let data = [7u8; 4096];
+    let hash = ChunkHash::of(&data);
+    for round in 0..2000 {
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let given_up = Enrol::begin(&e.cache, &e.meta, &hash);
+                start.wait();
+                drop(given_up);
+            });
+            scope.spawn(|| {
+                let enrol = Enrol::begin(&e.cache, &e.meta, &hash);
+                start.wait();
+                e.cache.insert(&hash, &data, ChunkState::Dirty).unwrap();
+                e.meta.add_pending_upload(&hash, 7).unwrap();
+                drop(enrol);
+            });
+        });
+        e.cache.prune_to(0).unwrap();
+        assert!(
+            e.cache.get(&hash).unwrap().is_some(),
+            "round {round}: evicted with a pending row, never uploaded"
+        );
+        e.meta.ack_upload(&hash, 7).unwrap();
+        e.cache.remove(&hash).unwrap();
+    }
+}
+
+/// The same with an upload that finishes while the copy is enrolled again.
+#[test]
+fn a_finished_upload_does_not_release_the_copy_a_new_row_names() {
+    let e = env();
+    let data = [8u8; 4096];
+    let hash = ChunkHash::of(&data);
+    for round in 0..2000 {
+        e.cache.insert(&hash, &data, ChunkState::Dirty).unwrap();
+        e.meta.add_pending_upload(&hash, 7).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                e.meta.ack_upload(&hash, 7).unwrap();
+                crate::chunk_claims::demote_if_settled(&e.cache, &e.meta, &hash).unwrap();
+            });
+            scope.spawn(|| {
+                start.wait();
+                let _enrol = Enrol::begin(&e.cache, &e.meta, &hash);
+                e.cache.insert(&hash, &data, ChunkState::Dirty).unwrap();
+                e.meta.add_pending_upload(&hash, 8).unwrap();
+            });
+        });
+        assert_eq!(
+            e.cache.state_of(&hash),
+            Some(ChunkState::Dirty),
+            "round {round}: evictable with a pending row"
+        );
+        e.meta.ack_upload(&hash, 8).unwrap();
+        crate::chunk_claims::demote_if_settled(&e.cache, &e.meta, &hash).unwrap();
+        assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
+    }
+}

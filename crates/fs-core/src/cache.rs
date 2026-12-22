@@ -1036,9 +1036,7 @@ impl Drop for OpenPin {
 /// What a chunk is held for (see the constructors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoldKind {
-    /// With the mark of the entry if no row names it: see
-    /// [`ChunkHold::unrowed`].
-    Enrol(Option<DirtyMark>),
+    Enrol,
     Name,
 }
 
@@ -1053,15 +1051,6 @@ pub struct ChunkHold {
 impl ChunkHold {
     pub fn hash(&self) -> ChunkHash {
         self.hash
-    }
-
-    /// For a [`DiskCache::begin_enrol`] guard about to go: no pending row
-    /// names the chunk, looked up after `mark` was read. The last guard to
-    /// go then demotes the entry, as [`DiskCache::demote_uploaded`] does.
-    pub fn unrowed(&mut self, mark: DirtyMark) {
-        if let HoldKind::Enrol(unrowed) = &mut self.kind {
-            *unrowed = Some(mark);
-        }
     }
 }
 
@@ -1079,16 +1068,13 @@ impl Drop for ChunkHold {
         let mut st = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *st;
         match self.kind {
-            HoldKind::Enrol(unrowed) => {
+            HoldKind::Enrol => {
                 let last = st.enrolling.get_mut(&self.hash).is_none_or(|count| {
                     *count -= 1;
                     *count == 0
                 });
                 if last {
                     st.enrolling.remove(&self.hash);
-                    if let Some(mark) = unrowed {
-                        st.demote(&self.hash, mark);
-                    }
                 }
             }
             HoldKind::Name => {
@@ -1523,8 +1509,8 @@ impl DiskCache {
     /// Announce that the caller makes `hash` `Dirty` ([`Self::insert`],
     /// [`Self::make_dirty`]) and then writes a pending row for it. Until
     /// the guard goes the entry stays: it is not evicted, and
-    /// [`Self::demote_uploaded`] leaves it. Whoever drops the guard without
-    /// having written the row must demote the entry itself.
+    /// [`Self::demote_uploaded`] leaves it. Whoever drops the guard looks at
+    /// the rows afterwards and demotes the entry if there is none.
     pub fn begin_enrol(self: &Arc<Self>, hash: &ChunkHash) -> ChunkHold {
         *self
             .state
@@ -1536,7 +1522,7 @@ impl DiskCache {
         ChunkHold {
             cache: Arc::clone(self),
             hash: *hash,
-            kind: HoldKind::Enrol(None),
+            kind: HoldKind::Enrol,
         }
     }
 
@@ -2615,9 +2601,14 @@ impl DiskCache {
 
     /// Which commit or change to `Dirty` of `hash` was the last one: read it
     /// before looking for pending rows, then pass it to
-    /// [`Self::demote_uploaded`].
+    /// [`Self::demote_uploaded`]. `None` during an enrolment
+    /// ([`Self::begin_enrol`]): its row may be written right after that look,
+    /// and whoever enrols looks again afterwards.
     pub fn dirty_mark(&self, hash: &ChunkHash) -> Option<DirtyMark> {
         let st = self.state.lock().unwrap();
+        if st.enrolling.contains_key(hash) {
+            return None;
+        }
         st.entries.get(hash).map(|e| DirtyMark(e.id, e.merges))
     }
 
@@ -3448,13 +3439,13 @@ mod tests {
             let before = mark(&c);
             assert!(c.make_dirty(&h).unwrap());
             assert!(!c.demote_uploaded(&h, before), "enrolled again since");
-            let enrol = c.begin_enrol(&h);
-            assert!(!c.demote_uploaded(&h, mark(&c)), "being enrolled");
-            let mut unrowed = c.begin_enrol(&h);
-            unrowed.unrowed(mark(&c));
-            drop(unrowed);
-            assert_eq!(c.state_of(&h), Some(ChunkState::Dirty), "not the last");
-            drop(enrol);
+            let earlier = mark(&c);
+            let enrols = [c.begin_enrol(&h), c.begin_enrol(&h)];
+            for enrol in enrols {
+                assert!(c.dirty_mark(&h).is_none(), "being enrolled");
+                assert!(!c.demote_uploaded(&h, earlier), "being enrolled");
+                drop(enrol);
+            }
             assert!(c.demote_uploaded(&h, mark(&c)));
             assert_eq!(c.state_of(&h), Some(state));
             assert!(!c.demote_uploaded(&h, mark(&c)));
