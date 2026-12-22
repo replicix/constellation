@@ -850,10 +850,23 @@ impl View {
         } else {
             SyncRequest::Journaled
         };
+        // (The class read here only picks the wake-up: a stale one costs a
+        // round, or its wait.)
         let _ = h.tx.send(request);
         constellation_vfs::watch::stage("durability acknowledgement");
-        match session.wait_durable(target.last, DURABLE_WAIT_BUDGET) {
+        // `seen` is the publication the verdict rests on, and what is decided
+        // from it below reads none of its fields anew.
+        let (verdict, seen) = session.wait_durable(target.last, DURABLE_WAIT_BUDGET);
+        match verdict {
             constellation_meta::DurableWait::Durable(waited) => {
+                // The watermark is the present tenure's. One that is not the
+                // row's says nothing of it: the row may have been stranded
+                // between its journaling and the wait. (Read after the
+                // wait: the epoch is cleared before another tenure publishes.)
+                if self.meta.holder_epoch() != target.epoch {
+                    session.count_fast_ack_in_doubt();
+                    return Ok(false);
+                }
                 session.count_fast_ack(waited);
                 Ok(true)
             }
@@ -883,7 +896,10 @@ impl View {
                 // (plan 46 M1.2 step 15, `ArchiveDropped`). It is re-tagged
                 // as an answer given alone must be, and the gate then
                 // queues it.
-                let published = session.published_class();
+                //
+                // (The epoch is read now: a newer one only re-tags more, and
+                // the check after the re-tag refuses the answer.)
+                let published = seen.class;
                 let replaced = !published.is_final()
                     && !(target.archive && target.epoch != self.meta.holder_epoch())
                     && matches!(
@@ -915,6 +931,12 @@ impl View {
                 }
                 if !h.lease.usable() {
                     session.count_fast_ack_stale_lease();
+                    return Ok(false);
+                }
+                // The lease may be usable as a later tenure's: a loss or a
+                // release since the verdict leaves the row in doubt.
+                if session.durable_state().doubts != seen.doubts {
+                    session.count_fast_ack_in_doubt();
                     return Ok(false);
                 }
                 Ok(true)

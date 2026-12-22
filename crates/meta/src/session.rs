@@ -1046,6 +1046,34 @@ pub struct DelegDurable {
     pub lost: bool,
 }
 
+/// What the core last published of its own journal's durability
+/// ([`SessionState::set_durable`]): one publication, whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableState {
+    /// Plan 30 §M9: this node holds under a policy that gates its answers
+    /// and its own reads until a row is durable.
+    pub gate: bool,
+    /// The highest journal seq that is durable under that policy
+    /// (`u64::MAX` with the gate off).
+    pub jseq: u64,
+    /// The gate went off because the lease was lost (a deposition): a
+    /// mutation waiting on it is in doubt.
+    pub lost: bool,
+    /// Plan 43 C1-2: the class of the answers the core gives its own node's
+    /// clients (`Core::root_commit`).
+    pub class: RowCommit,
+    /// Plan 43 C2 (§5.4, D5): with the gate off, this node may answer its
+    /// own clients on its disk alone (it is a lone root, or holds a
+    /// continuation epoch), as published: without the driver's veto
+    /// ([`SessionState::durable_lone_ok`]).
+    pub lone_ok: bool,
+    /// How many publications so far left a waiting op in doubt (the gate off
+    /// and no answer from this disk alone). A thread that finds it moved
+    /// missed one, and must not go by what was published after it: a later
+    /// tenure's state says nothing of a row the lost one stranded.
+    pub doubts: u64,
+}
+
 pub struct SessionState {
     inner: Mutex<Inner>,
     cv: Condvar,
@@ -1054,27 +1082,25 @@ pub struct SessionState {
     watermark_ttl_ms: AtomicU64,
     warned: AtomicBool,
     stats: Mutex<SessionStats>,
-    /// Plan 30 §M9: this node holds under a `Backup`/`S3` acknowledgement
-    /// policy, so its own reads must not observe unshipped journal rows
-    /// that are not yet durable (the "observers of tentative effects"
-    /// rule applied to the holder's own clients).
+    /// Plan 30 §M9: what the core last published of its journal's durability.
+    /// Whatever needs more than one of its fields reads them here, under one
+    /// lock: read one by one, a gate still on beside the `u64::MAX` of the
+    /// publication that turned it off reads as "durable" for a row nothing
+    /// committed. A leaf lock: no other is taken while it is held.
+    durable: Mutex<DurableState>,
+    /// The fast path's waiters ([`Self::wait_durable`]), on `durable`.
+    durable_cv: Condvar,
+    /// Copies of single fields of `durable`, stored under its lock, for the
+    /// checks every operation makes of one field alone, without a lock.
+    /// Never combine two of them.
+    ///
+    /// `DurableState::gate`.
     durable_gate: AtomicBool,
-    /// Plan 30 §M9: the gate went off because the lease was lost (a
-    /// deposition), not because the policy went back to `Local`: a
-    /// mutation waiting on it is in doubt.
-    durable_lost: AtomicBool,
-    /// The highest journal seq that is durable under that policy.
-    durable_jseq: AtomicU64,
-    /// Plan 43 C1-2: the class of the answers the core gives its own
-    /// node's clients (`Core::root_commit`), published with the gate:
-    /// the class a FUSE fast-path row is journaled with
-    /// (`Meta::finish_local`). Stored before the gate so a reader that sees
-    /// the gate has seen the class.
+    /// `DurableState::class`: what a fast-path row is journaled with
+    /// (`Meta::finish_local`).
     durable_class: AtomicU64,
-    /// Plan 43 C2 (§5.4, D5): with the gate off, this node may answer its
-    /// own clients on its disk alone — it is a lone root, or holds a
-    /// continuation epoch (`Core::root_lone`, `epoch_held`). Published with
-    /// the gate, stored before it.
+    /// `DurableState::lone_ok`. Stored before the class, so that a row
+    /// journaled under a class finds the flag published with it, or later.
     durable_lone_ok: AtomicBool,
     /// I1 class 2: the driver's veto on `durable_lone_ok`, read at the
     /// moment of the check, not published by a step: `true` while this
@@ -1086,6 +1112,31 @@ pub struct SessionState {
 
 /// See [`SessionState::set_lone_guard`].
 pub type LoneGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Tests only (`test-util`): a hook this thread runs once, inside its next
+/// [`SessionState::wait_durable`] that finds the gate on, before the watermark
+/// is judged: where a publication must not come between the two.
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_durable_wait_hook_for_tests(hook: Option<Box<dyn FnOnce()>>) {
+    durable_wait_hook::HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
+#[cfg(any(test, feature = "test-util"))]
+mod durable_wait_hook {
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        pub(super) static HOOK: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn fire() {
+        let hook = HOOK.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
 
 fn budget_default() -> u64 {
     std::env::var("CONSTELLATION_SESSION_WAIT_MS")
@@ -1110,13 +1161,20 @@ impl Default for SessionState {
             watermark_ttl_ms: AtomicU64::new(watermark_ttl_default()),
             warned: AtomicBool::new(false),
             stats: Mutex::new(SessionStats::default()),
-            durable_gate: AtomicBool::new(false),
-            durable_lost: AtomicBool::new(false),
-            durable_jseq: AtomicU64::new(0),
-            durable_class: AtomicU64::new(RowCommit::LONE.to_bits()),
             // (Nothing published yet: a replica no core drives answers as
-            // before. The core publishes `false` at its start, before the
-            // mount serves, and the truth at every step after.)
+            // before. The core publishes `lone_ok: false` at its start,
+            // before the mount serves, and the truth at every step after.)
+            durable: Mutex::new(DurableState {
+                gate: false,
+                jseq: 0,
+                lost: false,
+                class: RowCommit::LONE,
+                lone_ok: true,
+                doubts: 0,
+            }),
+            durable_cv: Condvar::new(),
+            durable_gate: AtomicBool::new(false),
+            durable_class: AtomicU64::new(RowCommit::LONE.to_bits()),
             durable_lone_ok: AtomicBool::new(true),
             lone_guard: OnceLock::new(),
         }
@@ -2017,18 +2075,50 @@ impl SessionState {
     /// the node may answer its own clients on its disk alone (it is lone,
     /// or holds an epoch).
     pub fn set_durable(&self, gate: bool, jseq: u64, lost: bool, class: RowCommit, lone_ok: bool) {
-        self.durable_lost.store(lost, Ordering::Relaxed);
+        let before = {
+            let mut g = self.durable.lock().unwrap();
+            self.publish_durable(&mut g, gate, jseq, lost, class, lone_ok)
+        };
+        if !gate || jseq > before {
+            self.durable_cv.notify_all();
+            // The reads that wait on the watermark (`Meta::durability_pending`).
+            self.cv.notify_all();
+        }
+    }
+
+    /// [`Self::set_durable`] under the lock; returns the watermark before.
+    fn publish_durable(
+        &self,
+        state: &mut DurableState,
+        gate: bool,
+        jseq: u64,
+        lost: bool,
+        class: RowCommit,
+        lone_ok: bool,
+    ) -> u64 {
         // Release, read with Acquire after the fast path's journal write
-        // (`durable_lone_ok`, `wait_durable`): a writer that reads the gate
-        // or this flag after its row is journaled sees the core's latest
-        // "may not answer alone" (plan 43 C2f follow-up).
+        // (`durable_lone_ok`): a writer that reads the flag after its row is
+        // journaled sees the core's latest "may not answer alone" (plan 43
+        // C2f follow-up).
         self.durable_lone_ok.store(lone_ok, Ordering::Release);
         self.durable_class.store(class.to_bits(), Ordering::Release);
         self.durable_gate.store(gate, Ordering::Release);
-        let before = self.durable_jseq.swap(jseq, Ordering::Relaxed);
-        if !gate || jseq > before {
-            self.cv.notify_all();
-        }
+        let before = state.jseq;
+        let in_doubt = !gate && (lost || !lone_ok);
+        *state = DurableState {
+            gate,
+            jseq,
+            lost,
+            class,
+            lone_ok,
+            doubts: state.doubts + u64::from(in_doubt),
+        };
+        before
+    }
+
+    /// The core's last publication, whole ([`Self::set_durable`]).
+    pub fn durable_state(&self) -> DurableState {
+        *self.durable.lock().unwrap()
     }
 
     /// Plan 30 §M9: the FUSE fast path's acknowledgement wait under a
@@ -2039,28 +2129,50 @@ impl SessionState {
     /// row is this node's, answered on its disk; plan 43 C2 §5.4: never a
     /// wait for the archive in an epoch), or for any other reason
     /// (`Unexpected`: in doubt, counted and resubmitted, D5).
-    pub fn wait_durable(&self, jseq: u64, budget: Duration) -> DurableWait {
-        let started = Instant::now();
+    ///
+    /// The watermark is contiguous, and `Durable` must never be judged by the
+    /// op's own row alone: an acknowledged op says that every earlier root
+    /// row here is committed too, those its caller read included.
+    ///
+    /// The verdict is of one publication, returned with it, and `Unexpected`
+    /// also covers a gate that went off in doubt and came on again while
+    /// this thread slept.
+    pub fn wait_durable(&self, jseq: u64, budget: Duration) -> (DurableWait, DurableState) {
+        let mut g = self.durable.lock().unwrap();
+        let doubts = g.doubts;
+        // Read only by an op that waits: one already covered costs no clock.
+        let mut started: Option<Instant> = None;
         loop {
-            if !self.durable_gate.load(Ordering::Acquire) {
-                return if self.durable_lost.load(Ordering::Relaxed) {
-                    DurableWait::Lost
-                } else if self.durable_lone_ok() {
-                    DurableWait::Ungated
+            let now = *g;
+            if !now.gate && now.lost {
+                return (DurableWait::Lost, now);
+            }
+            if now.doubts != doubts {
+                return (DurableWait::Unexpected, now);
+            }
+            if !now.gate {
+                // (The veto is the driver's code: not under the lock.)
+                drop(g);
+                let alone = now.lone_ok && !self.lone_vetoed();
+                return if alone {
+                    (DurableWait::Ungated, now)
                 } else {
-                    DurableWait::Unexpected
+                    (DurableWait::Unexpected, now)
                 };
             }
-            if self.durable_jseq.load(Ordering::Relaxed) >= jseq {
-                return DurableWait::Durable(started.elapsed());
+            #[cfg(any(test, feature = "test-util"))]
+            durable_wait_hook::fire();
+            if now.jseq >= jseq {
+                let waited = started.map_or(Duration::ZERO, |s| s.elapsed());
+                return (DurableWait::Durable(waited), now);
             }
-            let waited = started.elapsed();
+            let waited = started.get_or_insert_with(Instant::now).elapsed();
             if waited >= budget {
-                return DurableWait::TimedOut;
+                return (DurableWait::TimedOut, now);
             }
-            let slice = (budget - waited).min(Duration::from_millis(20));
-            let g = self.inner.lock().unwrap();
-            let _ = self.cv.wait_timeout(g, slice).unwrap();
+            // (Every publication is made under this lock and notifies after
+            // it: no wake is missed.)
+            g = self.durable_cv.wait_timeout(g, budget - waited).unwrap().0;
         }
     }
 
@@ -2196,8 +2308,12 @@ impl SessionState {
     /// node has a lapse its core has not been handed: what the core
     /// published was judged on a directory older than the lapse.
     pub fn durable_lone_ok(&self) -> bool {
-        self.durable_lone_ok.load(Ordering::Acquire)
-            && !self.lone_guard.get().is_some_and(|guard| guard())
+        self.durable_lone_ok.load(Ordering::Acquire) && !self.lone_vetoed()
+    }
+
+    /// The driver's veto ([`Self::set_lone_guard`]), asked now.
+    fn lone_vetoed(&self) -> bool {
+        self.lone_guard.get().is_some_and(|guard| guard())
     }
 
     /// Install the driver's veto on [`Self::durable_lone_ok`]: `guard`
@@ -2222,8 +2338,9 @@ impl SessionState {
         self.durable_gate.load(Ordering::Relaxed)
     }
 
+    /// The watermark alone; with the gate, take [`Self::durable_state`].
     pub fn durable_jseq(&self) -> u64 {
-        self.durable_jseq.load(Ordering::Relaxed)
+        self.durable_state().jseq
     }
 
     /// A new FUSE session (restart): forget what the last one observed.
@@ -2579,7 +2696,8 @@ impl crate::store::Meta {
             Some(crate::store::UNTRACKED) => self.journal_tip().unwrap_or(0),
             Some(seq) => seq,
         };
-        need > self.session.durable_jseq()
+        let durable = self.session.durable_state();
+        durable.gate && need > durable.jseq
     }
 
     /// The module doc's "A watermark nobody reaches": a stream generation
@@ -2949,7 +3067,7 @@ mod tests {
         s.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
         assert_eq!(s.published_class(), RowCommit::LONE);
         assert_eq!(
-            s.wait_durable(9, Duration::from_millis(1)),
+            s.wait_durable(9, Duration::from_millis(1)).0,
             DurableWait::Ungated
         );
     }
@@ -2969,22 +3087,206 @@ mod tests {
         s.set_durable(false, u64::MAX, false, RowCommit::FINAL, true);
         let started = Instant::now();
         assert_eq!(
-            s.wait_durable(9, Duration::from_secs(30)),
+            s.wait_durable(9, Duration::from_secs(30)).0,
             DurableWait::Ungated
         );
         assert!(started.elapsed() < Duration::from_secs(1));
         // Released (or handed off): the gate is off, the node not lone.
         s.set_durable(false, u64::MAX, false, RowCommit::LONE, false);
         assert_eq!(
-            s.wait_durable(9, Duration::from_secs(30)),
+            s.wait_durable(9, Duration::from_secs(30)).0,
             DurableWait::Unexpected
         );
         // Lost wins.
         s.set_durable(false, u64::MAX, true, RowCommit::LONE, false);
         assert_eq!(
-            s.wait_durable(9, Duration::from_millis(1)),
+            s.wait_durable(9, Duration::from_millis(1)).0,
             DurableWait::Lost
         );
+    }
+
+    /// `wait_durable(9)` on a session gated at 3, with `publish` made by
+    /// another thread between the wait's look at the gate and its look at the
+    /// watermark (or, where the wait lets nothing in between, right after).
+    fn wait_with_a_publication_between_the_looks(
+        publish: impl FnOnce(&SessionState) + Send,
+    ) -> DurableWait {
+        let s = SessionState::default();
+        s.set_durable(true, 3, false, RowCommit::ROOT_GROUP, false);
+        let (at_look, looked) = std::sync::mpsc::channel::<()>();
+        let (published, seen) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let s = &s;
+            scope.spawn(move || {
+                looked.recv().expect("the wait looked at the gate");
+                publish(s);
+                // (The wait may have stopped listening.)
+                let _ = published.send(());
+            });
+            set_durable_wait_hook_for_tests(Some(Box::new(move || {
+                at_look.send(()).expect("the publisher runs");
+                let _ = seen.recv_timeout(Duration::from_millis(200));
+            })));
+            let started = Instant::now();
+            let verdict = s.wait_durable(9, Duration::from_secs(30)).0;
+            // (Woken by the publication, not by the end of the budget.)
+            assert!(started.elapsed() < Duration::from_secs(20), "not woken");
+            verdict
+        })
+    }
+
+    /// The gate goes off between the wait's two looks, for each reason it
+    /// can: the wait says that reason, never `Durable` by the `u64::MAX`
+    /// published with it. Fails on the parent: `Durable`, all three.
+    #[test]
+    fn a_gate_that_goes_off_between_the_looks_is_not_durable() {
+        let got = [(true, false), (false, true), (false, false)].map(|(lost, lone_ok)| {
+            wait_with_a_publication_between_the_looks(|s| {
+                s.set_durable(false, u64::MAX, lost, RowCommit::LONE, lone_ok)
+            })
+        });
+        assert_eq!(
+            got,
+            [
+                DurableWait::Lost,
+                DurableWait::Ungated,
+                DurableWait::Unexpected
+            ]
+        );
+    }
+
+    /// Off and on again between the looks, the watermark of the later tenure
+    /// past the row: in doubt. Fails on the parent: `Durable`.
+    #[test]
+    fn a_gate_off_and_on_between_the_looks_is_not_durable() {
+        let got = wait_with_a_publication_between_the_looks(|s| {
+            s.set_durable(false, u64::MAX, true, RowCommit::LONE, false);
+            s.set_durable(true, 12, false, RowCommit::ROOT_GROUP, false);
+        });
+        assert!(
+            matches!(got, DurableWait::Lost | DurableWait::Unexpected),
+            "{got:?}"
+        );
+    }
+
+    /// A waiter that sleeps through a gate off in doubt goes by neither the
+    /// watermark nor the lone answer published after it; one that sleeps
+    /// through a lone spell waits on as before. (Both publications in one
+    /// critical section: the waiter cannot wake between them.)
+    #[test]
+    fn a_waiter_that_slept_through_a_doubt_is_in_doubt() {
+        // (gate, watermark, lost, lone_ok)
+        type Publication = (bool, u64, bool, bool);
+        const ON: Publication = (true, 12, false, false);
+        const LOST: Publication = (false, u64::MAX, true, false);
+        const RELEASED: Publication = (false, u64::MAX, false, false);
+        const ALONE: Publication = (false, u64::MAX, false, true);
+        let slept_through = |publications: [Publication; 2]| {
+            let s = SessionState::default();
+            s.set_durable(true, 3, false, RowCommit::ROOT_GROUP, false);
+            let (at_look, looked) = std::sync::mpsc::channel::<()>();
+            std::thread::scope(|scope| {
+                let s = &s;
+                scope.spawn(move || {
+                    looked.recv().expect("the wait looked at the gate");
+                    // (Had once the waiter sleeps: it holds the lock from its
+                    // look until then.)
+                    let mut g = s.durable.lock().unwrap();
+                    for (gate, jseq, lost, lone_ok) in publications {
+                        s.publish_durable(&mut g, gate, jseq, lost, RowCommit::LONE, lone_ok);
+                    }
+                    drop(g);
+                    s.durable_cv.notify_all();
+                });
+                set_durable_wait_hook_for_tests(Some(Box::new(move || {
+                    at_look.send(()).expect("the publisher runs");
+                })));
+                s.wait_durable(9, Duration::from_secs(30)).0
+            })
+        };
+        for doubt in [LOST, RELEASED] {
+            assert_eq!(slept_through([doubt, ON]), DurableWait::Unexpected);
+            assert_eq!(slept_through([doubt, ALONE]), DurableWait::Unexpected);
+        }
+        assert!(matches!(
+            slept_through([ALONE, ON]),
+            DurableWait::Durable(_)
+        ));
+    }
+
+    /// The driver's veto holds for a wait that finds the gate off, and the
+    /// verdict comes with the publication it rests on.
+    #[test]
+    fn a_vetoed_lone_answer_is_in_doubt_and_the_verdict_names_its_publication() {
+        let s = SessionState::default();
+        s.set_durable(false, u64::MAX, false, RowCommit::FINAL, true);
+        let (verdict, seen) = s.wait_durable(9, Duration::from_secs(30));
+        assert_eq!(verdict, DurableWait::Ungated);
+        assert_eq!(seen, s.durable_state());
+        assert_eq!(seen.class, RowCommit::FINAL);
+        s.set_lone_guard(Arc::new(|| true));
+        assert_eq!(
+            s.wait_durable(9, Duration::from_secs(30)).0,
+            DurableWait::Unexpected
+        );
+    }
+
+    /// Every snapshot is one publication, under a publisher that never stops
+    /// (each field says which publication it belongs to).
+    #[test]
+    fn a_snapshot_is_one_publication() {
+        let s = SessionState::default();
+        let class = |n| RowCommit::group(n, crate::store::local::GroupOn::Archive);
+        let publish = |n: u64| s.set_durable(n & 1 != 0, n, n & 2 != 0, class(n), n & 4 != 0);
+        let whole = |d: &DurableState| {
+            let n = d.jseq;
+            d.gate == (n & 1 != 0)
+                && d.lost == (n & 2 != 0)
+                && d.lone_ok == (n & 4 != 0)
+                && d.class == class(n)
+        };
+        publish(1);
+        let stop = AtomicBool::new(false);
+        let torn = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut n = 1;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    publish(n);
+                }
+            });
+            let torn = (0..200_000).map(|_| s.durable_state()).find(|d| !whole(d));
+            stop.store(true, Ordering::Relaxed);
+            torn
+        });
+        assert_eq!(torn, None);
+    }
+
+    /// Indicative cost of an acknowledgement whose row is durable already,
+    /// one to eight threads (`--release -- --ignored durable_ack_cost
+    /// --nocapture`).
+    #[test]
+    #[ignore = "a measurement"]
+    fn durable_ack_cost() {
+        const N: u64 = 5_000_000;
+        let s = SessionState::default();
+        s.set_durable(true, 100, false, RowCommit::ROOT_GROUP, false);
+        for threads in [1, 4, 8] {
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        for _ in 0..N {
+                            std::hint::black_box(s.wait_durable(9, Duration::from_secs(1)));
+                        }
+                    });
+                }
+            });
+            eprintln!(
+                "DURABLEACK threads={threads} ns/op {:.1}",
+                started.elapsed().as_nanos() as f64 / N as f64
+            );
+        }
     }
 
     /// Chunk metered-own-rows: this node's own close at rows 12–13 is

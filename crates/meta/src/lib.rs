@@ -55,9 +55,12 @@ pub use record::{
 pub use reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 pub use replay::{NamePrefix, TouchSet};
 pub use rid::{Rid, INC_LIMIT};
+#[cfg(any(test, feature = "test-util"))]
+pub use session::set_durable_wait_hook_for_tests;
 pub use session::{
-    deps_cap, set_deps_cap_for_sim, DelegDurable, DepsCapForSim, DurableWait, JournalPos, KeySet,
-    Position, ReadKey, SessionStats, SessionWait, Streams, WideDeps, WideStep, STREAMS_CAP,
+    deps_cap, set_deps_cap_for_sim, DelegDurable, DepsCapForSim, DurableState, DurableWait,
+    JournalPos, KeySet, Position, ReadKey, SessionStats, SessionWait, Streams, WideDeps, WideStep,
+    STREAMS_CAP,
 };
 pub use snapsched::{SnapPolicy, SNAPSHOT_POLICY_XATTR};
 #[cfg(any(test, feature = "test-util"))]

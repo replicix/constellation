@@ -692,6 +692,195 @@ fn a_group_bound_fast_path_op_starts_no_round() {
     assert!(seen.contains(&"journaled"), "{seen:?}");
 }
 
+/// What one fast-path create came to: its answer, the class its row is left
+/// with, and how many times it went through the core in doubt.
+struct FastCreate {
+    answer: Result<(), Code>,
+    class: Option<constellation_meta::RowCommit>,
+    in_doubt: usize,
+}
+
+/// Run one fast-path create under epoch 5, gated by `published`; `arm` runs on
+/// the op's thread just before it (to set this thread's hooks), and the core
+/// answers a resubmission in doubt.
+fn fast_create(
+    meta: &Arc<Meta>,
+    published: constellation_meta::RowCommit,
+    arm: impl FnOnce() + Send,
+) -> FastCreate {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let durable = meta.journal_tip().unwrap();
+    meta.set_holder_epoch(5);
+    meta.session()
+        .set_durable(true, durable, false, published, false);
+    let (fs, _dir, mut core) = holder_fs(meta.clone(), true);
+    let ino = meta.allocate_ino(ROOT_INO).unwrap();
+    let (stop, submitted) = (AtomicBool::new(false), Mutex::new(Vec::new()));
+    let answer = std::thread::scope(|scope| {
+        let responder = scope.spawn(|| core_answering_in_doubt(&mut core, &stop, &submitted));
+        // (A thread of its own: its hooks go with it.)
+        let op = scope.spawn(|| {
+            arm();
+            fs.mutate_op(
+                ROOT_INO,
+                constellation_meta::MutateOp::Create {
+                    parent: ROOT_INO,
+                    name: "r".into(),
+                    ino,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                },
+            )
+        });
+        let answer = op.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        responder.join().unwrap();
+        answer
+    });
+    let tip = meta.journal_tip().unwrap();
+    assert!(tip > durable, "the op journaled its row");
+    let submitted = submitted.into_inner().unwrap();
+    assert!(submitted.iter().all(|(_, in_doubt)| *in_doubt));
+    FastCreate {
+        answer,
+        class: meta.journal_tx_class(tip).unwrap(),
+        in_doubt: submitted.len(),
+    }
+}
+
+/// The gate goes off between the wait's look at the gate and its look at the
+/// watermark (`u64::MAX` by then), for each reason it can: the op is answered
+/// by that reason, never as durable. Lost or released: in doubt, through the
+/// core; alone: answered once its row is re-tagged. Fails on the parent:
+/// answered `Ok` on the group's row, all three, which a deposition drops.
+#[test]
+fn a_gate_that_goes_off_between_the_waits_looks_confirms_no_uncommitted_row() {
+    use constellation_meta::RowCommit;
+    let mut wrong = Vec::new();
+    for (reason, lost, lone_ok) in [
+        ("lost", true, false),
+        ("released", false, false),
+        ("alone", false, true),
+    ] {
+        let meta = Arc::new(Meta::open_in_memory().unwrap());
+        let publisher = meta.clone();
+        let got = fast_create(&meta, RowCommit::ROOT_GROUP, move || {
+            constellation_meta::set_durable_wait_hook_for_tests(Some(Box::new(move || {
+                let (published, seen) = std::sync::mpsc::channel::<()>();
+                std::thread::spawn(move || {
+                    publisher.session().set_durable(
+                        false,
+                        u64::MAX,
+                        lost,
+                        RowCommit::LONE,
+                        lone_ok,
+                    );
+                    // (The wait may have stopped listening.)
+                    let _ = published.send(());
+                });
+                // (Where the wait lets nothing in between, this runs out.)
+                let _ = seen.recv_timeout(Duration::from_millis(200));
+            })));
+        });
+        let right = if lone_ok {
+            got.answer.is_ok() && got.class == Some(RowCommit::LONE) && got.in_doubt == 0
+        } else {
+            got.answer.is_err() && got.class == Some(RowCommit::ROOT_GROUP) && got.in_doubt == 1
+        };
+        if !right {
+            wrong.push((reason, got.answer, got.class, got.in_doubt));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Run a fast-path create whose gate is off in an epoch's hold (`Final`)
+/// when it looks, and `publish` once it has judged that (from the veto, the
+/// last thing the wait asks).
+fn fast_create_in_a_hold_then(publish: fn(&Meta)) -> FastCreate {
+    use constellation_meta::{GroupOn, RowCommit};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    let armed = Arc::new(AtomicBool::new(false));
+    // (Weak: the session keeps the guard, and the store the session.)
+    let (weak, vetoes) = (Arc::downgrade(&meta), armed.clone());
+    meta.session().set_lone_guard(Arc::new(move || {
+        if vetoes.swap(false, Ordering::SeqCst) {
+            publish(&weak.upgrade().unwrap());
+        }
+        false
+    }));
+    let (holder, arming) = (meta.clone(), armed.clone());
+    let got = fast_create(&meta, RowCommit::group(1, GroupOn::Archive), move || {
+        constellation_meta::set_after_write_hook_for_tests(Some(Box::new(move || {
+            arming.store(true, Ordering::SeqCst);
+            holder
+                .session()
+                .set_durable(false, u64::MAX, false, RowCommit::FINAL, true);
+        })));
+    });
+    assert!(!armed.load(Ordering::SeqCst), "the wait asked the veto");
+    got
+}
+
+/// The answer of an epoch's hold rests on this disk alone, so its row is
+/// re-tagged, whatever configuration is published after the wait's verdict: a
+/// newer one does not make the row one its own configuration committed. Fails
+/// on the parent: `Ok` on a row left with its group's class, uncommitted.
+#[test]
+fn a_holds_answer_is_retagged_whatever_is_published_after_the_verdict() {
+    use constellation_meta::{GroupOn, RowCommit};
+    let got = fast_create_in_a_hold_then(|m| {
+        m.session()
+            .set_durable(true, 0, false, RowCommit::group(2, GroupOn::Archive), false)
+    });
+    assert_eq!(got.answer, Ok(()));
+    assert_eq!(
+        got.class,
+        Some(RowCommit::Singleton { config_version: 1 }),
+        "answered alone on a row nothing committed"
+    );
+    assert_eq!(got.in_doubt, 0);
+}
+
+/// The lease is lost and held again, alone, between the wait's verdict and
+/// the answer: a usable lease is then a later tenure's, and the row may have
+/// been stranded meanwhile. In doubt. Fails on the parent: `Ok`.
+#[test]
+fn a_tenure_lost_and_regained_after_the_verdict_leaves_the_op_in_doubt() {
+    use constellation_meta::RowCommit;
+    let got = fast_create_in_a_hold_then(|m| {
+        let s = m.session();
+        s.set_durable(false, u64::MAX, true, RowCommit::LONE, false);
+        s.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
+    });
+    assert!(got.answer.is_err(), "{:?}", got.answer);
+    assert_eq!(got.in_doubt, 1);
+}
+
+/// The lease is lost and held again between the op's journaling and its
+/// wait: the later tenure's watermark, past the row, does not confirm it. In
+/// doubt. Fails on the parent: `Ok`.
+#[test]
+fn a_later_tenures_watermark_does_not_confirm_a_row() {
+    use constellation_meta::RowCommit;
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    let holder = meta.clone();
+    let got = fast_create(&meta, RowCommit::ROOT_GROUP, move || {
+        constellation_meta::set_after_write_hook_for_tests(Some(Box::new(move || {
+            let s = holder.session();
+            s.set_durable(false, u64::MAX, true, RowCommit::LONE, false);
+            holder.set_holder_epoch(0);
+            holder.set_holder_epoch(6);
+            let past = holder.journal_tip().unwrap() + 1;
+            s.set_durable(true, past, false, RowCommit::ROOT_GROUP, false);
+        })));
+    });
+    assert!(got.answer.is_err(), "{:?}", got.answer);
+    assert_eq!(got.in_doubt, 1);
+}
+
 /// Plan 43 C2 (§5.4, D5): the gate goes off while a fast-path op waits, on
 /// a node that is neither lone nor holding a continuation epoch (a release
 /// or a handoff after the write): nothing committed the row and nothing lets

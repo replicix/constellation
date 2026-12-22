@@ -69977,7 +69977,9 @@ mod c2f_lone_root {
             RowCommit::group(version, constellation_meta::GroupOn::Archive)
         );
         assert_eq!(
-            session.wait_durable(u64::MAX - 1, std::time::Duration::from_millis(1)),
+            session
+                .wait_durable(u64::MAX - 1, std::time::Duration::from_millis(1))
+                .0,
             constellation_meta::DurableWait::Unexpected
         );
     }
@@ -70182,6 +70184,7 @@ mod c2f_lone_root {
             h.meta
                 .session()
                 .wait_durable(u64::MAX - 1, std::time::Duration::from_secs(30))
+                .0
         };
         let after_event = |h: &mut Harness| {
             let mut out = Vec::new();
