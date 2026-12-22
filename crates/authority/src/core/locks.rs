@@ -1941,6 +1941,13 @@ impl Core {
         self.lk.cover_unwritten
     }
 
+    /// A write for an answer that needs `until` durable, and no more.
+    #[cfg(test)]
+    pub(crate) fn lock_write_for_test(&mut self, until: WaitMs, out: &mut Vec<Action>) {
+        self.lk.horizon_want = self.lk.horizon_want.max(until);
+        self.lock_horizon_write(out);
+    }
+
     #[cfg(test)]
     pub(crate) fn lock_quarantine_until_for_test(replica: &dyn Replica) -> WaitMs {
         Self::lock_quarantine_until(replica)

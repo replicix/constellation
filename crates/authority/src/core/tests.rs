@@ -42333,6 +42333,129 @@ mod locks {
         assert!(!generation_ended(&r));
     }
 
+    /// A generation can end while a release of it is held: the operator
+    /// abandons it, its window is waited out, or the next root (this node, in
+    /// a later tenure) ends it. The write that lands then takes nothing in: the
+    /// grants the release hands back are nobody's any more.
+    #[test]
+    fn a_held_release_of_a_generation_that_ended_changes_nothing() {
+        // A placed stream is abandoned only while it waits for its group.
+        let abandon = |r: &mut Harness| {
+            r.core.dl.gens.get_mut(&7).expect("live").waiting_for_group = true;
+            let out = r.step(Event::Control {
+                op: OpId(1 << 51),
+                req: Control::Abandon {
+                    target: crate::event::AbandonTarget::Gen(7),
+                    force: true,
+                },
+            });
+            assert!(
+                out.iter()
+                    .any(|a| matches!(a, Action::ControlDone { result: Ok(_), .. })),
+                "not abandoned: {out:?}"
+            );
+        };
+        for way in ["abandoned", "outwaited", "a later tenure"] {
+            let (mut r, _, f, _) = recalling_root(5_000);
+            r.set_lease_end(r.now.plus(3_600_000));
+            r.manual_horizon = true;
+            let asked = release_batch(&mut r, 100, handed(1, f, 4_000), false);
+            assert!(r.core.lock_held_batches_of(3).is_some());
+            match way {
+                "abandoned" => {
+                    abandon(&mut r);
+                }
+                "outwaited" => {
+                    let id = r.core.dl.gens[&7].expiry.expect("armed");
+                    r.advance(r.core.reclaim_horizon_ms() + 1);
+                    r.step(Event::Timer { id });
+                }
+                _ => {
+                    let mut out = Vec::new();
+                    let now = r.clk();
+                    r.core.deposed(now, 2, 2, 1, &r.meta, &mut out);
+                    r.core.lease.clear_lost();
+                    r.hold(3, None);
+                    r.set_lease_end(r.now.plus(3_600_000));
+                    r.core.delegation_sync(now, &r.meta, &mut out);
+                    abandon(&mut r);
+                }
+            }
+            assert!(generation_ended(&r), "{way}: not ended");
+            let tip = r.meta.journal_position(1);
+            let grace = r.core.lock_grace_until();
+            let out = horizon_lands(&mut r, &asked, true);
+            assert!(
+                stream_acks(&out).iter().all(|(_, refused)| *refused),
+                "{way}: acknowledged: {out:?}"
+            );
+            let id = GrantId { node: 3, seq: 1 };
+            assert!(r.meta.locks().get(id).is_none(), "{way}: installed");
+            assert_eq!(r.meta.journal_position(1), tip, "{way}: journaled");
+            assert_eq!(r.core.lock_grace_until(), grace, "{way}: fenced");
+            assert_eq!(r.core.lock_held_batches_of(3), None, "{way}: still held");
+        }
+    }
+
+    /// The cover's write fails, and is tried again while another one is under
+    /// way, which lands or fails in its turn: in the end the cover is durable
+    /// and the node mints again, with no timer lost.
+    #[test]
+    fn a_failed_cover_is_written_after_the_write_under_way() {
+        for (first_ok, second_ok) in [(false, true), (false, false), (true, false)] {
+            let why = format!("first {first_ok}, second {second_ok}");
+            let mut h = Harness::new(1);
+            h.hold(1, None);
+            h.set_lease_end(h.now.plus(3_600_000));
+            h.manual_horizon = true;
+            let ttl = h.core.lock_ttl_ms() as u64;
+            // A write for an answer is under way when more comes in.
+            let mut out = Vec::new();
+            h.core
+                .lock_persist_horizon(h.clk().wait.plus(1_000), &mut out);
+            let first = out;
+            let cover = h.clk().wait.plus(ttl + 5_000);
+            h.core.lock_cover(Some(2), cover);
+            // From here on every write asked for is answered, the second as
+            // the case says, and every retry timer fires.
+            let mut out = horizon_lands(&mut h, &first, first_ok);
+            let mut results = vec![second_ok].into_iter();
+            let mut other = false;
+            for _ in 0..12 {
+                if !horizon_writes(&out).is_empty() {
+                    let ok = results.next().unwrap_or(true);
+                    out = horizon_lands(&mut h, &out, ok);
+                    continue;
+                }
+                let Some(retry) = timers(&out, TimerKind::LockHorizonRetry).first().copied() else {
+                    break;
+                };
+                h.advance(250);
+                if !other {
+                    // Another write, for less, starts before the retry.
+                    other = true;
+                    let mut more = Vec::new();
+                    let until = h.clk().wait.plus(2_000);
+                    h.core.lock_write_for_test(until, &mut more);
+                    let none = h.step(Event::Timer { id: retry });
+                    assert!(horizon_writes(&none).is_empty(), "{why}: two at once");
+                    out = more;
+                } else {
+                    out = h.step(Event::Timer { id: retry });
+                }
+            }
+            assert!(h.core.lock_horizon_durable() >= cover, "{why}: lost");
+            assert!(!h.core.lk_cover_unwritten_for_test(), "{why}");
+            let now = h.clk();
+            let mut out = Vec::new();
+            assert!(
+                h.core
+                    .lock_try_grant_for_test(now, 4, 9_999, X, 0, &h.meta, &mut out),
+                "{why}: mints nothing"
+            );
+        }
+    }
+
     /// Plan 46 M1.2 step 10, review M1: the first release's note is re-sent
     /// (its acknowledgement was lost) after the root granted the subtree to
     /// the stream again, the grant with it. The copy repeats the first
