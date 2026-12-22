@@ -8922,10 +8922,7 @@ impl Core {
         let locks = replica.locks();
         let mut copies = Vec::new();
         for g in grants.iter_mut() {
-            if locks.vouches(g.id, g.node, g.ino, g.mode, gen) {
-                continue;
-            }
-            if std::mem::take(&mut g.settled) {
+            if !locks.vouches(g.id, g.node, g.ino, g.mode, gen) && std::mem::take(&mut g.settled) {
                 self.stats.lock_returned_unsettled += 1;
             }
             // (Not if the node has a record here already: its own reclaim, or
@@ -9911,8 +9908,9 @@ impl Core {
     /// nobody held the lease in between and nothing was granted: the grants of
     /// then are known again, and a holder that renews late keeps its lock. New
     /// grants wait as long as without them (`lock_quarantine_dropped_tenure`).
-    /// (Nor was it held in a continuation epoch: the first hold of an epoch that
-    /// carries this lease is this node's, `lock_forget_released_table`.)
+    /// (Nor was it held in a continuation epoch: this node lets none carry a
+    /// lease it released, `Core::epoch_carries_released`, and any hold it takes
+    /// ends this, `lock_forget_released_table`.)
     pub(crate) fn lock_restore_released_table(
         &mut self,
         now: Now,
