@@ -5111,7 +5111,7 @@
             }
           ],
           "default": null,
-          "description": "A claim of the lease waits for the tail of an old group (plan 43\nC1-3); `null` when nothing waits. `constellation repair\nabandon --epoch E` lets it go on without the tail."
+          "description": "A claim of the lease waits for the tail of an old group (plan 43\nC1-3); `null` when nothing waits."
         }
       },
       "required": [
@@ -11850,16 +11850,29 @@
       "type": "object"
     },
     "WaitingForGroupStatus": {
-      "description": "`status.lease.waiting_for_group`: the claim waits for the tail of\n`epoch`'s group, which none of `sources` has answered with yet.",
+      "description": "`status.lease.waiting_for_group`: the claim waits for the tail of\n`epoch`'s group.",
       "properties": {
+        "advice": {
+          "description": "What to do about the wait. It names `constellation repair abandon`\nonly when no node refused.",
+          "type": "string"
+        },
         "epoch": {
           "description": "The epoch of the lease whose group's tail is awaited.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
+        "refused_by": {
+          "description": "The nodes that refused in this wait and have not handed their rows\nover since: they may hold some.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "sources": {
-          "description": "The members asked.",
+          "description": "The members asked that have not answered yet.",
           "items": {
             "format": "uint64",
             "minimum": 0,
@@ -11877,7 +11890,9 @@
       "required": [
         "epoch",
         "waited_ms",
-        "sources"
+        "sources",
+        "refused_by",
+        "advice"
       ],
       "type": "object"
     },

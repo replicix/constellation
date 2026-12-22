@@ -240,7 +240,8 @@ impl Core {
         sources.retain(|n| *n != me && *n != prev.holder && !prev.retired.contains(n));
         let abandon = self.bk.abandon == Some(prev.renewal_key());
         let force = std::mem::take(&mut self.bk.kept_force);
-        self.open_group_wait(now, &prev, sources.iter().copied().collect());
+        let asked = Self::kept_nodes(&prev, me, &sources).collect();
+        self.open_group_wait(now, &prev, asked);
         let tenure_epoch = targets[0].tenure.1;
         if let Some(w) = self.bk.group_wait.as_mut() {
             w.kept = Some(tenure_epoch);
@@ -495,6 +496,7 @@ impl Core {
                     "a member saw a newer renewal of the lease: the claim ends and retries"
                 ),
             }
+            self.note_group_refusal(from);
             self.end_tail_fetch_attempt(now, replica, out);
             return true;
         }
@@ -511,6 +513,7 @@ impl Core {
                 from,
                 "the previous holder refused the seal (a newer renewal): the claim ends and retries"
             );
+            self.note_group_refusal(from);
             self.end_tail_fetch_attempt(now, replica, out);
             return true;
         }
@@ -553,6 +556,16 @@ impl Core {
         if let Some(k) = self.bk.kept.as_mut() {
             k.timer = Some(timer);
         }
+    }
+
+    /// The nodes a kept fetch asks: its sources and the previous holder.
+    fn kept_nodes<'a>(
+        prev: &'a Lease,
+        me: NodeId,
+        sources: &'a BTreeSet<NodeId>,
+    ) -> impl Iterator<Item = NodeId> + 'a {
+        let holder = Some(prev.holder).filter(|n| *n != me && !prev.retired.contains(n));
+        sources.iter().copied().chain(holder)
     }
 
     /// The nodes whose answers are all in, for target `ti`.
@@ -651,13 +664,18 @@ impl Core {
         for (_, n) in &more {
             k.sources.insert(*n);
         }
-        // The waiting claim names whom it still waits for.
-        let waiting: Vec<NodeId> = k
-            .sources
+        // The waiting claim names whom it asked, and who has answered.
+        let asked: Vec<NodeId> = Self::kept_nodes(&k.prev, me, &k.sources)
+            .filter(|n| {
+                let needs = |t: &Target| t.union.as_ref().is_none_or(|(m, _)| m.contains(n));
+                k.targets.iter().any(needs)
+            })
+            .collect();
+        let answered: Vec<NodeId> = asked
             .iter()
             .copied()
             .filter(|n| {
-                !(0..k.targets.len()).all(|ti| {
+                (0..k.targets.len()).all(|ti| {
                     Self::kept_done(k, ti).contains(n)
                         || k.targets[ti]
                             .union
@@ -682,7 +700,9 @@ impl Core {
             }
         }
         if let Some(w) = self.bk.group_wait.as_mut() {
-            w.sources = waiting;
+            w.sources = asked;
+            w.refused_by.retain(|n| !answered.contains(n));
+            w.answered = answered;
         }
         if self.kept_complete() {
             self.kept_finish(now, replica, out);

@@ -3087,22 +3087,27 @@ pub struct LeaseStatus {
     /// journal is stranded pending reintegration.
     pub lost: bool,
     /// A claim of the lease waits for the tail of an old group (plan 43
-    /// C1-3); `null` when nothing waits. `constellation repair
-    /// abandon --epoch E` lets it go on without the tail.
+    /// C1-3); `null` when nothing waits.
     #[serde(default)]
     pub waiting_for_group: Option<WaitingForGroupStatus>,
 }
 
 /// `status.lease.waiting_for_group`: the claim waits for the tail of
-/// `epoch`'s group, which none of `sources` has answered with yet.
+/// `epoch`'s group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaitingForGroupStatus {
     /// The epoch of the lease whose group's tail is awaited.
     pub epoch: u64,
     /// How long this claim has waited (ms).
     pub waited_ms: u64,
-    /// The members asked.
+    /// The members asked that have not answered yet.
     pub sources: Vec<u64>,
+    /// The nodes that refused in this wait and have not handed their rows
+    /// over since: they may hold some.
+    pub refused_by: Vec<u64>,
+    /// What to do about the wait. It names `constellation repair abandon`
+    /// only when no node refused.
+    pub advice: String,
 }
 
 /// Spool observability (DESIGN.md §12): outstanding unflushed metadata.

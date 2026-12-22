@@ -4358,15 +4358,11 @@ fn ctl<M: constellation_control::Method>(
 /// group (plan 43 C1-3), or `None` when nothing waits.
 fn render_waiting_for_group(lease: &api::LeaseStatus) -> Option<String> {
     let w = lease.waiting_for_group.as_ref()?;
-    let sources: Vec<String> = w.sources.iter().map(u64::to_string).collect();
     Some(format!(
-        "lease claim waits for the tail of epoch {}'s group (asked node(s) {}, {} s so far); \
-         `constellation repair abandon --epoch {}` lets it go on without it, and rows \
-         that group acknowledged may be lost",
+        "lease claim waits for the tail of epoch {}'s group ({} s so far): {}",
         w.epoch,
-        sources.join(", "),
         w.waited_ms / 1000,
-        w.epoch
+        w.advice
     ))
 }
 
@@ -5417,12 +5413,21 @@ mod parse_byte_size_tests {
             epoch: 4,
             waited_ms: 12_000,
             sources: vec![2, 3],
+            refused_by: vec![],
+            advice: "no answer from node(s) 2, 3: run repair abandon --epoch 4".into(),
         });
         let line = render_waiting_for_group(&lease).unwrap();
         assert!(line.contains("epoch 4"), "{line}");
         assert!(line.contains("2, 3"), "{line}");
         assert!(line.contains("12 s"), "{line}");
         assert!(line.contains("abandon --epoch 4"), "{line}");
+
+        let w = lease.waiting_for_group.as_mut().unwrap();
+        w.refused_by = vec![2];
+        w.advice = "node(s) 2 refused".into();
+        let line = render_waiting_for_group(&lease).unwrap();
+        assert!(line.contains("node(s) 2 refused"), "{line}");
+        assert!(!line.contains("abandon"), "{line}");
     }
 
     #[test]

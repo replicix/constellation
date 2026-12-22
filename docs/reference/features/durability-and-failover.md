@@ -1859,10 +1859,10 @@ See [Configuration](../configuration.md) for parsing rules.
   neither lone nor holding an epoch (a release or a handoff after the
   write), resubmitted in doubt;
 - `lease`: `held`, `holder`, `epoch`, `expires_in_ms`, `lost`, and
-  `waiting_for_group` (`epoch`, `waited_ms`, `sources`; `null` when
-  nothing waits): a claim of the lease is waiting for the tail of
-  `epoch`'s group, which none of the members in `sources` has answered
-  with yet (see
+  `waiting_for_group` (`epoch`, `waited_ms`, `sources`, `refused_by`,
+  `advice`; `null` when nothing waits): a claim of the lease is waiting for
+  the tail of `epoch`'s group from the nodes in `sources`; `refused_by` are
+  the nodes that refused in this wait, `advice` what to do (see
   [A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail));
 - `epoch`: `epoch_slack`, `carrier`, `promise_until_ms`,
   `promise_puts`, `promise_requests_answered`,
@@ -1885,7 +1885,18 @@ See [Configuration](../configuration.md) for parsing rules.
 `status.lease.waiting_for_group` is set: the lease of `epoch` listed
 backups, and this node, claiming it, has not yet heard from any of them
 (`sources`) with the tail they acknowledged. The claim keeps asking; it
-goes on by itself as soon as one answers. If those members are gone for
+goes on by itself as soon as one answers. Start every one of them that may
+come back.
+
+If `refused_by` names a node, that node refused, now or earlier in the
+wait, and may hold acknowledged rows: keep every node and its data folder, start the nodes that are down,
+and look at `status` on all of them. Do not abandon the group then: it
+drops the rows that node holds, and in this state it can queue acknowledged
+operations for a second run. The log line, `status` and a refused `leave` offer an
+abandon only when no node refused, and name the nodes that have not
+answered.
+
+If those members are gone for
 good, `constellation repair abandon myfs --epoch E` (admin) lets
 the claim go on without the tail. Rows that group acknowledged and no
 other copy holds are lost; the command refuses unless a claim waits for

@@ -20536,14 +20536,14 @@ impl Core {
                 .bk
                 .group_wait
                 .as_ref()
-                .filter(|w| w.sources.contains(&node))
+                .filter(|w| w.sources.contains(&node) || w.refused_by.contains(&node))
             {
                 Err(format!(
                     "this node waits for node {node}'s rows to take over from node {}: they may \
-                     be the only copy of changes that were acknowledged. If node {node} can come \
-                     back, start it. If not, run repair abandon --epoch {} on this node (rows \
-                     only it had are lost), write something here, then run the leave again",
-                    wait.key.holder, wait.epoch
+                     be the only copy of changes that were acknowledged ({}). Write something \
+                     here once it can go on, then run the leave again",
+                    wait.key.holder,
+                    wait.advice()
                 ))
             } else {
                 Ok(ControlOk::Text(format!("node {node} holds no delegation")))
@@ -20579,16 +20579,11 @@ impl Core {
                 {
                     // (Nobody takes over while the group's members are gone
                     // too: "once one has" would be never.)
-                    let named = match wait.sources.as_slice() {
-                        [] => String::new(),
-                        nodes => format!(" (nodes {nodes:?})"),
-                    };
                     Err(format!(
                         "node {node} is the root, and taking over from it waits for the rows of \
-                         its group{named}: start a member of it, or, if they are all gone for \
-                         good, run repair abandon --epoch {} on this node (rows only they had \
-                         are lost), then the leave of each here again",
-                        wait.epoch
+                         its group ({}). Run the leave of each here again once a node has taken \
+                         over",
+                        wait.advice()
                     ))
                 } else if held.is_empty() {
                     Err(format!(
@@ -21265,11 +21260,9 @@ impl Core {
                             self.bk.group_wait.as_ref().map(|wait| {
                                 format!(
                                     "no node has taken over from node {} yet: this node waits for \
-                                     the rows of its group (nodes {:?}). Start a member of it, or, \
-                                     if they are all gone for good, run repair abandon --epoch {} \
-                                     on this node (rows only they had are lost), then the leave \
-                                     again",
-                                    wait.key.holder, wait.sources, wait.epoch
+                                     the rows of its group ({}). Run the leave again once one has",
+                                    wait.key.holder,
+                                    wait.advice()
                                 )
                             })
                         })

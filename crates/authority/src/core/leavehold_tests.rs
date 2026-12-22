@@ -410,37 +410,53 @@ fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
         last_attempt: now.wait,
         key: lease.renewal_key(),
         kept: None,
+        answered: Vec::new(),
+        silent: vec![1, 2],
+        refused_by: Vec::new(),
     });
-    let why = refusal(&mut h);
-    assert!(
-        why.contains("repair abandon --epoch 4 on this node (rows only they had are lost)")
-            && why.contains("[1, 2]"),
-        "{why}"
-    );
+    // Node 2 refused: it may hold the rows, so no leave names the abandon, also
+    // when node 2 is silent now.
+    for refused in [false, true] {
+        if refused {
+            h.core.bk.group_wait.as_mut().unwrap().refused_by = vec![2];
+        }
+        let says = |why: String| {
+            let what = if refused {
+                "node(s) 2 refused and may hold acknowledged rows"
+            } else {
+                "no answer from node(s) 1, 2"
+            };
+            assert!(why.contains(what), "{why}");
+            assert_eq!(why.contains("repair abandon --epoch 4"), !refused, "{why}");
+            let cost = "repair abandon --epoch 4 on this node (rows only they had are lost)";
+            assert_eq!(why.contains(cost), !refused, "{why}");
+        };
+        h.core.cfg.delegation = true;
+        says(refusal(&mut h));
 
-    // With delegation off any node answers. The lease does not name the members
-    // of an epoch: the node whose takeover waits for one's rows knows it. Fails
-    // before: it was retired, and the takeover went on without its rows.
-    h.core.cfg.delegation = false;
-    let mut of = |node: NodeId| {
-        let out = h.step(Event::Control {
-            op: OpId(9),
-            req: Control::EndGrantsOf { node },
-        });
-        control_answer(&out, 9).expect("answered")
-    };
-    let why = of(2).unwrap_err();
-    assert!(why.contains("repair abandon --epoch 4"), "{why}");
-    assert_eq!(of(5), Ok(()));
+        // With delegation off any node answers. The lease does not name the
+        // members of an epoch: the node whose takeover waits for one's rows
+        // knows it. Fails before: it was retired, and the takeover went on
+        // without its rows.
+        h.core.cfg.delegation = false;
+        let mut of = |node: NodeId| {
+            let out = h.step(Event::Control {
+                op: OpId(9),
+                req: Control::EndGrantsOf { node },
+            });
+            control_answer(&out, 9).expect("answered")
+        };
+        says(of(2).unwrap_err());
+        assert_eq!(of(5), Ok(()));
 
-    // Nor does its own leave end without a root to give its grants back to.
-    h.core.cfg.delegation = true;
-    let out = release_grants(&mut h, 8);
-    assert_eq!(control_answer(&out, 8), None);
-    let wait = h.core.leave_wait_ms() as u64 + 1_000;
-    let out = leave_tick(&mut h, wait);
-    let why = control_answer(&out, 8).expect("answered").unwrap_err();
-    assert!(why.contains("repair abandon --epoch 4"), "{why}");
+        // Nor does its own leave end without a root to give its grants back to.
+        h.core.cfg.delegation = true;
+        let out = release_grants(&mut h, 8);
+        assert_eq!(control_answer(&out, 8), None);
+        let wait = h.core.leave_wait_ms() as u64 + 1_000;
+        let out = leave_tick(&mut h, wait);
+        says(control_answer(&out, 8).expect("answered").unwrap_err());
+    }
 }
 
 /// The first acknowledgement of an epoch's stream waits until it is on disk
@@ -1277,6 +1293,9 @@ fn an_abandoned_groups_answer_says_what_is_lost() {
         last_attempt: now.wait,
         key,
         kept: None,
+        answered: Vec::new(),
+        silent: vec![1, 2],
+        refused_by: Vec::new(),
     });
     let out = h.step(Event::Control {
         op: OpId(9),

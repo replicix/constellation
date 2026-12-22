@@ -289,6 +289,8 @@ impl EngineControl {
                     epoch: w.epoch,
                     waited_ms: w.waited_ms,
                     sources: w.sources.clone(),
+                    refused_by: w.refused_by.clone(),
+                    advice: w.advice.clone(),
                 });
         let designations = self.list_designations();
         let mut epoch = self.epochs.status();

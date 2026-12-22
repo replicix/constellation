@@ -69954,6 +69954,64 @@ mod c1_tail_fetch {
         assert_eq!(h.core.stats.ttl_claims_without_tail, 0);
     }
 
+    /// A backup that answers neither with a tail nor "nothing" refused: it
+    /// may hold the rows, so no abandon is offered for the silent holder.
+    #[test]
+    fn a_backup_that_refused_its_tail_is_not_offered_an_abandon() {
+        for empty in [false, true] {
+            let h0 = Harness::new(3);
+            let lease = expired(&h0, vec![2]);
+            let (mut h, out) = claimant(3, &lease);
+            let asked = seal_tails(&out);
+            let (from, req) = asked
+                .iter()
+                .map(|a| (a.0, a.1))
+                .find(|(to, _)| *to == 2)
+                .expect("node 2 is asked");
+            let leave_of_node_2_waits = |h: &mut Harness| {
+                h.core.cfg.delegation = false;
+                let out = h.step(Event::Control {
+                    op: OpId(9),
+                    req: Control::EndGrantsOf { node: 2 },
+                });
+                let refused = out.iter().any(|a| {
+                    matches!(a, Action::ControlDone { result: Err(why), .. }
+                        if why.contains("waits for node 2's rows"))
+                });
+                assert!(refused, "empty {empty}: {out:?}");
+                h.core.cfg.delegation = true;
+            };
+            h.step(Event::Peer {
+                from,
+                msg: PeerMsg::SealedTail {
+                    req,
+                    epoch: 1,
+                    held: false,
+                    empty,
+                    txs: Vec::new(),
+                    through: 0,
+                    next: None,
+                    members: Vec::new(),
+                    sealed: Vec::new(),
+                    refused: None,
+                },
+            });
+            // It answered, and the attempt goes on: the root may still need it.
+            leave_of_node_2_waits(&mut h);
+            let wake = timers(&out, TimerKind::JobRequestTimeout)[0];
+            h.advance(h.core.cfg.backup_takeover_ms);
+            h.step(Event::Timer { id: wake });
+            let wait = h.core.bk.group_wait.as_ref().expect("it waits");
+            let advice = wait.advice();
+            let refused_by: &[NodeId] = if empty { &[] } else { &[2] };
+            assert_eq!(wait.refused_by, refused_by);
+            assert_eq!(wait.sources, [1, 2], "as asked");
+            assert_eq!(advice.contains("abandon"), empty, "{advice}");
+            assert!(advice.contains("no answer from node(s) 1"), "{advice}");
+            leave_of_node_2_waits(&mut h);
+        }
+    }
+
     /// Nobody answers: the claim waits (G4), however long, and says so;
     /// no CAS is ever issued. The operator's abandon lets it go on, and its
     /// marker says so. Fails on the parent: it claimed without the tail.
@@ -69982,6 +70040,13 @@ mod c1_tail_fetch {
                 .all(|(_, r)| !matches!(r, S3Op::LeaseSwap { .. })),
             "{out:?}"
         );
+        let wait = h.core.bk.group_wait.as_ref().expect("it waits");
+        let advice = wait.advice();
+        assert!(
+            advice.starts_with("no answer from node(s) 1, 2: start them first"),
+            "{advice}"
+        );
+        assert!(advice.contains("abandon --epoch 1"), "{advice}");
         // (Between attempts the wait is reported while an op of this node
         // waits for the lease; none does here.)
         // The acquisition retries (the ops behind it), and asks again, and
@@ -86471,6 +86536,120 @@ mod kept_fetch {
         let _ = out;
         let out = answer_all(&mut h, &a, 4, 1, txs, vec![vec![1, 2, 4]]);
         finish(&mut h, out, &fenced()).is_some()
+    }
+
+    /// The wait as `status` shows it once the window of `h`'s claim that sent
+    /// `out` is over: nodes 2 and 4 are asked, node 4 says nothing, and node 2
+    /// says `answer` (`None`: nothing either).
+    fn wait_after(
+        h: &mut Harness,
+        out: &[Action],
+        answer: Option<Option<crate::event::SealRefusal>>,
+    ) -> crate::core::WaitingForGroup {
+        let a = asks(out);
+        let shown = |h: &Harness| {
+            let wait = h.core.bk.group_wait.as_ref().expect("it waits");
+            wait.shown(h.clk())
+        };
+        if let Some(refused) = answer {
+            // (Both epochs it is asked for; a refusal ends the attempt at once.)
+            for (from, req, epoch) in a.iter().copied().filter(|x| x.0 == 2) {
+                h.step(Event::Peer {
+                    from,
+                    msg: PeerMsg::SealedTail {
+                        req,
+                        epoch,
+                        held: refused.is_none(),
+                        empty: false,
+                        txs: Vec::new(),
+                        through: 0,
+                        next: None,
+                        members: Vec::new(),
+                        sealed: Vec::new(),
+                        refused,
+                    },
+                });
+            }
+        }
+        let refused = answer.flatten().is_some();
+        assert_eq!(h.core.bk.kept.is_none(), refused, "a refusal ends it");
+        if let Some(round) = h.core.bk.tf_round {
+            h.advance(h.core.cfg.backup_takeover_ms);
+            let now = h.clk();
+            let mut out = Vec::new();
+            assert!(h.core.on_tail_fetch_timer(now, round, &h.meta, &mut out));
+        }
+        assert!(h.core.bk.kept.is_none(), "the attempt ended");
+        shown(h)
+    }
+
+    /// An abandon gives up the rows of whoever has not handed them over: log
+    /// and `status` (one text) name the silent nodes and offer it for them,
+    /// never when a node refused, nor when that node is silent afterwards.
+    #[test]
+    fn a_refused_claim_is_not_offered_an_abandon() {
+        use crate::event::SealRefusal;
+        let claim = || start(3, &fenced(), &[1, 2, 3, 4], 1, false);
+        for why in [SealRefusal::EpochOpen, SealRefusal::StaleKey] {
+            let (mut h, mut out) = claim();
+            let refused = |w: &crate::core::WaitingForGroup, silent: &str| {
+                assert_eq!(w.refused_by, [2], "{why:?}");
+                assert!(w.advice.starts_with("node(s) 2 refused"), "{}", w.advice);
+                assert!(w.advice.contains("keep every node"), "{}", w.advice);
+                let silent = format!("(no answer from node(s) {silent})");
+                assert!(w.advice.contains(&silent), "{}", w.advice);
+                assert!(!w.advice.contains("abandon"), "{}", w.advice);
+            };
+            refused(&wait_after(&mut h, &out, Some(Some(why))), "4");
+            // It is down by the next attempt, and by one after a long pause.
+            for pause in [1_000, 100_000] {
+                h.advance(pause);
+                out = acquire(&mut h, &fenced());
+                refused(&wait_after(&mut h, &out, None), "2, 4");
+            }
+            // It hands its rows over: only node 4's are missing.
+            h.advance(1_000);
+            out = acquire(&mut h, &fenced());
+            let w = wait_after(&mut h, &out, Some(None));
+            assert!(w.refused_by.is_empty(), "{:?}", w.refused_by);
+            assert!(w.advice.contains("abandon --epoch 2"), "{}", w.advice);
+        }
+        for (answer, silent) in [(Some(None), "4"), (None, "2, 4")] {
+            let (mut h, out) = claim();
+            let w = wait_after(&mut h, &out, answer);
+            assert!(w.refused_by.is_empty());
+            let says = format!("no answer from node(s) {silent}: start them first");
+            assert!(w.advice.starts_with(&says), "{}", w.advice);
+            assert!(w.advice.contains("abandon --epoch 2"), "{}", w.advice);
+        }
+    }
+
+    /// The holder is asked too: a claim that waits for it alone names it, and
+    /// refuses its leave.
+    #[test]
+    fn a_claim_that_waits_for_the_holder_alone_names_it() {
+        let lease = lease_of(1, 1, 0);
+        let (mut h, out) = start(3, &lease, &[1, 2, 3], 2, false);
+        let w = wait_after(&mut h, &out, Some(None));
+        assert_eq!(w.sources, [1]);
+        assert!(
+            w.advice.starts_with("no answer from node(s) 1:"),
+            "{}",
+            w.advice
+        );
+        // The leave of a node the list names is refused: naming the holder, and
+        // whoever has answered, only adds refusals. A node not asked leaves.
+        h.core.cfg.delegation = false;
+        for (node, waits) in [(1, true), (2, true), (5, false)] {
+            let out = h.step(Event::Control {
+                op: OpId(9),
+                req: Control::EndGrantsOf { node },
+            });
+            let refused = out
+                .iter()
+                .any(|a| matches!(a, Action::ControlDone { result: Err(_), .. }));
+            assert_eq!(refused, waits, "node {node}: {out:?}");
+        }
     }
 
     #[test]
