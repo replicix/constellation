@@ -12,16 +12,17 @@
 //!   beside the store ([`FAULT_FILE`]) and the process aborts, as it does
 //!   for a panicked authority driver: nothing the step decided leaves it.
 //! - [`Meta::open`] reads a recorded fault's row again and refuses the store
-//!   while it cannot be read.
+//!   while it cannot be read, and for a while after faults that repeat. A
+//!   cleared record stays as history.
 //!
 //! Never wait (`must_read`) under `Meta::deleg_gate`, another lock, a
-//! snapshot or a write transaction.
+//! snapshot or a write transaction ([`NoWait`]).
 
 use super::Meta;
 use crate::MetaError;
 use constellation_fs_core::types::Ino;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -34,13 +35,23 @@ pub const FAULT_FILE: &str = "store-fault.json";
 /// The pause before the first re-read, doubled up to [`REREAD_PAUSE_MAX`].
 const REREAD_PAUSE_FIRST: Duration = Duration::from_millis(1);
 const REREAD_PAUSE_MAX: Duration = Duration::from_millis(50);
-/// The bound of a wait outside a [`StepWaits`] scope: half the default
-/// expiry margin, as the core gives its step.
+/// The bound of a wait outside a [`StepWaits`] scope until the core has set
+/// the configured one ([`Meta::set_ownership_wait`]): half the default expiry
+/// margin.
 const DEFAULT_WAIT: Duration = Duration::from_millis(500);
 /// How long the abort waits for the fault's record: a disk that takes longer
 /// may never answer, and the lanes beside the core (renewals, heartbeats)
 /// stop only with the process.
 const RECORD_WAIT: Duration = Duration::from_secs(1);
+/// A store fault counts as repeated while it is this young.
+const REPEAT_WINDOW_MS: i64 = 3_600_000;
+/// Faults of [`REPEAT_WINDOW_MS`] after which the next start is not delayed.
+const FREE_RESTARTS: usize = 2;
+/// The first delay of a start after that, doubled per fault up to the last.
+const BACK_OFF_FIRST_MS: i64 = 30_000;
+const BACK_OFF_MAX_MS: i64 = 600_000;
+/// The times of faults the record keeps: enough to reach the longest delay.
+const RECENT_KEPT: usize = 8;
 /// The failed reads are logged at most this often (each fault is logged).
 const LOG_EVERY: Duration = Duration::from_secs(1);
 
@@ -86,6 +97,8 @@ pub enum FaultRow {
     InboxAck { epoch: u64, node: u64 },
     /// The chunks not uploaded yet.
     PendingUploads,
+    /// The subtrees this node's own streams cut.
+    OwnCuts,
     /// A read the open cannot repeat: its record stands until an operator
     /// removes it.
     Other { what: String },
@@ -115,6 +128,7 @@ impl std::fmt::Display for FaultRow {
                 write!(f, "the inbox position of node {node} in epoch {epoch}")
             }
             Self::PendingUploads => write!(f, "the pending uploads"),
+            Self::OwnCuts => write!(f, "the own-cut keys"),
             Self::Other { what } => write!(f, "{what}"),
         }
     }
@@ -129,12 +143,64 @@ pub struct ReadFault {
     pub error: MetaError,
 }
 
-/// [`FAULT_FILE`]'s content.
+/// [`FAULT_FILE`]'s content: the last fault, and how often there was one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     row: FaultRow,
     error: String,
+    /// The row was not read again since: the store is refused until it is.
+    standing: bool,
+    /// The store faults of this store so far.
+    count: u64,
+    /// The wall clock at the latest of them (ms, the last one at the end).
+    recent_ms: Vec<i64>,
+    /// When a start read the row again.
+    cleared_ms: Option<i64>,
+}
+
+impl Record {
+    /// The record of `fault` at `now_ms`, after the ones in `earlier`.
+    fn of(fault: &ReadFault, earlier: Option<&Self>, now_ms: i64) -> Self {
+        let mut recent_ms = earlier.map(|r| r.recent_ms.clone()).unwrap_or_default();
+        recent_ms.push(now_ms);
+        let drop = recent_ms.len().saturating_sub(RECENT_KEPT);
+        recent_ms.drain(..drop);
+        Self {
+            row: fault.row.clone(),
+            error: fault.error.to_string(),
+            standing: true,
+            count: earlier.map_or(0, |r| r.count).saturating_add(1),
+            recent_ms,
+            cleared_ms: None,
+        }
+    }
+
+    /// How long a start at `now_ms` is still refused for faults that repeat
+    /// although the row reads again (a disk that fails now and then). A clock
+    /// set back since the last fault delays nothing.
+    fn back_off_ms(&self, now_ms: i64) -> Option<i64> {
+        let last = *self.recent_ms.last()?;
+        let young = |at: &&i64| last.saturating_sub(**at) < REPEAT_WINDOW_MS;
+        let repeats = self.recent_ms.iter().filter(young).count();
+        let over = repeats.checked_sub(FREE_RESTARTS + 1)?;
+        let delay = (0..over).fold(BACK_OFF_FIRST_MS, |d, _| {
+            d.saturating_mul(2).min(BACK_OFF_MAX_MS)
+        });
+        let since = now_ms.checked_sub(last).filter(|since| *since >= 0)?;
+        (since < delay).then(|| delay - since)
+    }
+}
+
+/// The last store fault of a store, for `status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreFaultStatus {
+    /// The store faults so far; each stopped the daemon.
+    pub count: u64,
+    /// What could not be read, and the error.
+    pub what: String,
+    /// The wall clock then (ms).
+    pub at_ms: i64,
 }
 
 /// The failed ownership reads of a store, for `status`.
@@ -146,6 +212,8 @@ pub struct ReadFaultStats {
     pub waiting: Option<Duration>,
     /// The last failure: what was read, and the error.
     pub last: Option<String>,
+    /// The last failure that stopped a daemon on this store.
+    pub store_fault: Option<StoreFaultStatus>,
 }
 
 #[derive(Default)]
@@ -153,8 +221,24 @@ pub(crate) struct FaultState {
     fenced: AtomicBool,
     errors: AtomicU64,
     noted: Mutex<Noted>,
+    /// The record as the open found or left it.
+    record: Mutex<Option<Record>>,
+    /// The bound of a wait outside a step, ms plus one (0: not set).
+    wait_ms: AtomicU64,
     #[cfg(any(test, feature = "test-util"))]
-    inject: Mutex<(u32, u32)>,
+    inject: Mutex<Injected>,
+    #[cfg(any(test, feature = "test-util"))]
+    panics: AtomicBool,
+}
+
+/// Tests only: the ownership reads to let pass, then to fail, each failure
+/// taking this long.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+struct Injected {
+    skip: u32,
+    fail: u32,
+    slow: Duration,
 }
 
 #[derive(Default)]
@@ -191,25 +275,47 @@ impl MetaError {
 
 // ------------------------------------------------------ the step's bound
 
-thread_local! {
-    /// The step's bound and what its waits have used of it.
-    static STEP: Cell<Option<(Duration, Duration)>> = const { Cell::new(None) };
+/// The step this thread runs.
+#[derive(Clone)]
+struct Step {
+    limit: Duration,
+    /// The protocol's wait clock (ms) in the `now` the step decides on.
+    read_at: i64,
+    /// When the scope began: the age where the store has no protocol clock.
+    started: Instant,
+    /// The first ownership read of the step that failed.
+    failed: Option<(FaultRow, String)>,
 }
 
-/// While it lives, every [`Meta::must_read`] of this thread draws on one
-/// bound. A step decides on the clock it read when it began, so all its
-/// waits together must stay inside what its deadlines leave for a late step;
-/// past it the process aborts and none of the step's actions is dispatched.
+thread_local! {
+    static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+}
+
+/// While it lives, this thread runs a step that decides on one reading of the
+/// clock. Once an ownership read of the step failed, the step may finish only
+/// while that reading is younger than the bound: its deadlines leave no more
+/// for a late step. The age counts from the reading, so a read that hung
+/// before it failed counts too, and steps on one reading share the bound.
+/// [`Meta::must_read`] checks it before it answers and [`Meta::end_step`]
+/// before the step's actions leave; past it the process aborts.
 #[must_use = "the bound holds while the guard lives"]
 pub struct StepWaits {
-    outer: Option<(Duration, Duration)>,
+    outer: Option<Step>,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl StepWaits {
-    pub fn bounded(limit: Duration) -> Self {
+    /// A step that decides on a clock reading whose wait clock was `read_at`
+    /// (ms, `Now::wait`).
+    pub fn begin(limit: Duration, read_at: i64) -> Self {
+        let step = Step {
+            limit,
+            read_at,
+            started: Instant::now(),
+            failed: None,
+        };
         Self {
-            outer: STEP.replace(Some((limit, Duration::ZERO))),
+            outer: STEP.replace(Some(step)),
             _not_send: std::marker::PhantomData,
         }
     }
@@ -217,24 +323,44 @@ impl StepWaits {
 
 impl Drop for StepWaits {
     fn drop(&mut self) {
-        STEP.set(self.outer);
+        STEP.replace(self.outer.take());
     }
 }
 
-pub(crate) fn wait_left() -> Duration {
-    STEP.get()
-        .map_or(DEFAULT_WAIT, |(limit, spent)| limit.saturating_sub(spent))
+#[cfg(debug_assertions)]
+thread_local! {
+    static NO_WAIT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn spend(waited: Duration) {
-    if let Some((limit, spent)) = STEP.get() {
-        STEP.set(Some((limit, spent.saturating_add(waited))));
+/// Marks what a wait would hold up or make stale (the delegation gate, a
+/// local write transaction, a snapshot being decided on, the open): in debug
+/// builds [`Meta::must_read`] panics on this thread while one lives.
+#[must_use = "the mark holds while the guard lives"]
+pub struct NoWait(std::marker::PhantomData<*const ()>);
+
+impl NoWait {
+    pub fn enter() -> Self {
+        #[cfg(debug_assertions)]
+        NO_WAIT.set(NO_WAIT.get() + 1);
+        Self(std::marker::PhantomData)
     }
 }
 
-/// How long a row whose readers hold may stay unreadable.
-pub(super) fn held_read_limit() -> Duration {
-    DEFAULT_WAIT
+impl Drop for NoWait {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        NO_WAIT.set(NO_WAIT.get() - 1);
+    }
+}
+
+fn assert_may_wait() {
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        NO_WAIT.get(),
+        0,
+        "an ownership read that may wait, under the delegation gate, a local write \
+         transaction or a snapshot being decided on"
+    );
 }
 
 // ------------------------------------------------------------- the abort
@@ -245,28 +371,6 @@ static BEFORE_ABORT: OnceLock<fn()> = OnceLock::new();
 /// daemon flushes its log). The first registration wins.
 pub fn set_before_abort(hook: fn()) {
     let _ = BEFORE_ABORT.set(hook);
-}
-
-#[cfg(any(test, feature = "test-util"))]
-static ABORT_IN_TESTS: AtomicBool = AtomicBool::new(false);
-
-/// Tests only (`test-util`): a store fault aborts the process as in
-/// production, instead of panicking on the thread that met it.
-#[cfg(any(test, feature = "test-util"))]
-pub fn abort_on_store_fault_for_tests() {
-    ABORT_IN_TESTS.store(true, Ordering::SeqCst);
-}
-
-fn die(why: &str) -> ! {
-    #[cfg(any(test, feature = "test-util"))]
-    if !ABORT_IN_TESTS.load(Ordering::SeqCst) {
-        panic!("store fault: {why}");
-    }
-    tracing::error!(why, "store fault: aborting");
-    if let Some(hook) = BEFORE_ABORT.get() {
-        hook();
-    }
-    std::process::abort();
 }
 
 // ------------------------------------------------------------- the reads
@@ -295,12 +399,75 @@ impl Meta {
             errors: self.fault.errors.load(Ordering::Relaxed),
             waiting: noted.waiting.map(|since| since.elapsed()),
             last: noted.last.clone(),
+            store_fault: self.fault_record().as_ref().and_then(|r| {
+                Some(StoreFaultStatus {
+                    count: r.count,
+                    what: format!("reading {}: {}", r.row, r.error),
+                    at_ms: *r.recent_ms.last()?,
+                })
+            }),
         }
+    }
+
+    fn fault_record(&self) -> std::sync::MutexGuard<'_, Option<Record>> {
+        self.fault
+            .record
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bound of a wait outside a step: what the configured expiry margin
+    /// leaves (the core sets it at its start).
+    pub fn set_ownership_wait(&self, limit: Duration) {
+        let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        self.fault
+            .wait_ms
+            .store(ms.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// See [`Self::set_ownership_wait`].
+    pub fn ownership_wait(&self) -> Duration {
+        let set = self.fault.wait_ms.load(Ordering::Relaxed);
+        set.checked_sub(1)
+            .map_or(DEFAULT_WAIT, Duration::from_millis)
+    }
+
+    /// How old the reading of the clock is that this thread's step decides
+    /// on, and its bound.
+    fn step_age(&self) -> Option<(Duration, Duration)> {
+        let (limit, read_at, started) =
+            STEP.with_borrow(|s| s.as_ref().map(|s| (s.limit, s.read_at, s.started)))?;
+        let on_clock = self
+            .locks()
+            .clock_now()
+            .map_or(0, |now| now.wait.0.saturating_sub(read_at));
+        let on_clock = Duration::from_millis(u64::try_from(on_clock).unwrap_or(0));
+        Some((started.elapsed().max(on_clock), limit))
+    }
+
+    /// The end of a step, before its actions leave: a step one of whose
+    /// ownership reads failed must not finish on a clock older than its bound
+    /// ([`StepWaits`]).
+    pub fn end_step(&self, step: StepWaits) {
+        let failed = STEP.with_borrow_mut(|s| s.as_mut().and_then(|s| s.failed.take()));
+        if let (Some((row, error)), Some((age, limit))) = (failed, self.step_age()) {
+            if age > limit {
+                let error = MetaError::Invalid(format!("{error}; the step took {age:?}"));
+                self.give_up(&ReadFault { row, error }, limit);
+            }
+        }
+        drop(step);
     }
 
     /// Count, remember and (at most every [`LOG_EVERY`]) log a failed read.
     pub(crate) fn note_read_fault(&self, fault: &ReadFault) {
         let errors = self.fault.errors.fetch_add(1, Ordering::Relaxed) + 1;
+        STEP.with_borrow_mut(|s| {
+            if let Some(step) = s {
+                step.failed
+                    .get_or_insert_with(|| (fault.row.clone(), fault.error.to_string()));
+            }
+        });
         let mut noted = self
             .fault
             .noted
@@ -320,6 +487,7 @@ impl Meta {
     /// that lasts is a store fault and does not return. `read` takes its own
     /// snapshot, and nothing may be held across this call.
     pub(crate) fn must_read<T>(&self, mut read: impl FnMut() -> Result<T, ReadFault>) -> T {
+        assert_may_wait();
         match read() {
             Ok(v) => v,
             Err(fault) => self.read_again(fault, read),
@@ -428,15 +596,16 @@ impl Meta {
         mut fault: ReadFault,
         mut read: impl FnMut() -> Result<T, ReadFault>,
     ) -> T {
-        let limit = wait_left();
         let started = Instant::now();
         let clock = self.wait_clock_ms();
-        // (The protocol's wait clock too: it counts a suspend of the host.)
-        let waited = || {
-            let on_clock = self.wait_clock_ms().saturating_sub(clock);
-            started
-                .elapsed()
-                .max(Duration::from_millis(u64::try_from(on_clock).unwrap_or(0)))
+        // Outside a step, from the first failure. (The protocol's wait clock
+        // too: it counts a suspend of the host.)
+        let age_and_limit = || {
+            self.step_age().unwrap_or_else(|| {
+                let on_clock = self.wait_clock_ms().saturating_sub(clock);
+                let on_clock = Duration::from_millis(u64::try_from(on_clock).unwrap_or(0));
+                (started.elapsed().max(on_clock), self.ownership_wait())
+            })
         };
         self.set_waiting(Some(started));
         let mut pause = REREAD_PAUSE_FIRST;
@@ -445,19 +614,21 @@ impl Meta {
             if self.store_fenced() || !fault.error.is_transient_io() {
                 break;
             }
-            let left = limit.saturating_sub(waited());
+            let (age, limit) = age_and_limit();
+            let left = limit.saturating_sub(age);
             if left.is_zero() {
                 break;
             }
             std::thread::sleep(pause.min(left));
             pause = pause.saturating_mul(2).min(REREAD_PAUSE_MAX);
-            match read() {
+            let again = read();
+            let (age, limit) = age_and_limit();
+            match again {
                 // (An answer past the bound is no answer: the step's clock
                 // is too old to decide on it.)
-                Ok(v) if waited() <= limit => {
-                    let waited = waited();
-                    spend(waited);
+                Ok(v) if age <= limit => {
                     self.set_waiting(None);
+                    let waited = started.elapsed();
                     tracing::warn!(row = %fault.row, ?waited, "the ownership read succeeds again");
                     return v;
                 }
@@ -465,7 +636,7 @@ impl Meta {
                 Err(e) => fault = e,
             }
         }
-        self.give_up(&fault, limit)
+        self.give_up(&fault, age_and_limit().1)
     }
 
     fn set_waiting(&self, since: Option<Instant>) {
@@ -480,18 +651,13 @@ impl Meta {
     pub(super) fn give_up(&self, fault: &ReadFault, limit: Duration) -> ! {
         if self.fault.fenced.swap(true, Ordering::SeqCst) {
             // Another thread is recording its fault, and aborts.
-            #[cfg(any(test, feature = "test-util"))]
-            if !ABORT_IN_TESTS.load(Ordering::SeqCst) {
-                die(&fault.to_string());
+            if !self.panics_in_tests() {
+                std::thread::sleep(RECORD_WAIT.saturating_mul(2));
             }
-            std::thread::sleep(RECORD_WAIT.saturating_mul(2));
-            die(&fault.to_string());
+            self.die(&fault.to_string());
         }
         let path = self.dir.join(FAULT_FILE);
-        let record = Record {
-            row: fault.row.clone(),
-            error: fault.error.to_string(),
-        };
+        let record = Record::of(fault, self.fault_record().as_ref(), wall_ms());
         // On a thread of its own: a disk that does not answer must not keep
         // the process.
         let (tx, rx) = std::sync::mpsc::channel();
@@ -518,13 +684,33 @@ impl Meta {
                 false
             }
         };
-        die(&format!(
+        self.die(&format!(
             "{fault} (a wait's bound here: {limit:?}); the store is fenced (recorded: {recorded}). {}",
             advice(&self.dir)
         ))
     }
 
-    /// At open: the fault an earlier process recorded, or `None`.
+    /// Whether a test asked for a panic on the thread that met a store fault
+    /// ([`Self::panic_on_store_fault_for_tests`]); every other build and test
+    /// aborts.
+    fn panics_in_tests(&self) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        let panics = self.fault.panics.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "test-util")))]
+        let panics = false;
+        panics
+    }
+
+    fn die(&self, why: &str) -> ! {
+        assert!(!self.panics_in_tests(), "store fault: {why}");
+        tracing::error!(why, "store fault: aborting");
+        if let Some(hook) = BEFORE_ABORT.get() {
+            hook();
+        }
+        std::process::abort();
+    }
+
+    /// At open: the record of the store faults of earlier runs, or `None`.
     ///
     /// # Errors
     /// A record that cannot be read: it is no evidence that nothing stands.
@@ -546,25 +732,50 @@ impl Meta {
         Ok(Some(RecordedFault { path, record }))
     }
 
-    /// At open, once the store is: refuse it while the recorded fault's row
-    /// cannot be read; a row that reads again (the disk was repaired, or
-    /// only a reopen was missing) clears the record.
+    /// At open, before anything else is read: refuse the store while the
+    /// recorded fault's row cannot be read, and for a while when faults
+    /// repeat although it can. A row that reads again (the disk was repaired,
+    /// or only a reopen was missing) ends the fault; its record stays.
     pub(crate) fn settle_recorded_fault(&self, fault: RecordedFault) -> Result<(), MetaError> {
-        let RecordedFault { path, record } = fault;
-        if let Err(error) = self.probe(&record.row) {
-            return Err(MetaError::StoreFault(format!(
-                "an earlier run stopped on reading {} ({}), and it still fails: {error}. {}",
-                record.row,
-                record.error,
-                advice(&self.dir)
-            )));
+        let RecordedFault { path, mut record } = fault;
+        if record.standing {
+            if let Err(error) = self.probe(&record.row) {
+                return Err(MetaError::StoreFault(format!(
+                    "an earlier run stopped on reading {} ({}), and it still fails: {error}. {}",
+                    record.row,
+                    record.error,
+                    advice(&self.dir)
+                )));
+            }
+            let now_ms = wall_ms();
+            if let Some(left) = record.back_off_ms(now_ms) {
+                return Err(MetaError::StoreFault(format!(
+                    "{} store faults on this store, the last on reading {} ({}). It can be read \
+                     again, but the disk keeps failing: the store opens again in {} s. {}",
+                    record.count,
+                    record.row,
+                    record.error,
+                    left / 1_000 + 1,
+                    advice(&self.dir)
+                )));
+            }
+            record.standing = false;
+            record.cleared_ms = Some(now_ms);
+            write_record(&path, &record).map_err(|error| {
+                MetaError::StoreFault(format!(
+                    "the cleared store fault cannot be recorded in {}: {error}. {}",
+                    path.display(),
+                    advice(&self.dir)
+                ))
+            })?;
+            tracing::warn!(
+                row = %record.row,
+                error = %record.error,
+                faults = record.count,
+                "the row an earlier run stopped on can be read again: its recorded fault is cleared"
+            );
         }
-        std::fs::remove_file(&path)?;
-        tracing::warn!(
-            row = %record.row,
-            error = %record.error,
-            "the row an earlier run stopped on can be read again: its recorded fault is cleared"
-        );
+        *self.fault_record() = Some(record);
         Ok(())
     }
 
@@ -575,7 +786,7 @@ impl Meta {
                 crate::delegation::read_table_tx(&self.db.read_tx(), self).map(drop)
             }
             FaultRow::Dentry { parent, name } => self.child_ino(*parent, name).map(drop),
-            FaultRow::Entry { parent, name } => self.entry_or_absent(*parent, name).map(drop),
+            FaultRow::Entry { parent, name } => self.entry_or_none(*parent, name).map(drop),
             FaultRow::Parent { ino } => {
                 super::ns::parent_of(&self.db.read_tx(), &self.ns, Some(&self.primaries), *ino)
                     .map(drop)
@@ -615,6 +826,7 @@ impl Meta {
             FaultRow::DropPlans => self.drop_plans().map(drop),
             FaultRow::InboxAck { epoch, node } => self.inbox_ack(*epoch, *node).map(drop),
             FaultRow::PendingUploads => self.pending_uploads().map(drop),
+            FaultRow::OwnCuts => self.own_cuts_tx(&self.db.read_tx()).map(drop),
             FaultRow::Other { .. } => Err(MetaError::Invalid(
                 "the open cannot repeat this read".into(),
             )),
@@ -640,6 +852,10 @@ pub(crate) fn advice(dir: &Path) -> String {
     )
 }
 
+fn wall_ms() -> i64 {
+    constellation_fs_core::types::now_ns() / 1_000_000
+}
+
 /// The record, durable: a file of its own renamed into place, and the
 /// directory synced.
 fn write_record(path: &Path, record: &Record) -> std::io::Result<()> {
@@ -661,28 +877,47 @@ impl Meta {
     /// store, on any thread, the next `n` fail with a transient I/O error
     /// (`(0, 0)`: the disk is healed).
     pub fn fail_ownership_reads_for_tests(&self, skip: u32, n: u32) {
+        self.slow_ownership_faults_for_tests(skip, n, Duration::ZERO);
+    }
+
+    /// Tests only (`test-util`): [`Self::fail_ownership_reads_for_tests`],
+    /// each failure after a hang of `slow`.
+    pub fn slow_ownership_faults_for_tests(&self, skip: u32, n: u32, slow: Duration) {
         *self
             .fault
             .inject
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = (skip, n);
+            .unwrap_or_else(PoisonError::into_inner) = Injected {
+            skip,
+            fail: n,
+            slow,
+        };
+    }
+
+    /// Tests only (`test-util`): a store fault of this store panics on the
+    /// thread that met it instead of aborting the process.
+    pub fn panic_on_store_fault_for_tests(&self) {
+        self.fault.panics.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn injected_ownership_fault(&self) -> Result<(), MetaError> {
-        let mut armed = self
-            .fault
-            .inject
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (skip, n) = &mut *armed;
-        if *skip > 0 {
-            *skip -= 1;
-            return Ok(());
-        }
-        if *n == 0 {
-            return Ok(());
-        }
-        *n -= 1;
+        let slow = {
+            let mut armed = self
+                .fault
+                .inject
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if armed.skip > 0 {
+                armed.skip -= 1;
+                return Ok(());
+            }
+            if armed.fail == 0 {
+                return Ok(());
+            }
+            armed.fail -= 1;
+            armed.slow
+        };
+        std::thread::sleep(slow);
         Err(MetaError::Io(std::io::Error::other(
             "injected ownership read fault (testing only)",
         )))
@@ -724,6 +959,194 @@ mod tests {
         }
     }
 
+    fn standing(row: FaultRow, recent_ms: Vec<i64>) -> Record {
+        Record {
+            row,
+            error: "x".into(),
+            standing: true,
+            count: recent_ms.len() as u64,
+            recent_ms,
+            cleared_ms: None,
+        }
+    }
+
+    fn record_in(dir: &Path) -> Record {
+        serde_json::from_slice(&std::fs::read(dir.join(FAULT_FILE)).unwrap()).unwrap()
+    }
+
+    /// Whether `call` ended in a store fault of `meta`.
+    fn faults<T>(meta: &Meta, call: impl FnOnce() -> T) -> bool {
+        meta.panic_on_store_fault_for_tests();
+        let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+        assert_eq!(end.is_err(), meta.store_fenced());
+        end.is_err()
+    }
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    /// A read that hangs before it fails made the step's clock old, however
+    /// fast the next one answers.
+    #[test]
+    fn the_first_failures_own_latency_counts() {
+        let meta = Meta::open_in_memory().unwrap();
+        let d = delegated(&meta);
+        // Within the bound: waited out.
+        let step = StepWaits::begin(MS(60_000), 0);
+        meta.slow_ownership_faults_for_tests(0, 1, MS(2));
+        assert_eq!(meta.owned_child_ino(ROOT_INO, "d"), Some(d));
+        meta.end_step(step);
+        let _step = StepWaits::begin(MS(20), 0);
+        meta.slow_ownership_faults_for_tests(0, 1, MS(40));
+        assert!(faults(&meta, || meta.owned_child_ino(ROOT_INO, "d")));
+    }
+
+    /// The bound is the age of the reading the step decides on: the steps on
+    /// one reading share it.
+    #[test]
+    fn steps_on_one_reading_share_its_bound() {
+        use constellation_types::clock::Now;
+        let meta = Meta::open_in_memory().unwrap();
+        let d = delegated(&meta);
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let read = clock.clone();
+        meta.locks().set_clock(std::sync::Arc::new(move || {
+            Now::same(read.load(Ordering::SeqCst))
+        }));
+        let step = |at: i64| {
+            clock.store(at, Ordering::SeqCst);
+            let step = StepWaits::begin(MS(60_000), 1_000);
+            meta.fail_ownership_reads_for_tests(0, 1);
+            assert_eq!(meta.owned_child_ino(ROOT_INO, "d"), Some(d));
+            meta.end_step(step);
+        };
+        step(40_000);
+        step(60_900);
+        assert!(faults(&meta, || step(61_001)));
+    }
+
+    /// A step one of whose reads failed does not finish past the bound, also
+    /// when the failure was answered on the safe side; a slow step whose
+    /// reads all succeeded does.
+    #[test]
+    fn a_step_with_a_failed_read_ends_within_its_bound() {
+        for (fails, late) in [(true, true), (true, false), (false, true)] {
+            let meta = Meta::open_in_memory().unwrap();
+            delegated(&meta);
+            let limit = if late { MS(5) } else { MS(60_000) };
+            let step = StepWaits::begin(limit, 0);
+            meta.fail_ownership_reads_for_tests(0, u32::from(fails));
+            assert_eq!(meta.ownership_read(|v| v.table()).is_err(), fails);
+            std::thread::sleep(MS(10));
+            assert_eq!(
+                faults(&meta, || meta.end_step(step)),
+                fails && late,
+                "fails {fails}, late {late}"
+            );
+        }
+    }
+
+    /// Outside a step the bound is the configured one, once the core set it.
+    #[test]
+    fn a_wait_outside_a_step_has_the_configured_bound() {
+        let meta = Meta::open_in_memory().unwrap();
+        delegated(&meta);
+        assert_eq!(meta.ownership_wait(), DEFAULT_WAIT);
+        meta.set_ownership_wait(Duration::ZERO);
+        assert_eq!(meta.ownership_wait(), Duration::ZERO);
+        meta.fail_ownership_reads_for_tests(0, 1);
+        assert!(faults(&meta, || meta.owned_child_ino(ROOT_INO, "d")));
+        assert_eq!(meta.read_fault_stats().errors, 1, "it read again");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_read_that_may_wait_is_refused_where_nothing_may() {
+        let meta = Meta::open_in_memory().unwrap();
+        delegated(&meta);
+        let trips = |call: &dyn Fn()| {
+            let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+            let panic = end.expect_err("not noticed");
+            let why = panic.downcast_ref::<String>().expect("a message");
+            assert!(why.contains("may wait, under"), "{why}");
+        };
+        let waits = || drop(meta.delegation_table());
+        waits();
+        trips(&|| {
+            let _gate = meta.hold_deleg_gate();
+            waits();
+        });
+        trips(&|| {
+            let op = crate::mutate::MutateOp::Unlink {
+                parent: ROOT_INO,
+                name: "nothing".into(),
+            };
+            let _admitted = meta.root_fast_path(&op).expect("the root's own");
+            waits();
+        });
+        trips(&|| drop(meta.ownership_read(|_| waits())));
+        trips(&|| meta.must_own(|_| waits()));
+        trips(&|| {
+            let tx = meta.db.write_tx();
+            let _local = meta.begin_local(&tx).unwrap();
+            waits();
+        });
+        waits();
+    }
+
+    /// Faults that repeat although their row reads again (a disk that fails
+    /// now and then) delay the next start, longer each time.
+    #[test]
+    fn repeated_faults_delay_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Meta::open(dir.path()).unwrap());
+        let file = dir.path().join(FAULT_FILE);
+        let now = wall_ms();
+        let ago = |s: &[i64]| s.iter().map(|s| now - s * 1_000).collect::<Vec<_>>();
+        let record = |s: &[i64]| standing(FaultRow::DelegationTable, ago(s));
+        let delay = |s: &[i64]| record(s).back_off_ms(now);
+        assert_eq!(delay(&[2, 1]), None);
+        assert_eq!(delay(&[3, 2, 1]), Some(29_000));
+        assert_eq!(delay(&[32, 31, 30]), None);
+        assert_eq!(delay(&[4, 3, 2, 1]), Some(59_000));
+        assert_eq!(delay(&[8, 7, 6, 5, 4, 3, 2, 1]), Some(599_000));
+        assert_eq!(delay(&[9_000, 8_000, 1]), None, "long ago");
+        assert_eq!(delay(&[3, 2, -5]), None, "a clock set back");
+        write_record(&file, &record(&[3, 2, 1])).unwrap();
+        let why = refused(dir.path());
+        assert!(
+            why.contains("3 store faults") && why.contains("opens again in"),
+            "{why}"
+        );
+        assert!(record_in(dir.path()).standing);
+        // Later it opens, and the next fault is counted on.
+        write_record(&file, &record(&[62, 61, 60])).unwrap();
+        let meta = Meta::open(dir.path()).unwrap();
+        meta.fail_ownership_reads_for_tests(0, u32::MAX);
+        meta.set_ownership_wait(Duration::ZERO);
+        assert!(faults(&meta, || meta.delegation_table()));
+        drop(meta);
+        let kept = record_in(dir.path());
+        assert_eq!((kept.standing, kept.count), (true, 4));
+        assert_eq!(kept.recent_ms.len(), 4);
+        assert!(refused(dir.path()).contains("4 store faults"));
+    }
+
+    /// The recorded row is read before anything else the open reads, so the
+    /// refusal names the recorded fault.
+    #[test]
+    fn the_recorded_row_is_read_first() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let meta = Meta::open(dir.path()).unwrap();
+            delegated(&meta);
+            meta.swap_table_row_for_tests(BAD);
+        }
+        let record = standing(FaultRow::DelegationTable, vec![1]);
+        write_record(&dir.path().join(FAULT_FILE), &record).unwrap();
+        let why = refused(dir.path());
+        assert!(why.contains("an earlier run stopped"), "{why}");
+    }
+
     #[test]
     fn only_device_errors_are_read_again() {
         use std::io::{Error, ErrorKind};
@@ -757,7 +1180,6 @@ mod tests {
         const NAME: &str =
             "store::store_fault::tests::a_store_fault_aborts_and_the_next_opens_refuse";
         if let Some(dir) = std::env::var_os(CHILD) {
-            abort_on_store_fault_for_tests();
             let meta = Meta::open(dir).unwrap();
             let _ = meta.owned_child_ino(ROOT_INO, "d");
             // Answered: the parent sees a clean exit and fails.
@@ -811,8 +1233,14 @@ mod tests {
             .swap_dentry_row_for_tests(ROOT_INO, "d", &row);
         std::fs::write(dir.path().join(FAULT_FILE), recorded).unwrap();
         let meta = Meta::open(dir.path()).expect("the row reads again");
-        assert!(!dir.path().join(FAULT_FILE).exists());
         assert_eq!(meta.owned_child_ino(ROOT_INO, "d"), Some(d));
+        // Its record stays as history, and `status` shows it.
+        let kept = record_in(dir.path());
+        assert_eq!((kept.standing, kept.count), (false, 1));
+        assert!(kept.cleared_ms >= kept.recent_ms.last().copied());
+        let shown = meta.read_fault_stats().store_fault.expect("shown");
+        assert_eq!(shown.count, 1);
+        assert!(shown.what.contains("the dentry \"d\""), "{shown:?}");
     }
 
     /// A record that cannot be read, or whose read the open cannot repeat,
@@ -824,13 +1252,10 @@ mod tests {
         let file = dir.path().join(FAULT_FILE);
         std::fs::write(&file, b"{").unwrap();
         assert!(refused(dir.path()).contains("cannot be read"));
-        let record = Record {
-            row: FaultRow::Other {
-                what: "the journal's position".into(),
-            },
-            error: "x".into(),
+        let row = FaultRow::Other {
+            what: "the journal's position".into(),
         };
-        write_record(&file, &record).unwrap();
+        write_record(&file, &standing(row, vec![1])).unwrap();
         assert!(refused(dir.path()).contains("the journal's position"));
         assert!(file.exists());
         std::fs::remove_file(&file).unwrap();
@@ -842,7 +1267,8 @@ mod tests {
     #[test]
     fn an_answer_past_the_bound_is_not_taken() {
         let meta = Meta::open_in_memory().unwrap();
-        let _step = StepWaits::bounded(Duration::from_millis(5));
+        meta.panic_on_store_fault_for_tests();
+        let _step = StepWaits::begin(Duration::from_millis(5), 0);
         let mut reads = 0;
         let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             meta.must_read_row("a slow row", || {
@@ -863,6 +1289,7 @@ mod tests {
     fn a_shutdown_beside_a_wait_ends() {
         let meta = Meta::open_in_memory().unwrap();
         delegated(&meta);
+        meta.panic_on_store_fault_for_tests();
         meta.fail_ownership_reads_for_tests(0, u32::MAX);
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();

@@ -440,6 +440,12 @@ pub struct OwnershipReadStatus {
     pub waiting_ms: Option<u64>,
     /// The last failure: the row and the error.
     pub last_error: Option<String>,
+    /// How often such a failure stopped a daemon on this store.
+    pub store_faults: u64,
+    /// The last of them: the row and the error.
+    pub last_store_fault: Option<String>,
+    /// When it was (wall clock, ms since the epoch).
+    pub last_store_fault_ms: Option<i64>,
     /// Why `table` and `streams` are missing from this answer: the table
     /// could not be read. Unset when they are the table.
     pub table_error: Option<String>,

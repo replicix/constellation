@@ -62,7 +62,7 @@ impl Meta {
         };
         self.note_read_fault(&fault);
         let now = self.wait_clock_ms();
-        let limit = super::store_fault::held_read_limit();
+        let limit = self.ownership_wait();
         let since = {
             let mut rows = self.unreadable_rows();
             self.unreadable.any.store(true, Ordering::Relaxed);

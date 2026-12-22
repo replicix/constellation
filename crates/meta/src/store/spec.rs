@@ -2183,7 +2183,9 @@ fn size_only_truncate(op: &MutateOp) -> Option<u64> {
 /// (from the stranded row's before-images); `None` for any other op, or
 /// when the inode had no manifest (nothing a truncate could cut). `Err`: it
 /// could not be read, and a replay queued without its base would cut the
-/// content of whoever wrote since.
+/// content of whoever wrote since. (The body of a replaced manifest is still
+/// there: nothing removes a row of `blobs`. Whoever makes something do so must
+/// keep what a before-image names, or a deposition cannot be rolled back.)
 fn truncate_pre_manifest(
     tx: &SingleWriterWriteTx,
     meta: &Meta,
@@ -7565,7 +7567,7 @@ impl Meta {
                         | LogRecord::DelegateNodeEnded { .. }
                 )
             }))
-        .then(|| self.deleg_gate.write().unwrap_or_else(|e| e.into_inner()));
+        .then(|| self.hold_deleg_gate());
         let mut tx = self.db.write_tx();
         let held_since_ms = self.wait_clock_ms();
         let staged = UsageTracker::staging();

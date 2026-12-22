@@ -4355,6 +4355,8 @@ impl Core {
     /// is honoured (`recover_deposed` at mount).
     pub fn start(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         self.clk = now;
+        replica.set_ownership_wait(self.ownership_wait());
+        let step = constellation_meta::StepWaits::begin(self.ownership_wait(), now.wait.0);
         self.clear_holder_epoch(replica);
         self.ship.last_publish = now.wait;
         let applied = replica.applied_seq_known();
@@ -4404,6 +4406,13 @@ impl Core {
         // log has — not left to the root's reclaim of a grant nobody
         // renews, which held every write under them for the grant's ttl.
         self.delegation_sync(now, replica, out);
+        replica.end_step(step);
+    }
+
+    /// The bound of a wait for a failed ownership read: half the expiry
+    /// margin.
+    fn ownership_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.cfg.expiry_margin_ms / 2)
     }
 
     /// Handle one event. Every action returned must be carried out by the
@@ -4411,12 +4420,11 @@ impl Core {
     pub fn handle(&mut self, now: Now, event: Event, replica: &dyn Replica) -> Vec<Action> {
         // Everything below decides on `now`. A step that waits for a failed
         // ownership read (`constellation_meta::store::store_fault`) may do so
-        // for half the expiry margin in all: a lease or a grant it honours
-        // stops a margin before its end, and the other half stays for the
-        // clocks. Past it the process aborts, so no action of the step goes out.
-        let _waits = constellation_meta::StepWaits::bounded(std::time::Duration::from_millis(
-            self.cfg.expiry_margin_ms / 2,
-        ));
+        // until `now` is half the expiry margin old: a lease or a grant it
+        // honours stops a margin before its end, and the other half stays for
+        // the clocks. Past it the process aborts, here or in `end_step`, so no
+        // action of the step goes out.
+        let step = constellation_meta::StepWaits::begin(self.ownership_wait(), now.wait.0);
         // Plan 43 C1-2: every row the core journals carries a class it set
         // (`Core::journal_class`); a row that fell back to the class the
         // session publishes is a call site that forgot it. Counted, and a
@@ -4452,6 +4460,7 @@ impl Core {
                  core no longer has (a removal site that skipped `end_lock_hold`)"
             );
         }
+        replica.end_step(step);
         out
     }
 

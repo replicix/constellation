@@ -529,6 +529,9 @@ impl EngineControl {
                             .waiting
                             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                         last_error: reads.last,
+                        store_faults: reads.store_fault.as_ref().map_or(0, |f| f.count),
+                        last_store_fault: reads.store_fault.as_ref().map(|f| f.what.clone()),
+                        last_store_fault_ms: reads.store_fault.as_ref().map(|f| f.at_ms),
                         table_error,
                     },
                     mine: v.mine.clone(),

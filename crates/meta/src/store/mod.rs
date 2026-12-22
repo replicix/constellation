@@ -931,9 +931,8 @@ pub struct Meta {
     pub(crate) clear_rows_decoded: std::sync::atomic::AtomicU64,
     /// The generations a `deleg_own_cut` key is held for (kept beside the
     /// keys: raised before the commit that writes one, lowered with the
-    /// transaction that clears the last subtree of a generation). Read only
-    /// when the key scan itself fails, to fail closed: every subtree of
-    /// these streams is taken as cut.
+    /// transaction that clears the last subtree of a generation):
+    /// `own_cut_any` comes down with the last of them.
     pub(crate) own_cut_gens: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     /// Executions the store refused because they touch a subtree this node's
     /// stream cut (ADR-64's fence, `deleg_exec_in_cut`); read by
@@ -1443,6 +1442,11 @@ impl Meta {
     /// What a *durability* contract covers (a journal, a backup tail) is
     /// described in `docs/reference/features/durability-and-failover.md`.
     ///
+    /// An error leaves the outcome unknown, [`MetaError::StoreFault`] as any
+    /// other: the row may be on stable storage, and ships after a restart.
+    /// The caller does not act on it, and neither takes it back nor answers
+    /// that it was refused.
+    ///
     /// Concurrent calls share journal syncs: a call is served by a sync
     /// whose flush of the journal comes after it (`store::sync_group`,
     /// finding 14).
@@ -1452,7 +1456,7 @@ impl Meta {
             |close| self.db.persist_with(fjall::PersistMode::SyncAll, close),
             || fjall::Error::Poisoned,
         )?;
-        // Nobody acts on a sync of a fenced store.
+        // Nobody acts on a sync of a fenced store (its outcome is unknown).
         self.check_fence()?;
         gate::note_sync(started.elapsed());
         self.syncs.fetch_add(1, Ordering::Relaxed);
@@ -1719,11 +1723,7 @@ impl Meta {
             .worker_threads(worker_threads())
             .max_journaling_size(MAX_JOURNALING_SIZE)
             .open()?;
-        let meta = Self::init(db, Some(path.to_path_buf()), path.to_path_buf())?;
-        if let Some(fault) = recorded {
-            meta.settle_recorded_fault(fault)?;
-        }
-        Ok(meta)
+        Self::init(db, Some(path.to_path_buf()), path.to_path_buf(), recorded)
     }
 
     /// A `temporary(true)` database in a fresh tempdir, cleaned up on
@@ -1740,7 +1740,7 @@ impl Meta {
             .max_journaling_size(MAX_JOURNALING_SIZE)
             .temporary(true)
             .open()?;
-        Self::init(db, None, dir)
+        Self::init(db, None, dir, None)
     }
 
     /// Tests only: [`Self::open`] over a copy of a state directory that is
@@ -1754,14 +1754,16 @@ impl Meta {
             .max_journaling_size(MAX_JOURNALING_SIZE)
             .temporary(true)
             .open()?;
-        Self::init(db, None, dir)
+        Self::init(db, None, dir, None)
     }
 
     fn init(
         db: SingleWriterTxDatabase,
         path: Option<PathBuf>,
         dir: PathBuf,
+        recorded: Option<store_fault::RecordedFault>,
     ) -> Result<Self, MetaError> {
+        let _no_wait = crate::NoWait::enter();
         let ns = db.keyspace("ns", ns_options)?;
         let atime = db.keyspace("atime", KeyspaceCreateOptions::default)?;
         let orphans = db.keyspace("orphans", KeyspaceCreateOptions::default)?;
@@ -1929,6 +1931,10 @@ impl Meta {
             marker_pause: std::sync::Mutex::default(),
         };
         meta.check_format()?;
+        // First: the reads below may meet the recorded row.
+        if let Some(fault) = recorded {
+            meta.settle_recorded_fault(fault)?;
+        }
         meta.init_root_tx_hint()?;
         meta.bootstrap()?;
         meta.refresh_member_copy_flag()?;

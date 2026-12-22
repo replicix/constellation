@@ -509,7 +509,8 @@ const MAX_WALK: usize = 4096;
 /// Plan 30 §M12: a root fast-path execution admitted by
 /// [`Meta::root_fast_path`]; dropped once the op is journaled (or
 /// refused). Never held across a wait.
-pub struct RootAdmission<'a>(#[allow(dead_code)] std::sync::RwLockReadGuard<'a, ()>);
+#[allow(dead_code)]
+pub struct RootAdmission<'a>(std::sync::RwLockReadGuard<'a, ()>, crate::NoWait);
 
 /// Where an op executes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,7 +591,19 @@ impl OwnershipView<'_> {
     /// [`Meta::delegation_table`] of this snapshot.
     pub fn table(&self) -> DelegationTable {
         let table = self.table_folded();
-        self.meta.less_own_cuts(&self.r, table)
+        if !self
+            .meta
+            .own_cut_any
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return table;
+        }
+        let cuts = self.read(
+            Vec::new(),
+            || FaultRow::OwnCuts,
+            || self.meta.own_cuts_tx(&self.r),
+        );
+        less_own_cuts(table, cuts)
     }
 
     /// [`Meta::delegation_table_folded`] of this snapshot.
@@ -669,6 +682,30 @@ impl Namespace for OwnershipView<'_> {
             || ns::parent_of(&self.r, &self.meta.ns, Some(&self.meta.primaries), ino),
         )
     }
+}
+
+/// `table` less the subtrees this node's own streams cut (`None`: every
+/// subtree of the stream, whose key's value cannot be parsed).
+fn less_own_cuts(
+    mut table: DelegationTable,
+    cuts: Vec<(Gen, Option<BTreeSet<Ino>>)>,
+) -> DelegationTable {
+    for (gen, dirs) in cuts {
+        let Some(node) = table.node_of_gen(gen) else {
+            continue;
+        };
+        let dirs: Vec<Ino> = match dirs {
+            Some(dirs) => dirs.into_iter().collect(),
+            None => table
+                .stream(node, gen)
+                .map(|s| s.subtrees.iter().map(|(d, _)| *d).collect())
+                .unwrap_or_default(),
+        };
+        for dir in dirs {
+            table.apply(DelegationRecord::SubtreeReleased { node, gen, dir });
+        }
+    }
+    table
 }
 
 // ------------------------------------------------------ the row in `ns`
@@ -845,44 +882,6 @@ impl Meta {
         self.must_own(|view| view.table())
     }
 
-    /// `table` less the subtrees this node's own streams cut.
-    fn less_own_cuts(&self, r: &impl Readable, mut table: DelegationTable) -> DelegationTable {
-        if self.own_cut_any.load(std::sync::atomic::Ordering::Acquire) {
-            let cuts = match self.own_cuts_tx(r) {
-                Ok(cuts) => cuts,
-                Err(error) => {
-                    // Fail closed: the keys cannot be read, so every subtree
-                    // of the streams this node holds a key for is taken as
-                    // cut (the holder executes nothing in them).
-                    tracing::error!(%error, "the own-cut keys cannot be read: every subtree of the streams cut here is taken as cut");
-                    self.own_cut_gens
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .iter()
-                        .map(|g| (*g, None))
-                        .collect()
-                }
-            };
-            for (gen, dirs) in cuts {
-                let Some(node) = table.node_of_gen(gen) else {
-                    continue;
-                };
-                // `None`: every subtree of the stream.
-                let dirs: Vec<Ino> = match dirs {
-                    Some(dirs) => dirs.into_iter().collect(),
-                    None => table
-                        .stream(node, gen)
-                        .map(|s| s.subtrees.iter().map(|(d, _)| *d).collect())
-                        .unwrap_or_default(),
-                };
-                for dir in dirs {
-                    table.apply(DelegationRecord::SubtreeReleased { node, gen, dir });
-                }
-            }
-        }
-        table
-    }
-
     /// The raw fold: [`Self::delegation_table`] with this node's own cut
     /// subtrees still listed as its stream's, and the marks of every
     /// stream's cut. For tests, the holder's re-drive and the store fence.
@@ -911,7 +910,9 @@ impl Meta {
             error,
         })?;
         let view = self.ownership_view();
+        let no_wait = crate::NoWait::enter();
         let answer = decide(&view);
+        drop(no_wait);
         let done = view.done(answer);
         if let Err(fault) = &done {
             self.note_read_fault(fault);
@@ -924,6 +925,7 @@ impl Meta {
     pub(crate) fn must_own<T>(&self, mut decide: impl FnMut(&OwnershipView<'_>) -> T) -> T {
         self.must_read(|| {
             let view = self.ownership_view();
+            let _no_wait = crate::NoWait::enter();
             let answer = decide(&view);
             view.done(answer)
         })
@@ -937,15 +939,20 @@ impl Meta {
         self.must_own(|view| view.child_ino(parent, name))
     }
 
-    /// The entry `name` of `parent`, where a read error must not read as
-    /// "no such entry" ([`Meta::must_read`]).
-    pub fn must_lookup(&self, parent: Ino, name: &str) -> Option<constellation_fs_core::FileAttr> {
+    /// The inode of the entry `name` of `parent` and its attributes (`None`:
+    /// the inode has no row), where a read error must not read as "no such
+    /// entry" ([`Meta::must_read`]).
+    pub fn must_entry(
+        &self,
+        parent: Ino,
+        name: &str,
+    ) -> Option<(Ino, Option<constellation_fs_core::FileAttr>)> {
         self.must_read(|| {
             #[cfg(any(test, feature = "test-util"))]
             let faulted = self.injected_ownership_fault();
             #[cfg(not(any(test, feature = "test-util")))]
             let faulted: Result<(), MetaError> = Ok(());
-            let read = faulted.and_then(|()| self.entry_or_absent(parent, name));
+            let read = faulted.and_then(|()| self.entry_or_none(parent, name));
             read.map_err(|error| ReadFault {
                 row: FaultRow::Entry {
                     parent,
@@ -956,16 +963,17 @@ impl Meta {
         })
     }
 
-    /// `lookup`, with a name whose inode has no row as absent: that was
-    /// read, and is no fault.
-    pub(crate) fn entry_or_absent(
+    /// `lookup`, with a name whose inode has no row as such: that was read,
+    /// and is no fault.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn entry_or_none(
         &self,
         parent: Ino,
         name: &str,
-    ) -> Result<Option<constellation_fs_core::FileAttr>, MetaError> {
+    ) -> Result<Option<(Ino, Option<constellation_fs_core::FileAttr>)>, MetaError> {
         match crate::MetaStore::lookup(self, parent, name) {
-            Err(MetaError::NoEnt(_)) => Ok(None),
-            read => read,
+            Err(MetaError::NoEnt(_)) => Ok(self.child_ino(parent, name)?.map(|ino| (ino, None))),
+            read => Ok(read?.map(|attr| (attr.ino, Some(attr)))),
         }
     }
 
@@ -1078,6 +1086,13 @@ impl Meta {
         self.deleg_any.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The delegation gate held exclusively, for a transaction that journals a
+    /// grant or an end: nothing waits for a failed read under it.
+    pub(crate) fn hold_deleg_gate(&self) -> (std::sync::RwLockWriteGuard<'_, ()>, crate::NoWait) {
+        let gate = self.deleg_gate.write().unwrap_or_else(|e| e.into_inner());
+        (gate, crate::NoWait::enter())
+    }
+
     /// Plan 30 §M12: the lock the root's FUSE fast path holds shared
     /// across its ownership check and execution, and a `DelegateNode`/
     /// `DelegateNodeEnded` transaction holds exclusively (see `Meta::deleg_gate`).
@@ -1097,6 +1112,7 @@ impl Meta {
     /// it both go through here.
     pub fn root_fast_path(&self, op: &crate::mutate::MutateOp) -> Option<RootAdmission<'_>> {
         let guard = self.deleg_gate.read().unwrap_or_else(|e| e.into_inner());
+        let no_wait = crate::NoWait::enter();
         if self.store_fenced() {
             return None;
         }
@@ -1114,7 +1130,7 @@ impl Meta {
         if self.queue_overlaps_op(op) {
             return None;
         }
-        Some(RootAdmission(guard))
+        Some(RootAdmission(guard, no_wait))
     }
 
     /// Plan 30 §M8 under §M11: whether a live delegation owns what a
@@ -1228,6 +1244,12 @@ impl Meta {
 
     pub fn swap_dentry_row_for_tests(&self, parent: Ino, name: &str, value: &[u8]) -> Vec<u8> {
         self.swap_row_for_tests(&self.ns, &keys::dentry(parent, name.as_bytes()), value)
+    }
+
+    pub fn drop_inode_row_for_tests(&self, ino: Ino) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        tx.remove(&self.ns, keys::inode(ino));
+        Ok(tx.commit()?)
     }
 
     pub fn swap_primary_row_for_tests(&self, ino: Ino, value: &[u8]) -> Vec<u8> {
@@ -1546,7 +1568,8 @@ mod tests {
 
     /// The store fault `call` ends in (a panic in tests, an abort in the
     /// daemon).
-    fn store_fault_of<T>(call: impl FnOnce() -> T) -> String {
+    fn store_fault_of<T>(meta: &Meta, call: impl FnOnce() -> T) -> String {
+        meta.panic_on_store_fault_for_tests();
         let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
         let panic = end.err().expect("answered from a row that cannot be read");
         let why = panic.downcast_ref::<String>().expect("a message").clone();
@@ -1584,13 +1607,13 @@ mod tests {
             assert_eq!(meta.owned_child_ino(ROOT_INO, "d"), Some(d))
         });
         failed(0, &|| {
-            assert_eq!(meta.must_lookup(d, "g").map(|a| a.ino), Some(f))
+            let (ino, attr) = meta.must_entry(d, "g").expect("linked");
+            assert_eq!((ino, attr.map(|a| a.ino)), (f, Some(f)));
         });
         // A name whose inode has no row was read: no fault.
-        let mut tx = meta.db.write_tx();
-        tx.remove(&meta.ns, keys::inode(f));
-        tx.commit().unwrap();
-        assert!(meta.must_lookup(d, "g").is_none());
+        meta.drop_inode_row_for_tests(f).unwrap();
+        assert_eq!(meta.must_entry(d, "g"), Some((f, None)));
+        assert_eq!(meta.must_entry(d, "none"), None);
         assert_eq!(meta.owned_child_ino(d, "g"), Some(f));
         assert!(!meta.store_fenced());
     }
@@ -1611,7 +1634,7 @@ mod tests {
         };
         assert!(meta.root_fast_path(&create).is_some());
         meta.swap_primary_row_for_tests(sub, BAD);
-        let why = store_fault_of(|| meta.resolve_ownership(&name_key(sub)));
+        let why = store_fault_of(&meta, || meta.resolve_ownership(&name_key(sub)));
         assert!(why.contains(&format!("the parent of inode {sub}")), "{why}");
         assert_eq!(meta.read_fault_stats().errors, 1, "read again");
         assert!(meta.store_fenced());
@@ -1628,7 +1651,7 @@ mod tests {
         let plain = Meta::open_in_memory().unwrap();
         assert!(plain.root_fast_path(&create).is_some());
         plain.fail_ownership_reads_for_tests(0, u32::MAX);
-        store_fault_of(|| plain.owned_child_ino(ROOT_INO, "d"));
+        store_fault_of(&plain, || plain.owned_child_ino(ROOT_INO, "d"));
         assert!(plain.root_fast_path(&create).is_none());
         // The other rows of the walk and the keys, each on a store of its own.
         for (what, swap) in [
@@ -1642,15 +1665,15 @@ mod tests {
             let why = match swap {
                 0 => {
                     meta.swap_table_row_for_tests(BAD);
-                    store_fault_of(|| meta.resolve_ownership(&name_key(d)))
+                    store_fault_of(&meta, || meta.resolve_ownership(&name_key(d)))
                 }
                 1 => {
                     meta.swap_primary_row_for_tests(f, BAD);
-                    store_fault_of(|| meta.names_of_ino(f, 8))
+                    store_fault_of(&meta, || meta.names_of_ino(f, 8))
                 }
                 _ => {
                     meta.swap_dentry_row_for_tests(ROOT_INO, "d", BAD);
-                    store_fault_of(|| meta.owned_child_ino(ROOT_INO, "d"))
+                    store_fault_of(&meta, || meta.owned_child_ino(ROOT_INO, "d"))
                 }
             };
             assert!(why.contains(what), "{why}");
@@ -1666,23 +1689,57 @@ mod tests {
         let meta = Meta::open_in_memory().unwrap();
         let (d, ..) = delegated_store(&meta);
         let why = {
-            let _step = StepWaits::bounded(ms(20));
+            let _step = StepWaits::begin(ms(20), 0);
             meta.fail_ownership_reads_for_tests(0, u32::MAX);
-            store_fault_of(|| meta.resolve_ownership(&name_key(d)))
+            store_fault_of(&meta, || meta.resolve_ownership(&name_key(d)))
         };
         assert!(why.contains("bound here: 20ms"), "{why}");
         assert!(meta.store_fenced());
-        // What an earlier wait of the step used is gone for the next.
+        // Outside a step: the store's own bound.
         let meta = Meta::open_in_memory().unwrap();
         let (d, ..) = delegated_store(&meta);
-        let step = StepWaits::bounded(ms(10_000));
-        meta.fail_ownership_reads_for_tests(0, 4);
-        assert!(delegated_to_3(&meta.resolve_ownership(&name_key(d))));
-        let left = crate::store::store_fault::wait_left();
-        // (Pauses of 1, 2, 4 and 8 ms.)
-        assert!(left <= ms(10_000 - 15), "{left:?} left");
-        drop(step);
-        assert_eq!(crate::store::store_fault::wait_left(), ms(500));
+        drop(StepWaits::begin(ms(20), 0));
+        meta.set_ownership_wait(ms(30));
+        meta.fail_ownership_reads_for_tests(0, u32::MAX);
+        let why = store_fault_of(&meta, || meta.resolve_ownership(&name_key(d)));
+        assert!(why.contains("bound here: 30ms"), "{why}");
+    }
+
+    /// Whichever read of the admission fails, the op goes to the core at
+    /// once: a delegated op never passes for the root's, and no read waits.
+    #[test]
+    fn no_failed_read_admits_an_op_to_the_fast_path() {
+        let meta = Meta::open_in_memory().unwrap();
+        let (d, sub, _) = delegated_store(&meta);
+        let unlink = |parent, name: &str| crate::mutate::MutateOp::Unlink {
+            parent,
+            name: name.into(),
+        };
+        for (op, roots) in [
+            (unlink(sub, "x"), false),
+            (unlink(d, "g"), false),
+            // (Its next name is in `/d`: read through the names of the file.)
+            (unlink(ROOT_INO, "f"), false),
+            (unlink(ROOT_INO, "none"), true),
+        ] {
+            assert_eq!(meta.root_fast_path(&op).is_some(), roots, "{op:?}");
+            let mut reads = 0;
+            loop {
+                let before = meta.read_fault_stats().errors;
+                meta.fail_ownership_reads_for_tests(reads, 1);
+                let admitted = meta.root_fast_path(&op).is_some();
+                let failed = meta.read_fault_stats().errors - before;
+                meta.fail_ownership_reads_for_tests(0, 0);
+                if failed == 0 {
+                    assert_eq!(admitted, roots);
+                    break;
+                }
+                assert!(!admitted, "read {reads} of {op:?} failed");
+                reads += 1;
+            }
+            assert!(reads >= 2, "{reads} reads of {op:?}");
+        }
+        assert!(!meta.store_fenced());
     }
 
     /// The root's fast path holds the delegation gate: a read that fails

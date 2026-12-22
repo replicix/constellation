@@ -664,6 +664,7 @@ pub(crate) struct LocalTx {
     /// This node executes the transaction (not a return of rows: a
     /// takeover's tail, an adopted or an appended row). ADR-57's assertion.
     execution: bool,
+    _no_wait: crate::NoWait,
 }
 
 impl LocalTx {
@@ -736,6 +737,7 @@ impl Meta {
             epoch,
             capture,
             execution: true,
+            _no_wait: crate::NoWait::enter(),
         })
     }
 
@@ -2439,7 +2441,7 @@ impl Meta {
         rid: Option<crate::Rid>,
         refuse: &mut dyn FnMut() -> bool,
     ) -> Result<bool, MetaError> {
-        let _gate = self.deleg_gate.write().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.hold_deleg_gate();
         if refuse() {
             return Ok(false);
         }
@@ -2469,7 +2471,7 @@ impl Meta {
                         | LogRecord::DelegateNodeEnded { .. }
                 )
             })
-            .then(|| self.deleg_gate.write().unwrap_or_else(|e| e.into_inner()));
+            .then(|| self.hold_deleg_gate());
         self.journal_records_committed(records, rid, how)
     }
 
@@ -4119,6 +4121,25 @@ mod root_substitution_tests {
             .unwrap();
         assert!(meta.own_cut_any.load(Ordering::Acquire));
         assert_eq!(meta.own_cut_dirs(5), BTreeSet::from([e]));
+    }
+
+    /// Own-cut keys that cannot be scanned are a failed ownership read, not a
+    /// table with this node's streams gone: a root that holds a stream would
+    /// take the subtrees it did not cut for its own.
+    #[test]
+    fn an_own_cut_scan_that_fails_admits_nothing() {
+        let (meta, d, e) = cut_fixture();
+        meta.delegate_cut(1, 5, &[d], 0, Default::default())
+            .unwrap();
+        let op = crate::mutate::MutateOp::Unlink {
+            parent: e,
+            name: "x".into(),
+        };
+        assert!(meta.root_fast_path(&op).is_none(), "the stream's");
+        meta.kv_set("deleg_own_cut:none", "1").unwrap();
+        assert!(meta.root_fast_path(&op).is_none(), "taken for the root's");
+        let fault = meta.ownership_read(|v| v.table()).unwrap_err();
+        assert!(fault.to_string().contains("the own-cut keys"), "{fault}");
     }
 
     /// ADR-64's store fence: after the cut an execution touching the cut

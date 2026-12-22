@@ -4753,6 +4753,23 @@ fn xfile_x7_a_holders_tag_names_its_files_grant_and_a_non_holders_does_not() {
     }
 }
 
+/// A name that cannot be read while the op's tag is made refuses the op: a tag
+/// without the file token of its victim would let it run past that lock's end.
+#[test]
+fn an_unreadable_name_refuses_a_lock_holders_op() {
+    let f = fenced_fs();
+    let me = Caller::new(0, 0, Some(std::process::id()));
+    let (a, _) = f.create(&me, ROOT_INO, "a").unwrap();
+    let grant = GrantId { node: 9, seq: 1 };
+    let until = crate::locks::now().honour.plus(60_000);
+    f.lock_under(a.attr.ino, std::process::id(), grant, until);
+    f.meta.fail_ownership_reads_for_tests(0, 1);
+    assert_eq!(code(f.unlink(&me, "a")), Code::Io);
+    assert_eq!(f.meta.read_fault_stats().errors, 1);
+    assert_eq!(f.meta.child_ino(ROOT_INO, "a").unwrap(), Some(a.attr.ino));
+    f.unlink(&me, "a").expect("the read succeeds again");
+}
+
 /// X10e (M3, killer of `x_reissue_fresh_lineage`): an op's scope captured
 /// file 8's grant `gy`; file 8's grant then lapsed here and its owner locked
 /// it again under `gy2`. The op's next mutation still names the captured

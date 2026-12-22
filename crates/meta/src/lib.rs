@@ -108,9 +108,9 @@ pub use store::spec::{
     fail_next_strand_appended_on_this_thread_for_tests,
     fail_shadow_installs_on_this_thread_for_tests,
 };
-#[cfg(any(test, feature = "test-util"))]
-pub use store::store_fault::abort_on_store_fault_for_tests;
-pub use store::store_fault::{set_before_abort, FaultRow, ReadFault, ReadFaultStats, StepWaits};
+pub use store::store_fault::{
+    set_before_abort, FaultRow, NoWait, ReadFault, ReadFaultStats, StepWaits, StoreFaultStatus,
+};
 pub use store::{
     fault_caller_scope, gate_totals, priority_writes, FaultCallerScope, GateTotals, PriorityStats,
 };

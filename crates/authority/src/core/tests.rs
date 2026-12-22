@@ -79472,11 +79472,12 @@ mod hold_ack {
                 0
             );
             let before = (at == 1).then(|| txs[0].last);
+            assert_eq!(sub.meta.read_fault_stats().errors, 1, "not counted");
             assert_eq!(acked(&out), before, "{at}: {out:?}");
             // The owner is gone: what it answered on is here.
             let held = Replica::streamed_tip(&sub.meta, 1).unwrap();
             assert_eq!(held, before, "{at}");
-            assert!(sub.core.bk.ahead_waiting.is_empty(), "{at}: parked past it");
+            assert!(sub.core.bk.ahead_gapped.is_empty(), "{at}: parked past it");
             for (name, tx) in ["b", "c"].iter().zip(&txs) {
                 let here = MetaStore::lookup(&sub.meta, ROOT_INO, name).unwrap();
                 assert_eq!(here.is_some(), Some(tx.last) <= before, "{at} {name}");

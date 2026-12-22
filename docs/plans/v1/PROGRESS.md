@@ -73563,13 +73563,13 @@ Mutations, each turned red by the named test (the mutation run's raw logs are ke
   had the same fail-open.
 - Now (ADR-65, "Ownership reads"): a decision's rows are read in one snapshot; a caller that can refuse
   refuses at once (fast paths, cut fence, the grant's last check, strict reads, `status`); the core's step reads a
-  transient I/O error again, for at most half the expiry margin per step; anything else is a store fault: the
-  store is fenced, the fault recorded, the process aborts, and the next open refuses until the row reads again.
+  transient I/O error again, while its clock reading is younger than half the expiry margin; anything else is a store
+  fault: the store is fenced, the fault recorded, the process aborts, and the next open refuses until the row reads
+  again, and for a while after faults that repeat.
 - `Replica::manifest` and `linked_victims` follow the same rule. `status.delegation.reads` shows the failed reads.
-- Left: no command repairs a store with an undecodable row; other `.ok().flatten()` / `unwrap_or(0)`
+- Left: no command repairs a store with an undecodable row, and a start that only ships its unshipped changes before
+  a rebuild is a follow-up of its own; other `.ok().flatten()` / `unwrap_or(0)`
   reads in the core (completion, replay queue, journal positions) are not covered here.
-- `HANDED_BACK_UNSEEN_MS`: the durable released-whole mark refuses the install whatever the bound, so
-  its expiry cannot bring a handed-back stream up.
 
 ## Plan 46 M1.3 W9, second part: no other failed read is "nothing there" (2026-12-22)
 

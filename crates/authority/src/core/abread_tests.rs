@@ -2870,6 +2870,7 @@ fn an_unreadable_name_is_not_an_absent_one() {
 fn a_step_that_waits_too_long_never_finishes() {
     let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
     h.core.cfg.expiry_margin_ms = 60;
+    h.meta.panic_on_store_fault_for_tests();
     h.meta.fail_ownership_reads_for_tests(0, u32::MAX);
     let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         read(&mut h, 119, dir);
@@ -2878,6 +2879,124 @@ fn a_step_that_waits_too_long_never_finishes() {
     let why = panic.downcast_ref::<String>().expect("a message");
     assert!(why.contains("bound here: 30ms"), "{why}");
     assert!(h.meta.store_fenced());
+}
+
+/// The step's clock is as old as its first read took, failed or not: a read
+/// that hangs past the bound and fails ends the step, though the next one
+/// answers at once.
+#[test]
+fn a_step_whose_first_read_hangs_never_finishes() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    h.core.cfg.expiry_margin_ms = 60;
+    h.meta.panic_on_store_fault_for_tests();
+    h.meta
+        .slow_ownership_faults_for_tests(0, 1, std::time::Duration::from_millis(50));
+    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        read(&mut h, 121, dir);
+    }));
+    assert!(step.is_err(), "the step answered on an old clock");
+    assert!(h.meta.store_fenced());
+}
+
+/// The age counts from the `now` the step was given, not from its begin: a
+/// step handed an old reading has no time left to wait.
+#[test]
+fn a_step_on_an_old_reading_never_waits() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    let margin = i64::try_from(h.core.cfg.expiry_margin_ms).unwrap();
+    assert!(margin > 1);
+    let late = h.clk().wait.0 + margin;
+    h.meta
+        .locks()
+        .set_clock(std::sync::Arc::new(move || Now::same(late)));
+    h.meta.panic_on_store_fault_for_tests();
+    h.meta.fail_ownership_reads_for_tests(0, 1);
+    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        read(&mut h, 122, dir);
+    }));
+    assert!(step.is_err(), "the step answered on an old clock");
+    assert_eq!(h.meta.read_fault_stats().errors, 1, "it read again");
+}
+
+/// Whichever read of a grant's step hangs past the bound and fails, the step
+/// does not finish: also the grant's last check, which refuses the grant
+/// without a wait, is on a clock too old for the rest of the step.
+#[test]
+fn a_grant_whose_reads_hang_never_finishes() {
+    use constellation_fs_core::{ChunkInfo, Manifest};
+    use replicix_chunkfmt::{ChunkHash, ChunkLayout};
+    let hash = ChunkHash::of(b"still uploading");
+    let mut reads = 0;
+    loop {
+        let (mut h, dir) = root_with_dir();
+        // A row the ship plan holds back elsewhere, for the check to look at.
+        let other = h.meta.mkdir(ROOT_INO, "other", 0o755, 0, 0).unwrap().ino;
+        let f = h.meta.create(other, "f", 0o644, 0, 0).unwrap().ino;
+        let manifest = Manifest {
+            layout: ChunkLayout::new(4096),
+            file_len: 15,
+            chunks: ChunkInfo::Inline([(0u64, hash)].into_iter().collect()),
+        }
+        .encode();
+        h.meta
+            .set_manifest_dirty(f, None, &manifest, 15, None, None, &[hash])
+            .unwrap();
+        h.core.cfg.expiry_margin_ms = 60;
+        h.meta.panic_on_store_fault_for_tests();
+        h.meta
+            .slow_ownership_faults_for_tests(reads, 1, std::time::Duration::from_millis(40));
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h.step(Event::Control {
+                op: OpId(123),
+                req: Control::Delegate {
+                    dir,
+                    node: 3,
+                    sticky: false,
+                },
+            });
+        }));
+        if h.meta.read_fault_stats().errors == 0 {
+            assert!(step.is_ok());
+            assert!(
+                h.meta.delegation_table_folded().get(dir).is_some(),
+                "granted"
+            );
+            break;
+        }
+        assert!(step.is_err(), "finished after read {reads} hung");
+        assert!(h.meta.store_fenced());
+        reads += 1;
+    }
+    assert!(reads >= 2, "{reads} reads");
+}
+
+/// The core sets the bound of the waits outside its steps from the configured
+/// margin.
+#[test]
+fn the_start_sets_the_bound_of_other_waits() {
+    let (mut h, _dir, _renew) = holder(SubtreeKind::Sticky);
+    h.core.cfg.expiry_margin_ms = 300;
+    let now = h.clk();
+    h.core.start(now, &h.meta, &mut Vec::new());
+    assert_eq!(
+        h.meta.ownership_wait(),
+        std::time::Duration::from_millis(150)
+    );
+}
+
+/// An op on a name whose inode has no row here still has that inode as a
+/// victim: the reply's base names it.
+#[test]
+fn a_victim_without_a_row_is_a_victim() {
+    let (meta, _, f) = named_store();
+    meta.drop_inode_row_for_tests(f).unwrap();
+    let unlink = |name: &str| MutateOp::Unlink {
+        parent: ROOT_INO,
+        name: name.into(),
+    };
+    assert_eq!(Replica::linked_victims(&meta, &unlink("g")), vec![f]);
+    assert!(Replica::linked_victims(&meta, &unlink("d")).is_empty());
+    assert!(Replica::linked_victims(&meta, &unlink("none")).is_empty());
 }
 
 /// The step's bound does not outlive it, and a shorter fault is waited out:
@@ -2914,6 +3033,47 @@ fn the_grants_last_check_never_waits() {
     h.meta.fail_ownership_reads_for_tests(0, u32::MAX);
     assert!(h.core.root_rows_unshipped_under(dir, &h.meta));
     assert_eq!(h.meta.read_fault_stats().errors, 1, "it read again");
+    assert!(!h.meta.store_fenced());
+}
+
+/// The journal half of the same check: whichever read fails while it looks at
+/// a row the ship plan holds back, the answer is "unshipped", at once.
+#[test]
+fn no_failed_read_hides_a_held_back_row() {
+    use constellation_fs_core::{ChunkInfo, Manifest};
+    use replicix_chunkfmt::{ChunkHash, ChunkLayout};
+    let (h, dir, _renew) = holder(SubtreeKind::Sticky);
+    // Two levels down, so that the walk reads too.
+    let sub = h.meta.mkdir(dir, "deep", 0o755, 0, 0).unwrap().ino;
+    let f = h.meta.create(sub, "f", 0o644, 0, 0).unwrap().ino;
+    let hash = ChunkHash::of(b"still uploading");
+    let manifest = Manifest {
+        layout: ChunkLayout::new(4096),
+        file_len: 15,
+        chunks: ChunkInfo::Inline([(0u64, hash)].into_iter().collect()),
+    }
+    .encode();
+    h.meta
+        .set_manifest_dirty(f, None, &manifest, 15, None, None, &[hash])
+        .unwrap();
+    assert!(!h.meta.journal_held_back().unwrap().is_empty());
+    assert!(h.core.root_rows_unshipped_under(dir, &h.meta));
+    let mut reads = 0;
+    loop {
+        let before = h.meta.read_fault_stats().errors;
+        h.meta.fail_ownership_reads_for_tests(reads, 1);
+        assert!(
+            h.core.root_rows_unshipped_under(dir, &h.meta),
+            "read {reads} failed"
+        );
+        let failed = h.meta.read_fault_stats().errors - before;
+        h.meta.fail_ownership_reads_for_tests(0, 0);
+        if failed == 0 {
+            break;
+        }
+        reads += 1;
+    }
+    assert!(reads >= 2, "{reads} reads");
     assert!(!h.meta.store_fenced());
 }
 

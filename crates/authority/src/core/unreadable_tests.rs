@@ -491,6 +491,7 @@ fn an_undecodable_fact_is_not_an_unset_one() {
     ] {
         let h = Harness::new(1);
         h.meta.kv_set(key, "damaged").unwrap();
+        h.meta.panic_on_store_fault_for_tests();
         let read = || match key {
             "epoch_owes_move" => Replica::epoch_owes_move(&h.meta).is_none(),
             "lease_released" => Replica::lease_released(&h.meta).is_none(),

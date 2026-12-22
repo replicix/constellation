@@ -7210,14 +7210,20 @@ whole answer. Then:
   that would be old after a wait.
 - *The core's step has no such answer* (most of its callers recall, forget, void
   or grant on what the table lists), so it reads again (`Meta::must_read`), for a
-  transient I/O error only. All the waits of one step share half the expiry
-  margin: the step decides on the clock it began with, and what it honours stops
-  a margin before its end. A shutdown, a handover or a suspend therefore waits
-  for it no longer than that.
+  transient I/O error only. Once a read of a step failed, the step may finish
+  only while its clock reading is younger than half the expiry margin: it decides
+  on that reading, and what it honours stops a margin before its end. The age
+  counts from the reading, so the failed read's own latency counts and steps on
+  one reading share the bound; it is checked before a read answers and before the
+  step's actions leave. A shutdown, a handover or a suspend therefore waits for
+  it no longer than that. A wait outside a step has the same length.
+- *Nothing waits under a gate*: debug builds assert it (`NoWait`: the delegation
+  gate, a local write transaction, a snapshot being decided on, the open).
 - *Any other error, or the bound passed, is a store fault*
   (`crates/meta/src/store/store_fault.rs`): a row that does not decode, or a
   store that only a reopen clears, does not heal in the process. The store is
-  fenced (no admission, no journaled row, no successful sync), the fault (row
+  fenced (no admission, no journaled row, no successful sync; the outcome of a
+  sync that fails so is unknown, as of any failed sync), the fault (row
   and error) is recorded in `store-fault.json` in the store's directory, and the
   process aborts, as for a panicked authority driver. The renewal, heartbeat and
   answer lanes beside the core stop with the process, within about two seconds:
@@ -7226,7 +7232,10 @@ whole answer. Then:
   have answered.
 - *The next open refuses the store while the fault stands*: it reads the
   recorded row again, at every start. A row that reads again (the disk was
-  repaired, or only the reopen was missing) clears the record. A table that
+  repaired, or only the reopen was missing) clears the record, which stays as
+  history (a count and the latest times, in `status.delegation.reads`). From the
+  third fault within an hour on, a start is refused for a while even so: 30 s,
+  doubled per fault up to 10 minutes. A table that
   cannot be read refuses the open with or without a record.
 
 Consequence: a broken disk costs the node's availability, never a wrong owner.

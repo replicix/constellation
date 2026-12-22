@@ -1652,11 +1652,16 @@ store and names the row it could not read (`store-fault.json` in the metadata
 store's directory records it). The daemon stops rather than guess who owns a
 subtree ([ADR-65](../../explanation/DECISIONS.md#adr-65-a-journal-read-error-is-never-drained)).
 Repair the disk, or restore the state directory's data, and start again: every
-start reads the row again, and clears the record once it can. No command repairs
-the store itself. Removing it makes the next start rebuild it from the log, and
+start reads the row again, and clears the record once it can. From the third
+such stop within an hour on, the next start is also delayed, by 30 s to 10
+minutes: the error says for how long. No command repairs
+the store itself, and a start that only ships what the store still holds is not
+available yet. Removing it makes the next start rebuild it from the log, and
 loses the changes and file contents this node had not shipped.
 `status.delegation.reads` counts the failed reads of a running daemon
-(`errors`, `last_error`): when it is not zero, check the disk.
+(`errors`, `last_error`), and the stops of this store so far (`store_faults`,
+`last_store_fault`, `last_store_fault_ms`): when one is not zero, check the
+disk.
 
 ### The root lease never moves
 

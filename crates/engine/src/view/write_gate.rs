@@ -541,17 +541,24 @@ impl View {
         // ADR-91: with the file token of each inode the op mutates that the
         // caller holds a lock on, and those inodes counted for the op
         // (`TouchSet::mutated`, looked up only inside a scope).
+        let mut unreadable = false;
         let tag = crate::locks::current_tag_for(|| {
-            constellation_meta::TouchSet::mutated(
-                op,
-                &|p, n| self.meta.child_ino(p, n).ok().flatten(),
-                &|i, limit| self.meta.names_of_ino(i, limit),
-            )
-            .inos
-            .into_iter()
-            .collect()
-        })
-        .map_err(|code| match code {
+            let read = self.meta.ownership_read(|rows| {
+                constellation_meta::TouchSet::mutated(
+                    op,
+                    &|p, n| rows.child_ino(p, n),
+                    &|i, limit| rows.names_of_ino(i, limit),
+                )
+            });
+            unreadable = read.is_err();
+            read.map_or_else(|_| Vec::new(), |keys| keys.inos.into_iter().collect())
+        });
+        if unreadable {
+            // A tag without the token of an inode the op mutates would let it
+            // run past that lock's end. Nothing ran.
+            return Err(MutateFail::Errno(Code::Io));
+        }
+        let tag = tag.map_err(|code| match code {
             Code::Intr => MutateFail::Errno(Code::Intr),
             _ => MutateFail::LockLapsed,
         })?;

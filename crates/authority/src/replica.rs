@@ -157,6 +157,11 @@ pub trait Replica {
     /// names): what the op changes beyond the names it carries
     /// (`Core::reply_base`).
     fn linked_victims(&self, op: &MutateOp) -> Vec<Ino>;
+    /// The end of a core step, before its actions leave ([`Meta::end_step`]).
+    fn end_step(&self, step: constellation_meta::StepWaits);
+    /// The bound of a wait for a failed ownership read outside a core step
+    /// ([`Meta::set_ownership_wait`]).
+    fn set_ownership_wait(&self, limit: std::time::Duration);
     /// The first `limit` names of `ino`, in key order, while the delegation
     /// table is not empty (`Meta::names_of_ino`), with whether they are all
     /// of them ([`constellation_meta::NamePrefix`]): the keys of an op that
@@ -1323,6 +1328,14 @@ impl Replica for Meta {
         Meta::names_of_ino(self, ino, limit)
     }
 
+    fn end_step(&self, step: constellation_meta::StepWaits) {
+        Meta::end_step(self, step);
+    }
+
+    fn set_ownership_wait(&self, limit: std::time::Duration) {
+        Meta::set_ownership_wait(self, limit);
+    }
+
     fn linked_victims(&self, op: &MutateOp) -> Vec<Ino> {
         let names: Vec<(Ino, &str)> = match op {
             MutateOp::Unlink { parent, name } => vec![(*parent, name)],
@@ -1343,9 +1356,14 @@ impl Replica for Meta {
         };
         let mut out: Vec<Ino> = names
             .into_iter()
-            .filter_map(|(parent, name)| Meta::must_lookup(self, parent, name))
-            .filter(|a| a.kind != constellation_fs_core::types::InodeKind::Dir && a.nlink > 1)
-            .map(|a| a.ino)
+            .filter_map(|(parent, name)| Meta::must_entry(self, parent, name))
+            // (An inode with no row here is taken as one with other names.)
+            .filter(|(_, attr)| {
+                attr.as_ref().is_none_or(|a| {
+                    a.kind != constellation_fs_core::types::InodeKind::Dir && a.nlink > 1
+                })
+            })
+            .map(|(ino, _)| ino)
             .collect();
         out.sort_unstable();
         out.dedup();
@@ -2696,7 +2714,7 @@ impl Replica for Meta {
     }
 
     fn streamed_tip(&self, epoch: Epoch) -> Result<Option<u64>, MetaError> {
-        Meta::streamed_tip(self, epoch)
+        self.held_read(|| FaultRow::Speculation, Meta::streamed_tip(self, epoch))
     }
 
     fn promote_streamed(

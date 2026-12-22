@@ -984,7 +984,7 @@ pub(crate) struct BackupState {
     /// Kept (oldest first, a few) and installed once the segment is
     /// applied ([`Core::retry_stream_ahead`]) instead of dropped, which
     /// sent every forward whose reply waited for them to the log.
-    pub(super) ahead_waiting: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, bool)>,
+    ahead_waiting: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, bool)>,
     /// Subscriber: `StreamAhead` transactions that did not follow what
     /// this replica holds — a batch arrived while a job had the cursor,
     /// or after an earlier one was lost — kept until the log closes the
@@ -994,7 +994,7 @@ pub(crate) struct BackupState {
     /// was "not contiguous" too), so this node saw every write only
     /// through S3 — one segment PUT and the ship pacing, 0.4-5 s at
     /// 300 ms per S3 request (EC2 campaign 6, visibility-s3-latency).
-    ahead_gapped: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, bool)>,
+    pub(super) ahead_gapped: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, bool)>,
     /// `ack=s3` fast takeover: since when the known holder has been
     /// silent on P2P.
     holder_silent_since: Option<WaitMs>,

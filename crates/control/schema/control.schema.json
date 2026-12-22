@@ -2171,6 +2171,9 @@
           "default": {
             "errors": 0,
             "last_error": null,
+            "last_store_fault": null,
+            "last_store_fault_ms": null,
+            "store_faults": 0,
             "table_error": null,
             "waiting_ms": null
           },
@@ -6757,6 +6760,27 @@
             "null"
           ]
         },
+        "last_store_fault": {
+          "description": "The last of them: the row and the error.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_store_fault_ms": {
+          "description": "When it was (wall clock, ms since the epoch).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "store_faults": {
+          "description": "How often such a failure stopped a daemon on this store.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "table_error": {
           "description": "Why `table` and `streams` are missing from this answer: the table\ncould not be read. Unset when they are the table.",
           "type": [
@@ -6775,7 +6799,8 @@
         }
       },
       "required": [
-        "errors"
+        "errors",
+        "store_faults"
       ],
       "type": "object"
     },

@@ -250,14 +250,19 @@ fn a_row_that_stays_unreadable_stops_the_store() {
         meta.sync().unwrap();
     };
     let meta = clocked(dir.path(), &clock);
+    meta.panic_on_store_fault_for_tests();
     let read = |meta: &Meta| meta.held_read(|| row.clone(), meta.completed_outcome(rid(1)));
     // Failures far apart, the row readable in between: no fault.
     for _ in 0..2 {
         assert!(with_fault("completed_outcome", || read(&meta)).is_err());
         pass(10_000);
     }
+    // One that ended with a good read does not count for the next.
+    assert!(with_fault("completed_outcome", || read(&meta)).is_err());
+    assert!(read(&meta).is_ok());
+    pass(10_000);
     assert!(!meta.store_fenced());
-    assert_eq!(meta.read_fault_stats().errors, 2);
+    assert_eq!(meta.read_fault_stats().errors, 3);
     // Undecodable, and it stays so.
     write(&meta, Some(b"?"));
     assert!(read(&meta).is_err());
@@ -340,6 +345,7 @@ fn an_undecodable_value_is_not_an_unset_one() {
     set("k", "5");
     assert_eq!(meta.must_kv_decode("k", number), Some(5));
     set("k", "five");
+    meta.panic_on_store_fault_for_tests();
     let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         meta.must_kv_decode("k", number)
     }));
