@@ -8,10 +8,12 @@
 
 use crate::designation::DesignationManager;
 use crate::epoch::EpochManager;
-use constellation_meta::Meta;
+use constellation_meta::{FwdKind, Meta};
 use object_store::ObjectStore;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// The kind of a live grant that refuses a leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +349,233 @@ pub fn pre_leave_checks(
     Ok(())
 }
 
+/// What a leaving node still has that would be gone with it: a self-leave
+/// succeeds only when this is empty. The copies it holds for other nodes are
+/// not part of it (their owners have the rows).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owed {
+    /// Mutations of this node's mounts still running.
+    pub running: u64,
+    pub journal: u64,
+    pub uploads: u64,
+    pub replays: u64,
+    /// Operations another node answered that the log does not show yet.
+    pub awaiting_log: u64,
+}
+
+impl Owed {
+    /// Read from the store. An error is not "nothing": the leave fails.
+    pub fn read(meta: &Meta, view: &crate::lease::LeaseView) -> Result<Self, String> {
+        // (Before the store: an operation that ends after this reading has
+        // its rows counted below or is counted here.)
+        let running = view.running();
+        let failed = |e| format!("cannot read what this node still holds: {e}");
+        let held = meta.unshipped().map_err(failed)?;
+        let awaiting = meta.forwarded_awaiting_log().map_err(failed)?;
+        Ok(Self {
+            running,
+            journal: held.journal,
+            uploads: held.uploads,
+            replays: held.replays,
+            awaiting_log: awaiting
+                .iter()
+                .filter(|(_, kind)| match kind {
+                    FwdKind::Shadow | FwdKind::StreamedOwn => true,
+                    // (Counted as a replay; a refusal changed nothing.)
+                    FwdKind::Replay { .. } | FwdKind::Hint => false,
+                })
+                .count() as u64,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl fmt::Display for Owed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut sep = "";
+        for (n, what) in [
+            (self.running, "writes still running"),
+            (self.journal, "changes not in the log"),
+            (
+                self.uploads,
+                "chunks not uploaded (if `status` lists them as held, `repair drop-held` settles their files)",
+            ),
+            (self.replays, "answered operations waiting to run again"),
+            (
+                self.awaiting_log,
+                "operations another node answered that the log does not show yet",
+            ),
+        ] {
+            if n > 0 {
+                write!(f, "{sep}{n} {what}")?;
+                sep = ", ";
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Holds the mounts' mutations back (and admits no commit of this node as
+/// the lease holder, `LeaseView::admit`) while a self-leave makes sure that
+/// nothing is left behind: what is answered after that check would be lost
+/// with the node. A held mutation has not run: it goes on when the leave
+/// fails, and is refused when the node has left.
+#[derive(Debug, Default)]
+pub struct LeaveGate {
+    /// Mutations past the gate and still running.
+    running: AtomicU64,
+    /// Read without the lock by every mutation; changed under it.
+    shut: AtomicBool,
+    left: Mutex<bool>,
+    moved: Condvar,
+}
+
+impl LeaveGate {
+    /// Pass the gate, or wait at it. `None`: the node has left.
+    pub fn enter(&self) -> Option<Entered<'_>> {
+        loop {
+            // Counted before `shut` is read, as `shut` is set before the
+            // count is read: one of the two sees the other.
+            self.running.fetch_add(1, Ordering::SeqCst);
+            let entered = Entered(self);
+            if !self.shut.load(Ordering::SeqCst) {
+                return Some(entered);
+            }
+            drop(entered);
+            constellation_vfs::watch::stage("leave gate");
+            let mut left = self.lock();
+            // (The leave that shut it is bounded and opens it when it ends,
+            // however it ends: `Shut`'s drop.)
+            while self.shut.load(Ordering::SeqCst) && !*left {
+                left = self
+                    .moved
+                    .wait(left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if *left {
+                return None;
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.left
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn running(&self) -> u64 {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_shut(&self) -> bool {
+        self.shut.load(Ordering::SeqCst)
+    }
+}
+
+/// A mutation past the [`LeaveGate`].
+#[derive(Debug)]
+pub struct Entered<'a>(&'a LeaveGate);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The gate shut by a leave. Dropped, it opens again, unless the store says
+/// that the node has left (or cannot say).
+pub struct Shut {
+    view: Arc<crate::lease::LeaseView>,
+    meta: Arc<Meta>,
+}
+
+impl Shut {
+    pub fn new(view: Arc<crate::lease::LeaseView>, meta: Arc<Meta>) -> Self {
+        let left = view.leave_gate.lock();
+        view.leave_gate.shut.store(true, Ordering::SeqCst);
+        drop(left);
+        Self { view, meta }
+    }
+}
+
+impl Drop for Shut {
+    fn drop(&mut self) {
+        let gate = &self.view.leave_gate;
+        let has_left = !matches!(self.meta.kv_get("left").as_ref().map(Option::as_deref), Ok(v) if v != Some("1"));
+        let mut left = gate.lock();
+        *left = has_left;
+        if !has_left {
+            gate.shut.store(false, Ordering::SeqCst);
+        }
+        drop(left);
+        gate.moved.notify_all();
+    }
+}
+
+/// With the gate shut: `drain` (uploads and the journal flush) and look again
+/// at what is `owed`, until nothing is. What is left after `bound` fails the
+/// leave, by name. A round is not cut off in the middle, only not waited for.
+pub async fn settle<D, F, O>(bound: Duration, mut drain: D, mut owed: O) -> Result<(), String>
+where
+    D: FnMut() -> F,
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    O: FnMut() -> Result<Owed, String>,
+{
+    let until = tokio::time::Instant::now() + bound;
+    let pause = Duration::from_millis(50);
+    loop {
+        let round = tokio::time::timeout_at(until, tokio::spawn(drain())).await;
+        let failed = match round {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(e))) => Some(e),
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some(format!("no end within {} s", bound.as_secs())),
+        };
+        let left = owed()?;
+        match failed {
+            None if left.is_empty() => return Ok(()),
+            // (No round that could not end any more: what is left is named.)
+            None if tokio::time::Instant::now() + pause < until => {
+                tokio::time::sleep(pause).await;
+            }
+            failed => {
+                let why = failed.map(|e| format!(" ({e})")).unwrap_or_default();
+                return Err(format!(
+                    "this node still has what would be lost with it: {left}{why}; writes go on, \
+                     and it stays a member; run the leave again once `status` shows it settled"
+                ));
+            }
+        }
+    }
+}
+
+/// The end of a self-leave's flush: once `first` (the bulk, with the mounts
+/// writing) is through, shut the gate and [`settle`] the rest. The gate is
+/// left in `shut`, still shut: the caller drops it when the leave is over.
+pub async fn settle_shut<D, F>(
+    first: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    shut: &std::sync::OnceLock<Shut>,
+    (view, meta): (Arc<crate::lease::LeaseView>, Arc<Meta>),
+    bound: Duration,
+    drain: D,
+) -> Result<(), String>
+where
+    D: FnMut() -> F,
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    match first.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("is S3 reachable? {e}")),
+        Err(_) => return Err("the flush was dropped; run the leave again".into()),
+    }
+    let _ = shut.set(Shut::new(view.clone(), meta.clone()));
+    settle(bound, drain, || Owed::read(&meta, &view)).await
+}
+
 /// Self-leave, second half (after the core flushed and released):
 /// tombstone the registry record and mark the state dir spent.
 pub async fn finish_leave(
@@ -381,6 +610,24 @@ pub async fn complete_if_retired(
     meta.kv_set("left", "1")
         .map_err(|e| LeaveError::Other(format!("persisting left flag: {e}")))?;
     Ok(true)
+}
+
+/// Refuse self-leave while S3 does not answer (not forceable).
+pub async fn refuse_without_s3(
+    store: Arc<dyn ObjectStore>,
+    node_id: u64,
+    bound: Duration,
+) -> Result<(), String> {
+    let why =
+        match tokio::time::timeout(bound, constellation_store_s3::get_node(store, node_id)).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("no answer within {} s", bound.as_secs()),
+        };
+    Err(format!(
+        "cannot leave while S3 does not answer ({why}); nothing was changed, run the leave again \
+         once it does"
+    ))
 }
 
 /// Refuse self-leave while an epoch promise is open (not forceable).
@@ -843,5 +1090,217 @@ mod tests {
         let meta = open_meta();
         let epochs = EpochManager::new(1, meta, Peers::disabled());
         refuse_open_epoch(&epochs).unwrap();
+    }
+
+    fn owed_now(meta: &Meta) -> Owed {
+        Owed::read(meta, &crate::lease::LeaseView::default()).unwrap()
+    }
+
+    /// Each kind of thing that would be gone with the node is counted under
+    /// its own name, and a store with none of them owes nothing.
+    #[test]
+    fn what_a_leaving_node_owes_is_counted_by_kind() {
+        use constellation_fs_core::types::ROOT_INO;
+        use constellation_meta::MutateOp;
+        let rid = |seq| constellation_meta::Rid {
+            node: 1,
+            incarnation: 1,
+            seq,
+        };
+        let mkdir = |name: &str, ino| MutateOp::Mkdir {
+            parent: ROOT_INO,
+            name: name.into(),
+            ino,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        let meta = open_meta();
+        assert!(owed_now(&meta).is_empty());
+
+        meta.mkdir(ROOT_INO, "own", 0o755, 0, 0).unwrap();
+        assert_eq!(
+            owed_now(&meta),
+            Owed {
+                journal: 1,
+                ..Owed::default()
+            }
+        );
+
+        // A chunk owed to the bucket, until it is there or given up.
+        let meta = open_meta();
+        let hash = replicix_chunkfmt::ChunkHash([7; 32]);
+        meta.add_pending_upload(&hash, 9).unwrap();
+        assert_eq!(
+            owed_now(&meta),
+            Owed {
+                uploads: 1,
+                ..Owed::default()
+            }
+        );
+        meta.cancel_pending_upload(&hash, 9).unwrap();
+        assert!(owed_now(&meta).is_empty());
+
+        // An operation another node answered, until the log shows it.
+        let meta = open_meta();
+        let op = mkdir("theirs", (2 << 40) | 5);
+        let records = [constellation_meta::LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "theirs".into(),
+            ino: (2 << 40) | 5,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        }];
+        let installed = meta.install_shadow(rid(1), 1, &op, &records).unwrap();
+        assert_eq!(installed, constellation_meta::ShadowInstall::Installed);
+        assert_eq!(
+            owed_now(&meta),
+            Owed {
+                awaiting_log: 1,
+                ..Owed::default()
+            }
+        );
+
+        // One to run again counts once, as that.
+        let meta = open_meta();
+        meta.queue_replay(rid(2), &op, &Default::default()).unwrap();
+        assert_eq!(
+            owed_now(&meta),
+            Owed {
+                replays: 1,
+                ..Owed::default()
+            }
+        );
+
+        let view = crate::lease::LeaseView::default();
+        let entered = view.leave_gate.enter();
+        assert_eq!(Owed::read(&open_meta(), &view).unwrap().running, 1);
+        drop(entered);
+        assert!(Owed::read(&open_meta(), &view).unwrap().is_empty());
+    }
+
+    /// The leave goes on only once a look after a drain finds nothing: what
+    /// the first round leaves behind (a chunk that came late, a row held
+    /// back) gets another.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_drain_repeats_until_nothing_is_owed() {
+        let rounds = Arc::new(AtomicU64::new(0));
+        let ran = rounds.clone();
+        settle(
+            Duration::from_secs(20),
+            || {
+                let ran = ran.clone();
+                async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            || {
+                Ok(Owed {
+                    uploads: 3 - rounds.load(Ordering::SeqCst),
+                    ..Owed::default()
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rounds.load(Ordering::SeqCst), 3);
+    }
+
+    /// What does not go away fails the leave within the bound, by name and
+    /// number; so do a drain that fails, one that never ends, and a store
+    /// that can't be read, even with nothing else owed.
+    #[tokio::test(start_paused = true)]
+    async fn a_leave_that_cannot_settle_fails_and_says_what_is_left() {
+        let bound = Duration::from_secs(20);
+        let started = tokio::time::Instant::now();
+        let stuck = Owed {
+            uploads: 2,
+            replays: 5,
+            ..Owed::default()
+        };
+        let e = settle(bound, || async { Ok(()) }, || Ok(stuck))
+            .await
+            .unwrap_err();
+        assert!(e.contains("2 chunks"), "{e}");
+        assert!(e.contains("5 answered operations"), "{e}");
+        assert!(!e.contains(" 0 "), "names what is not there: {e}");
+        assert!(!e.contains("no end"), "blames the drain: {e}");
+        assert!(started.elapsed() < bound * 2);
+
+        let nothing = || Ok(Owed::default());
+        let e = settle(bound, || async { Err("s3 down".to_string()) }, nothing)
+            .await
+            .unwrap_err();
+        assert!(e.contains("s3 down"), "{e}");
+
+        let e = settle(bound, std::future::pending, nothing)
+            .await
+            .unwrap_err();
+        assert!(e.contains("no end within 20 s"), "{e}");
+
+        let e = settle(bound, || async { Ok(()) }, || Err("unreadable".into()))
+            .await
+            .unwrap_err();
+        assert!(e.contains("unreadable"), "{e}");
+    }
+
+    /// The mounts write while the bulk goes out; from then on until the
+    /// caller drops the gate nothing gets past it, a passed check included.
+    /// A bulk flush that failed never shuts it.
+    #[tokio::test]
+    async fn the_gate_shuts_after_the_bulk_and_stays_shut_past_the_check() {
+        let bound = Duration::from_secs(20);
+        let view = Arc::new(crate::lease::LeaseView::default());
+        let meta = open_meta();
+        let is_shut = |view: &crate::lease::LeaseView| view.leave_gate.is_shut();
+        let shut = std::sync::OnceLock::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Err("s3 down".to_string())).unwrap();
+        let both = || (view.clone(), meta.clone());
+        let e = settle_shut(rx, &shut, both(), bound, || async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(e.contains("s3 down"), "{e}");
+        assert!(shut.get().is_none() && !is_shut(&view));
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let seen = view.clone();
+        let settled = settle_shut(rx, &shut, both(), bound, || {
+            let seen = seen.clone();
+            async move {
+                assert!(is_shut(&seen), "drained with the gate open");
+                Ok(())
+            }
+        });
+        let bulk = async {
+            assert!(!is_shut(&view), "shut before the bulk was out");
+            tx.send(Ok(())).unwrap();
+        };
+        let (result, ()) = tokio::join!(settled, bulk);
+        result.unwrap();
+        assert!(is_shut(&view), "open between the check and the end");
+        drop(shut);
+        assert!(!is_shut(&view) && view.leave_gate.enter().is_some());
+    }
+
+    /// A store that does not answer refuses the leave within the bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_leave_without_s3_is_refused() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let bound = Duration::from_secs(30);
+        let live: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        refuse_without_s3(live, 1, bound).await.unwrap();
+        let dark: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_get_per_call: Duration::from_secs(3600),
+                ..ThrottleConfig::default()
+            },
+        ));
+        let e = refuse_without_s3(dark, 1, bound).await.unwrap_err();
+        assert!(e.contains("S3 does not answer"), "{e}");
     }
 }

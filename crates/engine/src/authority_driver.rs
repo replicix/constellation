@@ -4873,7 +4873,17 @@ impl Driver {
                 // leave does not strand content that only exists here.
                 let tx = self.int_tx.clone();
                 let upload = self.uploader();
+                let store = self.deps.store_inner.clone();
+                let node_id = self.node_id;
                 tokio::spawn(async move {
+                    // Nothing can be settled without S3: say so now, before
+                    // a grant is given back or a write waits.
+                    if let Err(e) =
+                        crate::leave::refuse_without_s3(store, node_id, LEAVE_RECHECK_BOUND).await
+                    {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
                     match upload.run(None).await {
                         Ok(_) => {
                             // Leave ends grants first (plan 46 M1.2 step
@@ -7491,16 +7501,19 @@ impl Driver {
             },
             ControlReply::LeaveGrants(tx) => match result {
                 Ok(_) => {
-                    let (ftx, frx) = oneshot::channel();
+                    let (ftx, first) = oneshot::channel();
                     let _ = self.int_tx.send(Internal::Control {
                         req: Control::Flush,
                         reply: ControlReply::LeaveFlush(ftx),
                     });
                     let store = self.deps.store_inner.clone();
+                    let view = self.deps.view.clone();
+                    let uploader = self.uploader();
                     let meta = self.deps.meta.clone();
                     let upload = self.deps.upload.clone();
                     let node_id = self.node_id;
                     let int_tx = self.int_tx.clone();
+                    let gate_meta = meta.clone();
                     tokio::spawn(async move {
                         // What moves while the flush works: this node's rows
                         // shipped (the acknowledged watermark) and its own
@@ -7527,8 +7540,26 @@ impl Driver {
                                 .await
                                 .map_err(|e| e.to_string())
                         };
-                        run_leave_tail(
-                            frx,
+                        // The bulk goes out first, with the mounts writing;
+                        // then their mutations are held back for the rest,
+                        // no longer than a write waits for a foreign holder.
+                        // The gate opens (or refuses) once the tail is over.
+                        let shut = std::sync::OnceLock::new();
+                        let (stx, settled) = oneshot::channel();
+                        let settle = async {
+                            let result = crate::leave::settle_shut(
+                                first,
+                                &shut,
+                                (view.clone(), gate_meta.clone()),
+                                Duration::from_millis(2 * crate::lease::lease_ttl_ms()),
+                                || leave_drain(uploader.clone(), int_tx.clone()),
+                            )
+                            .await;
+                            let _ = stx.send(result);
+                            std::future::pending::<()>().await
+                        };
+                        let tail = run_leave_tail(
+                            settled,
                             progress,
                             retire,
                             recheck,
@@ -7538,8 +7569,11 @@ impl Driver {
                             &int_tx,
                             tx,
                             format!("left cluster as node {node_id}; registry record retired"),
-                        )
-                        .await;
+                        );
+                        tokio::select! {
+                            () = tail => {}
+                            () = settle => {}
+                        }
                     });
                 }
                 Err(e) => {
@@ -7576,7 +7610,8 @@ const LEAVE_NO_PROGRESS_BOUND: Duration = Duration::from_secs(120);
 /// never finishes still ends the leave (the operator runs it again).
 const LEAVE_TOTAL_BOUND: Duration = Duration::from_secs(30 * 60);
 const LEAVE_RETIRE_BOUND: Duration = Duration::from_secs(120);
-/// How long the registry is asked whether a retirement landed after all.
+/// How long the registry is asked for this node's record: before a leave
+/// starts, and whether a retirement landed after all.
 const LEAVE_RECHECK_BOUND: Duration = Duration::from_secs(30);
 
 /// A self-leave's second half, after the core released the node's grants:
@@ -7652,7 +7687,7 @@ async fn run_leave_tail<R, C, P, T>(
                 }
             }
         }
-        Some(Ok(Err(e))) => Err(format!("cannot flush before leave (is S3 reachable?): {e}")),
+        Some(Ok(Err(e))) => Err(format!("cannot flush before leave: {e}")),
         Some(Err(_)) => Err("the flush before leave was dropped; run the leave again".into()),
         None if capped => Err(format!(
             "the flush before leave did not finish within {} s; run the leave again",
@@ -7668,6 +7703,23 @@ async fn run_leave_tail<R, C, P, T>(
         leave_failed(int_tx);
     }
     let _ = reply.send(result);
+}
+
+/// One round of a leave's last drain: the chunks, then the journal.
+async fn leave_drain(
+    uploader: Uploader,
+    int_tx: mpsc::UnboundedSender<Internal>,
+) -> std::result::Result<(), String> {
+    uploader
+        .run(None)
+        .await
+        .map_err(|e| format!("cannot upload chunks: {e:#}"))?;
+    let (tx, rx) = oneshot::channel();
+    let _ = int_tx.send(Internal::Control {
+        req: Control::Flush,
+        reply: ControlReply::LeaveFlush(tx),
+    });
+    rx.await.map_err(|_| "the flush was dropped".to_string())?
 }
 
 /// The leave failed after the core answered `ReleaseGrants`: the core stops

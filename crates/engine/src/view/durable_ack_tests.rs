@@ -3137,3 +3137,81 @@ fn a_flood_of_nudges_queues_one() {
     fs.nudge_sync();
     assert!(matches!(core.try_recv(), Ok(SyncRequest::Nudge)));
 }
+
+/// While a leave makes sure that nothing is left behind, a mutation and the
+/// close or fsync of a file with unwritten data wait and have not run: no
+/// row appears that the leave's check did not see. A failed leave lets them
+/// go on; once the node has left they are refused, still without having run,
+/// and so is whatever comes after.
+#[test]
+fn mutations_wait_for_a_leave_and_run_only_if_it_failed() {
+    for left in [false, true] {
+        let meta = Arc::new(Meta::open_in_memory().unwrap());
+        let closed = meta.create(ROOT_INO, "closed", 0o644, 0, 0).unwrap().ino;
+        let synced = meta.create(ROOT_INO, "synced", 0o644, 0, 0).unwrap().ino;
+        let (fs, _dir, mut core) = holder_fs(meta.clone(), false);
+        let h = fs.sync.as_ref().unwrap();
+        fs.do_write(closed, 0, b"hello").unwrap();
+        fs.do_write(synced, 0, b"hello").unwrap();
+        let tip = meta.journal_tip().unwrap();
+        std::thread::scope(|scope| {
+            // (In the scope: a failed assertion opens it, and no thread hangs.)
+            // A commit admitted before is one the leave waits for.
+            let admitted = h.lease.admit().expect("open");
+            let shut = crate::leave::Shut::new(h.lease.clone(), meta.clone());
+            assert_eq!(h.lease.running(), 1);
+            drop(admitted);
+            assert!(h.lease.admit().is_none(), "admitted behind the gate");
+            let (op, rid) = delegate_create(ROOT_INO, 1);
+            let view = &fs;
+            let create = scope
+                .spawn(move || fs_result(view.mutate_op_rebasable_with_rid(h, ROOT_INO, &op, rid)));
+            let close = scope.spawn(|| fs.flush_inode(closed, false));
+            let sync = scope.spawn(|| fs.flush_inode(synced, true));
+            std::thread::sleep(Duration::from_millis(300));
+            let done = [
+                create.is_finished(),
+                close.is_finished(),
+                sync.is_finished(),
+            ];
+            assert_eq!(done, [false; 3], "create, close, fsync");
+            assert_eq!(meta.journal_tip().unwrap(), tip, "ran behind the gate");
+            if left {
+                meta.kv_set("left", "1").unwrap();
+            }
+            drop(shut);
+            // The core, for the fsync's drain.
+            let started = std::time::Instant::now();
+            while !(create.is_finished() && close.is_finished() && sync.is_finished()) {
+                if let Ok(SyncRequest::DrainInode { reply, .. }) = core.try_recv() {
+                    let _ = reply.send(Ok(()));
+                }
+                if started.elapsed() > LIVENESS_DEADLINE {
+                    // (Whoever still waits for the core gets its error.)
+                    core.close();
+                    while core.try_recv().is_ok() {}
+                    panic!("still waiting after the leave ended");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let results = [
+                create.join().unwrap(),
+                close.join().unwrap(),
+                sync.join().unwrap(),
+            ];
+            let wanted = if left { Err(Code::Io) } else { Ok(()) };
+            assert_eq!(results, [wanted; 3], "left: {left}");
+        });
+        let (op, rid) = delegate_create(ROOT_INO, 2);
+        let later = fs_result(fs.mutate_op_rebasable_with_rid(h, ROOT_INO, &op, rid));
+        assert_eq!(later.is_ok(), !left);
+        assert_eq!(meta.journal_tip().unwrap() == tip, left, "left: {left}");
+    }
+}
+
+fn fs_result(result: Result<(), MutateFail>) -> Result<(), Code> {
+    result.map_err(|e| match e {
+        MutateFail::Errno(code) => code,
+        _ => panic!("not an errno"),
+    })
+}

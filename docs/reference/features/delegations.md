@@ -1050,6 +1050,20 @@ every grant it holds
   pending drop (ADR-59 part B) the release waits for the drop's record, and a
   leave that waits past `leave_wait` aborts: the node takes grants again and
   the leave is run again;
+- its own leave also succeeds only when nothing is left that would be gone
+  with the node: changes not in the log, chunks not uploaded, answered
+  operations waiting to run again (rows the log cut off with the end of
+  their stream), and operations another node answered that the log does not
+  show yet. The bulk is flushed while the mounts go on writing. Then their
+  mutations wait, not run, while the node drains and looks again, for at
+  most as long as a write waits for a foreign holder (two lease periods).
+  If something is still left, or S3 does not answer, the leave fails and
+  names it with counts, the waiting mutations go on and the node stays a
+  member. Once the node has left, they fail with `EIO`, still not run.
+  `--force` skips none of this. A chunk that is lost for good is settled
+  with `repair drop-held` first. Not covered: rows the node holds as a
+  backup for others. Their owner has them too, but if it loses its disk
+  before it ships them and this node has left, they are gone;
 - `leave --node-id N` on the root of a node that is gone: a sticky or
   designated grant has no expiry, so a holder the root has not heard from
   within `abandon_heard_window` (the window of `repair abandon` below) is

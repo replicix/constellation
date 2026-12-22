@@ -106,6 +106,8 @@ pub struct LeaseView {
     /// would hand it on without them (`release_hold`).
     floor_until_wait: AtomicI64,
     fast_gate: AtomicBool,
+    /// Holds the mounts' mutations back while this node leaves.
+    pub leave_gate: crate::leave::LeaveGate,
 }
 
 /// Why releasing the lease now would be held back (`LeaseView::release_hold`).
@@ -287,13 +289,22 @@ impl LeaseView {
         // Plan 30 §M9: under a durability gate the fast path still
         // executes here; its acknowledgement then waits for the core's
         // durable watermark (`View::ack_when_durable`).
+        //
+        // Nor while this node leaves: a close, a snapshot or a prune that
+        // commits here does not pass `View`'s wait at the gate first. The
+        // close then goes the way that waits there.
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        if self.open_for_new_mutation_at(now) {
+        if !self.leave_gate.is_shut() && self.open_for_new_mutation_at(now) {
             Some(AdmitGuard(self))
         } else {
             self.inflight.fetch_sub(1, Ordering::SeqCst);
             None
         }
+    }
+
+    /// The mutations running here: past the leave gate, or admitted.
+    pub fn running(&self) -> u64 {
+        self.leave_gate.running() + u64::from(self.inflight.load(Ordering::SeqCst))
     }
 
     /// Wait for every mutation admitted before the releasing flag went

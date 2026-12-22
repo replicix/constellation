@@ -542,6 +542,11 @@ impl View {
         {
             return Err(MutateFail::Errno(Code::ReadOnly));
         }
+        // While this node leaves, nothing new is answered: held here, not
+        // run, until the leave has failed or the node is gone.
+        let Some(_entered) = h.lease.leave_gate.enter() else {
+            return Err(MutateFail::Errno(Code::Io));
+        };
         // Plan 30 §M14 phase 2: the fencing token — the grants the calling
         // process holds (empty, after one relaxed load, when this node
         // holds no lock). Whoever executes the op checks it.
