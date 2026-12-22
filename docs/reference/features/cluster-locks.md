@@ -371,8 +371,9 @@ grace or a quarantine, a live write delegation, a takeover floor still to
 be armed or running, read grants or a read quarantine, what it granted under
 a continuation epoch's hold. A claim CAS writes an unmarked lease unless it inherits a
 predecessor's duty, and the duties it does not cover are real: a node that
-re-claims its *own* released lease waits out the grants it let go (their
-records are dropped, so no backup listed later is ever sent them), a
+re-claims its *own* released lease waits out the grants it let go (it knows
+them again only if nobody wrote the lease in between, and never those of its
+own stream), a
 restart's quarantine runs over the lease the node re-adopts, the reclaims a
 `Local` tenure admits are never mirrored to a backup added after them, and
 grants an epoch's close kept stand under the re-adopted lease's own mark. A
@@ -1862,6 +1863,14 @@ owner has replaced it.
   or not, and also when S3 is cut again before the re-claim lands (then
   the next epoch carries the lease again, see
   [continuation epochs](durability-and-failover.md#flexible-continuation-epochs)).
+- **A release with grants live** (a flush, a leave or a suspend) that the same
+  node takes back, as nobody else claims the lease: if its claim replaces
+  exactly the body it released, nobody held the lease in between, and the
+  grants it had made as the root are in its table again. A holder whose window
+  ended meanwhile is admitted late, as at any live owner. New grants wait all
+  the same until the old ones have run out. Any other body, or another taker:
+  the grants are gone, and a late renewal is refused. So are those of the
+  node's own stream, where it may have granted others in the meantime.
   Requests parked at the close are told to ask again. Renewals keep
   going to the holder. Fencing tokens go on too: a kept grant keeps its
   id, so an operation tagged with it before the close passes at the

@@ -1427,8 +1427,11 @@ Checked by the lock model (`late_reclaim` and the three naive variants
 each violating mutual exclusion), the simulator and the harness
 (`s3-cut-holder-failover-with-locks`). *Rejected*: reclaiming an unknown late
 grant inside a grace (the old owner may have outwaited it and granted
-another node the successor never heard of). Plan 43 C4 moves grants into
-the log and replaces the final mirror with it. See
+another node the successor never heard of). A node that releases its lease
+with grants live and claims that very body again also proves it, by the table it
+had at the release: nobody can have held the lease in between (`released_table`
+in the model; the naive variant that does not compare the body violates).
+Plan 43 C4 moves grants into the log and replaces the final mirror with it. See
 [Cluster locks](../reference/features/cluster-locks.md); PROGRESS, "a stale
 or unreachable owner is a wait" and "a lapsed lock holder parks instead of
 failing".

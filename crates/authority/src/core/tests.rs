@@ -34764,6 +34764,87 @@ mod locks {
         (h, claimed)
     }
 
+    /// Node 1 releases its lease with node 2's grant live: the grant, and the
+    /// body it released. The grant's window ends before anyone claims.
+    fn released_with_a_live_grant(h: &mut Harness, ino: Ino) -> (GrantId, Lease) {
+        let out = request(h, 2, 7, ino, X, true);
+        let (grant, ttl) = granted(&lock_replies(&out)[0].2);
+        let released = release_lands(h);
+        assert_eq!(h.meta.locks().grants_len(), 0, "served without a lease");
+        h.advance(ttl);
+        (grant, released)
+    }
+
+    /// The release CAS of the lease `h` holds goes out and lands: its body.
+    fn release_lands(h: &mut Harness) -> Lease {
+        let mut out = Vec::new();
+        h.core.issue_release(h.clk(), &h.meta, &mut out);
+        h.settle(&mut out);
+        let (_, released) = lease_swaps(&out)
+            .into_iter()
+            .find(|(_, l)| l.released)
+            .unwrap_or_else(|| panic!("no release CAS: {out:?}"));
+        h.core.release_landed(
+            h.clk(),
+            super::super::jobs::JobKind::Flush,
+            &h.meta,
+            &mut out,
+        );
+        released
+    }
+
+    /// Nobody can have held the lease between a node's release and its claim
+    /// of that very body: node 2, which found no owner to renew its grant,
+    /// keeps its lock. Nobody else is granted it any earlier than before.
+    #[test]
+    fn a_node_that_claims_the_lease_it_released_admits_a_late_renewal() {
+        let (mut h, ino) = holder_with_file();
+        let (grant, released) = released_with_a_live_grant(&mut h, ino);
+        claim_over(&mut h, &released, false);
+        h.core.lease.gate = None;
+        let out = request(&mut h, 3, 8, ino, X, true);
+        assert!(!granted_any(&out), "{out:?}");
+        let late = renew_from(&mut h, 2, 20, ino, grant, true);
+        assert!(matches!(late, LockRenewResult::Ok { .. }), "{late:?}");
+    }
+
+    /// Another body: somebody wrote the lease after the release, and may have
+    /// granted the lock to others.
+    #[test]
+    fn a_node_that_claims_another_body_than_it_released_admits_no_late_renewal() {
+        for (what, change) in [
+            (
+                "node 3's tenure",
+                (|l| (l.holder, l.epoch) = (3, l.epoch + 1)) as fn(&mut Lease),
+            ),
+            ("its own later one", |l| l.epoch += 1),
+            ("a renewal of it", |l| l.expires_unix_ms += 1),
+        ] {
+            let (mut h, ino) = holder_with_file();
+            let (grant, mut found) = released_with_a_live_grant(&mut h, ino);
+            change(&mut found);
+            claim_over(&mut h, &found, false);
+            h.core.lease.gate = None;
+            let late = renew_from(&mut h, 2, 20, ino, grant, true);
+            assert_eq!(late, LockRenewResult::Lost, "{what}");
+        }
+    }
+
+    /// The grants of its own stream are not the lease's: it can grant and end
+    /// others there while nobody holds the lease, so a copy from before the
+    /// release proves nothing.
+    #[test]
+    fn a_grant_of_the_own_stream_is_not_restored_with_the_lease() {
+        let (mut h, f, _) = sticky_delegate_answered();
+        let out = request(&mut h, 2, 7, f, X, false);
+        let (grant, _) = granted(&lock_replies(&out)[0].2);
+        h.hold(1, None);
+        let released = release_lands(&mut h);
+        h.advance(100);
+        claim_over(&mut h, &released, false);
+        assert!(h.meta.locks().get(grant).is_none());
+    }
+
     /// Plan 43 C7-F F-a0 L3a: a node that re-claims its own released lease
     /// writes it unmarked (the claim is no takeover, and the carried mark
     /// of a re-adopted lease excludes a released one), though it waits out

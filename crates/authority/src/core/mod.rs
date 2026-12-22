@@ -2287,6 +2287,9 @@ pub struct Stats {
     /// them (`Core::lock_unsettle_inherited_note`; a re-sent note counts
     /// again).
     pub lock_returned_unsettled: u64,
+    /// Grants known again after this node claimed the lease it had released
+    /// (`Core::lock_restore_released_table`).
+    pub lock_kept_over_release: u64,
     /// In-time renewals answered "ask again" because only copies from such a
     /// note stood against them (`Core::lock_renew_one`).
     pub lock_note_copy_waits: u64,

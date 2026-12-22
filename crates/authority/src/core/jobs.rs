@@ -5930,6 +5930,7 @@ impl Core {
             .filter(|p| !p.released)
             .map(|p| (p.holder, p.epoch, p.expires_unix_ms));
         let resumed = self.epoch_tenure_resumed(replaced, false, replica);
+        self.lock_restore_released_table(now, prev.as_ref(), replica);
         // Plan 30 §M14: a released (unexpired) lease's lock grants may
         // still be honoured: a grace before any new grant — when the
         // release says its tenure left any behind. Since plan 43 C7-F
@@ -7376,6 +7377,8 @@ impl Core {
         let epoch = self.lease.epoch().unwrap_or(0);
         if let Some((l, _)) = &self.lease.held {
             self.pr.released = Some((l.epoch, l.expires_unix_ms));
+            let body = l.released_granting(!self.lk.release_unmarked);
+            self.lock_keep_released_table(body, replica);
         }
         self.lease.released();
         self.drop_unexecuted_parks(now, replica, out);

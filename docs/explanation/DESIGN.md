@@ -2079,7 +2079,10 @@ of another node's `close()` out of band, with no lock between them
   the holder sends late renewals, and the owner admits one only where it
   can prove that nothing conflicting was granted since (a settled record in
   its table or in a bounded memory of outwaited ones, or, at a fast
-  successor, the old root's final mirror of its table; a delegate, only for
+  successor, the old root's final mirror of its table; at a node that claims
+  the very lease body it released, the table it had then
+  ([ADR-25](DECISIONS.md#adr-25-cluster-locks-are-leased-grants-from-the-owning-sequencer));
+  a delegate, only for
   what it granted since its own window last opened). Admitted, the
   parked I/O runs. Refused, or unanswered within the bound of every wait
   on an owner (`lock_owner_wait_max_ms`, 112.5 s at the defaults), the

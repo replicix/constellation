@@ -109,6 +109,7 @@ use constellation_meta::locks::{
 use constellation_meta::Rid;
 use constellation_meta::StrandedOp;
 use constellation_meta::{LogRecord, Position};
+use replicix_objcas::Lease;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A client-side lock request in progress.
@@ -433,6 +434,9 @@ pub(crate) struct LockState {
     /// (`issue_release`): read while that CAS is out or in doubt
     /// ([`Core::release_unmarked_in_flight`]).
     pub(crate) release_unmarked: bool,
+    /// The lease body this node released last, and the root's grants its table
+    /// had then ([`Core::lock_keep_released_table`]).
+    released_table: Option<(Lease, Vec<Grant>)>,
     /// A lease read to relearn the owner for renewals is in flight.
     relearning: bool,
     /// The last such read, while the renewals still find no owner.
@@ -9847,6 +9851,48 @@ impl Core {
     /// keeps the grant table (see `Core::epoch_close_release`).
     pub(crate) fn lock_keep_grants_at_close(&mut self) {
         self.lk.keep_grants = true;
+    }
+
+    /// The release of `released` landed: this node's next claim may continue the
+    /// tenure. The table goes as at any end of a tenure; what was in it is kept
+    /// aside. Not the grants of its own stream (ADR-55): it may grant and end
+    /// others there before that claim, and the copies would not know.
+    pub(crate) fn lock_keep_released_table(&mut self, released: Lease, replica: &dyn Replica) {
+        let mut grants = replica.locks().grants_snapshot();
+        grants.retain(|g| g.gen == 0);
+        self.lk.released_table = (!grants.is_empty()).then_some((released, grants));
+    }
+
+    /// This node's claim replaced `prev`. If that is the very body it released,
+    /// nobody held the lease in between and nothing was granted: the grants of
+    /// then are known again, and a holder that renews late keeps its lock. New
+    /// grants wait as long as without them (`lock_quarantine_dropped_tenure`).
+    /// (Nor was it held in a continuation epoch, which writes no body: one that
+    /// carries a lease its holder has released is held by nobody, see
+    /// `PromiseState::owes_move`.)
+    pub(crate) fn lock_restore_released_table(
+        &mut self,
+        now: Now,
+        prev: Option<&Lease>,
+        replica: &dyn Replica,
+    ) {
+        let Some((released, grants)) = self.lk.released_table.take() else {
+            return;
+        };
+        if prev != Some(&released) {
+            return;
+        }
+        tracing::info!(
+            node = self.cfg.node_id,
+            grants = grants.len(),
+            "claimed the lease this node released: its lock grants stand"
+        );
+        for g in grants {
+            if replica.locks().install_if_consistent(g, now.wait) {
+                self.stats.lock_kept_over_release += 1;
+            }
+        }
+        self.lk.mirror_dirty = true;
     }
 
     /// The lease is gone (deposed, released, an epoch closed): this
