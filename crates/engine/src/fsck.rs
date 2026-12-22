@@ -413,6 +413,7 @@ async fn check_metadata_tree_in(
         .with_context(|| format!("commit {} names no shard 0 root", head.seq))?;
     let meta = Arc::clone(meta);
     let blobs = reader.blobs.clone();
+    let handle = tokio::runtime::Handle::current();
     let found = tokio::task::spawn_blocking(move || -> Result<Vec<FsckIssue>> {
         let mut found = Vec::new();
         let walker = TreeReader::new(tree, head_root);
@@ -456,6 +457,21 @@ async fn check_metadata_tree_in(
                 repaired: false,
                 unrepairable: true,
             }),
+        }
+
+        // What the commit says of the log beside the namespace: a node loads
+        // none of a commit whose facts it cannot read.
+        if let Some(root) = head.root(crate::mtree_publish::LOG_FACTS) {
+            let read = crate::mtree_read::read_facts(walker.tree(), &root, head.applied, &handle);
+            if let Err(why) = read.unwrap_or_else(|e| Err(format!("{e:#}"))) {
+                found.push(FsckIssue {
+                    class: "log_facts".into(),
+                    key: Some(format!("commits/{:016x}", head.seq)),
+                    detail: format!("what the head says of the log cannot be read: {why}"),
+                    repaired: false,
+                    unrepairable: true,
+                });
+            }
         }
 
         match walker.check_dentry_forms() {
@@ -1098,6 +1114,28 @@ mod tests {
             .await
             .unwrap();
         assert!(issues.is_empty(), "{issues:#?}");
+
+        // The head names facts that no pack holds.
+        let chain = CommitChain::new(store.clone());
+        let seq = chain.discover_head(0).await.unwrap().unwrap();
+        let whole = chain.get(seq).await.unwrap().unwrap();
+        let key = constellation_store_s3::layout::commit(seq);
+        let mut bad = whole.clone();
+        let gone = constellation_mtree::NodeHash([9; 32]).to_hex();
+        let named = bad
+            .roots
+            .insert(crate::mtree_publish::LOG_FACTS.into(), gone);
+        assert!(named.is_some(), "setup: {whole:?}");
+        store.delete(&key).await.unwrap();
+        chain.create(&bad).await.unwrap();
+        check_metadata_tree(&logs, &meta, Some(state.path()), &mut issues)
+            .await
+            .unwrap();
+        let classes: Vec<&str> = issues.iter().map(|i| i.class.as_str()).collect();
+        assert_eq!(classes, ["log_facts"], "{issues:#?}");
+        store.delete(&key).await.unwrap();
+        chain.create(&whole).await.unwrap();
+        issues.clear();
 
         // Drift: the replica changes, and the change is drained from
         // the local journal (as shipping would do) without ever being

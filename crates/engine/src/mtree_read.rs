@@ -973,7 +973,7 @@ async fn readable_commit(
 ///
 /// # Errors
 /// The store could not be read (nothing is said of what it holds).
-fn read_facts(
+pub(crate) fn read_facts(
     tree: &Tree<Arc<NodeCache>>,
     root: &NodeHash,
     applied: u64,
