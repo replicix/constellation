@@ -18999,6 +18999,23 @@ fn backup_restarts(mut cfg: SimConfig) -> SimConfig {
     cfg
 }
 
+/// The variant `lost-chunk-late` (see [`config_variant`]).
+fn lost_chunk_late(cfg: SimConfig) -> SimConfig {
+    let mut faults = cfg.faults.clone();
+    faults.push(ScheduledFault {
+        at_ms: 1_500,
+        kind: FaultKind::LoseDirtyChunks { node: 1 },
+    });
+    SimConfig {
+        names: 1,
+        ops_per_client: 24,
+        chunk_writes: 0.6,
+        chunk_write_nodes: vec![1],
+        faults,
+        ..cfg
+    }
+}
+
 /// A variant of a configuration, named after a `+` in its label
 /// (`locks-delegated-production-ttl+nomove+solo`):
 /// - `nomove`: no rename crossing subtrees, so a delegation is not recalled
@@ -19187,21 +19204,16 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
         },
         // The same, later and with one name per directory: the chunk is lost
         // after the root's own sticky stream's write of it (WP3's `+exp`).
-        "lost-chunk-late" => SimConfig {
-            names: 1,
-            ops_per_client: 24,
-            chunk_writes: 0.6,
-            chunk_write_nodes: vec![1],
-            faults: {
-                let mut f = cfg.faults.clone();
-                f.push(ScheduledFault {
-                    at_ms: 1_500,
-                    kind: FaultKind::LoseDirtyChunks { node: 1 },
-                });
-                f
-            },
-            ..cfg
-        },
+        // Not for a base whose windows alone write (`ops_per_client` 0): its
+        // node 1 has nothing to lose this early, and with ops it is another
+        // configuration (TESTING.md).
+        "lost-chunk-late" => {
+            assert!(
+                cfg.ops_per_client > 0,
+                "lost-chunk-late loses no chunk of a base whose windows alone write"
+            );
+            lost_chunk_late(cfg)
+        }
         // Plan 46 M1.4 step 0: the durability oracle strict (`+durability`).
         "durability" => SimConfig {
             strict_durability: true,
@@ -28148,6 +28160,15 @@ fn far_root_writes_and_the_sticky_stubs_run_in_report_mode() {
             });
         }
     }
+}
+
+/// A holder restarted with a row the log lacks, while nobody held the lease
+/// and no operation came that needs the root: the lease stayed free for
+/// 540 s. Node 1 writes here beside the configuration's windows.
+#[test]
+fn a_restarted_holder_takes_the_free_lease_for_its_row() {
+    run_seed(404, lost_chunk_late(sticky_handover_busy_config()))
+        .unwrap_or_else(|e| panic!("sticky-handover-busy with a late lost chunk, seed 404: {e}"));
 }
 
 /// ADR-56: the handover configurations run strict on 24 seeds each, and

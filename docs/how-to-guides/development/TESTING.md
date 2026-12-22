@@ -2066,6 +2066,15 @@ and its neighbours, `a_peer_read_showing_the_lease_standing_does_not_lift_the_fe
 `a_shutdown_queued_before_the_wait_gives_up_at_once`, and the lock lane's
 `no_lock_grant_is_made_while_an_unresolved_release_waits_for_a_read`).
 
+The variant `+lost-chunk-late` is not for the bases whose windows alone write
+(`sticky-handover-*`, `ops_per_client` 0), and refuses them. Node 1, whose
+chunk it loses, writes nothing there before the loss (0 of 100 seeds lose a
+chunk). With the variant's 24 operations node 1 is no longer the one-off writer
+that the base declares, and `one_off_no_handover` fails for a handover that is
+right; given to another node, the chunk was still there to lose in 1 of 100
+seeds. The one find of those labels, a restarted holder that left the free
+lease alone, is the test `a_restarted_holder_takes_the_free_lease_for_its_row`.
+
 ADR-89's urged renewal changes latency only: a refused commit under a
 recalled grant with nothing pinning it asks for the renewal at once, where
 the lane and the tick would send it when the window nears its end (the
