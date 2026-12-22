@@ -1349,6 +1349,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "constellation-authority",
  "constellation-chaos",
  "constellation-control",
  "constellation-meta",
