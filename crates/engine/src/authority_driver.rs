@@ -1238,7 +1238,7 @@ pub(crate) fn wait_now_ms() -> i64 {
     constellation_platform::clock::protocol().wait().0
 }
 
-fn cas_failure(e: impl Into<StoreError>) -> CasFailure {
+pub(crate) fn cas_failure(e: impl Into<StoreError>) -> CasFailure {
     match e.into() {
         StoreError::CasConflict | StoreError::AlreadyExists => CasFailure::Conflict,
         other => CasFailure::Failed(other.to_string()),
@@ -3136,6 +3136,20 @@ impl Driver {
         };
         let (int_tx, int_rx) = mpsc::unbounded_channel();
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel();
+        let nudge_tx = int_tx.clone();
+        crate::ship_gate::install(
+            &deps.meta,
+            deps.cache.clone(),
+            deps.chunk_store.clone(),
+            Some(deps.upload.existence.clone()),
+            Box::new(move || {
+                // (A closed channel: the driver is gone, and its rounds.)
+                let _ = nudge_tx.send(Internal::Control {
+                    req: Control::Nudge,
+                    reply: ControlReply::None,
+                });
+            }),
+        );
         Self {
             core,
             deps,
@@ -4095,6 +4109,7 @@ impl Driver {
                 acked_through,
                 deps,
                 pending,
+                proven_under,
                 applied,
                 tag,
                 settle,
@@ -4128,25 +4143,26 @@ impl Driver {
                 // up refused or executed elsewhere leaves rows
                 // this node's S3 check acks (at once after the requester's
                 // report, also one that overtook this forward).
-                if !pending.is_empty() {
-                    if let MutateOp::SetManifest { ino, .. } = &op {
-                        if let Err(error) = self
-                            .deps
-                            .meta
-                            .enroll_remote_chunks(*ino, &pending, requester)
-                        {
-                            tracing::warn!(%error, ino, "could not await a forwarded manifest's chunks");
-                            let _ = reply.send((
-                                MutateOutcome::Errno(Code::Io),
-                                None,
-                                Position::ZERO,
-                                0,
-                                (OwnChunks::None, None),
-                                (false, false),
-                                None,
-                            ));
-                            return None;
-                        }
+                if let Some(round) = proven_under {
+                    self.deps.meta.take_vouch(op.manifests(), &pending, round);
+                }
+                for (ino, awaited) in crate::upload::awaited_chunks(&op, &pending) {
+                    if let Err(error) = self
+                        .deps
+                        .meta
+                        .enroll_remote_chunks(ino, &awaited, requester)
+                    {
+                        tracing::warn!(%error, ino, "could not await a forwarded manifest's chunks");
+                        let _ = reply.send((
+                            MutateOutcome::Errno(Code::Io),
+                            None,
+                            Position::ZERO,
+                            0,
+                            (OwnChunks::None, None),
+                            (false, false),
+                            None,
+                        ));
+                        return None;
                     }
                 }
                 let req = self.control_id();
@@ -4188,19 +4204,28 @@ impl Driver {
                 leaving_barriers,
                 released,
                 stamp,
-            } => Some(Internal::Event(Event::Peer {
-                from,
-                msg: PeerMsg::DelegateStream {
-                    req: OpId(req_id),
-                    gen,
-                    round,
-                    txs,
-                    leaving,
-                    leaving_barriers,
-                    released,
-                    stamp,
-                },
-            })),
+                proven_under,
+            } => {
+                if let Some(round) = proven_under {
+                    let records = txs.iter().flat_map(|tx| &tx.records);
+                    self.deps
+                        .meta
+                        .take_vouch(records.flat_map(|rec| rec.manifests()), &[], round);
+                }
+                Some(Internal::Event(Event::Peer {
+                    from,
+                    msg: PeerMsg::DelegateStream {
+                        req: OpId(req_id),
+                        gen,
+                        round,
+                        txs,
+                        leaving,
+                        leaving_barriers,
+                        released,
+                        stamp,
+                    },
+                }))
+            }
             SyncRequest::PeerDelegateStreamAck {
                 from,
                 req_id,
@@ -5985,6 +6010,7 @@ impl Driver {
                     req_id: req.0,
                     gen,
                     round,
+                    proven_under: crate::upload::vouch_for_stream(&self.deps.meta, &txs),
                     txs: postcard::to_allocvec(&txs).unwrap_or_default(),
                     leaving: postcard::to_allocvec(&leaving).unwrap_or_default(),
                     leaving_barriers: postcard::to_allocvec(&leaving_barriers).unwrap_or_default(),
@@ -6296,6 +6322,7 @@ impl Driver {
                         }
                     }
                 }
+                let proven_under = self.deps.meta.vouch(op.manifests(), &pending);
                 let pending: Vec<[u8; 32]> = pending.iter().map(|h| h.0).collect();
                 let tx = self.int_tx.clone();
                 let peers = self.deps.peers.clone();
@@ -6340,6 +6367,7 @@ impl Driver {
                         acked_through,
                         deps: deps_bytes,
                         pending,
+                        proven_under,
                         applied,
                         lock_tag,
                         settle,
@@ -7227,6 +7255,11 @@ impl Driver {
         let meta = self.deps.meta.clone();
         let heartbeats = constellation_store_s3::HeartbeatStore::new(self.deps.store_inner.clone());
         let uploader = self.uploader();
+        // Of the batch this very step took (`Meta::take_journal_grouped`).
+        let put_deadline = match &req {
+            S3Op::SegmentPut { .. } => meta.ship_gate().and_then(|g| g.take_put_deadline()),
+            _ => None,
+        };
         tokio::spawn(async move {
             let result = match req {
                 S3Op::LeaseGet => S3Result::LeaseGet(leases.get().await.map_err(s3_failure)),
@@ -7250,14 +7283,14 @@ impl Driver {
                     }
                     S3Result::LeasePut(leases.try_swap(&lease, &tag).await.map_err(cas_failure))
                 }
-                S3Op::SegmentPut { seq, payload } => {
-                    if let Some(delay) = crate::fault::ship_delay() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    S3Result::SegmentPut(log.put_segment(seq, &payload).await.map_err(cas_failure))
-                }
+                S3Op::SegmentPut { seq, payload } => S3Result::SegmentPut(
+                    crate::ship_gate::put_segment(&meta, &log, put_deadline, seq, &payload).await,
+                ),
                 S3Op::SegmentRun { from, width } => {
-                    S3Result::SegmentRun(log_run(&log, from, width).await)
+                    let asked = crate::s3_proof::asked_now();
+                    let run = log_run(&log, from, width).await;
+                    crate::ship_gate::note_run(&meta, asked, from, width, &run).await;
+                    S3Result::SegmentRun(run)
                 }
                 S3Op::SegmentGap { from } => {
                     S3Result::SegmentGap(log.first_segment_from(from).await.map_err(s3_failure))
@@ -7696,12 +7729,12 @@ fn inbox_manifests_pending(
         let Ok(op) = MutateOp::from_postcard(&op.op) else {
             continue;
         };
-        if let MutateOp::SetManifest { ino, .. } = &op {
-            // (No bounded wait: this runs on an async worker.)
-            if !crate::upload::try_forwarded_pending_chunks(meta, cache, &op)?.is_empty()
-                && !inos.contains(ino)
-            {
-                inos.push(*ino);
+        // (No bounded wait: this runs on an async worker.)
+        if !crate::upload::try_forwarded_pending_chunks(meta, cache, &op)?.is_empty() {
+            for write in op.manifests() {
+                if !inos.contains(&write.ino) {
+                    inos.push(write.ino);
+                }
             }
         }
     }
@@ -9008,14 +9041,18 @@ impl Standalone {
                     .await
                     .map_err(cas_failure),
             ),
-            S3Op::SegmentPut { seq, payload } => S3Result::SegmentPut(
-                self.log
-                    .put_segment(seq, &payload)
-                    .await
-                    .map_err(cas_failure),
-            ),
+            S3Op::SegmentPut { seq, payload } => {
+                let deadline = self.meta.ship_gate().and_then(|g| g.take_put_deadline());
+                S3Result::SegmentPut(
+                    crate::ship_gate::put_segment(&self.meta, &self.log, deadline, seq, &payload)
+                        .await,
+                )
+            }
             S3Op::SegmentRun { from, width } => {
-                S3Result::SegmentRun(log_run(&self.log, from, width).await)
+                let asked = crate::s3_proof::asked_now();
+                let run = log_run(&self.log, from, width).await;
+                crate::ship_gate::note_run(&self.meta, asked, from, width, &run).await;
+                S3Result::SegmentRun(run)
             }
             S3Op::SegmentGap { from } => {
                 S3Result::SegmentGap(self.log.first_segment_from(from).await.map_err(s3_failure))
