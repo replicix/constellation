@@ -7,8 +7,8 @@ use super::await_retry::{
     chmod, create_in, drop_held_decide_via_core, exec_as, holder_with_a_seed, rid_of,
 };
 use super::*;
-use constellation_meta::locks::{GrantId, LockTag, LockToken};
 use constellation_fs_core::Ino;
+use constellation_meta::locks::{GrantId, LockTag, LockToken};
 use constellation_meta::InboxAck;
 use constellation_meta::{armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests};
 
@@ -887,4 +887,186 @@ fn a_refusal_of_unknown_origin_holds_the_op() {
         h.core.own_completed_answer(now, rid, 1, &h.meta, &mut out)
     });
     assert_eq!(got, Some(MutateOutcome::held(0)));
+}
+
+/// The log says `rid` ran.
+fn completed_in_the_log(h: &Harness, rid: Rid) {
+    h.meta
+        .apply_records(&[LogRecord::Completed { rid }])
+        .unwrap();
+}
+
+fn queued(h: &Harness, rid: Rid) -> bool {
+    h.meta
+        .pending_replays()
+        .unwrap()
+        .iter()
+        .any(|q| q.rid == rid)
+}
+
+/// The gate's replay runs an entry whose rid has no outcome, and `execute`
+/// does not look again: an unreadable row leaves the entry queued. Fails
+/// before: the op ran a second time.
+#[test]
+fn the_gates_replay_does_not_run_an_op_over_an_unreadable_outcome() {
+    for ran in [true, false] {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let rid = rid_of(1, 1);
+        let op = h.create("f");
+        h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        if ran {
+            completed_in_the_log(&h, rid);
+        }
+        let now = h.clk();
+        with_fault("completed_outcome", || {
+            h.core
+                .replay_queue_locally(now, &h.meta, &mut Vec::new())
+                .unwrap()
+        });
+        assert!(!executed(&h, "f"));
+        assert!(queued(&h, rid));
+        assert_eq!(h.core.stats.unreadable_held, 1);
+        h.core
+            .replay_queue_locally(h.clk(), &h.meta, &mut Vec::new())
+            .unwrap();
+        assert_eq!(executed(&h, "f"), !ran, "readable: as before");
+        assert!(!queued(&h, rid));
+    }
+}
+
+/// A folded truncate that cannot be read holds the commit folded over it.
+/// Fails before: the gate went on without knowing whether the truncate took
+/// effect, and ran the commit.
+#[test]
+fn a_folded_truncate_with_an_unreadable_outcome_holds_its_commit() {
+    let mut h = Harness::new(1);
+    let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+    let truncate = MutateOp::Setattr {
+        ino: file.ino,
+        mode: None,
+        uid: None,
+        gid: None,
+        size: Some(0),
+        atime_ns: None,
+        mtime_ns: None,
+    };
+    let commit = MutateOp::SetManifest {
+        ino: file.ino,
+        base_manifest: None,
+        manifest: Vec::new(),
+        size: 0,
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    let (cut, write) = (rid_of(1, 1), rid_of(1, 2));
+    h.meta
+        .queue_replay(cut, &truncate, &Default::default())
+        .unwrap();
+    h.meta
+        .queue_replay(write, &commit, &Default::default())
+        .unwrap();
+    completed_in_the_log(&h, cut);
+    h.hold(1, None);
+    let now = h.clk();
+    with_fault("completed_outcome", || {
+        h.core
+            .replay_queue_locally(now, &h.meta, &mut Vec::new())
+            .unwrap()
+    });
+    assert!(queued(&h, cut) && queued(&h, write));
+    assert_eq!(h.meta.completed_outcome(write).unwrap(), None);
+}
+
+/// The drain sends nothing for an entry whose outcome it cannot read. Fails
+/// before: it submitted the op again.
+#[test]
+fn the_drain_waits_on_an_unreadable_outcome() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let rid = rid_of(1, 1);
+    let op = h.create("f");
+    h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+    completed_in_the_log(&h, rid);
+    let mut out = Vec::new();
+    let now = h.clk();
+    with_fault("completed_outcome", || {
+        h.core.on_drain_tick(now, &h.meta, &mut out)
+    });
+    assert!(queued(&h, rid), "{out:?}");
+    assert!(!executed(&h, "f"));
+    assert_eq!(h.core.stats.unreadable_held, 1);
+    h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+    assert!(!queued(&h, rid), "readable: forgotten, as before");
+    assert!(!executed(&h, "f"));
+}
+
+/// A dropped row's refused entry is neither settled nor copied while its rid's
+/// outcome cannot be read. Fails before: a settle went out for a completed rid.
+#[test]
+fn a_refused_entry_waits_on_an_unreadable_outcome() {
+    let (mut h, rid) = super::await_retry::deposed_after_a_drop();
+    completed_in_the_log(&h, rid);
+    let mut out = Vec::new();
+    let now = h.clk();
+    with_fault("completed_outcome", || {
+        h.core.on_drain_tick(now, &h.meta, &mut out)
+    });
+    assert!(
+        super::await_retry::settle_sent(&out, rid).is_none(),
+        "{out:?}"
+    );
+    assert!(!super::await_retry::copy_started(&out), "{out:?}");
+    assert!(queued(&h, rid));
+    assert_eq!(h.core.stats.unreadable_held, 1);
+    h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+    assert!(!queued(&h, rid), "readable: the write survived, as before");
+    assert!(!super::await_retry::copy_started(&out), "{out:?}");
+}
+
+/// An op accepted in an epoch the log moved past is not sent to the new holder
+/// while its outcome cannot be read. Fails before: it was.
+#[test]
+fn an_op_awaiting_the_log_is_not_rerouted_over_an_unreadable_outcome() {
+    let (mut requester, rid, _) = awaiting_log_forward("v");
+    crate::replica::Replica::apply_segment(&requester.meta, 1, 2, 0, &[], &[], &[]).unwrap();
+    requester.core.ship.max_epoch = 2;
+    requester.core.ship.next_seq = 2;
+    requester.core.lease.cached_holder = Some(3);
+    fail_reads_on_this_thread_for_tests("completed_outcome", 0, 1000);
+    let _ = activity(&mut requester);
+    fail_reads_on_this_thread_for_tests("completed_outcome", 0, 0);
+    assert_eq!(requester.core.stats.awaiting_log_rerouted, 0);
+    assert!(requester.core.clients.contains_key(&rid));
+    assert!(requester.core.stats.unreadable_held > 0);
+    let _ = activity(&mut requester);
+    assert_eq!(
+        requester.core.stats.awaiting_log_rerouted, 1,
+        "readable: as before"
+    );
+}
+
+/// No op is ended in doubt while its outcome cannot be read: its row may say
+/// it ran. Fails before: its caller got `EIO`. With the row readable and
+/// absent it ends in doubt, as before.
+#[test]
+fn an_op_with_an_unreadable_outcome_is_not_ended_in_doubt() {
+    let (mut requester, rid, _) = awaiting_log_forward("v");
+    let mut out = Vec::new();
+    let now = requester.clk();
+    with_fault("completed_outcome", || {
+        requester
+            .core
+            .finish_in_doubt(now, rid, &requester.meta, &mut out)
+    });
+    assert!(requester.core.clients.contains_key(&rid), "{out:?}");
+    assert_eq!(requester.core.stats.unreadable_held, 1);
+    assert!(
+        !timers(&out, TimerKind::ClientDeadline).is_empty(),
+        "asked again: {out:?}"
+    );
+    requester
+        .core
+        .finish_in_doubt(requester.clk(), rid, &requester.meta, &mut out);
+    assert!(!requester.core.clients.contains_key(&rid), "{out:?}");
 }

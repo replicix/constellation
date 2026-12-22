@@ -307,7 +307,12 @@ impl Core {
             // skipped: it falls through to the replay submission below and to
             // the stuck/lease fallback, which at a deposed node enqueues an
             // `Acquire` after `replay_lease_fallback_ms`.
-            if let Some(outcome) = completed_as_outcome(replica, head.rid, 0).filter(|_| {
+            // Unreadable: nothing is sent; the next tick reads it again.
+            let Ok(completed) = completed_as_outcome(replica, head.rid, 0) else {
+                self.stats.unreadable_held += 1;
+                return;
+            };
+            if let Some(outcome) = completed.filter(|_| {
                 self.completed_row_settled(head.rid, replica)
                     && self.root_row_hold(head.rid, false, replica).is_none()
             }) {
@@ -532,8 +537,12 @@ impl Core {
             .as_ref()
             .map(|r| r.reason.clone())
             .unwrap_or_default();
-        if let Some(outcome) = completed_as_outcome(replica, entry.rid, 0)
-            .filter(|_| self.completed_row_settled(entry.rid, replica))
+        // Unreadable: neither settled nor copied; the next tick reads it.
+        let Ok(completed) = completed_as_outcome(replica, entry.rid, 0) else {
+            self.stats.unreadable_held += 1;
+            return;
+        };
+        if let Some(outcome) = completed.filter(|_| self.completed_row_settled(entry.rid, replica))
         {
             if !self.copy_row_committed(entry.rid, replica) {
                 return;
@@ -682,7 +691,8 @@ impl Core {
         if snap.is_empty() {
             return false;
         }
-        if replica.recent_outcome(rid).is_some() || completed_as_outcome(replica, rid, 0).is_some()
+        if replica.recent_outcome(rid).is_some()
+            || matches!(completed_as_outcome(replica, rid, 0), Ok(Some(_)))
         {
             return false;
         }
@@ -699,7 +709,7 @@ impl Core {
                 && ahead.rid != rid
                 && ahead.refused.is_none()
                 && snap.keys_of(i, &lookup).overlaps(&keys)
-                && completed_as_outcome(replica, ahead.rid, 0).is_none()
+                && !matches!(completed_as_outcome(replica, ahead.rid, 0), Ok(Some(_)))
         })
     }
 
@@ -771,7 +781,10 @@ impl Core {
         entry: &StrandedOp,
         replica: &dyn Replica,
     ) -> bool {
+        // (Unreadable: the placeholder keeps its place.)
         let Some(outcome) = completed_as_outcome(replica, entry.rid, 0)
+            .ok()
+            .flatten()
             .filter(|_| self.completed_row_settled(entry.rid, replica))
         else {
             return false;
@@ -1517,6 +1530,13 @@ impl Core {
             // empty while A's manifest was, correctly, refused). It replays
             // as `as_folded`, by its own rid.
             if folded_into_later_manifest(queued, &queue) {
+                // Unreadable: the truncate waits for the drain, and with it
+                // the commit after it, which must know what became of it.
+                let Ok(completed) = completed_as_outcome(replica, queued.rid, 0) else {
+                    held.hold();
+                    self.stats.unreadable_held += 1;
+                    continue;
+                };
                 if let (
                     Some(MutateOutcome::Accepted { .. }),
                     Some(MutateOp::SetManifest {
@@ -1525,10 +1545,8 @@ impl Core {
                         manifest: cut,
                         ..
                     }),
-                ) = (
-                    completed_as_outcome(replica, queued.rid, 0),
-                    queued.conditional_truncate(),
-                ) {
+                ) = (completed, queued.conditional_truncate())
+                {
                     if replica.manifest(ino).as_ref() == Some(&pre) {
                         settled_uncut.insert(ino, (cut, pre));
                     }
@@ -1576,23 +1594,27 @@ impl Core {
         if queued.refused.is_some() || self.drop_retired_origin(queued, replica) {
             return Ok(());
         }
+        // Read once: the op is run below (`execute`, which does not look at
+        // this row) on "no outcome", so an unreadable row leaves it to the
+        // drain.
+        let Ok(completed) = completed_as_outcome(replica, queued.rid, 0) else {
+            held.hold();
+            self.stats.unreadable_held += 1;
+            return Ok(());
+        };
         // Late-landing S2a, at the gate too: an entry nobody acknowledged
         // (`unacked`) or another node's (`foreign`) is never executed, its
         // client may have heard `EIO`. It stays queued, holding the later
         // entries on its keys, for the drain to settle (an entry the log
         // already settled is forgotten below).
-        if (queued.foreign || self.replay.unacked.contains(&queued.rid))
-            && completed_as_outcome(replica, queued.rid, 0).is_none()
-        {
+        if (queued.foreign || self.replay.unacked.contains(&queued.rid)) && completed.is_none() {
             held.hold();
             self.stats.replays_held_for_stream += 1;
             return Ok(());
         }
         // ADR-91 (M6): an own tagged replay of an incarnation before file
         // tokens is left to the drain, which holds it for a token memory.
-        if self.replay_unmarked_held(queued, now)
-            && completed_as_outcome(replica, queued.rid, 0).is_none()
-        {
+        if self.replay_unmarked_held(queued, now) && completed.is_none() {
             held.hold();
             self.stats.replays_held_unmarked += 1;
             return Ok(());
@@ -1600,7 +1622,7 @@ impl Core {
         // Per-key order: behind an earlier entry left to the drain, the
         // drain runs this one too, after it (an entry the log already
         // settled is not executed again: it is forgotten below).
-        if held.overlaps() && completed_as_outcome(replica, queued.rid, 0).is_none() {
+        if held.overlaps() && completed.is_none() {
             held.hold();
             self.stats.replays_held_for_stream += 1;
             return Ok(());
@@ -1633,10 +1655,7 @@ impl Core {
             streams: queued.deps,
             ..Position::ZERO
         };
-        if !replica.reaches_streams(&deps)
-            && !replica.deps_lost(&deps)
-            && completed_as_outcome(replica, queued.rid, 0).is_none()
-        {
+        if !replica.reaches_streams(&deps) && !replica.deps_lost(&deps) && completed.is_none() {
             held.hold();
             self.stats.replays_held_for_stream += 1;
             return Ok(());
@@ -1649,7 +1668,7 @@ impl Core {
                 involved.iter().any(|d| d.node != self.cfg.node_id)
             }
         };
-        if foreign_owner && completed_as_outcome(replica, queued.rid, 0).is_none() {
+        if foreign_owner && completed.is_none() {
             held.hold();
             self.stats.replays_held_for_stream += 1;
             return Ok(());
@@ -1659,14 +1678,12 @@ impl Core {
         // committed (a settle's refusal by the remote rule) is not yet the
         // entry's end: a deposition strands the row and queues nothing for
         // it. Held until the row commits (each drain asks again).
-        if completed_as_outcome(replica, queued.rid, 0).is_some()
-            && self.root_row_hold(queued.rid, false, replica).is_some()
-        {
+        if completed.is_some() && self.root_row_hold(queued.rid, false, replica).is_some() {
             held.hold();
             self.stats.replays_held_for_root_row += 1;
             return Ok(());
         }
-        if let Some(outcome) = completed_as_outcome(replica, queued.rid, 0) {
+        if let Some(outcome) = completed {
             // (Forgotten also when the rid's row is a delegation row not
             // settled yet. Keeping the entry, with or without a hold of its
             // keys, replays an op the delegate's group had acknowledged as a
@@ -1825,7 +1842,8 @@ pub(super) fn held_behind_placeholders(
     }
     let mut behind = constellation_meta::TouchSet::default();
     for e in queue {
-        if completed_as_outcome(replica, e.rid, 0).is_some() {
+        // (Unreadable: held, as an unsettled entry is.)
+        if matches!(completed_as_outcome(replica, e.rid, 0), Ok(Some(_))) {
             continue;
         }
         if let Some(p) = &e.await_retry {
@@ -1849,7 +1867,7 @@ fn overlaps_queue_keys(
         return false;
     }
     behind.overlaps(&entry_keys(entry, replica))
-        && completed_as_outcome(replica, entry.rid, 0).is_none()
+        && !matches!(completed_as_outcome(replica, entry.rid, 0), Ok(Some(_)))
 }
 
 /// The inode `op` creates (its new name's): the op form names it, but its

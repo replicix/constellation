@@ -946,22 +946,11 @@ pub(crate) fn refused_as_outcome(code: Code) -> MutateOutcome {
 }
 
 /// What the local log already says about `rid`, as the outcome a
-/// forward would have produced (`inbox::local_outcome`).
+/// forward would have produced (`inbox::local_outcome`). `Err`: the row
+/// cannot be read, which is not "no outcome": a caller that would run the
+/// op, answer it otherwise or send it elsewhere on `Ok(None)` waits instead.
+/// (The store counts and logs the failure, and aborts if it lasts.)
 pub(crate) fn completed_as_outcome(
-    replica: &dyn Replica,
-    rid: Rid,
-    epoch: Epoch,
-) -> Option<MutateOutcome> {
-    // (An unreadable row answers nobody: the op waits, or asks its sequencer,
-    // which reads it again.)
-    try_completed_as_outcome(replica, rid, epoch).unwrap_or_else(|error| {
-        tracing::warn!(?rid, %error, "the rid's outcome could not be read: no answer from it");
-        None
-    })
-}
-
-/// [`completed_as_outcome`] for a caller that would act on "no outcome".
-fn try_completed_as_outcome(
     replica: &dyn Replica,
     rid: Rid,
     epoch: Epoch,
@@ -5587,7 +5576,7 @@ impl Core {
     ) -> Option<MutateOutcome> {
         // An unreadable outcome holds the op: neither run on a guess, nor a
         // settle's refusal answered as any other row by a second read.
-        let Ok(completed) = try_completed_as_outcome(replica, rid, epoch) else {
+        let Ok(completed) = completed_as_outcome(replica, rid, epoch) else {
             tracing::warn!(
                 node = self.cfg.node_id,
                 ?rid,
@@ -6509,7 +6498,8 @@ impl Core {
             if gated_journal.as_ref().is_some_and(|j| j.contains(&rid)) {
                 continue;
             }
-            let Some(outcome) = completed_as_outcome(replica, rid, epoch) else {
+            // (Unreadable: it goes on waiting, as with no row yet.)
+            let Ok(Some(outcome)) = completed_as_outcome(replica, rid, epoch) else {
                 continue;
             };
             // Not from this delegate's own uncommitted row (D6): the log's
@@ -6763,7 +6753,11 @@ impl Core {
             }
             // Not from this delegate's own uncommitted row (D6): the op
             // asks the new holder, as one the log does not carry.
-            if let Some(outcome) = completed_as_outcome(replica, rid, epoch).filter(|_| {
+            let Ok(completed) = completed_as_outcome(replica, rid, epoch) else {
+                self.stats.unreadable_held += 1;
+                continue;
+            };
+            if let Some(outcome) = completed.filter(|_| {
                 self.completed_row_settled(rid, replica) && !own_unshipped_root_row(replica, rid)
             }) {
                 // Read from the log, as `answer_awaiting_log` does.
@@ -9359,13 +9353,16 @@ impl Core {
             if !self.completed_row_settled(rid, replica) {
                 return None;
             }
-            return completed_as_outcome(replica, rid, self.ship.max_epoch);
+            // (Unreadable: no answer here; `finish_in_doubt` holds the op.)
+            return completed_as_outcome(replica, rid, self.ship.max_epoch)
+                .ok()
+                .flatten();
         }
         if self.lease.lost {
             return None;
         }
         let epoch = self.lease.epoch().unwrap_or(self.ship.max_epoch);
-        let outcome = completed_as_outcome(replica, rid, epoch)?;
+        let outcome = completed_as_outcome(replica, rid, epoch).ok()??;
         if !journal_carries_outcome(replica, rid) {
             return Some(outcome);
         }
@@ -9715,6 +9712,18 @@ impl Core {
         // as it is today.
         if self.hold_for_holder_commit(now, rid, None, replica, out) {
             return;
+        }
+        // An unreadable `completed` row is no doubt: the op may have run and
+        // its row say so. Asked again a window later; the store aborts if the
+        // row stays unreadable.
+        if self.clients.contains_key(&rid) {
+            if let Err(error) = replica.completed_outcome(rid) {
+                tracing::warn!(?rid, %error, "the rid's outcome could not be read: not ended in doubt");
+                self.stats.unreadable_held += 1;
+                let at = now.wait.plus(self.dl_t().settle_window);
+                self.extend_settle_deadline(rid, at, Some(now.wait), out);
+                return;
+            }
         }
         // ADR-87: an op that hears a node that is alive and has not decided
         // it is not ended in doubt either: its deadline moves to a window

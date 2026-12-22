@@ -5292,14 +5292,14 @@ impl Driver {
                     let state_dir = self.deps.state_dir.clone();
                     let holds = self.deps.holds.clone();
                     tokio::spawn(async move {
-                        // (Unreadable fails the rebuild: swapped without
-                        // them, open unlinked files would be lost.)
-                        let keep = || {
-                            holds
-                                .as_ref()
-                                .map_or_else(|| Ok(Default::default()), |h| h.open_orphans())
-                        };
-                        let ok = match rebuild_replica(&meta, &log, &state_dir, &keep).await {
+                        let ok = match rebuild_keeping_open_orphans(
+                            &meta,
+                            &log,
+                            &state_dir,
+                            holds.as_deref(),
+                        )
+                        .await
+                        {
                             Ok(()) => true,
                             Err(error) => {
                                 tracing::warn!(error = %format!("{error:#}"), "rebuilding the replica failed");
@@ -5446,18 +5446,9 @@ impl Driver {
                         let meta = self.deps.meta.clone();
                         let sync_tx = self.sync_tx.clone();
                         tokio::spawn(async move {
-                            // (Unreadable: no proposal on a base of 0; the
-                            // next outage step asks again.)
-                            let applied = meta.applied_seq().inspect_err(|error| {
-                                tracing::warn!(%error, "reading the applied seq failed: no epoch proposal");
-                            });
-                            let Ok(applied) = applied else {
+                            let Some(base) = epoch_proposal_base(&meta) else {
                                 return;
                             };
-                            let base = std::collections::BTreeMap::from([(
-                                PARTITION.to_string(),
-                                applied,
-                            )]);
                             match epochs.maybe_propose(base).await {
                                 Ok(true) => {
                                     let _ = sync_tx.send(SyncRequest::EpochChanged);
@@ -6283,35 +6274,18 @@ impl Driver {
                 // A manifest naming chunks still uploading here (a `back`
                 // close) says so; the recipient awaits them, and this
                 // node reports them once they are up (`Uploader::run`).
-                // Unreadable: not sent (a chunk left out counts as uploaded),
-                // and the core hears `Busy`. No bounded wait here: this is
-                // the driver's task.
-                let pending = match crate::upload::try_forwarded_pending_chunks(
-                    &self.deps.meta,
-                    &self.deps.cache,
-                    &op,
-                ) {
-                    Ok(pending) => pending,
-                    Err(error) => {
-                        tracing::warn!(%error, ?rid, "reading a forward's pending chunks failed");
-                        let _ = self.int_tx.send(Internal::Event(Event::Peer {
-                            from: to,
-                            msg: PeerMsg::MutateReply {
-                                req,
-                                outcome: MutateOutcome::Busy,
-                                base: None,
-                                position: Position::ZERO,
-                                gen: 0,
-                                own_chunks: OwnChunks::None,
-                                own_rows: None,
-                                committed: false,
-                                non_stealable: false,
-                                stamp: None,
-                            },
-                        }));
-                        return;
-                    }
-                };
+                // Unreadable: not sent, and the core hears `Busy`.
+                let pending =
+                    match forward_pending_or_busy(&self.deps.meta, &self.deps.cache, req, &op) {
+                        Ok(pending) => pending,
+                        Err(msg) => {
+                            let _ = self.int_tx.send(Internal::Event(Event::Peer {
+                                from: to,
+                                msg: *msg,
+                            }));
+                            return;
+                        }
+                    };
                 self.deps.upload.note_forwarded(&pending, to);
                 // A pass that acked one of them between the two lines
                 // above found no forward to report it to: owe it now.
@@ -7647,6 +7621,49 @@ fn still_pending(
         .collect()
 }
 
+/// The base of a continuation-epoch proposal. `None` while the applied seq
+/// cannot be read: no proposal on a base of 0, the next outage step asks
+/// again.
+fn epoch_proposal_base(meta: &Meta) -> Option<std::collections::BTreeMap<String, u64>> {
+    match meta.applied_seq() {
+        Ok(applied) => Some(std::collections::BTreeMap::from([(
+            PARTITION.to_string(),
+            applied,
+        )])),
+        Err(error) => {
+            tracing::warn!(%error, "reading the applied seq failed: no epoch proposal");
+            None
+        }
+    }
+}
+
+/// The chunks a forwarded `op` names that are still uploading here. `Err`:
+/// unreadable, so the op is not sent (a chunk left out counts as uploaded)
+/// and this is the answer to give the core instead. No bounded wait here:
+/// this is the driver's task.
+fn forward_pending_or_busy(
+    meta: &Meta,
+    cache: &DiskCache,
+    req: constellation_authority::OpId,
+    op: &MutateOp,
+) -> Result<Vec<replicix_chunkfmt::ChunkHash>, Box<PeerMsg>> {
+    crate::upload::try_forwarded_pending_chunks(meta, cache, op).map_err(|error| {
+        tracing::warn!(%error, "reading a forward's pending chunks failed");
+        Box::new(PeerMsg::MutateReply {
+            req,
+            outcome: MutateOutcome::Busy,
+            base: None,
+            position: Position::ZERO,
+            gen: 0,
+            own_chunks: OwnChunks::None,
+            own_rows: None,
+            committed: false,
+            non_stealable: false,
+            stamp: None,
+        })
+    })
+}
+
 /// The inodes of the `SetManifest` ops in `batch` whose chunks are still
 /// pending here.
 fn inbox_manifests_pending(
@@ -8572,6 +8589,19 @@ impl ChunkHandoff {
     }
 }
 
+/// [`rebuild_replica`] keeping the orphans `holds` says a view has open, for
+/// the daemon and the standalone driver alike. A list that cannot be read
+/// fails the rebuild: swapped without them, open unlinked files would be lost.
+async fn rebuild_keeping_open_orphans(
+    meta: &Meta,
+    log: &LogStore,
+    state_dir: &std::path::Path,
+    holds: Option<&crate::holds::Holds>,
+) -> Result<()> {
+    let keep = || holds.map_or_else(|| Ok(Default::default()), |h| h.open_orphans());
+    rebuild_replica(meta, log, state_dir, &keep).await
+}
+
 /// Rebuild the namespace from the shared log through a side replica
 /// bootstrapped from the head commit, and swap it in (`Action::
 /// RebuildReplica`): a deposition recovery with journal rows its strand
@@ -8912,13 +8942,14 @@ impl Standalone {
             // replica lives in a private temp dir.
             let dir = standalone_rebuild_dir(op);
             let _ = std::fs::create_dir_all(&dir);
-            let holds = self.holds.clone();
-            let keep = || {
-                holds
-                    .as_ref()
-                    .map_or_else(|| Ok(Default::default()), |h| h.open_orphans())
-            };
-            let ok = match rebuild_replica(&self.meta, &self.log, &dir, &keep).await {
+            let ok = match rebuild_keeping_open_orphans(
+                &self.meta,
+                &self.log,
+                &dir,
+                self.holds.as_deref(),
+            )
+            .await
+            {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "standalone rebuild failed");
@@ -9138,6 +9169,37 @@ mod tests {
             .is_empty());
         fail_reads_on_this_thread_for_tests("pending_uploads", 0, 1);
         assert!(super::inbox_manifests_pending(&meta, &cache, &batch).is_err());
+
+        // A forward of it is not sent; nothing pending is sent as before.
+        let req = constellation_authority::OpId(7);
+        assert_eq!(
+            super::forward_pending_or_busy(&meta, &cache, req, &op),
+            Ok(Vec::new())
+        );
+        fail_reads_on_this_thread_for_tests("pending_uploads", 0, 1);
+        let held = super::forward_pending_or_busy(&meta, &cache, req, &op).unwrap_err();
+        assert!(matches!(
+            *held,
+            constellation_authority::PeerMsg::MutateReply {
+                outcome: constellation_meta::MutateOutcome::Busy,
+                ..
+            }
+        ));
+    }
+
+    /// No continuation epoch is proposed on a base of 0 that only says the
+    /// applied seq cannot be read.
+    #[test]
+    fn an_unreadable_applied_seq_proposes_no_epoch() {
+        use constellation_meta::{
+            armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests,
+        };
+        let meta = constellation_meta::Meta::open_in_memory().unwrap();
+        let base = super::epoch_proposal_base(&meta).expect("nothing applied is an answer");
+        assert_eq!(base.values().copied().collect::<Vec<_>>(), [0]);
+        fail_reads_on_this_thread_for_tests("applied_seq", 0, 1);
+        assert!(super::epoch_proposal_base(&meta).is_none());
+        assert_eq!(armed_read_faults_for_tests("applied_seq"), 0);
     }
 
     use super::{

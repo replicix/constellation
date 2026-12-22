@@ -11785,7 +11785,7 @@ impl Core {
     /// `PendingRelease` as a release journaled at that moment would be. The
     /// cut stays due while the stream cannot take a row now (a drop pending,
     /// ADR-59 part B). Never streams: the caller does.
-    fn release_after_cut(
+    pub(super) fn release_after_cut(
         &mut self,
         now: Now,
         gen: u64,

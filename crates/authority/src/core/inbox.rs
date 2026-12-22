@@ -763,8 +763,11 @@ impl Core {
         // this node's own unshipped journal (`own_unshipped_root_row`: an
         // earlier tenure's drain of this node's own batch, which the archive
         // alone commits; the inbox's sequencer answers it by rid).
-        if let Some(outcome) =
-            super::client::completed_as_outcome(replica, rid, epoch).filter(|_| {
+        // (Unreadable: queued, and answered by the drain from the row.)
+        if let Some(outcome) = super::client::completed_as_outcome(replica, rid, epoch)
+            .ok()
+            .flatten()
+            .filter(|_| {
                 self.completed_row_settled(rid, replica)
                     && !super::client::own_unshipped_root_row(replica, rid)
             })

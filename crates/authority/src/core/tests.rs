@@ -77556,7 +77556,7 @@ mod await_retry {
     /// entry of the dropped seed has no outcome in the log: its `Refused`
     /// row was fenced and never shipped. `(h, rid)`: that node, a refused
     /// entry of `rid` queued, nothing journaled of `rid`, the lease at node 2.
-    fn deposed_after_a_drop() -> (Harness, Rid) {
+    pub(super) fn deposed_after_a_drop() -> (Harness, Rid) {
         let (mut h, broken) = holder_with_a_seed();
         drop_held(&h, broken);
         let seed = h
@@ -77583,7 +77583,7 @@ mod await_retry {
         (h, seed.rid)
     }
 
-    fn settle_sent(out: &[Action], rid: Rid) -> Option<(NodeId, OpId, MutateOp)> {
+    pub(super) fn settle_sent(out: &[Action], rid: Rid) -> Option<(NodeId, OpId, MutateOp)> {
         sends(out).into_iter().find_map(|(to, m)| match m {
             PeerMsg::MutateRequest {
                 req,
@@ -77596,7 +77596,7 @@ mod await_retry {
         })
     }
 
-    fn copy_started(out: &[Action]) -> bool {
+    pub(super) fn copy_started(out: &[Action]) -> bool {
         out.iter().any(|a| matches!(a, Action::ConflictCopy { .. }))
     }
 
@@ -106956,6 +106956,52 @@ mod root_own_sticky {
             last_write: WaitMs(0),
             acked_seqs: Vec::new(),
         });
+    }
+
+    /// A journal that cannot be read says nothing about the release row: the
+    /// claim waits for the read, and the cut stays due. Fails before: "no row",
+    /// and a second release row followed the first.
+    #[test]
+    fn an_unreadable_journal_does_not_repeat_a_release_row() {
+        let (mut h, dirs, gen, record) = restarted_root_with_own_stream();
+        claim(&mut h);
+        let releases = |h: &Harness| {
+            Replica::journal_txs_from(&h.meta, record + 1, usize::MAX)
+                .iter()
+                .flat_map(|t| t.records.iter())
+                .filter(|r| matches!(r, LogRecord::StreamReleased { gen: g, .. } if *g == gen))
+                .count()
+        };
+        assert_eq!(releases(&h), 1);
+
+        h.meta.fail_journal_emptiness_reads_for_tests(1);
+        let now = h.clk();
+        h.core.claim_releases(now, gen, true, &h.meta);
+        assert_eq!(releases(&h), 1, "the release row is journaled once");
+        assert_eq!(h.core.stats.claim_release_already, 1);
+
+        let cut = crate::core::delegate::PendingCut {
+            dirs: dirs.iter().take(1).copied().collect(),
+            whole: true,
+            cut_row: 2,
+            note: Default::default(),
+            left_at: now.wait,
+            to: 1,
+            due: true,
+        };
+        h.core.dl.mine.get_mut(&gen).unwrap().cuts.push(cut);
+        let left = h.core.stats.deleg_cut_left_to_claim;
+        h.meta.fail_journal_emptiness_reads_for_tests(1);
+        h.core
+            .release_after_cut(now, gen, 2, &h.meta, &mut Vec::new());
+        assert_eq!(h.core.dl.mine[&gen].cuts.len(), 1, "the cut stays due");
+        assert_eq!(h.core.stats.unreadable_held, 1);
+        assert_eq!(releases(&h), 1);
+        h.core
+            .release_after_cut(now, gen, 2, &h.meta, &mut Vec::new());
+        assert!(h.core.dl.mine[&gen].cuts.is_empty(), "readable: dropped");
+        assert_eq!(h.core.stats.deleg_cut_left_to_claim, left + 1);
+        assert_eq!(releases(&h), 1);
     }
 
     /// Plan 46 M1.3 step 12 (review M1): a claimed stream whose end waits is
