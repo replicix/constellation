@@ -3409,12 +3409,45 @@ fn hold_member_streamed(
         })
 }
 
+/// A delegate's row the root appended, committed by the root's group: the
+/// root's journal holds it, and so does every backup the root listed when it
+/// appended it (at least one; a backup listed later does not count).
+fn root_listed_hold(
+    o: &Oracles,
+    (rid, want): (Rid, Option<Code>),
+    (g, i): (u64, u64),
+    lease: Option<&Lease>,
+    holder_txs: &[BackupTx],
+) -> Result<String, String> {
+    let Some(ht) = holder_txs
+        .iter()
+        .find(|x| x.origin == (g, i) && carries_as(&x.records, rid, want))
+    else {
+        return Err(format!("the root journal lacks ({g},{i})"));
+    };
+    let Some((e, at_append, _)) = o.appended.lock().unwrap().get(&(g, i)).cloned() else {
+        return Err(format!("no append of ({g},{i}) was recorded"));
+    };
+    if at_append.is_empty() {
+        return Err(format!(
+            "the root of epoch {e} listed no backup at the append"
+        ));
+    }
+    backups_hold(o, e, &at_append, ht, lease.map(|l| (l.holder, holder_txs)))?;
+    Ok(format!(
+        "the root journal and every backup {at_append:?} it listed at the append of epoch {e} hold ({g},{i})"
+    ))
+}
+
 /// DelegateNodeGroup: the delegate holds `(g, i)`; each recorded backup's delegate
-/// tail holds it, or, with none recorded, the root's journal does and the
+/// tail holds it (or, for a row the root appended, the root and every backup
+/// it listed then hold it), or, with none recorded, the root's journal does and the
 /// root's own configuration committed that copy: every backup the lease
 /// object lists holds it (plan 46 §11, "M1.0 answers": a lone root's
 /// journal is no second copy; with no backup the root commits by the
 /// archive, judged before this).
+/// No longer seen: a delegate's answer whose row a recorded delegate backup
+/// lacks, when the root and every backup it listed at the append hold it.
 #[allow(clippy::too_many_arguments)]
 fn deleg_group(
     o: &Oracles,
@@ -3457,9 +3490,11 @@ fn deleg_group(
                 })
                 .unwrap_or(false);
             if !held {
-                return Err(format!(
+                let own = format!(
                     "recorded backup {b}'s delegate tail of generation {g} lacks index {i}"
-                ));
+                );
+                return root_listed_hold(o, (rid, want), (g, i), lease, holder_txs)
+                    .map_err(|why| format!("{own}; by the root's group: {why}"));
             }
         }
         return Ok(format!("every recorded backup {backups:?} holds ({g},{i})"));
@@ -7144,6 +7179,47 @@ mod tests {
         w.metas[&3].backup_append(1, &txs).unwrap();
         let j = w.judge(2, &st, r);
         assert_eq!(j.class, Some(Judged::Group), "{}", j.detail);
+    }
+
+    /// A delegate's row (I1) that its own recorded backup (3) lacks counts by
+    /// the root's group only with every backup the root listed at the append:
+    /// not any of them, not one listed later, not one that lost its tail.
+    #[test]
+    fn i1_deleg_row_by_the_roots_group_needs_every_backup_listed_at_the_append() {
+        let w = world();
+        let r = rid(3, 1);
+        let txs = root_appended_row(&w);
+        w.lease(1, 1, &[2, 3]);
+        let st = AnswererState {
+            holds_gens: vec![1],
+            deleg_groups: vec![(1, vec![3])],
+            ..Default::default()
+        };
+        let appended = |backups: Vec<NodeId>| {
+            w.o.appended
+                .lock()
+                .unwrap()
+                .insert((1, 1), (1, backups, false));
+        };
+        let not = |why: &str| {
+            let j = w.judge(2, &st, r);
+            assert_eq!(j.class, None, "{}", j.detail);
+            assert!(j.detail.contains(why), "{}", j.detail);
+        };
+        appended(vec![2, 3]);
+        w.metas[&2].backup_append(1, &txs).unwrap();
+        not("listed backup 3's tail");
+        w.metas[&3].backup_append(1, &txs).unwrap();
+        let j = w.judge(2, &st, r);
+        assert_eq!(j.class, Some(Judged::Group), "{}", j.detail);
+        // Backup 3 lost its tail.
+        w.metas[&3].backup_trim(1, u64::MAX, &[]).unwrap();
+        not("listed backup 3's tail");
+        // None listed at the append; 2 and 3 are listed only later.
+        w.metas[&3].backup_append(1, &txs).unwrap();
+        w.o.epoch_backups.lock().unwrap().insert(1, vec![2, 3]);
+        appended(Vec::new());
+        not("listed no backup at the append");
     }
 
     /// Node 2's delegate row `(1, 1)` of rid `(3, 1)`, appended to node 1's
