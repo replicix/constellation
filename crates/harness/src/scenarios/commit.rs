@@ -609,9 +609,20 @@ fn topology_wan(n: usize) -> Result<Rows> {
         // write-eligible peer, so a is no singleton either (ADR-50): its own
         // ops and b's forwards wait for the archive, one ship each (a nudged
         // round: one S3 PUT, not the sync interval).
+        let mut chosen = None;
         eventually("a has no backup", Duration::from_secs(60), || {
-            assert_no_backup(a, "before the phases")
+            chosen = Some(no_backup(a, "before the phases")?);
+            Ok(())
         })?;
+        let chosen = chosen.context("5-wan: no count of backup choices read")?;
+        let unchanged = |when: &str| -> Result<()> {
+            let now = no_backup(a, when)?;
+            ensure!(
+                now == chosen,
+                "5-wan: a chose a backup {when}: {chosen} chosen before the phases, then {now}"
+            );
+            Ok(())
+        };
         let lease = lease_of(a)?;
         ensure!(
             lease["held"] == true,
@@ -624,10 +635,11 @@ fn topology_wan(n: usize) -> Result<Rows> {
         })?;
         // Checked after every phase, not only before them: a backup chosen
         // while the ops ran would make the numbers that of another topology.
+        // One chosen and dropped inside a phase shows in the count.
         measure_ops(&mut rows, "root", &a.mnt.join("t5/own"), n)?;
-        assert_no_backup(a, "after the root's ops")?;
+        unchanged("after the root's ops")?;
         measure_ops(&mut rows, "forward", &b.mnt.join("t5/fwd"), n)?;
-        assert_no_backup(a, "after the forwarded ops")?;
+        unchanged("after the forwarded ops")?;
         measure_flock(
             &mut rows,
             "forward",
@@ -635,22 +647,28 @@ fn topology_wan(n: usize) -> Result<Rows> {
             &b.mnt.join("t5/lk"),
             n,
         )?;
-        assert_no_backup(a, "after the flocks")?;
+        unchanged("after the flocks")?;
         Ok(rows)
     })();
     unmount_all(&mut clients);
     result
 }
 
-/// Topology 5's claim: the root answers under policy `local` with no backup.
-fn assert_no_backup(c: &Client, when: &str) -> Result<()> {
+/// Topology 5's claim: the root answers under policy `local` with no
+/// backup, and not as a lone sequencer. Returns how many backups it has
+/// chosen since the mount.
+fn no_backup(c: &Client, when: &str) -> Result<u64> {
     let a = ack_of(c)?;
     ensure!(
-        a["policy"] == "local" && a["backups"].as_array().is_some_and(|v| v.is_empty()),
-        "5-wan: {} has a backup {when}: {a}",
+        a["policy"] == "local"
+            && a["backups"].as_array().is_some_and(|v| v.is_empty())
+            && a["lone"] == false,
+        "5-wan: {} has a backup or no peer {when}: {a}",
         c.name
     );
-    Ok(())
+    a["backups_added"]
+        .as_u64()
+        .with_context(|| format!("5-wan: no backups_added {when}: {a}"))
 }
 
 /// Whether `c` holds a live grant on `path` (its table lists it and its own
