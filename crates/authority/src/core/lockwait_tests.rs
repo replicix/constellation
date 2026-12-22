@@ -137,39 +137,7 @@ fn a_lock_request_behind_a_lapsing_grant_takes_over_from_a_dead_root() {
             h.core.lease.cached_holder = Some(2);
             assert!(h.core.reaches(now, 2));
         }
-        h.meta.locks().set_lapse_park_ms(60_000);
-        let held = HeldGrant {
-            id: GrantId { node: 1, seq: 5 },
-            mode: LockMode::Exclusive,
-            until: now.honour.plus(1),
-            renew_at: now.honour,
-            owner: 1,
-            recalled: false,
-            position: Default::default(),
-            renewing: None,
-            releasing: false,
-            first_use: false,
-            idle_since: None,
-            installed: now.honour,
-            lapsing: None,
-            written: false,
-            route: None,
-            turns: 0,
-            laundered: None,
-            relaunders: 0,
-        };
-        h.meta.locks().install_held(dir, held);
-        let local = LocalLock {
-            owner: 9,
-            pid: 1,
-            pid_start: 0,
-            write: true,
-            start: 0,
-            end: u64::MAX,
-        };
-        h.meta.locks().local_set(dir, local, now);
-        h.advance(10);
-        assert!(h.meta.locks().lapse_pending(dir, h.clk()));
+        lapsing_grant(&mut h, dir);
         let end = h.now.0 + TTL_MS as i64;
         let out = lock(&mut h, 904, dir);
         let (reads, acquired) = wait_out(&mut h, out, 40_000, |_| root_lease(end));
@@ -183,7 +151,8 @@ fn a_lock_request_behind_a_lapsing_grant_takes_over_from_a_dead_root() {
 }
 
 /// With S3 away a read tells nothing: it is not repeated in the step that
-/// failed, nor sooner than an operation behind an unreachable holder retries.
+/// failed, nor sooner than an operation behind an unreachable holder retries,
+/// and ever later while S3 stays away.
 #[test]
 fn a_failed_lease_read_of_a_waiting_lock_request_is_paced() {
     let (mut h, dir) = delegate_of_a_dead_root();
@@ -214,8 +183,8 @@ fn a_failed_lease_read_of_a_waiting_lock_request_is_paced() {
         h.advance(500);
         out = h.step(Event::Timer { id: retries[0] });
     }
-    // One at the start, then every 2 s from 10 s to 20 s.
-    assert!((5..=7).contains(&reads), "{reads} reads in 20 s");
+    // At the start, at 10 s, and once more after twice the 2 s.
+    assert_eq!(reads, 3, "reads in 20 s");
 }
 
 /// The root the stream was handed back to is dead and another node has taken
@@ -489,5 +458,295 @@ fn a_non_stealable_generation_is_not_recalled_for_a_lock() {
         h.core
             .deleg_recall_for_lock(h.clk(), dir, &h.meta, &mut out);
         assert_eq!(recalls(&out), 0, "{kind:?}: {out:?}");
+    }
+}
+
+/// What lease reads a node made while time went by, and what for.
+#[derive(Debug, Default)]
+struct Reads {
+    /// For its lock requests, by the time from the start.
+    requests: Vec<u64>,
+    /// For its grants' renewals.
+    renewals: Vec<u64>,
+    /// Acquisitions asked for: when each one's first read went out.
+    claims: Vec<u64>,
+    /// Events the node handled.
+    steps: u32,
+}
+
+/// The node alone for `ms`: every timer it sets fires, a lease read is
+/// answered after `rtt_ms` with `lease(t)`, and an acquisition's own fails, so
+/// that none succeeds.
+fn alone(
+    h: &mut Harness,
+    out: Vec<Action>,
+    ms: u64,
+    rtt_ms: u64,
+    lease: impl Fn(u64) -> Option<Lease>,
+) -> Reads {
+    enum Due {
+        Timer(TimerId),
+        Get(OpId, crate::core::S3For),
+    }
+    let mut reads = Reads::default();
+    let mut due: Vec<(u64, Due)> = Vec::new();
+    let mut t = 0;
+    let mut out = out;
+    for _ in 0..200_000 {
+        for a in &out {
+            match a {
+                Action::SetTimer { id, after_ms, .. } => {
+                    due.retain(|(_, d)| !matches!(d, Due::Timer(i) if i == id));
+                    due.push((t + after_ms, Due::Timer(*id)));
+                }
+                Action::CancelTimer { id } => {
+                    due.retain(|(_, d)| !matches!(d, Due::Timer(i) if i == id));
+                }
+                Action::S3 {
+                    op,
+                    req: S3Op::LeaseGet,
+                } => {
+                    let purpose = h.core.s3[op];
+                    match purpose {
+                        crate::core::S3For::LockHolder(_) => reads.requests.push(t),
+                        crate::core::S3For::LockRenewHolder => reads.renewals.push(t),
+                        crate::core::S3For::Job => reads.claims.push(t),
+                        _ => {}
+                    }
+                    due.push((t + rtt_ms, Due::Get(*op, purpose)));
+                }
+                _ => {}
+            }
+        }
+        reads.steps += 1;
+        let Some(next) = (0..due.len()).min_by_key(|i| due[*i].0) else {
+            return reads;
+        };
+        let (at, d) = due.remove(next);
+        if at > ms {
+            return reads;
+        }
+        h.advance(at - t);
+        t = at;
+        out = h.step(match d {
+            Due::Timer(id) => Event::Timer { id },
+            Due::Get(op, crate::core::S3For::Job) => Event::S3 {
+                op,
+                result: S3Result::LeaseGet(Err(crate::event::S3Failure("away".into()))),
+            },
+            Due::Get(op, _) => Event::S3 {
+                op,
+                result: S3Result::LeaseGet(Ok(lease(t).map(|l| (l, tag())))),
+            },
+        });
+    }
+    panic!("no end at {t} ms: {reads:?}");
+}
+
+/// A lease that has run out and that this node still does not get (a takeover
+/// a rule holds back, an acquisition that fails): each look that changed
+/// nothing doubles the wait for the next, up to one per ttl.
+#[test]
+fn a_look_that_leads_to_no_lease_is_repeated_ever_later() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    let end = h.now.0 + TTL_MS as i64;
+    let out = lock(&mut h, 960, dir);
+    let r = alone(&mut h, out, 100_000, 10, |_| Some(root_lease(end)));
+    let late = r.requests.iter().filter(|t| **t >= 50_000).count();
+    assert!((4..=6).contains(&late), "{late} looks in 5 ttl: {r:?}");
+    assert!(r.requests.len() <= 16, "{} looks: {r:?}", r.requests.len());
+    assert!(!r.claims.is_empty());
+}
+
+/// A lease renewed or taken since is a new matter: once it has run out too, it
+/// is looked at again as soon and as often as the first.
+#[test]
+fn a_lease_that_changed_is_looked_at_soon_again() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    let end = h.now.0 + TTL_MS as i64;
+    let out = lock(&mut h, 964, dir);
+    let r = alone(&mut h, out, 100_000, 10, |t| {
+        let mut l = root_lease(end);
+        if t >= 50_000 {
+            l.epoch = 2;
+            l.expires_unix_ms += 60_000;
+        }
+        Some(l)
+    });
+    let seen = r.requests.iter().find(|t| **t >= 50_000).expect("looks");
+    let due = seen + TTL_MS;
+    let soon = r
+        .requests
+        .iter()
+        .filter(|t| (due..due + 5_000).contains(*t))
+        .count();
+    assert!(soon >= 3, "{soon} looks from {due}: {r:?}");
+
+    // Let go by its holder, it is free at once: no ttl to wait for.
+    let (mut h, dir) = delegate_of_a_dead_root();
+    let end = h.now.0 + TTL_MS as i64;
+    let out = lock(&mut h, 966, dir);
+    let r = alone(&mut h, out, 100_000, 10, |t| {
+        let mut l = root_lease(end);
+        l.released = t >= 50_000;
+        Some(l)
+    });
+    let seen = *r.requests.iter().find(|t| **t >= 50_000).expect("looks");
+    let soon = r
+        .requests
+        .iter()
+        .filter(|t| (seen..seen + 7_000).contains(*t))
+        .count();
+    assert!(soon >= 3, "{soon} looks from {seen}: {r:?}");
+}
+
+/// Reads before the lease can have run out say nothing of a takeover that
+/// fails: however many requests came meanwhile, the first look after the ttl
+/// comes as soon.
+#[test]
+fn looks_before_the_ttl_is_over_do_not_put_the_next_one_off() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    let end = h.now.0 + TTL_MS as i64;
+    for i in 0..5 {
+        let out = lock(&mut h, 970 + i, dir);
+        let (reads, _) = wait_out(&mut h, out, 0, |_| root_lease(end));
+        assert_eq!(reads, vec![0], "request {i}");
+        h.advance(1_500);
+    }
+    let out = lock(&mut h, 975, dir);
+    let (reads, acquired) = wait_out(&mut h, out, 40_000, |_| root_lease(end));
+    assert_eq!(acquired, Some(TTL_MS - 7_500), "lease reads at {reads:?}");
+}
+
+/// A node that may take over no lease does not look at one for that; one that
+/// only prefers to forward may (`mode.rs`: a lease nobody holds), and does.
+#[test]
+fn only_a_node_that_may_claim_looks_at_the_lease() {
+    for (who, looks) in [
+        ("forward-only", true),
+        ("suspended", false),
+        ("single writer", false),
+        ("retired", false),
+    ] {
+        let (mut h, dir) = delegate_of_a_dead_root();
+        match who {
+            "forward-only" => h.core.mode.forward_only = true,
+            "suspended" => h.core.mode.suspended = true,
+            "single writer" => h.core.cfg.single_writer = true,
+            _ => {}
+        }
+        let end = h.now.0 + TTL_MS as i64;
+        let out = lock(&mut h, 961, dir);
+        let r = alone(&mut h, out, 40_000, 10, |_| {
+            let mut l = root_lease(end);
+            if who == "retired" {
+                l.retired = vec![3];
+            }
+            Some(l)
+        });
+        assert_eq!(r.requests.len() > 1, looks, "{who}: {r:?}");
+        assert_eq!(!r.claims.is_empty(), looks, "{who}: {r:?}");
+    }
+}
+
+/// A delegate cut off from its root, its window over and its subtree not taken
+/// back: its client's request has no owner to ask, and the lease, read once,
+/// tells nothing new until its ttl has passed. Read again at every answer
+/// before, about once per round trip.
+#[test]
+fn a_request_at_a_delegate_whose_window_is_over_does_not_read_in_a_loop() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    h.core.dl.handed_back.clear();
+    h.core.dl.mine.get_mut(&GEN).expect("installed").stopped = false;
+    let start = h.now.0;
+    let out = lock(&mut h, 962, dir);
+    let r = alone(&mut h, out, 40_000, 10, |t| {
+        Some(root_lease(start + t as i64 + TTL_MS as i64))
+    });
+    assert!(
+        (1..=8).contains(&r.requests.len()),
+        "{} reads in 40 s, first {:?}",
+        r.requests.len(),
+        &r.requests[..r.requests.len().min(5)]
+    );
+    assert!(r.claims.is_empty(), "claimed a live root's lease: {r:?}");
+
+    // The root is dead: found out as soon as the ttl is over.
+    let (mut h, dir) = delegate_of_a_dead_root();
+    h.core.dl.handed_back.clear();
+    h.core.dl.mine.get_mut(&GEN).expect("installed").stopped = false;
+    let end = h.now.0 + TTL_MS as i64;
+    let out = lock(&mut h, 965, dir);
+    let r = alone(&mut h, out, 40_000, 10, |_| Some(root_lease(end)));
+    let first = *r.claims.first().expect("nobody took over");
+    assert!((TTL_MS..TTL_MS + 1_000).contains(&first), "{r:?}");
+}
+
+/// A grant of this node's on `ino` that has just run out under a program's
+/// lock, its I/O parked for a late renewal.
+fn lapsing_grant(h: &mut Harness, ino: Ino) {
+    h.meta.locks().set_lapse_park_ms(60_000);
+    grant_to_renew(h, ino, 1);
+    h.advance(10);
+    assert!(h.meta.locks().lapse_pending(ino, h.clk()));
+}
+
+/// A grant of this node's on `ino` under a program's lock, due to be renewed
+/// and good for another `left_ms`.
+fn grant_to_renew(h: &mut Harness, ino: Ino, left_ms: u64) {
+    let now = h.clk();
+    let held = HeldGrant {
+        id: GrantId { node: 1, seq: 5 },
+        mode: LockMode::Exclusive,
+        until: now.honour.plus(left_ms),
+        renew_at: now.honour,
+        owner: 1,
+        recalled: false,
+        position: Default::default(),
+        renewing: None,
+        releasing: false,
+        first_use: false,
+        idle_since: None,
+        installed: now.honour,
+        lapsing: None,
+        written: false,
+        route: None,
+        turns: 0,
+        laundered: None,
+        relaunders: 0,
+    };
+    h.meta.locks().install_held(ino, held);
+    let local = LocalLock {
+        owner: 9,
+        pid: 1,
+        pid_start: 0,
+        write: true,
+        start: 0,
+        end: u64::MAX,
+    };
+    h.meta.locks().local_set(ino, local, now);
+}
+
+/// A request behind a lapsing grant looks at the lease also when this node
+/// names no root, and when the root it can reach has let the lease go.
+#[test]
+fn a_lock_request_behind_a_lapsing_grant_takes_a_lease_that_is_free() {
+    for released in [false, true] {
+        let (mut h, dir) = delegate_of_a_dead_root();
+        let mut free = root_lease(h.now.0 + TTL_MS as i64);
+        free.released = true;
+        h.core.lease.cached_holder = released.then_some(2);
+        if released {
+            free.holder = 2;
+            let now = h.clk();
+            h.core.lease.observe(now, Some(&(free.clone(), tag())));
+            assert!(h.core.lease.claimable_observed(now, &h.core.cfg));
+        }
+        lapsing_grant(&mut h, dir);
+        let out = lock(&mut h, 963, dir);
+        // (No root named: there is no lease at all.)
+        let r = alone(&mut h, out, 5_000, 10, |_| released.then(|| free.clone()));
+        assert!(!r.claims.is_empty(), "released {released}: {r:?}");
+        assert!(r.requests.len() <= 5, "released {released}: {r:?}");
     }
 }
