@@ -914,7 +914,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "mtree-gc-plateau",
-        desc: "plan 28 S7b: rewrite rounds with a metadata commit and a GC round each; the metadata pack footprint must plateau, and a fresh node still bootstraps",
+        desc: "plan 28 S7b: rewrite rounds with a metadata commit and a GC round each; with pack deletion switched off every pack stays and the dead ones are reported as waiting, and a fresh node still bootstraps",
         requires: &[],
         caps: &[],
         run: mtree_gc_plateau,
@@ -3133,6 +3133,40 @@ fn raw_exists(endpoint: &str, key: &str) -> bool {
     crate::s3auth::head(&raw_key(endpoint, key)).call().is_ok()
 }
 
+/// The JSON report `gc run` printed. A failed run is an error.
+pub(crate) fn gc_report(output: &std::process::Output) -> Result<serde_json::Value> {
+    anyhow::ensure!(
+        output.status.success(),
+        "gc run failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "parsing the gc report {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+/// The chunk keys a GC report marked unreferenced and old enough.
+pub(crate) fn chunk_candidates(report: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    report["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|mark| mark["rule"] == "orphan-horizon")
+        .filter_map(|mark| mark["key"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Whether `full_key` (with the file system's prefix) is one of them.
+fn waits(report: &serde_json::Value, full_key: &str) -> bool {
+    chunk_candidates(report)
+        .iter()
+        .any(|key| full_key.ends_with(key.as_str()))
+}
+
 fn gc_lifecycle(_seed: u64) -> Result<()> {
     let (env, root) = setup("gc-lifecycle")?;
     let _proxy = env.s3_proxy()?;
@@ -3154,17 +3188,19 @@ fn gc_lifecycle(_seed: u64) -> Result<()> {
     std::fs::remove_file(client.mnt.join("tree/doomed"))?;
     std::fs::write(client.mnt.join("tree/live"), live)?;
 
-    let output = client.gc_run()?;
-    let gc_stdout = String::from_utf8_lossy(&output.stdout);
+    // Deletion is switched off: the dereferenced chunk is reported as
+    // waiting and stays; the rooted ones are not even candidates.
+    let report = gc_report(&client.gc_run()?)?;
     anyhow::ensure!(
-        output.status.success(),
-        "gc run failed: {}{}",
-        gc_stdout,
-        String::from_utf8_lossy(&output.stderr)
+        raw_exists(&env.direct_endpoint, &chunk_key(&prefix, doomed)),
+        "GC deleted a chunk although deletion is switched off: {report}"
     );
     anyhow::ensure!(
-        !raw_exists(&env.direct_endpoint, &chunk_key(&prefix, doomed)),
-        "dereferenced unique chunk survived GC: {gc_stdout}"
+        waits(&report, &chunk_key(&prefix, doomed))
+            && !waits(&report, &chunk_key(&prefix, frozen))
+            && !waits(&report, &chunk_key(&prefix, live))
+            && report["deletion"]["chunks"]["objects"].as_u64() >= Some(1),
+        "the report does not say what waits: {report}"
     );
     anyhow::ensure!(
         raw_exists(&env.direct_endpoint, &chunk_key(&prefix, frozen)),
@@ -3178,13 +3214,6 @@ fn gc_lifecycle(_seed: u64) -> Result<()> {
         std::fs::read(client.mnt.join("tree/live"))? == live,
         "live file changed after GC"
     );
-    let listing = crate::s3auth::get(&format!(
-        "{}/{BUCKET}?list-type=2&prefix={prefix}/gc/journal/",
-        env.direct_endpoint
-    ))
-    .call()?
-    .into_string()?;
-    anyhow::ensure!(listing.contains("<Key>"), "GC journal is empty");
     client.unmount()
 }
 
@@ -3201,25 +3230,14 @@ fn gc_dedup_race(_seed: u64) -> Result<()> {
     let bytes = b"dedup-race-content";
     std::fs::write(client.mnt.join("old"), bytes)?;
     std::fs::remove_file(client.mnt.join("old"))?;
+    // With chunk deletion switched off nothing is condemned, so there is
+    // no point to wait for: the write runs beside the round.
     let child = client.gc_process()?;
-    eventually(
-        "condemned pointer publication",
-        Duration::from_secs(10),
-        || {
-            anyhow::ensure!(
-                raw_exists(&env.direct_endpoint, &format!("{prefix}/gc/condemned.json")),
-                "not published"
-            );
-            Ok(())
-        },
-    )?;
     std::fs::write(client.mnt.join("resurrected"), bytes)?;
-    let output = child.wait_with_output()?;
+    gc_report(&child.wait_with_output()?)?;
     anyhow::ensure!(
-        output.status.success(),
-        "race GC failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        !raw_exists(&env.direct_endpoint, &format!("{prefix}/gc/condemned.json")),
+        "a chunk was condemned although deletion is switched off"
     );
     anyhow::ensure!(
         std::fs::read(client.mnt.join("resurrected"))? == bytes,
@@ -3327,17 +3345,11 @@ fn gc_open_orphan_hold(_seed: u64) -> Result<()> {
         anyhow::ensure!(keys.len() == 1, "holds: {keys:?}");
         Ok(())
     })?;
-    let output = a.gc_run()?;
+    let report = gc_report(&a.gc_run()?)?;
     anyhow::ensure!(
-        output.status.success(),
-        "gc run failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    anyhow::ensure!(
-        raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &content)),
-        "GC deleted a chunk B holds open: {}",
-        String::from_utf8_lossy(&output.stdout)
+        raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &content))
+            && !waits(&report, &chunk_key(&prefix, &content)),
+        "GC marked or deleted a chunk B holds open: {report}"
     );
     let mut through_handle = Vec::new();
     {
@@ -3354,24 +3366,18 @@ fn gc_open_orphan_hold(_seed: u64) -> Result<()> {
         "the name is gone on B"
     );
 
-    // B closes the file: the hold is withdrawn and the chunk reclaimed.
+    // B closes the file: the hold is withdrawn and the chunk waits.
     drop(handle);
     eventually("B withdraws its hold", Duration::from_secs(30), || {
         let keys = raw_keys(&env.direct_endpoint, &holds_prefix)?;
         anyhow::ensure!(keys.is_empty(), "holds: {keys:?}");
         Ok(())
     })?;
-    let output = a.gc_run()?;
+    let report = gc_report(&a.gc_run()?)?;
     anyhow::ensure!(
-        output.status.success(),
-        "second gc run failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    anyhow::ensure!(
-        !raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &content)),
-        "the closed orphan's chunk survived GC: {}",
-        String::from_utf8_lossy(&output.stdout)
+        raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &content))
+            && waits(&report, &chunk_key(&prefix, &content)),
+        "the closed orphan's chunk is not waiting: {report}"
     );
     b.unmount()?;
     a.unmount()
@@ -3405,9 +3411,27 @@ fn log_retention_gap_taker(seed: u64) -> Result<()> {
     log_retention_gap(seed, GapMode::Restarted)
 }
 
+/// Delete the log segments past a two-segment retention floor, after
+/// checking that every one present is still there: the GC round just run
+/// may delete none.
+fn prune_waiting_segments(endpoint: &str, prefix: &str) -> Result<()> {
+    let segments = log_segments(endpoint, prefix)?;
+    anyhow::ensure!(
+        segments.first() == Some(&1),
+        "GC pruned the log although deletion is switched off: {segments:?}"
+    );
+    let keep_from = segments.len().saturating_sub(2);
+    for seq in &segments[..keep_from] {
+        let key = format!("{prefix}/log/p0/{seq:016x}.zst");
+        crate::s3auth::delete(&raw_key(endpoint, &key)).call()?;
+    }
+    Ok(())
+}
+
 /// DESIGN.md §14 "Falling behind segment GC". A short retention window
-/// (2 segments, no completion floor) and frequent commits let a GC round
-/// prune the log past B's position while B is away. B must rebuild its
+/// (2 segments, no completion floor) and frequent commits put the log past
+/// B's position beyond retention while B is away; with deletion switched
+/// off the scenario prunes it in the GC round's stead. B must rebuild its
 /// replica from the head commit and converge on the model, and — the
 /// safety half — B's later lease takeover must never create a segment
 /// in a pruned slot: every segment the log ends up with is above the
@@ -3520,6 +3544,10 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
         }
     }
     eprintln!("    {name}: step: gc done");
+    // Deletion is switched off: the round pruned nothing and lists what
+    // waits. The scenario removes those segments itself, as an older
+    // binary's round would have, so that the gap is still exercised.
+    prune_waiting_segments(&env.direct_endpoint, &prefix).map_err(|e| thaw(&b, e))?;
     let pruned = log_segments(&env.direct_endpoint, &prefix).map_err(|e| thaw(&b, e))?;
     let floor = *pruned
         .first()
@@ -3579,10 +3607,11 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
         handle.read_to_end(&mut got)?;
         anyhow::ensure!(got == orphan_bytes, "B's handle after the rebuild");
         anyhow::ensure!(std::fs::metadata(b.mnt.join("orphan")).is_err());
-        a.gc_run_control().context("gc run with the orphan open")?;
+        let report = a.gc_run_control().context("gc run with the orphan open")?;
         anyhow::ensure!(
-            raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &orphan_bytes)),
-            "GC deleted the chunk of an orphan held open across a rebuild"
+            raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &orphan_bytes))
+                && !waits(&report, &chunk_key(&prefix, &orphan_bytes)),
+            "GC marked or deleted the chunk of an orphan held open across a rebuild: {report}"
         );
         got.clear();
         handle.seek(std::io::SeekFrom::Start(0))?;
@@ -3594,10 +3623,11 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
             anyhow::ensure!(keys.is_empty(), "holds: {keys:?}");
             Ok(())
         })?;
-        a.gc_run_control().context("gc run after the close")?;
+        let report = a.gc_run_control().context("gc run after the close")?;
         anyhow::ensure!(
-            !raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &orphan_bytes)),
-            "the closed orphan's chunk survived GC"
+            raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &orphan_bytes))
+                && waits(&report, &chunk_key(&prefix, &orphan_bytes)),
+            "the closed orphan's chunk is not waiting: {report}"
         );
     }
     if matches!(mode, GapMode::Frozen | GapMode::FrozenWithOpenOrphan) {
@@ -10597,15 +10627,16 @@ fn mtree_gc_plateau(seed: u64) -> Result<()> {
         write(&a, &mut model, i, i as u64)?;
     }
 
-    let packs_bytes = || -> Result<u64> {
+    let packs = || -> Result<std::collections::BTreeSet<String>> {
         Ok(
             raw_objects(&env.direct_endpoint, &format!("{prefix}/packs/"))?
-                .iter()
-                .map(|(_, size)| *size)
-                .sum(),
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect(),
         )
     };
-    let mut series = Vec::new();
+    let mut before = std::collections::BTreeSet::new();
+    let mut waiting = Vec::new();
     for round in 0..ROUNDS {
         for i in (round % 3..FILES).step_by(3) {
             write(&a, &mut model, i, (round * FILES + i) as u64 + 1_000_000)?;
@@ -10616,22 +10647,25 @@ fn mtree_gc_plateau(seed: u64) -> Result<()> {
         let name = format!("/set@round{round}");
         a.snapshot_create(&name)?;
         a.snapshot_delete(&name)?;
-        let output = a.gc_run()?;
+        let report = gc_report(&a.gc_run()?).with_context(|| format!("gc round {round}"))?;
+        let now = packs()?;
         anyhow::ensure!(
-            output.status.success(),
-            "gc round {round} failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            now.is_superset(&before),
+            "gc round {round} removed packs: {:?}",
+            before.difference(&now).collect::<Vec<_>>()
         );
-        series.push(packs_bytes()?);
+        anyhow::ensure!(
+            report["metadata"]["packs_rewritten"] == 0,
+            "gc round {round} compacted: {report}"
+        );
+        before = now;
+        waiting.push(report["deletion"]["packs"]["objects"].as_u64().unwrap_or(0));
     }
-    eprintln!("    mtree-gc-plateau: packs/ bytes per round {series:?}");
-    let early = *series[2..6].iter().max().unwrap_or(&0);
-    let late = *series[ROUNDS - 4..].iter().max().unwrap_or(&0);
-    anyhow::ensure!(early > 0, "no metadata packs were written: {series:?}");
+    eprintln!("    mtree-gc-plateau: packs waiting per round {waiting:?}");
+    anyhow::ensure!(!before.is_empty(), "no metadata packs were written");
     anyhow::ensure!(
-        late <= early + early / 2,
-        "the metadata footprint kept growing across GC rounds: {series:?}"
+        waiting.last() > Some(&0),
+        "no dead pack is reported as waiting: {waiting:?}"
     );
     model.verify(&a.mnt)?;
     a.unmount()?;

@@ -84,6 +84,11 @@ pub async fn run(
 
     let tail = gc::GcTail::standalone(logs.clone(), &meta)?;
     let orphan_report = gc::run(store, chunks, meta, lease_mode, !repair, None, &tail).await?;
+    let waiting = orphan_report
+        .deletion
+        .switched_off
+        .iter()
+        .any(|class| class == "chunks");
     for mark in orphan_report
         .candidates
         .iter()
@@ -92,7 +97,14 @@ pub async fn run(
         issues.push(FsckIssue {
             class: "orphan_chunk".into(),
             key: Some(mark.key.clone()),
-            detail: mark.evidence.to_string(),
+            detail: if waiting {
+                format!(
+                    "{}; GC deletion of chunks is switched off, so it stays",
+                    mark.evidence
+                )
+            } else {
+                mark.evidence.to_string()
+            },
             repaired: repair && orphan_report.deleted.contains(&mark.key),
             unrepairable: false,
         });

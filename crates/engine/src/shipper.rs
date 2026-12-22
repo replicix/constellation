@@ -490,6 +490,7 @@ mod tests {
             lease_ttl_ms: 1,
             completion_retention_ms: 0,
             snap_walk: crate::gc::SnapWalkMode::Diff,
+            deletes: crate::gc::Deletes::all_for_tests(),
         };
         let marks = crate::gc::metadata_candidates(
             &backend,
@@ -656,6 +657,7 @@ mod tests {
             lease_ttl_ms: 1,
             completion_retention_ms: 0,
             snap_walk: crate::gc::SnapWalkMode::Diff,
+            deletes: crate::gc::Deletes::all_for_tests(),
         };
         for mark in crate::gc::metadata_candidates(
             &backend,

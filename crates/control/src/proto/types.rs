@@ -803,6 +803,8 @@ pub struct StatusReport {
     pub placement_reason: Option<String>,
     /// Optional cluster-wide logical byte cap and current used bytes.
     pub quota: QuotaStatus,
+    /// What bucket GC may not delete, and what waits for it (ADR-95).
+    pub gc: GcStatus,
     /// Read-time atime (plan 20). Default (`off`) leaves every counter
     /// zero and `mode` "off".
     pub atime: AtimeStatus,
@@ -1504,6 +1506,37 @@ pub struct PruneRootStatus {
     pub valid: bool,
     /// A note when the policy is unparseable or inert.
     pub note: Option<String>,
+}
+
+/// Objects past the GC horizon that a round kept because deletion of their
+/// class is switched off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GcWaiting {
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+/// Bucket GC's deletion switch and, as of the last round this node ran,
+/// what it keeps waiting.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GcStatus {
+    /// The operator's sentence; empty when no class is switched off.
+    pub deletion: String,
+    /// The classes GC deletes nothing of.
+    pub switched_off: Vec<String>,
+    /// When the counts were taken; 0 = this node has run no round.
+    pub last_round_unix_ms: i64,
+    pub chunks: GcWaiting,
+    pub blobs: GcWaiting,
+    /// Dead packs, partially dead ones and old bodies without an index;
+    /// bytes are the dead bytes.
+    pub packs: GcWaiting,
+    /// Snapshot objects without a row.
+    pub snapshot_objects: GcWaiting,
+    /// Log segments past retention.
+    pub log_segments: GcWaiting,
+    /// Commits past retention.
+    pub commits: GcWaiting,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

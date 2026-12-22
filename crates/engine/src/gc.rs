@@ -10,6 +10,7 @@
 //! batch is fenced on it (`run_chunks`'s doc has the argument).
 
 use anyhow::{Context, Result};
+use constellation_control::proto::types::{GcStatus, GcWaiting};
 use constellation_meta::Meta;
 use constellation_store_s3::{
     append_journal, publish_condemned, GcJournalEntry, LogStore, SnapshotRecord, SnapshotStore,
@@ -109,6 +110,132 @@ pub const DEFAULT_LOG_RETENTION_SEGMENTS: u64 = 128;
 /// can outlive any wall-clock window and must still find the row to dedup to.
 pub const DEFAULT_COMPLETION_RETENTION_S: u64 = 900;
 
+/// What a GC DELETE removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectClass {
+    Chunk,
+    Blob,
+    /// A pack's body and its `.idx`.
+    Pack,
+    SnapshotObject,
+    LogSegment,
+    Commit,
+}
+
+impl ObjectClass {
+    const ALL: [ObjectClass; 6] = [
+        ObjectClass::Chunk,
+        ObjectClass::Blob,
+        ObjectClass::Pack,
+        ObjectClass::SnapshotObject,
+        ObjectClass::LogSegment,
+        ObjectClass::Commit,
+    ];
+
+    fn plural(self) -> &'static str {
+        match self {
+            ObjectClass::Chunk => "chunks",
+            ObjectClass::Blob => "blobs",
+            ObjectClass::Pack => "packs",
+            ObjectClass::SnapshotObject => "snapshot objects",
+            ObjectClass::LogSegment => "log segments",
+            ObjectClass::Commit => "commits",
+        }
+    }
+}
+
+/// Whether GC may delete objects of `class` (ADR-95). A DELETE can
+/// remove an object a writer has come to rely on again, or free a log slot
+/// a late `PUT` then fills, so a class is switched on only with a test that
+/// proves that impossible for it. There is deliberately no environment
+/// variable or config key for this.
+pub const fn deletes_enabled(class: ObjectClass) -> bool {
+    match class {
+        ObjectClass::Chunk
+        | ObjectClass::Blob
+        | ObjectClass::Pack
+        | ObjectClass::SnapshotObject
+        | ObjectClass::LogSegment
+        | ObjectClass::Commit => false,
+    }
+}
+
+/// The deletion policy a round runs under: [`deletes_enabled`], except in
+/// this crate's own tests, which keep exercising the delete paths.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Deletes {
+    #[cfg(test)]
+    all: bool,
+}
+
+impl Deletes {
+    pub fn production() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_for_tests() -> Self {
+        Self { all: true }
+    }
+
+    pub fn allows(self, class: ObjectClass) -> bool {
+        #[cfg(test)]
+        if self.all {
+            return true;
+        }
+        deletes_enabled(class)
+    }
+
+    /// The switched-off classes and the operator's sentence, with no
+    /// counts.
+    fn status(self) -> GcStatus {
+        let switched_off: Vec<String> = ObjectClass::ALL
+            .into_iter()
+            .filter(|class| !self.allows(*class))
+            .map(|class| class.plural().to_string())
+            .collect();
+        let deletion = if switched_off.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "bucket GC deletion is switched off for {}: none of these is deleted and the bucket grows",
+                switched_off.join(", ")
+            )
+        };
+        GcStatus {
+            deletion,
+            switched_off,
+            ..GcStatus::default()
+        }
+    }
+}
+
+/// The replica kv key holding the last round's [`GcStatus`] (node-local).
+const KV_STATUS: &str = "gc/status";
+
+/// What `status` reports: the policy, and the counts of the last round run
+/// against this replica.
+pub(crate) fn deletion_status(meta: &Meta) -> GcStatus {
+    let mut status = Deletes::production().status();
+    match meta.kv_get(KV_STATUS) {
+        Ok(Some(json)) => match serde_json::from_str::<GcStatus>(&json) {
+            Ok(last) => {
+                status.last_round_unix_ms = last.last_round_unix_ms;
+                status.chunks = last.chunks;
+                status.blobs = last.blobs;
+                status.packs = last.packs;
+                status.snapshot_objects = last.snapshot_objects;
+                status.log_segments = last.log_segments;
+                status.commits = last.commits;
+            }
+            Err(error) => tracing::warn!(%error, "unreadable record of the last GC round"),
+        },
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "could not read the record of the last GC round"),
+    }
+    status
+}
+
 #[derive(Debug, Clone)]
 pub struct GcConfig {
     pub horizon_ms: i64,
@@ -118,6 +245,8 @@ pub struct GcConfig {
     pub completion_retention_ms: i64,
     /// How snapshot chunks are enumerated (`CONSTELLATION_GC_SNAP_WALK`).
     pub snap_walk: SnapWalkMode,
+    /// What this round may delete; production has no switch.
+    pub deletes: Deletes,
 }
 
 impl GcConfig {
@@ -141,6 +270,7 @@ impl GcConfig {
             ) as i64
                 * 1000,
             snap_walk: SnapWalkMode::from_env(),
+            deletes: Deletes::production(),
         }
     }
 }
@@ -175,6 +305,9 @@ pub struct GcReport {
     /// index reads its compression estimate from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub census: Option<constellation_store_s3::ChunkCensus>,
+    /// The classes this round could not delete and what waits for them.
+    #[serde(default)]
+    pub deletion: GcStatus,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,19 +366,51 @@ async fn run_held(
         lease,
     )
     .await?;
-    let tree_config =
-        crate::mtree_gc::MtreeGcConfig::from_env(config.horizon_ms, config.lease_ttl_ms);
-    report.metadata = Some(
-        crate::mtree_gc::run(
-            store,
-            chunks.e2e_keys(),
-            &meta,
-            &tree_config,
-            verify_only,
-            lease,
-        )
-        .await?,
-    );
+    let tree_config = crate::mtree_gc::MtreeGcConfig {
+        deletes: config.deletes,
+        ..crate::mtree_gc::MtreeGcConfig::from_env(config.horizon_ms, config.lease_ttl_ms)
+    };
+    let tree = crate::mtree_gc::run(
+        store,
+        chunks.e2e_keys(),
+        &meta,
+        &tree_config,
+        verify_only,
+        lease,
+    )
+    .await?;
+    report.deletion.blobs = tree.blobs_waiting;
+    report.deletion.packs = tree.packs_waiting;
+    report.deletion.commits = tree.commits_waiting;
+    report.deletion.last_round_unix_ms = replicix_objcas::lease::now_unix_ms();
+    report.metadata = Some(tree);
+    let status = &report.deletion;
+    if !status.switched_off.is_empty() {
+        let waiting = [
+            status.chunks,
+            status.blobs,
+            status.packs,
+            status.snapshot_objects,
+            status.log_segments,
+            status.commits,
+        ];
+        tracing::warn!(
+            objects = waiting.iter().map(|w| w.objects).sum::<u64>(),
+            bytes = waiting.iter().map(|w| w.bytes).sum::<u64>(),
+            chunks = status.chunks.objects,
+            blobs = status.blobs.objects,
+            packs = status.packs.objects,
+            snapshot_objects = status.snapshot_objects.objects,
+            log_segments = status.log_segments.objects,
+            commits = status.commits.objects,
+            "{}",
+            status.deletion
+        );
+    }
+    if !verify_only {
+        meta.kv_set(KV_STATUS, &serde_json::to_string(status)?)
+            .context("recording what this GC round left waiting")?;
+    }
     Ok(report)
 }
 
@@ -257,7 +422,11 @@ const DELETE_FENCE_EVERY: usize = 64;
 /// wait.
 struct Marked {
     candidates: Vec<Mark>,
-    condemned: constellation_store_s3::CondemnedList,
+    /// `None` when chunks may not be deleted: nothing is condemned.
+    condemned: Option<constellation_store_s3::CondemnedList>,
+    deletes: Deletes,
+    /// What the mark found that this round may not delete.
+    deletion: GcStatus,
     /// The mark's snapshot walk mode, which the sweep's refresh reuses.
     snap_walk: SnapWalkMode,
     /// What snapshot reconciliation found and did before the mark.
@@ -351,17 +520,19 @@ async fn run_chunks(
         Ok(marked) => marked,
         Err(report) => return Ok(report),
     };
-    if let Some(peers) = peers {
-        peers.announce_condemned(marked.condemned.epoch).await;
+    if let Some(condemned) = &marked.condemned {
+        if let Some(peers) = peers {
+            peers.announce_condemned(condemned.epoch).await;
+        }
+        // One complete authority TTL is mandatory. A writer which has not
+        // refreshed by then can no longer commit under a valid partition
+        // lease. The `_gc` lease is renewed along the way: it must still
+        // be this round's when the deletes start.
+        lease
+            .hold_for(std::time::Duration::from_millis(config.lease_ttl_ms))
+            .await
+            .context("waiting out the condemned-list grace period")?;
     }
-    // One complete authority TTL is mandatory. A writer which has not
-    // refreshed by then can no longer commit under a valid partition
-    // lease. The `_gc` lease is renewed along the way: it must still be
-    // this round's when the deletes start.
-    lease
-        .hold_for(std::time::Duration::from_millis(config.lease_ttl_ms))
-        .await
-        .context("waiting out the condemned-list grace period")?;
     sweep_chunks(&store, &chunks, &meta, lease_mode, tail, lease, marked).await
 }
 
@@ -397,6 +568,8 @@ async fn mark_chunks(
         .copied()
         .collect();
 
+    let mut deletion = config.deletes.status();
+    deletion.snapshot_objects = snaps.waiting;
     let mut candidates = Vec::new();
     let mut census = constellation_store_s3::ChunkCensus {
         as_of_ms: now,
@@ -412,6 +585,10 @@ async fn mark_chunks(
         if !protected.contains(&hash)
             && object.last_modified.timestamp_millis() <= now - config.horizon_ms
         {
+            if !config.deletes.allows(ObjectClass::Chunk) {
+                deletion.chunks.objects += 1;
+                deletion.chunks.bytes += object.size;
+            }
             candidates.push(Mark {
                 key: object.location.to_string(),
                 rule: "orphan-horizon".into(),
@@ -420,7 +597,17 @@ async fn mark_chunks(
             });
         }
     }
-    candidates.extend(metadata_candidates(store, chunks.e2e_keys(), config, now).await?);
+    let log_marks = metadata_candidates(store, chunks.e2e_keys(), config, now).await?;
+    if !config.deletes.allows(ObjectClass::LogSegment) {
+        deletion.log_segments = GcWaiting {
+            objects: log_marks.len() as u64,
+            bytes: log_marks
+                .iter()
+                .filter_map(|mark| mark.evidence["bytes"].as_u64())
+                .sum(),
+        };
+    }
+    candidates.extend(log_marks);
     candidates.sort_by(|a, b| a.key.cmp(&b.key));
     if !verify_only {
         // Advisory (an estimate's input): a failed PUT costs the round
@@ -439,17 +626,24 @@ async fn mark_chunks(
             condemned_epoch: None,
             metadata: None,
             census: Some(census),
+            deletion,
         })));
     }
 
-    let condemned_hashes: Vec<_> = candidates
-        .iter()
-        .filter_map(|mark| mark.hash.map(|hash| hash.to_hex()))
-        .collect();
-    let condemned = publish_condemned(store, condemned_hashes, now).await?;
+    let condemned = if config.deletes.allows(ObjectClass::Chunk) {
+        let hashes: Vec<_> = candidates
+            .iter()
+            .filter_map(|mark| mark.hash.map(|hash| hash.to_hex()))
+            .collect();
+        Some(publish_condemned(store, hashes, now).await?)
+    } else {
+        None
+    };
     Ok(Ok(Marked {
         candidates,
         condemned,
+        deletes: config.deletes,
+        deletion,
         snap_walk: config.snap_walk,
         snaps,
         census,
@@ -471,10 +665,13 @@ async fn sweep_chunks(
     let Marked {
         candidates,
         condemned,
+        deletes,
+        deletion,
         snap_walk,
         snaps,
         census,
     } = marked;
+    let condemned_epoch = condemned.map(|list| list.epoch);
     tail.tail_to_head(meta, lease_mode).await.context(
         "tailing the metadata log to head after the condemned-list wait, before deletion",
     )?;
@@ -489,6 +686,9 @@ async fn sweep_chunks(
     let refreshed_holds = hold_roots(store.clone(), replicix_objcas::lease::now_unix_ms()).await?;
     let mut deleted = Vec::new();
     for mark in &candidates {
+        if !deletes.allows(mark.class()) {
+            continue;
+        }
         if let Some(hash) = mark.hash {
             if refreshed_live.contains(&hash)
                 || refreshed_snaps.contains(&hash)
@@ -527,7 +727,7 @@ async fn sweep_chunks(
             &GcJournalEntry {
                 key: mark.key.clone(),
                 rule: mark.rule.clone(),
-                evidence: json!({"mark":mark.evidence,"condemned_epoch":condemned.epoch}),
+                evidence: json!({"mark":mark.evidence,"condemned_epoch":condemned_epoch}),
                 ts: replicix_objcas::lease::now_unix_ms(),
             },
         )
@@ -539,10 +739,24 @@ async fn sweep_chunks(
         candidates,
         deleted,
         restored: Vec::new(),
-        condemned_epoch: Some(condemned.epoch),
+        condemned_epoch,
         metadata: None,
         census: Some(census),
+        deletion,
     }))
+}
+
+impl Mark {
+    /// The class of the object a chunk-phase candidate names. Anything
+    /// that is not a log segment counts as a chunk, the side that is
+    /// switched off.
+    fn class(&self) -> ObjectClass {
+        if self.rule == "log-retention" {
+            ObjectClass::LogSegment
+        } else {
+            ObjectClass::Chunk
+        }
+    }
 }
 
 /// Whether the object behind a chunk mark was written again after the
@@ -568,6 +782,8 @@ struct SnapFindings {
     /// The deleted orphans' records: their chunks stay protected for the
     /// rest of the round, through the mark *and* the sweep's refresh.
     kept: Vec<SnapshotRecord>,
+    /// Orphan objects kept because snapshot objects may not be deleted.
+    waiting: GcWaiting,
 }
 
 impl SnapFindings {
@@ -654,7 +870,17 @@ async fn reconcile_snapshots(
             }),
             hash: None,
         };
-        if !verify_only {
+        if !config.deletes.allows(ObjectClass::SnapshotObject) {
+            // It stays in `snaps/`, so it stays a root by itself.
+            match store.head(&layout::snapshot(id)).await {
+                Ok(object) => {
+                    found.waiting.objects += 1;
+                    found.waiting.bytes += object.size;
+                }
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(error) => return Err(error).context("sizing an orphan snapshot object"),
+            }
+        } else if !verify_only {
             // Re-read the row just before deleting: one written on this
             // node since the scan (no tail runs in between, so only a
             // local create can) keeps its object.
@@ -1085,6 +1311,7 @@ pub(crate) async fn metadata_candidates(
                     "applied": commit.applied,
                     "retention_segments": config.retention_segments,
                     "commit": commit.seq,
+                    "bytes": object.size,
                 }),
                 hash: None,
             });
@@ -1121,6 +1348,7 @@ mod tests {
             lease_ttl_ms: 1,
             completion_retention_ms: 0,
             snap_walk: SnapWalkMode::Diff,
+            deletes: Deletes::all_for_tests(),
         }
     }
 
@@ -1243,7 +1471,10 @@ mod tests {
         .await
         .unwrap()
         .expect("round 1 condemns x and w");
-        assert_eq!(marked_1.condemned.hashes.len(), 2);
+        assert_eq!(
+            marked_1.condemned.as_ref().expect("condemned").hashes.len(),
+            2
+        );
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
         // Round 2 takes the lapsed lease and runs to completion. Its
@@ -1308,6 +1539,7 @@ mod tests {
             lease_ttl_ms: 1,
             completion_retention_ms: 0,
             snap_walk: SnapWalkMode::Diff,
+            deletes: Deletes::all_for_tests(),
         };
         assert_eq!(250 - config.horizon_ms, 150);
     }
@@ -1336,6 +1568,7 @@ mod tests {
             lease_ttl_ms: 1,
             completion_retention_ms: 0,
             snap_walk: SnapWalkMode::Diff,
+            deletes: Deletes::all_for_tests(),
         };
         assert!(
             metadata_candidates(&store, None, &config, replicix_objcas::lease::now_unix_ms())
@@ -1388,6 +1621,7 @@ mod tests {
             lease_ttl_ms: 1,
             completion_retention_ms: 0,
             snap_walk: SnapWalkMode::Diff,
+            deletes: Deletes::all_for_tests(),
         };
         let marked: Vec<u64> =
             metadata_candidates(&store, None, &config, replicix_objcas::lease::now_unix_ms())
@@ -1405,6 +1639,84 @@ mod tests {
         // Floor 250 - 128 = 122: segments 1..=121.
         assert_eq!(marked.len(), 121);
         assert_eq!(marked.iter().max(), Some(&121));
+    }
+
+    /// ADR-95: with production settings a round deletes no log segment,
+    /// however far past both retention floors.
+    #[tokio::test]
+    async fn a_production_round_deletes_no_log_segment() {
+        use constellation_store_s3::{Commit, CommitAgg, Intent};
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for seq in 1u64..=10 {
+            store
+                .put(
+                    &Path::from(format!("log/p0/{seq:016x}.zst")),
+                    object_store::PutPayload::from_static(b"segment"),
+                )
+                .await
+                .unwrap();
+        }
+        let commit = Commit {
+            v: constellation_store_s3::commits::COMMIT_VERSION,
+            seq: 1,
+            parent: 0,
+            roots: Default::default(),
+            packs: Vec::new(),
+            author: 1,
+            epoch: 1,
+            agg: CommitAgg::default(),
+            intent: Intent::batch(0),
+            unix_ms: 0,
+            applied: 10,
+        };
+        constellation_store_s3::CommitChain::new(store.clone())
+            .create(&commit)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let config = GcConfig {
+            retention_segments: 2,
+            deletes: Deletes::production(),
+            ..fast_config()
+        };
+        let chunks = Arc::new(ChunkStore::new(store.clone()));
+        let meta = replica_with_live(1, None);
+        // The log here is not replayable, so the round is its chunk phase's
+        // mark and sweep without the tails.
+        let tail = GcTail::standalone(
+            LogStore::new(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>),
+            &meta,
+        )
+        .unwrap();
+        let mut lease = gc_lease(&store, 60_000).await;
+        let report = run_chunks(
+            store.clone(),
+            chunks,
+            meta,
+            LeaseMode::Cas,
+            &config,
+            false,
+            None,
+            &tail,
+            &mut lease,
+        )
+        .await
+        .unwrap();
+        for seq in 1u64..=10 {
+            store
+                .head(&Path::from(format!("log/p0/{seq:016x}.zst")))
+                .await
+                .unwrap_or_else(|_| panic!("segment {seq} was deleted"));
+        }
+        assert!(report.deleted.is_empty(), "{:?}", report.deleted);
+        // Floor 10 - 2: segments 1..=7.
+        assert_eq!(
+            report.deletion.log_segments,
+            GcWaiting {
+                objects: 7,
+                bytes: 49
+            }
+        );
     }
 
     /// A chunk re-uploaded after it was marked (a writer that found it
@@ -1654,6 +1966,7 @@ mod tests {
             lease_ttl_ms: 1,
             completion_retention_ms: 0,
             snap_walk: SnapWalkMode::Diff,
+            deletes: Deletes::all_for_tests(),
         };
         let tail = GcTail::standalone(LogStore::new(store.clone()), &meta_b).unwrap();
         let mut lease = gc_lease(&store, 60_000).await;
@@ -2020,6 +2333,88 @@ mod tests {
         );
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["census"]["chunk_objects"], objects);
+    }
+
+    /// ADR-95: with production settings a round deletes neither an old
+    /// unreferenced chunk nor an orphan snapshot object, condemns nothing,
+    /// and says what waits, in its report and for `status`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_production_round_deletes_no_chunk_or_snapshot_object() {
+        use replicix_chunkfmt::CompressionSetting;
+        let fx = snap_fixture().await;
+        fx.orphan_the_object();
+        let orphan = ChunkHash::of(b"nobody names this");
+        fx.chunks
+            .put_chunk(&orphan, b"nobody names this", CompressionSetting::RAW)
+            .await
+            .unwrap();
+        let orphan_key = constellation_store_s3::layout::chunk_key(&orphan);
+        let orphan_size = fx.store.head(&orphan_key).await.unwrap().size;
+        let snapshot_key = Path::from(fx.key());
+        let snapshot_size = fx.store.head(&snapshot_key).await.unwrap().size;
+        assert_eq!(deletion_status(&fx.meta).last_round_unix_ms, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let config = GcConfig {
+            deletes: Deletes::production(),
+            ..fast_config()
+        };
+        let mut lease = gc_lease(&fx.store, 60_000).await;
+        let tail = GcTail::standalone(LogStore::new(fx.store.clone()), &fx.meta).unwrap();
+        let report = run_held(
+            fx.store.clone(),
+            fx.chunks.clone(),
+            fx.meta.clone(),
+            LeaseMode::Cas,
+            &config,
+            false,
+            None,
+            &tail,
+            &mut lease,
+        )
+        .await
+        .unwrap();
+
+        assert!(report.deleted.is_empty(), "{:?}", report.deleted);
+        fx.store.head(&orphan_key).await.unwrap();
+        fx.store.head(&snapshot_key).await.unwrap();
+        assert!(fx.chunks.has_chunk(&fx.frozen).await.unwrap());
+        assert!(journal(&fx.store).await.is_empty());
+        assert!(constellation_store_s3::read_condemned(&fx.store)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(report.condemned_epoch, None);
+        let status = deletion_status(&fx.meta);
+        for said in [&report.deletion, &status] {
+            assert_eq!(
+                said.switched_off,
+                [
+                    "chunks",
+                    "blobs",
+                    "packs",
+                    "snapshot objects",
+                    "log segments",
+                    "commits"
+                ]
+            );
+            assert!(said.deletion.contains("switched off"), "{}", said.deletion);
+            assert_eq!(
+                said.chunks,
+                GcWaiting {
+                    objects: 1,
+                    bytes: orphan_size
+                }
+            );
+            assert_eq!(
+                said.snapshot_objects,
+                GcWaiting {
+                    objects: 1,
+                    bytes: snapshot_size
+                }
+            );
+            assert!(said.last_round_unix_ms > 0);
+        }
     }
 
     /// Plan 32 §0.3: a `snaps/` object with no row is left alone while it

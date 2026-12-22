@@ -32,11 +32,10 @@
 //!    count `snapshot delete --dry-run` prints.
 //! 4. The range is deleted for real (from `b`); both indexes then show
 //!    exactly that set as "awaiting GC".
-//! 5. A GC round with a zero horizon (`CONSTELLATION_GC_HORIZON_S=0`,
-//!    1 s lease TTL so the condemned-list grace wait is short): the chunks
-//!    it journals as deleted (`gc/journal/`, rule `orphan-horizon`, this
-//!    round's entries only) **equal** the dry-run set — same count, same
-//!    hashes — and equal the round's own report.
+//! 5. A GC round with a zero horizon (`CONSTELLATION_GC_HORIZON_S=0`):
+//!    the chunks it newly reports as waiting (deletion is switched off)
+//!    **equal** the dry-run set — same count, same hashes — and all of
+//!    them are still stored.
 //! 6. `--verify` is still 0 mismatches on both nodes.
 
 use super::{eventually, journal_drained, raw_objects, setup, ts, wait_for_p2p};
@@ -163,10 +162,9 @@ fn run(endpoint: &str, prefix: &str, a: &Client, b: &Client, seed: u64) -> Resul
         )?;
     }
     let quiesce = a.gc_run_control()?;
-    eprintln!(
-        "    snapacct: quiesce GC deleted {} object(s)",
-        quiesce["deleted"].as_array().map_or(0, Vec::len)
-    );
+    // Deletion is switched off, so what this round marked stays and is
+    // marked again by the last one.
+    let already_waiting = super::chunk_candidates(&quiesce);
     // Nothing below writes to the live tree until the last GC round.
 
     // ------------------------------------------------- verify, dry run
@@ -260,70 +258,34 @@ fn run(endpoint: &str, prefix: &str, a: &Client, b: &Client, seed: u64) -> Resul
     }
 
     // --------------------------------------------------------------- GC
-    let journal = format!("{prefix}/gc/journal/");
-    let before: BTreeSet<String> = raw_objects(endpoint, &journal)?
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect();
     let report = a.gc_run_control()?;
-    let mut journaled = BTreeSet::new();
-    let mut other_rules = Vec::new();
-    for (key, _) in raw_objects(endpoint, &journal)? {
-        if before.contains(&key) {
-            continue;
-        }
-        let entry: serde_json::Value = crate::s3auth::get(&format!("{endpoint}/{BUCKET}/{key}"))
-            .call()
-            .with_context(|| format!("reading {key}"))?
-            .into_json()?;
-        let deleted = entry["key"].as_str().unwrap_or_default();
-        // Entries under other rules (or for objects that are not chunks)
-        // are only printed: `journaled == reported` below catches any
-        // chunk deletion they would hide, since the round's report lists
-        // every chunk it deleted, whatever the rule.
-        match chunk_hash(deleted) {
-            Some(hash) if entry["rule"] == "orphan-horizon" => {
-                journaled.insert(hash.to_string());
-            }
-            _ => other_rules.push(format!("{} {deleted}", entry["rule"])),
-        }
-    }
-    let reported: BTreeSet<String> = report["deleted"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|key| chunk_hash(key.as_str()?).map(str::to_string))
+    let waiting = super::chunk_candidates(&report);
+    let newly: BTreeSet<String> = waiting
+        .difference(&already_waiting)
+        .filter_map(|key| chunk_hash(key).map(str::to_string))
         .collect();
     eprintln!(
-        "    snapacct: GC journaled {} chunk deletions; first 5: {:?}{}",
-        journaled.len(),
-        journaled.iter().take(5).collect::<Vec<_>>(),
-        if other_rules.is_empty() {
-            String::new()
-        } else {
-            format!("; other entries: {other_rules:?}")
-        }
+        "    snapacct: GC reports {} chunks newly waiting; first 5: {:?}",
+        newly.len(),
+        newly.iter().take(5).collect::<Vec<_>>()
     );
     anyhow::ensure!(
-        journaled == reported,
-        "the GC journal ({} chunks) and the round's report ({} chunks) differ",
-        journaled.len(),
-        reported.len()
-    );
-    anyhow::ensure!(
-        journaled == dry.chunks,
-        "GC deleted other chunks than the dry run estimated: {} journaled, {} estimated; \
-         deleted but not estimated {:?}; estimated but kept {:?}",
-        journaled.len(),
+        newly == dry.chunks,
+        "GC would delete other chunks than the dry run estimated: {} waiting, {} estimated; \
+         waiting but not estimated {:?}; estimated but not waiting {:?}",
+        newly.len(),
         dry.chunks.len(),
-        journaled
-            .difference(&dry.chunks)
-            .take(10)
-            .collect::<Vec<_>>(),
-        dry.chunks
-            .difference(&journaled)
-            .take(10)
-            .collect::<Vec<_>>()
+        newly.difference(&dry.chunks).take(10).collect::<Vec<_>>(),
+        dry.chunks.difference(&newly).take(10).collect::<Vec<_>>()
+    );
+    let stored: BTreeSet<String> = raw_objects(endpoint, &format!("{prefix}/chunks/"))?
+        .into_iter()
+        .filter_map(|(key, _)| chunk_hash(&key).map(str::to_string))
+        .collect();
+    anyhow::ensure!(
+        dry.chunks.is_subset(&stored),
+        "GC deleted chunks although deletion is switched off: {:?}",
+        dry.chunks.difference(&stored).take(10).collect::<Vec<_>>()
     );
 
     for c in [a, b] {

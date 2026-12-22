@@ -3955,6 +3955,81 @@
       },
       "type": "object"
     },
+    "GcStatus": {
+      "description": "Bucket GC's deletion switch and, as of the last round this node ran,\nwhat it keeps waiting.",
+      "properties": {
+        "blobs": {
+          "$ref": "#/$defs/GcWaiting"
+        },
+        "chunks": {
+          "$ref": "#/$defs/GcWaiting"
+        },
+        "commits": {
+          "$ref": "#/$defs/GcWaiting",
+          "description": "Commits past retention."
+        },
+        "deletion": {
+          "description": "The operator's sentence; empty when no class is switched off.",
+          "type": "string"
+        },
+        "last_round_unix_ms": {
+          "description": "When the counts were taken; 0 = this node has run no round.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "log_segments": {
+          "$ref": "#/$defs/GcWaiting",
+          "description": "Log segments past retention."
+        },
+        "packs": {
+          "$ref": "#/$defs/GcWaiting",
+          "description": "Dead packs, partially dead ones and old bodies without an index;\nbytes are the dead bytes."
+        },
+        "snapshot_objects": {
+          "$ref": "#/$defs/GcWaiting",
+          "description": "Snapshot objects without a row."
+        },
+        "switched_off": {
+          "description": "The classes GC deletes nothing of.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "deletion",
+        "switched_off",
+        "last_round_unix_ms",
+        "chunks",
+        "blobs",
+        "packs",
+        "snapshot_objects",
+        "log_segments",
+        "commits"
+      ],
+      "type": "object"
+    },
+    "GcWaiting": {
+      "description": "Objects past the GC horizon that a round kept because deletion of their\nclass is switched off.",
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "objects": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "objects",
+        "bytes"
+      ],
+      "type": "object"
+    },
     "HandedOffView": {
       "description": "One session handed over.",
       "properties": {
@@ -10386,6 +10461,10 @@
           "$ref": "#/$defs/FuseRequestsStatus",
           "description": "The FUSE request watchdog (EC2 campaign 7 B-2)."
         },
+        "gc": {
+          "$ref": "#/$defs/GcStatus",
+          "description": "What bucket GC may not delete, and what waits for it (ADR-95)."
+        },
         "handover": {
           "$ref": "#/$defs/HandoverStatus",
           "description": "Plan 31 C4b. First, as it was in the retired `crates/api` report:\n`constellation status` prints this struct, field order included."
@@ -10572,6 +10651,7 @@
         "own_s3",
         "inbox",
         "quota",
+        "gc",
         "atime",
         "prune",
         "snapsched",

@@ -962,6 +962,20 @@ take the lease — is rebuilt from the head commit rather than left
 probing a deleted slot (DESIGN.md §14 "Falling behind segment GC";
 `CONSTELLATION_LOG_GAP_CHECK_MS` above).
 
+**GC currently deletes nothing**: no chunk, blob, pack, snapshot object,
+log segment or commit
+([ADR-95](../explanation/DECISIONS.md#adr-95-gc-deletes-nothing-until-each-class-is-proved-safe)),
+and no variable or config key turns it on. **To upgrade to this version, stop
+constellation on all nodes, upgrade them all, then start them**; do not run
+old and new versions side by side, since an older binary still deletes. Expect the bucket to grow
+without bound with every overwrite, unlink, log segment and commit, and
+mount, round and `fsck` times to grow with it. `gc run`'s report
+(`deletion`), its `warn` log line and `status` (`gc`) show the classes
+switched off and the objects and bytes waiting as of the last round that
+node ran. The horizon and the retention variables still decide what counts
+as waiting; `CONSTELLATION_COMPACT_BYTES_PER_S` has no effect. What follows
+about deleting data applies once a class is switched on again.
+
 The `_gc` lease is renewed through the round and every delete batch is
 fenced on it (a CAS on the lease object); a round that lost the lease to
 another round stops at once. A round's candidate pass re-lists hashes

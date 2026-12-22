@@ -8,6 +8,12 @@
 //!
 //! ## One round
 //!
+//! All deletion is switched off in production (ADR-95): a round then
+//! deletes no commit, stops after step 3, condemns nothing, and reports
+//! what waits. Compaction is skipped with the pack deletes, since
+//! rewriting without retiring the original only adds copies. Commits past
+//! retention are still left out of the mark's roots.
+//!
 //! 1. **Retention.** Commit objects beyond the newest
 //!    `CONSTELLATION_COMMIT_RETENTION` that are also older than
 //!    `CONSTELLATION_COMMIT_RETENTION_S` are deleted. A commit is never
@@ -59,8 +65,10 @@
 //! before its commit CAS, mirroring the pack check), sharing this
 //! round's one grace wait rather than paying for a second one.
 
+use crate::gc::{Deletes, ObjectClass};
 use crate::mtree_read::ChainReader;
 use anyhow::{Context, Result};
+use constellation_control::proto::types::GcWaiting;
 use constellation_meta::Meta;
 use constellation_mtree::NodeHash;
 use constellation_store_s3::{
@@ -97,6 +105,8 @@ pub struct MtreeGcConfig {
     pub threads: usize,
     pub horizon_ms: i64,
     pub grace: Duration,
+    /// What this round may delete; see [`Deletes`].
+    pub deletes: Deletes,
 }
 
 impl MtreeGcConfig {
@@ -131,6 +141,7 @@ impl MtreeGcConfig {
             threads: constellation_store_s3::gc_threads(),
             horizon_ms,
             grace: Duration::from_millis(lease_ttl_ms),
+            deletes: Deletes::production(),
         }
     }
 }
@@ -160,6 +171,15 @@ pub struct MtreeGcReport {
     /// were therefore condemned and re-checked.
     pub blobs_eligible: usize,
     pub blobs_deleted: usize,
+    /// Eligible blobs, and reclaimable packs with their dead bytes, that
+    /// this round may not delete.
+    #[serde(default)]
+    pub blobs_waiting: GcWaiting,
+    #[serde(default)]
+    pub packs_waiting: GcWaiting,
+    /// Commits past retention that this round may not delete.
+    #[serde(default)]
+    pub commits_waiting: GcWaiting,
 }
 
 /// Sleeps `bytes / rate` before each batch.
@@ -222,21 +242,29 @@ async fn run_inner(
     let now = replicix_objcas::lease::now_unix_ms();
 
     // 1. Retention.
-    let expired = expired_commits(
-        store.clone(),
-        sealing.clone(),
-        seqs.clone(),
-        config.retention,
-        config.retention_ms,
-        now,
-    )
-    .await?;
-    if !verify_only {
-        for seq in expired.clone() {
-            store.delete(&layout::commit(seq)).await?;
+    let expired = if config.deletes.allows(ObjectClass::Commit) {
+        let expired = expired_commits(
+            store.clone(),
+            sealing.clone(),
+            seqs.clone(),
+            config.retention,
+            config.retention_ms,
+            now,
+        )
+        .await?;
+        if !verify_only {
+            for seq in expired.clone() {
+                store.delete(&layout::commit(seq)).await?;
+            }
         }
-    }
-    report.commits_deleted = expired.clone();
+        report.commits_deleted = expired.clone();
+        expired
+    } else {
+        let (expired, waiting) =
+            aged_commits(&store, config.retention, config.retention_ms, now).await?;
+        report.commits_waiting = waiting;
+        expired
+    };
 
     let scratch = ScratchDir::new()?;
     let reader = ChainReader::for_store(store.clone(), keys, &scratch.0)?;
@@ -261,12 +289,26 @@ async fn run_inner(
     report.packs_dead = sweep.fully_dead().len();
     report.packs_partially_dead = sweep.partially_dead().len();
     report.packs_incomplete_old = incomplete.len();
-    let condemned: HashSet<PackHash> = sweep
-        .fully_dead()
-        .into_iter()
-        .chain(sweep.partially_dead())
-        .chain(incomplete.iter().copied())
-        .collect();
+    let packs_on = config.deletes.allows(ObjectClass::Pack);
+    let blobs_on = config.deletes.allows(ObjectClass::Blob);
+    if !packs_on {
+        report.packs_waiting = GcWaiting {
+            objects: (report.packs_dead + report.packs_partially_dead + incomplete.len()) as u64,
+            bytes: sweep.reclaimable_bytes() + incomplete.iter().map(|(_, size)| size).sum::<u64>(),
+        };
+    }
+    let incomplete: Vec<PackHash> = incomplete.into_iter().map(|(pack, _)| pack).collect();
+    let (incomplete, condemned): (Vec<PackHash>, HashSet<PackHash>) = if packs_on {
+        let condemned = sweep
+            .fully_dead()
+            .into_iter()
+            .chain(sweep.partially_dead())
+            .chain(incomplete.iter().copied())
+            .collect();
+        (incomplete, condemned)
+    } else {
+        (Vec::new(), HashSet::new())
+    };
 
     // `blobs/` two-mark horizon (plan 29 M3a): reuses this same mark's
     // `blob_hashes` rather than a second walk. Bookkeeping is updated
@@ -274,6 +316,8 @@ async fn run_inner(
     // round's first mark, independent of whether anything ends up
     // eligible for deletion this time.
     let all_blobs = list_blobs(&store).await?;
+    let blob_sizes = all_blobs;
+    let all_blobs: HashSet<_> = blob_sizes.keys().copied().collect();
     report.blobs = all_blobs.len();
     let mut blob_candidates = load_blob_candidates(&store).await?;
     let eligible_blobs = update_blob_candidates(
@@ -285,9 +329,36 @@ async fn run_inner(
     );
     report.blob_candidates = blob_candidates.first_seen_ms.len();
     report.blobs_eligible = eligible_blobs.len();
+    let eligible_blobs = if blobs_on {
+        eligible_blobs
+    } else {
+        report.blobs_waiting = GcWaiting {
+            objects: eligible_blobs.len() as u64,
+            bytes: eligible_blobs
+                .iter()
+                .filter_map(|hash| blob_sizes.get(hash))
+                .sum(),
+        };
+        HashSet::new()
+    };
 
     if verify_only {
         return Ok(report);
+    }
+    // A publisher defers for as long as a blob it names is listed, and a
+    // round that stopped between condemning and clearing leaves the list
+    // behind. Rounds that condemn no blob must still clear it.
+    if !blobs_on
+        && !constellation_store_s3::read_condemned_blobs(&store)
+            .await?
+            .is_empty()
+    {
+        lease
+            .renew()
+            .await
+            .context("metadata GC stopped before clearing a left-over condemned-blob list")?;
+        constellation_store_s3::publish_condemned_blobs(&store, &HashSet::new(), now as u64, now)
+            .await?;
     }
     if condemned.is_empty() && eligible_blobs.is_empty() {
         save_blob_candidates(&store, &blob_candidates).await?;
@@ -295,9 +366,14 @@ async fn run_inner(
     }
 
     // 4. Handshake: condemn, wait, re-mark.
-    constellation_store_s3::publish_condemned_packs(&store, &condemned, now as u64, now).await?;
-    constellation_store_s3::publish_condemned_blobs(&store, &eligible_blobs, now as u64, now)
-        .await?;
+    if packs_on {
+        constellation_store_s3::publish_condemned_packs(&store, &condemned, now as u64, now)
+            .await?;
+    }
+    if blobs_on {
+        constellation_store_s3::publish_condemned_blobs(&store, &eligible_blobs, now as u64, now)
+            .await?;
+    }
     lease
         .hold_for(config.grace)
         .await
@@ -405,10 +481,14 @@ async fn run_inner(
     }
 
     // 6. Nothing condemned remains to protect.
-    constellation_store_s3::publish_condemned_packs(&store, &HashSet::new(), now as u64, now)
-        .await?;
-    constellation_store_s3::publish_condemned_blobs(&store, &HashSet::new(), now as u64, now)
-        .await?;
+    if packs_on {
+        constellation_store_s3::publish_condemned_packs(&store, &HashSet::new(), now as u64, now)
+            .await?;
+    }
+    if blobs_on {
+        constellation_store_s3::publish_condemned_blobs(&store, &HashSet::new(), now as u64, now)
+            .await?;
+    }
     tracing::info!(
         commits_deleted = report.commits_deleted.len(),
         packs_deleted = report.packs_deleted,
@@ -457,8 +537,8 @@ async fn save_blob_candidates(
 /// Every object under `blobs/`, by address.
 async fn list_blobs(
     store: &Arc<dyn ObjectStore>,
-) -> Result<HashSet<constellation_mtree::BlobHash>> {
-    let mut out = HashSet::new();
+) -> Result<std::collections::HashMap<constellation_mtree::BlobHash, u64>> {
+    let mut out = std::collections::HashMap::new();
     for object in store
         .list(Some(&layout::blobs_prefix()))
         .try_collect::<Vec<_>>()
@@ -469,7 +549,7 @@ async fn list_blobs(
             .filename()
             .and_then(constellation_mtree::NodeHash::from_hex)
         {
-            out.insert(constellation_mtree::BlobHash(hash.0));
+            out.insert(constellation_mtree::BlobHash(hash.0), object.size);
         }
     }
     Ok(out)
@@ -537,6 +617,40 @@ async fn expired_commits(
         }
     }
     Ok(expired)
+}
+
+/// [`expired_commits`] while commits are not deleted: the chain then only
+/// grows, so age is read from one LIST rather than from a GET of every old
+/// commit in every round.
+async fn aged_commits(
+    store: &Arc<dyn ObjectStore>,
+    retention: usize,
+    retention_ms: i64,
+    now: i64,
+) -> Result<(Vec<u64>, GcWaiting)> {
+    let mut listed: Vec<(u64, i64, u64)> = store
+        .list(Some(&layout::commits_prefix()))
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .filter_map(|object| {
+            let seq = u64::from_str_radix(object.location.filename()?, 16).ok()?;
+            Some((seq, object.last_modified.timestamp_millis(), object.size))
+        })
+        .collect();
+    listed.sort_unstable();
+    let keep_from = listed.len().saturating_sub(retention);
+    let mut expired = Vec::new();
+    let mut waiting = GcWaiting::default();
+    for (seq, modified_ms, size) in listed.into_iter().take(keep_from) {
+        if now - modified_ms <= retention_ms {
+            break;
+        }
+        expired.push(seq);
+        waiting.objects += 1;
+        waiting.bytes += size;
+    }
+    Ok((expired, waiting))
 }
 
 /// Every commit on the bucket except `expired`.
@@ -636,7 +750,7 @@ async fn old_incomplete(
     store: &Arc<dyn ObjectStore>,
     catalog: &PackCatalog,
     cutoff_ms: i64,
-) -> Result<Vec<PackHash>> {
+) -> Result<Vec<(PackHash, u64)>> {
     let incomplete: HashSet<PackHash> = catalog.incomplete().iter().copied().collect();
     if incomplete.is_empty() {
         return Ok(Vec::new());
@@ -651,7 +765,7 @@ async fn old_incomplete(
             continue;
         };
         if incomplete.contains(&hash) && object.last_modified.timestamp_millis() <= cutoff_ms {
-            old.push(hash);
+            old.push((hash, object.size));
         }
     }
     Ok(old)
@@ -749,6 +863,7 @@ mod tests {
             threads: 2,
             horizon_ms: 0,
             grace: Duration::ZERO,
+            deletes: Deletes::all_for_tests(),
         }
     }
 
@@ -885,6 +1000,140 @@ mod tests {
             .await
             .unwrap();
         assert!(again.commits_deleted.is_empty());
+    }
+
+    async fn keys(store: &Arc<dyn ObjectStore>, prefix: &object_store::path::Path) -> Vec<String> {
+        let mut keys: Vec<String> = store
+            .list(Some(prefix))
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        keys.sort();
+        keys
+    }
+
+    /// ADR-95: with production settings a round over commits past
+    /// retention, dead packs, partially dead ones, an old body without its
+    /// index and a dead blob deletes and writes none of them, condemns
+    /// nothing and reports them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_production_round_deletes_no_pack_or_blob() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut lease = gc_lease(&store).await;
+        let meta = Arc::new(crate::mtree_publish::test_meta());
+        let dir = TempDir::new().unwrap();
+        let mut writer = publisher(&meta, &store, &dir);
+        let d = meta.mkdir(ROOT_INO, "d", 0o755, 0, 0).unwrap().ino;
+        for i in 0..400 {
+            meta.create(d, &format!("file-{i:04}"), 0o644, 0, 0)
+                .unwrap();
+        }
+        let target = long_target(7);
+        meta.symlink(ROOT_INO, "gone", &target, 0, 0).unwrap();
+        writer.publish(1).await.unwrap().unwrap();
+        meta.unlink(ROOT_INO, "gone").unwrap();
+        for round in 0..6 {
+            for i in (0..400).step_by(3) {
+                let ino = meta.child_ino(d, &format!("file-{i:04}")).unwrap().unwrap();
+                meta.setattr(ino, Some(0o600 + round), None, None, None, None, None)
+                    .unwrap();
+            }
+            writer.publish(1).await.unwrap().unwrap();
+        }
+        let torn = PackHash::from_hex(&"ab".repeat(32)).unwrap();
+        store
+            .put(&layout::pack(&torn.to_hex()), vec![0u8; 100].into())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let packs_before = keys(&store, &layout::packs_prefix()).await;
+        let blobs_before = keys(&store, &layout::blobs_prefix()).await;
+        assert_eq!(blobs_before.len(), 1);
+        let commits_before = keys(&store, &layout::commits_prefix()).await;
+        assert_eq!(commits_before.len(), 7);
+
+        let mut cfg = config(2);
+        cfg.deletes = Deletes::production();
+        // The first round sees the blob unreferenced, the second finds it
+        // past the (zero) horizon.
+        run(store.clone(), None, &meta, &cfg, false, &mut lease)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let report = run(store.clone(), None, &meta, &cfg, false, &mut lease)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            keys(&store, &layout::commits_prefix()).await,
+            commits_before
+        );
+        assert!(report.commits_deleted.is_empty(), "{report:?}");
+        assert_eq!(report.commits_waiting.objects, 5, "{report:?}");
+        assert!(report.commits_waiting.bytes > 0);
+        assert_eq!(keys(&store, &layout::packs_prefix()).await, packs_before);
+        assert_eq!(keys(&store, &layout::blobs_prefix()).await, blobs_before);
+        assert!(report.packs_dead + report.packs_partially_dead > 0);
+        assert_eq!(report.packs_incomplete_old, 1, "{report:?}");
+        assert_eq!(
+            report.packs_waiting.objects,
+            (report.packs_dead + report.packs_partially_dead + 1) as u64
+        );
+        assert!(report.packs_waiting.bytes > 100, "{report:?}");
+        assert_eq!(
+            report.blobs_waiting,
+            GcWaiting {
+                objects: 1,
+                bytes: store
+                    .head(&object_store::path::Path::from(blobs_before[0].as_str()))
+                    .await
+                    .unwrap()
+                    .size
+            }
+        );
+        assert_eq!(
+            (
+                report.packs_deleted,
+                report.packs_rewritten,
+                report.packs_written
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(report.blobs_deleted, 0);
+        for pointer in [layout::gc_condemned_packs(), layout::gc_condemned_blobs()] {
+            assert!(store.head(&pointer).await.is_err(), "{pointer} published");
+        }
+    }
+
+    /// A round that stopped between condemning a blob and clearing the
+    /// list would leave every publisher of it deferring for ever, since no
+    /// later round condemns a blob.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_production_round_clears_a_left_over_condemned_blob_list() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut lease = gc_lease(&store).await;
+        let meta = Arc::new(crate::mtree_publish::test_meta());
+        let dir = TempDir::new().unwrap();
+        let mut writer = publisher(&meta, &store, &dir);
+        meta.symlink(ROOT_INO, "link", &long_target(8), 0, 0)
+            .unwrap();
+        writer.publish(1).await.unwrap().unwrap();
+        let hash = constellation_store_s3::BlobStore::new(store.clone(), Hasher::Plain)
+            .hash(long_target(8).as_bytes());
+        let condemned: HashSet<_> = [hash].into_iter().collect();
+        constellation_store_s3::publish_condemned_blobs(&store, &condemned, 1, 0)
+            .await
+            .unwrap();
+        let mut cfg = config(64);
+        cfg.deletes = Deletes::production();
+        run(store.clone(), None, &meta, &cfg, false, &mut lease)
+            .await
+            .unwrap();
+        assert!(constellation_store_s3::read_condemned_blobs(&store)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// The delete-vs-dedup handshake on the publisher side: a pack a GC

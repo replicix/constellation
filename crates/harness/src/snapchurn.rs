@@ -759,18 +759,7 @@ fn live(seed: u64) -> Result<()> {
     assert_replica_clean(&client)?;
     assert_prefix_empty(&env.direct_endpoint, &format!("{prefix}/snaps/"), "snaps/")?;
     audit.event(None, "gc", None, None, json!({}))?;
-    let output = client.gc_run()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "snapshot-churn GC failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_prefix_empty(
-        &env.direct_endpoint,
-        &format!("{prefix}/chunks/"),
-        "user chunks after cleanup GC",
-    )?;
+    assert_every_chunk_waits(&client).context("after the cleanup GC")?;
     client.unmount()?;
 
     eprintln!(
@@ -1248,13 +1237,7 @@ fn apply_event(
                 &format!("{bucket_prefix}/snaps/"),
                 "replay snaps/",
             )?;
-            let output = client.gc_run()?;
-            anyhow::ensure!(output.status.success(), "replay GC failed");
-            assert_prefix_empty(
-                &env.direct_endpoint,
-                &format!("{bucket_prefix}/chunks/"),
-                "replay chunks/",
-            )?;
+            assert_every_chunk_waits(client).context("replay GC")?;
             return Ok(());
         }
         "quiesce" => return Ok(()),
@@ -1302,6 +1285,20 @@ fn assert_prefix_empty(endpoint: &str, prefix: &str, what: &str) -> Result<()> {
         .call()?
         .into_string()?;
     anyhow::ensure!(!body.contains("<Key>"), "{what} is not empty: {body}");
+    Ok(())
+}
+
+/// Nothing is left to reference a chunk, so a GC round must find every one
+/// unreferenced. Deletion is switched off: it deletes none of them.
+fn assert_every_chunk_waits(client: &Client) -> Result<()> {
+    let report = crate::scenarios::gc_report(&client.gc_run()?)?;
+    let waiting = crate::scenarios::chunk_candidates(&report).len() as u64;
+    anyhow::ensure!(
+        report["census"]["chunk_objects"].as_u64() == Some(waiting)
+            && report["deletion"]["chunks"]["objects"].as_u64() == Some(waiting)
+            && report["deleted"].as_array().is_some_and(Vec::is_empty),
+        "a chunk is still referenced, or one was deleted: {report}"
+    );
     Ok(())
 }
 

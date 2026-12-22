@@ -10778,3 +10778,78 @@ See: `crates/store-s3/src/mount.rs`, `crates/meta/src/store/mount.rs`,
 `crates/engine/src/mount_adopt.rs`, `crates/engine/src/mount_record.rs`,
 `crates/engine/src/backend.rs` (`LocalDirStore`), `crates/engine/src/forward.rs`
 (`next_system_rid`), `crates/meta/src/rid.rs` (`INC_LIMIT`).
+
+## ADR-95: GC deletes nothing until each class is proved safe
+
+**Status**: decided December 2026, a stop-gap against reproduced data loss.
+
+**Context**: a GC round decides that an object is unneeded and later sends a
+DELETE. Nothing ties that DELETE to what the round saw: the object store has
+no conditional DELETE we may rely on (ADR-27), a DELETE can land late, and a
+writer can name the object again in between. Tests reproduce the loss for
+chunks, blobs, packs and snapshot objects. They also reproduce it for log
+retention: a holder's segment `PUT` is still on its way while another node
+takes over and writes on, retention frees the slot, the `PUT` then succeeds,
+and the holder drops journal rows that no replica will apply. A commit slot
+freed by commit retention can be taken by a late publish in the same way.
+
+**Decision**: only an object that a test proved safe to delete may be
+deleted. No class has that proof, so GC, compaction and `fsck --repair`
+delete no chunk, blob, pack (body or `.idx`), snapshot object, log segment
+or commit. A round marks, counts and reports what waits. The only switch is
+`gc::deletes_enabled` in the engine; there is deliberately no variable or
+key, so no deployment can turn it on. A class is switched on by the change
+that proves its DELETE safe, with the test that fails without that proof.
+
+**DELETEs that remain**, none of them sent by a GC round:
+
+- *Inbox batches* (the holder after it ran one, a takeover's drain, a
+  requester abandoning one of an older epoch). A batch is a request, never
+  the only copy of acknowledged work: the requester keeps the operation
+  until it sees the outcome and sends it again under a new epoch. This is a
+  reason, not a proof. A commit carries no inbox position, so a node that
+  starts from one can run a consumed batch again, whether the batch was
+  kept or a late duplicate `PUT` re-created a deleted one; that is a known
+  defect with its own fix. Keeping every batch would make each takeover run
+  them all again, so this DELETE stays on.
+- *This node's own hold* (`holds/<node>.json`, withdrawn when nothing is
+  held). Holds only protect data from GC, and GC deletes none. To be
+  revisited before any class is switched on: a late withdrawal can remove
+  the next hold.
+- *A snapshot object*, on a user's or a schedule's snapshot delete. That is
+  the requested deletion, not a collection. A late one can remove the object
+  of a re-created `path@name`; the replicated row still roots the tree and a
+  round writes the object again, and nothing it names is collected.
+- *Probe objects* the store checks write under keys of their own.
+
+`fsck` also removes temporary files in the node's local cache.
+
+**`fsck --repair` never deletes what it quarantines.** It copies a corrupt
+log segment to `quarantine/`, reports it and leaves it in its slot. A freed
+slot is dangerous in its own right, so this rule stays when deletes come
+back. A segment that could not be fetched is not judged at all: fsck
+retries, reports it as not checked and exits non-zero. There is no repair
+for a truly corrupt segment.
+
+**Rejected**: relying on the GC horizon or completion retention (clocks,
+which a suspended machine outlives); shipping one class's fix at a time
+while the others keep deleting.
+
+**Upgrading**: stop constellation on all nodes, upgrade them all, then
+start them. Do not run old and new versions side by side: an older binary
+still deletes. Slots that an older version freed stay vacant, and a process
+paused since before the upgrade could still land a segment in one; stopping
+every node ends those processes. From then on no slot is freed. A holder
+writes to the slot after the last one it read from the log: a takeover reads
+to the head, and checks for a pruned gap, before its first segment, and a
+restarted node re-reads the log before it ships what its journal still
+holds. The one case without the gap check is a node re-claiming a lease that
+still names it, which trusts its own replica's position; do not restore a
+node's state from an older copy.
+
+**Consequences**: the bucket grows without bound with every overwrite,
+unlink, shipped segment and commit. Every pack index is read by a mount, a
+round reads LISTs that only lengthen, and `fsck` reads the whole log. An
+orphan snapshot object keeps its `path@name` from being reused. Binaries
+older than this decision still delete, so every node that can run GC must be
+upgraded.

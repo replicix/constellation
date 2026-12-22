@@ -2918,6 +2918,40 @@ eviction** (LRU over clean chunks, §7) is per-node and needs no
 coordination — deleting a local copy loses nothing. **Bucket GC** reclaims
 shared objects and is coordinated as follows.
 
+### Deletion is switched off (ADR-95)
+
+**A GC round deletes nothing: no chunk, blob, pack (body or `.idx`),
+snapshot object, log segment or commit.** A DELETE can remove an object
+that a writer has come to rely on again, or free a log slot that a late
+`PUT` then fills, so only an object that a test proved safe to delete may
+still be deleted
+([ADR-95](DECISIONS.md#adr-95-gc-deletes-nothing-until-each-class-is-proved-safe),
+which lists the DELETEs that remain outside a round). The switch is one
+function in the engine (`gc::deletes_enabled`); no environment variable or
+config key changes it.
+
+A round still tails, marks, counts and reports. It publishes no condemned
+list (and clears a left-over blob list, which publishers would otherwise
+defer on for ever), skips compaction, which would only add copies, and
+skips the grace wait. The report (`deletion`), a `warn` log line per round
+and `status` (`gc`) say which classes are off and how many objects and
+bytes wait, as of the last round that node ran.
+
+**The bucket only grows**, without bound: chunks, blobs, packs and their
+indexes, orphan snapshot objects, the log, the commit chain and
+`gc/blob-candidates.json`. A bootstrap still starts from the head commit
+and replays only the log after it, but it reads every pack index, so mount
+time, round time and `fsck` time (which reads every log segment) grow with
+the history. Nothing warns about it beyond the report. An orphan snapshot
+object also keeps its `path@name` taken and its chunks pinned.
+
+`fsck --repair` copies a corrupt log segment to `quarantine/` and leaves it
+in place: it never deletes what it quarantines, and there is no repair for
+a corrupt segment. A segment it cannot fetch is reported as not checked.
+
+The rest of this section describes the rounds as they run for a class
+that is switched on.
+
 ### Who runs it
 
 One node at a time, holding the `_gc` singleton lease (`leases/_gc.json`),

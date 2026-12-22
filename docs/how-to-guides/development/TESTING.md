@@ -1657,15 +1657,27 @@ wrapper (for example Chromium from `zenika/alpine-chrome` in docker with
 host networking and `/tmp` shared), `WEBUI_SHOT`/`WEBUI_EDITOR_SHOT` place
 the screenshots.
 
+GC deletes nothing in a release build (ADR-95), so the scenarios below assert what is reported as *waiting* and
+that it is still stored. The delete paths are exercised by the engine's lib
+tests, which alone can build the policy that allows them
+(`Deletes::all_for_tests`, `cfg(test)`).
+`a_production_round_deletes_no_chunk_or_snapshot_object`,
+`a_production_round_deletes_no_pack_or_blob` (commits too),
+`a_production_round_deletes_no_log_segment` and
+`a_production_round_clears_a_left_over_condemned_blob_list` run the
+production policy; switching on any one class in `deletes_enabled` fails one
+of the first three. The `log-retention-gap-*` scenarios remove the waiting
+segments themselves, as an older binary's round would.
+
 Phase 8a adds three destructive-integrity scenarios:
 
 - `gc-lifecycle` creates live, dead, and snapshot-only chunks under a
-  zero-second test horizon. Reference GC must remove only the dead chunk,
-  preserve both root classes, and write deletion evidence to `gc/journal/`.
-- `gc-dedup-race` starts GC, waits until `gc/condemned.json` is visible, then
-  commits identical content during the full-TTL wait. The writer must
-  re-upload the condemned hash and the completed file must remain byte-exact
-  after the collector's final recheck.
+  zero-second test horizon. Deletion is switched off (ADR-95): the dead chunk
+  must be reported as waiting and still be stored, and neither rooted chunk
+  may be a candidate.
+- `gc-dedup-race` commits content identical to a dead chunk while a GC round
+  runs. Nothing may be condemned and the completed file must remain
+  byte-exact.
 - `fsck-repair` removes a referenced bucket chunk while retaining its local
   cache copy, uploads an old-enough orphan, and plants a torn log segment. It
   asserts exit codes 1 (detected), 2 (repaired), then 0 (clean), remounts, and
@@ -1757,11 +1769,11 @@ metadata commit chain:
   rounds, forces a metadata commit per round (taking and immediately deleting
   a snapshot publishes one), and runs `constellation gc` with a two-commit
   retention window (`CONSTELLATION_COMMIT_RETENTION=2`,
-  `..._RETENTION_S=0`, unpaced compaction). The `packs/` byte footprint of
-  the late rounds must stay within 1.5x the early rounds', and a fresh node
-  must then bootstrap from the surviving commit to the oracle. Seed 42
-  measured a flat ~43.8 KB from round 2 on; without GC it grows ~20 KB a
-  round.
+  `..._RETENTION_S=0`). With pack deletion switched off (ADR-95) no round may
+  remove a `packs/` object or rewrite a pack, the dead packs must be reported
+  as waiting, and a fresh node must then bootstrap from the surviving commit
+  to the oracle. Until the switch is back the footprint plateau it is named
+  for is not checked.
 - `commit-strips-pending-upload` accepts a plan 28 commit as the mid-flight
   bootstrap base (plan 29 M0b retired the legacy `VACUUM INTO` checkpoint
   entirely, so a commit is now the only mid-flight base there is).
