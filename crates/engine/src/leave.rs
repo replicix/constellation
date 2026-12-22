@@ -1633,6 +1633,29 @@ mod tests {
         }
     }
 
+    /// Only an unknown outcome refuses a write that has waited long enough: a
+    /// leave under way will say how it ended.
+    #[test]
+    fn a_write_out_of_patience_is_refused_only_when_the_outcome_is_unknown() {
+        let view = Arc::new(crate::lease::LeaseView::default());
+        let shut = Shut::new(view.clone(), open_meta()).unwrap();
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(|| view.leave_gate.enter(Duration::ZERO).is_some());
+            std::thread::sleep(Duration::from_millis(400));
+            let early = waits.is_finished();
+            shut.outcome_unknown();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !waits.is_finished() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let refused = waits.is_finished();
+            drop(shut);
+            assert!(!early, "refused while the leave was under way");
+            assert!(refused, "not refused with the outcome unknown");
+            assert!(!waits.join().unwrap(), "passed a shut gate");
+        });
+    }
+
     /// A store that does not answer refuses the leave within the bound.
     #[tokio::test(start_paused = true)]
     async fn a_leave_without_s3_is_refused() {
