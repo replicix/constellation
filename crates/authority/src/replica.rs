@@ -765,6 +765,15 @@ pub trait Replica {
         op: Option<&MutateOp>,
         group_through: u64,
     ) -> Result<constellation_meta::StreamPremise, MetaError>;
+    /// The oldest row such ops wait for, for a warning (`Meta::oldest_cause`).
+    fn oldest_cause(&self) -> Option<constellation_meta::CauseRow>;
+    /// ADR-101: whether the root's own changes a strand took back, of those
+    /// `deps` reach, are there again (`Meta::stranded_causes`).
+    fn stranded_causes(
+        &self,
+        gen: u64,
+        deps: &Position,
+    ) -> Result<constellation_meta::StreamPremise, MetaError>;
     /// ADR-55: the unshipped appends an op submitted now depends on
     /// (`Meta::unshipped_append_tips`).
     fn unshipped_append_tips(
@@ -2156,6 +2165,18 @@ impl Replica for Meta {
 
     fn holder_append_tip(&self) -> u64 {
         Meta::holder_append_tip(self)
+    }
+
+    fn oldest_cause(&self) -> Option<constellation_meta::CauseRow> {
+        Meta::oldest_cause(self).ok().flatten()
+    }
+
+    fn stranded_causes(
+        &self,
+        gen: u64,
+        deps: &Position,
+    ) -> Result<constellation_meta::StreamPremise, MetaError> {
+        Meta::stranded_causes(self, gen, deps)
     }
 
     fn stream_premise(

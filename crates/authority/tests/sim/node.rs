@@ -1155,6 +1155,9 @@ impl NodeHandle {
         if env.ignore_unshipped_appends {
             meta.set_append_rule_off_for_tests();
         }
+        if env.own_stream_honours_on_record {
+            meta.set_root_change_rule_off_for_tests();
+        }
         let mut cfg = (env.config)(id, incarnation);
         cfg.skip_deleg_dep_wait = env.skip_deleg_dep_wait;
         cfg.skip_deps_overflow_hold = env.skip_deps_overflow_hold;

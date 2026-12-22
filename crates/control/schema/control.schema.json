@@ -4666,6 +4666,18 @@
             "$ref": "#/$defs/UnconfirmedFileStatus"
           },
           "type": "array"
+        },
+        "waiting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitingOpsStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Operations that wait here until an earlier change is in the log\n(ADR-101). `None`: none does."
         }
       },
       "required": [
@@ -11972,6 +11984,65 @@
         "node",
         "strict",
         "previous_root"
+      ],
+      "type": "object"
+    },
+    "WaitingOpsStatus": {
+      "description": "Operations in a directory this node orders itself that wait until an earlier\nchange is in the log. One that waits past its deadline fails with `EIO`, not\nexecuted.",
+      "properties": {
+        "node": {
+          "description": "The node whose program made it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "oldest_ms": {
+          "description": "Milliseconds the oldest of them has waited.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ops": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths": {
+          "description": "What it changed (inode numbers, for those with no path now).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "repair": {
+          "description": "What to do about it.",
+          "type": "string"
+        },
+        "rid": {
+          "description": "Its request id, `node.incarnation.seq`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "row": {
+          "description": "The oldest change that is not in the log: its journal seq.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ops",
+        "oldest_ms",
+        "paths",
+        "repair"
       ],
       "type": "object"
     },

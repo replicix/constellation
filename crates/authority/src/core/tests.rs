@@ -113976,9 +113976,59 @@ mod root_own_sticky {
             !accepted(&out, rid),
             "answered on a row only this root's journal holds"
         );
+        // Its wait costs one ship, which starts at once and serves every op that
+        // waits.
+        let polls = |out: &[Action]| {
+            let at_once = |a: &&Action| matches!(a, Action::SetTimer { after_ms: 0, kind, .. } if *kind == TimerKind::Poll);
+            out.iter().filter(at_once).count()
+        };
+        assert!(h.core.ship_wanted_now(), "the round waits for the timer");
+        assert_eq!(polls(&out), 1, "{out:?}");
+        let round = h.core.poll_timer.expect("armed");
+        h.step(Event::Timer { id: round });
+        assert!(h.core.job.is_some(), "premise: the round is under way");
+        let (second, out) = submit_in(&mut h, 2, dirs[0], "second");
+        assert_eq!(polls(&out), 0, "a second round beside the first: {out:?}");
+        assert_eq!(h.core.stats.deps_cap_open, 2);
+        let cause = h.meta.oldest_cause().unwrap().expect("pending");
+        assert_eq!(cause.seq, named, "what `status` names");
         mkdir(&h, "later");
         let out = ship(&mut h, named);
         assert!(accepted(&out, rid), "held by a later row: {out:?}");
+        assert!(accepted(&out, second), "{out:?}");
+        assert_eq!(h.core.stats.deps_cap_open, 0);
+    }
+
+    /// A deposition takes the root's own row back while an own-stream op waits for
+    /// it: the op ends refused, having run nowhere, also when the next root's log
+    /// moves on.
+    #[test]
+    fn a_deposition_takes_back_no_answered_op_that_rests_on_the_roots_own_row() {
+        let (mut h, dirs, _own, _far) = own_stream_beside_an_unshipped_append();
+        let append = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, append).unwrap();
+        let root = constellation_fs_core::types::ROOT_INO;
+        constellation_meta::MetaStore::mkdir(&h.meta, root, "cause", 0o755, 0, 0).unwrap();
+        let (rid, mut all) = submit_in(&mut h, 1, dirs[0], "marker");
+        all.extend(depose_to_node_2(&mut h));
+        assert!(
+            h.meta.lookup(root, "cause").unwrap().is_none(),
+            "premise: stranded"
+        );
+        let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+        Replica::apply_segment(&h.meta, seq, 2, 1_000, &[], &[], &[]).unwrap();
+        for _ in 0..4 {
+            h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+            all.extend(h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: Vec::new(),
+            }));
+            all.extend(fire_due_waits(&mut h));
+        }
+        all.extend(fire_until_answered(&mut h, rid));
+        assert!(!accepted(&all, rid), "answered without its cause");
+        assert!(replies(&all).iter().any(|(r, _)| *r == rid), "it hangs");
+        assert!(h.meta.lookup(dirs[0], "marker").unwrap().is_none());
     }
 
     /// A replay is an op this node may have acknowledged. One that waits in the
@@ -113993,8 +114043,17 @@ mod root_own_sticky {
             queue_seq: 1,
             deps: Default::default(),
         };
-        h.meta.session().void_stream(far, 0);
-        h.meta.session().note_void_cut(far, 0);
+        let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+        let end = LogRecord::DelegateNodeEnded {
+            node: 2,
+            gen: far,
+            through: 0,
+        };
+        Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], &[end]).unwrap();
+        assert!(
+            h.meta.deps_lost_deps(&deps_on(far, 1)),
+            "premise: the stream ended without the row"
+        );
         for _ in 0..4 {
             h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
             out.extend(h.step(Event::Activity {
@@ -117480,7 +117539,7 @@ mod root_own_sticky {
     #[test]
     fn a_deposition_does_not_release_an_own_stream_op_waiting_for_a_root_row() {
         for far in [false, true] {
-            let (mut h, dirs, d, _r_rid, _rows) = grant_over_an_unshipped_row(far);
+            let (mut h, dirs, d, r_rid, _rows) = grant_over_an_unshipped_row(far);
             let tip = h.meta.journal_tip().unwrap();
             // `a` is on the very name `r` created: the two do not commute.
             let (a_rid, out) = if far {
@@ -117506,6 +117565,7 @@ mod root_own_sticky {
             };
             assert_eq!(h.meta.delegate_idx(d.gen).unwrap(), 0, "far {far}: {out:?}");
             assert_eq!(h.meta.journal_tip().unwrap(), tip, "far {far}");
+            let r_ino = h.meta.lookup(dirs[0], "r").unwrap().expect("journaled").ino;
             depose_to_node_2(&mut h);
             for _ in 0..4 {
                 h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
@@ -117525,7 +117585,8 @@ mod root_own_sticky {
             }
             // The successor's first segment passes the root's position
             // `(1, tip)` that `a` waits for as any holder does (a deposed
-            // root is judged by the full position, not its own stream): the
+            // root is judged by the full position, not its own stream), and
+            // carries the stranded row, for which `a` waits by its rid: the
             // parked op runs, after the rows the root had journaled. (The
             // stranded row `r` is a gated one, kept as a member copy of the
             // group and not queued for replay: its requester's retry and the
@@ -117533,7 +117594,19 @@ mod root_own_sticky {
             // is executed by the node's own path, not in the stream. A far
             // `a` is a forward the new root's node answers itself, not this
             // core's to run: only the root's own client is checked here.)
-            Replica::apply_segment(&h.meta, 2, 2, 0, &[], &[], &[]).unwrap();
+            let r = [
+                LogRecord::Create {
+                    parent: dirs[0],
+                    name: "r".into(),
+                    ino: r_ino,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 5,
+                },
+                LogRecord::Completed { rid: r_rid },
+            ];
+            Replica::apply_segment(&h.meta, 2, 2, 0, &[], &[], &r).unwrap();
             if far {
                 continue;
             }
@@ -117595,6 +117668,7 @@ mod root_own_sticky {
     fn the_control_that_honours_on_the_record_alone_runs_ahead_of_a_root_row() {
         let (mut h, dirs) = root_with_peer(Some(500));
         h.core.cfg.own_stream_honours_on_record = true;
+        h.meta.set_root_change_rule_off_for_tests();
         let (r, out) = submit_in(&mut h, 1, dirs[0], "r");
         assert!(!accepted(&out, r), "{out:?}");
         root_dominates(&mut h, dirs[0]);
@@ -117790,10 +117864,11 @@ mod root_own_sticky {
 
     /// T4 (R-H, scope): an unshipped root row delays the honour of the own
     /// stream only if its keys resolve to the stream: a row of `/` does not
-    /// (a poisoned `/` row must not park the subtree), a row under the
-    /// granted directory does. Fails on the parent for the row of `/`.
+    /// (a `/` row that cannot ship must not end the grant), a row under the
+    /// granted directory does. An op waits for either: a deposition would
+    /// take back the row its client may have seen, and not the op (ADR-101).
     #[test]
-    fn an_unshipped_root_row_delays_the_own_stream_only_on_its_keys() {
+    fn an_unshipped_root_row_delays_the_honour_only_on_its_keys() {
         for under_dir in [false, true] {
             let (mut h, dirs) = root_with_peer(Some(500));
             let parent = if under_dir { dirs[0] } else { ROOT_INO };
@@ -117806,17 +117881,19 @@ mod root_own_sticky {
             let record = h.meta.journal_tip().unwrap();
             h.core.note_shipped(&[record], 0);
             activity(&mut h);
-            let (a, out) = submit_in(&mut h, 2, dirs[0], "a");
             assert_eq!(
-                accepted(&out, a),
+                h.core.own_honoured(d.gen),
                 !under_dir,
-                "under_dir {under_dir}: {out:?}"
-            );
-            assert_eq!(
-                h.meta.delegate_idx(d.gen).unwrap(),
-                u64::from(!under_dir),
                 "under_dir {under_dir}"
             );
+            let (a, out) = submit_in(&mut h, 2, dirs[0], "a");
+            assert!(!accepted(&out, a), "under_dir {under_dir}: {out:?}");
+            assert_eq!(h.meta.delegate_idx(d.gen).unwrap(), 0);
+            let tip = h.meta.journal_tip().unwrap();
+            constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
+            let out = activity(&mut h);
+            assert!(accepted(&out, a), "under_dir {under_dir}: {out:?}");
+            assert_eq!(h.meta.delegate_idx(d.gen).unwrap(), 1);
         }
     }
 

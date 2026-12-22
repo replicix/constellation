@@ -3156,6 +3156,8 @@ pub struct Stats {
     pub deps_cap_max_ms_left: u64,
     /// Ops the cap holds now (gauge, set at every event).
     pub deps_cap_open: u64,
+    /// The ms the oldest of them has waited (gauge).
+    pub deps_cap_oldest_ms: u64,
     /// Own ops the cap holds that no armed deadline ends, counted at each
     /// event (the simulation's oracle: always 0).
     pub deps_cap_undated: u64,
@@ -4010,7 +4012,8 @@ pub struct Core {
     /// journal, and the delegate parks it until the root's log brings
     /// them): the round that ships them is wanted at once, not after the
     /// timer wheel's tick (`ship_wanted_now`). Cleared when a round
-    /// begins.
+    /// begins. An op of a stream this node holds that waits for such rows
+    /// (ADR-101) asks for it too.
     ship_for_forward: bool,
     /// The dead-root check's lease read is in flight (`dead_root_check`).
     dead_root_get: bool,
@@ -4407,7 +4410,8 @@ impl Core {
     /// Whether a zero-wait poll should start its round at once rather
     /// than through the driver's timer wheel: only while a forward of
     /// this root waits at a delegate for rows the root has not shipped
-    /// (`send_forward`). Any other nudge keeps the wheel's tick, which
+    /// (`send_forward`), or an op waits for them here
+    /// (`ship_for_waiter`). Any other nudge keeps the wheel's tick, which
     /// lets the op's own acknowledgement (a backup's ack, a reply) be
     /// taken before the round's segment build occupies the core.
     /// Scheduling only: which rows ship, and in what order, is the same.

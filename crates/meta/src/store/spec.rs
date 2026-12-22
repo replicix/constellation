@@ -2387,6 +2387,9 @@ fn strand_local_tx(
     meta.forget_stranded_outcome_tx(tx, rid, first..=row.last)?;
     meta.forget_recent(rid);
     let records: Vec<LogRecord> = rows.into_iter().map(|(_, rec)| rec).collect();
+    if row.gen == 0 && row.epoch != 0 && !log_carries(&*tx, meta, &rid)? {
+        meta.note_root_row_stranded(row.epoch, first, rid, &records);
+    }
     // Plan 30 §M13: a refusal this tenure journaled but never shipped was
     // evaluated against state that is being rolled back; its `completed`
     // row must go with it, or this node would answer the rid "refused"

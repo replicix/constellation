@@ -2946,6 +2946,16 @@ impl Core {
         if held_by_rule && decided() {
             turn = StreamTurn::Run;
         }
+        // A replay is an op this node may have acknowledged: not refused. The
+        // execution takes its `deps` afresh, after the replays ahead of it.
+        let replay = || {
+            self.clients
+                .get(&rid)
+                .is_some_and(|c| matches!(c.origin, super::client::Origin::Replay { .. }))
+        };
+        if turn == StreamTurn::Refuse && from == 0 && replay() {
+            turn = StreamTurn::Run;
+        }
         let strands = self.stats.local_rolled_back + self.stats.rows_member_copied;
         if let Ok(mut ops) = self.deps_cap_ops.lock() {
             if matches!(turn, StreamTurn::Unproven | StreamTurn::Absent) {
@@ -2959,6 +2969,32 @@ impl Core {
             }
         }
         turn
+    }
+
+    /// The deadline of this node's own op `rid`: if it still waits for a row
+    /// that is not in the log, say so. Its caller hears only `EIO`.
+    pub(crate) fn warn_premise_wait(&self, rid: Rid, replica: &dyn Replica) {
+        let waits = (self.deps_cap_ops.lock()).is_ok_and(|ops| ops.open.contains_key(&(0, rid)));
+        if !waits {
+            return;
+        }
+        let row = replica.oldest_cause();
+        let (seq, by) = (
+            row.as_ref().map(|r| r.seq),
+            row.as_ref().and_then(|r| r.rid).map(|r| r.node),
+        );
+        let inodes = row.map(|r| r.inos).unwrap_or_default();
+        tracing::warn!(
+            node = self.me(),
+            ?rid,
+            row = ?seq,
+            row_by_node = ?by,
+            ?inodes,
+            "an operation fails with EIO, not executed: it had to wait until an earlier change is \
+             in the log, and that did not ship in time. `constellation status` shows the change \
+             (held.waiting) and what repairs it. If it waits for a chunk on a node that is gone \
+             for good, run `constellation repair drop-held <fs> <ino> --remote`"
+        );
     }
 
     /// What [`Core::stream_turn`]'s verdict `Unproven` was given on.
@@ -3030,6 +3066,10 @@ impl Core {
             *max = (*max).max(ms);
         }
         self.stats.deps_cap_open = ops.open.len() as u64;
+        self.stats.deps_cap_oldest_ms = (ops.open.values())
+            .map(|(first, _)| at.saturating_sub(*first).max(0) as u64)
+            .max()
+            .unwrap_or(0);
     }
 
     pub(crate) fn judge_stream_op(
@@ -3054,6 +3094,15 @@ impl Core {
         };
         if own && replica.deps_lost(deps) {
             return lost;
+        }
+        // A change of this root's own that a deposition took back comes again
+        // by its rid, or is refused: until the log says which, the op waits.
+        if own {
+            match replica.stranded_causes(gen, deps) {
+                Ok(StreamPremise::Holds) => {}
+                Ok(StreamPremise::Lost) if from == 0 => return lost,
+                _ => return StreamTurn::Absent,
+            }
         }
         let here = if own && self.root_tenure() {
             replica.reaches_streams(deps)
@@ -5467,6 +5516,9 @@ impl Core {
             if !honoured {
                 self.deleg_renew_now(now, gen, out);
             }
+            if unproven_at.is_some() {
+                self.ship_for_waiter(now, replica, out);
+            }
             return true;
         }
         self.delegate_execute_now(
@@ -6591,6 +6643,9 @@ impl Core {
                         });
                     }
                     self.arm_stream_tick(now, out);
+                    if unproven_at.is_some() {
+                        self.ship_for_waiter(now, replica, out);
+                    }
                     return;
                 }
                 // The gate ended the generation: nothing ran, so there is no
@@ -8785,6 +8840,7 @@ impl Core {
                 .iter()
                 .any(|p| p.unproven_at.is_some())
                 .then(|| self.premise_stamp(replica));
+            let own = self.is_own_stream(gen);
             let mut candidates: Vec<(usize, NodeId, MutateOp, bool)> = Vec::new();
             let mut refused = Vec::new();
             let mut judged = Vec::new();
@@ -8800,7 +8856,7 @@ impl Core {
                 // it is told so, not kept until the append ships.
                 let old = now.wait.since(p.arrived)
                     >= i64::try_from(self.dl_t().inbox_read_fresh).unwrap_or(i64::MAX);
-                if p.unproven_at.is_some()
+                if (p.unproven_at.is_some() || (own && !p.held))
                     && old
                     && self.stale_park(now, gen, p, replica) == Some(StalePark::WaitAge)
                 {

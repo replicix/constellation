@@ -2676,6 +2676,30 @@ pub struct HeldStatus {
     /// of `inodes`: a chunk that neither S3 nor the cache has.
     #[serde(default)]
     pub unconfirmed: Vec<UnconfirmedFileStatus>,
+    /// Operations that wait here until an earlier change is in the log
+    /// (ADR-101). `None`: none does.
+    #[serde(default)]
+    pub waiting: Option<WaitingOpsStatus>,
+}
+
+/// Operations in a directory this node orders itself that wait until an earlier
+/// change is in the log. One that waits past its deadline fails with `EIO`, not
+/// executed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WaitingOpsStatus {
+    pub ops: u64,
+    /// Milliseconds the oldest of them has waited.
+    pub oldest_ms: u64,
+    /// The oldest change that is not in the log: its journal seq.
+    pub row: Option<u64>,
+    /// The node whose program made it.
+    pub node: Option<u64>,
+    /// Its request id, `node.incarnation.seq`.
+    pub rid: Option<String>,
+    /// What it changed (inode numbers, for those with no path now).
+    pub paths: Vec<String>,
+    /// What to do about it.
+    pub repair: String,
 }
 
 /// A file whose rows wait until S3 confirms their chunks.

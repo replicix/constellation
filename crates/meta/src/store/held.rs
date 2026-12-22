@@ -1071,6 +1071,13 @@ impl Place {
     }
 }
 
+/// The transaction at `place` stays: `back` has the lowest index of its stream.
+/// (A drop's fill may be journaled after a higher index.)
+fn lower(back: &mut BTreeMap<u64, u64>, place: Place) {
+    let first = back.entry(place.gen).or_insert(place.idx);
+    *first = (*first).min(place.idx);
+}
+
 /// What [`Walk::step`] made of a transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -1205,7 +1212,7 @@ impl Walk {
             }
             self.any_held = true;
             if place.gen != 0 {
-                self.held_gens.entry(place.gen).or_insert(place.idx);
+                lower(&mut self.held_gens, place);
             }
             self.held_inbox.extend(inbox);
             Class::Held
@@ -1216,7 +1223,7 @@ impl Walk {
             }
             self.any_deferred = true;
             if place.gen != 0 {
-                self.deferred_gens.entry(place.gen).or_insert(place.idx);
+                lower(&mut self.deferred_gens, place);
             }
             self.deferred_inbox.extend(inbox);
             Class::Deferred

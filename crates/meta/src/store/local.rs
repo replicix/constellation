@@ -510,6 +510,9 @@ pub(crate) fn put_journal_tx(
         meta.root_tx_hint
             .fetch_max(first, std::sync::atomic::Ordering::Relaxed);
     }
+    if row.gen == 0 || row.appended {
+        meta.note_possible_cause(first);
+    }
     tx.insert(&meta.journal_tx, tx_key(first), postcard::to_allocvec(row)?);
     Ok(())
 }
@@ -2455,10 +2458,7 @@ impl Meta {
     }
 
     /// Whether every row this node appended as the root has shipped (a store
-    /// error: no). While one has not, an op of a stream this node holds is
-    /// not for the fast path: the core orders it
-    /// ([`Self::stream_premise`]). An early look; the store judges again
-    /// under its writer lock.
+    /// error: no).
     pub fn appends_shipped(&self) -> bool {
         self.journal_acked_seq()
             .is_ok_and(|shipped| self.holder_append_tip() <= shipped)
@@ -2555,6 +2555,7 @@ impl Meta {
             .map(|(_, h)| h.last)
             .max()
             .unwrap_or(0);
+        self.note_possible_cause(tip);
         self.holder_append_tip
             .fetch_max(tip, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -2630,6 +2631,7 @@ impl Meta {
             .map(|(first, _)| *first)
             .max()
             .unwrap_or(0);
+        self.note_possible_cause(top);
         self.root_tx_hint
             .fetch_max(top, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -7948,6 +7950,7 @@ mod verbatim_append_tests {
                 Some(rid(1)),
             )
             .unwrap();
+            let _core = crate::AppendGuardScope::core(0);
             for n in 2..=3u64 {
                 meta.delegate_execute(
                     &crate::mutate::MutateOp::Create {

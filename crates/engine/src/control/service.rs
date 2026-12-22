@@ -472,6 +472,8 @@ impl EngineControl {
             },
             held: {
                 let mut status = held::status(&self.meta);
+                status.waiting =
+                    held::waiting(&self.meta, stats.deps_cap_open, stats.deps_cap_oldest_ms);
                 status.drop_sessions_deferred = self.engine.drop_sessions_deferred();
                 status
             },

@@ -1779,6 +1779,10 @@ impl Core {
         replica.unshipped_append_tips(&held).unwrap_or_else(|error| {
             tracing::warn!(node = self.cfg.node_id, %error, "cannot read the unshipped appends");
             let cursors = self.dl.gens.iter().map(|(gen, g)| (*gen, g.cursor));
+            let cursors = cursors.map(|(gen, idx)| {
+                let cut = replica.void_cut(gen).unwrap_or(u64::MAX);
+                (gen, idx.min(cut))
+            });
             cursors.filter(|(gen, idx)| *idx > 0 && !held(*gen)).collect()
         })
     }
@@ -2866,11 +2870,24 @@ impl Core {
         // that ships them now. One round in flight with at most one after
         // it, as for any nudge; only its start is earlier.
         if deps.pending.is_some() {
-            if let Some(epoch) = self.lease.ship_epoch(now, &self.cfg) {
-                if replica.journal_position(epoch).is_some() {
-                    self.ship_for_forward = true;
-                    self.nudge(now, out);
-                }
+            self.ship_for_waiter(now, replica, out);
+        }
+    }
+
+    /// An op waits for rows of this root's journal: ask for the round that
+    /// ships them now. The round takes the whole journal, for every op that
+    /// waits; one that arrives while a round is in flight asks for one more
+    /// after it, however many arrive.
+    pub(crate) fn ship_for_waiter(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if let Some(epoch) = self.lease.ship_epoch(now, &self.cfg) {
+            if replica.journal_position(epoch).is_some() {
+                self.ship_for_forward = true;
+                self.nudge(now, out);
             }
         }
     }
@@ -7230,6 +7247,9 @@ impl Core {
         // its deadline. A delegate's park kept the op, deadline spent,
         // and let it go to the lease path with none (the delegate-restart
         // wedge's op was re-sent for 540 s, never in doubt).
+        if !second {
+            self.warn_premise_wait(rid, replica);
+        }
         let unexecuted =
             recalling && (self.abort_exec_local_park(rid) || self.abort_deleg_own_park(rid));
         let Some(c) = self.clients.get(&rid) else {

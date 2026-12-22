@@ -2,17 +2,20 @@
 //!
 //! A stream row can be answered as soon as it is journaled here, and it
 //! outlives this node's root tenure. A row this node appended as the root for
-//! another delegate does not: a deposition strands it until it is in the
-//! log. So no stream row may be journaled on such an append.
+//! another delegate does not, nor does a row of the root's own outside every
+//! stream: a deposition strands them until they are in the log. So no stream
+//! row may be journaled on one.
 
 use super::local::{
-    decode_journal_origin_key, deleg_idx_key, deleg_log_idx_key, get_journal_tx_head,
-    journal_origin_key, journal_origins_from, journal_records,
+    decode_journal_origin_key, decode_tx_key, deleg_idx_key, deleg_log_idx_key, get_journal_tx,
+    get_journal_tx_head, journal_origin_key, journal_origins_from, journal_records, tx_key,
+    JournalTxHead,
 };
 use super::{journal, kv_get_tx, Meta};
 use crate::error::MetaError;
 use crate::mutate::MutateOp;
 use crate::replay::{NamePrefix, TouchSet};
+use crate::rid::Rid;
 use crate::session::Position;
 use constellation_fs_core::types::ROOT_INO;
 use fjall::Readable;
@@ -21,13 +24,49 @@ use fjall::Readable;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamPremise {
     Holds,
-    /// It rests on an append no proof covers yet: it waits.
+    /// It rests on a row of this root's journal no proof covers yet: it waits.
     Unproven,
     /// This replica does not hold what the `deps` name (a strand took it
     /// back, or it has not arrived): it waits.
     Absent,
     /// The `deps` name a row its generation ended without.
     Lost,
+}
+
+/// An unshipped row of this root's journal outside the streams held here.
+enum Cause<'a> {
+    /// A row of another delegate's stream, appended here.
+    Append,
+    /// A transaction of the root's own journal, outside every stream.
+    Root(&'a [(u64, crate::LogRecord)]),
+}
+
+/// The oldest unshipped row ops of a held stream may wait for
+/// ([`Meta::oldest_cause`]), for a person to find.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CauseRow {
+    pub seq: u64,
+    pub rid: Option<Rid>,
+    /// The inodes it changed, and those of the names it changed.
+    pub inos: Vec<u64>,
+}
+
+/// The one choice of the rows an op of this node's own waits for because its
+/// client may have *seen* them (ADR-101). (What an op's `deps` name for another
+/// reason, and the rows on its own keys, are waited for whatever this says.)
+///
+/// Every row that shows a client anything counts, whoever wrote it: a program
+/// here can read another node's row before the log has it. Once no read here
+/// returns such a row (ADR-102), the rows of this node's own programs are
+/// enough, those another delegate ran for them included: the choice is then the
+/// row's rid, and the `deps` of an own op must not name the other rows either
+/// (`Core::fresh_deps`).
+fn may_have_been_seen(cause: Cause<'_>) -> bool {
+    match cause {
+        Cause::Append => true,
+        // (A refusal or a record of the lease's shows no client anything.)
+        Cause::Root(rows) => changes_a_name(rows.iter().map(|(_, rec)| rec)),
+    }
 }
 
 /// How an execution is judged at the store's writer lock.
@@ -108,7 +147,9 @@ impl Meta {
     ///   op was submitted ([`Self::unshipped_append_tips`]): a row is
     ///   readable only once it is applied, so its client can have read those;
     /// - an append `op` touches, however new: a subtree that came back from
-    ///   another stream, its last rows not shipped.
+    ///   another stream, its last rows not shipped;
+    /// - this root's own rows outside every stream through `deps.pending`: a
+    ///   deposition takes them back as it does an append.
     ///
     /// A newer append it neither names nor touches does not hold it, so a
     /// peer that never stops writing does not either.
@@ -130,6 +171,8 @@ impl Meta {
         if !self.reaches_streams_deps(deps) {
             return Ok(StreamPremise::Absent);
         }
+        // (Taken before the snapshot: a row journaled since is a later row.)
+        let nothing_pending = !self.causes_pending();
         let r = self.db.read_tx();
         // Under a root tenure the streams of others come by appends only, and
         // the store's own index says which are here: raised by an append or
@@ -149,13 +192,21 @@ impl Meta {
                 }
             }
         }
+        if nothing_pending {
+            return Ok(StreamPremise::Holds);
+        }
         let proven = journal::acked_watermark(&r, &self.local)?.max(group_through);
+        let epoch = self.holder_epoch();
+        if let Some(at) = deps.pending.filter(|at| epoch != 0 && at.epoch == epoch) {
+            if self.unshipped_root_change(&r, proven, at.jseq)? {
+                return Ok(StreamPremise::Unproven);
+            }
+        }
         // (The tip is an upper bound, rebuilt from the journal at open.)
         if self.holder_append_tip() <= proven || self.append_rule_off() {
             return Ok(StreamPremise::Holds);
         }
         let mut keys: Option<TouchSet> = None;
-        let mut left = false;
         let mut after = 0;
         while let Some(g) = next_origin_gen(&r, self, after)? {
             after = g;
@@ -170,7 +221,6 @@ impl Meta {
                 else {
                     continue;
                 };
-                left = true;
                 if head.last <= proven {
                     continue;
                 }
@@ -190,12 +240,193 @@ impl Meta {
                 }
             }
         }
-        if !left {
-            // (A strand took the last append out: the tip that stayed high
-            // would send every op of the fast path through the core.)
-            self.lower_holder_append_tip()?;
-        }
         Ok(StreamPremise::Holds)
+    }
+
+    /// Whether a row of the root's own journal, outside every stream, that
+    /// changed a name or an inode is left in it above `proven` and through
+    /// `upto`. (The others, a refusal or a record of the lease's, show no client
+    /// anything.)
+    fn unshipped_root_change(
+        &self,
+        r: &impl Readable,
+        proven: u64,
+        upto: u64,
+    ) -> Result<bool, MetaError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.journal_root_bound() <= proven || self.root_change_rule_off() {
+            return Ok(false);
+        }
+        // What an earlier look found free of such rows stays free: a committed
+        // seq is not used twice. (`upto` may name one that is not committed.)
+        let upto = upto.min(journal::max_seq(r, &self.journal_ks, &self.local)?);
+        let from = proven.max(self.root_changes_clear.load(Relaxed));
+        if from >= upto {
+            return Ok(false);
+        }
+        for guard in r.range(&self.journal_tx, tx_key(from + 1)..=tx_key(upto)) {
+            let (key, row) = guard.into_inner()?;
+            let head: JournalTxHead = postcard::from_bytes(&row)?;
+            if head.gen != 0 {
+                continue;
+            }
+            let first = decode_tx_key(&key)?;
+            let rows = journal_records(r, self, first, head.last.max(first))?;
+            if may_have_been_seen(Cause::Root(&rows)) {
+                self.root_changes_clear.fetch_max(first - 1, Relaxed);
+                return Ok(true);
+            }
+        }
+        self.root_changes_clear.fetch_max(upto, Relaxed);
+        Ok(false)
+    }
+
+    /// A strand took back this node's row `rid` at journal seq `first`, outside
+    /// every stream and journaled in tenure `epoch`, which the log does not have.
+    pub(crate) fn note_root_row_stranded(
+        &self,
+        epoch: u64,
+        first: u64,
+        rid: Rid,
+        rows: &[crate::LogRecord],
+    ) {
+        if !changes_a_name(rows.iter()) || self.root_change_rule_off() {
+            return;
+        }
+        let mut stranded = self.root_changes_stranded.lock().unwrap();
+        stranded.entry(epoch).or_default().insert(first, rid);
+        // (No op waits through as many tenures.)
+        while stranded.len() > 8 {
+            stranded.pop_first();
+        }
+        self.root_changes_were_stranded
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether every change of this root's own that `deps` reach and that a
+    /// strand took back is there again: in the log, by its rid, or in stream
+    /// `gen` itself. `Absent` until then; `Lost` once the log refused one. (One
+    /// load while no strand took any.)
+    ///
+    /// # Errors
+    /// A store read that failed.
+    pub fn stranded_causes(&self, gen: u64, deps: &Position) -> Result<StreamPremise, MetaError> {
+        use super::inbox::CompletedOutcome;
+        let Some(at) = deps.pending.filter(|_| {
+            self.root_changes_were_stranded
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }) else {
+            return Ok(StreamPremise::Holds);
+        };
+        let mut stranded = self.root_changes_stranded.lock().unwrap();
+        let Some(rows) = stranded.get_mut(&at.epoch) else {
+            return Ok(StreamPremise::Holds);
+        };
+        let mut premise = StreamPremise::Holds;
+        let mut back = Vec::new();
+        for (first, rid) in rows.range(..=at.jseq) {
+            let outcome = self.completed_outcome(*rid)?;
+            // (An outcome whose row is not in this journal is the log's.)
+            match (outcome, self.outcome_row(*rid)?) {
+                (Some(CompletedOutcome::Refused { .. }), None) => return Ok(StreamPremise::Lost),
+                (Some(CompletedOutcome::Executed { .. }), None) => back.push(*first),
+                (Some(CompletedOutcome::Executed { .. }), Some(row)) if row.gen == gen => {}
+                _ => premise = StreamPremise::Absent,
+            }
+        }
+        for first in back {
+            rows.remove(&first);
+        }
+        Ok(premise)
+    }
+
+    /// Whether the log has every row of this node's journal that an op of a
+    /// stream held here could rest on: the appends, and the root's own changes.
+    /// While it has not (or that cannot be read), such an op is not for the fast
+    /// path: the core orders it ([`Self::stream_premise`]). An early look; the
+    /// store judges again under its writer lock.
+    ///
+    /// With nothing pending it costs one load and one comparison.
+    pub fn stream_causes_shipped(&self) -> bool {
+        !self.causes_pending() || self.look_for_causes().is_ok_and(|left| !left)
+    }
+
+    /// The oldest row that keeps [`Self::stream_causes_shipped`] false (`None`:
+    /// there is none). For `status` and a warning: it reads the journal.
+    ///
+    /// # Errors
+    /// A store read that failed.
+    pub fn oldest_cause(&self) -> Result<Option<CauseRow>, MetaError> {
+        if !self.causes_pending() {
+            return Ok(None);
+        }
+        let r = self.db.read_tx();
+        let proven = journal::acked_watermark(&r, &self.local)?;
+        for guard in r.range(&self.journal_tx, tx_key(proven + 1)..) {
+            let (key, row) = guard.into_inner()?;
+            let head: JournalTxHead = postcard::from_bytes(&row)?;
+            if head.gen != 0 && !head.appended {
+                continue;
+            }
+            let seq = decode_tx_key(&key)?;
+            let rows = journal_records(&r, self, seq, head.last.max(seq))?;
+            let cause = if head.appended {
+                Cause::Append
+            } else {
+                Cause::Root(&rows)
+            };
+            if !may_have_been_seen(cause) {
+                continue;
+            }
+            let keys = TouchSet::from_records(rows.iter().map(|(_, rec)| rec));
+            let mut inos: Vec<u64> = keys.inos.iter().copied().collect();
+            inos.sort_unstable();
+            return Ok(Some(CauseRow {
+                seq,
+                rid: get_journal_tx(&r, self, seq)?.and_then(|row| row.rid),
+                inos,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Whether this node's journal may have an unshipped row an op of a stream
+    /// held here could rest on: one load.
+    fn causes_pending(&self) -> bool {
+        self.causes_tip.load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
+
+    /// A row that could be such a cause gets journal seq `first`: called with
+    /// the writer lock held (or at the open), before the row is committed.
+    pub(crate) fn note_possible_cause(&self, first: u64) {
+        self.causes_tip
+            .fetch_max(first, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether such a row is left. None: the next look is one load again, until
+    /// another is journaled.
+    fn look_for_causes(&self) -> Result<bool, MetaError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        #[cfg(any(test, feature = "test-util"))]
+        self.cause_looks.fetch_add(1, SeqCst);
+        let tip = self.causes_tip.load(SeqCst);
+        let r = self.db.read_tx();
+        let proven = journal::acked_watermark(&r, &self.local)?;
+        let roots = self.unshipped_root_change(&r, proven, u64::MAX)?;
+        if self.holder_append_tip() > proven && may_have_been_seen(Cause::Append)
+            || roots && self.holder_epoch() != 0
+        {
+            return Ok(true);
+        }
+        // Only if the snapshot has the row the tip was raised for (or its
+        // strand): one between its raise and its commit is not in it. A later
+        // raise is a higher seq, and the exchange fails.
+        // (Nor while a root's row is left that a tenure taken up again would find
+        // here: a restarted root's own.)
+        if !roots && journal::peek_next_seq(&r, &self.local)? > tip {
+            let _ = self.causes_tip.compare_exchange(tip, 0, SeqCst, SeqCst);
+        }
+        Ok(false)
     }
 
     /// The keys `op` reads or writes, with the inodes it takes away or moves
@@ -241,7 +472,7 @@ impl Meta {
         &self,
         held: &dyn Fn(u64) -> bool,
     ) -> Result<Vec<(u64, u64)>, MetaError> {
-        if self.appends_shipped() {
+        if !self.causes_pending() || self.appends_shipped() {
             return Ok(Vec::new());
         }
         let r = self.db.read_tx();
@@ -262,7 +493,9 @@ impl Meta {
                 if first <= floor {
                     continue;
                 }
-                if get_journal_tx_head(&r, self, first)?.is_some_and(|h| h.appended) {
+                if get_journal_tx_head(&r, self, first)?.is_some_and(|h| h.appended)
+                    && may_have_been_seen(Cause::Append)
+                {
                     tips.push((g, idx.min(cut)));
                     break;
                 }
@@ -284,6 +517,21 @@ impl Meta {
         false
     }
 
+    /// Fault injection for the simulation's negative controls: whether the
+    /// root's own unshipped changes are not looked at.
+    #[cfg(any(test, feature = "test-util"))]
+    fn root_change_rule_off(&self) -> bool {
+        self.append_rule_off()
+            || self
+                .root_change_rule_off
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(not(any(test, feature = "test-util")))]
+    fn root_change_rule_off(&self) -> bool {
+        false
+    }
+
     /// Tests only: the next call of the core's is refused at the write, as if
     /// its premise had changed since the core judged it.
     #[cfg(any(test, feature = "test-util"))]
@@ -296,6 +544,13 @@ impl Meta {
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_append_rule_off_for_tests(&self) {
         self.append_rule_off
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests only: leave the root's own unshipped changes out of the rule.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_root_change_rule_off_for_tests(&self) {
+        self.root_change_rule_off
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -319,8 +574,8 @@ impl Meta {
             #[cfg(any(test, feature = "test-util"))]
             AppendGuard::Off => true,
             AppendGuard::Any => {
-                (self.append_rule_off() || self.appends_shipped())
-                    && self.stream_premise(gen, deps, None, 0)? == StreamPremise::Holds
+                (self.append_rule_off() || self.stream_causes_shipped())
+                    && self.stream_premise(gen, deps, Some(op), 0)? == StreamPremise::Holds
             }
             #[cfg(any(test, feature = "test-util"))]
             AppendGuard::Core { .. }
@@ -348,6 +603,12 @@ impl Meta {
             Err(MetaError::NotAdmitted)
         }
     }
+}
+
+/// Whether the transaction `rows` changed a name or an inode.
+fn changes_a_name<'a>(rows: impl Iterator<Item = &'a crate::LogRecord>) -> bool {
+    let keys = TouchSet::from_records(rows);
+    !keys.dentries.is_empty() || !keys.inos.is_empty()
 }
 
 /// The lowest delegation generation above `after` with a row in the journal.
@@ -490,6 +751,39 @@ mod tests {
         let _core = AppendGuardScope::core(tip);
         assert_eq!(run(&meta, &create(1), 1, deps(FAR, 1)).unwrap(), 2);
         assert_eq!(run(&meta, &chmod, 3, Position::ZERO).unwrap(), 3);
+    }
+
+    /// The cost where nothing is pending: neither the early look nor the judgement
+    /// at the write reads the journal, before the first such row and again once
+    /// the last has shipped, however many rows the held stream itself has.
+    #[test]
+    fn nothing_pending_costs_no_look_at_the_journal() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(3);
+        let looks = || meta.cause_looks.load(std::sync::atomic::Ordering::SeqCst);
+        let ops = |from: u64| {
+            for seq in from..from + 5 {
+                assert!(meta.stream_causes_shipped());
+                run(&meta, &create(seq), seq, Position::ZERO).unwrap();
+            }
+        };
+        ops(1);
+        assert_eq!(looks(), 0, "nothing was ever pending");
+        meta.mkdir(ROOT_INO, "cause", 0o755, 0, 0).unwrap();
+        assert!(!meta.stream_causes_shipped(), "premise: it is pending");
+        // Between two tenures nothing waits for it, and it is not forgotten.
+        meta.set_holder_epoch(0);
+        assert!(meta.stream_causes_shipped());
+        meta.set_holder_epoch(3);
+        assert!(!meta.stream_causes_shipped(), "forgotten between tenures");
+        let tip = meta.journal_tip().unwrap();
+        crate::MetaStore::ack_journal(&meta, tip).unwrap();
+        assert!(meta.stream_causes_shipped());
+        let after = looks();
+        ops(6);
+        assert_eq!(looks(), after, "a look for rows that have shipped");
+        append(&meta);
+        assert!(!meta.stream_causes_shipped(), "a later append is missed");
     }
 
     /// A row of the root's own journal that changed a name is waited for like an

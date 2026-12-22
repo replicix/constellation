@@ -4,6 +4,49 @@
 
 use constellation_meta::Meta;
 
+/// `status.held.waiting`: the `ops` operations that wait for a change that is
+/// not in the log, the oldest such change, and what repairs it.
+pub fn waiting(
+    meta: &Meta,
+    ops: u64,
+    oldest_ms: u64,
+) -> Option<constellation_control::proto::types::WaitingOpsStatus> {
+    if ops == 0 {
+        return None;
+    }
+    let row = meta.oldest_cause().ok().flatten();
+    let inos = row.as_ref().map(|r| r.inos.clone()).unwrap_or_default();
+    let remote = meta.remote_chunks().unwrap_or_default();
+    let lost = meta.unrecoverable_chunks().unwrap_or_default();
+    let repair = if let Some(chunk) = remote.iter().find(|c| inos.contains(&c.ino)) {
+        format!(
+            "waits for node {} to upload a chunk; only if that node is gone for good: \
+             `constellation repair drop-held <fs> {} --remote`",
+            chunk.node, chunk.ino
+        )
+    } else if let Some((_, ino)) = lost.iter().find(|(_, ino)| inos.contains(ino)) {
+        format!("a chunk is lost: `constellation repair drop-held <fs> {ino}`")
+    } else {
+        "none: it goes on when the change is in S3".to_string()
+    };
+    let rid = row.as_ref().and_then(|r| r.rid);
+    Some(constellation_control::proto::types::WaitingOpsStatus {
+        ops,
+        oldest_ms,
+        row: row.as_ref().map(|r| r.seq),
+        node: rid.map(|r| r.node),
+        rid: rid.map(|r| format!("{}.{}.{}", r.node, r.incarnation, r.seq)),
+        paths: inos
+            .iter()
+            .map(|ino| {
+                meta.path_of(*ino)
+                    .unwrap_or_else(|_| format!("inode {ino}"))
+            })
+            .collect(),
+        repair,
+    })
+}
+
 /// `status.held`: what the last ship round held back, per poisoned inode.
 pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
     let summary = meta.held_summary();
@@ -79,6 +122,7 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         )
         .collect();
     constellation_control::proto::types::HeldStatus {
+        waiting: None,
         unconfirmed,
         transactions: summary.transactions,
         records: summary.records,
@@ -130,5 +174,46 @@ fn described(op: &constellation_meta::MutateOp) -> String {
         ),
         MutateOp::Records { records } => format!("Records {{ {} records }}", records.len()),
         op => format!("{op:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use constellation_meta::MetaStore;
+
+    /// `status` names the change the waiting operations need, and the repair.
+    #[test]
+    fn waiting_names_the_change_and_its_repair() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        meta.mkdir(constellation_fs_core::types::ROOT_INO, "cause", 0o755, 0, 0)
+            .unwrap();
+        assert!(waiting(&meta, 0, 0).is_none(), "nothing waits");
+        let status = waiting(&meta, 2, 40).expect("two wait");
+        assert_eq!((status.ops, status.oldest_ms), (2, 40));
+        let row = status.row.expect("named");
+        assert!(
+            (1..=meta.journal_tip().unwrap()).contains(&row),
+            "{status:?}"
+        );
+        assert!(
+            status.paths.iter().any(|p| p.contains("cause")),
+            "{status:?}"
+        );
+        assert!(status.repair.starts_with("none"), "{status:?}");
+        let ino = meta
+            .lookup(constellation_fs_core::types::ROOT_INO, "cause")
+            .unwrap()
+            .unwrap()
+            .ino;
+        let hash = replicix_chunkfmt::ChunkHash::of(b"never uploaded");
+        meta.enroll_remote_chunks(ino, &[hash], 2).unwrap();
+        let status = waiting(&meta, 2, 40).unwrap();
+        assert!(status.repair.contains("node 2"), "{status:?}");
+        assert!(
+            status.repair.contains(&format!("{ino} --remote")),
+            "{status:?}"
+        );
     }
 }

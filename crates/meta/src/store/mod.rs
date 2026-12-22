@@ -895,6 +895,8 @@ pub struct Meta {
     pub(crate) premise_refused_once: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) append_rule_off: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) root_change_rule_off: std::sync::atomic::AtomicBool,
     /// ADR-59 part B (D3): whether a drop plan may be stored here, as
     /// `generation << 1 | maybe`. Every write of a plan bumps the generation
     /// and sets `maybe` twice: in its transaction, before the commit, and
@@ -1092,6 +1094,22 @@ pub struct Meta {
     /// the open. Below the shipped watermark, no root row of the journal is
     /// unshipped, and the scan is skipped.
     pub(crate) root_tx_hint: AtomicU64,
+    /// 0: this node's journal has no unshipped row an op of a stream held here
+    /// could rest on. Else the highest journal seq one was given
+    /// (`Meta::note_possible_cause`), raised before its commit.
+    pub(crate) causes_tip: AtomicU64,
+    /// How many looks the journal took for such a row (the cost tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) cause_looks: AtomicU64,
+    /// Through this journal seq no row that is not a delegate-stream row and
+    /// changed a name is left unshipped (`Meta::unshipped_root_change`'s memo).
+    pub(crate) root_changes_clear: AtomicU64,
+    /// By tenure and journal seq, the rid of each such row a strand took back
+    /// (`Meta::stranded_causes`). (In memory: so are the ops that rest on it.)
+    pub(crate) root_changes_stranded: std::sync::Mutex<
+        std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, crate::rid::Rid>>,
+    >,
+    pub(crate) root_changes_were_stranded: AtomicBool,
     /// How many times a ship plan, a retirement or an ack took a held-set
     /// path (plan 30 §M4 round 2). Only ever moves while something is
     /// poisoned or held; the cost tests in `store::local` pin that it stays
@@ -1923,6 +1941,8 @@ impl Meta {
             premise_refused_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             append_rule_off: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-util"))]
+            root_change_rule_off: std::sync::atomic::AtomicBool::new(false),
             drop_plans_state: AtomicU64::new(1),
             drop_plan_written: AtomicBool::new(false),
             drop_plan_read_warned: AtomicBool::new(false),
@@ -1976,6 +1996,12 @@ impl Meta {
             held_copy_last_warn_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             ship_unjustified: AtomicU64::new(0),
             root_tx_hint: AtomicU64::new(0),
+            causes_tip: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-util"))]
+            cause_looks: AtomicU64::new(0),
+            root_changes_clear: AtomicU64::new(0),
+            root_changes_stranded: std::sync::Mutex::default(),
+            root_changes_were_stranded: AtomicBool::new(false),
             held_work: AtomicU64::new(0),
             blame_cache: Default::default(),
             session: crate::session::SessionState::default(),

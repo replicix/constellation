@@ -100,7 +100,7 @@ pub use store::member::{
     DEFAULT_READ_HOLD_SPAN_MS,
 };
 pub use store::mount::{InoExtender, MountNotes, NoteWrite};
-pub use store::premise::{AppendGuardScope, StreamPremise};
+pub use store::premise::{AppendGuardScope, CauseRow, StreamPremise};
 #[cfg(any(test, feature = "test-util"))]
 pub use store::read_faults::{
     armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests,

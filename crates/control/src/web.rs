@@ -583,6 +583,11 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.held.unconfirmed.len()
     );
     gauge!(
+        "constellation_waiting_ops",
+        "Operations that wait until an earlier change is in the log.",
+        status.held.waiting.as_ref().map_or(0, |w| w.ops)
+    );
+    gauge!(
         "constellation_held_awaiting_retry",
         "Rows of other nodes `repair drop-held` rolled back that wait for their requester's retry.",
         status.held.awaiting.len()

@@ -609,7 +609,7 @@ impl View {
             if let (Some(deps), Some(_)) = (
                 session
                     .deps()
-                    .filter(|d| session.reaches(d) && self.meta.appends_shipped()),
+                    .filter(|d| session.reaches(d) && self.meta.stream_causes_shipped()),
                 session.deleg_row_class(gen),
             ) {
                 constellation_vfs::watch::stage("delegate execute (meta)");
