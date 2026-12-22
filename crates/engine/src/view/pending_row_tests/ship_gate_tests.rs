@@ -6,7 +6,7 @@ use super::gc_tests::*;
 use super::*;
 use crate::authority_driver::Standalone;
 use crate::ship_gate::Gate;
-use constellation_meta::store::ship_gate::{Proof, ShipGate};
+use constellation_meta::store::ship_gate::{Holder, Proof, ShipGate};
 use constellation_meta::{execute_mutate, DelegateTx, MutateOp, Position, Rid};
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -806,6 +806,44 @@ fn a_row_holds_the_chunks_it_adds() {
     evict(&e);
     assert!(e.cache.contains(&ChunkHash::of(&added)));
     assert!(!hashes.iter().any(|hash| e.cache.contains(hash)));
+}
+
+/// One bracket's close holds the chunks its rows add and records the
+/// transaction its completion names: the held row is that transaction's, and
+/// both end with its ship.
+#[test]
+fn a_completed_write_holds_its_chunks_and_names_its_transaction() {
+    let e = writer();
+    let (ino, _) = uploaded_file(&e, "written", 1);
+    let (other, bytes) = uploaded_file(&e, "source", 2);
+    ship(&e);
+    assert!(e.gate.holders().is_empty(), "setup: all shipped");
+    // (The first chunks of the two files are the same.)
+    let added = ChunkHash::of(&bytes[CHUNK as usize..]);
+    let op = MutateOp::SetManifest {
+        ino,
+        base_manifest: e.meta.manifest(ino).unwrap(),
+        manifest: e.meta.manifest(other).unwrap().unwrap(),
+        size: 2 * u64::from(CHUNK),
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    let rid = Rid {
+        node: 1,
+        incarnation: 9,
+        seq: 1,
+    };
+    execute_mutate(&e.meta, &op, Some(rid)).unwrap();
+    let row = e.meta.outcome_row(rid).unwrap().expect("journaled");
+    assert_eq!(e.gate.holders(), [Holder::Row(row.jseq)]);
+    evict(&e);
+    assert!(e.cache.contains(&added));
+
+    ship(&e);
+    assert!(e.meta.outcome_row(rid).unwrap().is_none());
+    assert!(e.gate.holders().is_empty());
+    evict(&e);
+    assert!(!e.cache.contains(&added));
 }
 
 /// A mount takes the holds again: they are in memory only.
