@@ -1207,6 +1207,7 @@ pub struct Meta {
     path: Option<PathBuf>,
     /// How the mount extends its reserved ino range ([`Meta::set_ino_extender`]).
     ino_extender: std::sync::RwLock<Option<mount::InoExtender>>,
+    ino_extension: std::sync::Mutex<mount::ExtensionGate>,
     /// The directory the files live in (a temporary store's too).
     #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
     dir: PathBuf,
@@ -1900,6 +1901,7 @@ impl Meta {
             path,
             dir,
             ino_extender: std::sync::RwLock::new(None),
+            ino_extension: std::sync::Mutex::default(),
             closed: AtomicBool::new(true),
             #[cfg(any(test, feature = "test-util"))]
             synced_journals: std::sync::Mutex::default(),

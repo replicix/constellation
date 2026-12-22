@@ -6,12 +6,35 @@
 use super::*;
 
 /// What an extender tells the directory about the registry record: each read
-/// that showed it holding a nonce ([`Meta::note_mount_holds`]) and each write
-/// about to be sent, with a nonce of its own ([`Meta::note_mount_write`]).
+/// that showed it holding a nonce ([`Meta::note_mount_holds`]), each write
+/// about to be sent, with a nonce of its own ([`Meta::note_mount_write`]), and
+/// each write that was refused for good ([`Meta::note_mount_lost`]).
 pub struct MountNotes<'a> {
     pub holds: &'a (dyn Fn(&str) -> Result<(), MetaError> + Sync),
     pub will_write: &'a (dyn Fn(&str) -> Result<(), MetaError> + Sync),
+    pub lost: &'a (dyn Fn(&str) -> Result<(), MetaError> + Sync),
 }
+
+/// The registry is asked for inos by one thread at a time, and not again at
+/// once after it failed: every attempt notes a nonce, synced, that stays until
+/// a later write lands, and a create storm over a store that refuses writes
+/// would note one per create.
+#[derive(Debug, Default)]
+pub(super) struct ExtensionGate {
+    failed: Option<FailedExtension>,
+}
+
+#[derive(Debug)]
+struct FailedExtension {
+    at: std::time::Instant,
+    wait: std::time::Duration,
+    error: String,
+}
+
+/// How long the callers after a failed extension get its error without a new
+/// attempt: this at first, doubled with each failure up to the maximum.
+const EXTENSION_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(50);
+const EXTENSION_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What an [`InoExtender`] is given.
 pub type NoteWrite<'a> = &'a MountNotes<'a>;
@@ -60,6 +83,13 @@ impl Meta {
         Ok(kv_get_u64(&r, &self.local, KV_NEXT_INO)?.unwrap_or(0))
     }
 
+    /// The last confirmed nonces, oldest first ([`Self::mount_nonces`]'s
+    /// confirmed one is the last).
+    pub fn recent_mount_nonces(&self) -> Result<Vec<String>, MetaError> {
+        let r = self.db.read_tx();
+        Ok(pending_nonces(kv_get_tx(&r, &self.local, KV_MOUNT_RECENT)?))
+    }
+
     /// The nonces of this directory's registry record writes: `(confirmed,
     /// pending)`, the pending ones oldest first, see
     /// [`Self::note_mount_write`].
@@ -87,10 +117,16 @@ impl Meta {
     /// may still land (the version it names is the record's until another
     /// write lands), and a nonce dropped before that would have the next
     /// mount take this directory's own record for a stranger's and refuse the
-    /// one directory that must mount. Only a later write's confirmation drops
-    /// the older ones, which cannot land any more. A directory gathers many
-    /// only when the record's write fails attempt after attempt while the
-    /// store otherwise answers, at some 37 bytes each.
+    /// one directory that must mount. A later write's confirmation drops the
+    /// older ones, and [`Self::note_mount_lost`] one the registry refused for
+    /// good: neither can land any more. A directory gathers many only when the
+    /// record's write fails attempt after attempt while the store otherwise
+    /// answers, at some 37 bytes each: one per mount attempt, and at most one a
+    /// second for a running mount ([`EXTENSION_RETRY_MAX`]).
+    ///
+    /// Synced by [`Self::sync`], as everything here is: the group commit's
+    /// `fsync` of the store's journal, which returns once a sync that began
+    /// after this commit is done.
     pub fn note_mount_write(&self, nonce: &str) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         let mut pending = pending_nonces(kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?);
@@ -119,6 +155,27 @@ impl Meta {
             tx.commit()?;
             self.sync()?;
         }
+        Ok(())
+    }
+
+    /// The registry refused the write noted with `nonce` for good (the record
+    /// had moved from the version it was based on): it is forgotten. Not
+    /// synced: one that comes back after a crash names a write that never
+    /// lands.
+    pub fn note_mount_lost(&self, nonce: &str) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let mut pending = pending_nonces(kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?);
+        let before = pending.len();
+        pending.retain(|n| n != nonce);
+        if pending.len() == before {
+            return Ok(());
+        }
+        if pending.is_empty() {
+            tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
+        } else {
+            kv_set_tx(&mut tx, &self.local, KV_MOUNT_PENDING, &pending.join(","));
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -296,7 +353,35 @@ impl Meta {
     /// Ask the registry (the mount's extender) for a range up to at least
     /// `wanted`, and take it. With no extender (a store no mount ran on) or an
     /// answer below `wanted`, nothing is taken and the caller fails.
+    ///
+    /// One caller asks at a time ([`ExtensionGate`]); the ones that waited take
+    /// what it got, or its error for a moment.
     pub(crate) fn extend_through_registry(&self, hi: u64, wanted: u64) -> Result<(), MetaError> {
+        let mut gate = self.ino_extension.lock().unwrap_or_else(|e| e.into_inner());
+        let hi = self.ino_reserved_hi()?.unwrap_or(hi);
+        if hi >= wanted {
+            return Ok(());
+        }
+        if let Some(f) = &gate.failed {
+            if f.at.elapsed() < f.wait {
+                return Err(MetaError::InoExtension(f.error.clone()));
+            }
+        }
+        let asked = self.ask_registry_for_inos(hi, wanted);
+        gate.failed = asked.as_ref().err().map(|e| FailedExtension {
+            at: std::time::Instant::now(),
+            wait: gate.failed.as_ref().map_or(EXTENSION_RETRY_MIN, |f| {
+                (f.wait * 2).min(EXTENSION_RETRY_MAX)
+            }),
+            error: match e {
+                MetaError::InoExtension(text) => text.clone(),
+                other => other.to_string(),
+            },
+        });
+        asked
+    }
+
+    fn ask_registry_for_inos(&self, hi: u64, wanted: u64) -> Result<(), MetaError> {
         let extender = self
             .ino_extender
             .read()
@@ -305,12 +390,14 @@ impl Meta {
             .ok_or(MetaError::InoReserveExhausted { hi })?;
         let holds = |nonce: &str| self.note_mount_holds(nonce);
         let will_write = |nonce: &str| self.note_mount_write(nonce);
+        let lost = |nonce: &str| self.note_mount_lost(nonce);
         let (new_hi, held) = extender(
             hi,
             wanted,
             &MountNotes {
                 holds: &holds,
                 will_write: &will_write,
+                lost: &lost,
             },
         )?;
         if new_hi < wanted {
@@ -836,6 +923,114 @@ mod tests {
         );
     }
 
+    /// A write the registry refused for good is forgotten; the others stay.
+    #[test]
+    fn a_refused_write_is_forgotten() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        for n in ["n1", "n2"] {
+            m.note_mount_write(n).unwrap();
+        }
+        m.note_mount_lost("n1").unwrap();
+        m.note_mount_lost("never").unwrap();
+        assert_eq!(m.mount_nonces().unwrap(), (None, vec!["n2".to_string()]));
+        m.note_mount_lost("n2").unwrap();
+        assert_eq!(m.mount_nonces().unwrap(), (None, vec![]));
+    }
+
+    /// Over a registry that refuses every write, a create storm asks (and
+    /// notes a nonce) once per wait, not once per create, and the creates in
+    /// between fail with the same error; once the registry answers and the
+    /// wait is over the next create goes on. Red before: one nonce a create.
+    #[test]
+    fn failing_extensions_are_asked_for_once_per_wait() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        let hi = 1024 + INO_BLOCK_SIZE;
+        adopt(&m, 1, 1024, hi).unwrap();
+        let (asked, up) = (
+            std::sync::Arc::new(AtomicU32::new(0)),
+            std::sync::Arc::new(AtomicBool::new(false)),
+        );
+        let (a, u) = (asked.clone(), up.clone());
+        m.set_ino_extender(std::sync::Arc::new(
+            move |_: u64, wanted: u64, note: NoteWrite<'_>| {
+                let nonce = format!("e{}", a.fetch_add(1, SeqCst));
+                (note.will_write)(&nonce)?;
+                if u.load(SeqCst) {
+                    Ok((wanted + RESERVE, nonce))
+                } else {
+                    Err(MetaError::InoExtension("503".into()))
+                }
+            },
+        ));
+        let began = std::time::Instant::now();
+        for _ in 0..500 {
+            let err = m.extend_through_registry(hi, hi + 1).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                MetaError::InoExtension("503".into()).to_string()
+            );
+        }
+        // One at once, and at most one per shortest wait after it.
+        let most = 1 + began.elapsed().as_millis() / EXTENSION_RETRY_MIN.as_millis();
+        let n = asked.load(SeqCst);
+        assert!(u128::from(n) <= most, "{n} asked, at most {most}");
+        assert_eq!(m.mount_nonces().unwrap().1.len(), n as usize);
+        up.store(true, SeqCst);
+        std::thread::sleep(EXTENSION_RETRY_MAX);
+        m.extend_through_registry(hi, hi + 1).unwrap();
+        assert_eq!(m.mount_nonces().unwrap().1, Vec::<String>::new());
+    }
+
+    /// Creates that find the range used up together ask the registry once.
+    #[test]
+    fn extensions_wanted_together_are_asked_for_once() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        let hi = 1024 + INO_BLOCK_SIZE;
+        adopt(&m, 1, 1024, hi).unwrap();
+        let asked = std::sync::Arc::new(AtomicU32::new(0));
+        let a = asked.clone();
+        m.set_ino_extender(std::sync::Arc::new(
+            move |_: u64, wanted: u64, note: NoteWrite<'_>| {
+                let nonce = format!("e{}", a.fetch_add(1, SeqCst));
+                (note.will_write)(&nonce)?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                Ok((wanted + RESERVE, nonce))
+            },
+        ));
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|t| {
+            for _ in 0..4 {
+                t.spawn(|| {
+                    start.wait();
+                    m.extend_through_registry(hi, hi + 1).unwrap();
+                });
+            }
+        });
+        assert_eq!(asked.load(SeqCst), 1);
+    }
+
+    /// The note is on stable storage when it returns: a real sync of the
+    /// store ran after its commit.
+    #[test]
+    fn a_note_is_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let m = Meta::open(&path).unwrap();
+        m.set_node_prefix(3).unwrap();
+        m.arm_power_loss_for_tests().unwrap();
+        let before = m.syncs.load(std::sync::atomic::Ordering::Relaxed);
+        m.note_mount_write("n1").unwrap();
+        assert!(m.syncs.load(std::sync::atomic::Ordering::Relaxed) > before);
+        m.drop_losing_unsynced_for_tests();
+        let m = Meta::open(&path).unwrap();
+        assert_eq!(m.mount_nonces().unwrap(), (None, vec!["n1".to_string()]));
+    }
+
     /// An extension confirms the nonce the record holds, never a pending one
     /// that is another write's: one that found its range already recorded
     /// (`held` the confirmed nonce) leaves a write in flight pending.
@@ -901,7 +1096,7 @@ mod tests {
                 .map(|_| {
                     let m = m.clone();
                     std::thread::spawn(move || {
-                        m.extend_through_registry(hi, hi + 1).unwrap();
+                        m.ask_registry_for_inos(hi, hi + 1).unwrap();
                     })
                 })
                 .collect();

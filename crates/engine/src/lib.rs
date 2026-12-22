@@ -51,6 +51,9 @@ pub mod locks;
 pub mod log_buffer;
 pub mod manager;
 mod mount_adopt;
+pub mod mount_record;
+#[cfg(test)]
+mod mount_start_tests;
 mod mtree_gc;
 pub mod mtree_publish;
 mod mtree_read;

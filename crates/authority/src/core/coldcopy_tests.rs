@@ -194,7 +194,6 @@ fn rig(kind: SubtreeKind) -> Rig {
     let copy = meta.fork_for_tests().unwrap();
     // The original starts again and goes on.
     let g = mount(&bucket, &meta).unwrap();
-    assert!(!g.state_behind, "premise: the original is current");
     root.now = now;
     root.hold(1, None);
     let orig = start(meta, g.incarnation, now);
@@ -220,14 +219,13 @@ fn the_copy_is_refused(r: Rig, out_a: Vec<Action>) {
     } = r;
     let refusal = mount(&bucket, &copy);
     assert!(
-        matches!(refusal, Err(StoreError::RestoredWithWork { node: 3, .. })),
+        matches!(refusal, Err(StoreError::StateDirBehind { node: 3, .. })),
         "the copy mounts and answers in generation 7, at positions the original used: {refusal:?}"
     );
     stream(&mut orig, &mut root, out_a);
     assert!(has(&root, dir, "a"), "the root has the acknowledged row");
     assert_eq!(root.core.dl.gens[&7].cursor, 2);
     let g = mount(&bucket, &orig.meta).expect("the original mounts again");
-    assert!(!g.state_behind);
     let again = start(orig.meta, g.incarnation, orig.now.plus(1_000));
     assert!(has(&again, dir, "a"));
     assert!(
@@ -237,67 +235,64 @@ fn the_copy_is_refused(r: Rig, out_a: Vec<Action>) {
 }
 
 /// The original answered `a` after the copy was taken and no other node has
-/// it. Red before: the copy mounted, answered another row at `a`'s position
-/// (7, 2), and the root took that one; `a` was skipped as appended, and the
-/// original was refused from then on.
+/// it: the copy is refused, for either non-stealable kind.
 #[test]
-fn a_cold_copy_never_answers_at_an_unlogged_position_of_the_original() {
-    let mut r = rig(SubtreeKind::Sticky);
-    let (ok, _, out_a) = local_create(&mut r.orig, r.dir, "a");
-    assert!(ok, "premise: `a` is acknowledged on the original's disk");
-    the_copy_is_refused(r, out_a);
+fn a_cold_copy_is_refused_and_the_originals_rows_live() {
+    for kind in [SubtreeKind::Sticky, SubtreeKind::Designated] {
+        let mut r = rig(kind);
+        let (ok, _, out_a) = local_create(&mut r.orig, r.dir, "a");
+        assert!(ok, "premise: `a` is acknowledged on the original's disk");
+        the_copy_is_refused(r, out_a);
+    }
 }
 
-/// The same for the other non-stealable kind.
+/// The negative control: what the refusal prevents. The same copy, admitted
+/// (it is handed the record's nonce), answers `b` at the position the original
+/// used for its acknowledged `a`; the root takes `b` there and passes over
+/// `a` when the original streams it, without an error. This holds for a copy
+/// at the head of the log too: applying a row of its own stream does not move
+/// the counter it assigns positions from, so tailing first would not help.
 #[test]
-fn a_cold_copy_never_answers_at_an_unlogged_position_of_a_designee() {
-    let mut r = rig(SubtreeKind::Designated);
-    let (ok, _, out_a) = local_create(&mut r.orig, r.dir, "a");
-    assert!(ok, "premise: `a` is acknowledged on the original's disk");
-    the_copy_is_refused(r, out_a);
-}
-
-/// The log carries `a` and the original stopped with everything shipped.
-/// Red before: the copy answered at (7, 2) and the root skipped its row.
-#[test]
-fn a_cold_copy_never_answers_at_a_logged_position_it_has_not_applied() {
+fn an_admitted_cold_copy_answers_at_a_used_position_and_a_row_is_lost() {
     let mut r = rig(SubtreeKind::Sticky);
     let (ok, a, out_a) = local_create(&mut r.orig, r.dir, "a");
     assert!(ok, "premise: `a` is acknowledged");
-    let dir = r.dir;
+    assert_eq!(Replica::delegate_idx(&r.orig.meta, 7), 2);
+    let record = futures::executor::block_on(replicix_objcas::control::get_json::<
+        constellation_store_s3::mount::MountRecord,
+    >(
+        r.bucket.as_ref(),
+        &object_store::path::Path::from("mounts/0000000000000003.json"),
+    ))
+    .unwrap()
+    .unwrap()
+    .0;
+    r.copy.note_mount_write(&record.nonce).unwrap();
+    let copy = std::mem::replace(&mut r.copy, Meta::open_in_memory().unwrap());
+    let g = mount(&r.bucket, &copy).expect("admitted: it owns the record");
+    let mut c = start(copy, g.incarnation, r.orig.now);
+    let (ok, _, out_b) = local_create(&mut c, r.dir, "b");
+    assert!(ok, "the copy answers in generation 7");
+    assert_eq!(Replica::delegate_idx(&c.meta, 7), 2, "at (7, 2) again");
+    stream(&mut c, &mut r.root, out_b);
     stream(&mut r.orig, &mut r.root, out_a);
-    log_carries(&mut r.orig, 3, (dir, "a", a), 2);
+    assert_eq!(r.root.core.dl.gens[&7].cursor, 2);
+    assert!(has(&r.root, r.dir, "b"));
+    assert!(!has(&r.root, r.dir, "a"), "the acknowledged row is lost");
     assert_eq!(
-        r.orig.meta.unshipped_work().unwrap(),
-        None,
-        "premise: the original stops with everything shipped"
+        r.orig.core.dl.mine[&7].streamed_through, 2,
+        "and the original was told it arrived"
     );
-    the_copy_is_refused(r, Vec::new());
-}
-
-/// The same with a copy that stands at the head of the log: applying a row of
-/// its own stream does not move the counter it assigns positions from, so
-/// tailing first would not make it safe.
-#[test]
-fn a_cold_copy_that_applied_the_log_never_reuses_a_logged_position() {
-    let mut r = rig(SubtreeKind::Sticky);
-    let (ok, a, out_a) = local_create(&mut r.orig, r.dir, "a");
-    assert!(ok, "premise: `a` is acknowledged");
-    let dir = r.dir;
-    stream(&mut r.orig, &mut r.root, out_a);
-    log_carries(&mut r.orig, 3, (dir, "a", a), 2);
-    let mut c = Harness::new(3);
-    c.meta = std::mem::replace(&mut r.copy, Meta::open_in_memory().unwrap());
-    log_carries(&mut c, 3, (dir, "a", a), 2);
-    assert!(has(&c, dir, "a"), "premise: the copy applied the log");
+    let mut tailed = Harness::new(3);
+    tailed.meta = rig(SubtreeKind::Sticky).copy;
+    log_carries(&mut tailed, 3, (r.dir, "a", a), 2);
+    assert!(has(&tailed, r.dir, "a"), "premise: it applied the log");
     assert_eq!(
         (
-            Replica::log_stream_idx(&c.meta, 7),
-            Replica::delegate_idx(&c.meta, 7)
+            Replica::log_stream_idx(&tailed.meta, 7),
+            Replica::delegate_idx(&tailed.meta, 7)
         ),
         (2, 1),
-        "premise: its next position would be (7, 2) again"
+        "its next position would be (7, 2) again"
     );
-    r.copy = c.meta;
-    the_copy_is_refused(r, Vec::new());
 }

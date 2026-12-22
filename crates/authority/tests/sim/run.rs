@@ -5076,18 +5076,31 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             tokio::time::sleep(Duration::from_millis(restart_ms)).await;
             cluster.host_resumed(node).await;
             // The mount judges the directory before it starts: behind the
-            // registry's record and holding unshipped work, it is refused
+            // registry's record it is refused, whatever it holds
             // (nothing is written), and the operator's answer is a fresh
             // state directory under a new node id: this run takes the node
             // down for good. What the copy held is then not replayed by
             // anyone, which is the point: the lost process may have executed
             // it, and the acknowledged writes it stands for are the lost
             // process's, in its (lost) journal or already in the log.
-            match super::node::adopt_mount_in_registry(&cluster.env, node, &copy) {
+            let landed = |m: &Meta| m.mount_nonces().expect("the mount nonces").0;
+            let behind = landed(&copy) != landed(&cluster.get(node).meta);
+            let mounted = super::node::adopt_mount_in_registry(&cluster.env, node, &copy);
+            assert_eq!(
+                mounted.is_err(),
+                behind,
+                "a restored directory is refused exactly when the node wrote its mount record \
+                 after the copy: {mounted:?}"
+            );
+            match mounted {
                 Ok(incarnation) => {
-                    println!("SWEEP-RESTORE node {node}: mounted at incarnation {incarnation}")
+                    println!("SWEEP-RESTORE node {node}: mounted at incarnation {incarnation}");
+                    note(format!(
+                        "t={} node {node} mounts its restored state directory",
+                        fault.at_ms
+                    ));
                 }
-                Err(constellation_store_s3::StoreError::RestoredWithWork { work, .. }) => {
+                Err(constellation_store_s3::StoreError::StateDirBehind { work, .. }) => {
                     println!("SWEEP-RESTORE node {node}: refused");
                     note(format!(
                         "t={} node {node} refuses its restored state directory ({work}): retired",

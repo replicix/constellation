@@ -26,8 +26,8 @@ pub(crate) struct Adopted {
 /// the bucket's store can arbitrate: only the engine's local file backend may
 /// lack conditional updates.
 ///
-/// A state directory behind the registry's record that holds unshipped work
-/// is refused ([`StoreError::RestoredWithWork`]), and nothing is written.
+/// A state directory the registry's record is not of is refused
+/// (`constellation_store_s3::mount::judge`), and nothing is written.
 pub(crate) async fn adopt(
     store: Arc<dyn ObjectStore>,
     meta: &Meta,
@@ -119,6 +119,7 @@ fn install_extender(
                 &constellation_store_s3::mount::RecordNotes {
                     holds: &|nonce: &str| (note.holds)(nonce).map_err(to_err),
                     will_write: &|nonce: &str| (note.will_write)(nonce).map_err(to_err),
+                    lost: &|nonce: &str| (note.lost)(nonce).map_err(to_err),
                 },
             )
             .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
@@ -213,11 +214,12 @@ mod tests {
                 id,
                 &p,
                 &MountHooks {
-                    known: LocalNonces::default(),
-                    restored: &|| Ok(()),
+                    known: &|| Ok(LocalNonces::default()),
+                    work: &|| Ok(String::new()),
                     notes: constellation_store_s3::mount::RecordNotes {
                         holds: &holds,
                         will_write: &will_write,
+                        lost: &|_| Ok(()),
                     },
                 },
             )

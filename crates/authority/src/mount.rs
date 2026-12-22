@@ -3,7 +3,7 @@
 //! so what the simulation judges is what ships.
 //!
 //! The registry half is `constellation_store_s3::mount`; this is the glue
-//! with the state directory ([`Meta`]) and the lease:
+//! with the state directory ([`Meta`]):
 //!
 //! - the directory's nonces go to the registry, and the registry's record is
 //!   compared with them before anything is written;
@@ -16,7 +16,8 @@
 
 use constellation_meta::{Meta, INC_LIMIT, INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 use constellation_store_s3::mount::{
-    adopt_mount, Backend, LocalNonces, MountGrant, MountHooks, MountParams, RecordNotes,
+    adopt_mount, reassert_mount, Backend, LocalNonces, MountGrant, MountHooks, MountParams,
+    MountRecord, RecordNotes,
 };
 use constellation_store_s3::StoreError;
 use object_store::ObjectStore;
@@ -39,16 +40,64 @@ pub fn mount_params(meta: &Meta, backend: Backend) -> Result<MountParams, StoreE
     })
 }
 
+fn local(what: &'static str) -> impl Fn(constellation_meta::MetaError) -> StoreError {
+    move |e| StoreError::LocalState(format!("{what}: {e}"))
+}
+
+/// Run `f` with the hooks through which `meta` takes part in the registry's
+/// protocol.
+async fn with_hooks<T>(
+    meta: &Meta,
+    f: impl AsyncFnOnce(&MountHooks<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    f(&MountHooks {
+        known: &|| {
+            let (confirmed, pending) = meta.mount_nonces().map_err(local("the mount nonces"))?;
+            let recent = meta
+                .recent_mount_nonces()
+                .map_err(local("the mount nonces"))?;
+            Ok(LocalNonces {
+                confirmed,
+                pending,
+                recent,
+            })
+        },
+        work: &|| {
+            Ok(meta
+                .unshipped_work()
+                .map_err(local("looking for unshipped work"))?
+                .unwrap_or_else(|| "no unshipped work".into()))
+        },
+        notes: RecordNotes {
+            holds: &|nonce| {
+                meta.note_mount_holds(nonce)
+                    .map_err(local("noting the registry's nonce"))
+            },
+            will_write: &|nonce| {
+                meta.note_mount_write(nonce)
+                    .map_err(local("noting the registry write"))
+            },
+            lost: &|nonce| {
+                meta.note_mount_lost(nonce)
+                    .map_err(local("noting the refused registry write"))
+            },
+        },
+    })
+    .await
+}
+
 /// Take this mount's incarnation and ino range from the registry and adopt
 /// them into `meta`, before anything is minted. See the module notes.
 ///
 /// # Errors
 /// What `constellation_store_s3::mount::adopt_mount` refuses
 /// ([`StoreError::IncarnationExhausted`], [`StoreError::InoSpaceExhausted`],
-/// [`StoreError::NoConditionalUpdate`]); [`StoreError::RestoredWithWork`]
-/// when the directory is behind the registry, whatever it holds (nothing is
-/// written, in the bucket or in the directory); [`StoreError::LocalState`] when
-/// the directory cannot record the grant.
+/// [`StoreError::NoConditionalUpdate`]); [`StoreError::StateDirBehind`],
+/// [`StoreError::StateDirNeverMounted`] and
+/// [`StoreError::MountRecordWentBack`] when the record is not this
+/// directory's, whatever it holds (nothing is written, in the bucket or in the
+/// directory); [`StoreError::LocalState`] when the directory cannot record the
+/// grant.
 pub async fn adopt_in_registry(
     store: Arc<dyn ObjectStore>,
     meta: &Meta,
@@ -56,41 +105,37 @@ pub async fn adopt_in_registry(
     backend: Backend,
 ) -> Result<MountGrant, StoreError> {
     let params = mount_params(meta, backend)?;
-    let (confirmed, pending) = meta
-        .mount_nonces()
-        .map_err(|e| StoreError::LocalState(format!("the mount nonces: {e}")))?;
-    let restored = || -> Result<(), StoreError> {
-        let work = meta
-            .unshipped_work()
-            .map_err(|e| StoreError::LocalState(format!("looking for unshipped work: {e}")))?
-            .unwrap_or_else(|| "no unshipped work".into());
-        Err(StoreError::RestoredWithWork { node, work })
-    };
-    let holds = |nonce: &str| -> Result<(), StoreError> {
-        meta.note_mount_holds(nonce)
-            .map_err(|e| StoreError::LocalState(format!("noting the registry's nonce: {e}")))
-    };
-    let will_write = |nonce: &str| -> Result<(), StoreError> {
-        meta.note_mount_write(nonce)
-            .map_err(|e| StoreError::LocalState(format!("noting the registry write: {e}")))
-    };
-    let grant = adopt_mount(
-        store,
-        node,
-        &params,
-        &MountHooks {
-            known: LocalNonces { confirmed, pending },
-            restored: &restored,
-            notes: RecordNotes {
-                holds: &holds,
-                will_write: &will_write,
-            },
-        },
-    )
+    let grant = with_hooks(meta, async |hooks| {
+        adopt_mount(store, node, &params, hooks).await
+    })
     .await?;
     meta.adopt_mount(grant.incarnation, grant.ino_lo, grant.ino_hi, &grant.nonce)
-        .map_err(|e| StoreError::LocalState(format!("adopting the grant: {e}")))?;
+        .map_err(local("adopting the grant"))?;
     Ok(grant)
+}
+
+/// The operator's repair of a record that went back or vanished while `meta`
+/// is the node's newest directory, which the operator vouches for
+/// (`constellation_store_s3::mount::reassert_mount`).
+///
+/// # Errors
+/// [`StoreError::NothingToReassert`] in every other case, and what the
+/// registry's write returns.
+pub async fn reassert_in_registry(
+    store: Arc<dyn ObjectStore>,
+    meta: &Meta,
+    node: u64,
+    backend: Backend,
+) -> Result<MountRecord, StoreError> {
+    let params = mount_params(meta, backend)?;
+    let hwm = meta
+        .ino_reserved_hi()
+        .map_err(local("the ino range"))?
+        .unwrap_or(0);
+    with_hooks(meta, async |hooks| {
+        reassert_mount(store, node, &params, hwm, hooks).await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -145,7 +190,7 @@ mod tests {
         );
         let err = mount(&store, &copy).await;
         assert!(
-            matches!(err, Err(StoreError::RestoredWithWork { node: 1, .. })),
+            matches!(err, Err(StoreError::StateDirBehind { node: 1, .. })),
             "{err:?}"
         );
         let after =
@@ -191,7 +236,7 @@ mod tests {
     }
 
     fn refused(r: &Result<MountGrant, StoreError>) -> bool {
-        matches!(r, Err(StoreError::RestoredWithWork { node: 1, .. }))
+        matches!(r, Err(StoreError::StateDirBehind { node: 1, .. }))
     }
 
     /// The same directory with nothing unshipped is refused too, and the
@@ -208,8 +253,7 @@ mod tests {
         assert_eq!(copy.unshipped_work().unwrap(), None, "premise: no work");
         // An ordinary restart with queued work: the record is its own.
         live.create(ROOT, "queued", 0o644, 0, 0).unwrap();
-        let g = mount(&store, &live).await.unwrap();
-        assert!(!g.state_behind);
+        mount(&store, &live).await.unwrap();
         assert!(live.unshipped_work().unwrap().is_some(), "premise: work");
         let before = record(&store).await;
         let err = mount(&store, &copy).await;
@@ -218,6 +262,8 @@ mod tests {
         for part in [
             "no unshipped work",
             "newer",
+            "incarnation 2, written 20",
+            "this directory: incarnation 1",
             "--state-dir",
             "leave <target> --node-id 1",
             "repair abandon <target> --node 1 --force",
@@ -226,7 +272,6 @@ mod tests {
         }
         assert_eq!(record(&store).await, before, "the registry is untouched");
         let g = mount(&store, &live).await.unwrap();
-        assert!(!g.state_behind, "the original is still the node");
         assert_eq!(g.incarnation, 3);
     }
 
@@ -243,8 +288,14 @@ mod tests {
         mount(&store, &live).await.unwrap();
         assert_eq!(copy.mount_nonces().unwrap(), (None, vec![]), "premise");
         let err = mount(&store, &copy).await;
-        assert!(refused(&err), "{err:?}");
-        assert!(!mount(&store, &live).await.unwrap().state_behind);
+        assert!(
+            matches!(err, Err(StoreError::StateDirNeverMounted { node: 1, .. })),
+            "{err:?}"
+        );
+        let text = err.unwrap_err().to_string();
+        assert!(text.contains("never mounted"), "{text}");
+        assert!(!text.contains("abandon"), "{text}");
+        mount(&store, &live).await.unwrap();
     }
 
     /// The legitimate first mounts: an id claimed and never mounted has no
@@ -261,8 +312,7 @@ mod tests {
             fail_reads_after_the_first(&faulty);
             assert!(mount(&store, &m).await.is_err(), "premise, {fault:?}");
             faulty.clear();
-            let g = mount(&store, &m).await.unwrap();
-            assert!(!g.state_behind, "{fault:?}");
+            mount(&store, &m).await.unwrap();
         }
     }
 
@@ -290,7 +340,6 @@ mod tests {
         late.nonce = first;
         put_record(&store, &late).await;
         let g = mount(&store, &m).await.expect("the write is its own");
-        assert!(!g.state_behind);
         assert_eq!(g.incarnation, late.incarnation + 1);
         assert_eq!(m.mount_nonces().unwrap(), (Some(g.nonce), vec![]));
     }
@@ -317,25 +366,85 @@ mod tests {
         );
     }
 
-    /// A record that is gone proves nothing about which directory ran last:
-    /// refused, and nothing is written. (Only an edit of the bucket does it.)
+    /// A record that is gone, or went back to an earlier write of this
+    /// directory, proves nothing about which directory ran last: refused with
+    /// an error of its own, and nothing is written. The operator who knows
+    /// that no newer directory exists has the record written again, and the
+    /// directory, its queued work with it, mounts.
     #[tokio::test]
-    async fn a_directory_whose_record_was_removed_is_refused() {
-        let store = store();
-        let m = meta(1);
-        mount(&store, &m).await.unwrap();
-        object_store::ObjectStoreExt::delete(store.as_ref(), &record_key())
-            .await
-            .unwrap();
-        let err = mount(&store, &m).await;
-        assert!(refused(&err), "{err:?}");
-        assert!(
-            matches!(
-                object_store::ObjectStoreExt::head(store.as_ref(), &record_key()).await,
-                Err(object_store::Error::NotFound { .. })
-            ),
-            "nothing was written"
-        );
+    async fn a_directory_whose_record_went_back_is_refused_until_it_is_repaired() {
+        for gone in [true, false] {
+            let store = store();
+            let m = meta(1);
+            mount(&store, &m).await.unwrap();
+            let old = record(&store).await;
+            mount(&store, &m).await.unwrap();
+            m.create(ROOT, "queued", 0o644, 0, 0).unwrap();
+            let refused = reassert_in_registry(store.clone(), &m, 1, Backend::Conditional).await;
+            assert!(
+                matches!(refused, Err(StoreError::NothingToReassert { node: 1, .. })),
+                "{refused:?}"
+            );
+            if gone {
+                object_store::ObjectStoreExt::delete(store.as_ref(), &record_key())
+                    .await
+                    .unwrap();
+            } else {
+                put_record(&store, &old).await;
+            }
+            let nonces = m.mount_nonces().unwrap();
+            let err = mount(&store, &m).await;
+            assert!(
+                matches!(err, Err(StoreError::MountRecordWentBack { node: 1, .. })),
+                "{err:?}"
+            );
+            assert_eq!(m.mount_nonces().unwrap(), nonces, "nothing was noted");
+            let hi = m.ino_reserved_hi().unwrap().unwrap();
+            let rec = reassert_in_registry(store.clone(), &m, 1, Backend::Conditional)
+                .await
+                .unwrap();
+            assert_eq!((rec.incarnation, rec.ino_hwm), (2, hi));
+            let g = mount(&store, &m).await.unwrap();
+            assert_eq!(g.incarnation, 3);
+            assert!(g.ino_lo >= hi);
+            assert!(m.unshipped_work().unwrap().is_some(), "the work is kept");
+        }
+    }
+
+    /// The local directory backend: the machine loses power, and the bucket,
+    /// which is on it, loses a record that was renamed into place and not
+    /// synced. (A PUT that succeeded is synced: the engine's store sees to
+    /// it.) The true directory mounts whether the unsynced write was made by
+    /// the attempt before, or read by one whose own write failed. Red when a
+    /// read confirms the record's nonce there.
+    #[tokio::test]
+    async fn a_local_bucket_that_loses_an_unsynced_record_never_refuses_the_true_directory() {
+        use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
+        for read_again in [false, true] {
+            let faulty = FaultyStore::new();
+            let store: Arc<dyn ObjectStore> = faulty.clone();
+            let m = meta(1);
+            let go = || adopt_in_registry(store.clone(), &m, 1, Backend::LocalFile);
+            go().await.unwrap();
+            let synced = record(&store).await;
+            faulty.script(
+                OpKind::Put,
+                "mounts/0",
+                Calls::Nth(1),
+                Fault::AppliedThen(500),
+            );
+            assert!(go().await.is_err(), "renamed, not synced: in doubt");
+            assert_ne!(record(&store).await, synced, "premise: it reads as there");
+            faulty.clear();
+            if read_again {
+                faulty.script(OpKind::Put, "mounts/0", Calls::Every, Fault::Status(500));
+                assert!(go().await.is_err());
+                faulty.clear();
+            }
+            put_record(&store, &synced).await;
+            go().await
+                .unwrap_or_else(|e| panic!("read again {read_again}: {e}"));
+        }
     }
 
     /// The registry half of a range extension and its local half, as a
@@ -359,6 +468,7 @@ mod tests {
             &RecordNotes {
                 holds: &|n: &str| m.note_mount_holds(n).map_err(local),
                 will_write: &|n: &str| m.note_mount_write(n).map_err(local),
+                lost: &|n: &str| m.note_mount_lost(n).map_err(local),
             },
         )
         .await?;
@@ -449,7 +559,6 @@ mod tests {
                     g = mount(&store, &m)
                         .await
                         .unwrap_or_else(|e| panic!("{cell}, round {round}: {e}"));
-                    assert!(!g.state_behind, "{cell}, round {round}");
                     cells += 1;
                 }
             }
@@ -469,33 +578,13 @@ mod tests {
         // The next mount's registry write lands; the process dies before it
         // adopts: the nonce is pending, the grant never reached the directory.
         let params = mount_params(&m, Backend::Conditional).unwrap();
-        let (confirmed, pending) = m.mount_nonces().unwrap();
-        let holds = |n: &str| {
-            m.note_mount_holds(n)
-                .map_err(|e| StoreError::LocalState(e.to_string()))
-        };
-        let will_write = |n: &str| {
-            m.note_mount_write(n)
-                .map_err(|e| StoreError::LocalState(e.to_string()))
-        };
-        adopt_mount(
-            store.clone(),
-            1,
-            &params,
-            &MountHooks {
-                known: LocalNonces { confirmed, pending },
-                restored: &|| Ok(()),
-                notes: RecordNotes {
-                    holds: &holds,
-                    will_write: &will_write,
-                },
-            },
-        )
+        with_hooks(&m, async |hooks| {
+            adopt_mount(store.clone(), 1, &params, hooks).await
+        })
         .await
         .unwrap();
         assert!(!m.mount_nonces().unwrap().1.is_empty(), "premise: pending");
-        let g = mount(&store, &m).await.unwrap();
-        assert!(!g.state_behind, "its own crash is not a restore");
+        mount(&store, &m).await.unwrap();
     }
 
     /// Script a GET fault on every read of the record after the first (the
@@ -541,7 +630,6 @@ mod tests {
         let g = mount(&store, &m)
             .await
             .expect("a current directory with work is not refused");
-        assert!(!g.state_behind, "its own record, not a restore's");
         assert_eq!(m.local_incarnation().unwrap(), g.incarnation);
     }
 
@@ -575,10 +663,9 @@ mod tests {
             assert!(mount(&store, &m).await.is_err());
         }
         faulty.clear();
-        let g = mount(&store, &m)
+        mount(&store, &m)
             .await
             .expect("a current directory with work is not refused");
-        assert!(!g.state_behind, "the record is its own");
     }
 
     /// MUST (a backup in the pending window): a backup taken while a write
@@ -610,12 +697,11 @@ mod tests {
         );
         let backup = live.fork_for_tests().unwrap();
         // The live node mounts again, runs, and is lost.
-        let g = mount(&store, &live).await.unwrap();
-        assert!(!g.state_behind, "the live directory owns the pending write");
+        mount(&store, &live).await.unwrap();
         // The backup is restored: the record is the live node's later write.
         let err = mount(&store, &backup).await;
         assert!(
-            matches!(err, Err(StoreError::RestoredWithWork { node: 1, .. })),
+            matches!(err, Err(StoreError::StateDirBehind { node: 1, .. })),
             "the backup is behind, {err:?}"
         );
     }

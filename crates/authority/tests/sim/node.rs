@@ -801,7 +801,7 @@ pub fn driver_config(mut cfg: Config) -> Config {
 /// and `meta`'s own counters, so a restart over an older copy of `meta` never
 /// repeats what an earlier run of the node minted. The bucket's backing store
 /// answers it: never faulted. A directory the registry refuses (behind it,
-/// with unshipped work) is the caller's to handle: see `RestoreState`.
+/// or not) is the caller's to handle: see `RestoreState`.
 pub fn adopt_mount_in_registry(
     env: &NodeEnv,
     id: NodeId,
@@ -835,6 +835,7 @@ pub fn adopt_mount_in_registry(
                 &constellation_store_s3::mount::RecordNotes {
                     holds: &|nonce: &str| (note.holds)(nonce).map_err(to_err),
                     will_write: &|nonce: &str| (note.will_write)(nonce).map_err(to_err),
+                    lost: &|nonce: &str| (note.lost)(nonce).map_err(to_err),
                 },
             ))
             .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
@@ -869,19 +870,9 @@ impl NodeHandle {
             None => {
                 let m = Meta::open_in_memory().expect("meta");
                 m.set_node_prefix(id).expect("prefix");
-                // The daemon claims a new node id for an empty directory; a
-                // run keeps the id over a wipe. The mount refuses a directory
-                // that does not hold the record's nonce (ADR-93), so the
-                // wiped one is told it: here it does go on as the node.
-                let key = object_store::path::Path::from(format!("mounts/{id:016x}.json"));
-                let raw = env.bucket.raw();
-                let record = futures::executor::block_on(replicix_objcas::control::get_json::<
-                    constellation_store_s3::mount::MountRecord,
-                >(raw.as_ref(), &key))
-                .expect("read the mount record");
-                if let Some((record, _)) = record {
-                    m.note_mount_write(&record.nonce).expect("note the nonce");
-                }
+                // An empty directory is a new node, as the daemon claims a new
+                // id for one: under an id that has mounted, the mount below
+                // refuses it (ADR-93) and the run fails.
                 // Plan 46 M1.2 step 14's negative control.
                 m.set_deleg_append_replay((env.config)(id, 0).deleg_append_replay);
                 let drops = env.recall_drops.clone();

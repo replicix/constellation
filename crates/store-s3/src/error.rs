@@ -63,23 +63,62 @@ pub enum StoreError {
     )]
     NoConditionalUpdate { node: u64 },
 
-    /// `node`'s state directory is older than the registry's record of it
-    /// (restored from a copy, or another process mounted the node id since):
-    /// refused before anything is written, whatever it holds (`work`), with
-    /// the way out in the how-to.
+    /// Another directory of `node` wrote the registry's mount record after
+    /// this one's last write: this one is an older copy (or another process
+    /// mounted the node id since). Refused before anything is written,
+    /// whatever it holds (`work`).
     #[error(
-        "node {node}'s state directory is older than the registry's record of the node: a newer \
-         copy of this directory has mounted since (or the bucket's record was removed or \
-         replaced). This directory holds {work}. Refusing to mount it; the bucket was not changed. The \
-         newer directory may hold acknowledged writes that are nowhere else: mount node {node} \
-         with that one. If it is gone for good, keep this directory aside, mount with a fresh \
-         --state-dir (it gets a new node id), and retire the old id from there: `constellation \
-         leave <target> --node-id {node}`. If that says node {node} holds a sticky grant, first \
-         run `constellation repair abandon <target> --node {node} --force` on the node that holds \
-         the lease: it gives up every write node {node} acknowledged to its own clients that never \
-         reached the lease holder. See the how-to guide on restoring a state directory"
+        "node {node}'s state directory is older than the node: another copy of it has mounted \
+         since (the bucket's record: {record}; this directory: incarnation {local_incarnation}, \
+         {work}). Refusing to mount it; the bucket was not changed. The newer directory may hold \
+         acknowledged writes that are nowhere else: mount node {node} with that one. If it is gone \
+         for good, keep this directory aside, mount with a fresh --state-dir (it gets a new node \
+         id), and retire the old id from there: `constellation leave <target> --node-id {node}`. \
+         If that says node {node} holds a sticky grant, first run `constellation repair abandon \
+         <target> --node {node} --force` on the node that holds the lease: it gives up every write \
+         node {node} acknowledged to its own clients that never reached the lease holder. See the \
+         how-to guide on restoring a state directory"
     )]
-    RestoredWithWork { node: u64, work: String },
+    StateDirBehind {
+        node: u64,
+        work: String,
+        record: String,
+        local_incarnation: u32,
+    },
+
+    /// The registry has a mount record of `node`, and this directory, which
+    /// carries the node id, never began a mount.
+    #[error(
+        "this state directory carries node id {node} but has never mounted, and node {node} has \
+         mounted from another directory (the bucket's record: {record}). Refusing to mount it; \
+         the bucket was not changed. Mount node {node} with the directory it ran on, or use an \
+         empty --state-dir: it gets a node id of its own. Never copy a directory, or set a node \
+         id in one, to create a node"
+    )]
+    StateDirNeverMounted { node: u64, record: String },
+
+    /// The registry's mount record of `node` is an earlier write of this
+    /// directory than its last one, or is gone: the bucket went back, not the
+    /// directory.
+    #[error(
+        "the bucket's mount record of node {node} went back, and this directory is ahead of it: \
+         {record}; this directory: incarnation {local_incarnation}, {work}. Was the bucket \
+         restored, or failed over to a replica that lags? Refusing to mount; the bucket was not \
+         changed. Keep this directory: its writes are intact. If no newer directory of node \
+         {node} exists anywhere, run `constellation repair mount-record <target> --state-dir \
+         <this directory> --no-newer-directory` and mount again. See the how-to guide on \
+         restoring a state directory"
+    )]
+    MountRecordWentBack {
+        node: u64,
+        work: String,
+        record: String,
+        local_incarnation: u32,
+    },
+
+    /// `repair mount-record` on a directory whose record did not go back.
+    #[error("the mount record of node {node} did not go back, and was not changed: {why}")]
+    NothingToReassert { node: u64, why: String },
 
     /// The mount's state directory refused or failed a write the registry
     /// protocol needs from it.

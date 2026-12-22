@@ -30944,3 +30944,42 @@ fn the_directed_stale_root_chain_reaches_the_dedup_and_fails_without_the_fix() {
         "the negative control passed every directed seed: the cell is vacuous"
     );
 }
+
+/// ADR-93, per label: a copy the node mounted after (`-b`) is refused on every
+/// seed, and one taken after its last mount is refused only when an extension
+/// followed it, so the plain label still runs a restored directory. Either way
+/// the other nodes go on: their calls are answered to the end.
+#[test]
+fn a_restored_state_dir_is_refused_or_mounted_as_its_label_says() {
+    let mut mounted_plain = 0;
+    for (label, all_refused) in [
+        ("restore-old-state-dir", false),
+        ("restore-old-state-dir-b", true),
+    ] {
+        let mut restores = 0;
+        for seed in 0..12 {
+            let r = run_seed(seed, label_config(label))
+                .unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+            let said = |what: &str| r.faults.iter().filter(|f| f.contains(what)).count();
+            let (refused, mounted) = (
+                said("refuses its restored state directory"),
+                said("mounts its restored state directory"),
+            );
+            assert!(refused + mounted <= 1);
+            restores += refused + mounted;
+            if all_refused {
+                assert_eq!(mounted, 0, "{label} seed {seed}");
+            } else {
+                mounted_plain += mounted;
+            }
+            assert!(
+                r.ops_returned * 3 >= r.ops_invoked * 2,
+                "{label} seed {seed}: {} of {} calls answered",
+                r.ops_returned,
+                r.ops_invoked
+            );
+        }
+        assert!(restores >= 10, "{label}: {restores} of 12 seeds restored");
+    }
+    assert!(mounted_plain >= 6, "{mounted_plain} mounted");
+}

@@ -643,6 +643,23 @@ enum RepairCommand {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Make a state directory the node again after the bucket's mount record
+    /// went back or vanished under it (a bucket restored to an earlier state,
+    /// or failed over to a replica that lags), which its mount refuses. Runs
+    /// without a daemon. Refused in every other case: for an older copy of the
+    /// directory there is no such repair.
+    MountRecord {
+        target: String,
+        /// You vouch for what the bucket cannot show any more: no newer
+        /// directory of this node exists anywhere. If one does, writes only it
+        /// holds are lost and it is refused from then on.
+        #[arg(long, required = true)]
+        no_newer_directory: bool,
+        #[arg(long)]
+        s3: Option<String>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2036,6 +2053,28 @@ fn run() -> Result<()> {
                 },
                 print_ack,
             )
+        }
+        Command::Repair {
+            command:
+                RepairCommand::MountRecord {
+                    target,
+                    no_newer_directory: _,
+                    s3,
+                    state_dir,
+                },
+        } => {
+            let t = resolve(&target)?;
+            let s3 = target::s3_url(s3, &t)?;
+            let dir = target::state_dir(state_dir, &t)?;
+            let (node, record) = rt.block_on(async {
+                let (store, info) = backend::open_backend_described(&s3).await?;
+                constellation_engine::mount_record::reassert(store, &info, &dir).await
+            })?;
+            println!(
+                "node {node}: the mount record is this directory's again (incarnation {}); mount it",
+                record.incarnation
+            );
+            Ok(())
         }
         Command::Leave {
             target,
@@ -5170,6 +5209,17 @@ mod parse_byte_size_tests {
             Command::Mount { web_ui, .. } => assert_eq!(web_ui, Some(8080)),
             _ => panic!("expected Mount"),
         }
+    }
+
+    #[test]
+    fn repair_mount_record_needs_the_operators_word() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["constellation", "repair", "mount-record", "fs"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        assert!(parse(&["--state-dir", "/d"]).is_err());
+        assert!(parse(&["--no-newer-directory", "--state-dir", "/d"]).is_ok());
     }
 
     #[test]

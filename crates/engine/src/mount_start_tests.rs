@@ -1,0 +1,243 @@
+//! Which state directories an engine starts on (ADR-93), through
+//! `Engine::start` itself, on a bucket in a local directory.
+
+use crate::{Engine, EngineConfig, EngineProfile, P2pMode};
+use constellation_meta::Meta;
+use constellation_platform::HostServices;
+use constellation_store_s3::{ChunkStore, FsMeta};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+struct Fixture {
+    root: tempfile::TempDir,
+    rt: tokio::runtime::Runtime,
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let f = Self {
+            root: tempfile::tempdir().unwrap(),
+            rt: runtime(),
+        };
+        let store = ChunkStore::new(f.store());
+        f.rt.block_on(store.create_fs(&FsMeta::new(1024 * 1024, "raw")))
+            .unwrap();
+        f
+    }
+
+    fn url(&self) -> String {
+        format!("file://{}", self.bucket().display())
+    }
+
+    fn bucket(&self) -> PathBuf {
+        self.root.path().join("bucket")
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn store(&self) -> std::sync::Arc<dyn object_store::ObjectStore> {
+        self.rt
+            .block_on(crate::backend::open_backend(&self.url()))
+            .unwrap()
+    }
+
+    fn start(&self, rt: &tokio::runtime::Runtime, dir: &str) -> anyhow::Result<Engine> {
+        Engine::start(
+            EngineConfig {
+                state_dir: Some(self.dir(dir)),
+                cache_size: 64 * 1024 * 1024,
+                runtime: Some(rt.handle().clone()),
+                ..EngineConfig::new(self.url())
+            },
+            HostServices::native(),
+            EngineProfile {
+                p2p: P2pMode::Off,
+                ..EngineProfile::desktop()
+            },
+        )
+    }
+
+    /// Start and stop a node on `dir`, on a runtime of its own: its background
+    /// tasks end with that, as they do with a daemon's process.
+    fn run(&self, dir: &str) {
+        let rt = runtime();
+        let engine = self.start(&rt, dir).unwrap();
+        engine.shutdown().unwrap();
+        drop(engine);
+        rt.shutdown_timeout(std::time::Duration::from_secs(10));
+        self.closed(dir);
+    }
+
+    /// Wait until nothing holds `dir`'s store open (background tasks of a
+    /// stopped engine let go of it a moment later).
+    fn closed(&self, dir: &str) -> Meta {
+        let mut last = None;
+        for _ in 0..200 {
+            match Meta::open(self.dir(dir).join("meta.db")) {
+                Ok(m) => return m,
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{dir} is still open: {last:?}");
+    }
+
+    fn node_id(&self, dir: &str) -> u64 {
+        self.closed(dir)
+            .kv_get("node_id")
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// The refusal of a start on `dir`, which must leave every object of the
+    /// bucket as it was.
+    fn refused(&self, dir: &str) -> String {
+        let before = files(&self.bucket());
+        let err = match self.start(&self.rt, dir) {
+            Ok(_) => panic!("{dir} started"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert_eq!(files(&self.bucket()), before, "the bucket changed: {err}");
+        err
+    }
+}
+
+/// Every file below `dir`, with its bytes.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                todo.push(e.path());
+            } else {
+                out.insert(e.path(), std::fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    out
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let to = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to);
+        } else if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), to).unwrap();
+        }
+    }
+}
+
+/// An empty directory is a new node whatever ran at its path before: it claims
+/// an id nobody had, and never meets the old id's record. The old node stays
+/// in the registry, not retired, for the operator to see and retire.
+#[test]
+fn an_empty_directory_claims_a_new_id_and_the_old_node_stays_registered() {
+    let f = Fixture::new();
+    f.run("state");
+    let old = f.node_id("state");
+    f.run("state");
+    assert_eq!(f.node_id("state"), old, "a restart keeps the id");
+    let record = f.bucket().join(format!("mounts/{old:016x}.json"));
+    let before = std::fs::read(&record).unwrap();
+    std::fs::remove_dir_all(f.dir("state")).unwrap();
+    f.run("state");
+    let new = f.node_id("state");
+    assert_ne!(new, old);
+    assert_eq!(std::fs::read(&record).unwrap(), before, "not its record");
+    let live: Vec<u64> =
+        f.rt.block_on(constellation_store_s3::list_nodes(f.store()))
+            .unwrap()
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+    assert_eq!(live, vec![old, new]);
+}
+
+/// A refused start: an older copy, a directory that carries the id and never
+/// mounted, and the newest directory of a node that was retired. Each says
+/// what it is, and none changes an object of the bucket or gives an engine to
+/// serve from.
+#[test]
+fn a_refused_start_changes_nothing_in_the_bucket() {
+    let f = Fixture::new();
+    f.run("state");
+    let id = f.node_id("state");
+    copy_dir(&f.dir("state"), &f.dir("copy"));
+    f.run("state");
+    let err = f.refused("copy");
+    assert!(
+        err.contains("another copy of it has mounted since"),
+        "{err}"
+    );
+
+    std::fs::create_dir_all(f.dir("made")).unwrap();
+    let made = Meta::open(f.dir("made").join("meta.db")).unwrap();
+    made.kv_set_durable("node_id", &id.to_string()).unwrap();
+    drop(made);
+    let err = f.refused("made");
+    assert!(err.contains("has never mounted"), "{err}");
+    assert!(!err.contains("another copy"), "{err}");
+
+    f.run("state");
+    f.rt.block_on(constellation_store_s3::leave_node(f.store(), id))
+        .unwrap();
+    let err = f.refused("state");
+    assert!(err.contains("retired"), "{err}");
+    let (store, info) =
+        f.rt.block_on(crate::backend::open_backend_described(&f.url()))
+            .unwrap();
+    let dir = f.dir("state");
+    let repair = crate::mount_record::reassert(store, &info, &dir);
+    let err = format!("{:#}", f.rt.block_on(repair).unwrap_err());
+    assert!(err.contains("retired"), "nor is it repaired: {err}");
+}
+
+/// The bucket's record goes back under the node's own directory: the start is
+/// refused, the repair works on that directory and on no other, and the node
+/// starts again under its id.
+#[test]
+fn a_bucket_that_went_back_is_repaired_by_the_operator() {
+    let f = Fixture::new();
+    f.run("state");
+    let id = f.node_id("state");
+    let record = f.bucket().join(format!("mounts/{id:016x}.json"));
+    let old = std::fs::read(&record).unwrap();
+    f.run("state");
+    let (store, info) =
+        f.rt.block_on(crate::backend::open_backend_described(&f.url()))
+            .unwrap();
+    let repair = |dir: &str| {
+        f.rt.block_on(crate::mount_record::reassert(
+            store.clone(),
+            &info,
+            &f.dir(dir),
+        ))
+    };
+    let err = format!("{:#}", repair("state").unwrap_err());
+    assert!(err.contains("just mount it"), "{err}");
+    std::fs::write(&record, &old).unwrap();
+    let err = f.refused("state");
+    assert!(err.contains("went back"), "{err}");
+    assert!(repair("nowhere").is_err());
+    let (node, _) = repair("state").unwrap();
+    assert_eq!(node, id);
+    f.run("state");
+    assert_eq!(f.node_id("state"), id);
+}
