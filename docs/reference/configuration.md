@@ -967,7 +967,10 @@ log segment or commit
 ([ADR-95](../explanation/DECISIONS.md#adr-95-gc-deletes-nothing-until-each-class-is-proved-safe)),
 and no variable or config key turns it on. **To upgrade to this version, stop
 constellation on all nodes, upgrade them all, then start them**; do not run
-old and new versions side by side, since an older binary still deletes. Expect the bucket to grow
+old and new versions side by side, since an older binary still deletes. The
+bucket must have no lifecycle rule that expires or deletes objects. Snapshot
+reclaim estimates and "awaiting GC" figures promise space that is not freed
+for now. Expect the bucket to grow
 without bound with every overwrite, unlink, log segment and commit, and
 mount, round and `fsck` times to grow with it. `gc run`'s report
 (`deletion`), its `warn` log line and `status` (`gc`) show the classes

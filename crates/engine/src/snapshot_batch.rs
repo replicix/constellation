@@ -949,7 +949,7 @@ impl SnapshotBatcher {
         let Some(_admitted) = self.host.admit() else {
             // The object is written and the row is not: an orphan, the
             // failure direction plan 32 §0.3's reconciliation repairs. A
-            // retry under the same name finds the object (`AlreadyExists`).
+            // retry under the same name writes its own object and row.
             return ItemResult::Refused {
                 reason: format!(
                     "{LEASE_LOST} after writing snaps/ object {}; \
@@ -958,8 +958,9 @@ impl SnapshotBatcher {
                 ),
             };
         };
-        match self.meta.record_snapshot(&row) {
-            Ok(()) => {
+        match self.meta.record_new_snapshot(&row) {
+            Ok(false) => ItemResult::AlreadyExists { id: row.id.clone() },
+            Ok(true) => {
                 *wrote = true;
                 ItemResult::Created {
                     id: row.id.clone(),
@@ -1005,20 +1006,8 @@ impl SnapshotBatcher {
                 }
             }
         }
-        // Row first, then the object: a failure here leaves an orphan
-        // object (GC's reconciliation deletes it once it is older than
-        // `gc.horizon`, plan 32 §0.3), never a dangling row. The
-        // caller hears of it, as it did before batches.
-        if let Err(error) = self.snapshots.delete_record(&row.path, &row.name).await {
-            tracing::warn!(
-                id,
-                error = %format!("{error:#}"),
-                "snapshot row deleted, but its snaps/ object was not; it is an orphan now"
-            );
-            return ItemResult::DeletedObjectRemains {
-                reason: format!("{error:#}"),
-            };
-        }
+        // The row alone: the object stays for GC, which deletes none
+        // (ADR-95).
         ItemResult::Deleted
     }
 
@@ -1966,7 +1955,7 @@ pub(crate) mod tests {
             "{:?}",
             results[4]
         );
-        assert_eq!(snaps_objects(&store).await, 1, "drop's object is gone");
+        assert_eq!(snaps_objects(&store).await, 2, "a delete keeps the object");
         // The owner releases it, and then it deletes.
         let results = a
             .batcher
@@ -1989,7 +1978,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(matches!(&results[0], ItemResult::HoldSet { row } if !row.held));
         assert_eq!(results[1], ItemResult::Deleted);
-        assert_eq!(snaps_objects(&store).await, 0);
+        assert_eq!(snaps_objects(&store).await, 2);
         // One more, held, so there is something to converge on.
         let results = a
             .batcher

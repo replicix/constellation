@@ -983,6 +983,14 @@ impl Engine {
             let gc_sync_tx = sync_tx.clone();
             let background = background.clone();
             rt.spawn(async move {
+                // At the start, not only with the first round a day later:
+                // an older version may have left chunks listed.
+                if let Err(error) =
+                    crate::gc::replace_old_pointer(&object_store, crate::lease::lease_ttl_ms())
+                        .await
+                {
+                    tracing::warn!(%error, "GC: could not replace the condemned pointer");
+                }
                 let mut timer =
                     tokio::time::interval(std::time::Duration::from_secs(interval.max(1)));
                 timer.tick().await;

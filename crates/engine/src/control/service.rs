@@ -288,7 +288,10 @@ impl EngineControl {
                 Some("1")
             );
         api::StatusReport {
-            gc: crate::gc::deletion_status(&self.meta),
+            gc: {
+                crate::gc::refresh_deletion_status(&self.rt, &self.store, &self.meta);
+                crate::gc::deletion_status(&self.meta)
+            },
             handover: self.host.handover_status(),
             fs_uuid: self.fs_uuid.clone(),
             backend: self.backend.clone(),

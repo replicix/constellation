@@ -22,7 +22,7 @@ use constellation_fs_core::{Ino, InodeKind};
 use constellation_meta::{CloneSpec, Meta, MetaStore, SnapshotRow};
 use constellation_mtree::NodeHash;
 use constellation_store_s3::{
-    BlobStore, NodeCache, SnapshotRecord, SnapshotStore, SnapshotTreeRoot, StoreError,
+    BlobStore, NodeCache, SnapshotRecord, SnapshotStore, SnapshotTreeRoot,
 };
 use futures::future::BoxFuture;
 use replicix_chunkfmt::ChunkHash;
@@ -313,7 +313,9 @@ impl SnapshotManager {
             PutRecord::Put(row) => row,
             PutRecord::AlreadyExists(_) => bail!("snapshot {path}@{name} already exists"),
         };
-        self.meta.record_snapshot(&row)?;
+        if !self.meta.record_new_snapshot(&row)? {
+            bail!("snapshot {path}@{name} already exists");
+        }
         Ok((created_detail(&row, commit.0), row))
     }
 
@@ -337,7 +339,9 @@ impl SnapshotManager {
             PutRecord::Put(row) => row,
             PutRecord::AlreadyExists(_) => bail!("snapshot {path}@{name} already exists"),
         };
-        self.meta.record_snapshot(&row)?;
+        if !self.meta.record_new_snapshot(&row)? {
+            bail!("snapshot {path}@{name} already exists");
+        }
         Ok(row)
     }
 
@@ -390,10 +394,11 @@ impl SnapshotManager {
     }
 
     /// Write `path@name`'s bucket object for directory `ino` of `commit`
-    /// (a create-if-absent: the name is the CAS), and return the row to
-    /// record — which the caller journals, under whatever write
-    /// admission it holds. [`PutRecord::AlreadyExists`] when the object
-    /// is already there; nothing is written then.
+    /// and return the row to record — which the caller journals, under
+    /// whatever write admission it holds, with
+    /// [`Meta::record_new_snapshot`]: the rows decide whether the name is
+    /// free. [`PutRecord::AlreadyExists`] when a row already has it;
+    /// nothing is written then.
     pub async fn put_record(
         &self,
         path: &str,
@@ -454,11 +459,10 @@ impl SnapshotManager {
             }
             record
         };
-        match self.records.create(&record).await {
-            Ok(()) => {}
-            Err(StoreError::AlreadyExists) => return Ok(PutRecord::AlreadyExists(record.id())),
-            Err(error) => return Err(error.into()),
+        if self.meta.snapshot_by_id(&record.id())?.is_some() {
+            return Ok(PutRecord::AlreadyExists(record.id()));
         }
+        self.records.create(&record).await?;
         Ok(PutRecord::Put(SnapshotRow {
             id: record.id(),
             path: path.to_string(),
@@ -472,13 +476,6 @@ impl SnapshotManager {
             held_by: options.owner().map(str::to_string),
             refer_bytes,
         }))
-    }
-
-    /// Remove `path@name`'s bucket object (after its row is gone: a
-    /// failure in between leaves an orphan object, never a dangling row).
-    pub async fn delete_record(&self, path: &str, name: &str) -> Result<()> {
-        self.records.delete(path, name).await?;
-        Ok(())
     }
 
     /// Plan 32 §0.4: set or release `target`'s retention hold. `target` is
@@ -715,13 +712,11 @@ impl SnapshotManager {
                 }
             }
         }
-        // Row first, then the object: an interruption between the two
-        // leaves an orphan object (never a dangling row), which GC's
-        // reconciliation deletes once it is older than `gc.horizon`.
+        // The row alone: the object stays for GC, which deletes none
+        // (ADR-95). A later snapshot of the same name writes its own.
         if !self.meta.delete_snapshot_by_id(&id)? {
             bail!("snapshot {path}@{name} does not exist");
         }
-        self.records.delete(&path, name).await?;
         Ok(format!("deleted snapshot {path}@{name}"))
     }
 

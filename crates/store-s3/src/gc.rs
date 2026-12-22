@@ -19,6 +19,11 @@ pub struct CondemnedList {
     pub epoch: u64,
     pub hashes: Vec<String>,
     pub published_ms: i64,
+    /// The chunk pointer only: how long a round waits, at least, between
+    /// publishing the pointer and its first delete. It never decreases. A
+    /// pointer without it is an older version's and is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,7 +258,9 @@ pub async fn publish_condemned(
     store: &Arc<dyn ObjectStore>,
     hashes: Vec<String>,
     published_ms: i64,
+    grace_ms: u64,
 ) -> Result<CondemnedList, StoreError> {
+    let mut grace_ms = grace_ms;
     let (epoch, mode) = match store.get(&layout::gc_condemned()).await {
         Ok(result) => {
             let version = UpdateVersion {
@@ -269,6 +276,7 @@ pub async fn publish_condemned(
                     "gc/condemned.json: epoch exhausted; the pointer is corrupt".into(),
                 )
             })?;
+            grace_ms = grace_ms.max(current.grace_ms.unwrap_or(0));
             (epoch, PutMode::Update(version))
         }
         Err(object_store::Error::NotFound { .. }) => (1, PutMode::Create),
@@ -278,6 +286,7 @@ pub async fn publish_condemned(
         epoch,
         hashes,
         published_ms,
+        grace_ms: Some(grace_ms),
     };
     // Plan 30 §M4 item 1 (`replicix_objcas::cas`): a 409 retries the same attempt,
     // and a 412/404 is a lost race unless the pointer is this very list
@@ -334,6 +343,7 @@ pub async fn publish_condemned_packs(
         epoch,
         hashes,
         published_ms,
+        grace_ms: None,
     };
     store
         .put(
@@ -386,6 +396,7 @@ pub async fn publish_condemned_blobs(
         epoch,
         hashes,
         published_ms,
+        grace_ms: None,
     };
     store
         .put(
@@ -482,7 +493,10 @@ mod tests {
         let faulty = FaultyStore::new();
         let store: Arc<dyn ObjectStore> = faulty.clone();
         faulty.script(OpKind::Put, "condemned", Calls::Nth(1), Fault::Status(409));
-        assert_eq!(publish_condemned(&store, vec![], 1).await.unwrap().epoch, 1);
+        assert_eq!(
+            publish_condemned(&store, vec![], 1, 1).await.unwrap().epoch,
+            1
+        );
         faulty.clear();
         faulty.script(
             OpKind::Put,
@@ -490,17 +504,20 @@ mod tests {
             Calls::Nth(1),
             Fault::AppliedThen(412),
         );
-        assert_eq!(publish_condemned(&store, vec![], 2).await.unwrap().epoch, 2);
+        assert_eq!(
+            publish_condemned(&store, vec![], 2, 1).await.unwrap().epoch,
+            2
+        );
         faulty.clear();
         faulty.script(OpKind::Put, "condemned", Calls::Nth(1), Fault::Status(412));
         assert!(matches!(
-            publish_condemned(&store, vec![], 3).await,
+            publish_condemned(&store, vec![], 3, 1).await,
             Err(StoreError::CasConflict)
         ));
         faulty.clear();
         faulty.script(OpKind::Put, "condemned", Calls::Nth(1), Fault::Status(500));
         assert!(matches!(
-            publish_condemned(&store, vec![], 4).await,
+            publish_condemned(&store, vec![], 4, 1).await,
             Err(StoreError::ObjectStore(_))
         ));
         assert_eq!(read_condemned(&store).await.unwrap().unwrap().epoch, 2);
@@ -510,10 +527,10 @@ mod tests {
     async fn condemned_pointer_advances_and_is_queryable() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let hash = ChunkHash::of(b"race");
-        let first = publish_condemned(&store, vec![hash.to_hex()], 10)
+        let first = publish_condemned(&store, vec![hash.to_hex()], 10, 1)
             .await
             .unwrap();
-        let second = publish_condemned(&store, Vec::new(), 20).await.unwrap();
+        let second = publish_condemned(&store, Vec::new(), 20, 1).await.unwrap();
         assert_eq!(first.epoch, 1);
         assert_eq!(second.epoch, 2);
         let view = CondemnedView::default();

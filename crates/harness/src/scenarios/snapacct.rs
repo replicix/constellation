@@ -164,7 +164,7 @@ fn run(endpoint: &str, prefix: &str, a: &Client, b: &Client, seed: u64) -> Resul
     let quiesce = a.gc_run_control()?;
     // Deletion is switched off, so what this round marked stays and is
     // marked again by the last one.
-    let already_waiting = super::chunk_candidates(&quiesce);
+    let already_waiting = super::chunks_waiting(&quiesce);
     // Nothing below writes to the live tree until the last GC round.
 
     // ------------------------------------------------- verify, dry run
@@ -259,24 +259,13 @@ fn run(endpoint: &str, prefix: &str, a: &Client, b: &Client, seed: u64) -> Resul
 
     // --------------------------------------------------------------- GC
     let report = a.gc_run_control()?;
-    let waiting = super::chunk_candidates(&report);
-    let newly: BTreeSet<String> = waiting
-        .difference(&already_waiting)
-        .filter_map(|key| chunk_hash(key).map(str::to_string))
-        .collect();
-    eprintln!(
-        "    snapacct: GC reports {} chunks newly waiting; first 5: {:?}",
-        newly.len(),
-        newly.iter().take(5).collect::<Vec<_>>()
-    );
+    let newly = super::chunks_waiting(&report).saturating_sub(already_waiting);
+    eprintln!("    snapacct: GC reports {newly} chunks newly waiting");
     anyhow::ensure!(
-        newly == dry.chunks,
-        "GC would delete other chunks than the dry run estimated: {} waiting, {} estimated; \
-         waiting but not estimated {:?}; estimated but not waiting {:?}",
-        newly.len(),
+        newly == dry.chunks.len() as u64,
+        "GC would delete other chunks than the dry run estimated: {newly} newly waiting, \
+         {} estimated",
         dry.chunks.len(),
-        newly.difference(&dry.chunks).take(10).collect::<Vec<_>>(),
-        dry.chunks.difference(&newly).take(10).collect::<Vec<_>>()
     );
     let stored: BTreeSet<String> = raw_objects(endpoint, &format!("{prefix}/chunks/"))?
         .into_iter()

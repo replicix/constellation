@@ -927,8 +927,8 @@ path, cluster locks are unavailable and a strict open tails S3 instead
 ## Snapshot batches
 
 Snapshot rows are journaled metadata too — a create writes the
-`snaps/<id>.json` object and a `SnapCreate2` row, a delete removes the
-row and then the object, a hold writes a `SnapHold` row — so they can
+`snaps/<id>/<hash>.json` object and a `SnapCreate2` row, a delete removes
+the row (the object stays, ADR-95), a hold writes a `SnapHold` row — so they can
 only reach the cluster from the root-lease holder. They do not go
 through `MutateRequest`: a create drains, ships and publishes a metadata
 commit first, which is work for the holder's sync task and its bucket,

@@ -1292,10 +1292,9 @@ fn assert_prefix_empty(endpoint: &str, prefix: &str, what: &str) -> Result<()> {
 /// unreferenced. Deletion is switched off: it deletes none of them.
 fn assert_every_chunk_waits(client: &Client) -> Result<()> {
     let report = crate::scenarios::gc_report(&client.gc_run()?)?;
-    let waiting = crate::scenarios::chunk_candidates(&report).len() as u64;
+    let waiting = crate::scenarios::chunks_waiting(&report);
     anyhow::ensure!(
         report["census"]["chunk_objects"].as_u64() == Some(waiting)
-            && report["deletion"]["chunks"]["objects"].as_u64() == Some(waiting)
             && report["deleted"].as_array().is_some_and(Vec::is_empty),
         "a chunk is still referenced, or one was deleted: {report}"
     );

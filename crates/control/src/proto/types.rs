@@ -1537,6 +1537,11 @@ pub struct GcStatus {
     pub log_segments: GcWaiting,
     /// Commits past retention.
     pub commits: GcWaiting,
+    /// Pack indexes in the bucket, every one of which a mount reads.
+    pub pack_indexes: u64,
+    /// DELETEs and overwrites this process's object store refused; anything
+    /// but 0 is a bug.
+    pub refused_writes: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

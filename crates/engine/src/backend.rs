@@ -113,7 +113,10 @@ pub async fn open_backend_described_with(
         } else {
             Arc::new(PrefixStore::new(s3, prefix))
         };
-        Ok((Arc::new(CountingStore { inner: s3 }), info))
+        Ok((
+            crate::guard::guarded(Arc::new(CountingStore { inner: s3 })),
+            info,
+        ))
     } else {
         let path = url.strip_prefix("file://").unwrap_or(url);
         if !path.starts_with('/') {
@@ -128,7 +131,7 @@ pub async fn open_backend_described_with(
             url: url.to_string(),
             s3: None,
         };
-        Ok((Arc::new(local), info))
+        Ok((crate::guard::guarded(Arc::new(local)), info))
     }
 }
 

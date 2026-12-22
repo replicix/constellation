@@ -92,8 +92,12 @@ pub fn designations_prefix() -> Path {
     Path::from("designations")
 }
 
-pub fn snapshot(id: &str) -> Path {
-    Path::from(format!("snaps/{id}.json"))
+pub fn snapshot_objects_of(id: &str) -> Path {
+    Path::from(format!("snaps/{id}"))
+}
+
+pub fn snapshot_object(id: &str, body_hash: &str) -> Path {
+    Path::from(format!("snaps/{id}/{body_hash}.json"))
 }
 
 pub fn snapshots_prefix() -> Path {

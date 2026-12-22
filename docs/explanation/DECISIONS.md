@@ -10801,7 +10801,27 @@ or commit. A round marks, counts and reports what waits. The only switch is
 key, so no deployment can turn it on. A class is switched on by the change
 that proves its DELETE safe, with the test that fails without that proof.
 
-**DELETEs that remain**, none of them sent by a GC round:
+**A second line.** The object store every command and mount opens
+(`engine/src/guard.rs`) refuses, whoever calls it, any DELETE and any
+replacing `PUT`, multipart upload or copy under `chunks/`, `blobs/`,
+`packs/`, `snaps/`, `log/` and `commits/`, logs it and counts it
+(`status`, `gc.refused_writes`). So these objects are only ever created: a
+chunk upload is one create-only `PUT`, and a snapshot object has a key of
+its own per creation (`snaps/<id>/<hash of the body>.json`). Which
+`path@name` is taken is decided by the replicated rows alone; a snapshot
+delete (user, schedule expiry, prune, CSI) drops the row and nothing else,
+so no late `DELETE` or `PUT` of an old creation can meet a new one. No
+legitimate replace of a kept object exists. `fsck --repair` only uploads a
+chunk that is missing.
+
+**The condemned pointer.** A round of an older version that stopped between
+condemning and clearing leaves chunks, packs or blobs listed. In this step publishers
+ignore the lists of a class that is off, a round publishes empty ones, and
+a node also replaces the chunk pointer when it starts: an empty list with a
+`grace_ms` field and the next epoch, by CAS, never removed. A missing
+pointer is created; that is safe only while no chunk is deleted.
+
+**DELETEs that remain**:
 
 - *Inbox batches* (the holder after it ran one, a takeover's drain, a
   requester abandoning one of an older epoch). A batch is a request, never
@@ -10816,20 +10836,24 @@ that proves its DELETE safe, with the test that fails without that proof.
   held). Holds only protect data from GC, and GC deletes none. To be
   revisited before any class is switched on: a late withdrawal can remove
   the next hold.
-- *A snapshot object*, on a user's or a schedule's snapshot delete. That is
-  the requested deletion, not a collection. A late one can remove the object
-  of a re-created `path@name`; the replicated row still roots the tree and a
-  round writes the object again, and nothing it names is collected.
 - *Probe objects* the store checks write under keys of their own.
+
+No command deletes a whole file system or bucket prefix.
 
 `fsck` also removes temporary files in the node's local cache.
 
 **`fsck --repair` never deletes what it quarantines.** It copies a corrupt
 log segment to `quarantine/`, reports it and leaves it in its slot. A freed
 slot is dangerous in its own right, so this rule stays when deletes come
-back. A segment that could not be fetched is not judged at all: fsck
-retries, reports it as not checked and exits non-zero. There is no repair
-for a truly corrupt segment.
+back. The copy's key names its bytes and is only ever created, so no copy
+replaces another. A segment that could not be fetched is not judged at all:
+fsck retries, reports it as not checked and exits non-zero, as for a listed
+segment that is gone. It also reports a readable segment in `quarantine/`
+whose slot is empty, which an older version's repair could leave; it does
+not put it back. There is no repair for a truly corrupt segment. Unreferenced
+objects that wait are a count (`waiting_orphans`), not issues. fsck does not
+read bucket lifecycle rules (the object store interface has no request for
+them): **the bucket must have none that expires or deletes objects**.
 
 **Rejected**: relying on the GC horizon or completion retention (clocks,
 which a suspended machine outlives); shipping one class's fix at a time
@@ -10848,8 +10872,8 @@ still names it, which trusts its own replica's position; do not restore a
 node's state from an older copy.
 
 **Consequences**: the bucket grows without bound with every overwrite,
-unlink, shipped segment and commit. Every pack index is read by a mount, a
-round reads LISTs that only lengthen, and `fsck` reads the whole log. An
-orphan snapshot object keeps its `path@name` from being reused. Binaries
-older than this decision still delete, so every node that can run GC must be
-upgraded.
+unlink, snapshot, shipped segment and commit. Every pack index is read by a
+mount (a round warns from 10000), a round reads LISTs that only lengthen,
+and `fsck` reads the whole log. Snapshot reclaim estimates promise space
+that is not freed. Binaries older than this decision still delete, so every
+node that can run GC must be upgraded.

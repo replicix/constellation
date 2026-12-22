@@ -129,7 +129,7 @@ The keys, as `crates/store-s3/src/layout.rs` and `nodes.rs` write them:
   heartbeat/<node:016x>.json      # continuation-epoch promises, written on demand;
                                   # never written while epoch_slack = 0 (§5.3)
   designations/<path-hash>.json   # offline designations (§5.2)
-  snaps/<snap-id>.json            # user snapshots: name, path, tree root hash (§13)
+  snaps/<snap-id>/<hash>.json     # user snapshots: name, path, tree root hash (§13)
   holds/<node-id>.json            # TTL'd holds the GC honours (§3, §14)
   gc/                             # condemned-set pointers, candidate bookkeeping,
                                   # the deletion journal (§14)
@@ -2834,7 +2834,7 @@ number of named snapshots per path; identity is `path@name`.
 
 A snapshot is a **git-style tree object**: at creation, the subtree's
 metadata (dentries, inodes, manifest references) is serialized into
-content-addressed blobs in the chunk store, and `snaps/<snap-id>.json`
+content-addressed blobs in the chunk store, and `snaps/<snap-id>/<hash>.json`
 records `{name, path, created, creator, tree root hash}`. Consequences:
 
 - **Creation is cheap and gets cheaper**: tree blobs are content-addressed,
@@ -2930,20 +2930,27 @@ which lists the DELETEs that remain outside a round). The switch is one
 function in the engine (`gc::deletes_enabled`); no environment variable or
 config key changes it.
 
-A round still tails, marks, counts and reports. It publishes no condemned
-list (and clears a left-over blob list, which publishers would otherwise
-defer on for ever), skips compaction, which would only add copies, and
-skips the grace wait. The report (`deletion`), a `warn` log line per round
-and `status` (`gc`) say which classes are off and how many objects and
-bytes wait, as of the last round that node ran.
+A round still tails, marks, counts and reports. It lists no object of a
+class that is off: it publishes empty condemned lists over any left-over
+ones (the chunk pointer also when a node starts), skips compaction, which
+would only add copies, and skips the grace wait. The report (`deletion`), a
+`warn` log line per round and `status` (`gc`) say which classes are off and
+how many objects and bytes wait, as of the last round; the counts are
+shared through `gc/summary.json`.
+
+The object store itself refuses any DELETE or replacing write under
+`chunks/`, `blobs/`, `packs/`, `snaps/`, `log/` and `commits/`
+(`engine/src/guard.rs`). A snapshot delete drops the row only; every
+creation writes its own object, `snaps/<id>/<hash>.json`, and the rows
+decide which names are taken. Where this section says otherwise, ADR-95
+holds.
 
 **The bucket only grows**, without bound: chunks, blobs, packs and their
-indexes, orphan snapshot objects, the log, the commit chain and
+indexes, snapshot objects, the log, the commit chain and
 `gc/blob-candidates.json`. A bootstrap still starts from the head commit
 and replays only the log after it, but it reads every pack index, so mount
 time, round time and `fsck` time (which reads every log segment) grow with
-the history. Nothing warns about it beyond the report. An orphan snapshot
-object also keeps its `path@name` taken and its chunks pinned.
+the history. A round warns when the pack indexes reach 10000.
 
 `fsck --repair` copies a corrupt log segment to `quarantine/` and leaves it
 in place: it never deletes what it quarantines, and there is no repair for

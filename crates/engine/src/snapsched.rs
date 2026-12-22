@@ -3206,7 +3206,8 @@ mod tests {
             .all(|d| d.reason.as_deref() == Some(snapexpire::REASON_NO_TIER)));
         let gone: BTreeSet<String> = deleted.iter().map(|d| d.id.clone()).collect();
         assert_eq!(gone, &ids(&created) - &ids(&survivors));
-        assert_eq!(snaps_objects(&store).await, survivors.len() + 1);
+        // Expiry drops rows; every object stays (ADR-95).
+        assert_eq!(snaps_objects(&store).await, created.len() + 1);
     }
 
     /// Step 4.1: a hold that lands between evaluation and the delete wins,

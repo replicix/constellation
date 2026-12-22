@@ -360,6 +360,18 @@ async fn run_inner(
         constellation_store_s3::publish_condemned_blobs(&store, &HashSet::new(), now as u64, now)
             .await?;
     }
+    if !packs_on
+        && !constellation_store_s3::read_condemned_packs(&store)
+            .await?
+            .is_empty()
+    {
+        lease
+            .renew()
+            .await
+            .context("metadata GC stopped before clearing a left-over condemned-pack list")?;
+        constellation_store_s3::publish_condemned_packs(&store, &HashSet::new(), now as u64, now)
+            .await?;
+    }
     if condemned.is_empty() && eligible_blobs.is_empty() {
         save_blob_candidates(&store, &blob_candidates).await?;
         return Ok(report);
@@ -1110,7 +1122,7 @@ mod tests {
     /// list would leave every publisher of it deferring for ever, since no
     /// later round condemns a blob.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_production_round_clears_a_left_over_condemned_blob_list() {
+    async fn a_production_round_clears_left_over_condemned_lists() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut lease = gc_lease(&store).await;
         let meta = Arc::new(crate::mtree_publish::test_meta());
@@ -1122,6 +1134,12 @@ mod tests {
         let hash = constellation_store_s3::BlobStore::new(store.clone(), Hasher::Plain)
             .hash(long_target(8).as_bytes());
         let condemned: HashSet<_> = [hash].into_iter().collect();
+        let packs: HashSet<PackHash> = [PackHash::from_hex(&"cd".repeat(32)).unwrap()]
+            .into_iter()
+            .collect();
+        constellation_store_s3::publish_condemned_packs(&store, &packs, 1, 0)
+            .await
+            .unwrap();
         constellation_store_s3::publish_condemned_blobs(&store, &condemned, 1, 0)
             .await
             .unwrap();
@@ -1130,6 +1148,10 @@ mod tests {
         run(store.clone(), None, &meta, &cfg, false, &mut lease)
             .await
             .unwrap();
+        assert!(constellation_store_s3::read_condemned_packs(&store)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(constellation_store_s3::read_condemned_blobs(&store)
             .await
             .unwrap()

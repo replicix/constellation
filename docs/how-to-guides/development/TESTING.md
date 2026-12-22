@@ -1664,9 +1664,12 @@ tests, which alone can build the policy that allows them
 `a_production_round_deletes_no_chunk_or_snapshot_object`,
 `a_production_round_deletes_no_pack_or_blob` (commits too),
 `a_production_round_deletes_no_log_segment` and
-`a_production_round_clears_a_left_over_condemned_blob_list` run the
+`a_production_round_clears_left_over_condemned_lists` run the
 production policy; switching on any one class in `deletes_enabled` fails one
-of the first three. The `log-retention-gap-*` scenarios remove the waiting
+of the first three. `guard::tests` covers the object store's refusal,
+`a_name_taken_again_does_not_meet_the_old_object` the snapshot keys, and
+the `never-deletes` scenario runs a life cycle and checks that no kept
+object disappears or changes. The `log-retention-gap-*` scenarios remove the waiting
 segments themselves, as an older binary's round would.
 
 Phase 8a adds three destructive-integrity scenarios:
@@ -1682,8 +1685,8 @@ Phase 8a adds three destructive-integrity scenarios:
   cache copy, uploads an old-enough orphan, and plants a torn log segment far
   past the head. Detection exits 1. `--repair` heals the chunk and exits 3:
   the segment is copied to `quarantine/` and stays in its slot. The scenario
-  then removes its planted segment by hand, after which only the orphan is
-  reported (exit 1, deletion being off), remounts, and verifies the healed
+  then removes its planted segment by hand, after which fsck is clean and
+  counts the orphan as waiting (deletion being off), remounts, and verifies the healed
   file bytes. The engine's `repair_leaves_a_segment_it_cannot_fetch`,
   `repair_copies_a_corrupt_segment_and_keeps_it` and
   `a_corrupt_segment_does_not_cost_the_report` cover the rest.

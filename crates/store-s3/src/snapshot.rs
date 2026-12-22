@@ -11,7 +11,8 @@
 
 use crate::{layout, StoreError};
 use futures::StreamExt;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode};
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -115,69 +116,120 @@ impl SnapshotStore {
         Self { store }
     }
 
+    /// Write `record`'s object under a key of its own,
+    /// `snaps/<id>/<hash of the body>.json`, so that no earlier object of
+    /// the same `path@name`, and no late `PUT` or `DELETE` of one, can
+    /// touch it (ADR-95). Which names are taken is the replicated rows'
+    /// business, not this store's.
     pub async fn create(&self, record: &SnapshotRecord) -> Result<(), StoreError> {
         let body = serde_json::to_vec_pretty(record)?;
-        // Plan 30 §M4 item 1: a 409 retries; our own create that landed
-        // behind a 412 is ours, not "already exists".
-        match replicix_objcas::cas::put_conditional(
-            self.store.as_ref(),
-            &layout::snapshot(&record.id()),
-            body.into(),
-            PutMode::Create,
-            replicix_objcas::cas::Verify::Body,
-        )
-        .await?
-        {
-            replicix_objcas::cas::CasPut::Won(_) => Ok(()),
-            replicix_objcas::cas::CasPut::Lost | replicix_objcas::cas::CasPut::Missing => {
-                Err(StoreError::AlreadyExists)
-            }
-        }
+        let key = self.key_of(record)?;
+        // Plan 30 §M4 item 1: a 409 retries. The key names the body, so an
+        // object already there is this one.
+        replicix_objcas::cas::create_content_addressed(self.store.as_ref(), &key, body.into())
+            .await?;
+        Ok(())
     }
 
-    pub async fn get(&self, id: &str) -> Result<Option<SnapshotRecord>, StoreError> {
-        let result = match self.store.get(&layout::snapshot(id)).await {
-            Ok(result) => result,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let record: SnapshotRecord = serde_json::from_slice(&result.bytes().await?)?;
+    /// Where [`Self::create`] puts `record`.
+    pub fn key_of(&self, record: &SnapshotRecord) -> Result<Path, StoreError> {
+        let body = serde_json::to_vec_pretty(record)?;
+        Ok(layout::snapshot_object(
+            &record.id(),
+            blake3::hash(&body).to_hex().as_str(),
+        ))
+    }
+
+    async fn read(&self, key: &Path) -> Result<SnapshotRecord, StoreError> {
+        let bytes = self.store.get(key).await?.bytes().await?;
+        let record: SnapshotRecord = serde_json::from_slice(&bytes)?;
         if record.v != SNAPSHOT_RECORD_VERSION {
             return Err(StoreError::Meta(format!(
-                "snapshot {id} has unsupported version {}",
+                "snapshot {key} has unsupported version {}",
                 record.v
             )));
         }
-        Ok(Some(record))
+        Ok(record)
+    }
+
+    /// Every object under `snaps/`, those of deleted snapshots included.
+    pub async fn list_stored(&self) -> Result<Vec<StoredSnapshot>, StoreError> {
+        let mut stream = self.store.list(Some(&layout::snapshots_prefix()));
+        let mut stored = Vec::new();
+        while let Some(item) = stream.next().await {
+            let meta = item?;
+            let record = self.read(&meta.location).await?;
+            stored.push(StoredSnapshot {
+                key: meta.location,
+                size: meta.size,
+                record,
+            });
+        }
+        stored.sort_by(|a, b| {
+            (&a.record.path, &a.record.name, a.record.created_unix_ms).cmp(&(
+                &b.record.path,
+                &b.record.name,
+                b.record.created_unix_ms,
+            ))
+        });
+        Ok(stored)
+    }
+
+    /// The record of the newest creation of `id` that has an object.
+    pub async fn get(&self, id: &str) -> Result<Option<SnapshotRecord>, StoreError> {
+        let mut stream = self.store.list(Some(&layout::snapshot_objects_of(id)));
+        let mut newest: Option<SnapshotRecord> = None;
+        while let Some(item) = stream.next().await {
+            let record = self.read(&item?.location).await?;
+            if newest
+                .as_ref()
+                .is_none_or(|n| n.created_unix_ms <= record.created_unix_ms)
+            {
+                newest = Some(record);
+            }
+        }
+        Ok(newest)
+    }
+
+    /// Lose every object of `path@name`, for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn delete(&self, path: &str, name: &str) -> Result<bool, StoreError> {
+        let id = snapshot_id(path, name);
+        let mut any = false;
+        for stored in self.list_stored().await? {
+            if stored.record.id() == id {
+                any |= self.delete_object(&stored.key).await?;
+            }
+        }
+        Ok(any)
     }
 
     pub async fn list(&self) -> Result<Vec<SnapshotRecord>, StoreError> {
-        let mut stream = self.store.list(Some(&layout::snapshots_prefix()));
-        let mut records = Vec::new();
-        while let Some(item) = stream.next().await {
-            let meta = item?;
-            let bytes = self.store.get(&meta.location).await?.bytes().await?;
-            let record: SnapshotRecord = serde_json::from_slice(&bytes)?;
-            if record.v != SNAPSHOT_RECORD_VERSION {
-                return Err(StoreError::Meta(format!(
-                    "snapshot {} has unsupported version {}",
-                    meta.location, record.v
-                )));
-            }
-            records.push(record);
-        }
-        records.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
-        Ok(records)
+        Ok(self
+            .list_stored()
+            .await?
+            .into_iter()
+            .map(|stored| stored.record)
+            .collect())
     }
 
-    pub async fn delete(&self, path: &str, name: &str) -> Result<bool, StoreError> {
-        let key = layout::snapshot(&snapshot_id(path, name));
-        match self.store.delete(&key).await {
+    /// Delete one object: GC's reconciliation alone, and only when
+    /// snapshot objects may be deleted.
+    pub async fn delete_object(&self, key: &Path) -> Result<bool, StoreError> {
+        match self.store.delete(key).await {
             Ok(()) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// One object under `snaps/`.
+#[derive(Debug, Clone)]
+pub struct StoredSnapshot {
+    pub key: Path,
+    pub size: u64,
+    pub record: SnapshotRecord,
 }
 
 #[cfg(test)]
@@ -186,7 +238,7 @@ mod tests {
     use object_store::memory::InMemory;
 
     #[tokio::test]
-    async fn create_is_cas_and_delete_leaves_tree_blobs_alone() {
+    async fn every_record_has_an_object_of_its_own() {
         let backend = Arc::new(InMemory::new());
         let snapshots = SnapshotStore::new(backend);
         let record = SnapshotRecord::new(
@@ -200,29 +252,20 @@ mod tests {
             },
         );
         snapshots.create(&record).await.unwrap();
-        // Second create of the same (path, name) is refused. Use a
-        // second record that collides on the same key but differs in
-        // content (a real second attempt is never byte-for-byte the
-        // first — even a retry of the same command captures a fresh
-        // tree root) so this exercises a genuine conflict rather than
-        // the "our own create landed behind a 412" recognition.
-        let second = SnapshotRecord::new(
-            "/data",
-            "daily",
-            8,
-            SnapshotTreeRoot {
-                seq: 4,
-                root: "cd".repeat(32),
-                ino: 9,
-            },
-        );
+        snapshots.create(&record).await.unwrap();
+        // The same path@name again, as after a delete: its own object.
+        let mut second = record.clone();
+        second.created_unix_ms += 1;
+        second.creator = 8;
         assert_eq!(second.id(), record.id());
-        assert!(matches!(
-            snapshots.create(&second).await,
-            Err(StoreError::AlreadyExists)
-        ));
-        assert_eq!(snapshots.list().await.unwrap(), vec![record.clone()]);
-        assert!(snapshots.delete("/data", "daily").await.unwrap());
+        snapshots.create(&second).await.unwrap();
+        assert_eq!(
+            snapshots.list().await.unwrap(),
+            vec![record.clone(), second.clone()]
+        );
+        for stored in snapshots.list_stored().await.unwrap() {
+            assert!(snapshots.delete_object(&stored.key).await.unwrap());
+        }
         assert!(snapshots.list().await.unwrap().is_empty());
     }
 

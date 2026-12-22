@@ -202,6 +202,10 @@ pub struct ChunkStore {
     /// (`crate::gc::CondemnedView`: read only after a hit, and why that
     /// is as safe as reading it first).
     condemned: crate::gc::CondemnedView,
+    /// GC may delete chunks, so a dedup hit consults the condemned pointer
+    /// and may `PUT` over the object. Only tests set it: otherwise nothing
+    /// is ever condemned and a chunk is only ever created (ADR-95).
+    resurrects: bool,
 }
 
 const DEFAULT_MAX_ENCODE_CONCURRENCY: usize = 8;
@@ -256,7 +260,15 @@ impl ChunkStore {
             encode_gate: Arc::new(tokio::sync::Semaphore::new(concurrency.max(1))),
             decode_gate: Arc::new(DecodeGate::new(1)),
             condemned: crate::gc::CondemnedView::default(),
+            resurrects: false,
         }
+    }
+
+    /// The chunk store of a deployment whose GC deletes chunks.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn resurrecting(mut self) -> Self {
+        self.resurrects = true;
+        self
     }
 
     async fn encode_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
@@ -643,7 +655,17 @@ impl ChunkStore {
         // Taken before the existence request is sent: what a hit's
         // verdict compares the pointer with.
         let before = self.condemned.snapshot();
-        let mut mode = mode;
+        let mut mode = if self.resurrects {
+            mode
+        } else if mode == ChunkPutMode::Probe {
+            match self.store.head(&key).await {
+                Ok(_) => return Ok(ChunkPutResult { existed: true }),
+                Err(object_store::Error::NotFound { .. }) => ChunkPutMode::Create,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            ChunkPutMode::Create
+        };
         if mode == ChunkPutMode::Probe {
             match self.store.head(&key).await {
                 Ok(_) => match self.condemned.verdict(&self.store, hash, before).await? {
@@ -687,8 +709,8 @@ impl ChunkStore {
                 obj.clone(),
             )
             .await?;
-            if !existed {
-                return Ok(ChunkPutResult { existed: false });
+            if !existed || !self.resurrects {
+                return Ok(ChunkPutResult { existed });
             }
             match self.condemned.verdict(&self.store, hash, before).await? {
                 crate::gc::DedupVerdict::Sound => return Ok(ChunkPutResult { existed: true }),
@@ -739,6 +761,9 @@ impl ChunkStore {
             Ok(_) => {}
             Err(object_store::Error::NotFound { .. }) => return Ok(false),
             Err(error) => return Err(error.into()),
+        }
+        if !self.resurrects {
+            return Ok(true);
         }
         match self.condemned.verdict(&self.store, hash, before).await? {
             crate::gc::DedupVerdict::Sound => Ok(true),
@@ -944,7 +969,7 @@ mod tests {
             .put_chunk_mode(&hash, data, CompressionSetting::RAW, ChunkPutMode::Create)
             .await
             .unwrap();
-        crate::gc::publish_condemned(&inner, vec![hash.to_hex()], 1)
+        crate::gc::publish_condemned(&inner, vec![hash.to_hex()], 1, 1)
             .await
             .unwrap();
         inner.delete(&layout::chunk_key(&hash)).await.unwrap();
@@ -980,7 +1005,7 @@ mod tests {
         let s = ChunkStore::new(faulty.clone());
         // Published behind the counters' back (the GC round's own GET).
         let uncounted: Arc<dyn ObjectStore> = faulty.inner();
-        crate::gc::publish_condemned(&uncounted, vec![], 1)
+        crate::gc::publish_condemned(&uncounted, vec![], 1, 1)
             .await
             .unwrap();
         let a = b"unique-a";
@@ -1009,9 +1034,9 @@ mod tests {
     #[tokio::test]
     async fn a_hit_reads_the_pointer_after_the_existence_answer() {
         let faulty = crate::faulty::FaultyStore::new();
-        let s = ChunkStore::new(faulty.clone());
+        let s = ChunkStore::new(faulty.clone()).resurrecting();
         let uncounted: Arc<dyn ObjectStore> = faulty.inner();
-        crate::gc::publish_condemned(&uncounted, vec![], 1)
+        crate::gc::publish_condemned(&uncounted, vec![], 1, 1)
             .await
             .unwrap();
         let a = b"shared-content";
@@ -1047,7 +1072,7 @@ mod tests {
     #[tokio::test]
     async fn a_hit_with_no_pointer_published_is_sound() {
         let faulty = crate::faulty::FaultyStore::new();
-        let s = ChunkStore::new(faulty.clone());
+        let s = ChunkStore::new(faulty.clone()).resurrecting();
         let a = b"never-condemned";
         let h = s.hash(a);
         s.put_chunk_mode(&h, a, CompressionSetting::RAW, ChunkPutMode::Create)
@@ -1066,13 +1091,13 @@ mod tests {
     #[tokio::test]
     async fn a_condemned_hit_is_reuploaded_on_every_rung() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let s = ChunkStore::new(inner.clone());
+        let s = ChunkStore::new(inner.clone()).resurrecting();
         let a = b"condemned-content";
         let h = s.hash(a);
         s.put_chunk_mode(&h, a, CompressionSetting::RAW, ChunkPutMode::Create)
             .await
             .unwrap();
-        crate::gc::publish_condemned(&inner, vec![h.to_hex()], 1)
+        crate::gc::publish_condemned(&inner, vec![h.to_hex()], 1, 1)
             .await
             .unwrap();
         // Observed, so a later identity match would otherwise count.
@@ -1145,7 +1170,7 @@ mod tests {
                     // without it — all between the hit and this read.
                     self.inner.delete(&self.chunk).await?;
                     let store: Arc<dyn ObjectStore> = self.inner.clone();
-                    crate::gc::publish_condemned(&store, vec![], 3)
+                    crate::gc::publish_condemned(&store, vec![], 3, 1)
                         .await
                         .expect("round 3 publishes");
                 }
@@ -1188,18 +1213,18 @@ mod tests {
                 chunk: layout::chunk_key(&hash),
                 fired: std::sync::atomic::AtomicBool::new(true),
             });
-            let s = ChunkStore::new(race.clone());
+            let s = ChunkStore::new(race.clone()).resurrecting();
             s.put_chunk_mode(&hash, a, CompressionSetting::RAW, ChunkPutMode::Create)
                 .await
                 .unwrap();
             let dyn_inner: Arc<dyn ObjectStore> = inner.clone();
             // Round 1 (an unrelated list), observed by this store.
-            crate::gc::publish_condemned(&dyn_inner, vec![], 1)
+            crate::gc::publish_condemned(&dyn_inner, vec![], 1, 1)
                 .await
                 .unwrap();
             assert!(s.chunk_durable(&hash).await.unwrap());
             // Round 2 condemns it (unobserved), then the race arms.
-            crate::gc::publish_condemned(&dyn_inner, vec![hash.to_hex()], 2)
+            crate::gc::publish_condemned(&dyn_inner, vec![hash.to_hex()], 2, 1)
                 .await
                 .unwrap();
             race.fired.store(false, std::sync::atomic::Ordering::SeqCst);

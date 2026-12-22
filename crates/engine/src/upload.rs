@@ -1610,6 +1610,11 @@ pub(crate) mod pending_upload_tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(false)
+    }
+
+    /// `resurrects`: a deployment whose GC deletes chunks.
+    fn fixture_with(resurrects: bool) -> Fixture {
         let failing = FailingStore::new();
         let cache_tmp = tempfile::tempdir().unwrap();
         let cache_dir = cache_tmp.path().to_path_buf();
@@ -1617,7 +1622,11 @@ pub(crate) mod pending_upload_tests {
             meta: Meta::open_in_memory().unwrap(),
             cache: Arc::new(DiskCache::open(&cache_dir, 64 * 1024 * 1024).unwrap()),
             cache_dir,
-            store: Arc::new(ChunkStore::new(failing.clone() as Arc<dyn ObjectStore>)),
+            store: Arc::new(if resurrects {
+                ChunkStore::new(failing.clone() as Arc<dyn ObjectStore>).resurrecting()
+            } else {
+                ChunkStore::new(failing.clone() as Arc<dyn ObjectStore>)
+            }),
             failing,
             _cache_tmp: cache_tmp,
         }
@@ -2418,12 +2427,13 @@ pub(crate) mod pending_upload_tests {
 
     #[test]
     fn condemned_hash_overwrites_even_when_existence_bloom_claims_present() {
-        let f = fixture();
+        let f = fixture_with(true);
         let data = b"condemned existence hit";
         let hash = queue(&f, "condemned", data);
         rt().block_on(constellation_store_s3::publish_condemned(
             f.store.inner(),
             vec![hash.to_hex()],
+            1,
             1,
         ))
         .unwrap();
@@ -2765,7 +2775,7 @@ pub(crate) mod pending_upload_tests {
     /// acknowledged.
     #[test]
     fn a_cache_missing_chunk_condemned_in_s3_is_still_reported_lost() {
-        let f = fixture();
+        let f = fixture_with(true);
         let data = b"condemned and evicted".to_vec();
         let hash = queue(&f, "condemned-evicted", &data);
         rt().block_on(upload_dirty_chunks(
@@ -2781,6 +2791,7 @@ pub(crate) mod pending_upload_tests {
         rt().block_on(constellation_store_s3::publish_condemned(
             f.store.inner(),
             vec![hash.to_hex()],
+            1,
             1,
         ))
         .unwrap();

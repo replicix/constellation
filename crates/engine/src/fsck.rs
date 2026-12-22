@@ -6,12 +6,13 @@
 
 use crate::gc;
 use anyhow::{Context, Result};
+use constellation_control::proto::types::{GcStatus, GcWaiting};
 use constellation_fs_core::manifest::{decode_chunk_list, ChunkInfo, Manifest};
 use constellation_meta::Meta;
 use constellation_store_s3::{GcJournalEntry, LogStore};
 use futures::TryStreamExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
 use replicix_chunkfmt::ChunkHash;
 use replicix_chunkfmt::CompressionSetting;
 use replicix_objcas::{LeaseMode, LeaseStore};
@@ -37,12 +38,29 @@ pub struct FsckReport {
     pub clean: bool,
     pub repair_requested: bool,
     pub issues: Vec<FsckIssue>,
+    /// Unreferenced chunks and snapshot objects that GC may not delete
+    /// (ADR-95): a cost, not a fault, so not in `issues`.
+    #[serde(default)]
+    pub waiting_orphans: GcWaiting,
 }
+
+/// Issues that say something was not looked at: the run is no success.
+const NOT_CHECKED: [&str; 3] = [
+    "segment_not_checked",
+    "segment_vanished",
+    "orphan_check_not_run",
+];
 
 impl FsckReport {
     pub fn exit_code(&self) -> i32 {
         if self.issues.iter().any(|issue| issue.unrepairable) {
             3
+        } else if self
+            .issues
+            .iter()
+            .any(|issue| NOT_CHECKED.contains(&issue.class.as_str()))
+        {
+            1
         } else if self.repair_requested && self.issues.iter().any(|issue| issue.repaired) {
             2
         } else if self.issues.is_empty() {
@@ -82,6 +100,7 @@ pub async fn run(
     check_cache_cruft(state_dir, repair, &mut issues)?;
     check_gc_journal(&store, &meta, &mut issues).await?;
 
+    check_quarantine(&store, logs, &mut issues).await?;
     let tail = gc::GcTail::standalone(logs.clone(), &meta)?;
     let orphan_report = match gc::run(store, chunks, meta, lease_mode, !repair, None, &tail).await {
         Ok(report) => report,
@@ -103,15 +122,11 @@ pub async fn run(
                 clean: false,
                 repair_requested: repair,
                 issues,
+                waiting_orphans: GcWaiting::default(),
             });
         }
         Err(error) => return Err(error),
     };
-    let waiting = orphan_report
-        .deletion
-        .switched_off
-        .iter()
-        .any(|class| class == "chunks");
     for mark in orphan_report
         .candidates
         .iter()
@@ -120,22 +135,24 @@ pub async fn run(
         issues.push(FsckIssue {
             class: "orphan_chunk".into(),
             key: Some(mark.key.clone()),
-            detail: if waiting {
-                format!(
-                    "{}; GC deletion of chunks is switched off, so it stays",
-                    mark.evidence
-                )
-            } else {
-                mark.evidence.to_string()
-            },
+            detail: mark.evidence.to_string(),
             repaired: repair && orphan_report.deleted.contains(&mark.key),
             unrepairable: false,
         });
     }
+    let GcStatus {
+        chunks,
+        snapshot_objects,
+        ..
+    } = orphan_report.deletion;
     Ok(FsckReport {
         clean: issues.is_empty(),
         repair_requested: repair,
         issues,
+        waiting_orphans: GcWaiting {
+            objects: chunks.objects + snapshot_objects.objects,
+            bytes: chunks.bytes + snapshot_objects.bytes,
+        },
     })
 }
 
@@ -274,15 +291,26 @@ async fn check_metadata_objects(
         };
         let part = parts.get(1).cloned().unwrap_or_else(|| "p0".into());
         match fetch_segment(store, &object.location).await {
-            // Pruned since the listing.
-            Ok(None) => {}
+            // Listed and then gone: nothing here deletes a segment, so
+            // something outside did.
+            Ok(None) => issues.push(FsckIssue {
+                class: "segment_vanished".into(),
+                key: Some(object.location.to_string()),
+                detail: "listed, then missing: something deleted it (an older version, or a \
+                         bucket lifecycle rule)"
+                    .into(),
+                repaired: false,
+                unrepairable: false,
+            }),
             Ok(Some(body)) => {
                 let Err(error) = logs.with_partition(&part).open_segment(seq, &body) else {
                     continue;
                 };
                 let kept = if repair {
-                    let copy = quarantine_copy(store, &object.location, body).await?;
-                    format!("copied to {copy} and left in place")
+                    match quarantine_copy(store, &object.location, body).await {
+                        Ok(copy) => format!("copied to {copy} and left in place"),
+                        Err(error) => format!("left in place; copying it failed: {error}"),
+                    }
                 } else {
                     "left in place".into()
                 };
@@ -620,16 +648,68 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Keep a copy of a bad object under `quarantine/`. The original is never
-/// deleted: a freed log slot can be filled by a late PUT (ADR-95).
+/// Keep a copy of a bad object under `quarantine/`, at a key that names its
+/// bytes and is only ever created: no copy replaces another. The original is
+/// never deleted: a freed log slot can be filled by a late PUT (ADR-95).
 async fn quarantine_copy(
     store: &Arc<dyn ObjectStore>,
     key: &Path,
     bytes: bytes::Bytes,
 ) -> Result<Path> {
-    let target = Path::from(format!("quarantine/{}", key.as_ref()));
-    store.put(&target, PutPayload::from(bytes)).await?;
-    Ok(target)
+    let name = blake3::hash(&bytes).to_hex();
+    let target = Path::from(format!("quarantine/{}.{}", key.as_ref(), &name[..16]));
+    match store
+        .put_opts(&target, PutPayload::from(bytes), PutMode::Create.into())
+        .await
+    {
+        Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(target),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Readable segments in `quarantine/` whose log slot is empty: an older
+/// version's `--repair` removed a segment it merely failed to fetch.
+async fn check_quarantine(
+    store: &Arc<dyn ObjectStore>,
+    logs: &LogStore,
+    issues: &mut Vec<FsckIssue>,
+) -> Result<()> {
+    let prefix = Path::from("quarantine/log");
+    let mut kept = store.list(Some(&prefix));
+    while let Some(object) = kept.try_next().await? {
+        let slot = object
+            .location
+            .as_ref()
+            .strip_prefix("quarantine/")
+            .and_then(|key| Some(&key[..key.find(".zst")? + 4]));
+        let Some((slot, part, seq)) = slot.and_then(|slot| {
+            let mut parts = slot.split('/').skip(1);
+            let part = parts.next()?;
+            let seq = parts.next()?.strip_suffix(".zst")?;
+            Some((Path::from(slot), part, u64::from_str_radix(seq, 16).ok()?))
+        }) else {
+            continue;
+        };
+        match store.head(&slot).await {
+            Ok(_) => continue,
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let body = store.get(&object.location).await?.bytes().await?;
+        if logs.with_partition(part).open_segment(seq, &body).is_ok() {
+            issues.push(FsckIssue {
+                class: "quarantined_segment_slot_vacant".into(),
+                key: Some(object.location.to_string()),
+                detail: format!(
+                    "a readable segment in quarantine/ whose slot {slot} is empty; an older \
+                     version's repair may have removed it. fsck does not put it back"
+                ),
+                repaired: false,
+                unrepairable: false,
+            });
+        }
+    }
+    Ok(())
 }
 
 async fn check_leases(
@@ -788,7 +868,12 @@ mod tests {
             .unwrap();
         faulty.clear();
         assert_eq!(bytes_of(&store, &key).await, before);
-        assert!(store.head(&quarantined(&key)).await.is_err());
+        assert!(store
+            .list(Some(&Path::from("quarantine")))
+            .try_next()
+            .await
+            .unwrap()
+            .is_none());
         let [issue] = &issues[..] else {
             panic!("{issues:?}")
         };
@@ -820,7 +905,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes_of(&store, &key).await, b"torn");
-        assert_eq!(bytes_of(&store, &quarantined(&key)).await, b"torn");
+        let copy = store
+            .list(Some(&Path::from("quarantine")))
+            .try_next()
+            .await
+            .unwrap()
+            .expect("a copy")
+            .location;
+        assert!(
+            copy.as_ref().starts_with(quarantined(&key).as_ref()),
+            "{copy}"
+        );
+        assert_eq!(bytes_of(&store, &copy).await, b"torn");
         let [issue] = &issues[..] else {
             panic!("{issues:?}")
         };
@@ -855,6 +951,80 @@ mod tests {
         let classes: Vec<_> = report.issues.iter().map(|i| i.class.as_str()).collect();
         assert_eq!(classes, ["invalid_segment", "orphan_check_not_run"]);
         assert_eq!(report.exit_code(), 3);
+    }
+
+    fn report(repair: bool, issues: &[(&str, bool, bool)]) -> FsckReport {
+        FsckReport {
+            clean: issues.is_empty(),
+            repair_requested: repair,
+            issues: issues
+                .iter()
+                .map(|(class, repaired, unrepairable)| FsckIssue {
+                    class: (*class).into(),
+                    key: None,
+                    detail: String::new(),
+                    repaired: *repaired,
+                    unrepairable: *unrepairable,
+                })
+                .collect(),
+            waiting_orphans: GcWaiting::default(),
+        }
+    }
+
+    /// A run that could not look at something is never 0, and never 2,
+    /// which reads as repaired.
+    #[test]
+    fn exit_codes() {
+        assert_eq!(report(false, &[]).exit_code(), 0);
+        assert_eq!(report(true, &[]).exit_code(), 0);
+        for class in NOT_CHECKED {
+            let unchecked = (class, false, false);
+            assert_eq!(report(true, &[unchecked]).exit_code(), 1, "{class}");
+            let healed = ("dangling_manifest_ref", true, false);
+            assert_eq!(report(true, &[healed, unchecked]).exit_code(), 1, "{class}");
+            assert_eq!(report(false, &[unchecked]).exit_code(), 1, "{class}");
+        }
+        assert_eq!(report(true, &[("x", true, false)]).exit_code(), 2);
+        assert_eq!(
+            report(true, &[("invalid_segment", false, true)]).exit_code(),
+            3
+        );
+    }
+
+    /// A second, different content of a slot gets a copy of its own.
+    #[tokio::test]
+    async fn a_quarantine_copy_replaces_no_other() {
+        let store: Arc<dyn ObjectStore> =
+            crate::guard::guarded(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>);
+        let key = constellation_store_s3::layout::log_segment("p0", 1);
+        let first = quarantine_copy(&store, &key, "one".into()).await.unwrap();
+        let again = quarantine_copy(&store, &key, "one".into()).await.unwrap();
+        let second = quarantine_copy(&store, &key, "two".into()).await.unwrap();
+        assert_eq!(first, again);
+        assert_ne!(first, second);
+        assert_eq!(bytes_of(&store, &first).await, b"one");
+    }
+
+    /// What an older version's repair left: a good segment in
+    /// `quarantine/` and nothing in its slot.
+    #[tokio::test]
+    async fn a_good_quarantined_segment_with_a_vacant_slot_is_reported() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let logs = LogStore::new(store.clone());
+        logs.put_segment(1, b"records").await.unwrap();
+        let key = constellation_store_s3::layout::log_segment("p0", 1);
+        let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let old_copy = Path::from(format!("quarantine/{}", key.as_ref()));
+        store.put(&old_copy, body.into()).await.unwrap();
+        let mut issues = Vec::new();
+        check_quarantine(&store, &logs, &mut issues).await.unwrap();
+        assert!(issues.is_empty(), "the slot is filled: {issues:?}");
+        store.delete(&key).await.unwrap();
+        check_quarantine(&store, &logs, &mut issues).await.unwrap();
+        let [issue] = &issues[..] else {
+            panic!("{issues:?}")
+        };
+        assert_eq!(issue.class, "quarantined_segment_slot_vacant");
     }
 
     #[tokio::test]

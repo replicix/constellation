@@ -119,7 +119,18 @@ pub fn parse_quota_record(value: &[u8]) -> Result<Option<u64>, MetaError> {
 impl Meta {
     // -------------------------------------------------------- snapshots
 
+    /// [`Self::record_snapshot`] for a new snapshot: `false`, writing
+    /// nothing, when a row of that `path@name` exists. The rows decide
+    /// whether a name is free (ADR-95).
+    pub fn record_new_snapshot(&self, row: &SnapshotRow) -> Result<bool, MetaError> {
+        self.write_snapshot(row, true)
+    }
+
     pub fn record_snapshot(&self, row: &SnapshotRow) -> Result<(), MetaError> {
+        self.write_snapshot(row, false).map(|_| ())
+    }
+
+    fn write_snapshot(&self, row: &SnapshotRow, only_new: bool) -> Result<bool, MetaError> {
         // An unheld snapshot has no owner ([`Meta::set_snapshot_hold`]).
         // Enforced here rather than trusted, because the hold rides in its
         // own record: a row that claimed an owner without a hold would
@@ -133,13 +144,11 @@ impl Meta {
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);
-        ns::ns_insert(
-            &mut tx,
-            &self.ns,
-            dirty,
-            keys::subsystem(Subsystem::Snapshot, row.id.as_bytes()),
-            snapshot_record(row),
-        )?;
+        let key = keys::subsystem(Subsystem::Snapshot, row.id.as_bytes());
+        if only_new && tx.get(&self.ns, &key)?.is_some() {
+            return Ok(false);
+        }
+        ns::ns_insert(&mut tx, &self.ns, dirty, key, snapshot_record(row))?;
         journal::append_tx(
             &mut tx,
             &self.journal_ks,
@@ -176,7 +185,7 @@ impl Meta {
         self.finish_local(&mut tx, local)?;
         tx.commit()?;
         self.note_snapshot_change();
-        Ok(())
+        Ok(true)
     }
 
     /// One snapshot row by its id (`blake3(path@name)`), without the scan

@@ -649,8 +649,13 @@ impl TreePublisher {
         // GC round has condemned, and remember which packs this batch
         // did deduplicate against, to re-check just before the CAS.
         let backend = self.cache.packs().inner();
-        self.cache
-            .set_condemned(constellation_store_s3::read_condemned_packs(&backend).await?);
+        self.cache.set_condemned(
+            if crate::gc::honours_condemned(crate::gc::ObjectClass::Pack) {
+                constellation_store_s3::read_condemned_packs(&backend).await?
+            } else {
+                Default::default()
+            },
+        );
         self.cache.start_dedup_log();
         let base = self.state.as_ref().map(|s| s.root);
         let head_applied = self.state.as_ref().map(|s| s.applied);
@@ -774,7 +779,11 @@ impl TreePublisher {
         // uploads those nodes afresh. GC waits a lease TTL between
         // condemning and deleting, which covers the gap from here to
         // the CAS.
-        let condemned = constellation_store_s3::read_condemned_packs(&backend).await?;
+        let condemned = if crate::gc::honours_condemned(crate::gc::ObjectClass::Pack) {
+            constellation_store_s3::read_condemned_packs(&backend).await?
+        } else {
+            Default::default()
+        };
         if !self.cache.dedup_is_sound(&condemned).await? {
             tracing::info!(
                 "metadata publish deferred: a pack it deduplicated against is condemned by GC"
@@ -796,7 +805,11 @@ impl TreePublisher {
         // fresh, uncondemned object (content-addressed, so "fresh" is
         // simply the same PUT succeeding for real instead of hitting
         // `AlreadyExists`).
-        let condemned_blobs = constellation_store_s3::read_condemned_blobs(&backend).await?;
+        let condemned_blobs = if crate::gc::honours_condemned(crate::gc::ObjectClass::Blob) {
+            constellation_store_s3::read_condemned_blobs(&backend).await?
+        } else {
+            Default::default()
+        };
         if blob_hashes
             .iter()
             .any(|hash| condemned_blobs.contains(hash))

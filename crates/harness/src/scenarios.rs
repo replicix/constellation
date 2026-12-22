@@ -462,6 +462,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: log_retention_gap_open_orphan,
     },
     Scenario {
+        name: "never-deletes",
+        desc: "ADR-95: a life cycle (overwrites, snapshots, their schedule and deletes, prune, a directory removed, gc with compaction, fsck --repair) sends no DELETE and no overwrite for a chunk, blob, pack, snapshot object, log segment or commit",
+        requires: &[],
+        caps: &[],
+        run: never_deletes,
+    },
+    Scenario {
         name: "fsck-repair",
         desc: "fsck detects and repairs a missing chunk, orphan, and torn segment",
         requires: &[],
@@ -3149,22 +3156,148 @@ pub(crate) fn gc_report(output: &std::process::Output) -> Result<serde_json::Val
     })
 }
 
-/// The chunk keys a GC report marked unreferenced and old enough.
-pub(crate) fn chunk_candidates(report: &serde_json::Value) -> std::collections::BTreeSet<String> {
-    report["candidates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|mark| mark["rule"] == "orphan-horizon")
-        .filter_map(|mark| mark["key"].as_str().map(str::to_string))
-        .collect()
+/// How many chunks a GC round found unreferenced and old enough. Deletion
+/// is switched off, so it counts them and lists none.
+pub(crate) fn chunks_waiting(report: &serde_json::Value) -> u64 {
+    report["deletion"]["chunks"]["objects"]
+        .as_u64()
+        .unwrap_or(u64::MAX)
 }
 
-/// Whether `full_key` (with the file system's prefix) is one of them.
-fn waits(report: &serde_json::Value, full_key: &str) -> bool {
-    chunk_candidates(report)
-        .iter()
-        .any(|key| full_key.ends_with(key.as_str()))
+/// The bucket areas nothing may be deleted from (ADR-95).
+const KEPT_AREAS: [&str; 6] = ["chunks", "blobs", "packs", "snaps", "log", "commits"];
+
+/// Every object of the kept areas with its size.
+fn kept_objects(endpoint: &str, prefix: &str) -> Result<std::collections::BTreeMap<String, u64>> {
+    let mut all = std::collections::BTreeMap::new();
+    for area in KEPT_AREAS {
+        all.extend(raw_objects(endpoint, &format!("{prefix}/{area}/"))?);
+    }
+    Ok(all)
+}
+
+/// Fails if an object of `before` is gone or changed, then takes `before`
+/// forward.
+fn nothing_lost(
+    endpoint: &str,
+    prefix: &str,
+    before: &mut std::collections::BTreeMap<String, u64>,
+    step: &str,
+) -> Result<()> {
+    let now = kept_objects(endpoint, prefix)?;
+    for (key, size) in before.iter() {
+        anyhow::ensure!(
+            now.get(key) == Some(size),
+            "{step}: {key} was deleted or replaced"
+        );
+    }
+    *before = now;
+    Ok(())
+}
+
+fn never_deletes(_seed: u64) -> Result<()> {
+    let (env, root) = setup("never-deletes")?;
+    let counter = env.counting_proxy()?;
+    let prefix = format!("never-deletes-{}", ts());
+    let backend = format!("s3://{BUCKET}/{prefix}");
+    let endpoint = env.direct_endpoint.clone();
+    let mut client = Client::new(root.path(), "keep", &counter.endpoint(), &backend)?
+        .with_env("REPLICIX_LEASE_TTL_MS", "1000")
+        .with_env("CONSTELLATION_GC_HORIZON_S", "0")
+        .with_env("CONSTELLATION_LOG_RETENTION_SEGMENTS", "1")
+        .with_env("CONSTELLATION_COMPLETION_RETENTION_S", "0")
+        .with_env("CONSTELLATION_COMMIT_RETENTION_S", "0")
+        .with_env("CONSTELLATION_PRUNE_GRACE_S", "0")
+        .with_env("CONSTELLATION_PRUNE_MAX_LAG_S", "3600");
+    client.fs_create()?;
+    client.mount()?;
+    let mut kept = std::collections::BTreeMap::new();
+
+    let tree = client.mnt.join("tree");
+    std::fs::create_dir(&tree)?;
+    for round in 0..6 {
+        for i in 0..40 {
+            std::fs::write(
+                tree.join(format!("f{i}")),
+                format!("round {round} file {i}"),
+            )?;
+        }
+        client.snapshot_create(&format!("/tree@r{round}"))?;
+    }
+    nothing_lost(&endpoint, &prefix, &mut kept, "writes")?;
+    for area in KEPT_AREAS.iter().filter(|area| **area != "blobs") {
+        anyhow::ensure!(
+            kept.keys().any(|key| key.contains(&format!("/{area}/"))),
+            "the run made nothing under {area}/, so it shows nothing about it"
+        );
+    }
+
+    client.snapshot_delete("/tree@r0")?;
+    client.snapshot_create("/tree@r0")?;
+    client.snapshot_delete("/tree@r1")?;
+    set_xattr(&tree, "user.constellation.snapshots", b"10s:1m")?;
+    client.snapshot_cli(&["sched", "run"])?;
+    nothing_lost(
+        &endpoint,
+        &prefix,
+        &mut kept,
+        "snapshot deletes and schedule",
+    )?;
+
+    let status = std::process::Command::new("touch")
+        .args(["-d", "60 days ago"])
+        .arg(tree.join("f0"))
+        .status()?;
+    anyhow::ensure!(status.success(), "touch -d failed");
+    set_xattr(&tree, "user.constellation.prune", b"age(30d); !")?;
+    client.prune_run(false)?;
+    for i in 1..20 {
+        std::fs::remove_file(tree.join(format!("f{i}")))?;
+    }
+    nothing_lost(&endpoint, &prefix, &mut kept, "prune and unlinks")?;
+
+    for round in 0..3 {
+        let report = gc_report(&client.gc_run()?)?;
+        anyhow::ensure!(
+            report["deleted"].as_array().is_some_and(Vec::is_empty),
+            "round {round} deleted: {report}"
+        );
+        nothing_lost(&endpoint, &prefix, &mut kept, "gc")?;
+    }
+    std::fs::remove_dir_all(&tree)?;
+    gc_report(&client.gc_run()?)?;
+    nothing_lost(
+        &endpoint,
+        &prefix,
+        &mut kept,
+        "gc after the tree was removed",
+    )?;
+    let refused = client.control_status()?["gc"]["refused_writes"].as_u64();
+    anyhow::ensure!(refused == Some(0), "the guard refused {refused:?} writes");
+    client.unmount()?;
+    let repair = client.fsck(true)?;
+    anyhow::ensure!(
+        repair.status.success(),
+        "fsck --repair: {}{}",
+        String::from_utf8_lossy(&repair.stdout),
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    nothing_lost(&endpoint, &prefix, &mut kept, "fsck --repair")?;
+
+    counter.ensure_sane()?;
+    let deletes: Vec<_> = counter
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "DELETE" && KEPT_AREAS.contains(&r.area().as_str()))
+        .collect();
+    anyhow::ensure!(deletes.is_empty(), "DELETEs sent: {deletes:?}");
+    anyhow::ensure!(
+        !client
+            .log_text()
+            .contains("refused: this object may never be"),
+        "something tried to delete or replace a kept object"
+    );
+    Ok(())
 }
 
 fn gc_lifecycle(_seed: u64) -> Result<()> {
@@ -3196,11 +3329,8 @@ fn gc_lifecycle(_seed: u64) -> Result<()> {
         "GC deleted a chunk although deletion is switched off: {report}"
     );
     anyhow::ensure!(
-        waits(&report, &chunk_key(&prefix, doomed))
-            && !waits(&report, &chunk_key(&prefix, frozen))
-            && !waits(&report, &chunk_key(&prefix, live))
-            && report["deletion"]["chunks"]["objects"].as_u64() >= Some(1),
-        "the report does not say what waits: {report}"
+        chunks_waiting(&report) == 1,
+        "only the dereferenced chunk should wait, not the rooted or live ones: {report}"
     );
     anyhow::ensure!(
         raw_exists(&env.direct_endpoint, &chunk_key(&prefix, frozen)),
@@ -3235,9 +3365,15 @@ fn gc_dedup_race(_seed: u64) -> Result<()> {
     let child = client.gc_process()?;
     std::fs::write(client.mnt.join("resurrected"), bytes)?;
     gc_report(&child.wait_with_output()?)?;
+    let pointer: serde_json::Value = crate::s3auth::get(&raw_key(
+        &env.direct_endpoint,
+        &format!("{prefix}/gc/condemned.json"),
+    ))
+    .call()?
+    .into_json()?;
     anyhow::ensure!(
-        !raw_exists(&env.direct_endpoint, &format!("{prefix}/gc/condemned.json")),
-        "a chunk was condemned although deletion is switched off"
+        pointer["hashes"].as_array().is_some_and(Vec::is_empty),
+        "a chunk was condemned although deletion is switched off: {pointer}"
     );
     anyhow::ensure!(
         std::fs::read(client.mnt.join("resurrected"))? == bytes,
@@ -3348,8 +3484,8 @@ fn gc_open_orphan_hold(_seed: u64) -> Result<()> {
     let report = gc_report(&a.gc_run()?)?;
     anyhow::ensure!(
         raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &content))
-            && !waits(&report, &chunk_key(&prefix, &content)),
-        "GC marked or deleted a chunk B holds open: {report}"
+            && chunks_waiting(&report) == 0,
+        "GC counted or deleted a chunk B holds open: {report}"
     );
     let mut through_handle = Vec::new();
     {
@@ -3376,7 +3512,7 @@ fn gc_open_orphan_hold(_seed: u64) -> Result<()> {
     let report = gc_report(&a.gc_run()?)?;
     anyhow::ensure!(
         raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &content))
-            && waits(&report, &chunk_key(&prefix, &content)),
+            && chunks_waiting(&report) == 1,
         "the closed orphan's chunk is not waiting: {report}"
     );
     b.unmount()?;
@@ -3608,10 +3744,10 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
         anyhow::ensure!(got == orphan_bytes, "B's handle after the rebuild");
         anyhow::ensure!(std::fs::metadata(b.mnt.join("orphan")).is_err());
         let report = a.gc_run_control().context("gc run with the orphan open")?;
+        let held = chunks_waiting(&report);
         anyhow::ensure!(
-            raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &orphan_bytes))
-                && !waits(&report, &chunk_key(&prefix, &orphan_bytes)),
-            "GC marked or deleted the chunk of an orphan held open across a rebuild: {report}"
+            raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &orphan_bytes)) && held < u64::MAX,
+            "GC deleted the chunk of an orphan held open across a rebuild: {report}"
         );
         got.clear();
         handle.seek(std::io::SeekFrom::Start(0))?;
@@ -3626,7 +3762,7 @@ fn log_retention_gap(seed: u64, mode: GapMode) -> Result<()> {
         let report = a.gc_run_control().context("gc run after the close")?;
         anyhow::ensure!(
             raw_exists(&env.direct_endpoint, &chunk_key(&prefix, &orphan_bytes))
-                && waits(&report, &chunk_key(&prefix, &orphan_bytes)),
+                && chunks_waiting(&report) == held + 1,
             "the closed orphan's chunk is not waiting: {report}"
         );
     }
@@ -3713,10 +3849,11 @@ fn fsck_repair(_seed: u64) -> Result<()> {
     );
     anyhow::ensure!(
         raw_exists(&env.direct_endpoint, &torn)
-            && raw_exists(
+            && !raw_objects(
                 &env.direct_endpoint,
                 &format!("{prefix}/quarantine/log/p0/fffffffffffffffe.zst")
-            ),
+            )?
+            .is_empty(),
         "the torn segment was removed, or not copied to quarantine/"
     );
     // The segment this scenario planted far past the head is removed by
@@ -3730,12 +3867,10 @@ fn fsck_repair(_seed: u64) -> Result<()> {
         )
     })?;
     anyhow::ensure!(
-        after.status.code() == Some(1)
-            && left["issues"].as_array().is_some_and(|issues| {
-                !issues.is_empty() && issues.iter().all(|i| i["class"] == "orphan_chunk")
-            })
+        after.status.code() == Some(0)
+            && left["waiting_orphans"]["objects"].as_u64() >= Some(1)
             && raw_exists(&env.direct_endpoint, &orphan_key),
-        "post-repair fsck should report only the waiting orphan: {:?}\n{left}",
+        "post-repair fsck should be clean with the orphan waiting: {:?}\n{left}",
         after.status.code()
     );
     client.mount()?;

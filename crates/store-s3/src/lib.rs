@@ -66,5 +66,5 @@ pub use packs::{
     PackStore,
 };
 pub use parallel::{effective_threads, gc_threads};
-pub use snapshot::{snapshot_id, SnapshotRecord, SnapshotStore, SnapshotTreeRoot};
+pub use snapshot::{snapshot_id, SnapshotRecord, SnapshotStore, SnapshotTreeRoot, StoredSnapshot};
 pub use store::{ChunkPutMode, ChunkPutResult, ChunkStore, FsMeta, MissingFs};
