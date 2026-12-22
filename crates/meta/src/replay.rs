@@ -749,7 +749,16 @@ pub(crate) fn apply_record(
     rec: &LogRecord,
     staged: &crate::store::UsageTracker,
 ) -> Result<Option<&'static str>, MetaError> {
-    if matches!(rec, LogRecord::InboxAck { .. }) && !cx.logged {
+    // (The row of an `Unvouched` journaled here is `journal::append_tx`'s.)
+    if matches!(
+        rec,
+        LogRecord::InboxAck { .. } | LogRecord::Unvouched { .. }
+    ) && !cx.logged
+    {
+        if matches!(rec, LogRecord::Unvouched { .. }) && cx.durable {
+            meta.any_unvouched
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         return Ok(None);
     }
     let applied = apply_one(tx, meta, cx.dirty, cx.durable, rec, staged)?;

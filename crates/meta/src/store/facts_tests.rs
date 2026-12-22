@@ -834,3 +834,42 @@ fn a_stream_of_which_the_log_has_nothing_is_not_named() {
     let key = format!("kdeleg_log_idx:{gen}");
     assert_eq!(tree.get(key.as_bytes()), None);
 }
+
+/// A refusal to vouch for a rid that came with another node's rows is the
+/// log's word once those rows shipped: until then no commit has it, and a
+/// strand takes it back. One the log had before stays, whatever becomes of a
+/// second row of it.
+#[test]
+fn an_unvouched_row_taken_over_counts_once_it_shipped() {
+    let refused = [LogRecord::Unvouched { rid: rid(1) }];
+    let carried = |m: &Meta| {
+        let at = m.applied_seq().expect("read");
+        let b = load(at, publish(m, None).as_ref());
+        b.unvouched(rid(1)).expect("read")
+    };
+    for logged_before in [false, true] {
+        for shipped in [false, true] {
+            let what = format!("logged before {logged_before}, shipped {shipped}");
+            let a = Meta::open_in_memory().expect("open");
+            a.set_holder_epoch(3);
+            if logged_before {
+                a.apply_segment(1, 2, &refused, &TouchSet::default())
+                    .expect("apply");
+            }
+            let deps = crate::session::Position::ZERO;
+            a.apply_delegate_tx(&refused, None, (3 << 32) | 1, 1, deps)
+                .expect("append");
+            assert!(a.unvouched(rid(1)).expect("read"), "{what}");
+            assert_eq!(a.unvouched_in_log(rid(1)).expect("read"), logged_before);
+            assert_eq!(carried(&a), logged_before, "{what}");
+            if shipped {
+                ship(&a, 2);
+            }
+            a.strand_deposed(4).expect("strand");
+            let known = logged_before || shipped;
+            assert_eq!(a.unvouched(rid(1)).expect("read"), known, "{what}");
+            assert_eq!(a.unvouched_in_log(rid(1)).expect("read"), known, "{what}");
+            assert_eq!(carried(&a), known, "{what}");
+        }
+    }
+}

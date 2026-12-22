@@ -119,14 +119,30 @@ fn raise_mark_tx(
     Ok(())
 }
 
-/// The `Unvouched` row of `rid` was stranded: the log does not have it.
-pub(crate) fn forget_unlogged_unvouched_tx(
+/// An `Unvouched` of `rid` was journaled at `seq`, unless one is here already.
+pub(crate) fn note_unvouched_journaled_tx(
     tx: &mut SingleWriterWriteTx,
     local: &SingleWriterTxKeyspace,
     rid: Rid,
+    seq: u64,
 ) -> Result<(), MetaError> {
     let key = unvouched_key(rid);
-    if kv_get_u64(&*tx, local, &key)?.is_some_and(|at| at > 0) {
+    if kv_get_tx(&*tx, local, &key)?.is_none() {
+        kv_set_tx(tx, local, &key, &seq.to_string());
+    }
+    Ok(())
+}
+
+/// The `Unvouched` row of `rid` at `seq` was stranded: the log does not have
+/// it.
+pub(crate) fn forget_stranded_unvouched_tx(
+    tx: &mut SingleWriterWriteTx,
+    local: &SingleWriterTxKeyspace,
+    rid: Rid,
+    seq: u64,
+) -> Result<(), MetaError> {
+    let key = unvouched_key(rid);
+    if kv_get_u64(&*tx, local, &key)? == Some(seq) {
         tx.remove(local, key);
     }
     Ok(())
@@ -319,6 +335,8 @@ impl Meta {
         let Some(at) = kv_get_u64(&r, &self.local, &unvouched_key(rid))? else {
             return Ok(false);
         };
-        Ok(at <= journal::acked_watermark(&r, &self.local)?)
+        // (A row leaves the journal when it ships; a strand takes what is
+        // here with it.)
+        Ok(at == 0 || !r.contains_key(&self.journal_ks, journal::seq_key(at))?)
     }
 }

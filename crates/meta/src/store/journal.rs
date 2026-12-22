@@ -892,6 +892,9 @@ pub(crate) fn append_tx(
     if matches!(record, LogRecord::InboxAck { .. }) {
         note_ack_journaled_tx(tx, local)?;
     }
+    if let LogRecord::Unvouched { rid } = record {
+        crate::store::trims::note_unvouched_journaled_tx(tx, local, *rid, seq)?;
+    }
     if let Some(rid) = PendingCompletion::take() {
         let cseq = next_seq_tx(tx, local)?;
         let completed_row = LogRecord::Completed { rid };
@@ -1280,20 +1283,20 @@ pub(crate) fn conflict_count(
 
 /// WP6.2b: `records` leave the journal without an ack (a strand): the
 /// `DelegateNodeEnded` among them leave the count of ends not yet acked, the
-/// `InboxAck` that of positions not yet shipped, and an `Unvouched` is not the
-/// log's word.
+/// `InboxAck` that of positions not yet shipped, and an `Unvouched` or a tail
+/// they would have noted is not the log's word.
 pub(crate) fn note_rows_stranded_tx<'a>(
     tx: &mut SingleWriterWriteTx,
     local: &SingleWriterTxKeyspace,
-    records: impl IntoIterator<Item = &'a LogRecord>,
+    rows: impl IntoIterator<Item = (u64, &'a LogRecord)>,
 ) -> Result<(), MetaError> {
     let (mut ends, mut acks) = (0, 0);
-    for record in records {
+    for (seq, record) in rows {
         match record {
             LogRecord::DelegateNodeEnded { .. } => ends += 1,
             LogRecord::InboxAck { .. } => acks += 1,
             LogRecord::Unvouched { rid } => {
-                crate::store::trims::forget_unlogged_unvouched_tx(tx, local, *rid)?;
+                crate::store::trims::forget_stranded_unvouched_tx(tx, local, *rid, seq)?;
             }
             _ => {}
         }

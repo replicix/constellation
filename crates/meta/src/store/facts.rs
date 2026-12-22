@@ -285,8 +285,8 @@ struct Unshipped {
     ended: BTreeMap<u64, u64>,
     /// The lowest index per generation stream.
     streams: BTreeMap<u64, u64>,
-    /// The `unvouched:` rows whose record it holds.
-    unvouched: BTreeSet<Vec<u8>>,
+    /// The seqs of its `Unvouched` rows.
+    unvouched: BTreeSet<u64>,
     /// It holds the marker of this node's claim.
     marker: bool,
     /// The journal seq of the last `DropHeld` it holds.
@@ -350,8 +350,8 @@ impl Unshipped {
                     let cut = out.ended.entry(gen).or_insert(through);
                     *cut = (*cut).max(through);
                 }
-                LogRecord::Unvouched { rid } => {
-                    out.unvouched.insert(trims::unvouched_key(rid).into_bytes());
+                LogRecord::Unvouched { .. } => {
+                    out.unvouched.insert(journal::decode_row(&k, &v)?.0);
                 }
                 LogRecord::TailFollows { .. }
                 | LogRecord::TailFollowsThrough { .. }
@@ -673,7 +673,7 @@ impl Unshipped {
             InboxAck::from_row(k, v)?;
         }
         if k.starts_with(trims::UNVOUCHED_PREFIX.as_bytes()) {
-            return Ok((!self.unvouched.contains(k)).then(|| trims::LOGGED.into()));
+            return Ok((!self.unvouched.contains(&number(v)?)).then(|| trims::LOGGED.into()));
         }
         if k.starts_with(local::DELEG_LOG_IDX_PREFIX.as_bytes()) {
             let low = self.streams.get(&gen_of(k, local::DELEG_LOG_IDX_PREFIX)?);
