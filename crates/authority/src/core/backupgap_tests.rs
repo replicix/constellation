@@ -750,7 +750,7 @@ fn a_member_without_a_cursor_does_not_acknowledge_over_a_deferred_row() {
     assert!(crate::replica::Replica::row_in_log(&sub.meta, 1, c.last));
     assert!(!crate::replica::Replica::row_in_log(&sub.meta, 1, b.last));
     sub.core.ship.max_epoch = 1;
-    sub.core.epoch.open = true;
+    sub.in_epoch("1-1");
     let mut deliver = |txs: Vec<BackupTx>| -> Vec<u64> {
         sub.core.bk.ahead_next = None;
         let out = sub.step(Event::Peer {

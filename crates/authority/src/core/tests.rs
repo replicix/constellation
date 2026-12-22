@@ -85368,7 +85368,7 @@ mod kept_member {
         // The sealed tenure's hold stream: a new batch of it is refused, not
         // installed.
         h.core.ship.max_epoch = 1;
-        h.core.epoch.open = true;
+        h.in_epoch("1-1");
         h.core.bk.ahead_next = Some((1, txs[2].first));
         let installed = h.core.stats.streamed_installed;
         let out = h.step(Event::Peer {
