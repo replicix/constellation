@@ -8,7 +8,7 @@
 
 use crate::designation::DesignationManager;
 use crate::epoch::EpochManager;
-use constellation_meta::{FwdKind, Meta};
+use constellation_meta::Meta;
 use object_store::ObjectStore;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -418,20 +418,12 @@ impl Owed {
         let running = view.running();
         let failed = |e| format!("cannot read what this node still holds: {e}");
         let held = meta.unshipped().map_err(failed)?;
-        let awaiting = meta.forwarded_awaiting_log().map_err(failed)?;
         Ok(Self {
             running,
             journal: held.journal,
             uploads: held.uploads,
             replays: held.replays,
-            awaiting_log: awaiting
-                .iter()
-                .filter(|(_, kind)| match kind {
-                    FwdKind::Shadow | FwdKind::StreamedOwn => true,
-                    // (Counted as a replay; a refusal changed nothing.)
-                    FwdKind::Replay { .. } | FwdKind::Hint => false,
-                })
-                .count() as u64,
+            awaiting_log: held.awaiting_log,
         })
     }
 
@@ -1488,7 +1480,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             meta.forwarded_awaiting_log().unwrap(),
-            [(rid(3), FwdKind::Hint)]
+            [(rid(3), constellation_meta::FwdKind::Hint)]
         );
         assert!(owed_now(&meta).is_empty());
 
