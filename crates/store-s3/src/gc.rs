@@ -9,6 +9,7 @@
 //! of daemon logs.
 
 use crate::{layout, StoreError};
+use constellation_types::clock::HonourMs;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersion};
 use replicix_chunkfmt::ChunkHash;
 use serde::{Deserialize, Serialize};
@@ -20,8 +21,11 @@ pub struct CondemnedList {
     pub hashes: Vec<String>,
     pub published_ms: i64,
     /// The chunk pointer only: how long a round waits, at least, between
-    /// publishing the pointer and its first delete. It never decreases. A
-    /// pointer without it is an older version's and is replaced.
+    /// publishing the pointer and its first delete. Writers derive from it
+    /// how long "S3 holds this chunk" stays true, so it never decreases
+    /// ([`publish_condemned`]) and a round waits for the published value,
+    /// whatever its own configuration says. A pointer without it promises
+    /// nothing: every dedup hit then counts as condemned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grace_ms: Option<u64>,
 }
@@ -50,22 +54,98 @@ pub async fn read_condemned(
 /// the same identity saw the same publication and no other one landed
 /// between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PointerId {
-    /// No round has ever published a pointer (it is never deleted).
-    Absent,
-    Published {
-        epoch: u64,
-        published_ms: i64,
-    },
+pub struct PointerId {
+    epoch: u64,
+    published_ms: i64,
+}
+
+impl PointerId {
+    /// The epoch and publication time, to be told to another node.
+    pub fn to_parts(self) -> (u64, i64) {
+        (self.epoch, self.published_ms)
+    }
+
+    pub fn from_parts((epoch, published_ms): (u64, i64)) -> Self {
+        Self {
+            epoch,
+            published_ms,
+        }
+    }
+}
+
+/// The pointer as a node had read it, for another node to compare with its
+/// own read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointerSeen {
+    pub id: PointerId,
+    pub e_tag: Option<String>,
+}
+
+impl PointerSeen {
+    /// Whether both are the same publication. The epoch alone does not say
+    /// so: a restored pointer starts again at 0.
+    pub fn same_publication(&self, other: &Self) -> bool {
+        let same_object = match (&self.e_tag, &other.e_tag) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        self.id == other.id && same_object
+    }
+}
+
+/// The last read of the pointer.
+#[derive(Debug, Clone)]
+pub struct PointerLook {
+    pub seen: PointerSeen,
+    /// From before its request.
+    pub asked: HonourMs,
+    listed: Arc<std::collections::HashSet<String>>,
+}
+
+impl PointerLook {
+    pub fn lists(&self, hash: &ChunkHash) -> bool {
+        self.listed.contains(&hash.to_hex())
+    }
 }
 
 /// One completed read of the pointer.
 #[derive(Debug, Clone)]
 struct Observation {
     id: PointerId,
+    /// From before the read's request, also when S3 answered `304`.
+    asked: HonourMs,
     /// For the next read's `If-None-Match` (a `304` costs no body).
     e_tag: Option<String>,
     hashes: Arc<std::collections::HashSet<String>>,
+    grace_ms: Option<u64>,
+}
+
+impl From<&Observation> for PointerLook {
+    fn from(o: &Observation) -> Self {
+        Self {
+            seen: PointerSeen {
+                id: o.id,
+                e_tag: o.e_tag.clone(),
+            },
+            asked: o.asked,
+            listed: o.hashes.clone(),
+        }
+    }
+}
+
+/// The pointer is written when the file system is created ([`create_pointer`])
+/// and never deleted, so a missing one was lost, with whatever a round listed
+/// in it. Nothing may be concluded from that, least of all "no round ever
+/// ran": no dedup hit is sound and no round starts until an operator has put
+/// it back (`constellation fs restore-gc-pointer`), which is safe only while
+/// every node is stopped.
+fn pointer_lost() -> StoreError {
+    StoreError::Meta(
+        "gc/condemned.json is missing, so what GC is about to delete is unknown: no existing \
+         chunk is relied on. A node writes it when it starts, if its version deletes no \
+         chunks; otherwise stop every node, then run `constellation fs restore-gc-pointer`"
+            .into(),
+    )
 }
 
 /// What a dedup hit may conclude from the pointer (see [`CondemnedView`]).
@@ -114,9 +194,8 @@ pub enum DedupVerdict {
 ///    *after* that answer (at `t_r > t_e`), and
 ///    - it lists the hash → upload the bytes unconditionally, exactly the
 ///      old path for a condemned hash;
-///    - it is absent → no round ever published, so none deleted anything:
-///      the object still exists at `t_r`, and "read at `t_r`, then find
-///      the object" is an execution of the old order;
+///    - it is absent → an error ([`create_pointer`]): the upload fails and
+///      its row stays pending;
 ///    - it does not list the hash and has the same identity as an
 ///      observation *completed before the existence request was sent*
 ///      (`t_s < t_e`) → no publication landed in `(t_s, t_r)`. The round
@@ -146,24 +225,179 @@ pub enum DedupVerdict {
 /// Reads use `If-None-Match` with the last observation's ETag, so an
 /// unchanged pointer (the common case: rounds are daily) answers `304`
 /// with no body; a store that ignores the header answers `200` and the
-/// identity is compared from the body instead.
-#[derive(Debug, Default)]
+/// identity is compared from the body instead. Callers that wait for a read
+/// at the same time share one: it must only have *started* after each
+/// caller's existence answer.
+#[derive(Debug)]
 pub struct CondemnedView {
     last: std::sync::Mutex<Option<Observation>>,
+    /// Reads started so far.
+    started: std::sync::atomic::AtomicU64,
+    /// The number of the last read that succeeded; held across a read.
+    turn: tokio::sync::Mutex<u64>,
+    /// See [`Self::grace_ms`].
+    grace: std::sync::Mutex<Option<u64>>,
+    /// The last read that S3 answered found no pointer.
+    lost: std::sync::atomic::AtomicBool,
+    /// See [`Self::proofs_since`].
+    since: std::sync::Mutex<HonourMs>,
     /// Set once a store refused a conditional GET outright: plain GETs.
     unconditional: std::sync::atomic::AtomicBool,
 }
 
+impl Default for CondemnedView {
+    fn default() -> Self {
+        Self {
+            last: Default::default(),
+            started: Default::default(),
+            turn: Default::default(),
+            grace: Default::default(),
+            lost: Default::default(),
+            since: std::sync::Mutex::new(HonourMs(i64::MIN)),
+            unconditional: Default::default(),
+        }
+    }
+}
+
 impl CondemnedView {
+    /// Nothing asked before this proves that S3 still has a chunk. It moves
+    /// when a pointer published after the last one read names no grace: an
+    /// older version's round wrote it, which does not wait for the grace that
+    /// proofs rest on. Such a collector must not run at all; this only limits
+    /// what one can do.
+    pub fn proofs_since(&self) -> HonourMs {
+        *self.since.lock().unwrap()
+    }
+
     /// The identity of the last completed read, taken *before* sending
     /// the existence request a later [`Self::verdict`] judges.
     pub fn snapshot(&self) -> Option<PointerId> {
         self.last.lock().unwrap().as_ref().map(|o| o.id)
     }
 
-    /// Read the pointer now (conditionally on the last observation's
-    /// ETag) and remember it.
+    /// The grace every round observes that this view must reckon with: the
+    /// smallest value read so far. The published value only grows, but a
+    /// round that published a smaller one may have run between a proof and
+    /// the read of the larger one. `None`: no value read, or the last read
+    /// found none.
+    pub fn grace_ms(&self) -> Option<u64> {
+        *self.grace.lock().unwrap()
+    }
+
+    /// The pointer's identity and the hashes it lists, from a read that starts after this call.
+    pub(crate) async fn listed(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<(PointerId, Arc<std::collections::HashSet<String>>), StoreError> {
+        let now = self.read(store).await?;
+        Ok((now.id, now.hashes))
+    }
+
+    /// Learn the grace if it is not known yet: one read.
+    pub(crate) async fn learn_grace(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<Option<u64>, StoreError> {
+        if self.grace_ms().is_none() {
+            self.read(store).await?;
+        }
+        Ok(self.grace_ms())
+    }
+
+    /// What the last read found, and when.
+    pub fn look(&self) -> Option<PointerLook> {
+        let last = self.last.lock().unwrap();
+        last.as_ref().map(PointerLook::from)
+    }
+
+    /// Make the last read `by_ms` older, as if that much time had passed.
+    #[doc(hidden)]
+    pub(crate) fn age(&self, by_ms: i64) {
+        if let Some(last) = self.last.lock().unwrap().as_mut() {
+            last.asked = HonourMs(last.asked.0.saturating_sub(by_ms));
+        }
+    }
+
+    /// Read the pointer again unless the last read is `enough`. Callers that
+    /// arrive during a read judge that one first.
+    pub(crate) async fn look_unless(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        enough: impl Fn(&PointerLook) -> bool,
+    ) -> Result<(), StoreError> {
+        let turn = self.turn.lock().await;
+        if self.look().is_some_and(|look| enough(&look)) {
+            return Ok(());
+        }
+        self.read_in_turn(turn, store).await.map(|_| ())
+    }
+
+    /// Read the pointer (conditionally on the last observation's ETag) and
+    /// remember it, or share the read of a caller ahead in line.
     async fn read(&self, store: &Arc<dyn ObjectStore>) -> Result<Observation, StoreError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let before = self.started.load(SeqCst);
+        let turn = self.turn.lock().await;
+        if *turn > before {
+            if let Some(shared) = self.last.lock().unwrap().clone() {
+                return Ok(shared);
+            }
+        }
+        self.read_in_turn(turn, store).await
+    }
+
+    async fn read_in_turn(
+        &self,
+        mut turn: tokio::sync::MutexGuard<'_, u64>,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<Observation, StoreError> {
+        let number = self
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let asked = constellation_platform::clock::protocol().honour();
+        // Others wait for their turn, and an answer that comes later than any
+        // proof lives is of no use.
+        let limit = std::time::Duration::from_millis(replicix_objcas::lease::lease_ttl_ms() / 2);
+        let read = tokio::time::timeout(limit, self.read_now(store))
+            .await
+            .map_err(|elapsed| object_store::Error::Generic {
+                store: "gc/condemned.json",
+                source: elapsed.into(),
+            })??;
+        let observed = Observation { asked, ..read };
+        self.lost.store(false, std::sync::atomic::Ordering::Relaxed);
+        let before = self.last.lock().unwrap().replace(observed.clone());
+        if observed.grace_ms.is_none() && before.is_some_and(|b| b.id.epoch < observed.id.epoch) {
+            tracing::error!(
+                epoch = observed.id.epoch,
+                "an older version's GC round published gc/condemned.json: it must not run on this \
+                 filesystem any more"
+            );
+            *self.since.lock().unwrap() = constellation_platform::clock::protocol().honour();
+        }
+        {
+            let mut grace = self.grace.lock().unwrap();
+            *grace = match (*grace, observed.grace_ms) {
+                (Some(known), Some(read)) => Some(known.min(read)),
+                (_, read) => read,
+            };
+        }
+        *turn = number;
+        Ok(observed)
+    }
+
+    /// Whether the pointer is missing, as the last answer said (for status).
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn lost(&self) -> StoreError {
+        self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        pointer_lost()
+    }
+
+    async fn read_now(&self, store: &Arc<dyn ObjectStore>) -> Result<Observation, StoreError> {
         let cached = self.last.lock().unwrap().clone();
         let conditional = !self
             .unconditional
@@ -186,13 +420,7 @@ impl CondemnedView {
                 store.get(&layout::gc_condemned()).await
             }
             Err(object_store::Error::NotFound { .. }) => {
-                let observed = Observation {
-                    id: PointerId::Absent,
-                    e_tag: None,
-                    hashes: Arc::default(),
-                };
-                *self.last.lock().unwrap() = Some(observed.clone());
-                return Ok(observed);
+                return Err(self.lost());
             }
             Err(_) if if_none_match.is_some() => {
                 // Maybe a store that rejects the conditional header: read
@@ -205,13 +433,7 @@ impl CondemnedView {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if let Err(object_store::Error::NotFound { .. }) = plain {
-                    let observed = Observation {
-                        id: PointerId::Absent,
-                        e_tag: None,
-                        hashes: Arc::default(),
-                    };
-                    *self.last.lock().unwrap() = Some(observed.clone());
-                    return Ok(observed);
+                    return Err(self.lost());
                 }
                 plain
             }
@@ -219,16 +441,16 @@ impl CondemnedView {
         }?;
         let e_tag = result.meta.e_tag.clone();
         let list: CondemnedList = serde_json::from_slice(&result.bytes().await?)?;
-        let observed = Observation {
-            id: PointerId::Published {
+        Ok(Observation {
+            id: PointerId {
                 epoch: list.epoch,
                 published_ms: list.published_ms,
             },
+            asked: HonourMs(i64::MIN), // the caller knows
             e_tag,
             hashes: Arc::new(list.hashes.into_iter().collect()),
-        };
-        *self.last.lock().unwrap() = Some(observed.clone());
-        Ok(observed)
+            grace_ms: list.grace_ms.filter(|ms| *ms > 0),
+        })
     }
 
     /// Judge a dedup hit on `hash`: read the pointer now — after the
@@ -245,7 +467,10 @@ impl CondemnedView {
         if now.hashes.contains(&hash.to_hex()) {
             return Ok(DedupVerdict::Condemned);
         }
-        if now.id == PointerId::Absent || before == Some(now.id) {
+        if now.grace_ms.is_none() {
+            return Ok(DedupVerdict::Condemned);
+        }
+        if before == Some(now.id) {
             return Ok(DedupVerdict::Sound);
         }
         Ok(DedupVerdict::Unordered)
@@ -254,44 +479,79 @@ impl CondemnedView {
 
 /// CAS-publish a replacement pointer. Concurrent GC holders cannot both
 /// advance the epoch even if lease fencing is accidentally bypassed.
+///
+/// The published grace is the larger of `grace_ms` (this round's own) and
+/// the current pointer's; the round must wait for the value this returns.
 pub async fn publish_condemned(
     store: &Arc<dyn ObjectStore>,
     hashes: Vec<String>,
     published_ms: i64,
     grace_ms: u64,
 ) -> Result<CondemnedList, StoreError> {
-    let mut grace_ms = grace_ms;
-    let (epoch, mode) = match store.get(&layout::gc_condemned()).await {
+    let (seen, tag) = current_condemned(store).await?;
+    let list = CondemnedList {
+        epoch: next_epoch(&seen)?,
+        hashes,
+        published_ms,
+        grace_ms: Some(grace_ms.max(seen.grace_ms.unwrap_or(0))),
+    };
+    replace_condemned(store, list, PutMode::Update(tag)).await
+}
+
+/// The pointer of a new file system: epoch 0, nothing condemned, and
+/// `grace_ms` as the grace every round observes from the start. One that is
+/// there already stays. Whether it was created.
+pub async fn create_pointer(
+    store: &Arc<dyn ObjectStore>,
+    grace_ms: u64,
+) -> Result<bool, StoreError> {
+    let list = CondemnedList {
+        published_ms: replicix_objcas::lease::now_unix_ms(),
+        grace_ms: Some(grace_ms),
+        ..CondemnedList::default()
+    };
+    match replace_condemned(store, list, PutMode::Create).await {
+        Ok(_) => Ok(true),
+        Err(StoreError::CasConflict) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The pointer is plain JSON in the bucket: a corrupt or hostile epoch at
+/// `u64::MAX` must not wrap to 0 (the epoch is what orders condemned lists)
+/// — refuse it instead.
+fn next_epoch(list: &CondemnedList) -> Result<u64, StoreError> {
+    list.epoch.checked_add(1).ok_or_else(|| {
+        StoreError::Meta("gc/condemned.json: epoch exhausted; the pointer is corrupt".into())
+    })
+}
+
+async fn current_condemned(
+    store: &Arc<dyn ObjectStore>,
+) -> Result<(CondemnedList, UpdateVersion), StoreError> {
+    match store.get(&layout::gc_condemned()).await {
         Ok(result) => {
             let version = UpdateVersion {
                 e_tag: result.meta.e_tag.clone(),
                 version: result.meta.version.clone(),
             };
-            let current: CondemnedList = serde_json::from_slice(&result.bytes().await?)?;
-            // The pointer is plain JSON in the bucket: a corrupt or hostile
-            // epoch at `u64::MAX` must not wrap to 0 (the epoch is what
-            // orders condemned lists) — refuse it instead.
-            let epoch = current.epoch.checked_add(1).ok_or_else(|| {
-                StoreError::Meta(
-                    "gc/condemned.json: epoch exhausted; the pointer is corrupt".into(),
-                )
-            })?;
-            grace_ms = grace_ms.max(current.grace_ms.unwrap_or(0));
-            (epoch, PutMode::Update(version))
+            let list = serde_json::from_slice(&result.bytes().await?)?;
+            Ok((list, version))
         }
-        Err(object_store::Error::NotFound { .. }) => (1, PutMode::Create),
-        Err(error) => return Err(error.into()),
-    };
-    let list = CondemnedList {
-        epoch,
-        hashes,
-        published_ms,
-        grace_ms: Some(grace_ms),
-    };
-    // Plan 30 §M4 item 1 (`replicix_objcas::cas`): a 409 retries the same attempt,
-    // and a 412/404 is a lost race unless the pointer is this very list
-    // (epoch, hashes and a millisecond timestamp: our own earlier attempt
-    // landed behind a retried 5xx or a lost reply).
+        Err(object_store::Error::NotFound { .. }) => Err(pointer_lost()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Plan 30 §M4 item 1 (`replicix_objcas::cas`): a 409 retries the same
+/// attempt, and a 412/404 is a lost race unless the pointer is this very list
+/// (epoch, hashes and a millisecond timestamp: our own earlier attempt
+/// landed behind a retried 5xx or a lost reply).
+async fn replace_condemned(
+    store: &Arc<dyn ObjectStore>,
+    list: CondemnedList,
+    mode: PutMode,
+) -> Result<CondemnedList, StoreError> {
     match replicix_objcas::cas::put_conditional(
         store.as_ref(),
         &layout::gc_condemned(),
@@ -492,9 +752,13 @@ mod tests {
         use crate::faulty::{Calls, Fault, FaultyStore, OpKind};
         let faulty = FaultyStore::new();
         let store: Arc<dyn ObjectStore> = faulty.clone();
+        create_pointer(&store, 60_000).await.unwrap();
         faulty.script(OpKind::Put, "condemned", Calls::Nth(1), Fault::Status(409));
         assert_eq!(
-            publish_condemned(&store, vec![], 1, 1).await.unwrap().epoch,
+            publish_condemned(&store, vec![], 1, 60_000)
+                .await
+                .unwrap()
+                .epoch,
             1
         );
         faulty.clear();
@@ -505,19 +769,22 @@ mod tests {
             Fault::AppliedThen(412),
         );
         assert_eq!(
-            publish_condemned(&store, vec![], 2, 1).await.unwrap().epoch,
+            publish_condemned(&store, vec![], 2, 60_000)
+                .await
+                .unwrap()
+                .epoch,
             2
         );
         faulty.clear();
         faulty.script(OpKind::Put, "condemned", Calls::Nth(1), Fault::Status(412));
         assert!(matches!(
-            publish_condemned(&store, vec![], 3, 1).await,
+            publish_condemned(&store, vec![], 3, 60_000).await,
             Err(StoreError::CasConflict)
         ));
         faulty.clear();
         faulty.script(OpKind::Put, "condemned", Calls::Nth(1), Fault::Status(500));
         assert!(matches!(
-            publish_condemned(&store, vec![], 4, 1).await,
+            publish_condemned(&store, vec![], 4, 60_000).await,
             Err(StoreError::ObjectStore(_))
         ));
         assert_eq!(read_condemned(&store).await.unwrap().unwrap().epoch, 2);
@@ -526,11 +793,14 @@ mod tests {
     #[tokio::test]
     async fn condemned_pointer_advances_and_is_queryable() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        create_pointer(&store, 60_000).await.unwrap();
         let hash = ChunkHash::of(b"race");
-        let first = publish_condemned(&store, vec![hash.to_hex()], 10, 1)
+        let first = publish_condemned(&store, vec![hash.to_hex()], 10, 60_000)
             .await
             .unwrap();
-        let second = publish_condemned(&store, Vec::new(), 20, 1).await.unwrap();
+        let second = publish_condemned(&store, Vec::new(), 20, 60_000)
+            .await
+            .unwrap();
         assert_eq!(first.epoch, 1);
         assert_eq!(second.epoch, 2);
         let view = CondemnedView::default();
@@ -544,5 +814,153 @@ mod tests {
             view.verdict(&store, &hash, before).await.unwrap(),
             DedupVerdict::Sound
         );
+    }
+}
+
+#[cfg(test)]
+mod grace_tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    async fn bucket() -> Arc<dyn ObjectStore> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        create_pointer(&store, 10).await.unwrap();
+        store
+    }
+
+    async fn published(store: &Arc<dyn ObjectStore>) -> CondemnedList {
+        read_condemned(store).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_published_grace_never_decreases() {
+        let store = bucket().await;
+        for (own, expected) in [(10, 10), (60, 60), (10, 60)] {
+            let list = publish_condemned(&store, vec![], 1, own).await.unwrap();
+            assert_eq!(list.grace_ms, Some(expected), "a round of {own}");
+            assert_eq!(published(&store).await.grace_ms, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_view_learns_the_grace_the_filesystem_was_created_with() {
+        let store = bucket().await;
+        let view = CondemnedView::default();
+        assert_eq!(view.grace_ms(), None);
+        assert_eq!(view.learn_grace(&store).await.unwrap(), Some(10));
+        assert_eq!(published(&store).await.epoch, 0);
+    }
+
+    /// A round that observed the smaller value may have run before the
+    /// larger one was published.
+    #[tokio::test]
+    async fn a_view_keeps_the_smallest_grace_it_has_read() {
+        let store = bucket().await;
+        let view = CondemnedView::default();
+        for (own, expected) in [(10, 10), (60, 10)] {
+            publish_condemned(&store, vec![], 1, own).await.unwrap();
+            view.listed(&store).await.unwrap();
+            assert_eq!(view.grace_ms(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pointer_without_a_grace_condemns_every_hit() {
+        let store = bucket().await;
+        let hash = ChunkHash::of(b"x");
+        for grace in ["", r#","grace_ms":0"#] {
+            let body = format!(r#"{{"epoch":3,"hashes":[],"published_ms":1{grace}}}"#);
+            store
+                .put(&layout::gc_condemned(), body.into())
+                .await
+                .unwrap();
+            let view = CondemnedView::default();
+            view.listed(&store).await.unwrap();
+            assert_eq!(view.grace_ms(), None);
+            let verdict = view.verdict(&store, &hash, view.snapshot()).await.unwrap();
+            assert_eq!(verdict, DedupVerdict::Condemned);
+        }
+        // The next round publishes its own.
+        publish_condemned(&store, vec![], 2, 60).await.unwrap();
+        let view = CondemnedView::default();
+        assert_eq!(view.learn_grace(&store).await.unwrap(), Some(60));
+        let verdict = view.verdict(&store, &hash, view.snapshot()).await.unwrap();
+        assert_eq!(verdict, DedupVerdict::Sound);
+    }
+
+    /// A lost pointer is not "no round has run": what the last round listed
+    /// is lost with it. The same for a process that never saw one.
+    #[tokio::test]
+    async fn a_missing_pointer_makes_no_hit_sound_and_starts_no_round() {
+        let store = bucket().await;
+        let hash = ChunkHash::of(b"x");
+        let seen = CondemnedView::default();
+        seen.learn_grace(&store).await.unwrap();
+        store.delete(&layout::gc_condemned()).await.unwrap();
+        for view in [seen, CondemnedView::default()] {
+            let verdict = view.verdict(&store, &hash, view.snapshot()).await;
+            assert!(matches!(verdict, Err(StoreError::Meta(_))), "{verdict:?}");
+            assert!(view.learn_grace(&store).await.is_err() || view.grace_ms().is_some());
+        }
+        assert!(publish_condemned(&store, vec![], 1, 60).await.is_err());
+        assert!(
+            read_condemned(&store).await.unwrap().is_none(),
+            "not made up"
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_a_pointer_leaves_an_existing_one() {
+        let store = bucket().await;
+        publish_condemned(&store, vec!["aa".into()], 1, 60)
+            .await
+            .unwrap();
+        create_pointer(&store, 10).await.unwrap();
+        assert_eq!(published(&store).await.hashes, ["aa"]);
+    }
+
+    /// A look proves what was so when it was asked, not when S3 answered.
+    #[tokio::test]
+    async fn a_look_is_stamped_before_its_request() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let slow = ThrottleConfig {
+            wait_get_per_call: std::time::Duration::from_millis(50),
+            ..Default::default()
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            slow,
+        ));
+        create_pointer(&store, 10_000).await.unwrap();
+        let view = CondemnedView::default();
+        view.listed(&store).await.unwrap();
+        let answered = constellation_platform::clock::protocol().honour();
+        assert!(answered.0 - view.look().unwrap().asked.0 >= 50);
+    }
+
+    /// Callers waiting together share a read, but only one that started
+    /// after they asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_pointer_read_starts_after_every_caller_asked() {
+        use crate::faulty::{FaultyStore, OpKind};
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let faulty = FaultyStore::new();
+        let bucket: Arc<dyn ObjectStore> = faulty.clone();
+        let store: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(
+            bucket,
+            ThrottleConfig {
+                wait_get_per_call: std::time::Duration::from_millis(50),
+                ..Default::default()
+            },
+        ));
+        create_pointer(&store, 10).await.unwrap();
+        let view = CondemnedView::default();
+        let gets = || faulty.calls(OpKind::Get, "condemned");
+        let before = gets();
+        let all = futures::future::join_all((0..50).map(|_| view.listed(&store))).await;
+        assert!(all.iter().all(Result::is_ok));
+        assert_eq!(gets() - before, 2, "the first one's, then one for the rest");
+        view.listed(&store).await.unwrap();
+        assert_eq!(gets() - before, 3, "a later caller reads again");
     }
 }

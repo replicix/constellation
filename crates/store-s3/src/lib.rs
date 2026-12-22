@@ -44,10 +44,10 @@ pub use designation::{Designation, DesignationMode, DesignationStore, Designatio
 pub use e2e::{unlock, ConstellationDomain, E2eKeys, SharedE2eKeys, TreeSealing};
 pub use error::StoreError;
 pub use gc::{
-    append_journal, publish_condemned, publish_condemned_blobs, publish_condemned_packs,
-    read_chunk_census, read_condemned, read_condemned_blobs, read_condemned_packs,
-    write_chunk_census, ChunkCensus, CondemnedList, CondemnedView, DedupVerdict, GcJournalEntry,
-    PointerId,
+    append_journal, create_pointer, publish_condemned, publish_condemned_blobs,
+    publish_condemned_packs, read_chunk_census, read_condemned, read_condemned_blobs,
+    read_condemned_packs, write_chunk_census, ChunkCensus, CondemnedList, CondemnedView,
+    DedupVerdict, GcJournalEntry, PointerId, PointerLook, PointerSeen,
 };
 pub use heartbeat::{HeartbeatStore, Promise, PromiseConfig, TakeoverCheck};
 pub use inbox::{

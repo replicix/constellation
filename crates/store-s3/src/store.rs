@@ -271,6 +271,12 @@ impl ChunkStore {
         self
     }
 
+    /// Whether GC may delete chunks in this deployment. Without deletes
+    /// nothing on the condemned pointer matters to a chunk.
+    pub fn chunks_are_deleted(&self) -> bool {
+        self.resurrects
+    }
+
     async fn encode_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
         self.encode_gate
             .clone()
@@ -354,7 +360,18 @@ impl ChunkStore {
 
     /// Create a new filesystem at the prefix. Fails with `AlreadyExists`
     /// if a `meta.json` is already present (conditional create).
+    ///
+    /// The condemned pointer comes first, so that no file system is ever
+    /// seen without one: a missing pointer is a lost one
+    /// ([`crate::gc::create_pointer`]). Not over an existing file system,
+    /// where it would hide just that.
     pub async fn create_fs(&self, meta: &FsMeta) -> Result<(), StoreError> {
+        match self.store.head(&layout::meta_json()).await {
+            Ok(_) => return Err(StoreError::AlreadyExists),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        crate::gc::create_pointer(&self.store, replicix_objcas::lease::lease_ttl_ms()).await?;
         let body = serde_json::to_vec_pretty(meta)?;
         // Plan 30 §M4 item 1: a 409 retries; our own create that landed
         // behind a 412 is ours (the body carries a fresh uuid).
@@ -778,6 +795,87 @@ impl ChunkStore {
         }
     }
 
+    /// The grace every bucket GC round observes, as this store last learned
+    /// it; no request. `None`: unknown (`CondemnedView::grace_ms`).
+    pub fn gc_grace_ms(&self) -> Option<u64> {
+        self.condemned.grace_ms()
+    }
+
+    /// Whether `gc/condemned.json` was missing when it was last read.
+    pub fn pointer_is_lost(&self) -> bool {
+        self.condemned.is_lost()
+    }
+
+    /// Nothing asked before this proves anything (`CondemnedView::proofs_since`).
+    pub fn proofs_since(&self) -> constellation_types::clock::HonourMs {
+        self.condemned.proofs_since()
+    }
+
+    /// An older version's GC round ran since this store was opened.
+    pub fn saw_an_older_round(&self) -> bool {
+        self.proofs_since() != constellation_types::clock::HonourMs(i64::MIN)
+    }
+
+    /// Make the last pointer read `by_ms` older, as if that much time had passed.
+    #[doc(hidden)]
+    pub fn age_pointer_look(&self, by_ms: i64) {
+        self.condemned.age(by_ms);
+    }
+
+    /// Learn the grace: one pointer read unless it is known.
+    pub async fn learn_gc_grace(&self) -> Result<Option<u64>, StoreError> {
+        self.condemned.learn_grace(&self.store).await
+    }
+
+    /// The condemned pointer as this store last read it; no request. Taken
+    /// before a chunk request, it is what a report of that chunk names.
+    pub fn pointer_look(&self) -> Option<crate::gc::PointerLook> {
+        self.condemned.look()
+    }
+
+    pub fn pointer_seen(&self) -> Option<crate::gc::PointerSeen> {
+        self.pointer_look().map(|look| look.seen)
+    }
+
+    /// Read the condemned pointer unless the last read is `enough`.
+    pub async fn look_unless(
+        &self,
+        enough: impl Fn(&crate::gc::PointerLook) -> bool,
+    ) -> Result<(), StoreError> {
+        self.condemned.look_unless(&self.store, enough).await
+    }
+
+    /// Which condemned pointer is current and the chunks (hex) it lists, from a read that starts
+    /// after this call.
+    pub async fn condemned_now(
+        &self,
+    ) -> Result<(crate::gc::PointerId, Arc<std::collections::HashSet<String>>), StoreError> {
+        self.condemned.listed(&self.store).await
+    }
+
+    /// Whether S3 holds `hash` and GC will leave it there, saving it if it
+    /// is there but condemned: [`Self::chunk_durable`], else the object is
+    /// read and PUT again. `false`: S3 has no such chunk. For a caller that
+    /// has no copy of its own.
+    pub async fn chunk_durable_or_saved(
+        &self,
+        hash: &ChunkHash,
+        setting: CompressionSetting,
+    ) -> Result<bool, StoreError> {
+        if self.chunk_durable(hash).await? {
+            return Ok(true);
+        }
+        let data = match self.get_chunk(hash).await {
+            Ok(data) => data,
+            Err(StoreError::ObjectStore(object_store::Error::NotFound { .. })) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        self.put_chunk_mode(hash, &data, setting, ChunkPutMode::Overwrite)
+            .await?;
+        tracing::info!(%hash, "a condemned chunk that is still needed was uploaded again from S3");
+        Ok(true)
+    }
+
     /// Fetch and verify a chunk by content address.
     pub async fn get_chunk(&self, hash: &ChunkHash) -> Result<Vec<u8>, StoreError> {
         Ok(self.get_chunk_timed(hash).await?.0)
@@ -965,9 +1063,13 @@ impl ChunkStore {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    const GRACE_MS: u64 = 60_000;
+
     #[tokio::test]
     async fn condemned_dedup_hit_is_reuploaded() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        crate::gc::create_pointer(&inner, GRACE_MS).await.unwrap();
         let store = ChunkStore::new(inner.clone());
         let data = b"condemned-race";
         let hash = store.hash(data);
@@ -975,7 +1077,7 @@ mod tests {
             .put_chunk_mode(&hash, data, CompressionSetting::RAW, ChunkPutMode::Create)
             .await
             .unwrap();
-        crate::gc::publish_condemned(&inner, vec![hash.to_hex()], 1, 1)
+        crate::gc::publish_condemned(&inner, vec![hash.to_hex()], 1, GRACE_MS)
             .await
             .unwrap();
         inner.delete(&layout::chunk_key(&hash)).await.unwrap();
@@ -1011,7 +1113,10 @@ mod tests {
         let s = ChunkStore::new(faulty.clone());
         // Published behind the counters' back (the GC round's own GET).
         let uncounted: Arc<dyn ObjectStore> = faulty.inner();
-        crate::gc::publish_condemned(&uncounted, vec![], 1, 1)
+        crate::gc::create_pointer(&uncounted, GRACE_MS)
+            .await
+            .unwrap();
+        crate::gc::publish_condemned(&uncounted, vec![], 1, GRACE_MS)
             .await
             .unwrap();
         let a = b"unique-a";
@@ -1042,7 +1147,10 @@ mod tests {
         let faulty = crate::faulty::FaultyStore::new();
         let s = ChunkStore::new(faulty.clone()).resurrecting();
         let uncounted: Arc<dyn ObjectStore> = faulty.inner();
-        crate::gc::publish_condemned(&uncounted, vec![], 1, 1)
+        crate::gc::create_pointer(&uncounted, GRACE_MS)
+            .await
+            .unwrap();
+        crate::gc::publish_condemned(&uncounted, vec![], 1, GRACE_MS)
             .await
             .unwrap();
         let a = b"shared-content";
@@ -1074,22 +1182,75 @@ mod tests {
         assert_eq!(counts(&faulty), [3, 3, 0, 4]);
     }
 
-    /// No round ever published a pointer: every hit is sound at once.
+    /// Production (ADR-95): no chunk is ever deleted, so an existing one is
+    /// relied on whatever the pointer lists, without a read of it, and is not
+    /// written over.
     #[tokio::test]
-    async fn a_hit_with_no_pointer_published_is_sound() {
+    async fn without_deletes_a_hit_asks_nothing_of_the_pointer() {
         let faulty = crate::faulty::FaultyStore::new();
-        let s = ChunkStore::new(faulty.clone()).resurrecting();
-        let a = b"never-condemned";
+        let s = ChunkStore::new(faulty.clone());
+        let a = b"kept for ever";
+        let h = s.hash(a);
+        let put = |mode| s.put_chunk_mode(&h, a, CompressionSetting::RAW, mode);
+        assert!(!put(ChunkPutMode::Create).await.unwrap().existed);
+        let inner: Arc<dyn ObjectStore> = faulty.inner();
+        let written = inner.head(&layout::chunk_key(&h)).await.unwrap().e_tag;
+        crate::gc::create_pointer(&inner, GRACE_MS).await.unwrap();
+        crate::gc::publish_condemned(&inner, vec![h.to_hex()], 1, GRACE_MS)
+            .await
+            .unwrap();
+        for mode in [
+            ChunkPutMode::Create,
+            ChunkPutMode::Probe,
+            ChunkPutMode::Overwrite,
+        ] {
+            assert!(put(mode).await.unwrap().existed, "{mode:?}");
+        }
+        assert!(s.chunk_durable(&h).await.unwrap());
+        assert_eq!(faulty.calls(crate::faulty::OpKind::Get, "condemned"), 0);
+        let now = inner.head(&layout::chunk_key(&h)).await.unwrap().e_tag;
+        assert_eq!(now, written);
+        inner.delete(&layout::gc_condemned()).await.unwrap();
+        assert!(put(ChunkPutMode::Create).await.unwrap().existed);
+    }
+
+    /// The pointer is lost: an existing chunk is not relied on, and new
+    /// content goes up as ever.
+    #[tokio::test]
+    async fn a_hit_with_no_pointer_is_an_error() {
+        let s = store().resurrecting();
+        let a = b"maybe-condemned";
         let h = s.hash(a);
         s.put_chunk_mode(&h, a, CompressionSetting::RAW, ChunkPutMode::Create)
             .await
             .unwrap();
-        let r = s
-            .put_chunk_mode(&h, a, CompressionSetting::RAW, ChunkPutMode::Create)
-            .await
-            .unwrap();
-        assert!(r.existed);
-        assert_eq!(counts(&faulty), [2, 0, 0, 1]);
+        // Never seen, and then seen (with nothing listed) and lost.
+        for seen in [false, true] {
+            if seen {
+                crate::gc::create_pointer(s.inner(), GRACE_MS)
+                    .await
+                    .unwrap();
+                assert!(s.chunk_durable(&h).await.unwrap());
+                s.inner().delete(&layout::gc_condemned()).await.unwrap();
+            }
+            for mode in [ChunkPutMode::Create, ChunkPutMode::Probe] {
+                let hit = s.put_chunk_mode(&h, a, CompressionSetting::RAW, mode).await;
+                assert!(matches!(hit, Err(StoreError::Meta(_))), "{mode:?}: {hit:?}");
+            }
+            assert!(s.chunk_durable(&h).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_filesystem_has_a_pointer_and_a_failed_create_makes_none() {
+        let s = store();
+        let meta = FsMeta::new(DEFAULT_CHUNK_SIZE, "raw");
+        s.create_fs(&meta).await.unwrap();
+        let read = || crate::gc::read_condemned(s.inner());
+        assert_eq!(read().await.unwrap().unwrap().epoch, 0);
+        s.inner().delete(&layout::gc_condemned()).await.unwrap();
+        assert!(s.create_fs(&meta).await.is_err());
+        assert!(read().await.unwrap().is_none(), "the loss stays visible");
     }
 
     /// A hit on a condemned chunk is re-uploaded, whatever the ladder
@@ -1097,13 +1258,14 @@ mod tests {
     #[tokio::test]
     async fn a_condemned_hit_is_reuploaded_on_every_rung() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        crate::gc::create_pointer(&inner, GRACE_MS).await.unwrap();
         let s = ChunkStore::new(inner.clone()).resurrecting();
         let a = b"condemned-content";
         let h = s.hash(a);
         s.put_chunk_mode(&h, a, CompressionSetting::RAW, ChunkPutMode::Create)
             .await
             .unwrap();
-        crate::gc::publish_condemned(&inner, vec![h.to_hex()], 1, 1)
+        crate::gc::publish_condemned(&inner, vec![h.to_hex()], 1, GRACE_MS)
             .await
             .unwrap();
         // Observed, so a later identity match would otherwise count.
@@ -1176,7 +1338,7 @@ mod tests {
                     // without it — all between the hit and this read.
                     self.inner.delete(&self.chunk).await?;
                     let store: Arc<dyn ObjectStore> = self.inner.clone();
-                    crate::gc::publish_condemned(&store, vec![], 3, 1)
+                    crate::gc::publish_condemned(&store, vec![], 3, GRACE_MS)
                         .await
                         .expect("round 3 publishes");
                 }
@@ -1224,13 +1386,16 @@ mod tests {
                 .await
                 .unwrap();
             let dyn_inner: Arc<dyn ObjectStore> = inner.clone();
+            crate::gc::create_pointer(&dyn_inner, GRACE_MS)
+                .await
+                .unwrap();
             // Round 1 (an unrelated list), observed by this store.
-            crate::gc::publish_condemned(&dyn_inner, vec![], 1, 1)
+            crate::gc::publish_condemned(&dyn_inner, vec![], 1, GRACE_MS)
                 .await
                 .unwrap();
             assert!(s.chunk_durable(&hash).await.unwrap());
             // Round 2 condemns it (unobserved), then the race arms.
-            crate::gc::publish_condemned(&dyn_inner, vec![hash.to_hex()], 2, 1)
+            crate::gc::publish_condemned(&dyn_inner, vec![hash.to_hex()], 2, GRACE_MS)
                 .await
                 .unwrap();
             race.fired.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1544,6 +1709,9 @@ mod tests {
     #[tokio::test]
     async fn chunk_roundtrip_and_dedup() {
         let s = store();
+        crate::gc::create_pointer(s.inner(), GRACE_MS)
+            .await
+            .unwrap();
         let data = vec![9u8; 10_000];
         let hash = ChunkHash::of(&data);
         assert!(!s.has_chunk(&hash).await.unwrap());
@@ -1595,6 +1763,7 @@ mod tests {
     #[tokio::test]
     async fn e2e_chunk_streams_ciphertext_via_spill() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        crate::gc::create_pointer(&inner, GRACE_MS).await.unwrap();
         let keys = Arc::new(crate::e2e::E2eKeys::generate());
         let s = ChunkStore::new_e2e(inner, keys.clone());
         let data = vec![7u8; 100_000];
