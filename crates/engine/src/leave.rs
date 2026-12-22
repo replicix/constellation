@@ -1478,6 +1478,20 @@ mod tests {
             }
         );
 
+        // The entry behind a refusal: the refused operation changed nothing.
+        let meta = open_meta();
+        let at = constellation_meta::Position {
+            seq: 5,
+            ..Default::default()
+        };
+        meta.install_hint_from(Some(rid(3)), &records, at, 1, 0)
+            .unwrap();
+        assert_eq!(
+            meta.forwarded_awaiting_log().unwrap(),
+            [(rid(3), FwdKind::Hint)]
+        );
+        assert!(owed_now(&meta).is_empty());
+
         // One to run again counts once, as that.
         let meta = open_meta();
         meta.queue_replay(rid(2), &op, &Default::default()).unwrap();

@@ -3202,6 +3202,10 @@ fn mutations_wait_for_a_leave_and_run_only_if_it_failed() {
             let wanted = if left { Err(Code::Io) } else { Ok(()) };
             assert_eq!(results, [wanted; 3], "left: {left}");
         });
+        // (Asked first: a write that got past the gate would wait for the
+        // core, which nobody runs from here on.)
+        let open = h.lease.leave_gate.enter(Duration::ZERO).is_some();
+        assert_eq!(open, !left, "the gate after the leave");
         let (op, rid) = delegate_create(ROOT_INO, 2);
         let later = fs_result(fs.mutate_op_rebasable_with_rid(h, ROOT_INO, &op, rid));
         assert_eq!(later.is_ok(), !left);

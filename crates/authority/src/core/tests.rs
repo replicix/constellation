@@ -94931,6 +94931,14 @@ mod step5_sticky_release {
         refused(gone(&mut h), "cannot tell");
         h.advance(1);
         gone(&mut h).expect("silent for the window");
+        // A registry read that could not be completed may have missed a peer.
+        let at = h.clk().wait;
+        h.step(roster_unread_ev(at));
+        refused(gone(&mut h), "cannot tell");
+        h.advance(1);
+        let at = h.clk().wait;
+        h.step(roster_ev(vec![1, 3], at));
+        gone(&mut h).expect("the registry has been read");
         h.core.cfg.p2p = false;
         refused(gone(&mut h), "cannot tell");
     }
@@ -95045,6 +95053,15 @@ mod step5_sticky_release {
         assert!(!h.core.dl.leave_self, "still leaving");
         replay_through(&mut h, &mut r);
         assert!(h.meta.pending_replays().unwrap().is_empty());
+        // A queue that can't be read is not an empty one.
+        let fail_reads = constellation_meta::fail_reads_on_this_thread_for_tests;
+        fail_reads("replay queue", 0, u32::MAX);
+        let result = holder_leave_after_release(&mut h, None);
+        fail_reads("replay queue", 0, 0);
+        let Some(Err(why)) = result else {
+            panic!("left with a replay queue nobody could read: {result:?}");
+        };
+        assert!(why.contains("could not be read"), "{why}");
         let result = holder_leave_after_release(&mut h, None);
         assert!(matches!(result, Some(Ok(_))), "{result:?}");
     }
