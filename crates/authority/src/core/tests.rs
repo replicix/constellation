@@ -45222,6 +45222,44 @@ mod locks {
         }
     }
 
+    /// The same for a grant that goes to the root with the row that unlinked
+    /// its file, in a batch sent again after the first was lost.
+    #[test]
+    fn a_grant_leaving_with_a_batch_past_the_window_is_not_settled() {
+        for (at, settled) in [(3_999, true), (4_000, false)] {
+            let (mut d, dir, f, req) = carry_delegate(20_000);
+            handoff_to(&mut d, req, Vec::new(), Vec::new());
+            let out = request(&mut d, 2, 7, f, X, false);
+            let (g2, _) = granted(&lock_replies(&out)[0].2);
+            let rid = d.rid(1);
+            d.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op: MutateOp::Unlink {
+                    parent: dir,
+                    name: "turn.lock".into(),
+                },
+                tag: Default::default(),
+            });
+            delegation_left(&mut d, 4_000);
+            d.advance(at);
+            let sent = d.core.dl.mine.get_mut(&7).expect("live").inflight.take();
+            assert!(sent.is_some(), "at {at}: the unlink went out in no batch");
+            let out = poke(&mut d);
+            let leaving = sends(&out)
+                .into_iter()
+                .find_map(|(_, m)| match m {
+                    PeerMsg::DelegateStream { leaving, .. } => Some(leaving.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("at {at}: not sent again: {out:?}"));
+            let [g] = leaving.as_slice() else {
+                panic!("at {at}: {leaving:?}")
+            };
+            assert_eq!((g.id, g.settled), (g2, settled), "at {at}");
+        }
+    }
+
     /// Core test 7: an expired record the sender had not dropped yet moves
     /// as 0 left: installed `now + margin`, and its expiry there is an
     /// outwait like any other (the waiter behind it served).
