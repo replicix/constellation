@@ -706,6 +706,41 @@ mod tests {
         assert_eq!(left.unwrap(), 0);
     }
 
+    /// The operator gives up the group (or the archive) that a holder's rows
+    /// waited for: what it ran from an inbox and did not ship leaves with no
+    /// outcome here, and its position does not count. The row's op goes to the
+    /// replay queue. That of a `Final` row, whose client was answered from
+    /// this disk, is there since the strand.
+    #[test]
+    fn an_abandoned_position_does_not_count() {
+        use crate::store::local::RowCommit;
+        for (class, member) in [
+            (RowCommit::ROOT_GROUP, true),
+            (RowCommit::ARCHIVE, true),
+            (RowCommit::Final, false),
+        ] {
+            let m = Meta::open_in_memory().unwrap();
+            m.set_holder_epoch(3);
+            {
+                let _class = journal::PendingClass::set(class);
+                run(&m, 1, 0);
+            }
+            m.strand_below_epoch(4).unwrap();
+            assert_eq!(m.member_copy_carries(rid(1)).unwrap(), member, "{class:?}");
+            let marker = [LogRecord::GroupAbandoned {
+                epoch: 3,
+                gen: 0,
+                through_known: 0,
+            }];
+            m.apply_segment(1, 4, &marker, &Default::default()).unwrap();
+            assert!(!m.member_copy_carries(rid(1)).unwrap(), "{class:?}");
+            let replays: Vec<Rid> = m.pending_replays().unwrap().iter().map(|q| q.rid).collect();
+            assert_eq!(replays, [rid(1)], "{class:?}");
+            assert_eq!(m.completed_outcome(rid(1)).unwrap(), None, "{class:?}");
+            assert_eq!(m.inbox_ack(3, 7).unwrap(), None, "{class:?}");
+        }
+    }
+
     /// The other ways a position reaches the log's word: a holder that drains
     /// its journal (`ack_journal`), and a segment applied under this node's own
     /// unshipped rows.

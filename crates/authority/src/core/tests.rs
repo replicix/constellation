@@ -49029,6 +49029,70 @@ fn a_barrier_on_a_busy_holder_answers_once_its_own_position_ships() {
     );
 }
 
+/// An `fsync` with S3 durability is a barrier on this node's journal. An inbox
+/// op that waits only because an earlier one of its requester waits for a
+/// chunk is a row there like any other: the barrier never answers success
+/// before it shipped, and does once the chunk is up.
+#[test]
+fn a_barrier_waits_for_an_inbox_op_behind_a_held_one() {
+    let mut h = Harness::new(1);
+    h.core.cfg.inbox = true;
+    h.hold(1, None);
+    submit_create(&mut h, 1, "f");
+    let ino = h.meta.child_ino(ROOT_INO, "f").unwrap().unwrap();
+    let away = replicix_chunkfmt::ChunkHash::of(b"only node 2 has it");
+    h.meta.enroll_remote_chunks(ino, &[away], 2).unwrap();
+    let manifest = constellation_fs_core::Manifest {
+        layout: replicix_chunkfmt::ChunkLayout::new(4096),
+        file_len: 7,
+        chunks: constellation_fs_core::ChunkInfo::Inline([(0u64, away)].into()),
+    }
+    .encode();
+    let write = MutateOp::SetManifest {
+        ino,
+        base_manifest: None,
+        manifest,
+        size: 7,
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    let now = h.clk();
+    for (n, op) in [(0, write), (1, h.create("x"))] {
+        let batch = inbox_batch(2, n, n + 1, &op);
+        let mut out = Vec::new();
+        h.core
+            .execute_inbox_batch(now, &batch, now.wait, true, &h.meta, &mut out)
+            .ok()
+            .unwrap();
+    }
+    let x = Replica::journal_tip(&h.meta);
+    for uploaded in [false, true] {
+        if uploaded {
+            h.meta.cancel_pending_upload(&away, ino).unwrap();
+        }
+        let barrier = OpId((1 << 50) + uploaded as u64);
+        let first = h.step(Event::Control {
+            op: barrier,
+            req: Control::Barrier {
+                ino: None,
+                forwarded: true,
+            },
+        });
+        let (done, _) = drive_until_answered(&mut h, first, barrier, 4_000, |_| {});
+        assert_eq!(
+            done.clone().is_some_and(|d| d.is_ok()),
+            uploaded,
+            "{done:?}"
+        );
+        assert_eq!(h.meta.journal_unshipped_through(x).unwrap(), !uploaded);
+        if !uploaded {
+            assert!(done.is_some_and(|d| d.is_err()), "it answers all the same");
+            let held = h.meta.held_summary();
+            assert_eq!(held.behind_inbox, [(2, 1)].into(), "{held:?}");
+        }
+    }
+}
+
 /// The other side of the position rule: rows that cannot ship (a
 /// manifest held back on a chunk only an absent node has) fail the
 /// barrier after a bounded number of rounds, with a message that says
@@ -114061,7 +114125,15 @@ mod readopt_after_deposition {
     /// parent: it skipped them by their positions.
     #[test]
     fn a_batch_whose_outcomes_were_stranded_runs_again_at_the_same_holder() {
-        for shipped in 0..=3usize {
+        for (shipped, floor) in [
+            (0usize, "none"),
+            (1, "none"),
+            (2, "none"),
+            (3, "none"),
+            (1, "of a forward"),
+            (1, "journaled"),
+            (1, "of the log"),
+        ] {
             let names = ["b0", "b1", "b2"];
             let batch = stranded_batch(&names);
             BUCKET.with(|b| *b.borrow_mut() = vec![batch.clone()]);
@@ -114134,6 +114206,42 @@ mod readopt_after_deposition {
             lease.released = true;
             h.seen_expired(&lease);
 
+            // The requester's floor is past the ops, however it came here:
+            // its clients have their answers. The ops come from its journal,
+            // so that they are answered says nothing of their being in the log.
+            let past = constellation_meta::FloorPins {
+                floor: 1_000,
+                pins: Vec::new(),
+            };
+            let of = batch.ops[0].rid;
+            match floor {
+                "of a forward" => {
+                    h.meta
+                        .note_requester_floor(of.node, of.incarnation, past.clone())
+                }
+                "journaled" => h
+                    .meta
+                    .journal_requester_floor(of.node, of.incarnation, &past)
+                    .unwrap(),
+                "of the log" => {
+                    let row = [LogRecord::RequesterFloor {
+                        node: of.node,
+                        incarnation: of.incarnation,
+                        floor: past.floor,
+                        pins: past.pins.clone(),
+                    }];
+                    let at = h.meta.applied_seq().unwrap() + 1;
+                    Replica::apply_segment(&h.meta, at, 2, 6, &[], &[], &row).unwrap();
+                }
+                _ => {}
+            }
+            let dead = Rid {
+                node: of.node,
+                incarnation: of.incarnation,
+                seq: of.seq,
+            };
+            assert_eq!(h.meta.rid_is_dead(dead).unwrap(), floor != "none", "setup");
+
             // Epoch 3: the takeover gate drains the batch.
             let mut rows = Vec::new();
             for id in 700..712 {
@@ -114149,7 +114257,11 @@ mod readopt_after_deposition {
             }
             assert_eq!(h.core.lease.epoch(), Some(3), "setup");
             assert_eq!(h.core.stats.inbox_drained_batches, 1, "setup: drained");
-            assert_eq!(applied(&h), [true; 3], "{shipped} shipped: an op is lost");
+            assert_eq!(
+                applied(&h),
+                [true; 3],
+                "{shipped} shipped, floor {floor}: an op is lost"
+            );
             let again: Vec<u64> = Replica::journal_txs_from(&h.meta, 0, usize::MAX)
                 .iter()
                 .flat_map(|t| &t.records)
@@ -114162,7 +114274,10 @@ mod readopt_after_deposition {
                 .into_iter()
                 .collect();
             let rest: Vec<u64> = (shipped as u64 + 1..=3).collect();
-            assert_eq!(again, rest, "{shipped} shipped: what ran again");
+            assert_eq!(
+                again, rest,
+                "{shipped} shipped, floor {floor}: what ran again"
+            );
         }
     }
 

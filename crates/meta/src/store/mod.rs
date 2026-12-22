@@ -2528,8 +2528,9 @@ impl Meta {
         self.holder_epoch.load(Ordering::SeqCst)
     }
 
-    /// Set (or, with 0, clear) the holder epoch directly. The daemon goes
-    /// through [`Self::holder_epoch_cell`]; tests use this.
+    /// Set (or, with 0, clear) the holder epoch: every change of tenure comes
+    /// through here. What this process journaled of the inbox positions
+    /// (`journaled_acks`) is the old tenure's, whose rows can be stranded.
     pub fn set_holder_epoch(&self, epoch: u64) {
         self.journaled_acks().clear();
         self.holder_epoch.store(epoch, Ordering::SeqCst);
