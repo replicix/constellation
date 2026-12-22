@@ -478,11 +478,26 @@ pub struct LeaveGate {
     shut: AtomicBool,
     left: Mutex<bool>,
     moved: Condvar,
+    /// Whether the node was retired is not known: S3 did not answer.
+    unknown: AtomicBool,
 }
 
 impl LeaveGate {
-    /// Pass the gate, or wait at it. `None`: the node has left.
-    pub fn enter(&self) -> Option<Entered<'_>> {
+    /// What `status` says about a leave that is under way.
+    pub fn state(&self) -> Option<&'static str> {
+        if !self.is_shut() {
+            None
+        } else if self.unknown.load(Ordering::SeqCst) {
+            Some("leave: outcome unknown, waiting for S3")
+        } else {
+            Some("leave: under way")
+        }
+    }
+
+    /// Pass the gate, or wait at it. `None`: the node has left, or nobody
+    /// knew whether it has once this waited for `patience`.
+    pub fn enter(&self, patience: Duration) -> Option<Entered<'_>> {
+        let since = std::time::Instant::now();
         loop {
             // Counted before `shut` is read, as `shut` is set before the
             // count is read: one of the two sees the other.
@@ -494,12 +509,17 @@ impl LeaveGate {
             drop(entered);
             constellation_vfs::watch::stage("leave gate");
             let mut left = self.lock();
-            // (The leave that shut it is bounded and opens it when it ends,
-            // however it ends: `Shut`'s drop.)
+            // (A leave is bounded and wakes this when it ends, however it
+            // ends (`Shut`'s drop), and when its outcome is unknown.)
             while self.shut.load(Ordering::SeqCst) && !*left {
-                left = self
+                let rest = patience.saturating_sub(since.elapsed());
+                if self.unknown.load(Ordering::SeqCst) && rest.is_zero() {
+                    return None;
+                }
+                let nap = rest.max(Duration::from_millis(100));
+                (left, _) = self
                     .moved
-                    .wait(left)
+                    .wait_timeout(left, nap)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             if *left {
@@ -533,29 +553,43 @@ impl Drop for Entered<'_> {
     }
 }
 
-/// The gate shut by a leave. Dropped, it opens again, unless the store says
-/// that the node has left (or cannot say).
+/// The gate shut by a leave. Dropped, it opens again only if the store says
+/// that the node has not left and that no retirement of it is unsettled.
 pub struct Shut {
     view: Arc<crate::lease::LeaseView>,
     meta: Arc<Meta>,
 }
 
 impl Shut {
-    pub fn new(view: Arc<crate::lease::LeaseView>, meta: Arc<Meta>) -> Self {
+    /// `None`: another leave has it shut.
+    pub fn new(view: Arc<crate::lease::LeaseView>, meta: Arc<Meta>) -> Option<Self> {
         let left = view.leave_gate.lock();
-        view.leave_gate.shut.store(true, Ordering::SeqCst);
+        let was_shut = view.leave_gate.shut.swap(true, Ordering::SeqCst);
         drop(left);
-        Self { view, meta }
+        // (Lazily: one that is made and dropped would open the other's gate.)
+        (!was_shut).then(|| Self { view, meta })
+    }
+
+    /// The retirement's outcome is unknown: whoever has waited long enough
+    /// is refused now.
+    pub fn outcome_unknown(&self) {
+        let gate = &self.view.leave_gate;
+        let left = gate.lock();
+        gate.unknown.store(true, Ordering::SeqCst);
+        drop(left);
+        gate.moved.notify_all();
     }
 }
 
 impl Drop for Shut {
     fn drop(&mut self) {
         let gate = &self.view.leave_gate;
-        let has_left = !matches!(self.meta.kv_get("left").as_ref().map(Option::as_deref), Ok(v) if v != Some("1"));
+        let member = matches!(self.meta.kv_get("left"), Ok(v) if v.as_deref() != Some("1"))
+            && matches!(self.meta.kv_get(UNSETTLED), Ok(None));
         let mut left = gate.lock();
-        *left = has_left;
-        if !has_left {
+        *left = !member;
+        if member {
+            gate.unknown.store(false, Ordering::SeqCst);
             gate.shut.store(false, Ordering::SeqCst);
         }
         drop(left);
@@ -619,8 +653,20 @@ where
         Ok(Err(e)) => return Err(format!("is S3 reachable? {e}")),
         Err(_) => return Err("the flush was dropped; run the leave again".into()),
     }
-    let _ = shut.set(Shut::new(view.clone(), meta.clone()));
+    let Some(gate) = Shut::new(view.clone(), meta.clone()) else {
+        return Err("another leave of this node is under way".into());
+    };
+    let _ = shut.set(gate);
     settle(bound, drain, || Owed::read(&meta, &view)).await
+}
+
+/// Set, on stable storage, before a self-leave's retirement is sent, and
+/// cleared once its outcome is known: while it is set the node may be retired
+/// already, and answers nothing.
+const UNSETTLED: &str = "leave_unsettled";
+
+fn persisting(e: constellation_meta::MetaError) -> LeaveError {
+    LeaveError::Other(format!("persisting the leave: {e}"))
 }
 
 /// Self-leave, second half (after the core flushed and released):
@@ -630,33 +676,75 @@ pub async fn finish_leave(
     meta: &Meta,
     node_id: u64,
 ) -> Result<(), LeaveError> {
-    constellation_store_s3::leave_node(store, node_id)
-        .await
-        .map_err(|e| LeaveError::Other(format!("retiring node {node_id}: {e}")))?;
-    meta.kv_set("left", "1")
-        .map_err(|e| LeaveError::Other(format!("persisting left flag: {e}")))?;
-    Ok(())
+    constellation_store_s3::leave_node_noting(store, node_id, &|| {
+        meta.kv_set_durable(UNSETTLED, "1").map_err(|e| {
+            constellation_store_s3::StoreError::Registry(format!("noting the retirement: {e}"))
+        })
+    })
+    .await
+    .map_err(|e| LeaveError::Other(format!("retiring node {node_id}: {e}")))?;
+    mark_left(meta)
 }
 
-/// Whether a self-leave's retirement landed although `finish_leave` did not
-/// report it (a timeout after the registry's PUT, an answer lost): the
-/// registry names the node retired. Then the leave is done, and the same
-/// flag `finish_leave` persists is persisted here; otherwise nothing
-/// changed and the leave failed.
-pub async fn complete_if_retired(
+fn mark_left(meta: &Meta) -> Result<(), LeaveError> {
+    meta.kv_set_durable("left", "1").map_err(persisting)?;
+    meta.kv_del(UNSETTLED).map_err(persisting)
+}
+
+/// Whether a self-leave whose [`finish_leave`] failed, timed out or was cut
+/// off by a crash has retired the node after all. `false` is final: no write
+/// of that leave can land any more. An error settles nothing.
+pub async fn settle_leave(
     store: Arc<dyn ObjectStore>,
     meta: &Meta,
     node_id: u64,
 ) -> Result<bool, LeaveError> {
-    let record = constellation_store_s3::get_node(store, node_id)
+    if meta.kv_get(UNSETTLED).map_err(persisting)?.is_none() {
+        // (No retirement was sent, or it is settled.)
+        return Ok(meta.kv_get("left").map_err(persisting)?.as_deref() == Some("1"));
+    }
+    let retired = constellation_store_s3::settle_retirement(store, node_id)
         .await
         .map_err(|e| LeaveError::Other(format!("reading node {node_id}'s record: {e}")))?;
-    if !record.is_some_and(|r| r.retired) {
-        return Ok(false);
+    if retired {
+        mark_left(meta)?;
+    } else {
+        meta.kv_del(UNSETTLED).map_err(persisting)?;
     }
-    meta.kv_set("left", "1")
-        .map_err(|e| LeaveError::Other(format!("persisting left flag: {e}")))?;
-    Ok(true)
+    Ok(retired)
+}
+
+/// The retirement was sent and nobody knows whether it landed: with the gate
+/// in `shut` still shut, say so, and find out. The caller opens (or keeps) the
+/// gate by dropping it afterwards.
+pub async fn settle_unknown<F, A>(shut: &std::sync::OnceLock<Shut>, bound: Duration, ask: A) -> bool
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = Result<bool, String>>,
+{
+    if let Some(gate) = shut.get() {
+        gate.outcome_unknown();
+    }
+    settle_until_known(bound, ask).await
+}
+
+/// [`settle_leave`] until it knows, however long S3 is away: `ask` once per
+/// round, each bounded, with a growing pause.
+pub async fn settle_until_known<F, A>(bound: Duration, mut ask: A) -> bool
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = Result<bool, String>>,
+{
+    let mut pause = Duration::from_secs(1);
+    loop {
+        match tokio::time::timeout(bound, ask()).await {
+            Ok(Ok(retired)) => return retired,
+            Ok(Err(e)) => tracing::warn!(error = %e, "a leave's outcome is still unknown"),
+            Err(_) => tracing::warn!("a leave's outcome is still unknown: S3 does not answer"),
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(bound);
+    }
 }
 
 /// Refuse self-leave while S3 does not answer (not forceable).
@@ -724,27 +812,92 @@ mod tests {
         assert_eq!(meta.kv_get("left").unwrap().as_deref(), Some("1"));
     }
 
-    /// A retirement that landed without being reported (the registry's PUT
-    /// went through, the answer or the caller's bound did not) completes the
-    /// leave: the node is retired in the registry and the left flag is
-    /// persisted. A node the registry still lists live is not.
+    /// The retirement's answer is lost. Whether it landed or not, the leave
+    /// has noted durably that it may have; nothing is settled while S3 does
+    /// not answer, and the gate, its leave gone, stays shut. A write that has
+    /// waited its time is refused. Once S3 answers the node has left, or is a
+    /// member again and writes.
     #[tokio::test]
-    async fn a_retirement_that_landed_unreported_completes_the_leave() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let a = claim_node_id(store.clone()).await.unwrap();
-        let b = claim_node_id(store.clone()).await.unwrap();
-        let meta = open_meta();
-        assert!(!complete_if_retired(store.clone(), &meta, b).await.unwrap());
-        assert_eq!(meta.kv_get("left").unwrap(), None);
-        // The PUT lands; `finish_leave` never reports it.
-        constellation_store_s3::leave_node(store.clone(), b)
-            .await
-            .unwrap();
-        assert_eq!(meta.kv_get("left").unwrap(), None, "not persisted yet");
-        assert!(complete_if_retired(store.clone(), &meta, b).await.unwrap());
-        assert_eq!(meta.kv_get("left").unwrap().as_deref(), Some("1"));
-        // (Another node's record is untouched.)
-        assert!(!get_node(store, a).await.unwrap().unwrap().retired);
+    async fn a_retirement_without_an_answer_keeps_the_node_silent_until_s3_tells() {
+        use crate::upload::pending_upload_tests::{FailingStore, PutFailure};
+        for landed in [true, false] {
+            let dark = FailingStore::new();
+            let store: Arc<dyn ObjectStore> = dark.clone();
+            let id = claim_node_id(store.clone()).await.unwrap();
+            let meta = open_meta();
+            let view = Arc::new(crate::lease::LeaseView::default());
+            let shut = Shut::new(view.clone(), meta.clone()).unwrap();
+            assert!(
+                Shut::new(view.clone(), meta.clone()).is_none(),
+                "a second leave"
+            );
+            assert_eq!(view.leave_gate.state(), Some("leave: under way"));
+
+            dark.set_fail_puts(true);
+            finish_leave(store.clone(), &meta, id).await.unwrap_err();
+            assert_eq!(meta.kv_get(UNSETTLED).unwrap().as_deref(), Some("1"));
+            assert_eq!(meta.kv_get("left").unwrap(), None);
+            dark.set_get_failure(PutFailure::Unreachable);
+            settle_leave(store.clone(), &meta, id).await.unwrap_err();
+
+            shut.outcome_unknown();
+            let state = Some("leave: outcome unknown, waiting for S3");
+            assert_eq!(view.leave_gate.state(), state);
+            assert!(view.leave_gate.enter(Duration::ZERO).is_none());
+            drop(shut);
+            assert_eq!(view.leave_gate.state(), state, "opened without knowing");
+            assert!(view.admit().is_none());
+
+            dark.set_get_failure(PutFailure::None);
+            dark.set_fail_puts(false);
+            if landed {
+                constellation_store_s3::leave_node(store.clone(), id)
+                    .await
+                    .unwrap();
+            }
+            let shut = Shut {
+                view: view.clone(),
+                meta: meta.clone(),
+            };
+            let shut = std::sync::OnceLock::from(shut);
+            let bound = Duration::from_secs(30);
+            view.leave_gate.unknown.store(false, Ordering::SeqCst);
+            let ask = || async {
+                assert_eq!(view.leave_gate.state(), state, "asked without saying so");
+                settle_leave(store.clone(), &meta, id)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            assert_eq!(settle_unknown(&shut, bound, ask).await, landed);
+            assert_eq!(meta.kv_get(UNSETTLED).unwrap(), None);
+            let left = meta.kv_get("left").unwrap();
+            assert_eq!(left.as_deref() == Some("1"), landed);
+            drop(shut);
+            assert_eq!(view.leave_gate.enter(Duration::ZERO).is_none(), landed);
+            // Settled, and asked again without a question open.
+            let again = settle_leave(store.clone(), &meta, id).await.unwrap();
+            assert_eq!(again, landed);
+        }
+    }
+
+    /// Asking goes on for as long as S3 is away, however long that is.
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_outcome_is_asked_for_until_it_is_known() {
+        let bound = Duration::from_secs(30);
+        for retired in [true, false] {
+            let asked = AtomicU64::new(0);
+            let started = tokio::time::Instant::now();
+            let known = settle_until_known(bound, || async {
+                match asked.fetch_add(1, Ordering::SeqCst) {
+                    n if n >= 100 => Ok(retired),
+                    n if n % 2 == 0 => Err("s3 down".to_string()),
+                    _ => std::future::pending().await,
+                }
+            })
+            .await;
+            assert_eq!(known, retired);
+            assert!(started.elapsed() > bound * 100, "asked in a tight loop");
+        }
     }
 
     /// Whether the lease was lost cannot be read: the unshipped journal is
@@ -1307,7 +1460,7 @@ mod tests {
         );
 
         let view = crate::lease::LeaseView::default();
-        let entered = view.leave_gate.enter();
+        let entered = view.leave_gate.enter(Duration::ZERO);
         assert_eq!(Owed::read(&open_meta(), &view).unwrap().running, 1);
         drop(entered);
         assert!(Owed::read(&open_meta(), &view).unwrap().is_empty());
@@ -1415,7 +1568,7 @@ mod tests {
         result.unwrap();
         assert!(is_shut(&view), "open between the check and the end");
         drop(shut);
-        assert!(!is_shut(&view) && view.leave_gate.enter().is_some());
+        assert!(!is_shut(&view) && view.leave_gate.enter(Duration::ZERO).is_some());
     }
 
     /// A store that does not answer refuses the leave within the bound.

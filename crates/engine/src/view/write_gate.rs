@@ -544,7 +544,7 @@ impl View {
         }
         // While this node leaves, nothing new is answered: held here, not
         // run, until the leave has failed or the node is gone.
-        let Some(_entered) = h.lease.leave_gate.enter() else {
+        let Some(_entered) = h.lease.leave_gate.enter(h.acquire_deadline) else {
             return Err(MutateFail::Errno(Code::Io));
         };
         // Plan 30 §M14 phase 2: the fencing token — the grants the calling

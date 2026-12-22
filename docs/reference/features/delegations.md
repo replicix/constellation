@@ -1060,6 +1060,13 @@ every grant it holds
   If something is still left, or S3 does not answer, the leave fails and
   names it with counts, the waiting mutations go on and the node stays a
   member. Once the node has left, they fail with `EIO`, still not run.
+  If S3 does not
+  answer the retirement itself, nobody knows whether the node has left:
+  `status` says `leave: outcome unknown, waiting for S3`, writes wait (as long
+  as for a foreign holder) and then fail with `EIO`, and the node asks until
+  S3 answers. It then has left, or it is a member again and a late arrival of
+  the old retirement is refused. A restart in between settles this first, and
+  does not mount without S3.
   `--force` skips none of this. A chunk that is lost for good is settled
   with `repair drop-held` first. Not covered: rows the node holds as a
   backup for others. Their owner has them too, but if it loses its disk

@@ -26,7 +26,7 @@
 
 use crate::error::StoreError;
 use futures::TryStreamExt;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -73,6 +73,10 @@ pub struct NodeInfo {
     /// hostname and a seconds timestamp alone could repeat across hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
+    /// Written by [`settle_retirement`]: a nonce that makes this version of
+    /// the record one no earlier write was made over. Later writes keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<String>,
 }
 
 impl NodeInfo {
@@ -126,6 +130,7 @@ pub async fn claim_node_id(store: Arc<dyn ObjectStore>) -> Result<u64, StoreErro
             retired: false,
             retired_unix: None,
             claim: Some(claim.clone()),
+            settled: None,
         };
         let body = serde_json::to_vec(&info)?;
         // Plan 30 §M4 item 1 (`replicix_objcas::cas`): a 409 retries this candidate;
@@ -197,15 +202,88 @@ async fn read_record(
 /// retired record or a missing record is `Ok` (a missing record means
 /// the id was never claimed or was deleted by hand — treating it as
 /// success keeps admin leave safe to retry).
+///
+/// Written over exactly the version read, so that an attempt whose answer was
+/// lost can be settled ([`settle_retirement`]).
 pub async fn leave_node(store: Arc<dyn ObjectStore>, node_id: u64) -> Result<(), StoreError> {
+    leave_node_noting(store, node_id, &|| Ok(())).await
+}
+
+/// [`leave_node`] for the node itself, which must know after a crash that its
+/// retirement may have landed: `will_write` runs before each write is sent.
+pub async fn leave_node_noting(
+    store: Arc<dyn ObjectStore>,
+    node_id: u64,
+    will_write: &(dyn Fn() -> Result<(), StoreError> + Sync),
+) -> Result<(), StoreError> {
     let key = node_key(node_id);
-    let Some((existing, _)) = read_record(store.as_ref(), &key).await? else {
-        return Ok(());
-    };
-    if existing.retired {
-        return Ok(());
+    loop {
+        let Some((existing, meta)) = read_record(store.as_ref(), &key).await? else {
+            return Ok(());
+        };
+        if existing.retired {
+            return Ok(());
+        }
+        will_write()?;
+        if replace_record(store.as_ref(), &key, &meta, &tombstone(existing)).await? {
+            return Ok(());
+        }
     }
-    let tombstone = NodeInfo {
+}
+
+/// Whether a retirement of `node_id` whose answer was lost took effect.
+/// `Ok(true)`: the node is retired (or its record is gone). `Ok(false)`: it
+/// is not, and no attempt sent before can land any more: the record was
+/// rewritten with a body of its own, and every retirement is written over the
+/// version it read. An error settles nothing: ask again.
+pub async fn settle_retirement(
+    store: Arc<dyn ObjectStore>,
+    node_id: u64,
+) -> Result<bool, StoreError> {
+    let key = node_key(node_id);
+    loop {
+        let Some((mut record, meta)) = read_record(store.as_ref(), &key).await? else {
+            return Ok(true);
+        };
+        if record.retired {
+            return Ok(true);
+        }
+        record.settled = Some(uuid::Uuid::new_v4().to_string());
+        if replace_record(store.as_ref(), &key, &meta, &record).await? {
+            return Ok(false);
+        }
+    }
+}
+
+/// Write `next` over the version `over` of a record. `false`: the record had
+/// moved, and this write can't land any more. A store without conditional
+/// updates is the local directory (a mount on S3 requires them,
+/// `mount::probe_conditional_update`), where the write is made in place.
+async fn replace_record(
+    store: &dyn ObjectStore,
+    key: &object_store::path::Path,
+    over: &object_store::ObjectMeta,
+    next: &NodeInfo,
+) -> Result<bool, StoreError> {
+    use replicix_objcas::cas::{put_conditional, CasPut, Verify};
+    let body: bytes::Bytes = serde_json::to_vec(next)?.into();
+    let mode = PutMode::Update(UpdateVersion {
+        e_tag: over.e_tag.clone(),
+        version: over.version.clone(),
+    });
+    match put_conditional(store, key, body.clone(), mode, Verify::Body).await {
+        Ok(CasPut::Won(_)) => Ok(true),
+        Ok(CasPut::Lost | CasPut::Missing) => Ok(false),
+        Err(object_store::Error::NotImplemented { .. }) => {
+            store.put(key, body.into()).await?;
+            Ok(true)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn tombstone(existing: NodeInfo) -> NodeInfo {
+    NodeInfo {
         retired: true,
         retired_unix: Some(now_unix()),
         // Drop dialability so peers stop trying.
@@ -213,11 +291,7 @@ pub async fn leave_node(store: Arc<dyn ObjectStore>, node_id: u64) -> Result<(),
         p2p_addr: None,
         p2p_updated_unix: None,
         ..existing
-    };
-    store
-        .put(&key, PutPayload::from(serde_json::to_vec(&tombstone)?))
-        .await?;
-    Ok(())
+    }
 }
 
 /// What one registry scan found for one listed object.
@@ -511,6 +585,7 @@ pub async fn publish_p2p(
         ro: existing.ro,
         retired: false,
         retired_unix: None,
+        settled: existing.settled,
         claim: existing.claim,
     };
     store
@@ -559,6 +634,7 @@ pub async fn publish_ro(
         retired: false,
         retired_unix: None,
         claim: existing.as_ref().and_then(|i| i.claim.clone()),
+        settled: existing.as_ref().and_then(|i| i.settled.clone()),
     };
     store
         .put(&key, PutPayload::from(serde_json::to_vec(&info)?))
@@ -971,5 +1047,52 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, StoreError::Registry(_)), "{err}");
+    }
+
+    /// A retirement whose answer was lost is settled for good: found landed,
+    /// or refused from then on whenever it arrives, with the member's record
+    /// otherwise as it was.
+    #[tokio::test]
+    async fn a_settled_retirement_lands_before_the_answer_or_never() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let id = claim_node_id(store.clone()).await.unwrap();
+        let key = node_key(id);
+        let (record, meta) = read_record(store.as_ref(), &key).await.unwrap().unwrap();
+        // The attempt is on its way; the node asks.
+        assert!(!settle_retirement(store.clone(), id).await.unwrap());
+        let landed = replace_record(store.as_ref(), &key, &meta, &tombstone(record.clone()))
+            .await
+            .unwrap();
+        assert!(
+            !landed,
+            "the old attempt landed after the node was told it had not"
+        );
+        let now = get_node(store.clone(), id).await.unwrap().unwrap();
+        assert!(!now.retired && now.settled.is_some());
+        assert_eq!(
+            (now.claim, now.created_unix),
+            (record.claim, record.created_unix)
+        );
+        // Asked again, the record is another version again.
+        let (_, before) = read_record(store.as_ref(), &key).await.unwrap().unwrap();
+        assert!(!settle_retirement(store.clone(), id).await.unwrap());
+        let (_, after) = read_record(store.as_ref(), &key).await.unwrap().unwrap();
+        assert_ne!(before.e_tag, after.e_tag);
+        // One that landed is found.
+        leave_node(store.clone(), id).await.unwrap();
+        assert!(settle_retirement(store.clone(), id).await.unwrap());
+        assert!(get_node(store, id).await.unwrap().unwrap().retired);
+    }
+
+    /// The node hears of each retirement before it is sent, and one it can't
+    /// note is not sent.
+    #[tokio::test]
+    async fn a_retirement_that_cannot_be_noted_is_not_sent() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let id = claim_node_id(store.clone()).await.unwrap();
+        let refuse = || Err(StoreError::Registry("disk full".into()));
+        let e = leave_node_noting(store.clone(), id, &refuse).await;
+        assert!(e.unwrap_err().to_string().contains("disk full"));
+        assert!(!get_node(store, id).await.unwrap().unwrap().retired);
     }
 }

@@ -4859,6 +4859,10 @@ impl Driver {
                 ControlReply::DropHeld(reply),
             ),
             SyncRequest::Leave { force, reply } => {
+                if let Some(state) = self.deps.view.leave_gate.state() {
+                    let _ = reply.send(Err(state.into()));
+                    return None;
+                }
                 if let Err(e) = crate::leave::refuse_open_epoch(&self.deps.epochs) {
                     let _ = reply.send(Err(e.to_string()));
                     return None;
@@ -7538,8 +7542,8 @@ impl Driver {
                                     .map_err(|e| e.to_string())
                             }
                         };
-                        let recheck = async move {
-                            crate::leave::complete_if_retired(store, &meta, node_id)
+                        let settle_leave = || async {
+                            crate::leave::settle_leave(store.clone(), &gate_meta, node_id)
                                 .await
                                 .map_err(|e| e.to_string())
                         };
@@ -7565,7 +7569,7 @@ impl Driver {
                             settled,
                             progress,
                             retire,
-                            recheck,
+                            settle_leave(),
                             LEAVE_NO_PROGRESS_BOUND,
                             LEAVE_TOTAL_BOUND,
                             LEAVE_RETIRE_BOUND,
@@ -7573,9 +7577,23 @@ impl Driver {
                             tx,
                             format!("left cluster as node {node_id}; registry record retired"),
                         );
-                        tokio::select! {
-                            () = tail => {}
-                            () = settle => {}
+                        let known = tokio::select! {
+                            known = tail => known,
+                            () = settle => true,
+                        };
+                        if !known {
+                            // Retired or not, nobody can say yet: the gate
+                            // stays shut until the record has been read.
+                            let retired = crate::leave::settle_unknown(
+                                &shut,
+                                LEAVE_RECHECK_BOUND,
+                                settle_leave,
+                            )
+                            .await;
+                            tracing::info!(node_id, retired, "the leave's outcome is known");
+                            if !retired {
+                                leave_failed(&int_tx);
+                            }
                         }
                     });
                 }
@@ -7623,10 +7641,13 @@ const LEAVE_RECHECK_BOUND: Duration = Duration::from_secs(30);
 /// rows shipped, S3 answering) did not change for `no_progress`; the
 /// retirement within `retire_bound`. A retirement that failed or timed out
 /// may have landed (the registry's PUT went through, its answer did not):
-/// `recheck` asks the registry, and a node it names retired has left, the
-/// leave not failed. Whatever else fails takes the leave back
+/// `recheck` settles it at the registry, and a node it names retired has left,
+/// the leave not failed. Whatever else fails takes the leave back
 /// ([`leave_failed`]) and answers `reply` with the error; a leave that
-/// passed answers `done`.
+/// passed answers `done`. When `recheck` can't settle it either, `reply` is
+/// told so, nothing is taken back, and `false` comes back: the caller goes on
+/// asking.
+#[must_use]
 #[allow(clippy::too_many_arguments)]
 async fn run_leave_tail<R, C, P, T>(
     mut flushed: oneshot::Receiver<std::result::Result<(), String>>,
@@ -7639,7 +7660,8 @@ async fn run_leave_tail<R, C, P, T>(
     int_tx: &mpsc::UnboundedSender<Internal>,
     reply: oneshot::Sender<std::result::Result<String, String>>,
     done: String,
-) where
+) -> bool
+where
     R: std::future::Future<Output = std::result::Result<(), String>>,
     C: std::future::Future<Output = std::result::Result<bool, String>>,
     P: FnMut() -> T,
@@ -7685,7 +7707,15 @@ async fn run_leave_tail<R, C, P, T>(
                     match tokio::time::timeout(LEAVE_RECHECK_BOUND.min(retire_bound), recheck).await
                     {
                         Ok(Ok(true)) => Ok(done),
-                        _ => Err(e),
+                        Ok(Ok(false)) => Err(e),
+                        Ok(Err(_)) | Err(_) => {
+                            let _ = reply.send(Err(format!(
+                                "leave: outcome unknown, waiting for S3 ({e}): the node may be \
+                                 retired already; its writes wait and then fail until S3 says \
+                                 so, see `status`"
+                            )));
+                            return false;
+                        }
                     }
                 }
             }
@@ -7706,6 +7736,7 @@ async fn run_leave_tail<R, C, P, T>(
         leave_failed(int_tx);
     }
     let _ = reply.send(result);
+    true
 }
 
 /// One round of a leave's last drain: the chunks, then the journal.
@@ -9792,7 +9823,7 @@ mod tests {
         let (itx, mut irx) = mpsc::unbounded_channel();
         let (rtx, rrx) = oneshot::channel();
         let (_ftx, frx) = oneshot::channel();
-        super::run_leave_tail(
+        let known = super::run_leave_tail(
             frx,
             || 0u64,
             async { Ok(()) },
@@ -9805,6 +9836,7 @@ mod tests {
             "ok".into(),
         )
         .await;
+        assert!(known);
         let e = rrx.await.unwrap().unwrap_err();
         assert!(e.contains("no progress"), "{e}");
         assert!(taken_back(&mut irx), "the leave was not taken back");
@@ -9824,7 +9856,7 @@ mod tests {
             })
         };
         let seen = moved.clone();
-        super::run_leave_tail(
+        let known = super::run_leave_tail(
             frx,
             move || seen.load(Ordering::Relaxed),
             async { Ok(()) },
@@ -9837,6 +9869,7 @@ mod tests {
             "ok".into(),
         )
         .await;
+        assert!(known);
         worker.await.unwrap();
         assert_eq!(rrx.await.unwrap().unwrap(), "ok");
         assert!(!taken_back(&mut irx));
@@ -9856,7 +9889,7 @@ mod tests {
             })
         };
         let seen = moved.clone();
-        super::run_leave_tail(
+        let known = super::run_leave_tail(
             frx,
             move || seen.load(Ordering::Relaxed),
             async { Ok(()) },
@@ -9869,6 +9902,7 @@ mod tests {
             "ok".into(),
         )
         .await;
+        assert!(known);
         ticker.abort();
         let e = rrx.await.unwrap().unwrap_err();
         assert!(e.contains("did not finish"), "{e}");
@@ -9879,7 +9913,7 @@ mod tests {
         let (ftx, frx) = oneshot::channel();
         ftx.send(Ok(())).unwrap();
         let hang = std::future::pending::<Result<(), String>>();
-        super::run_leave_tail(
+        let known = super::run_leave_tail(
             frx,
             || 0u64,
             hang,
@@ -9892,6 +9926,7 @@ mod tests {
             "ok".into(),
         )
         .await;
+        assert!(known);
         assert!(rrx.await.unwrap().unwrap_err().contains("retirement"));
         assert!(taken_back(&mut irx));
         // The retirement hangs (or errors) after its PUT landed: the registry
@@ -9907,7 +9942,7 @@ mod tests {
                     Err("answer lost".to_string())
                 }
             };
-            super::run_leave_tail(
+            let known = super::run_leave_tail(
                 frx,
                 || 0u64,
                 retire,
@@ -9920,6 +9955,7 @@ mod tests {
                 "left".into(),
             )
             .await;
+            assert!(known);
             assert_eq!(rrx.await.unwrap().unwrap(), "left");
             assert!(!taken_back(&mut irx), "lost={lost}");
         }
@@ -9927,7 +9963,7 @@ mod tests {
         let (rtx, rrx) = oneshot::channel();
         let (ftx, frx) = oneshot::channel();
         ftx.send(Err("s3 down".into())).unwrap();
-        super::run_leave_tail(
+        let known = super::run_leave_tail(
             frx,
             || 0u64,
             async { Ok(()) },
@@ -9940,13 +9976,14 @@ mod tests {
             "ok".into(),
         )
         .await;
+        assert!(known);
         assert!(rrx.await.unwrap().unwrap_err().contains("s3 down"));
         assert!(taken_back(&mut irx));
         // Everything passes: answered, nothing taken back.
         let (rtx, rrx) = oneshot::channel();
         let (ftx, frx) = oneshot::channel();
         ftx.send(Ok(())).unwrap();
-        super::run_leave_tail(
+        let known = super::run_leave_tail(
             frx,
             || 0u64,
             async { Ok(()) },
@@ -9959,8 +9996,39 @@ mod tests {
             "left".into(),
         )
         .await;
+        assert!(known);
         assert_eq!(rrx.await.unwrap().unwrap(), "left");
         assert!(!taken_back(&mut irx));
+        // The retirement fails and S3 can't be asked either: the operator is
+        // told that nobody knows, and nothing is taken back.
+        for hangs in [true, false] {
+            let (rtx, rrx) = oneshot::channel();
+            let (ftx, frx) = oneshot::channel();
+            ftx.send(Ok(())).unwrap();
+            let dark = async move {
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
+                Err::<bool, String>("no answer".into())
+            };
+            let known = super::run_leave_tail(
+                frx,
+                || 0u64,
+                async { Err("answer lost".to_string()) },
+                dark,
+                bound,
+                total,
+                bound,
+                &itx,
+                rtx,
+                "left".into(),
+            )
+            .await;
+            assert!(!known, "hangs={hangs}");
+            let e = rrx.await.unwrap().unwrap_err();
+            assert!(e.contains("outcome unknown"), "{e}");
+            assert!(!taken_back(&mut irx), "hangs={hangs}");
+        }
     }
 
     /// Plan 43 C1-3 / C2e (I1): a member's sealed tail whose batch does not

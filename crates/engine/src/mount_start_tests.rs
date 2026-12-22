@@ -241,3 +241,36 @@ fn a_bucket_that_went_back_is_repaired_by_the_operator() {
     f.run("state");
     assert_eq!(f.node_id("state"), id);
 }
+
+/// A process died between sending its node's retirement and hearing of it. The
+/// next one finds out before it serves: the node has left, or it is a member
+/// and the old retirement, arriving now, no longer lands.
+#[test]
+fn a_start_settles_a_leave_whose_outcome_was_unknown() {
+    let f = Fixture::new();
+    f.run("state");
+    let id = f.node_id("state");
+    let record = || {
+        f.rt.block_on(constellation_store_s3::get_node(f.store(), id))
+            .unwrap()
+            .unwrap()
+    };
+    assert!(record().settled.is_none());
+    let in_doubt = || {
+        let meta = f.closed("state");
+        meta.kv_set_durable("leave_unsettled", "1").unwrap();
+    };
+    in_doubt();
+    f.run("state");
+    assert!(!record().retired && record().settled.is_some());
+    assert_eq!(f.closed("state").kv_get("leave_unsettled").unwrap(), None);
+
+    in_doubt();
+    f.rt.block_on(constellation_store_s3::leave_node(f.store(), id))
+        .unwrap();
+    let err = f.refused("state");
+    assert!(err.contains("has left the cluster"), "{err}");
+    let meta = f.closed("state");
+    assert_eq!(meta.kv_get("left").unwrap().as_deref(), Some("1"));
+    assert_eq!(meta.kv_get("leave_unsettled").unwrap(), None);
+}

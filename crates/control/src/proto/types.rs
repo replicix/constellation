@@ -789,6 +789,9 @@ pub struct StatusReport {
     /// Whether this node's registry record is present and not retired.
     /// False after a successful `leave`, or when an admin retired us.
     pub enrolled: bool,
+    /// A leave of this node that is under way, or whose outcome is unknown
+    /// until S3 answers.
+    pub leave: Option<String>,
     pub uptime_s: u64,
     pub spool: SpoolStatus,
     pub cache: CacheStatus,

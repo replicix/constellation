@@ -3158,7 +3158,7 @@ fn mutations_wait_for_a_leave_and_run_only_if_it_failed() {
             // (In the scope: a failed assertion opens it, and no thread hangs.)
             // A commit admitted before is one the leave waits for.
             let admitted = h.lease.admit().expect("open");
-            let shut = crate::leave::Shut::new(h.lease.clone(), meta.clone());
+            let shut = crate::leave::Shut::new(h.lease.clone(), meta.clone()).unwrap();
             assert_eq!(h.lease.running(), 1);
             drop(admitted);
             assert!(h.lease.admit().is_none(), "admitted behind the gate");

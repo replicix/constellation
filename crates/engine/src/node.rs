@@ -657,6 +657,23 @@ impl Engine {
                 id
             }
         };
+        // A leave whose retirement was sent and never answered, by a process
+        // that is gone: settled before this one answers anything. Without S3
+        // the mount fails.
+        phase(&on_phase, "checking for a leave whose outcome is unknown");
+        let left = rt
+            .block_on(crate::leave::settle_leave(
+                store.inner().clone(),
+                &meta,
+                node_id,
+            ))
+            .context("leave: outcome unknown, waiting for S3")?;
+        if left {
+            bail!(
+                "node {node_id} has left the cluster (its retirement had landed); mount with a \
+                 fresh --state-dir to re-enroll under a new node id"
+            );
+        }
         // A remount whose registry record was retired (or deleted) under us
         // must not silently reclaim that id.
         match rt.block_on(constellation_store_s3::get_node(

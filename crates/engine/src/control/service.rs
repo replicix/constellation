@@ -372,6 +372,7 @@ impl EngineControl {
             node_id: self.node_id,
             version: self.version.clone(),
             enrolled,
+            leave: self.lease.leave_gate.state().map(str::to_owned),
             uptime_s: self.started.elapsed().as_secs(),
             spool: api::SpoolStatus {
                 journal_backlog: constellation_meta::MetaStore::journal_len(&*self.meta)

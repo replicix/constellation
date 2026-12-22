@@ -2263,6 +2263,33 @@
           "minimum": 0,
           "type": "integer"
         },
+        "release_waiting": {
+          "default": [],
+          "description": "Streams this node released, acknowledged by a root, whose rows the log\ndoes not have yet: `(gen, through, waited_ms)`. The node keeps them,\nand its leave waits for them.",
+          "items": {
+            "maxItems": 3,
+            "minItems": 3,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
         "released_no_row": {
           "description": "As the root: syncs that left another node's released stream\nunended because the log holds no row of it (index 0). Should stay 0;\nnonzero means a stream no end can cover.",
           "format": "uint64",
@@ -10749,6 +10776,13 @@
         "lease": {
           "$ref": "#/$defs/LeaseStatus",
           "description": "Write authority for the one metadata stream (`p0`)."
+        },
+        "leave": {
+          "description": "A leave of this node that is under way, or whose outcome is unknown\nuntil S3 answers.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "lifecycle": {
           "$ref": "#/$defs/LifecycleStatus",
