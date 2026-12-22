@@ -602,6 +602,7 @@ fn replay_seed() {
         Ok("locks-delegated-partition") => locks_delegated_partition_config(),
         Ok("locks-release-note-successor") => locks_release_note_successor_config(),
         Ok("locks-outwaited-end-lost") => locks_outwaited_end_lost_config(),
+        Ok("locks-stale-note-new-root") => locks_stale_note_new_root_config(),
         Ok("locks-release-in-recall") => locks_release_in_recall_config(),
         Ok("locks-released-writes") => with_lock_writes(locks_released_delegated_config(), "d2"),
         Ok("locks-failover-backup-writes") => with_lock_writes(locks_failover_backup_config(), ""),
@@ -9879,6 +9880,7 @@ fn base_config(label: &str) -> SimConfig {
         "locks-delegated-partition" => locks_delegated_partition_config(),
         "locks-release-note-successor" => locks_release_note_successor_config(),
         "locks-outwaited-end-lost" => locks_outwaited_end_lost_config(),
+        "locks-stale-note-new-root" => locks_stale_note_new_root_config(),
         "locks-release-in-recall" => locks_release_in_recall_config(),
         "locks-released-delegated" => locks_released_delegated_config(),
         "locks-writes" => with_lock_writes(locks_config(), ""),
@@ -23072,6 +23074,100 @@ fn regression_locks_outwaited_end_lost() {
         });
         let refused: u64 = report.stats.values().map(|s| s.lock_late_refused).sum();
         assert!(refused > 0, "seed {seed}: no late renewal was refused");
+    }
+}
+
+/// A release note that is older than what its root did with it. Node 2 hands
+/// `d1` back with node 3's grant while node 3 holds the lock, and never hears
+/// that the root took it. Node 3 unlocks, the root grants node 4, and dies with
+/// its log uploads failing since before the release. The next root (a fast
+/// takeover: node 4's window is still open) gets the same note again.
+fn locks_stale_note_new_root_config() -> SimConfig {
+    const DEATH: u64 = 12_500;
+    let base = SimConfig {
+        nodes: 4,
+        dirs: vec!["d1".into(), "d2".into()],
+        delegations: vec![("d1".into(), 2)],
+        cross_ratio: 0.0,
+        clock_faults: false,
+        lock_dir: Some("d1".into()),
+        core: std::sync::Arc::new(|id, inc| {
+            let mut c = sim::run::ack_s3_core_config(id, inc);
+            // (Longer than the takeover, in a lease that allows it.)
+            c.ttl_ms = 30_000;
+            c.lock_ttl_ms = 12_000;
+            c
+        }),
+        faults: vec![
+            ScheduledFault {
+                at_ms: 4_900,
+                kind: FaultKind::S3RuleFor {
+                    rule: Rule::new(
+                        Some(1),
+                        OpKind::Put,
+                        "log/",
+                        When::From(1),
+                        Fault::Status(500),
+                    ),
+                    for_ms: DEATH - 4_900,
+                },
+            },
+            ScheduledFault {
+                at_ms: 5_000,
+                kind: FaultKind::UndelegateDir {
+                    dir: "d1".into(),
+                    within_ms: 1_000,
+                },
+            },
+            // (After the note, before its acknowledgement.)
+            ScheduledFault {
+                at_ms: 5_030,
+                kind: FaultKind::Partition {
+                    a: 1,
+                    b: 2,
+                    for_ms: DEATH - 5_030 + 300,
+                },
+            },
+            ScheduledFault {
+                at_ms: DEATH,
+                kind: FaultKind::CrashHolder {
+                    restart_ms: None,
+                    keep_journal: true,
+                },
+            },
+        ],
+        ..delegated_config()
+    };
+    // Node 3 is inside until 11.5 s, node 4 past the takeover.
+    long_lockers(base, &[(3, 500), (4, 2_000)], (100, 100), (100, 100))
+}
+
+/// Pins a defect, not what we want: the next root puts node 3's released grant
+/// back in its table and refuses node 4's, which is the live one. When that is
+/// repaired, `lost` is 0 here. What must hold either way: never two nodes
+/// inside (the run checks it), and a lost lock's I/O is refused, not let
+/// through.
+///
+/// What node 4's program sees: until it unlocks, `EIO` from whatever it does on
+/// the mount that reads or changes data or names. Nothing else tells it. Lock
+/// calls are not refused, and one that only holds the lock (it guards something
+/// elsewhere) goes on without it, unaware, while another node may be granted it.
+#[test]
+fn known_defect_a_stale_release_note_costs_the_next_holder_its_lock() {
+    for seed in [0, 1, 2, 3, 5, 6] {
+        let report = run_seed(seed, locks_stale_note_new_root_config()).unwrap_or_else(|e| {
+            panic!(
+                "locks-stale-note-new-root seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=locks-stale-note-new-root"
+            )
+        });
+        let mut t = M14Totals::default();
+        t.add(&report);
+        // (Reached: the note came to a root that fenced for it.)
+        let fences: u64 = report.stats.values().map(|s| s.lock_unknown_fences).sum();
+        assert!(fences > 0 && t.moved > 1, "seed {seed}: {fences} {t:?}");
+        assert_eq!(t.lost, 1, "seed {seed}: {t:?}");
+        assert!(t.clients.fenced_ios > 0, "seed {seed}: silent: {t:?}");
     }
 }
 
