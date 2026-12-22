@@ -421,6 +421,34 @@ fn a_row_with_its_transactions_head_is_carried() {
     }
 }
 
+/// A holder that started from the commit judges the rows of an ex-holder's
+/// stream as one that applied the log: a rid refused before keeps its first
+/// code, and its run is not appended over the refusal.
+#[test]
+fn a_loaded_store_keeps_a_refused_rids_first_code() {
+    let a = Meta::open_in_memory().expect("open");
+    a.journal_refusal(rid(1), Code::ReadOnly, None)
+        .expect("refusal");
+    ship(&a, 1);
+    let b = load(1, publish(&a, None).as_ref());
+    b.set_holder_epoch(2);
+    let append = |rec: LogRecord| {
+        b.apply_delegate_tx(&[rec], Some(rid(1)), 9, 1, Default::default())
+            .is_ok()
+    };
+    assert!(!append(LogRecord::Completed { rid: rid(1) }));
+    let code = Code::Exists;
+    assert!(append(LogRecord::Refused { rid: rid(1), code }));
+    let rows = b.take_journal(usize::MAX).expect("journal");
+    let code = Code::ReadOnly;
+    let first = LogRecord::Refused { rid: rid(1), code };
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, first);
+    ship(&b, 2);
+    let c = load(2, publish(&b, None).as_ref());
+    assert_eq!(c.refused_code(rid(1)).expect("read"), Some(code));
+}
+
 /// More changes than are remembered: the next publish reads every row.
 #[test]
 fn more_changes_than_are_remembered_lose_none() {

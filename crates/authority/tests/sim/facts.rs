@@ -289,3 +289,67 @@ pub async fn check(log_store: LogStore, commits: &[CommitRecord]) -> Result<(), 
     }
     Ok(())
 }
+
+/// The control of [`never_granted`]: a commit that ends a delegation at 0 of
+/// which the log says nothing passes only if no segment grants it, also none
+/// after the commit.
+#[tokio::test]
+async fn an_end_the_log_does_not_have_fails_if_it_grants_the_delegation() {
+    use constellation_authority::segment::encode;
+    const GEN: u64 = (1 << 32) | 5;
+    let grant = LogRecord::delegate_one(2, GEN, 9, constellation_meta::SubtreeKind::Placed);
+    let other = LogRecord::delegate_one(2, GEN + 1, 9, constellation_meta::SubtreeKind::Placed);
+    for (at, grant) in [
+        (None, &grant),
+        (Some(1), &grant),
+        (Some(2), &grant),
+        (Some(2), &other),
+    ] {
+        let log = LogStore::new(Arc::new(object_store::memory::InMemory::new()));
+        let meta = Meta::open_in_memory().expect("meta");
+        for seq in 1..=2 {
+            let rid = constellation_meta::Rid {
+                node: 1,
+                incarnation: 1,
+                seq,
+            };
+            let mut records = vec![LogRecord::Completed { rid }];
+            if at == Some(seq) {
+                records.push(grant.clone());
+            }
+            let segment = encode(1, 1, seq, &[], &[], &records).expect("encode");
+            log.put_segment(seq, &segment).await.expect("segment");
+            if seq == 1 {
+                let row: &[(u64, u64)] = &[];
+                constellation_authority::Replica::apply_segment(
+                    &meta,
+                    seq,
+                    1,
+                    seq,
+                    &[],
+                    row,
+                    &records,
+                )
+                .expect("apply");
+            }
+        }
+        let facts = meta.read_for_publish(|snap, changed| meta.log_facts_at(snap, changed, true));
+        let facts: Result<_, MetaError> = facts;
+        let mut commit = CommitRecord {
+            node: 1,
+            seq: 1,
+            applied: 1,
+            dump: Vec::new(),
+            facts: entries(facts.expect("facts").expect("facts")),
+        };
+        check(log.clone(), std::slice::from_ref(&commit))
+            .await
+            .expect("setup: the log's own facts");
+        let end = format!("kdeleg_void_cut:{GEN}").into_bytes();
+        commit.facts.push((end, b"0".to_vec()));
+        commit.facts.sort();
+        let passes = check(log, &[commit]).await.is_ok();
+        let granted = at.is_some() && *grant != other;
+        assert_eq!(passes, !granted, "granted in segment {at:?}: {granted}");
+    }
+}
