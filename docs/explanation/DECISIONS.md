@@ -11319,9 +11319,10 @@ A node that had tailed the log was not affected.
 
 **Bounds**: a commit holds the outcomes the publisher's `completed` holds,
 which its prune limits: a row goes once the retention has passed *and* the
-requester's logged floor says that its rid is dead (ADR-88). The floor is one
-of the facts, so a trimmed outcome is known to be dead, never unseen; without
-a floor the outcome stays. The floors (one per requester and incarnation) and
+requester's logged floor says that its rid is dead (ADR-88); without a floor
+the outcome stays. The floor is one of the facts, so a client's copy of a
+trimmed rid is discarded as dead. A journal replay is not: see "Not protected
+yet". The floors (one per requester and incarnation) and
 the inbox positions (one per epoch and requester that used the inbox in it)
 are never removed, in the store or in the commit. A publish reads all of them
 and writes the tree nodes of those that changed.
@@ -11331,6 +11332,14 @@ change. Its facts are marked as unknown, but no request is refused for that
 yet: a node that starts from one of its commits can still run an answered
 request again. The second part (an anchor that bounds which requests may be
 from before the facts, and `Held` for them) closes that.
+
+Nor is a requester that was away for longer than the retention, on any file
+system. Its floor passes a rid when the caller is answered, not when the
+requester has seen the outcome in the log, so the outcome can be trimmed while
+the requester still has the op as a shadow or as a row of its own journal. If
+the log was pruned too, it rebuilds from the head commit, finds no outcome,
+and replays the op. No floor fences a replay, so the op runs again. (The same
+held before this change.)
 
 **Rejected**: rebuilding the facts from the retained log (retention is not
 bounded by them); relying on the 900 s for which `completed` is kept (nothing
