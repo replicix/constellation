@@ -8938,11 +8938,15 @@ impl Core {
     }
 
     /// Root: a note's grants went in; those of `copies` that did are known only
-    /// from it. A mark goes with its record.
+    /// from it. A mark goes with its record, or once that is settled: then this
+    /// table has seen all since it was made. (So a late admission, which takes a
+    /// settled record, has no mark to remove.)
     fn lock_mark_note_copies(&mut self, copies: Vec<GrantId>, replica: &dyn Replica) {
         self.lk.note_copies.extend(copies);
         let locks = replica.locks();
-        self.lk.note_copies.retain(|id| locks.get(*id).is_some());
+        self.lk
+            .note_copies
+            .retain(|id| locks.get(*id).is_some_and(|g| !g.settled));
     }
 
     /// Root: a delegate's drained answer handed `grants` back — installed

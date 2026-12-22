@@ -43597,6 +43597,38 @@ mod locks {
         }
     }
 
+    /// A copy is never settled. The root's own settled record in a weaker mode has
+    /// run out but is still in its table: a batch that names the grant makes it
+    /// live again as it was, and that is no copy.
+    #[test]
+    fn only_a_record_that_is_not_settled_is_a_copy() {
+        let copies = |n: &Harness| {
+            let sizes = n.core.lk.container_sizes();
+            let (_, len) = sizes.iter().find(|(k, _)| *k == "lk_note_copies").unwrap();
+            *len
+        };
+        let (n, _, g2, _) = stale_note_at_the_next_root();
+        assert_eq!(copies(&n), 1);
+        assert!(!n.meta.locks().get(g2).expect("the copy").settled);
+
+        let (mut n, _, f, g2, _) = stale_note_for_the_next_root();
+        n.meta.locks().install(constellation_meta::locks::Grant {
+            mode: S,
+            until: n.clk().wait.plus(1),
+            settled: true,
+            ..known_here(&n, g2, f)
+        });
+        n.advance(2);
+        let mut leaving = handed(1, f, 0).grants;
+        leaving[0].id = g2;
+        let now = n.clk();
+        n.core
+            .lock_install_leaving(now, now.wait, 7, (leaving, None), &n.meta);
+        let back = n.meta.locks().get(g2).expect("back");
+        assert!(back.settled && back.until > now.wait, "{back:?}");
+        assert_eq!(copies(&n), 0);
+    }
+
     /// The note names node 2's grant as it was before node 2 made it exclusive:
     /// its renewal replaces the copy, under the same id.
     #[test]
