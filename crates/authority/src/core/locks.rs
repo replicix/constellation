@@ -358,6 +358,11 @@ struct HolderDone {
     at: WaitMs,
     read: HolderRead,
     holder: Option<NodeId>,
+    /// The renewal key the lease showed then (this node's observation).
+    key: Option<replicix_objcas::RenewalKey>,
+    /// How long after `at` a waiting request may look at the lease again
+    /// ([`Core::lock_lease_look_due`]).
+    again_ms: u64,
 }
 
 /// ADR-86: an own tagged client op submitted while a grant its tag names
@@ -5013,6 +5018,13 @@ impl Core {
             }
         }
         let mut route = self.lock_route(now, ino, replica);
+        // This node knows a root, yet no owner: its own generation there is
+        // not (or no longer) usable.
+        let root_known = matches!(route, Route::Unknown)
+            && self
+                .lease
+                .cached_holder
+                .is_some_and(|h| h != 0 && h != self.cfg.node_id);
         // The table's route led to a dead end last time: ask the lease, as
         // for an unknown owner (`lock_delegated_dead_end`).
         if let (Route::Node(..), Some(o)) = (&route, self.lk.ops.get_mut(&op)) {
@@ -5107,6 +5119,14 @@ impl Core {
                 if let Some(o) = self.lk.ops.get_mut(&op) {
                     o.attempts += 1;
                 }
+                // Another read says the same until the lease can have run
+                // out: the generation's next answer, or its end, gives the
+                // request an owner. Read at once, it was one read per round
+                // trip for as long as the window stayed closed.
+                if root_known && !self.lock_lease_look_due(now) {
+                    self.lock_retry(now, op, replica, out);
+                    return;
+                }
                 self.lock_read_holder(now, op, replica, out);
             }
         }
@@ -5175,11 +5195,18 @@ impl Core {
         (self.cfg.p2p && self.reaches(now, root)).then_some(root)
     }
 
-    /// The root this node knows is out of its reach over P2P.
+    /// No root answers a renewal: this node names none, the one it names is
+    /// out of its reach over P2P, or its lease is there to claim.
     fn lock_root_gone(&mut self, now: Now) -> bool {
         let me = self.cfg.node_id;
-        let root = self.lease.cached_holder.filter(|h| *h != 0 && *h != me);
-        self.cfg.p2p && root.is_some_and(|root| !self.reaches(now, root))
+        if !self.cfg.p2p {
+            return false;
+        }
+        match self.lease.cached_holder.filter(|h| *h != 0) {
+            None => true,
+            Some(root) if root == me => false,
+            Some(root) => self.lease.claimable_observed(now, &self.cfg) || !self.reaches(now, root),
+        }
     }
 
     /// A lock request of this node's own waits for an inode the root serves:
@@ -5200,21 +5227,58 @@ impl Core {
     /// died since, and with no file operation nobody else would look. Only
     /// once a read can tell something new: this node's observation of the
     /// lease has lasted the holder's ttl (`LeaseState::claim_due`), so a live
-    /// holder it cannot reach costs one read per ttl. Not sooner after the
-    /// last read than an operation that waits for an unreachable holder tries
-    /// again, not while an acquisition runs, and not at the root itself.
+    /// holder it cannot reach costs one read per ttl. A look that found the
+    /// lease run out and still got this node none (a rule holds the takeover
+    /// back, the acquisition failed) doubles the wait for the next, from an
+    /// unreachable holder's retry up to the ttl
+    /// ([`Self::lock_look_again_ms`]). Not while an acquisition runs, not at
+    /// the root itself, and not on a node that may take over no lease: it
+    /// learns a successor from what that one ships or says.
     pub(super) fn lock_lease_look_due(&self, now: Now) -> bool {
         !self.lease.usable(now, &self.cfg)
             && self.job() != Some(super::jobs::JobKind::Acquire)
+            && self.lock_may_take_over()
             && self
                 .lk
                 .holder_done
                 .as_ref()
-                .is_none_or(|d| now.wait >= d.at.plus(self.cfg.forward_timeout_ms.max(10)))
+                .is_none_or(|d| now.wait >= d.at.plus(d.again_ms))
             && self
                 .lease
                 .claim_due(&self.cfg)
                 .is_none_or(|due| now.wait >= due)
+    }
+
+    /// Whether an acquisition for a lock request could take another node's
+    /// lease over (`AuthorityMode::admit_acquire`, `LeaseState::classify`). A
+    /// forward-only node may: it leaves a live holder its lease, not a dead one.
+    fn lock_may_take_over(&self) -> bool {
+        !self.mode.suspended
+            && !self.cfg.single_writer
+            && !self
+                .lease
+                .obs
+                .as_ref()
+                .is_some_and(|o| o.body.retired.contains(&self.cfg.node_id))
+    }
+
+    /// The wait after a lease read answered at `now`: twice the last one's when
+    /// the lease had run out by this node's observation, or waits for no ttl,
+    /// and shows the same tenure and renewal as that read did.
+    fn lock_look_again_ms(&self, now: Now) -> u64 {
+        let first = self.cfg.forward_timeout_ms.max(10);
+        let obs = self.lease.obs.as_ref();
+        let due = self
+            .lease
+            .claim_due(&self.cfg)
+            .is_none_or(|due| now.wait >= due);
+        let ttl = obs.map_or(self.cfg.ttl_ms, |o| {
+            super::lease::LeaseState::ttl_of(&o.body, &self.cfg)
+        });
+        match &self.lk.holder_done {
+            Some(d) if due && d.key == obs.map(|o| o.key) => (d.again_ms * 2).min(ttl).max(first),
+            _ => first,
+        }
     }
 
     /// The holder this node asked (or would ask) cannot be reached: it
@@ -5378,6 +5442,8 @@ impl Core {
             at: now.wait,
             read: read.clone(),
             holder: self.lease.cached_holder,
+            key: self.lease.obs.as_ref().map(|o| o.key),
+            again_ms: self.lock_look_again_ms(now),
         });
         for w in waiting {
             self.lock_holder_applied(now, w, &read, replica, out);
