@@ -1178,6 +1178,80 @@ mod tests {
             .is_empty());
     }
 
+    /// Another node's commit in between: a publisher builds the facts tree
+    /// anew. An edit of the tree it landed itself would name nodes that a
+    /// round has swept with the commit that kept them (two nodes' outcomes
+    /// differ in the time they were recorded at).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_facts_are_not_edited_from_a_tree_a_round_has_swept() {
+        use crate::mtree_publish::LOG_FACTS;
+        use constellation_meta::{LogRecord, Rid, TouchSet};
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut lease = gc_lease(&store).await;
+        let outcomes = |nodes: std::ops::Range<u64>| {
+            nodes.flat_map(|node| {
+                (0..64).map(move |seq| LogRecord::Completed {
+                    rid: Rid {
+                        node,
+                        incarnation: 1,
+                        seq,
+                    },
+                })
+            })
+        };
+        let segment = |seq: u64| {
+            let mut records = vec![LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: format!("d{seq}"),
+                ino: 1_000 + seq,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            }];
+            let nodes = if seq == 1 { 10..1_000 } else { seq..seq + 1 };
+            records.extend(outcomes(nodes));
+            records
+        };
+        let apply = |meta: &Meta, seq: u64| {
+            let none = TouchSet::default();
+            meta.apply_segment_rows(seq, 1, seq, &[], &[], &segment(seq), &none)
+                .unwrap();
+        };
+        let (dir_a, dir_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = Arc::new(crate::mtree_publish::test_meta());
+        apply(&a, 1);
+        let mut writer = publisher(&a, &store, &dir_a);
+        writer.publish(1).await.unwrap().unwrap();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let b = Arc::new(crate::mtree_publish::test_meta());
+        apply(&b, 1);
+        apply(&b, 2);
+        let mut other = publisher(&b, &store, &dir_b);
+        let theirs = other.publish(1).await.unwrap().unwrap();
+        // Commits of the same age are not expired yet.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let report = run(store.clone(), None, &b, &config(1), false, &mut lease)
+            .await
+            .unwrap();
+        assert_eq!(report.commits_deleted, vec![1]);
+
+        apply(&a, 2);
+        apply(&a, 3);
+        // (A pack that is gone defers the publish once.)
+        let mut landed = None;
+        for _ in 0..5 {
+            landed = writer.publish(1).await.unwrap();
+            if landed.is_some() {
+                break;
+            }
+        }
+        let landed = landed.expect("the publish lands");
+        assert_eq!(landed.seq, theirs.seq + 1);
+        assert!(readable(&store, landed.root(LOG_FACTS).unwrap()).await > 2);
+    }
+
     /// The delete-vs-dedup handshake on the publisher side: a pack a GC
     /// round condemns after the publisher planned against it makes the
     /// publish defer and forget the pack, and the retry uploads the
