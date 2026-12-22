@@ -1573,6 +1573,11 @@ static PROCESS: OnceLock<LogBuffer> = OnceLock::new();
 /// Register `buffer` as the process's (the first registration wins).
 pub fn set_process(buffer: &LogBuffer) {
     let _ = PROCESS.set(buffer.clone());
+    // A store fault aborts from inside the store: its lines survive a healthy
+    // sink, and a stalled one cannot hold the abort.
+    constellation_meta::set_before_abort(|| {
+        flush_process(Duration::from_millis(500));
+    });
 }
 
 /// The process's writer has been started (the daemonizer's fork asserts it

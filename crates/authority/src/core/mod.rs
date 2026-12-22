@@ -4409,6 +4409,14 @@ impl Core {
     /// Handle one event. Every action returned must be carried out by the
     /// driver after this returns; none of them may be waited on before.
     pub fn handle(&mut self, now: Now, event: Event, replica: &dyn Replica) -> Vec<Action> {
+        // Everything below decides on `now`. A step that waits for a failed
+        // ownership read (`constellation_meta::store::store_fault`) may do so
+        // for half the expiry margin in all: a lease or a grant it honours
+        // stops a margin before its end, and the other half stays for the
+        // clocks. Past it the process aborts, so no action of the step goes out.
+        let _waits = constellation_meta::StepWaits::bounded(std::time::Duration::from_millis(
+            self.cfg.expiry_margin_ms / 2,
+        ));
         // Plan 43 C1-2: every row the core journals carries a class it set
         // (`Core::journal_class`); a row that fell back to the class the
         // session publishes is a call site that forgot it. Counted, and a

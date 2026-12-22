@@ -141,7 +141,6 @@ pub trait Replica {
     /// The entry behind an `EEXIST` refusal (`MutateOutcome::Exists`).
     fn entry_as_record(&self, parent: Ino, name: &str) -> Option<LogRecord>;
     fn manifest(&self, ino: Ino) -> Option<Vec<u8>>;
-    fn entry_exists(&self, parent: Ino, name: &str) -> bool;
     /// The inode `parent/name` names here, for the requester-side
     /// ordering gate's conflict keys (`forward::conflict_keys`).
     fn lookup_ino(&self, parent: Ino, name: &str) -> Option<Ino>;
@@ -763,6 +762,13 @@ pub trait Replica {
     fn note_foreign_executed(&self, records: &[LogRecord]);
     /// Plan 30 §M11: a sequencer answered this node's client at `pos`.
     fn note_frontier(&self, pos: &Position);
+    /// `decide` on one snapshot, once; the failure when any of its reads
+    /// failed (`Meta::ownership_read`): for a decision that can refuse, and
+    /// any made under a lock.
+    fn ownership_read(
+        &self,
+        decide: &mut dyn FnMut(&constellation_meta::delegation::OwnershipView<'_>),
+    ) -> Result<(), constellation_meta::ReadFault>;
     /// The namespace, for ownership walks.
     fn namespace(&self) -> &dyn constellation_meta::delegation::Namespace;
     /// Whether the metadata tree has dirty keys to publish.
@@ -1256,14 +1262,7 @@ impl Replica for Meta {
     }
 
     fn manifest(&self, ino: Ino) -> Option<Vec<u8>> {
-        MetaStore::manifest(self, ino).ok().flatten()
-    }
-
-    fn entry_exists(&self, parent: Ino, name: &str) -> bool {
-        MetaStore::lookup(self, parent, name)
-            .ok()
-            .flatten()
-            .is_some()
+        Meta::must_manifest(self, ino)
     }
 
     fn lookup_ino(&self, parent: Ino, name: &str) -> Option<Ino> {
@@ -1294,7 +1293,7 @@ impl Replica for Meta {
         };
         let mut out: Vec<Ino> = names
             .into_iter()
-            .filter_map(|(parent, name)| MetaStore::lookup(self, parent, name).ok().flatten())
+            .filter_map(|(parent, name)| Meta::must_lookup(self, parent, name))
             .filter(|a| a.kind != constellation_fs_core::types::InodeKind::Dir && a.nlink > 1)
             .map(|a| a.ino)
             .collect();
@@ -2175,6 +2174,13 @@ impl Replica for Meta {
         self.session().note_frontier(pos)
     }
 
+    fn ownership_read(
+        &self,
+        decide: &mut dyn FnMut(&constellation_meta::delegation::OwnershipView<'_>),
+    ) -> Result<(), constellation_meta::ReadFault> {
+        Meta::ownership_read(self, |rows| decide(rows))
+    }
+
     fn namespace(&self) -> &dyn constellation_meta::delegation::Namespace {
         self
     }
@@ -2247,18 +2253,7 @@ impl Replica for Meta {
     }
 
     fn is_under(&self, ino: Ino, dir: Ino) -> bool {
-        use constellation_meta::delegation::Namespace;
-        let mut cur = ino;
-        for _ in 0..4096 {
-            if cur == dir {
-                return true;
-            }
-            match self.primary_parent(cur) {
-                Some(p) if p != cur => cur = p,
-                _ => return false,
-            }
-        }
-        false
+        Meta::is_under(self, ino, dir)
     }
 
     fn note_grant_horizon(&self, until: WaitMs, now: Now) -> bool {

@@ -513,10 +513,24 @@ impl EngineControl {
             },
             delegation: {
                 let v = &core.delegation;
+                // (One read, and no wait: this is a diagnostic.)
+                let (table, table_error) = match self.delegation_rows() {
+                    Ok(table) => (table, None),
+                    Err(error) => (Default::default(), Some(error)),
+                };
+                let reads = self.meta.read_fault_stats();
                 api::DelegationReport {
                     enabled: core.delegation_enabled,
-                    table: self.list_delegations(),
-                    streams: self.list_delegation_streams(),
+                    table: self.table_status(&table),
+                    streams: self.stream_status(&table),
+                    reads: api::OwnershipReadStatus {
+                        errors: reads.errors,
+                        waiting_ms: reads
+                            .waiting
+                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                        last_error: reads.last,
+                        table_error,
+                    },
                     mine: v.mine.clone(),
                     gens: v.gens.clone(),
                     install_waiting: v
@@ -1238,9 +1252,26 @@ impl EngineControl {
         })
     }
 
-    pub(crate) fn list_delegations(&self) -> Vec<api::DelegationStatus> {
+    /// The table, read once: an unreadable one is an error, never a wait.
+    fn delegation_rows(
+        &self,
+    ) -> std::result::Result<constellation_meta::delegation::DelegationTable, String> {
         self.meta
-            .delegation_table()
+            .ownership_read(|rows| rows.table())
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn list_delegations(
+        &self,
+    ) -> std::result::Result<Vec<api::DelegationStatus>, String> {
+        Ok(self.table_status(&self.delegation_rows()?))
+    }
+
+    fn table_status(
+        &self,
+        table: &constellation_meta::delegation::DelegationTable,
+    ) -> Vec<api::DelegationStatus> {
+        table
             .iter()
             .map(|d| self.delegation_row(d.dir, d.node, d.gen, d.kind))
             .collect()
@@ -1263,9 +1294,11 @@ impl EngineControl {
     }
 
     /// The table per node: one entry per stream with its subtrees.
-    pub(crate) fn list_delegation_streams(&self) -> Vec<api::DelegationStreamStatus> {
-        self.meta
-            .delegation_table()
+    fn stream_status(
+        &self,
+        table: &constellation_meta::delegation::DelegationTable,
+    ) -> Vec<api::DelegationStreamStatus> {
+        table
             .streams()
             .map(|st| api::DelegationStreamStatus {
                 node: st.node,

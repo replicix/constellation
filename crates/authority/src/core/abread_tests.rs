@@ -2796,29 +2796,150 @@ fn an_own_stream_read_without_p2p_ends_unserved_when_its_tail_fails() {
     assert_eq!(container(&h, "rd_tail_refuse"), 0);
 }
 
-/// The core's ownership keys come from `lookup_ino`: a name that cannot be
-/// read is waited for, never answered as absent.
-#[test]
-fn an_unreadable_name_is_not_an_absent_one() {
-    use constellation_meta::delegation::answers_only_after_repair;
+/// `/d` and the file `/f`, also linked as `/g`, with a manifest.
+fn named_store() -> (constellation_meta::Meta, u64, u64) {
+    use constellation_meta::LogRecord;
     let meta = constellation_meta::Meta::open_in_memory().unwrap();
     let dir = meta.allocate_ino(ROOT_INO).unwrap();
-    meta.apply_records(&[constellation_meta::LogRecord::Mkdir {
-        parent: ROOT_INO,
-        name: "d".into(),
-        ino: dir,
-        mode: 0o755,
-        uid: 0,
-        gid: 0,
-        time_ns: 1,
-    }])
-    .unwrap();
-    let row = meta.swap_dentry_row_for_tests(ROOT_INO, "d", &[0xff; 3]);
-    let found = answers_only_after_repair(
-        || Replica::lookup_ino(&meta, ROOT_INO, "d"),
-        || {
-            meta.swap_dentry_row_for_tests(ROOT_INO, "d", &row);
+    let f = meta.allocate_ino(ROOT_INO).unwrap();
+    meta.apply_records(&[
+        LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "d".into(),
+            ino: dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
         },
+        LogRecord::Create {
+            parent: ROOT_INO,
+            name: "f".into(),
+            ino: f,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        },
+        LogRecord::Link {
+            parent: ROOT_INO,
+            name: "g".into(),
+            ino: f,
+            time_ns: 1,
+        },
+    ])
+    .unwrap();
+    (meta, dir, f)
+}
+
+/// What the core reads of a name or a manifest to decide on is read again
+/// when it fails, never answered as absent.
+#[test]
+fn an_unreadable_name_is_not_an_absent_one() {
+    let (meta, dir, f) = named_store();
+    let failed = |check: &dyn Fn()| {
+        let before = meta.read_fault_stats().errors;
+        meta.fail_ownership_reads_for_tests(0, 2);
+        check();
+        assert_eq!(meta.read_fault_stats().errors, before + 2);
+    };
+    failed(&|| assert_eq!(Replica::lookup_ino(&meta, ROOT_INO, "d"), Some(dir)));
+    let unlink = MutateOp::Unlink {
+        parent: ROOT_INO,
+        name: "g".into(),
+    };
+    failed(&|| assert_eq!(Replica::linked_victims(&meta, &unlink), vec![f]));
+    let empty = constellation_fs_core::Manifest {
+        layout: replicix_chunkfmt::ChunkLayout::new(4096),
+        file_len: 0,
+        chunks: constellation_fs_core::ChunkInfo::Inline(Default::default()),
+    }
+    .encode();
+    meta.set_manifest_dirty(f, None, &empty, 0, None, None, &[])
+        .unwrap();
+    let manifest = Replica::manifest(&meta, f);
+    assert!(manifest.is_some());
+    failed(&|| assert_eq!(Replica::manifest(&meta, f), manifest));
+    failed(&|| assert!(Replica::is_under(&meta, f, ROOT_INO)));
+}
+
+/// A core step decides on the clock it began with, so its waits for a failed
+/// ownership read end at half the expiry margin, by the step's own end: the
+/// process stops there (a panic in tests) and none of its actions leaves.
+#[test]
+fn a_step_that_waits_too_long_never_finishes() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    h.core.cfg.expiry_margin_ms = 60;
+    h.meta.fail_ownership_reads_for_tests(0, u32::MAX);
+    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        read(&mut h, 119, dir);
+    }));
+    let panic = step.expect_err("the step answered without the table");
+    let why = panic.downcast_ref::<String>().expect("a message");
+    assert!(why.contains("bound here: 30ms"), "{why}");
+    assert!(h.meta.store_fenced());
+}
+
+/// The step's bound does not outlive it, and a shorter fault is waited out:
+/// the step answers as it would have.
+#[test]
+fn a_step_waits_a_short_fault_out() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    let (mut sound, sound_dir, _renew) = holder(SubtreeKind::Sticky);
+    h.meta.fail_ownership_reads_for_tests(0, 2);
+    let out = read(&mut h, 120, dir);
+    assert_eq!(h.meta.read_fault_stats().errors, 2);
+    let want = read(&mut sound, 120, sound_dir);
+    assert_eq!(format!("{out:?}"), format!("{want:?}"));
+}
+
+/// The grant's last check (`Core::root_rows_unshipped_under`) runs under the
+/// delegation gate: a read that fails there is "not decided" at once, which
+/// refuses the grant; it never waits, nor takes the row as elsewhere.
+#[test]
+fn the_grants_last_check_never_waits() {
+    let (h, dir, _renew) = holder(SubtreeKind::Sticky);
+    // An own-root row to look at: a queued op whose keys take a lookup.
+    let rid = Rid {
+        node: 3,
+        incarnation: 1,
+        seq: 9_001,
+    };
+    let op = MutateOp::Unlink {
+        parent: ROOT_INO,
+        name: "a".into(),
+    };
+    h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+    assert!(!h.core.root_rows_unshipped_under(dir, &h.meta));
+    h.meta.fail_ownership_reads_for_tests(0, u32::MAX);
+    assert!(h.core.root_rows_unshipped_under(dir, &h.meta));
+    assert_eq!(h.meta.read_fault_stats().errors, 1, "it read again");
+    assert!(!h.meta.store_fenced());
+}
+
+/// The grant's last check runs under the delegation gate: a read that fails
+/// there refuses the grant at once instead of waiting.
+#[test]
+fn a_grant_is_refused_on_a_failed_read_under_the_gate() {
+    let (meta, dir, _) = named_store();
+    let refused = std::cell::Cell::new(None);
+    let grant = constellation_meta::LogRecord::delegate_one(
+        3,
+        7,
+        dir,
+        constellation_meta::SubtreeKind::Placed,
     );
-    assert_eq!(found, Some(dir));
+    meta.fail_ownership_reads_for_tests(0, u32::MAX);
+    let journaled = Replica::apply_grant_journaled(&meta, &[grant], &mut || {
+        let read = Replica::ownership_read(&meta, &mut |rows| {
+            let _ = rows.child_ino(ROOT_INO, "d");
+        });
+        refused.set(Some(read.is_err()));
+        read.is_err()
+    })
+    .unwrap();
+    assert_eq!((journaled, refused.get()), (false, Some(true)));
+    assert_eq!(meta.read_fault_stats().errors, 1);
+    meta.fail_ownership_reads_for_tests(0, 0);
+    assert!(meta.delegation_table().is_empty());
 }

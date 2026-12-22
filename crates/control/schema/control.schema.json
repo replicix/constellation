@@ -2166,6 +2166,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "reads": {
+          "$ref": "#/$defs/OwnershipReadStatus",
+          "default": {
+            "errors": 0,
+            "last_error": null,
+            "table_error": null,
+            "waiting_ms": null
+          },
+          "description": "The reads ownership is decided on that failed (ADR-65)."
+        },
         "recalls_drained": {
           "format": "uint64",
           "minimum": 0,
@@ -6728,6 +6738,44 @@
         "deadlines",
         "readopted_for_forward",
         "late_ticks"
+      ],
+      "type": "object"
+    },
+    "OwnershipReadStatus": {
+      "description": "ADR-65: the store reads ownership is decided on (the delegation table and\nthe names and parents behind an op's keys) that failed. One that keeps\nfailing stops the daemon, and the next start says why.",
+      "properties": {
+        "errors": {
+          "description": "Failed reads since the daemon opened the store. Not zero: check the\ndisk of the state directory.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_error": {
+          "description": "The last failure: the row and the error.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "table_error": {
+          "description": "Why `table` and `streams` are missing from this answer: the table\ncould not be read. Unset when they are the table.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waiting_ms": {
+          "description": "How long the authority has been waiting for such a read (ms); unset\nwhile it is not.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "errors"
       ],
       "type": "object"
     },

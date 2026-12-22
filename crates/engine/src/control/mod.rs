@@ -656,7 +656,7 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
     unary::<StickyRelease>(r, svc, |s, _, p| ack(s.sticky_release(&p.paths, p.wait)));
     unary::<DesignationListDelegations>(r, svc, |s, _, _| {
         Ok(DelegationListing {
-            delegations: s.list_delegations(),
+            delegations: s.list_delegations().map_err(ControlError::failed)?,
         })
     });
     unary::<DesignationOnline>(r, svc, |s, _, p| ack(s.online(&p.path)));

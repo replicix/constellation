@@ -427,6 +427,24 @@ pub struct StickyHandoverStatus {
     pub holder_given_up: u64,
 }
 
+/// ADR-65: the store reads ownership is decided on (the delegation table and
+/// the names and parents behind an op's keys) that failed. One that keeps
+/// failing stops the daemon, and the next start says why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OwnershipReadStatus {
+    /// Failed reads since the daemon opened the store. Not zero: check the
+    /// disk of the state directory.
+    pub errors: u64,
+    /// How long the authority has been waiting for such a read (ms); unset
+    /// while it is not.
+    pub waiting_ms: Option<u64>,
+    /// The last failure: the row and the error.
+    pub last_error: Option<String>,
+    /// Why `table` and `streams` are missing from this answer: the table
+    /// could not be read. Unset when they are the table.
+    pub table_error: Option<String>,
+}
+
 /// Plan 30 §M11: this node's delegation state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct DelegationReport {
@@ -437,6 +455,9 @@ pub struct DelegationReport {
     /// The same, per node: one entry per stream (plan 46 M1.2 step 9).
     #[serde(default)]
     pub streams: Vec<DelegationStreamStatus>,
+    /// The reads ownership is decided on that failed (ADR-65).
+    #[serde(default)]
+    pub reads: OwnershipReadStatus,
     /// Delegations this node holds, one row per stream: `(dirs, gen, until_ms, stopped,
     /// streamed_through, executed, parked, class)`; `class` is what this
     /// node's own clients' answers wait for (`singleton`, `group`,

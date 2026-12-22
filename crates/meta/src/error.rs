@@ -87,6 +87,12 @@ pub enum MetaError {
     #[error("the store's bootstrap from a commit never finished: remove it and bootstrap again")]
     BootstrapInterrupted,
 
+    /// A row ownership is decided on cannot be read (`store::store_fault`):
+    /// the store is fenced, or refused at open while the recorded fault
+    /// stands. The text says what, and what an operator can do.
+    #[error("store fault: {0}")]
+    StoreFault(String),
+
     #[error("fjall: {0}")]
     Fjall(#[from] fjall::Error),
 
@@ -127,6 +133,7 @@ impl MetaError {
             LockLapsed
             | NotAdmitted
             | BootstrapInterrupted
+            | StoreFault(_)
             | InoReserveExhausted { .. }
             | InoExtension(_)
             | TailDiverged { .. } => Code::Io,

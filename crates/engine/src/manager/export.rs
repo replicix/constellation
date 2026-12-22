@@ -108,12 +108,7 @@ impl Manager {
         // node id, and opening the store here would fail `Locked` and skip
         // the leave below.
         let alive = daemons.answers(&dir).await;
-        let node_id_claimed = alive
-            || (db_path.exists()
-                && Meta::open(&db_path)
-                    .ok()
-                    .and_then(|m| m.kv_get("node_id").ok().flatten())
-                    .is_some());
+        let node_id_claimed = alive || store_claims_node(&db_path);
         if node_id_claimed {
             match daemons.leave(&dir, force).await {
                 Ok(Ok(detail)) => {
@@ -244,5 +239,37 @@ impl Manager {
                 .map_err(failed)?;
         }
         Ok((name, entry))
+    }
+}
+
+/// Whether the store at `db_path` is a node's: it claimed a node id, or it is
+/// refused for a store fault. Such a store may hold unshipped changes:
+/// retiring its node fails and says why, and the state directory stays.
+fn store_claims_node(db_path: &Path) -> bool {
+    if !db_path.exists() {
+        return false;
+    }
+    match Meta::open(db_path) {
+        Ok(meta) => meta.kv_get("node_id").ok().flatten().is_some(),
+        Err(constellation_meta::MetaError::StoreFault(_)) => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An export deletes the state directory of a store no node claimed: a
+    /// store refused for its fault is never taken for one.
+    #[test]
+    fn a_faulted_store_is_a_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        assert!(!store_claims_node(&db));
+        drop(Meta::open(&db).unwrap());
+        assert!(!store_claims_node(&db), "no node id claimed");
+        std::fs::write(db.join("store-fault.json"), b"{").unwrap();
+        assert!(store_claims_node(&db));
     }
 }

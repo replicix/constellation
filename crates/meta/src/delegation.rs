@@ -31,6 +31,7 @@
 use crate::error::MetaError;
 use crate::record::{SubtreeGrant, SubtreeKind};
 use crate::replay::TouchSet;
+use crate::store::store_fault::{FaultRow, ReadFault};
 use crate::store::{ns, Meta};
 use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::Ino;
@@ -38,7 +39,6 @@ use constellation_mtree::keys;
 use fjall::{Readable, SingleWriterWriteTx};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 pub type NodeId = u64;
 /// A delegation generation: minted by the root tenure that grants it, in its
@@ -535,57 +535,139 @@ pub trait Namespace {
     fn primary_parent(&self, ino: Ino) -> Option<Ino>;
 }
 
-// ------------------------------------------- reads with no safe answer
+// ------------------------------------------- one snapshot's ownership
 
-/// The pause before the first re-read of [`must_read`], doubled up to
-/// [`REREAD_PAUSE_MAX`].
-const REREAD_PAUSE_FIRST: Duration = Duration::from_millis(1);
-const REREAD_PAUSE_MAX: Duration = Duration::from_secs(1);
+/// The rows an ownership decision reads, in one snapshot: the table, the
+/// names that build an op's keys, and the walk to the covering subtree. The
+/// first read that fails is kept, the rest are skipped, and
+/// [`Self::done`] returns the failure in place of the answer, so an answer
+/// built on a failed read never leaves. A walk that ends at an inode with no
+/// name is no failure: in one snapshot that inode is an unlinked one, which
+/// no subtree covers.
+pub struct OwnershipView<'a> {
+    meta: &'a Meta,
+    r: fjall::Snapshot,
+    fault: std::cell::RefCell<Option<ReadFault>>,
+}
 
-/// A read that ownership is decided on (ADR-65: a read error is the answer
-/// that blocks): the delegation table, and the namespace rows that place an
-/// op's keys under a subtree. An empty or missing answer would say the root
-/// owns what another node sequences, so no default is safe: the caller waits
-/// here, re-reading, until the store answers. Nothing is served, granted or
-/// sequenced on the thread meanwhile; a persistent fault therefore stalls it
-/// (and, on the core's thread, lets the node's leases lapse).
-pub(crate) fn must_read<T>(
-    what: &'static str,
-    mut read: impl FnMut() -> Result<T, MetaError>,
-) -> T {
-    match read() {
-        Ok(v) => v,
-        Err(error) => read_until_ok(what, error, read),
+impl OwnershipView<'_> {
+    fn read<T>(
+        &self,
+        failed: T,
+        row: impl FnOnce() -> FaultRow,
+        read: impl FnOnce() -> Result<T, MetaError>,
+    ) -> T {
+        if self.failed() {
+            return failed;
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        let read = || self.meta.injected_ownership_fault().and_then(|()| read());
+        match read() {
+            Ok(v) => v,
+            Err(error) => {
+                *self.fault.borrow_mut() = Some(ReadFault { row: row(), error });
+                failed
+            }
+        }
+    }
+
+    /// Whether a read failed: what was computed since is no answer.
+    fn failed(&self) -> bool {
+        self.fault.borrow().is_some()
+    }
+
+    pub(crate) fn done<T>(self, answer: T) -> Result<T, ReadFault> {
+        match self.fault.into_inner() {
+            None => Ok(answer),
+            Some(fault) => Err(fault),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> &fjall::Snapshot {
+        &self.r
+    }
+
+    /// [`Meta::delegation_table`] of this snapshot.
+    pub fn table(&self) -> DelegationTable {
+        let table = self.table_folded();
+        self.meta.less_own_cuts(&self.r, table)
+    }
+
+    /// [`Meta::delegation_table_folded`] of this snapshot.
+    pub fn table_folded(&self) -> DelegationTable {
+        self.read(
+            DelegationTable::default(),
+            || FaultRow::DelegationTable,
+            || read_table_tx(&self.r, self.meta),
+        )
+    }
+
+    /// Every subtree the table lists for stream `gen` (`None`: no such
+    /// stream).
+    pub(crate) fn subtrees_of(&self, gen: Gen) -> Option<BTreeSet<Ino>> {
+        let table = self.table_folded();
+        let stream = table.stream(table.node_of_gen(gen)?, gen)?;
+        Some(stream.subtrees.iter().map(|(dir, _)| *dir).collect())
+    }
+
+    /// The inode `name` names in `parent`.
+    pub fn child_ino(&self, parent: Ino, name: &str) -> Option<Ino> {
+        self.read(
+            None,
+            || FaultRow::Dentry {
+                parent,
+                name: name.to_string(),
+            },
+            || self.meta.child_ino_at(&self.r, parent, name),
+        )
+    }
+
+    /// [`Meta::names_of_ino`] of this snapshot.
+    pub fn names_of_ino(&self, ino: Ino, limit: usize) -> crate::replay::NamePrefix {
+        use crate::replay::NamePrefix;
+        if limit == 0 || ino == ROOT_INO || !self.meta.delegations_any() {
+            return NamePrefix::none();
+        }
+        self.read(
+            NamePrefix::none(),
+            || FaultRow::Names { ino },
+            || {
+                let got = self.meta.names_prefix_at(&self.r, ino, limit)?;
+                #[cfg(any(test, feature = "test-util"))]
+                self.meta
+                    .assert_names_prefix_is_scan(&self.r, ino, limit, &got);
+                Ok(got)
+            },
+        )
+    }
+
+    /// The keys of `op`, with the inodes it takes away or moves.
+    pub fn keys_of(&self, op: &crate::mutate::MutateOp) -> TouchSet {
+        TouchSet::from_op_in_names(op, &|p, n| self.child_ino(p, n), &|i, limit| {
+            self.names_of_ino(i, limit)
+        })
+    }
+
+    /// Who executes an op touching `keys` (see the module doc).
+    pub fn owner_of(&self, keys: &TouchSet) -> Ownership {
+        self.table().resolve(self, keys)
     }
 }
 
-#[cold]
-fn read_until_ok<T>(
-    what: &'static str,
-    mut error: MetaError,
-    mut read: impl FnMut() -> Result<T, MetaError>,
-) -> T {
-    let mut pause = REREAD_PAUSE_FIRST;
-    let mut attempts = 1u64;
-    loop {
-        if attempts.is_power_of_two() {
-            tracing::error!(
-                %error,
-                what,
-                attempts,
-                "an ownership read failed: waiting until it can be read"
-            );
+impl Namespace for OwnershipView<'_> {
+    fn parent_of(&self, dir: Ino) -> Option<Ino> {
+        self.primary_parent(dir)
+    }
+
+    fn primary_parent(&self, ino: Ino) -> Option<Ino> {
+        if ino == ROOT_INO {
+            return None;
         }
-        std::thread::sleep(pause);
-        pause = pause.saturating_mul(2).min(REREAD_PAUSE_MAX);
-        match read() {
-            Ok(v) => {
-                tracing::info!(what, attempts, "the ownership read succeeds again");
-                return v;
-            }
-            Err(e) => error = e,
-        }
-        attempts = attempts.saturating_add(1);
+        self.read(
+            None,
+            || FaultRow::Parent { ino },
+            || ns::parent_of(&self.r, &self.meta.ns, Some(&self.meta.primaries), ino),
+        )
     }
 }
 
@@ -756,10 +838,17 @@ impl Meta {
     /// release row would, while every other replica's table still lists them
     /// as the stream's until the release row. One point read of a small key,
     /// and no look at the node-local cut keys while none was ever written.
+    ///
+    /// Waits out a failed read ([`Meta::must_read`]); a caller that can
+    /// refuse, and any off the core, uses [`Self::ownership_read`].
     pub fn delegation_table(&self) -> DelegationTable {
-        let (r, mut table) = self.read_table_waiting();
+        self.must_own(|view| view.table())
+    }
+
+    /// `table` less the subtrees this node's own streams cut.
+    fn less_own_cuts(&self, r: &impl Readable, mut table: DelegationTable) -> DelegationTable {
         if self.own_cut_any.load(std::sync::atomic::Ordering::Acquire) {
-            let cuts = match self.own_cuts_tx(&r) {
+            let cuts = match self.own_cuts_tx(r) {
                 Ok(cuts) => cuts,
                 Err(error) => {
                     // Fail closed: the keys cannot be read, so every subtree
@@ -798,30 +887,125 @@ impl Meta {
     /// subtrees still listed as its stream's, and the marks of every
     /// stream's cut. For tests, the holder's re-drive and the store fence.
     pub fn delegation_table_folded(&self) -> DelegationTable {
-        self.read_table_waiting().1
+        self.must_own(|view| view.table_folded())
     }
 
-    /// The table's row and the snapshot it was read in ([`must_read`]: an
-    /// unreadable row is never an empty table).
-    fn read_table_waiting(&self) -> (fjall::Snapshot, DelegationTable) {
-        must_read("the delegation table", || {
-            let r = self.db.read_tx();
-            let table = read_table_tx(&r, self)?;
-            Ok((r, table))
+    /// A fresh snapshot to decide ownership in.
+    pub(crate) fn ownership_view(&self) -> OwnershipView<'_> {
+        OwnershipView {
+            meta: self,
+            r: self.db.read_tx(),
+            fault: Default::default(),
+        }
+    }
+
+    /// `decide` on one snapshot, once: the failure when any of its reads
+    /// failed, or once the store is fenced. Never waits, so it may be called
+    /// under a lock. The caller refuses on an error.
+    pub fn ownership_read<T>(
+        &self,
+        decide: impl FnOnce(&OwnershipView<'_>) -> T,
+    ) -> Result<T, ReadFault> {
+        self.check_fence().map_err(|error| ReadFault {
+            row: FaultRow::DelegationTable,
+            error,
+        })?;
+        let view = self.ownership_view();
+        let answer = decide(&view);
+        let done = view.done(answer);
+        if let Err(fault) = &done {
+            self.note_read_fault(fault);
+        }
+        done
+    }
+
+    /// `decide` on one snapshot, for a caller that cannot refuse: a failure
+    /// decides again on a fresh one ([`Meta::must_read`]).
+    pub(crate) fn must_own<T>(&self, mut decide: impl FnMut(&OwnershipView<'_>) -> T) -> T {
+        self.must_read(|| {
+            let view = self.ownership_view();
+            let answer = decide(&view);
+            view.done(answer)
         })
     }
 
     /// The inode `name` names in `parent`, for an ownership check's keys
-    /// ([`TouchSet::from_op_in_names`]): a name that cannot be read is not an
-    /// absent name ([`must_read`]).
+    /// ([`TouchSet::from_op_in_names`]): the dentry's, whether or not the
+    /// inode's own row can be read. A name that cannot be read is not an
+    /// absent name ([`Meta::must_read`]).
     pub fn owned_child_ino(&self, parent: Ino, name: &str) -> Option<Ino> {
-        must_read("a dentry", || self.child_ino(parent, name))
+        self.must_own(|view| view.child_ino(parent, name))
+    }
+
+    /// The entry `name` of `parent`, where a read error must not read as
+    /// "no such entry" ([`Meta::must_read`]).
+    pub fn must_lookup(&self, parent: Ino, name: &str) -> Option<constellation_fs_core::FileAttr> {
+        self.must_read(|| {
+            #[cfg(any(test, feature = "test-util"))]
+            let faulted = self.injected_ownership_fault();
+            #[cfg(not(any(test, feature = "test-util")))]
+            let faulted: Result<(), MetaError> = Ok(());
+            let read = faulted.and_then(|()| self.entry_or_absent(parent, name));
+            read.map_err(|error| ReadFault {
+                row: FaultRow::Entry {
+                    parent,
+                    name: name.to_string(),
+                },
+                error,
+            })
+        })
+    }
+
+    /// `lookup`, with a name whose inode has no row as absent: that was
+    /// read, and is no fault.
+    pub(crate) fn entry_or_absent(
+        &self,
+        parent: Ino,
+        name: &str,
+    ) -> Result<Option<constellation_fs_core::FileAttr>, MetaError> {
+        match crate::MetaStore::lookup(self, parent, name) {
+            Err(MetaError::NoEnt(_)) => Ok(None),
+            read => read,
+        }
+    }
+
+    /// The manifest of `ino`, where a read error must not read as "no
+    /// manifest" ([`Meta::must_read`]).
+    pub fn must_manifest(&self, ino: Ino) -> Option<Vec<u8>> {
+        self.must_read(|| {
+            #[cfg(any(test, feature = "test-util"))]
+            let faulted = self.injected_ownership_fault();
+            #[cfg(not(any(test, feature = "test-util")))]
+            let faulted: Result<(), MetaError> = Ok(());
+            let read = faulted.and_then(|()| crate::MetaStore::manifest(self, ino));
+            read.map_err(|error| ReadFault {
+                row: FaultRow::Manifest { ino },
+                error,
+            })
+        })
+    }
+
+    /// Whether `ino` is `dir` or below it, by its primary names.
+    pub fn is_under(&self, ino: Ino, dir: Ino) -> bool {
+        self.must_own(|view| {
+            let mut cur = ino;
+            for _ in 0..4096 {
+                if cur == dir {
+                    return true;
+                }
+                match view.primary_parent(cur) {
+                    Some(p) if p != cur => cur = p,
+                    _ => return false,
+                }
+            }
+            false
+        })
     }
 
     /// ADR-64: whether a settle on `keys` is answered at a cut, on this
     /// replica's view of the table.
     pub fn settle_at_cut(&self, keys: &TouchSet) -> bool {
-        self.delegation_table().settle_at_cut(self, keys)
+        self.must_own(|view| view.table().settle_at_cut(view, keys))
     }
 
     /// Plan 43 C2: generation `gen`'s configuration as this replica's table
@@ -913,12 +1097,14 @@ impl Meta {
     /// it both go through here.
     pub fn root_fast_path(&self, op: &crate::mutate::MutateOp) -> Option<RootAdmission<'_>> {
         let guard = self.deleg_gate.read().unwrap_or_else(|e| e.into_inner());
+        if self.store_fenced() {
+            return None;
+        }
         if self.delegations_any() {
-            let keys =
-                TouchSet::from_op_in_names(op, &|p, n| self.owned_child_ino(p, n), &|i, limit| {
-                    self.names_of_ino(i, limit)
-                });
-            if !matches!(self.resolve_ownership(&keys), Ownership::Root) {
+            // Under the gate, so it never waits: a read that fails sends the
+            // op to the core.
+            let owner = self.ownership_read(|view| view.owner_of(&view.keys_of(op)));
+            if !matches!(owner, Ok(Ownership::Root)) {
                 return None;
             }
         }
@@ -950,16 +1136,16 @@ impl Meta {
                 keys.inos.insert(ino);
             }
         }
-        !matches!(self.resolve_ownership(&keys), Ownership::Root)
+        // A read error answers "delegated": the core routes the read.
+        !matches!(
+            self.ownership_read(|view| view.owner_of(&keys)),
+            Ok(Ownership::Root)
+        )
     }
 
     /// Who executes an op touching `keys` (see the module doc).
     pub fn resolve_ownership(&self, keys: &TouchSet) -> Ownership {
-        let table = self.delegation_table();
-        if table.is_empty() {
-            return Ownership::Root;
-        }
-        table.resolve(self, keys)
+        self.must_own(|view| view.owner_of(keys))
     }
 
     /// Mint the next delegation generation number (ADR-43): `epoch << 32 | n`,
@@ -1047,31 +1233,6 @@ impl Meta {
     pub fn swap_primary_row_for_tests(&self, ino: Ino, value: &[u8]) -> Vec<u8> {
         self.swap_row_for_tests(&self.primaries, &ino.to_be_bytes(), value)
     }
-}
-
-/// Tests only (`test-util`): `call` reads a row that cannot be read. It must
-/// not answer until `repair` puts the row back; its answer then.
-#[cfg(any(test, feature = "test-util"))]
-pub fn answers_only_after_repair<T: Send>(
-    call: impl FnOnce() -> T + Send,
-    repair: impl FnOnce(),
-) -> T {
-    std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        scope.spawn(move || {
-            let _ = tx.send(call());
-        });
-        // (A call that waits never answers here, however loaded the host.)
-        assert!(
-            matches!(
-                rx.recv_timeout(Duration::from_millis(500)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ),
-            "answered from a row that cannot be read"
-        );
-        repair();
-        rx.recv().expect("the call's answer")
-    })
 }
 
 /// Tests only (`test-util`): a hook run on the calling thread with every
@@ -1173,24 +1334,11 @@ impl Meta {
     /// that remain after a removed one are only known to be all by one more
     /// read).
     pub fn names_of_ino(&self, ino: Ino, limit: usize) -> crate::replay::NamePrefix {
-        use crate::replay::NamePrefix;
-        if limit == 0 || ino == ROOT_INO || !self.delegations_any() {
-            return NamePrefix::none();
-        }
         // (An empty or short answer reads as "these are all the names".)
-        let (r, got) = must_read("an inode's names", || {
-            let r = self.db.read_tx();
-            let got = self.names_prefix_at(&r, ino, limit)?;
-            Ok((r, got))
-        });
-        #[cfg(not(any(test, feature = "test-util")))]
-        drop(r);
-        #[cfg(any(test, feature = "test-util"))]
-        self.assert_names_prefix_is_scan(&r, ino, limit, &got);
-        got
+        self.must_own(|view| view.names_of_ino(ino, limit))
     }
 
-    fn names_prefix_at(
+    pub(crate) fn names_prefix_at(
         &self,
         r: &impl Readable,
         ino: Ino,
@@ -1319,10 +1467,7 @@ impl Namespace for Meta {
         }
         // `None` reads as "no parent": the ownership walk would stop there
         // and answer the root.
-        must_read("an inode's parent", || {
-            let r = self.db.read_tx();
-            ns::parent_of(&r, &self.ns, Some(&self.primaries), ino)
-        })
+        self.must_own(|view| view.primary_parent(ino))
     }
 }
 
@@ -1399,20 +1544,203 @@ mod tests {
         matches!(o, Ownership::Delegated(d) if d.node == 3 && d.gen == 5)
     }
 
+    /// The store fault `call` ends in (a panic in tests, an abort in the
+    /// daemon).
+    fn store_fault_of<T>(call: impl FnOnce() -> T) -> String {
+        let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+        let panic = end.err().expect("answered from a row that cannot be read");
+        let why = panic.downcast_ref::<String>().expect("a message").clone();
+        assert!(why.starts_with("store fault:"), "{why}");
+        why
+    }
+
+    /// Each read the core cannot refuse on waits a transient error out and
+    /// then answers from the row, not from the failure.
     #[test]
-    fn an_unreadable_table_is_never_no_delegations() {
+    fn a_transient_ownership_error_is_read_again() {
+        let meta = Meta::open_in_memory().unwrap();
+        let (d, sub, f) = delegated_store(&meta);
+        let failed = |skip: u32, check: &dyn Fn()| {
+            let before = meta.read_fault_stats().errors;
+            meta.fail_ownership_reads_for_tests(skip, 3);
+            check();
+            let stats = meta.read_fault_stats();
+            assert_eq!(stats.errors, before + 3, "the reads did not fail");
+            assert!(stats.waiting.is_none(), "{stats:?}");
+        };
+        failed(0, &|| {
+            assert!(delegated_to_3(&meta.resolve_ownership(&name_key(d))))
+        });
+        // The walk's read, after the table's.
+        failed(1, &|| {
+            assert!(delegated_to_3(&meta.resolve_ownership(&name_key(sub))))
+        });
+        failed(0, &|| assert!(meta.delegation_table_folded().has_gen(5)));
+        failed(0, &|| assert!(meta.delegation_table().has_gen(5)));
+        failed(0, &|| assert_eq!(meta.names_of_ino(f, 8).names.len(), 2));
+        failed(0, &|| assert_eq!(meta.primary_parent(sub), Some(d)));
+        failed(0, &|| assert!(meta.is_under(sub, d)));
+        failed(0, &|| {
+            assert_eq!(meta.owned_child_ino(ROOT_INO, "d"), Some(d))
+        });
+        failed(0, &|| {
+            assert_eq!(meta.must_lookup(d, "g").map(|a| a.ino), Some(f))
+        });
+        // A name whose inode has no row was read: no fault.
+        let mut tx = meta.db.write_tx();
+        tx.remove(&meta.ns, keys::inode(f));
+        tx.commit().unwrap();
+        assert!(meta.must_lookup(d, "g").is_none());
+        assert_eq!(meta.owned_child_ino(d, "g"), Some(f));
+        assert!(!meta.store_fenced());
+    }
+
+    /// A row that never decodes is not waited for: the store is fenced, the
+    /// fault recorded, and nothing is admitted, journaled or synced after.
+    #[test]
+    fn an_undecodable_row_fences_the_store() {
+        let meta = Meta::open_in_memory().unwrap();
+        let (d, sub, f) = delegated_store(&meta);
+        let create = crate::mutate::MutateOp::Mkdir {
+            parent: ROOT_INO,
+            name: "new".into(),
+            ino: meta.allocate_ino(ROOT_INO).unwrap(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        assert!(meta.root_fast_path(&create).is_some());
+        meta.swap_primary_row_for_tests(sub, BAD);
+        let why = store_fault_of(|| meta.resolve_ownership(&name_key(sub)));
+        assert!(why.contains(&format!("the parent of inode {sub}")), "{why}");
+        assert_eq!(meta.read_fault_stats().errors, 1, "read again");
+        assert!(meta.store_fenced());
+        assert!(meta.root_fast_path(&create).is_none());
+        assert!(meta.read_delegated(d, None));
+        assert!(meta.ownership_read(|v| v.table()).is_err());
+        assert!(matches!(meta.sync(), Err(MetaError::StoreFault(_))));
+        assert!(matches!(
+            crate::execute_mutate(&meta, &create, None),
+            Err(MetaError::StoreFault(_))
+        ));
+        assert_eq!(meta.child_ino(ROOT_INO, "new").unwrap(), None);
+        // With no delegation the fast path reads no row: the fence is all.
+        let plain = Meta::open_in_memory().unwrap();
+        assert!(plain.root_fast_path(&create).is_some());
+        plain.fail_ownership_reads_for_tests(0, u32::MAX);
+        store_fault_of(|| plain.owned_child_ino(ROOT_INO, "d"));
+        assert!(plain.root_fast_path(&create).is_none());
+        // The other rows of the walk and the keys, each on a store of its own.
+        for (what, swap) in [
+            ("the delegation table", 0),
+            ("the names of inode", 1),
+            ("the dentry", 2),
+        ] {
+            let meta = Meta::open_in_memory().unwrap();
+            let (d2, _, f2) = delegated_store(&meta);
+            assert_eq!((d2, f2), (d, f));
+            let why = match swap {
+                0 => {
+                    meta.swap_table_row_for_tests(BAD);
+                    store_fault_of(|| meta.resolve_ownership(&name_key(d)))
+                }
+                1 => {
+                    meta.swap_primary_row_for_tests(f, BAD);
+                    store_fault_of(|| meta.names_of_ino(f, 8))
+                }
+                _ => {
+                    meta.swap_dentry_row_for_tests(ROOT_INO, "d", BAD);
+                    store_fault_of(|| meta.owned_child_ino(ROOT_INO, "d"))
+                }
+            };
+            assert!(why.contains(what), "{why}");
+        }
+    }
+
+    /// An I/O error that lasts ends the wait at the step's bound, which all
+    /// the waits of a step share; outside a step each wait has its own.
+    #[test]
+    fn a_wait_ends_at_the_steps_bound() {
+        use crate::StepWaits;
+        let ms = std::time::Duration::from_millis;
         let meta = Meta::open_in_memory().unwrap();
         let (d, ..) = delegated_store(&meta);
-        let row = meta.swap_table_row_for_tests(BAD);
-        let repair = |meta: &Meta| {
-            meta.swap_table_row_for_tests(&row);
+        let why = {
+            let _step = StepWaits::bounded(ms(20));
+            meta.fail_ownership_reads_for_tests(0, u32::MAX);
+            store_fault_of(|| meta.resolve_ownership(&name_key(d)))
         };
-        let owner =
-            answers_only_after_repair(|| meta.resolve_ownership(&name_key(d)), || repair(&meta));
-        assert!(delegated_to_3(&owner), "{owner:?}");
-        meta.swap_table_row_for_tests(BAD);
-        let folded = answers_only_after_repair(|| meta.delegation_table_folded(), || repair(&meta));
-        assert!(folded.has_gen(5));
+        assert!(why.contains("bound here: 20ms"), "{why}");
+        assert!(meta.store_fenced());
+        // What an earlier wait of the step used is gone for the next.
+        let meta = Meta::open_in_memory().unwrap();
+        let (d, ..) = delegated_store(&meta);
+        let step = StepWaits::bounded(ms(10_000));
+        meta.fail_ownership_reads_for_tests(0, 4);
+        assert!(delegated_to_3(&meta.resolve_ownership(&name_key(d))));
+        let left = crate::store::store_fault::wait_left();
+        // (Pauses of 1, 2, 4 and 8 ms.)
+        assert!(left <= ms(10_000 - 15), "{left:?} left");
+        drop(step);
+        assert_eq!(crate::store::store_fault::wait_left(), ms(500));
+    }
+
+    /// The root's fast path holds the delegation gate: a read that fails
+    /// sends the op to the core at once, and a grant gets the gate.
+    #[test]
+    fn the_fast_path_never_waits_under_the_gate() {
+        let meta = Meta::open_in_memory().unwrap();
+        delegated_store(&meta);
+        let e = meta.allocate_ino(ROOT_INO).unwrap();
+        // The root's own, so admitted while the rows can be read.
+        let op = crate::mutate::MutateOp::Mkdir {
+            parent: ROOT_INO,
+            name: "e".into(),
+            ino: e,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        assert!(meta.root_fast_path(&op).is_some());
+        meta.fail_ownership_reads_for_tests(0, u32::MAX);
+        assert!(meta.root_fast_path(&op).is_none());
+        // One read of one attempt: it did not wait.
+        assert_eq!(meta.read_fault_stats().errors, 1);
+        assert!(!meta.store_fenced());
+        // A grant beside fast paths that keep failing.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        assert!(meta.root_fast_path(&op).is_none());
+                    }
+                });
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let meta = &meta;
+            scope.spawn(move || {
+                let grant = LogRecord::delegate_one(4, 6, ROOT_INO, SubtreeKind::Placed);
+                let _ = tx.send(meta.apply_adopted_records(&[grant], None));
+            });
+            let granted = rx.recv_timeout(std::time::Duration::from_secs(60));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            granted.expect("the grant waits for the gate").unwrap();
+        });
+        meta.fail_ownership_reads_for_tests(0, 0);
+        assert!(meta.delegation_table().has_gen(6));
+    }
+
+    /// A strict read of a name whose owner cannot be read is not the root's
+    /// to serve.
+    #[test]
+    fn a_read_of_an_unknown_owner_is_routed() {
+        let meta = Meta::open_in_memory().unwrap();
+        delegated_store(&meta);
+        assert!(!meta.read_delegated(ROOT_INO, Some("f")));
+        meta.fail_ownership_reads_for_tests(0, 1);
+        assert!(meta.read_delegated(ROOT_INO, Some("f")));
+        assert!(!meta.read_delegated(ROOT_INO, Some("f")));
     }
 
     #[test]
@@ -1421,61 +1749,16 @@ mod tests {
         let row = {
             let meta = Meta::open(dir.path()).unwrap();
             delegated_store(&meta);
-            let row = meta.swap_table_row_for_tests(BAD);
-            meta.sync().unwrap();
-            row
+            meta.swap_table_row_for_tests(BAD)
         };
-        let opened = Meta::open(dir.path());
-        assert!(opened.is_err(), "opened with the table's check off");
-        drop(row);
-    }
-
-    #[test]
-    fn an_unreadable_parent_is_never_the_roots() {
-        let meta = Meta::open_in_memory().unwrap();
-        let (_, sub, _) = delegated_store(&meta);
-        let row = meta.swap_primary_row_for_tests(sub, BAD);
-        let owner = answers_only_after_repair(
-            || meta.resolve_ownership(&name_key(sub)),
-            || {
-                meta.swap_primary_row_for_tests(sub, &row);
-            },
-        );
-        assert!(delegated_to_3(&owner), "{owner:?}");
-    }
-
-    #[test]
-    fn unreadable_names_are_never_no_names() {
-        let meta = Meta::open_in_memory().unwrap();
-        let (.., f) = delegated_store(&meta);
-        let row = meta.swap_primary_row_for_tests(f, BAD);
-        let names = answers_only_after_repair(
-            || meta.names_of_ino(f, 8),
-            || {
-                meta.swap_primary_row_for_tests(f, &row);
-            },
-        );
-        assert_eq!(names.names.len(), 2);
-    }
-
-    #[test]
-    fn an_unreadable_name_is_not_an_absent_one_on_the_fast_path() {
-        let meta = Meta::open_in_memory().unwrap();
-        delegated_store(&meta);
-        // Removing `/d` takes the delegated directory itself.
-        let op = crate::mutate::MutateOp::Rmdir {
-            parent: ROOT_INO,
-            name: "d".into(),
+        let Err(MetaError::StoreFault(why)) = Meta::open(dir.path()).map(drop) else {
+            panic!("opened with the table's check off");
         };
-        assert!(meta.root_fast_path(&op).is_none());
-        let row = meta.swap_dentry_row_for_tests(ROOT_INO, "d", BAD);
-        let admitted = answers_only_after_repair(
-            || meta.root_fast_path(&op).is_some(),
-            || {
-                meta.swap_dentry_row_for_tests(ROOT_INO, "d", &row);
-            },
+        assert!(
+            why.contains("the delegation table") && why.contains("no command repairs"),
+            "{why}"
         );
-        assert!(!admitted);
+        assert!(row.len() > BAD.len());
     }
 
     /// `/` (1), `/D1` (2), `/D2` (3), `/D1/D3` (4); file 10 under D3,

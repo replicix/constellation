@@ -692,6 +692,7 @@ impl Meta {
         // core), then its fencing token on this node's clock now (refused,
         // `LockLapsed`). Nothing is written yet, so a refusal drops the
         // transaction unwritten.
+        self.check_fence()?;
         journal::PendingAdmission::check_at_write()?;
         // This node's own execution as the delegate of a generation its
         // takeover gate ended (`Meta::strand_for_takeover` marks every own
@@ -1487,19 +1488,20 @@ impl Meta {
         if !self.own_cut_any.load(Ordering::Acquire) {
             return Default::default();
         }
-        let r = self.db.read_tx();
-        match own_cut_dirs_tx(&r, &self.local, gen) {
-            Ok(dirs) => dirs,
-            Err(error) => {
-                tracing::error!(%error, gen, "the own-cut key cannot be read: every subtree of the stream is taken as cut");
-                let table = self.delegation_table_folded();
-                table
-                    .node_of_gen(gen)
-                    .and_then(|node| table.stream(node, gen))
-                    .map(|s| s.subtrees.iter().map(|(d, _)| *d).collect())
-                    .unwrap_or_default()
-            }
-        }
+        // The table of the fallback is the cut's own snapshot: a later one may
+        // no longer list the stream. (A stream that one does not list holds
+        // no subtree to cut.)
+        self.must_read(|| {
+            let view = self.ownership_view();
+            let dirs = match own_cut_dirs_tx(view.snapshot(), &self.local, gen) {
+                Ok(dirs) => dirs,
+                Err(error) => {
+                    tracing::error!(%error, gen, "the own-cut key cannot be read: every subtree of the stream is taken as cut");
+                    view.subtrees_of(gen).unwrap_or_default()
+                }
+            };
+            view.done(dirs)
+        })
     }
 
     /// The generations this node holds an own-cut key for, with their
@@ -1561,18 +1563,27 @@ impl Meta {
         if !self.own_cut_any.load(Ordering::Acquire) {
             return Ok(());
         }
-        if self.own_cut_dirs(gen).is_empty() {
-            return Ok(());
+        // It can refuse, so it never waits: a read error, or an unreadable
+        // cut key, counts as touching the cut.
+        let touches = self.ownership_read(|view| {
+            match own_cut_dirs_tx(view.snapshot(), &self.local, gen) {
+                Ok(dirs) if dirs.is_empty() => return false,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(%error, gen, "the own-cut key cannot be read: refusing the execution");
+                    return true;
+                }
+            }
+            view.table_folded().touches_cut(view, &view.keys_of(op), gen)
+        });
+        match touches {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                self.deleg_exec_in_cut.fetch_add(1, Ordering::Relaxed);
+                Err(MetaError::NotAdmitted)
+            }
+            Err(_) => Err(MetaError::NotAdmitted),
         }
-        let keys =
-            TouchSet::from_op_in_names(op, &|p, n| self.owned_child_ino(p, n), &|i, limit| {
-                self.names_of_ino(i, limit)
-            });
-        if self.delegation_table_folded().touches_cut(self, &keys, gen) {
-            self.deleg_exec_in_cut.fetch_add(1, Ordering::Relaxed);
-            return Err(MetaError::NotAdmitted);
-        }
-        Ok(())
     }
 
     /// L1: the `(epoch, idx)` of generation `gen`'s newest own row whose root
@@ -4615,7 +4626,7 @@ mod root_substitution_tests {
     }
 
     /// An own-cut key that cannot be read cuts every subtree of the stream,
-    /// which takes the table: an unreadable one is waited for, never read as
+    /// which takes the table: one that fails is read again, never taken as
     /// "no subtree was cut".
     #[test]
     fn an_unreadable_own_cut_key_and_table_never_cut_nothing() {
@@ -4625,20 +4636,24 @@ mod root_substitution_tests {
         let mut tx = meta.db.write_tx();
         tx.insert(&meta.local, "deleg_own_cut:5", [0xff, 0xfe]);
         tx.commit().unwrap();
-        let row = meta.swap_table_row_for_tests(&[0xff; 3]);
-        let cut = crate::delegation::answers_only_after_repair(
-            || meta.own_cut_dirs(5),
-            || {
-                meta.swap_table_row_for_tests(&row);
-            },
-        );
-        assert_eq!(cut, BTreeSet::from([d, e]));
+        meta.fail_ownership_reads_for_tests(0, 2);
+        assert_eq!(meta.own_cut_dirs(5), BTreeSet::from([d, e]));
+        assert_eq!(meta.read_fault_stats().errors, 2);
+        // The fence refuses all of it, the uncut subtree too.
+        let in_e = MutateOp::Unlink {
+            parent: e,
+            name: "x".into(),
+        };
+        assert!(matches!(
+            meta.refuse_in_cut(&in_e, 5),
+            Err(MetaError::NotAdmitted)
+        ));
     }
 
-    /// The store fence's keys name the inode an op takes a name of: a name
-    /// that cannot be read is waited for, not left out of the keys.
+    /// The store fence can refuse, so it does on a read that fails, at once:
+    /// the table, or the name an op takes away.
     #[test]
-    fn the_cut_fence_waits_for_an_unreadable_name() {
+    fn the_cut_fence_refuses_on_a_failed_read() {
         let (meta, d, _) = cut_fixture();
         meta.delegate_cut(1, 5, &[d], 0, Default::default())
             .unwrap();
@@ -4647,15 +4662,20 @@ mod root_substitution_tests {
             parent: ROOT_INO,
             name: "e".into(),
         };
-        let before = meta.refuse_in_cut(&op, 5).is_ok();
-        let row = meta.swap_dentry_row_for_tests(ROOT_INO, "e", &[0xff; 3]);
-        let after = crate::delegation::answers_only_after_repair(
-            || meta.refuse_in_cut(&op, 5).is_ok(),
-            || {
-                meta.swap_dentry_row_for_tests(ROOT_INO, "e", &row);
-            },
-        );
-        assert_eq!(before, after);
+        meta.refuse_in_cut(&op, 5).expect("outside the cut");
+        for skip in 0..2 {
+            meta.fail_ownership_reads_for_tests(skip, 1);
+            let before = meta.read_fault_stats().errors;
+            let refused = meta.refuse_in_cut(&op, 5);
+            assert!(
+                matches!(refused, Err(MetaError::NotAdmitted)),
+                "read {skip}: {refused:?}"
+            );
+            assert_eq!(meta.read_fault_stats().errors, before + 1);
+        }
+        // None of them counts as an execution the core let into the cut.
+        assert_eq!(meta.take_deleg_exec_in_cut(), 0);
+        meta.refuse_in_cut(&op, 5).expect("outside the cut");
     }
 
     /// ADR-69: a restart seeds `shipped` below this node's unshipped

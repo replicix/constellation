@@ -713,14 +713,15 @@ mod tests {
 
     /// The admission's keys name the inode an unlink takes a name of: `/d/g`
     /// is also `/f`, the root's, so the stream alone does not own the unlink.
-    /// A name that cannot be read is waited for, not left out of the keys.
+    /// A read that fails refuses the admission at once, on the clock it was
+    /// given: it waits for nothing while its grant runs out.
     #[test]
-    fn the_admission_waits_for_an_unreadable_name() {
+    fn the_admission_refuses_on_a_failed_read() {
         use constellation_fs_core::types::ROOT_INO;
-        use constellation_meta::delegation::answers_only_after_repair;
         use constellation_meta::{LogRecord, Meta, MutateOp};
         let meta = Meta::open_in_memory().unwrap();
         let dir = meta.allocate_ino(ROOT_INO).unwrap();
+        let own_ino = meta.allocate_ino(dir).unwrap();
         let f = meta.allocate_ino(ROOT_INO).unwrap();
         meta.apply_records(&[
             LogRecord::Mkdir {
@@ -747,6 +748,15 @@ mod tests {
                 ino: f,
                 time_ns: 1,
             },
+            LogRecord::Create {
+                parent: dir,
+                name: "own".into(),
+                ino: own_ino,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
             LogRecord::delegate_one(3, 7, dir, constellation_meta::SubtreeKind::Sticky),
         ])
         .unwrap();
@@ -761,14 +771,32 @@ mod tests {
         };
         let now = Now::same(0);
         assert!(view.admit_for(&meta, &op, now).is_none());
-        let row = meta.swap_dentry_row_for_tests(dir, "g", &[0xff; 3]);
-        let admitted = answers_only_after_repair(
-            || view.admit_for(&meta, &op, now).is_some(),
-            || {
-                meta.swap_dentry_row_for_tests(dir, "g", &row);
-            },
-        );
-        assert!(!admitted);
+        // The stream's own file: admitted while every row can be read.
+        let own = MutateOp::Unlink {
+            parent: dir,
+            name: "own".into(),
+        };
+        drop(view.admit_for(&meta, &own, now).expect("the stream's own"));
+        let errors = || meta.read_fault_stats().errors;
+        // Each read of the admission in turn, until none is left to fail.
+        let mut reads = 0;
+        loop {
+            let before = errors();
+            meta.fail_ownership_reads_for_tests(reads, 1);
+            let admitted = view.admit_for(&meta, &own, now).is_some();
+            if errors() == before {
+                assert!(admitted, "no read failed");
+                break;
+            }
+            assert!(!admitted, "admitted over failed read {reads}");
+            assert_eq!(errors(), before + 1, "it read again");
+            assert_eq!(view.in_flight.load(std::sync::atomic::Ordering::Acquire), 0);
+            reads += 1;
+        }
+        assert!(reads >= 3, "the name, the table and the walk: {reads}");
+        meta.fail_ownership_reads_for_tests(0, 0);
+        assert!(view.admit_for(&meta, &own, now).is_some());
+        assert!(!meta.store_fenced());
     }
 
     /// ADR-56 review P1 (`cargo test --release -p constellation-engine --lib
@@ -1143,24 +1171,35 @@ impl DelegateView {
             return None;
         }
         drop(g);
-        // The inodes the op takes away or moves count, as at the core
-        // (`keys_of_op_in`): an unlink or a rename of a link in the
-        // subtree to a file the root owns changes that file.
-        let keys = constellation_meta::TouchSet::from_op_in_names(
-            op,
-            &|p, n| meta.owned_child_ino(p, n),
-            &|i, limit| meta.names_of_ino(i, limit),
-        );
-        // One read of the table serves the owner and the honoured check.
-        let table = meta.delegation_table();
-        if table.is_empty() {
-            return None;
-        }
-        let constellation_meta::delegation::Ownership::Delegated(d) = table.resolve(meta, &keys)
-        else {
-            return None;
-        };
         let now = now.honour.0;
+        // The keys (with the inodes the op takes away or moves, as at the
+        // core: `keys_of_op_in`; an unlink or a rename of a link in the
+        // subtree to a file the root owns changes that file), the table and
+        // the walks in one snapshot. It never waits: `now` and the entries
+        // would be old by then, so a read that fails sends the op to the core.
+        meta.ownership_read(|rows| {
+            let keys = rows.keys_of(op);
+            // One read of the table serves the owner and the honoured check.
+            let table = rows.table();
+            let constellation_meta::delegation::Ownership::Delegated(d) =
+                table.resolve(rows, &keys)
+            else {
+                return None;
+            };
+            self.admit_owned(rows, &table, &keys, d, now)
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn admit_owned(
+        &self,
+        rows: &constellation_meta::delegation::OwnershipView<'_>,
+        table: &constellation_meta::delegation::DelegationTable,
+        keys: &constellation_meta::TouchSet,
+        d: constellation_meta::delegation::Delegation,
+        now: i64,
+    ) -> Option<DelegateAdmission<'_>> {
         // Counted before the check under the same lock a `stop` takes:
         // once `stop` returns, no new admission of that generation
         // exists and every earlier one is counted.
@@ -1173,7 +1212,7 @@ impl DelegateView {
         // A subtree the stream grew by and this node does not honour yet is
         // the core's (parked until the record is committed and the root's
         // answer is here).
-        if table.touches_unhonoured(meta, &keys, gen, dirs) {
+        if table.touches_unhonoured(rows, keys, gen, dirs) {
             return None;
         }
         self.in_flight

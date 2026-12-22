@@ -44,9 +44,6 @@
 >       a live grant (no seed; reachability to be decided first);
 >     - the sequencer that decides `ABANDONED` and loses the lease before its
 >       inbox drain acknowledges the batch position (reachability first);
->     - the delegation table's reads that default to an empty table on a read
->       error (`crates/meta/src/delegation.rs`), which resolves ownership to
->       the root;
 >     - the `ack-latency` topology 5 guard (placement on, no backups after any
 >       phase) and the G1 and G2 runs that need it;
 >     - three harness flakes, then the catalogue at 3 runs;

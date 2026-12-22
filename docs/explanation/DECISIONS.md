@@ -7194,6 +7194,47 @@ See: `Core::journal_drained` (`crates/authority/src/core/jobs.rs`),
 `release_guard` (`crates/engine/src/authority_driver.rs`),
 `Meta::fail_journal_emptiness_reads_for_tests`.
 
+**Ownership reads** (2026-12-21, revised 2026-12-22): the rule holds for the
+reads that decide who sequences an op: the delegation table's row, and the
+dentry, parent and name rows that place the op's keys under a subtree. A failed
+read had answered "no delegations" or "no such name", so a root could sequence
+in a subtree another node holds. The rows of one decision are read in one
+snapshot (`delegation::OwnershipView`), and a failure takes the place of the
+whole answer. Then:
+
+- *A caller that can refuse, refuses at once* (`Meta::ownership_read`): the
+  root's and the delegate's fast paths send the op to the core, a strict read is
+  routed, the store's cut fence answers `NotAdmitted`, the grant's last check
+  refuses the grant, `status` and `delegations` report the error. None of them
+  waits: they run under the delegation gate, a lock or a write, or on a clock
+  that would be old after a wait.
+- *The core's step has no such answer* (most of its callers recall, forget, void
+  or grant on what the table lists), so it reads again (`Meta::must_read`), for a
+  transient I/O error only. All the waits of one step share half the expiry
+  margin: the step decides on the clock it began with, and what it honours stops
+  a margin before its end. A shutdown, a handover or a suspend therefore waits
+  for it no longer than that.
+- *Any other error, or the bound passed, is a store fault*
+  (`crates/meta/src/store/store_fault.rs`): a row that does not decode, or a
+  store that only a reopen clears, does not heal in the process. The store is
+  fenced (no admission, no journaled row, no successful sync), the fault (row
+  and error) is recorded in `store-fault.json` in the store's directory, and the
+  process aborts, as for a panicked authority driver. The renewal, heartbeat and
+  answer lanes beside the core stop with the process, within about two seconds:
+  the record and the log's last lines are each waited for with a bound. What a
+  lane answers until then is what the node of a crash an instant later would
+  have answered.
+- *The next open refuses the store while the fault stands*: it reads the
+  recorded row again, at every start. A row that reads again (the disk was
+  repaired, or only the reopen was missing) clears the record. A table that
+  cannot be read refuses the open with or without a record.
+
+Consequence: a broken disk costs the node's availability, never a wrong owner.
+No command repairs such a store: its disk is repaired or restored, or the store
+is removed and rebuilt from the log, which loses what the node had not shipped.
+A key that names no parent still ends the walk at the root: in one snapshot that
+inode is unlinked, and no subtree covers it.
+
 ## ADR-66: A write-through close retries like an fsync
 
 **Status**: decided on 2026-11-20 by the maintainer, after the `stress-ng-fs-faults`

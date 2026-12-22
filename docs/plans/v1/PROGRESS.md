@@ -73561,12 +73561,12 @@ Mutations, each turned red by the named test (the mutation run's raw logs are ke
   resolved to the root and a root could sequence in a delegated subtree; `Meta::open` turned the fast
   path's check off the same way. The parent walk, the name reads and the dentry lookups behind an op's keys
   had the same fail-open.
-- Those reads now wait until the store answers (`delegation::must_read`, ADR-65 "Ownership reads"); the
-  open fails instead. No caller changed its rules.
-- Fail-before: nine directed tests over corrupted rows (meta, authority, engine), red before, green after;
-  ten mutations, each red.
-- Open: a persistent fault stalls the node (no end state beyond that, as for ADR-65); other
-  `.ok().flatten()` / `unwrap_or(0)` reads in the core (completion, replay queue, journal positions) are not
-  covered here.
+- Now (ADR-65, "Ownership reads"): a decision's rows are read in one snapshot; a caller that can refuse
+  refuses at once (fast paths, cut fence, the grant's last check, strict reads, `status`); the core's step reads a
+  transient I/O error again, for at most half the expiry margin per step; anything else is a store fault: the
+  store is fenced, the fault recorded, the process aborts, and the next open refuses until the row reads again.
+- `Replica::manifest` and `linked_victims` follow the same rule. `status.delegation.reads` shows the failed reads.
+- Left: no command repairs a store with an undecodable row; other `.ok().flatten()` / `unwrap_or(0)`
+  reads in the core (completion, replay queue, journal positions) are not covered here.
 - `HANDED_BACK_UNSEEN_MS`: the durable released-whole mark refuses the install whatever the bound, so
   its expiry cannot bring a handed-back stream up.

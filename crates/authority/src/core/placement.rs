@@ -228,7 +228,14 @@ impl Core {
         keys: &constellation_meta::TouchSet,
         replica: &dyn Replica,
     ) -> Vec<Ino> {
-        let ns = replica.namespace();
+        Self::dirs_of_keys_in(keys, replica.namespace())
+    }
+
+    /// [`Self::dirs_of_keys`] on the rows of `ns`.
+    pub(crate) fn dirs_of_keys_in(
+        keys: &constellation_meta::TouchSet,
+        ns: &dyn constellation_meta::delegation::Namespace,
+    ) -> Vec<Ino> {
         let mut dirs: Vec<Ino> = keys.dentries.iter().map(|(p, _)| *p).collect();
         for ino in &keys.inos {
             if let Some(p) = ns.primary_parent(*ino) {

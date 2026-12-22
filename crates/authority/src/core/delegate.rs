@@ -2970,16 +2970,31 @@ impl Core {
     /// here): a grant of `dir` to another node waits for it
     /// (`delegate_dir_from`). A row the plan ships as it is goes into the log
     /// ahead of the record, and a refused queue entry executes nothing.
-    fn root_rows_unshipped_under(&self, dir: Ino, replica: &dyn Replica) -> bool {
-        let ns = replica.namespace();
+    ///
+    /// It runs under the delegation gate too, so it never waits for a failed
+    /// ownership read: that is "not decided", which refuses the grant.
+    pub(super) fn root_rows_unshipped_under(&self, dir: Ino, replica: &dyn Replica) -> bool {
+        let mut unshipped = true;
+        let read = replica.ownership_read(&mut |rows| {
+            unshipped = self.root_rows_unshipped_in(dir, rows, replica);
+        });
+        read.is_err() || unshipped
+    }
+
+    fn root_rows_unshipped_in(
+        &self,
+        dir: Ino,
+        rows: &constellation_meta::delegation::OwnershipView<'_>,
+        replica: &dyn Replica,
+    ) -> bool {
         let under = |keys: &constellation_meta::TouchSet| {
-            Self::dirs_of_keys(keys, replica)
+            Self::dirs_of_keys_in(keys, rows)
                 .into_iter()
-                .any(|d| is_under(ns, d, dir))
+                .any(|d| is_under(rows, d, dir))
         };
         match replica.queue_snapshot() {
             Ok(snap) => {
-                let lookup = |p, n: &str| replica.lookup_ino(p, n);
+                let lookup = |p, n: &str| rows.child_ino(p, n);
                 if snap
                     .entries
                     .iter()

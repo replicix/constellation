@@ -142,6 +142,7 @@ pub mod remote;
 mod scratch;
 pub(crate) mod snapshot;
 pub mod spec;
+pub mod store_fault;
 mod sync_group;
 pub(crate) mod writes;
 
@@ -944,6 +945,9 @@ pub struct Meta {
     /// behind a delegate's back, a name the log has just given away
     /// (harness `chaos-soak-4` under the placement: double winners).
     pub(crate) deleg_gate: std::sync::RwLock<()>,
+    /// The ownership reads that failed, and the fence of a store fault
+    /// ([`store_fault`]).
+    pub(crate) fault: store_fault::FaultState,
     /// Plan 30 §M4: what the last ship plan held back behind an
     /// unrecoverable pending chunk (`store::held`), for `status`.
     pub(crate) held: std::sync::Mutex<held::HeldSummary>,
@@ -1442,6 +1446,8 @@ impl Meta {
             |close| self.db.persist_with(fjall::PersistMode::SyncAll, close),
             || fjall::Error::Poisoned,
         )?;
+        // Nobody acts on a sync of a fenced store.
+        self.check_fence()?;
         gate::note_sync(started.elapsed());
         self.syncs.fetch_add(1, Ordering::Relaxed);
         #[cfg(any(test, feature = "test-util"))]
@@ -1700,12 +1706,18 @@ impl Meta {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MetaError> {
         let path = path.as_ref();
+        // A store fault an earlier run recorded: refused while it stands.
+        let recorded = Self::recorded_fault(path)?;
         let db = SingleWriterTxDatabase::builder(path)
             .cache_size(cache_bytes())
             .worker_threads(worker_threads())
             .max_journaling_size(MAX_JOURNALING_SIZE)
             .open()?;
-        Self::init(db, Some(path.to_path_buf()), path.to_path_buf())
+        let meta = Self::init(db, Some(path.to_path_buf()), path.to_path_buf())?;
+        if let Some(fault) = recorded {
+            meta.settle_recorded_fault(fault)?;
+        }
+        Ok(meta)
     }
 
     /// A `temporary(true)` database in a fresh tempdir, cleaned up on
@@ -1828,6 +1840,7 @@ impl Meta {
             own_cut_gens: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             deleg_exec_in_cut: AtomicU64::new(0),
             deleg_gate: std::sync::RwLock::new(()),
+            fault: Default::default(),
             held: std::sync::Mutex::new(held::HeldSummary::default()),
             held_any: AtomicBool::new(false),
             publish_unplaced: AtomicU64::new(0),
@@ -1934,7 +1947,12 @@ impl Meta {
             (
                 // An unreadable table fails the open: an empty one would
                 // leave the fast path's check off for good.
-                crate::delegation::read_table_tx(&r, &meta)?,
+                crate::delegation::read_table_tx(&r, &meta).map_err(|error| {
+                    MetaError::StoreFault(format!(
+                        "the delegation table cannot be read: {error}. {}",
+                        store_fault::advice(&meta.dir)
+                    ))
+                })?,
                 meta.speculatively_ended_generations_at(&r)?,
             )
         };

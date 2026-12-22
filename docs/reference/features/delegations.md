@@ -1645,6 +1645,19 @@ settle deadline passes. After a member has answered, the root waits one
 `forward_timeout_ms` for the delegate's stream to reach the release's cut
 (none when the delegate never installed the generation).
 
+### The daemon stopped with a store fault
+
+The log ends with `store fault: aborting`, and the next start refuses the
+store and names the row it could not read (`store-fault.json` in the metadata
+store's directory records it). The daemon stops rather than guess who owns a
+subtree ([ADR-65](../../explanation/DECISIONS.md#adr-65-a-journal-read-error-is-never-drained)).
+Repair the disk, or restore the state directory's data, and start again: every
+start reads the row again, and clears the record once it can. No command repairs
+the store itself. Removing it makes the next start rebuild it from the log, and
+loses the changes and file contents this node had not shipped.
+`status.delegation.reads` counts the failed reads of a running daemon
+(`errors`, `last_error`): when it is not zero, check the disk.
+
 ### The root lease never moves
 
 A live delegation (or a lock grant) keeps the root lease where it is.
