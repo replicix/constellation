@@ -394,6 +394,14 @@ pub const SKIPPED: &[(&str, Skip)] = &[
     ("fio-latency", Skip::Local(&[S3_FAULTS])),
     ("fio-blips", Skip::Local(&[S3_FAULTS])),
     ("fsync-hard-outage", Skip::Local(&[S3_FAULTS])),
+    // (In the catalog on Linux only.)
+    #[cfg(target_os = "linux")]
+    (
+        "staging-writeback-lost",
+        Skip::Local(&[
+            "keeps a client's state directory on block devices of its own and makes their writes fail (loop, dm-flakey), then reads its staging file",
+        ]),
+    ),
     (
         "fsync-soft-timeout",
         Skip::Local(&[S3_FAULTS, "mounts with --fsync-timeout 2s"]),
