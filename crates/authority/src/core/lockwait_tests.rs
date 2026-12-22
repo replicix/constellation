@@ -277,6 +277,71 @@ fn a_generation_is_not_recalled_for_a_lock_without_need() {
     assert_eq!(recalls(&out), 0, "with the lease run out: {out:?}");
 }
 
+/// Node 1 holds a lease that is not its own re-claimed one, node 2 is on the
+/// roster and wants it, and an epoch's flush is due. `ino` picks what the
+/// waiting lock request, if any, is for.
+fn flush_round(ino: impl Fn(&mut Harness) -> Option<Ino>) -> (Harness, Vec<Action>) {
+    let mut h = Harness::new(1);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    peers_on_roster(&mut h, true);
+    if let Some(ino) = ino(&mut h) {
+        // Before the lease: the request waits for one.
+        lock(&mut h, 940, ino);
+        assert_eq!(h.core.lock_op_ids().len(), 1, "the request does not wait");
+    }
+    h.hold(1, None);
+    h.core.lease.wanted = vec![2];
+    h.step(Event::Control {
+        op: OpId(1 << 40),
+        req: Control::Epoch {
+            open: false,
+            active: false,
+            frozen: false,
+            flushing: true,
+            base: 0,
+            members: vec![1, 2],
+            carrier: None,
+            stale_below: 1,
+            epoch_id: None,
+        },
+    });
+    assert_eq!(h.meta.locks().live_grants_len(h.clk().wait), 0);
+    let mut out = Vec::new();
+    h.core.round_release(h.clk(), &h.meta, &mut out);
+    (h, out)
+}
+
+/// An epoch's flush does not give back the lease a lock request of this node
+/// waits for: the flush is over, and a node that wants the lease gets it by the
+/// ordinary handoff, after the dwell.
+#[test]
+fn an_epoch_flush_keeps_the_lease_for_the_nodes_own_lock_request() {
+    let (mut h, out) = flush_round(|_| Some(ROOT_INO));
+    assert!(
+        !h.core.lease.releasing,
+        "released before the lock was served"
+    );
+    assert!(
+        out.iter().any(|a| matches!(a, Action::EpochFlushed)),
+        "the flush was not reported done: {out:?}"
+    );
+    // The request still unserved: the ordinary rule hands the lease over.
+    h.advance(h.core.cfg.dwell_ms + h.core.cfg.idle_release_ms);
+    let (now, cfg) = (h.clk(), h.core.cfg.clone());
+    assert!(h.core.lease.wants_handoff(now, &cfg));
+}
+
+/// Without a request, or with one another node serves, the flush releases the
+/// lease as before.
+#[test]
+fn an_epoch_flush_releases_the_lease_nobody_here_waits_for() {
+    let (h, _) = flush_round(|_| None);
+    assert!(h.core.lease.releasing, "kept without a request");
+    let (h, _) = flush_round(|h| Some(delegated_to_me(&h.meta, 3)));
+    assert!(h.core.lease.releasing, "kept for a delegate's lock");
+}
+
 /// Node 3 behind a dead root, whose observation of the lease has lasted the
 /// ttl: a waiting request may look again.
 fn look_is_due() -> (Harness, Ino) {
