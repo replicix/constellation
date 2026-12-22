@@ -6786,10 +6786,17 @@ still detects that fault.
   rows and serving its own clients in `d1`, and is deposed; nodes 2 and 3 cannot
   reach each other around the takeover, so the new root has the old root's own
   stream before a peer's rows. An own-stream op answered on an unshipped append
-  fails as a causal cut.
+  fails as a causal cut: 275 of 2,000 seeds before the rule, 0 with it. The
+  label is not green: 45 seeds still end "a client op was never answered"
+  (before the rule, 41). That is another defect,
+  open: the holder of a stream it is releasing drops it while its last rows have
+  not shipped, and the subtree stays blocked. Until it is fixed, judge this label
+  by failure class.
 - `far-root-own-appends-dark`: S3 is gone for every node for longer than an op's
-  deadline, so a waiting op ends at its deadline.
+  deadline, so a waiting op ends at its deadline. Not green either, before or
+  after the rule ("never answered").
 
-Unit tests: `an_own_stream_op_waits_for_an_unshipped_append_it_depends_on`,
+Tests: `the_own_stream_rests_on_no_unshipped_append_seeds_23_27_40_46` (sim),
+`an_own_stream_op_that_outwaits_its_deadline_never_ran`, `an_own_stream_op_waits_for_an_unshipped_append_it_depends_on`,
 `a_deposition_takes_back_no_answered_op_of_the_own_stream` (core),
 `the_fast_path_leaves_an_op_on_an_unshipped_append_to_the_core` (engine).

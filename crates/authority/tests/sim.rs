@@ -27830,6 +27830,23 @@ fn the_root_takes_its_own_grants_and_keeps_them_across_a_deposition() {
     assert!(resumed > 0, "no deposed root streamed its own stream");
 }
 
+/// ADR-55 amended: the root's own stream answers no op that rests on another
+/// stream's row before that row has shipped. On these seeds of
+/// `far-root-own-appends` it did, and the next root refused the stream for
+/// lacking the row (the causal cut).
+#[test]
+fn the_own_stream_rests_on_no_unshipped_append_seeds_23_27_40_46() {
+    for seed in [23, 27, 40, 46] {
+        let r = run_seed(seed, far_root_own_appends_config()).unwrap_or_else(|e| {
+            panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG=far-root-own-appends")
+        });
+        assert!(
+            r.root_own_core[1] > 0,
+            "seed {seed}: the root answered nothing in its own stream"
+        );
+    }
+}
+
 /// Plan 46 M1.3 step 9, the negative controls (test 19): each fault fails the
 /// oracle it is written for.
 /// - `root_sticky_on_slash`: `no_grant_on_root_dir`.
