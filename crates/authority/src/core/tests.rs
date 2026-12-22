@@ -113501,6 +113501,35 @@ mod root_own_sticky {
         assert!(accepted(&out, rid), "still parked after the ship: {out:?}");
     }
 
+    /// The append never ships within the op's deadline (S3 is away): the op
+    /// ends refused for good, having run nowhere, and the ship that comes
+    /// later does not run it.
+    #[test]
+    fn an_own_stream_op_that_outwaits_its_deadline_never_ran() {
+        let (mut h, dirs, own, _far) = own_stream_beside_an_unshipped_append();
+        let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
+        assert!(!accepted(&out, rid), "premise: the op waits");
+        h.advance(h.core.cfg.forward_timeout_ms);
+        let mut out = Vec::new();
+        h.core.on_client_deadline(h.clk(), rid, &h.meta, &mut out);
+        assert!(
+            replies(&out).iter().any(|(r, reply)| *r == rid
+                && matches!(reply, ClientReply::Outcome(MutateOutcome::Abandoned))),
+            "not refused for good: {out:?}"
+        );
+        assert!(h.core.dl.mine[&own].parked.is_empty(), "still parked");
+        let tip = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
+        let mut out = archive_and_step(&mut h);
+        h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+        out.extend(archive_and_step(&mut h));
+        assert!(!accepted(&out, rid), "ran after it was refused: {out:?}");
+        assert!(
+            h.meta.lookup(dirs[0], "marker").unwrap().is_none(),
+            "the refused create took effect"
+        );
+    }
+
     /// The loss itself: the root is deposed before the append ships and node
     /// 2's generation ends without the row. No op answered in the own stream
     /// may then be taken back: neither stopped before nor queued for replay.
