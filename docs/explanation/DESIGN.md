@@ -3091,14 +3091,33 @@ create a committed reference to nothing. Defense in depth:
    is a peer's report by itself: it counts only if this node's own last read
    of the pointer found the same publication (epoch, publication time, ETag)
    the peer had read before its request, that one does not list the chunk,
-   and the read is young enough; the proof is then as old as that read. A chunk that only an
-   open session or a scratch file names is evictable under a good proof
-   alone, and a watch renews these proofs with one pointer read (a `HEAD`
-   each where unlisted chunks can be deleted) and uploads a
-   condemned chunk again, from S3 itself if need be. The proof is judged when the row is made; a row that
-   reaches the log later than the other half of the grace is still open. The
-   argument and the open cases are in `engine/src/s3_proof.rs` and
+   and the read is young enough; the proof is then as old as that read. A
+   chunk that only an open session or a scratch file names is evictable under
+   a good proof alone, and a watch renews these proofs with one pointer read
+   (a `HEAD` each where unlisted chunks can be deleted) and uploads a
+   condemned chunk again, from S3 itself if need be. The argument and the
+   open cases are in `engine/src/s3_proof.rs` and
    `engine/src/chunk_claims.rs`.
+   **The proof is judged again when the row leaves the node** (ship, stream,
+   forward, replay, conflict copy; ADR-94). A row that names a chunk without
+   a good proof stays, its chunk becomes a pending upload again, and only
+   what depends on the row waits with it. Exempt, under a tail to the log's
+   head within the last half grace: chunks of the file's current version (the log
+   names them) and the clone of a snapshot whose row is in the log. The
+   segment's PUT must end within the grace of the oldest proof it rests on,
+   or the attempt is given up and judged again. After an outage that is one
+   `HEAD` per distinct chunk, in parallel; an unchanged pointer renews no
+   proof, because a late delete may have landed meanwhile. A node says to the
+   one it forwards to under which pointer it proved the chunks, by the rule
+   for a report above and under the same premise: no chunk is deleted now
+   (ADR-95), and deletes come back only with a design in which a key leaves
+   the list only once it is tombstoned or its ETag has changed. **The cache
+   keeps the chunks a row adds until the row is in the log.** Which log records name chunks is one exhaustive match
+   (`LogRecord::manifests`). Open: `SnapCreate` and `SnapCreate2` name a tree
+   and are not judged, so a snapshot row that ships later than the horizon
+   after its objects were written can dangle; and a segment PUT that was
+   given up, lands after a round's last tail, and whose node loses its disk
+   before it reads the log again.
 4. **Open-handle holds**: chunks named by a live `holds/*` record are
    exempt (§3, unlink while open), at the mark and again at the re-check
    right before deletion — the TTL wait between the two is the window a

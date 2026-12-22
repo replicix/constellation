@@ -10885,6 +10885,79 @@ See: `crates/store-s3/src/mount.rs`, `crates/meta/src/store/mount.rs`,
 `crates/engine/src/backend.rs` (`LocalDirStore`), `crates/engine/src/forward.rs`
 (`next_system_rid`), `crates/meta/src/rid.rs` (`INC_LIMIT`).
 
+## ADR-94: A row leaves the node only with chunks S3 holds then
+
+**Context**: a row's chunks were known to be in S3 when the row was made, or
+when their upload was acknowledged. Bucket GC deletes a chunk that no log row
+names, and a row that has not shipped is in no log. A node away for longer
+than the horizon, or for one GC grace with a row that reuses an old chunk,
+published manifests that name deleted chunks. The bytes were often gone from
+its cache too, because an uploaded chunk is evictable.
+
+**Decision**:
+- One gate at the two places where rows leave (the ship plan and a delegate's
+  stream) asks for a proof of each chunk a row names that is good at that
+  moment. Without one, the chunk is enrolled as a pending upload again. That
+  is the ship plan's own reason to defer a transaction, so nothing new
+  decides what waits behind it.
+- The chunks of a base are exempt only if the base is what the replica held
+  just before the row and the replica was tailed to the log's head within the
+  last half grace. A clone is exempt likewise if its snapshot's row is in the
+  log.
+- A segment's PUT is given up at the end of the grace of its oldest proof,
+  read on the HONOUR clock, which counts a suspend. A PUT that lands all the
+  same is found by a tail; before its rows are acknowledged, their chunks are
+  judged once more.
+- A proof that has run out is replaced by one `HEAD` per distinct chunk, in
+  parallel within the bound on concurrent uploads, and rows ship as the
+  answers come in. An unchanged condemned pointer does not renew it: a delayed
+  delete of an older round could have landed since, and after an outage it had
+  the whole outage to do so.
+- A node that forwards or streams rows says under which condemned pointer it
+  proved their chunks. That is the rule for a report of durable chunks
+  (ADR-96), with the same limits: the sender's proof is good when it sends, and
+  the recipient's own read, still young, finds the same publication, which
+  does not list the chunk. It is weaker than a `HEAD`. It stays because its
+  window is short and a `HEAD` per file is what it avoids, but its premise must
+  be true, not assumed: this lands after GC has stopped deleting chunks
+  (ADR-95), and deletes come back only with a design in which a key leaves the
+  condemned list only once it is tombstoned or its ETag has changed. Where the
+  premise does not hold (`gc::unlisted_chunks_are_safe`), the rule is off.
+- The cache holds the chunks a row adds from before the row's transaction
+  commits until the row is in the log, those of a forwarded operation until
+  the log has its rid, and those of a stranded row while replays are queued.
+  Holds are in memory; a mount takes them again.
+
+**Consequences**: no S3 request is added while rows ship promptly, except
+that a sequencer or a sender of forwards reads the pointer at most once per
+half of a proof's life while such rows arrive. (A read stamps what a peer
+proved only while it has half its life left: with less, the proof could run
+out before the row ships, and each chunk would cost a `HEAD`.) A node back from an outage sends one `HEAD`
+per distinct chunk that its unshipped rows add, and a few reads of the pointer.
+Measured with 20,000 one-chunk files and 50 ms per request: 20,000 `HEAD`s, 3
+reads of the pointer, and all rows in the log after 9.5 s. Rows that name no
+such chunk do not wait for it (1.8 s for one behind all the others). A
+write into a cache that is full of held chunks waits for a ship and gets
+`ENOSPC` only when none makes progress for half a TTL. A row whose chunk is
+neither in S3 nor anywhere here is held for good, with an error in the log
+and a line in `status` (`held.unconfirmed`, `held.inodes`).
+
+**Not covered**: `SnapCreate` and `SnapCreate2`; the given-up PUT whose node
+loses its disk (DESIGN §14); a chunk of a base that another node replaced
+during the outage and that is in neither S3 nor the cache (the row is held,
+never shipped).
+
+**Not proved**: that no delete lands after the check. A delayed one can hit a
+chunk whatever this gate asks; that needs deletes that cannot hit a re-used
+object.
+
+**Rejected**: one read of the pointer that renews every proof if no round has
+published since. It costs one request after an outage in place of one per
+chunk, and misses a late delete that a `HEAD` finds.
+
+See: `crates/meta/src/store/ship_gate.rs`, `crates/engine/src/ship_gate.rs`,
+`crates/engine/src/s3_proof.rs`.
+
 ## ADR-95: GC deletes nothing until each class is proved safe
 
 **Status**: decided December 2026, a stop-gap against reproduced data loss.
