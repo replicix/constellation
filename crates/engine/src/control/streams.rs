@@ -207,6 +207,10 @@ pub(crate) fn sample_of(status: &StatusReport) -> StatsSample {
         "cache_memory_evictions_total",
         status.cache.memory_evictions,
     );
+    c(
+        "staging_damaged_files_total",
+        status.cache.staging_damaged_files,
+    );
     // Plan 38 §5: the FUSE transport counters, their labelled series
     // summed as the op metrics' are.
     c(

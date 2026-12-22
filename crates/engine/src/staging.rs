@@ -31,12 +31,23 @@
 //! reservation failure never touches the file or the in-memory length.
 //! A slot's space is released only when it is punched or the file
 //! deleted, so the budget bounds the staging files' disk use.
+//!
+//! **What the disk gives back is checked.** The staging file is never
+//! synced, so a writeback of its pages that failed is not a write error:
+//! the kernel drops the pages, and a later read returns what the disk held
+//! before, or zeros, with no error (seen on ext4, xfs and btrfs). Asking the
+//! kernel does not help: on ext4 a failed delayed allocation loses the data
+//! and a following `fsync` answers success. So every block written has a
+//! checksum in memory, taken from the bytes on their way to the file, and
+//! [`Staging::read_block_run`], the only read of the file, compares it.
 
 use constellation_fs_core::Ino;
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// `pwrite`, portable: unix's `write_at` directly; Windows has the same
@@ -84,6 +95,25 @@ pub enum StagingError {
     Full { needed: u64, available: u64 },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error(
+        "staged bytes at offset {offset} of the file came back from the local disk \
+         other than they were written"
+    )]
+    Damaged { offset: u64 },
+}
+
+/// The unit the staging file is written, read and checked in. A smaller
+/// write reads its block back first, so a larger unit makes small writes
+/// slower (16 KiB: 3-4 times a 4 KiB overwrite), and a smaller one only
+/// takes more memory (this one: 8 bytes per 4 KiB staged).
+const BLOCK: usize = 4096;
+
+/// A block's checksum. `NonZeroU64`, so that an `Option` of it takes no more
+/// room (two of the 2^64 values share one sum).
+type BlockSum = NonZeroU64;
+
+fn block_sum(block: &[u8]) -> BlockSum {
+    NonZeroU64::new(xxhash_rust::xxh3::xxh3_64(block)).unwrap_or(NonZeroU64::MIN)
 }
 
 /// Shared budget across every open dirty inode's staging file on this
@@ -114,6 +144,9 @@ pub struct StagingBudget {
     /// The node's budget: stamps kept slots in the order they were kept,
     /// so reclaiming takes the oldest first.
     kept_seq: AtomicU64,
+    /// The node's budget: write sessions whose staged bytes came back from
+    /// the disk damaged ([`StagingError::Damaged`]), each counted once.
+    damaged_files: AtomicU64,
 }
 
 #[derive(Default)]
@@ -132,6 +165,7 @@ impl StagingBudget {
             released: None,
             keepers: Mutex::new(Vec::new()),
             kept_seq: AtomicU64::new(0),
+            damaged_files: AtomicU64::new(0),
         })
     }
 
@@ -148,6 +182,7 @@ impl StagingBudget {
             released: Some(Condvar::new()),
             keepers: Mutex::new(Vec::new()),
             kept_seq: AtomicU64::new(0),
+            damaged_files: AtomicU64::new(0),
         })
     }
 
@@ -292,6 +327,12 @@ impl StagingBudget {
         self.budget
     }
 
+    /// How many write sessions of this node had staged bytes the disk gave
+    /// back damaged. Not zero: the state directory's disk is suspect.
+    pub fn damaged_files(&self) -> u64 {
+        self.root().damaged_files.load(Ordering::Relaxed)
+    }
+
     /// Wait until `bytes` more fit under this budget, or nothing is
     /// staged at all (a single write larger than the whole limit must
     /// still be able to proceed alone), or `deadline` passes (`false`).
@@ -433,8 +474,9 @@ thread_local! {
 /// and the base a read staged in the gaps between them
 /// (`view::WriteState::staged_base`; both go when the chunk's slot
 /// does). Its other bytes come from the committed manifest, not from
-/// here, so a reused slot's earlier bytes are never read, and nothing
-/// has to be punched or zeroed to give a slot to another chunk.
+/// here, and a block without a checksum of this tenancy is zeros without
+/// being read (`sums`), so a reused slot's earlier bytes are never read,
+/// and nothing has to be punched or zeroed to give a slot to another chunk.
 ///
 /// The file used to mirror the real file 1:1 (byte offsets equal), and
 /// every chunk a seal released was punched out (`FALLOC_FL_PUNCH_HOLE`)
@@ -463,6 +505,16 @@ pub struct Staging {
     dirty: DirtyRuns,
     /// Admitted chunks and their slots.
     slots: std::collections::HashMap<u64, Slot>,
+    /// Per admitted chunk, the checksum of each block written since it got
+    /// its slot (`None`, or past the end: not written, so zeros, whatever
+    /// the slot's earlier tenant left on the disk).
+    sums: std::collections::HashMap<u64, Vec<Option<BlockSum>>>,
+    /// The blocks `(chunk, block)` found damaged and not written since: a
+    /// block written again whole is good again. (A lock: reads find them,
+    /// and the flush's workers read in parallel.)
+    damaged: Mutex<BTreeSet<(u64, usize)>>,
+    /// This session's damage was logged and counted.
+    reported: AtomicBool,
     /// Slots the file has had: it is at most `next_slot` chunks long.
     next_slot: u64,
 }
@@ -611,6 +663,9 @@ impl Staging {
             reserved: 0,
             dirty: DirtyRuns::default(),
             slots: std::collections::HashMap::new(),
+            sums: std::collections::HashMap::new(),
+            damaged: Mutex::default(),
+            reported: AtomicBool::new(false),
             next_slot: 0,
         })
     }
@@ -712,12 +767,13 @@ impl Staging {
                 None => self.slots.get_mut(&idx).expect("admitted").held += growth,
                 Some(mut slot) => {
                     slot.held += growth;
+                    self.slots.insert(idx, slot);
+                    self.sums.insert(idx, Vec::new());
                     #[cfg(test)]
                     if POISON_SLOTS.with(|p| p.get()) {
                         let junk = vec![0xa5u8; self.chunk_size as usize];
-                        let _ = file_write_at(&self.kept.file, &junk, slot.at * self.chunk_size);
+                        self.write_blocks(idx, 0, &junk)?;
                     }
-                    self.slots.insert(idx, slot);
                 }
             }
         }
@@ -783,28 +839,197 @@ impl Staging {
             let idx = at / self.chunk_size;
             let inside = at - idx * self.chunk_size;
             let n = ((self.chunk_size - inside) as usize).min(rest.len());
-            let slot = self.slots[&idx];
-            let mut piece = &rest[..n];
-            let mut to = slot.at * self.chunk_size + inside;
-            while !piece.is_empty() {
-                let wrote = file_write_at(&self.kept.file, piece, to)?;
-                if wrote == 0 {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-                }
-                piece = &piece[wrote..];
-                to += wrote as u64;
-            }
+            self.write_in_chunk(idx, inside as usize, &rest[..n])?;
             rest = &rest[n..];
             at += n as u64;
         }
         Ok(())
     }
 
+    /// Length of block `block` of a chunk (a chunk smaller than a block, as
+    /// tests use, is one short block).
+    fn block_len(&self, block: usize) -> usize {
+        BLOCK.min(self.chunk_size as usize - block * BLOCK)
+    }
+
+    /// Write `bytes` at `inside` of admitted chunk `idx`. The file is only
+    /// written in whole blocks: one the write covers in part is completed
+    /// with its other bytes first, checked, or zeros if it was not written.
+    fn write_in_chunk(
+        &mut self,
+        idx: u64,
+        inside: usize,
+        bytes: &[u8],
+    ) -> Result<(), StagingError> {
+        let end = inside + bytes.len();
+        let (first, last) = (inside / BLOCK, (end - 1) / BLOCK);
+        // Both edges are read, and checked, before anything is written.
+        let mut edges: Vec<(usize, Vec<u8>)> = Vec::new();
+        for block in [first, last] {
+            let start = block * BLOCK;
+            let len = self.block_len(block);
+            let covered = inside <= start && end >= start + len;
+            if covered || edges.iter().any(|(b, _)| *b == block) {
+                continue;
+            }
+            let mut whole = vec![0u8; len];
+            self.read_in_chunk(idx, start, &mut whole)?;
+            let (from, to) = (inside.max(start), end.min(start + len));
+            whole[from - start..to - start].copy_from_slice(&bytes[from - inside..to - inside]);
+            edges.push((block, whole));
+        }
+        let is_edge = |block| edges.iter().any(|(b, _)| *b == block);
+        let whole_from = if is_edge(first) { first + 1 } else { first };
+        let whole_to = if is_edge(last) { last } else { last + 1 };
+        for (block, whole) in &edges {
+            self.write_blocks(idx, *block, whole)?;
+        }
+        if whole_from < whole_to {
+            let to = end.min(whole_to * BLOCK);
+            self.write_blocks(
+                idx,
+                whole_from,
+                &bytes[whole_from * BLOCK - inside..to - inside],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Write whole blocks of chunk `idx`, from block `first` on, and record
+    /// their checksums, taken from `bytes` and never from the file. A write
+    /// that fails part way records those that landed whole: a block it cut
+    /// in two keeps its old checksum, and reads as damaged.
+    fn write_blocks(&mut self, idx: u64, first: usize, bytes: &[u8]) -> Result<(), StagingError> {
+        let sums: Vec<BlockSum> = bytes.chunks(BLOCK).map(block_sum).collect();
+        let at = self.slots[&idx].at * self.chunk_size + (first * BLOCK) as u64;
+        let mut landed = 0;
+        let result = loop {
+            if landed == bytes.len() {
+                break Ok(());
+            }
+            match file_write_at(&self.kept.file, &bytes[landed..], at + landed as u64) {
+                Ok(0) => break Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => landed += n,
+                Err(error) => break Err(error),
+            }
+        };
+        let whole = if landed == bytes.len() {
+            sums.len()
+        } else {
+            landed / BLOCK
+        };
+        let recorded = self.sums.get_mut(&idx).expect("admitted");
+        if recorded.len() < first + whole {
+            recorded.resize(first + whole, None);
+        }
+        let damaged = self.damaged.get_mut().unwrap();
+        for (i, sum) in sums.into_iter().take(whole).enumerate() {
+            recorded[first + i] = Some(sum);
+            damaged.remove(&(idx, first + i));
+        }
+        Ok(result?)
+    }
+
+    /// Read `buf.len()` bytes at `inside` of admitted chunk `idx`: the
+    /// written blocks checked, the others zeros, not read.
+    fn read_in_chunk(&self, idx: u64, inside: usize, buf: &mut [u8]) -> Result<(), StagingError> {
+        let sums = &self.sums[&idx];
+        let end = inside + buf.len();
+        let mut at = inside;
+        while at < end {
+            let block = at / BLOCK;
+            let start = block * BLOCK;
+            let len = self.block_len(block);
+            let stop = end.min(start + len);
+            let Some(sum) = sums.get(block).copied().flatten() else {
+                buf[at - inside..stop - inside].fill(0);
+                at = stop;
+                continue;
+            };
+            if at > start || stop < start + len {
+                // Part of a block: all of it is read to be checked.
+                let mut whole = vec![0u8; len];
+                self.read_block_run(idx, block, &[Some(sum)], &mut whole)?;
+                buf[at - inside..stop - inside].copy_from_slice(&whole[at - start..stop - start]);
+                at = stop;
+                continue;
+            }
+            // As many whole, written blocks as follow, in one read.
+            let mut run_end = block;
+            while sums.get(run_end).is_some_and(Option::is_some)
+                && run_end * BLOCK + self.block_len(run_end) <= end
+            {
+                run_end += 1;
+                if run_end * BLOCK >= self.chunk_size as usize {
+                    break;
+                }
+            }
+            let stop = end.min(run_end * BLOCK);
+            self.read_block_run(
+                idx,
+                block,
+                &sums[block..run_end],
+                &mut buf[at - inside..stop - inside],
+            )?;
+            at = stop;
+        }
+        Ok(())
+    }
+
+    /// Read whole, written blocks of chunk `idx`, from block `first` on, and
+    /// check each against its checksum in `sums`. The only read of the
+    /// staging file. On an error `buf` holds bytes nobody may use: callers
+    /// return the error.
+    fn read_block_run(
+        &self,
+        idx: u64,
+        first: usize,
+        sums: &[Option<BlockSum>],
+        buf: &mut [u8],
+    ) -> Result<(), StagingError> {
+        let at = self.slots[&idx].at * self.chunk_size + (first * BLOCK) as u64;
+        file_read_at_or_zero(&self.kept.file, buf, at)?;
+        for (i, (block, sum)) in buf.chunks(BLOCK).zip(sums).enumerate() {
+            if Some(block_sum(block)) != *sum {
+                return Err(self.note_damaged(idx, first + i));
+            }
+        }
+        Ok(())
+    }
+
+    /// Block `block` of chunk `idx` is not what was written. The session's
+    /// first is logged and counted.
+    fn note_damaged(&self, idx: u64, block: usize) -> StagingError {
+        let offset = idx * self.chunk_size + (block * BLOCK) as u64;
+        self.damaged.lock().unwrap().insert((idx, block));
+        if !self.reported.swap(true, Ordering::Relaxed) {
+            self.budget
+                .root()
+                .damaged_files
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                staging = %self.path.display(),
+                offset,
+                "the local disk lost bytes written to a file and not yet uploaded: what it gave \
+                 back is not what was written. Reads, fsync and close of the file answer EIO, \
+                 nothing of it is uploaded, and its last committed content stays. Check the \
+                 disk of the state directory"
+            );
+        }
+        StagingError::Damaged { offset }
+    }
+
+    /// Whether a read found a damaged block that was not written, cut off
+    /// or punched since: the session cannot be published as it is.
+    pub fn is_damaged(&self) -> bool {
+        !self.damaged.lock().unwrap().is_empty()
+    }
+
     /// `pread` at the real file's `offset`, from the slots of the chunks
-    /// it falls in. Callers read only what they wrote since the chunk was
-    /// admitted (`view::WriteState::written`, `staged_base`): a slot's
-    /// other bytes are an earlier tenant's, or zeros. A chunk without a
-    /// slot reads as zeros.
+    /// it falls in, checked ([`StagingError::Damaged`]). Callers read only
+    /// what they wrote since the chunk was admitted (`view::WriteState::
+    /// written`, `staged_base`): other bytes read as zeros, as does a chunk
+    /// without a slot.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StagingError> {
         let mut at = offset;
         let mut rest = &mut buf[..];
@@ -813,13 +1038,10 @@ impl Staging {
             let inside = at - idx * self.chunk_size;
             let n = ((self.chunk_size - inside) as usize).min(rest.len());
             let (piece, tail) = rest.split_at_mut(n);
-            match self.slots.get(&idx) {
-                Some(slot) => file_read_at_or_zero(
-                    &self.kept.file,
-                    piece,
-                    slot.at * self.chunk_size + inside,
-                )?,
-                None => piece.fill(0),
+            if self.slots.contains_key(&idx) {
+                self.read_in_chunk(idx, inside as usize, piece)?;
+            } else {
+                piece.fill(0);
             }
             rest = tail;
             at += n as u64;
@@ -878,6 +1100,8 @@ impl Staging {
     pub fn release_chunk(&mut self, idx: u64) {
         self.dirty.clear(idx);
         if let Some(slot) = self.slots.remove(&idx) {
+            self.sums.remove(&idx);
+            self.damaged.get_mut().unwrap().retain(|(i, _)| *i != idx);
             self.free_slot(slot);
         }
     }
@@ -989,6 +1213,130 @@ mod tests {
 
     fn host_fs() -> Arc<dyn replicix_platform_lite::FsPrimitives> {
         constellation_platform::HostServices::native().fs
+    }
+
+    /// What a disk that failed a writeback gives back instead of `was`.
+    fn damages(was: &[u8], older: &[u8]) -> [(&'static str, Vec<u8>); 3] {
+        let mut flipped = was.to_vec();
+        flipped[1000] ^= 1;
+        [
+            ("one bit", flipped),
+            ("zeros", vec![0; was.len()]),
+            ("older bytes", older.to_vec()),
+        ]
+    }
+
+    fn is_damage<T: std::fmt::Debug>(result: Result<T, StagingError>, offset: u64) -> bool {
+        matches!(result, Err(StagingError::Damaged { offset: o }) if o == offset)
+    }
+
+    /// Bytes the disk gave back changed are never returned, whole or in
+    /// part, nor taken into a new checksum by a smaller write into their
+    /// block; the blocks beside them read on. Written again whole, the
+    /// block is good. One session counts once.
+    #[test]
+    fn a_damaged_block_is_refused_until_it_is_written_whole_again() {
+        use std::os::unix::fs::FileExt;
+        const CS: usize = 4 * BLOCK;
+        let older = vec![7u8; CS];
+        let newer: Vec<u8> = (0..CS).map(|i| (i % 251) as u8).collect();
+        for (what, damaged) in damages(&newer[BLOCK..2 * BLOCK], &older[BLOCK..2 * BLOCK]) {
+            let dir = TempDir::new().unwrap();
+            let node = budget(1 << 20);
+            let mut s =
+                Staging::create(dir.path(), 1, 0, CS as u32, node.clone(), host_fs()).unwrap();
+            s.write_at(0, &older).unwrap();
+            s.write_at(0, &newer).unwrap();
+            let disk = OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("1.0"))
+                .unwrap();
+            disk.write_all_at(&damaged, BLOCK as u64).unwrap();
+
+            let bad = BLOCK as u64;
+            let mut all = vec![0u8; CS];
+            assert!(is_damage(s.read_at(0, &mut all), bad), "{what}: whole");
+            let mut part = [0u8; 10];
+            assert!(
+                is_damage(s.read_at(bad + 5, &mut part), bad),
+                "{what}: part"
+            );
+            assert!(s.is_damaged(), "{what}");
+            // Twice: the first must not have made the block good.
+            for _ in 0..2 {
+                assert!(
+                    is_damage(s.write_at(bad + 100, b"small"), bad),
+                    "{what}: a write into the block"
+                );
+            }
+            // Its edge refused, a longer write changes nothing.
+            assert!(is_damage(s.write_at(bad + 100, &older[..BLOCK]), bad));
+            let mut beside = vec![0u8; 2 * BLOCK];
+            s.read_at(2 * bad, &mut beside).unwrap();
+            assert_eq!(beside, newer[2 * BLOCK..], "{what}: the blocks beside it");
+            assert_eq!(node.damaged_files(), 1, "{what}");
+
+            s.write_at(bad, &older[..BLOCK]).unwrap();
+            assert!(!s.is_damaged(), "{what}");
+            s.read_at(0, &mut all).unwrap();
+            assert_eq!(all[BLOCK..2 * BLOCK], older[..BLOCK], "{what}: healed");
+        }
+    }
+
+    /// A slot's earlier tenant is never seen, on the disk as it still is:
+    /// what the chunk did not write is zeros.
+    #[test]
+    fn unwritten_bytes_of_a_reused_slot_are_zeros() {
+        const CS: usize = 4 * BLOCK;
+        let dir = TempDir::new().unwrap();
+        let mut s =
+            Staging::create(dir.path(), 1, 0, CS as u32, budget(1 << 20), host_fs()).unwrap();
+        s.write_at(0, &vec![9u8; CS]).unwrap();
+        s.release_chunk(0);
+        s.write_at(CS as u64 + 100, b"new").unwrap();
+        assert_eq!(s.slots[&1].at, 0, "setup: the slot is reused");
+        let mut got = vec![1u8; CS];
+        s.read_at(CS as u64, &mut got).unwrap();
+        let mut want = vec![0u8; CS];
+        want[100..103].copy_from_slice(b"new");
+        assert_eq!(got, want);
+    }
+
+    /// Writes and reads of any alignment give what a plain buffer does.
+    #[test]
+    fn writes_and_reads_of_any_alignment_match_a_buffer() {
+        const CS: usize = 4 * BLOCK;
+        const LEN: usize = 3 * CS;
+        let dir = TempDir::new().unwrap();
+        let mut s =
+            Staging::create(dir.path(), 1, 0, CS as u32, budget(1 << 20), host_fs()).unwrap();
+        let mut model = vec![0u8; LEN];
+        let mut seed = 42u64;
+        let mut next = |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        for round in 0..3000 {
+            let start = next(LEN);
+            // Half of the ranges begin and end on a block.
+            let (start, len) = if next(2) == 0 {
+                (start / BLOCK * BLOCK, (1 + next(5)) * BLOCK)
+            } else {
+                (start, 1 + next(2 * CS))
+            };
+            let end = (start + len).min(LEN);
+            if next(2) == 0 {
+                let data = vec![round as u8; end - start];
+                s.write_at(start as u64, &data).unwrap();
+                model[start..end].copy_from_slice(&data);
+            } else {
+                let mut got = vec![0xffu8; end - start];
+                s.read_at(start as u64, &mut got).unwrap();
+                assert!(got == model[start..end], "round {round}: {start}..{end}");
+            }
+        }
     }
 
     /// A view's child budget counts its own staging and the node's, never

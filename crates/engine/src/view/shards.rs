@@ -444,6 +444,14 @@ impl WriteShards {
         self.pending(&shard, ino).is_some()
     }
 
+    /// Whether `ino`'s attached session cannot be published because the
+    /// disk lost bytes of it (`Staging::is_damaged`).
+    pub(super) fn is_damaged(&self, ino: Ino) -> bool {
+        self.lock(ino)
+            .get(&ino)
+            .is_some_and(|ws| ws.staging.is_damaged())
+    }
+
     /// What `repair drop-held` must keep held for `ino`'s session: the
     /// chunks an attached session has sealed (its next close re-flushes
     /// them), and whether a flush has the session detached (it is composing

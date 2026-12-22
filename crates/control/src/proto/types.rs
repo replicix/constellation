@@ -3063,6 +3063,12 @@ pub struct CacheStatus {
     /// with no open dirty inode.
     pub staging_bytes: u64,
     pub staging_budget_bytes: u64,
+    /// Files whose written, not yet uploaded bytes the local disk lost since
+    /// the daemon started: their `fsync` and close answered `EIO`, and
+    /// nothing damaged was uploaded.
+    pub staging_damaged_files: u64,
+    /// What to do about it, when `staging_damaged_files` is not zero.
+    pub staging_warning: Option<String>,
     /// The chunk memory cache: verified chunk contents kept in RAM so a
     /// cached read neither re-reads nor re-hashes the disk copy
     /// (`CONSTELLATION_CHUNK_MEMCACHE_BYTES`). Budget `0`: off.

@@ -252,6 +252,15 @@ take it from staging: with a cache too small to keep clean chunks (or
 full of chunks waiting to upload) a dirty chunk's base is fetched once
 per session, not once per read.
 
+**Staged bytes are checked when they come back**
+([ADR-106](DECISIONS.md#adr-106-staged-bytes-carry-a-checksum-in-memory)).
+The staging file is never synced, and a writeback of it that fails is no
+error a later read would show: the kernel gives back older bytes or zeros.
+So the node keeps a checksum of every 4 KiB block it stages, taken from the
+writer's bytes, and compares it at every read of the file (2 MiB of memory
+per GiB staged). A mismatch is `EIO` to a read, `fsync` and close, nothing
+of the file is uploaded, and it keeps its last committed content.
+
 **Staging slots.** A staged chunk's bytes live in a chunk-sized slot of
 the staging file, not at their offset in the real file; a chunk its
 seal released hands its slot to the next chunk the session writes. A

@@ -966,6 +966,19 @@
           "minimum": 0,
           "type": "integer"
         },
+        "staging_damaged_files": {
+          "description": "Files whose written, not yet uploaded bytes the local disk lost since\nthe daemon started: their `fsync` and close answered `EIO`, and\nnothing damaged was uploaded.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "staging_warning": {
+          "description": "What to do about it, when `staging_damaged_files` is not zero.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "used_bytes": {
           "format": "uint64",
           "minimum": 0,
@@ -979,6 +992,7 @@
         "pinned_bytes",
         "staging_bytes",
         "staging_budget_bytes",
+        "staging_damaged_files",
         "memory_budget_bytes",
         "memory_used_bytes",
         "memory_chunks",

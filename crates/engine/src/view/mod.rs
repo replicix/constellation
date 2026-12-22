@@ -174,6 +174,8 @@ mod quota_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]
+mod staged_damage_tests;
+#[cfg(test)]
 mod staging_code_tests;
 #[cfg(test)]
 mod strict_sites_tests;
@@ -571,6 +573,7 @@ fn staging_code(e: &crate::staging::StagingError) -> Code {
             Code::FileTooBig => Code::FileTooBig,
             _ => Code::Io,
         },
+        crate::staging::StagingError::Damaged { .. } => Code::Io,
     }
 }
 

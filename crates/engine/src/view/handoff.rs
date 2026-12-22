@@ -341,6 +341,14 @@ impl View {
                      (retry once no descriptor refers to it)"
                 ));
             }
+            // The next process would answer the descriptors' `fsync` with
+            // success.
+            if self.writes.is_damaged(ino) {
+                out.push(format!(
+                    "inode {ino} has writes the local disk lost bytes of, which cannot be \
+                     published (retry once the file is closed or written again)"
+                ));
+            }
         }
         if self.cluster_locks().is_none() {
             return out;

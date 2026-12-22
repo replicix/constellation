@@ -12,14 +12,14 @@ use tempfile::TempDir;
 
 const MIB: u32 = 1024 * 1024;
 
-struct Shared {
-    meta: Arc<Meta>,
-    cache: Arc<DiskCache>,
-    store: Arc<ChunkStore>,
-    dir: TempDir,
+pub(super) struct Shared {
+    pub(super) meta: Arc<Meta>,
+    pub(super) cache: Arc<DiskCache>,
+    pub(super) store: Arc<ChunkStore>,
+    pub(super) dir: TempDir,
 }
 
-fn shared() -> Shared {
+pub(super) fn shared() -> Shared {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(ChunkStore::new(Arc::new(InMemory::new())));
     futures::executor::block_on(constellation_store_s3::create_pointer(
@@ -44,7 +44,7 @@ fn shared() -> Shared {
 /// A view over `s` (several views share one replica, cache and store:
 /// one view's commit moves the manifest under another's session, as a
 /// commit replayed from another node does). Staging under `staging`.
-fn view(s: &Shared, staging: &str, chunk: u32, staging_budget: u64) -> View {
+pub(super) fn view(s: &Shared, staging: &str, chunk: u32, staging_budget: u64) -> View {
     view_on(
         s,
         staging,
@@ -117,14 +117,14 @@ fn read(fs: &View, ino: Ino, offset: u64, len: u64) -> Vec<u8> {
         .into_owned()
 }
 
-fn read_all(fs: &View, ino: Ino) -> Vec<u8> {
+pub(super) fn read_all(fs: &View, ino: Ino) -> Vec<u8> {
     read(fs, ino, 0, 1 << 30)
 }
 
 /// Upload every pending chunk and drop every clean one from the cache
 /// (memory tier included): the next read of any committed chunk fetches
 /// it from the store.
-fn evict_clean(s: &Shared) {
+pub(super) fn evict_clean(s: &Shared) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -144,7 +144,7 @@ fn evict_clean(s: &Shared) {
 
 /// Bytes `[0, len)` of a pattern no two chunks share (of any size up to
 /// 4 GiB: no period).
-fn pattern(len: usize, salt: u8) -> Vec<u8> {
+pub(super) fn pattern(len: usize, salt: u8) -> Vec<u8> {
     (0..len)
         .map(|i| ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8 ^ salt)
         .collect()

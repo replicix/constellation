@@ -1246,9 +1246,19 @@ impl View {
             Some(m) => m.clone(),
             None => self.load_manifest(ino).map_err(dropped)?,
         };
-        let (manifest_bytes, dirty_hashes) = self
-            .compose_manifest(&ws, &base, ws.file_len)
-            .map_err(dropped)?;
+        let (manifest_bytes, dirty_hashes) = match self.compose_manifest(&ws, &base, ws.file_len) {
+            Ok(composed) => composed,
+            // Kept, so that every `fsync` and close answers `EIO` until
+            // the damaged blocks are written again, whoever flushed
+            // first (`Staging::is_damaged`).
+            Err(errno) if ws.staging.is_damaged() => {
+                return Err(FlushFail {
+                    errno,
+                    ws: Some(Box::new(ws)),
+                })
+            }
+            Err(errno) => return Err(dropped(errno)),
+        };
         if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
             self.meta
                 .add_pending_uploads(&dirty_hashes, ino)

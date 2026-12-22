@@ -352,6 +352,7 @@ impl EngineControl {
                 self.meta.kv_get("left").ok().flatten().as_deref(),
                 Some("1")
             );
+        let staging_damaged_files = self.staging_budget.damaged_files();
         api::StatusReport {
             gc: self.gc_status(),
             handover: self.host.handover_status(),
@@ -380,6 +381,14 @@ impl EngineControl {
                 pinned_bytes: usage.pinned,
                 staging_bytes: self.staging_budget.used(),
                 staging_budget_bytes: self.staging_budget.budget(),
+                staging_damaged_files,
+                staging_warning: (staging_damaged_files > 0).then(|| {
+                    "The local disk lost bytes that applications had written: the disk of the \
+                     state directory is probably failing. Check it (kernel log, SMART) and \
+                     replace it. The files concerned answered EIO at fsync or close and keep \
+                     their last committed content; nothing damaged was uploaded."
+                        .to_string()
+                }),
                 memory_budget_bytes: memory.budget_bytes,
                 memory_used_bytes: memory.used_bytes,
                 memory_chunks: memory.entries,

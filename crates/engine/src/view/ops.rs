@@ -1937,6 +1937,16 @@ impl Vfs for View {
         self.drop_passthrough(ino, still_open);
         if last {
             self.forget_discard_errors(ino);
+            // Every writer's close has answered `EIO` for it, and no one is
+            // left to write the lost bytes again: the file is its last
+            // committed content from here on.
+            if self.writes.is_damaged(ino) && self.drop_writes(ino) {
+                tracing::error!(
+                    ino,
+                    "the last close dropped writes the local disk had lost bytes of (EIO); \
+                     the file keeps its last committed content"
+                );
+            }
         }
         // Orphan reap on last close (unlink-while-open, DESIGN.md §3),
         // with the write session a flush kept for the descriptors

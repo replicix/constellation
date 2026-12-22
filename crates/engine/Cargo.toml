@@ -46,6 +46,8 @@ tokio.workspace = true
 futures.workspace = true
 bytes.workspace = true
 blake3.workspace = true
+# The checksum of a staged block (`staging`); already in the workspace's graph.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # `view::cookie`: the keyed hash a directory listing's cookie is (plan 40).
 siphasher.workspace = true
 tracing.workspace = true

@@ -11527,3 +11527,55 @@ See: `crates/net/src/epoch.rs` (`resolve_promise`), `crates/engine/src/epoch.rs`
 (`EpochEnd`, `epochs_possibly_carrying`), `crates/authority/src/core/jobs.rs`
 (`epoch_carrier_checked`), the sim labels `lost-activation`,
 `lost-activation-3` and `lost-activation-4`.
+
+## ADR-106: Staged bytes carry a checksum in memory
+
+**Status**: decided on 2026-12-22 (chunk stagesync).
+
+**Context**: `write()` puts bytes into a staging file that is never synced;
+the flush reads them back and hashes what it reads. When the kernel's
+writeback of these pages fails, it drops them, and the read returns what the
+disk held before, or zeros, without an error. Those bytes got a valid hash,
+were uploaded and replaced the file's good content, while `fsync` and close
+answered success. Shown on ext4, xfs and btrfs with a device that fails
+writes (harness `staging-writeback-lost`).
+
+**Decision**: a 64-bit checksum (xxh3) per 4 KiB block, in memory, taken from
+the writer's bytes before they go to the file.
+
+- Every read of the staging file is one function, which compares. A block that
+  was not written since its chunk got its slot is zeros, without a read.
+- The file is written in whole blocks. A smaller write completes its block
+  from the checked old bytes, never from unchecked ones.
+- A mismatch is `EIO`. The write session stays, so every `fsync` and close of
+  every descriptor answers `EIO`, whoever met the damage first. Writing the
+  damaged blocks again whole heals it. After the last close the session is
+  dropped, and the file is its last committed content.
+- The first mismatch of a session is logged as an error and counted
+  (`cache.staging_damaged_files`), with a warning in words in `node.status`.
+- A handover waits until such a file is closed: sessions do not cross it.
+
+Nothing staged survives a restart (the staging directory is emptied before the
+mount is served), so no bytes without a checksum are ever trusted.
+
+**Consequences**: 8 bytes of memory per 4 KiB staged (2 MiB per GiB, bounded
+by the staging budget), one checksum when written and one when read back. A
+write smaller than a block reads the block first. A damaged block goes
+unnoticed with a probability of 2^-64.
+
+**Rejected**:
+
+- Asking the kernel for the file's writeback error after the read
+  (`sync_file_range`, or `fdatasync`): on ext4 a failed delayed allocation in
+  the background zeroes the pages without recording an error, and both calls
+  then answer success (seen). On btrfs the pages are released before the error
+  is recorded.
+- `fdatasync` before trusting: the same gap, and it writes to the disk what is
+  about to be deleted (15 to 45 times the time of a chunk's staging).
+- CRC-32: about 20 µs per MiB cheaper, and misses one damaged block in 2^32.
+- Larger blocks: a small write reads and hashes a whole one (16 KiB: 2 to 6
+  times the time of a 4 KiB overwrite).
+
+See: `crates/engine/src/staging.rs` (`read_block_run`, `write_in_chunk`),
+`crates/engine/src/view/staged_damage_tests.rs`,
+`crates/harness/src/scenarios/staginglost.rs`.
