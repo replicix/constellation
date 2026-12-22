@@ -6599,6 +6599,56 @@ fn lag_does_not_cost_the_holder_its_backup() {
     );
 }
 
+/// A candidate given up before it answered anything is no backup dropped
+/// (seeds 362, 873, 1045 and 1552: asked while it lagged).
+#[test]
+fn a_candidate_that_never_answered_is_no_backup_dropped() {
+    for seed in [362u64, 873, 1045, 1552] {
+        let r = pinned::run_seed(seed, backup_lag_keeps_its_backup_config())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let sum =
+            |f: fn(&constellation_authority::Stats) -> u64| r.stats.values().map(f).sum::<u64>();
+        assert_eq!(sum(|s| s.backup_candidates_unanswered), 1, "seed {seed}");
+        assert_eq!(sum(|s| s.backup_ack_timeouts), 1, "seed {seed}");
+    }
+}
+
+/// The two defects `SimConfig::keeps_backups` was made for are still found:
+/// silence measured as before `Config::liveness_lag_aware` (in seeds 1166
+/// and 1653 it costs only a candidate, one that had answered), and a listed
+/// backup whose append acknowledgements do not count as answers.
+#[test]
+fn a_lagging_backup_dropped_by_either_old_rule_is_found() {
+    let found = |seed: u64, config: SimConfig| {
+        let e = pinned::run_seed(seed, config).expect_err("the old rule drops a backup");
+        assert!(
+            e.contains("a backup was dropped for want"),
+            "seed {seed}: {e}"
+        );
+    };
+    let with_rule = |rule: fn(&mut constellation_authority::Config)| {
+        let base = backup_lag_keeps_its_backup_config();
+        let inner = base.core.clone();
+        SimConfig {
+            core: std::sync::Arc::new(move |id, inc| {
+                let mut c = inner(id, inc);
+                rule(&mut c);
+                c
+            }),
+            ..base
+        }
+    };
+    for seed in [0u64, 1, 2, 259, 1166, 1653] {
+        found(seed, with_rule(|c| c.liveness_lag_aware = false));
+    }
+    let no_answer = with_rule(|c| c.append_ack_is_no_answer = true);
+    for seed in [3_040u64, 5_887, 8_518] {
+        found(seed, no_answer.clone());
+        pinned::run_seed(seed, backup_lag_keeps_its_backup_config())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
 /// The bound on the time without a listed backup
 /// (`SimConfig::keeps_backups`) finds a holder that never gets one: no
 /// acknowledgement of a candidate reaches it (`lose_candidate_acks`). Every
@@ -10470,7 +10520,7 @@ fn sweep_config() {
     // mutation after it (`Report::failover_ms`), over the sweep
     // (`SWEEP-FAILOVER`).
     let failover_all = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
-    let backup_gaps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let backup_gaps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i64, u64)>::new()));
     let backup_gap_bound = {
         let config = config(&label);
         if config.keeps_backups {
@@ -10788,7 +10838,11 @@ fn sweep_config() {
                         .lock()
                         .unwrap()
                         .extend(report.failover_ms.iter().copied());
-                    backup_gaps.lock().unwrap().push(report.backup_gap_ms);
+                    {
+                        let given_up = report.stats.values();
+                        let given_up = given_up.map(|s| s.backup_candidates_unanswered).sum::<u64>();
+                        backup_gaps.lock().unwrap().push((report.backup_gap_ms, given_up));
+                    }
                     guard_rises.fetch_add(report.guard_rises, ord);
                     {
                         let sum = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
@@ -11173,14 +11227,16 @@ fn sweep_config() {
     if backup_gap_bound > 0 {
         let mut v = backup_gaps.lock().unwrap().clone();
         v.sort_unstable();
-        let at = |p: usize| v.get(v.len().saturating_sub(1) * p / 100).copied();
+        let at = |p: usize| v.get(v.len().saturating_sub(1) * p / 100).map(|g| g.0);
         eprintln!(
             "SWEEP-BACKUP-GAP {label}: longest time without a listed backup over {} passing \
-             seeds, ms: p50 {:?} p99 {:?} max {:?} (bound {backup_gap_bound})",
+             seeds, ms: p50 {:?} p99 {:?} max {:?} (bound {backup_gap_bound}); \
+             candidates given up before they answered: {}",
             v.len(),
             at(50),
             at(99),
-            v.last().copied()
+            v.last().map(|g| g.0),
+            v.iter().map(|g| g.1).sum::<u64>()
         );
     }
     {

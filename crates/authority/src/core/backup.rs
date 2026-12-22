@@ -5254,6 +5254,10 @@ impl Core {
             .collect();
         for n in stale {
             self.stats.backup_ack_timeouts += 1;
+            if self.ack.candidate == Some(n) && self.ack.peers.get(&n).is_some_and(|p| !p.answered)
+            {
+                self.stats.backup_candidates_unanswered += 1;
+            }
             if let Some(p) = self.ack.peers.get(&n) {
                 tracing::debug!(
                     node = self.cfg.node_id,
@@ -5720,7 +5724,7 @@ impl Core {
         // interval dropped it at the plain timeout
         // (`backup-lag-keeps-its-backup` seed 259: listed 82 ms before a
         // 0.6 s lag).
-        p.answered = true;
+        p.answered |= self.cfg.append_ack_answers();
         // Progress is the hold advancing, or an append answered in full
         // (a heartbeat's included): a backup that keeps answering short
         // for the same rows is stuck, and the timeout rule drops it

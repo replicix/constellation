@@ -1162,6 +1162,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "constellation-authority",
  "constellation-fs-core",
  "constellation-meta",
  "constellation-mtree",

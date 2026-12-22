@@ -1123,7 +1123,10 @@ pub struct SimConfig {
     /// then never reaches the archive, and the obligation must say so.
     pub copies_lost_after_judged: bool,
     /// No holder drops a backup for want of acknowledgements
-    /// (`backup_ack_timeouts`): lag costs no reconfiguration either. Nor
+    /// (`backup_ack_timeouts`): lag costs no reconfiguration either. A
+    /// candidate that has answered counts as a backup here; one that had
+    /// answered nothing yet is only reported
+    /// (`backup_candidates_unanswered`): nothing was lost with it. Nor
     /// does a holder stay without a listed backup, while a peer could be
     /// one, for longer than a bring-up that lag spoils once
     /// ([`backup_gap_bound_ms`]).
@@ -8546,7 +8549,11 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 report.faults
             ));
         }
-        let dropped: u64 = report.stats.values().map(|s| s.backup_ack_timeouts).sum();
+        let dropped: u64 = report
+            .stats
+            .values()
+            .map(|s| s.backup_ack_timeouts - s.backup_candidates_unanswered)
+            .sum();
         if dropped > 0 {
             return Err(format!(
                 "a backup was dropped for want of acknowledgements ({dropped} time(s)) though \

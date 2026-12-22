@@ -657,6 +657,12 @@ pub struct Config {
     /// linked within the budget: the deleted lone delegate. The oracles
     /// (I1, I5) must fail with it.
     pub lone_delegate: bool,
+    /// Negative control of the simulation, not compiled into a product build
+    /// ([`Self::append_ack_answers`]): an append acknowledgement is no sign
+    /// that a backup answers, only a heartbeat answer is
+    /// (`backup-lag-keeps-its-backup` seed 259 before its fix).
+    #[cfg(any(test, feature = "test-util"))]
+    pub append_ack_is_no_answer: bool,
     /// ADR-87's negative control, never set in production (the simulation's
     /// `AUTHORITY_SIM_NS_REMOTE_FINAL=1`): a non-stealable holder, and a
     /// root in a continuation epoch of one, answer another node's op `Final`
@@ -832,6 +838,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether an append acknowledgement counts as a sign that the backup
+    /// answers: always, but for the simulation's negative control.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn append_ack_answers(&self) -> bool {
+        !self.append_ack_is_no_answer
+    }
+
+    #[cfg(not(any(test, feature = "test-util")))]
+    pub(crate) fn append_ack_answers(&self) -> bool {
+        true
+    }
+
     /// Production defaults (the `CONSTELLATION_*` defaults of the code the
     /// core replaces), for `node_id` at `incarnation`.
     pub fn defaults(node_id: NodeId, incarnation: u32) -> Self {
@@ -979,6 +997,8 @@ impl Config {
             lock_cache_idle_ms: 30_000,
             delegation_stream_rows: 256,
             lone_delegate: false,
+            #[cfg(any(test, feature = "test-util"))]
+            append_ack_is_no_answer: false,
             ns_remote_final: false,
             stale_lease_hold_off: false,
             deleg_append_replay: false,
@@ -2489,6 +2509,9 @@ pub struct Stats {
     pub backup_appends: u64,
     pub backup_acks: u64,
     pub backup_ack_timeouts: u64,
+    /// Of those, candidates given up before they had answered anything since
+    /// they were asked: no backup was lost, one was not won.
+    pub backup_candidates_unanswered: u64,
     /// Holder: acknowledgements that waited for durability (a backup's
     /// ack, or the segment landing), and the total wait.
     pub acks_waited: u64,
