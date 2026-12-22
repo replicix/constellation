@@ -4087,30 +4087,44 @@ those checks are not what decides it.
 
 The rule of [ADR-93](../../explanation/DECISIONS.md#adr-93-a-mounts-incarnation-and-ino-range-come-from-the-registry-q-incarnation-reuse)
 that only the directory that ran last mounts. The tests are in
-`crates/authority/src/mount.rs`, `crates/authority/src/core/coldcopy_tests.rs`
+`crates/authority/src/mount.rs`, `crates/engine/src/mount_start_tests.rs` (whole
+engine starts), `crates/authority/src/core/coldcopy_tests.rs`
 (the real cores of a holder and its root around the real admission),
 `crates/store-s3/src/mount.rs` and `crates/meta/src/store/mount.rs`. Each row is
-one mutation, killed (its named test fails); the first three are the rules this
-replaced.
+one mutation, killed (its named test fails).
 
 | mutation | killer |
 |---|---|
-| a directory behind its record mounts when it holds no unshipped work | the four `coldcopy_tests`, `a_restored_directory_without_work_is_refused_and_a_current_one_never` |
-| a directory with no nonce and incarnation 0 mounts beside a record | `a_copy_from_before_the_first_mount_is_refused` |
+| a directory behind its record mounts when it holds no unshipped work | `a_cold_copy_is_refused_and_the_originals_rows_live`, `a_restored_directory_without_work_is_refused_and_a_current_one_never` |
+| a directory that never mounted passes beside a record | `a_copy_from_before_the_first_mount_is_refused`, `judge_tells_the_four_standings_apart` |
+| ... or is told that it is an older copy | the same, and `a_refused_start_changes_nothing_in_the_bucket` |
+| a record that went back is taken for a newer copy | `a_record_that_went_back_is_repaired_by_its_own_command_only`, `a_directory_whose_record_went_back_is_refused_until_it_is_repaired` |
+| a record that is gone is no refusal | the same |
 | the pending nonces are bounded at 1024, the oldest go | `a_write_that_lands_after_a_thousand_failed_ones_is_still_ours`, `the_pending_set_keeps_every_write_in_doubt` |
-| the note is not synced before the PUT | `a_directory_that_died_at_any_step_of_a_write_is_never_refused` (power loss) |
-| a pending nonce is not the directory's own | the same, and `an_interrupted_first_mount_goes_on` |
-| a nonce noted earlier in the same call is not the directory's own | `a_write_noted_earlier_in_the_same_mount_is_not_a_strangers` |
-| a missing record is no refusal | `a_directory_whose_record_was_removed_is_refused` |
-| the directory is judged after the record is written | `a_directory_behind_the_record_is_judged_before_any_write`, the four `coldcopy_tests` |
+| the note is not synced before the PUT | `a_directory_that_died_at_any_step_of_a_write_is_never_refused` (power loss), `a_note_is_synced` |
+| a pending nonce is not the directory's own | `judge_tells_the_four_standings_apart`, `an_unsynced_record_of_a_local_directory_is_never_confirmed` |
+| the nonces are read once per mount | `a_write_noted_since_the_mount_began_is_not_a_strangers` |
+| a write refused for good stays pending | `the_loser_of_two_copies_racing_is_refused` |
+| `note_mount_lost` does nothing | `a_refused_write_is_forgotten` |
+| the store is probed, or the limits are judged, before the directory | `a_directory_behind_the_record_is_refused_before_any_write`, `a_copy_behind_a_record_at_its_limit_is_refused_not_re_enrolled` |
+| a failed extension is repeated at once | `failing_extensions_are_asked_for_once_per_wait` |
+| an extension that waited for another does not look again | `extensions_wanted_together_are_asked_for_once` |
+| a local bucket does not sync `mounts/` and `nodes/` | `a_local_bucket_syncs_the_identity_records` |
+| on a local bucket a read confirms the record, an errored write is adopted, or an extension takes a recorded range as it is | `an_unsynced_record_of_a_local_directory_is_never_confirmed`, `a_local_bucket_that_loses_an_unsynced_record_never_refuses_the_true_directory` |
+| the repair works on an older copy, over a write in between, on a retired node, or forgets the directory's ino range | `a_record_that_went_back_is_repaired_by_its_own_command_only`, `a_repair_loses_to_a_write_in_between`, `a_refused_start_changes_nothing_in_the_bucket` |
+
+The harm the refusal prevents is shown by a negative control with the real
+cores, `an_admitted_cold_copy_answers_at_a_used_position_and_a_row_is_lost`.
 
 The sim labels `restore-old-state-dir` and `restore-old-state-dir-b` restart
 node 2 over an older copy of its directory. A copy that is behind is refused
 (`SWEEP-RESTORE node 2: refused`) and node 2 stays down; one taken after the
 node's last mount and extension is not behind and mounts, which is what still
-exercises a restored counter, ino range and epoch. A run that wipes a node's
-directory keeps its id and hands the empty directory the record's nonce (the
-daemon would claim a new id).
+exercises a restored counter, ino range and epoch.
+`a_restored_state_dir_is_refused_or_mounted_as_its_label_says` asserts the
+outcomes per label, and every restore that a directory is refused exactly when
+the node wrote its record after the copy. An empty directory gets a new id, as
+in the daemon; under an id that has mounted the run would fail.
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 

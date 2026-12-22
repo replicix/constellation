@@ -866,6 +866,10 @@ it writes, claims or serves anything, with or without unshipped work. A newer
 directory of the node has mounted since, and may hold acknowledged rows that
 are nowhere else; the older one would also resume the node's sticky and
 designated generations and answer other rows at stream positions already used.
+A record that went back to an earlier write of the directory, or is gone, is
+told apart from that: the bucket is behind, and an operator who knows that no
+newer directory exists has it written again (`repair mount-record`). An empty
+directory never meets a record: it claims a node id nobody had.
 Executing an op appends `Completed { rid }` in the same
 transaction; a definitive refusal appends `Refused { rid, errno }`. Every
 replica folds these into `completed`, and a sequencer answers a rid it

@@ -7,6 +7,11 @@ node identity. This note says what is safe to do with one, and what is not.
 ## What is safe
 
 - **Restart, crash, kill -9, a pod restart on the same volume.** Nothing to do.
+- **Start with an empty state directory.** It is a new node: it gets a node id
+  that was never used, whatever ran at that path before. If an older node's
+  directory was wiped, that node's unshipped writes are gone with it and it
+  stays in the roster as a node that is down, until you retire it
+  (`constellation leave <target> --node-id <old>`).
 - **Move the newest directory** to another host or volume, with the node
   stopped, and mount it there. Nothing is lost.
 - **Mount a copy taken while the node was stopped**, if the node has not
@@ -22,14 +27,20 @@ mount.
 
 Every write of the bucket's record for the node (`mounts/<node>.json`) carries a
 nonce that the state directory stores before the write is sent. A directory that
-does not hold the record's nonce was left behind by a later mount (or range
-extension) of the node id: it is an older copy. The mount **refuses** it,
-changes nothing in the bucket, and says so:
+does not hold the record's nonce is not the one that ran last. The mount
+**refuses** it, read-only mounts included, changes nothing in the bucket, and
+serves nothing. The message gives the incarnation and the time of the record's
+last write, and says which of three things happened:
 
-    node N's state directory is older than the registry's record of the node: a
-    newer copy of this directory has mounted since (...)
+| the message says | what it means | go to |
+|---|---|---|
+| `... is older than the node: another copy of it has mounted since` | an older copy | [below](#an-older-copy) |
+| `... carries node id N but has never mounted` | the directory holds a node id it never ran under (copied before the node's first mount, or made by hand) | mount the node with the directory it ran on, or use an empty `--state-dir` |
+| `the bucket's mount record of node N went back` | the bucket is behind, not the directory | [The bucket went back](#the-bucket-went-back) |
 
-This is so whether or not the copy holds unshipped work. The newer directory may
+### An older copy
+
+It is refused whether or not it holds unshipped work. The newer directory may
 hold writes it acknowledged that are nowhere else, and the old one would answer
 new writes in their place. A restart, a crash, a power loss or a pod restart on
 the same volume is never refused.
@@ -43,10 +54,14 @@ an image: let each machine create its own.)
 
 **If it is gone for good:**
 
-1. Move the refused directory aside whole and keep it.
+1. Move the refused directory aside whole and keep it. Do not run
+   `constellation export` on it: that retires the node and deletes the
+   directory.
 2. Mount with a fresh `--state-dir`. It claims a new node id and enrolls.
 3. Retire the old node id from there: `constellation leave <target> --node-id
-   <old>`, so that the roster does not wait for it.
+   <old>`, so that the roster does not wait for it. This also fences it: should
+   the newer directory turn up later, its mount is refused. Always do this
+   step; `repair abandon` alone does not fence the old node.
 4. If that says the old node holds a sticky grant, the directories under the
    grant are still reserved for it. On the node that holds the lease, run
    `constellation repair abandon <target> --node <old> --force`, then step 3
@@ -55,9 +70,39 @@ an image: let each machine create its own.)
    not run it while the newer directory may still turn up. Designated
    directories are ended the same way.
 5. If the refusal named unshipped work, the writes the aside copy held are not
-   applied by anyone, and no tool replays its journal. Recover them by hand if
+   applied by anyone, and no tool reads or replays its journal. Recover them by hand if
    they matter: check against the current tree what the node already did before
    redoing any of them.
+
+### The bucket went back
+
+The record in the bucket is an earlier write of this very directory, or is gone,
+while the directory remembers a later one. The usual cause is a bucket that was
+restored to an earlier state, or a replica region that lagged when it took over.
+The directory is intact: keep it, and do **not** retire the node or abandon its
+grants.
+
+1. If the bucket can be brought up to date (the replication finishes, the right
+   version of `mounts/<node>.json` is restored), do that and mount again.
+2. Otherwise make sure that no newer directory of this node exists anywhere, on
+   another host, a volume or in a snapshot that was mounted. The bucket cannot
+   show it any more, so nothing checks this for you: if one exists, the writes
+   only it holds are lost to the cluster.
+3. Run
+
+       constellation repair mount-record <target> --state-dir <dir> --no-newer-directory
+
+   with no daemon on that directory. It writes the node's record again, over
+   exactly the version it read, and refuses in every other case: the record is
+   already this directory's, another directory wrote it, the directory never
+   mounted, the node is retired.
+4. Mount as usual.
+
+The command repairs the mount record and nothing else. If the whole bucket went
+back, its log and chunks did too, and it does not check them.
+
+A directory remembers its last 64 record writes. A record older than those reads
+as another directory's, and the message is then the one for an older copy.
 
 ## What is not safe, or not detected
 
@@ -89,15 +134,17 @@ an image: let each machine create its own.)
   counters, and no mount happens that could notice. If it happened, stop the
   daemon at once and treat the state directory as a restored copy (above); a
   restart is not enough.
-- **Do not edit or delete `mounts/` in the bucket.** A node whose
-  record is gone is refused at its next mount like an older copy, since nothing
-  shows any more which directory ran last.
+- **Do not edit or delete `mounts/` in the bucket.** A node whose record is gone
+  is refused at its next mount until you repair it ([above](#the-bucket-went-back)),
+  since nothing shows any more which directory ran last. While the record is
+  gone, a copy from before the node's first mount is not recognised either.
 - **The bucket's store must enforce conditional writes (`If-Match`).** The mount
   tests this at start (it writes and deletes an object under `mount-probes/`, a prefix of its own, so the mount credentials need write and delete there too) and
   refuses to mount when the store accepts an update over a version that is not
   the object's. Only the engine's local file backend, which has none, records
   the mount without it, and arbitrates nothing between two processes of a node
-  id.
+  id. It syncs the node records (`nodes/`, `mounts/`) to the disk, and nothing
+  else.
 - **Upgrading: a new bucket prefix.** The conditional-update probe writes and
   deletes objects under `mount-probes/`; a deployment whose IAM policy is scoped
   to `mounts/` fails every mount closed until `mount-probes/` is allowed too.

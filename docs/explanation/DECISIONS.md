@@ -10572,8 +10572,16 @@ repeated its inos:
   over three mounts would otherwise refuse a current directory), and a nonce
   still names one write, so a backup taken while some are pending does not own
   the record a later mount writes (reusing the pending nonce had blinded
-  that). A confirmation drops the confirmed nonce and the older ones; the
-  ones noted after it may still be in flight. An extension confirms the nonce
+  that). A confirmation drops the confirmed nonce and the older ones, and a
+  write the registry refused for good (the version it was based on had moved, so
+  no copy of the request can land) drops its own; a rejection with any other
+  status does not, since an earlier attempt of the same request may have been
+  the one that lands. The ones noted after a confirmed one may still be in
+  flight. The set grows by one per mount attempt, and for a running mount by at
+  most one a second: extensions are asked for by one thread at a time, and a
+  failed one is not repeated at once. The nonces are read again after every read
+  of the record, so what an extension of the mount before noted meanwhile
+  counts. An extension confirms the nonce
   the record holds (the extender returns it), not whatever is pending.
 - **The nonce is the admission test, for a directory without one too.** A
   record that exists was written by the directory that holds its nonce, since
@@ -10583,16 +10591,38 @@ repeated its inos:
   the record, not by the directory: an id that was claimed and never mounted
   (an interrupted registration, a re-enrollment, which claims a new id) has no
   record, and a first mount whose write is in doubt left its nonce in the
-  directory. An empty directory claims a new id. A record that is gone while
-  the directory remembers one is refused as well.
+  directory. An empty directory claims a new id (the highest ever registered
+  plus one, tombstones included), and nothing sets one from outside: no option,
+  no CSI parameter. The error for a directory that carries an id and never
+  mounted says that, not that a newer copy exists.
+- **A record that went back is not a newer copy.** The directory keeps its last
+  64 confirmed nonces. A record that holds one of them, and not the last, or
+  that is gone while the directory has a confirmed one, shows a bucket restored
+  or failed over to an older state (`StoreError::MountRecordWentBack`). It is
+  refused too, because the bucket cannot show any more whether a newer directory
+  exists; but the advice for an older copy (a fresh directory, an abandon) would
+  throw away the node's only good directory. `constellation repair mount-record`
+  writes a record with a fresh nonce of this directory over exactly the version
+  just read, in these two cases alone, on the operator's word
+  (`--no-newer-directory`). It repairs the record, not the rest of a bucket that
+  went back. Repairing without being asked was rejected: the same evidence is
+  there when an old copy meets a bucket that went back even further.
+- **The local directory backend syncs `mounts/` and `nodes/`.** A nonce is
+  confirmed, synced, once the record holds it, and dropped nonces are not owned
+  any more, so a record that a power loss takes back would leave the node's own
+  directory refused for good. The engine's local store therefore syncs these two
+  prefixes, with their directories, before a write returns; and since a write
+  that failed or whose process died may have been renamed into place and not
+  synced, a nonce is confirmed there only by a write of this mount that
+  returned, never by a read.
 - **Upgrade note.** The binary that preceded the nonce (never deployed) wrote
   records without local nonces; no backward compatibility is kept for it. The
   conditional-update probe uses the bucket prefix `mount-probes/`: a deployment
   whose IAM policy is scoped to `mounts/` fails every mount closed until that
   prefix is allowed too.
 - **A directory behind the record is refused, whatever it holds**
-  (`StoreError::RestoredWithWork`, before anything is written, a claim made or
-  a generation installed). With unshipped work (unshipped journal rows, queued
+  (`StoreError::StateDirBehind`, before anything is written, the store probed, a
+  claim made or a generation installed). With unshipped work (unshipped journal rows, queued
   replays, speculative effects or pending uploads, `Meta::unshipped_work`), the
   lost process may have executed it (H7). Without any, the directory is still
   not the one that ran last, and two things go wrong if it mounts:
@@ -10709,10 +10739,14 @@ repeated its inos:
   that needs the same mechanism. Until then: never run two copies of a state
   directory, and do not resume a node from a memory snapshot (see the
   operator note on restoring a state directory).
-- A mount record deleted by hand refuses the node's directory at the next
-  mount (nothing shows any more which directory ran last), and one restored by
-  hand to an older version does too. The registry is the authority; the bucket
-  must not be edited.
+- **With the record gone, a copy from before the node's first mount passes.** It
+  has no confirmed nonce, and an id that was claimed and never mounted looks the
+  same. It takes a record deleted by hand, or lost with a bucket that went back
+  before the node's first mount. The registry is the authority; the bucket must
+  not be edited.
+- **No tool reads a refused directory's journal.** `inspect`, `status` and `log`
+  ask a daemon, which does not start on it, read-only or not; `export` retires
+  the node and deletes the directory.
 
 **Consequences**: a mount reads and writes one more S3 object (a GET and a
 conditional PUT, one round trip each; a mount already needs S3 for the
@@ -10720,8 +10754,8 @@ registry). Ino locality restarts per mount: each directory's first child after
 a mount draws a fresh block, bounded as before. One node id spends about 2^20
 inos of its 2^40 space per mount, so about a million mounts and extensions
 before it re-enrolls. A node that wipes its state directory gets a new id
-from the daemon; the sim keeps the id and hands the empty directory the
-record's nonce, so it gets a higher incarnation than before, not 1. A restored
+from the daemon, and the old id stays registered, a node that is down, until it
+is retired. A restored
 directory that is behind is refused, so a restore costs a fresh directory and
 a new node id unless it is the newest copy.
 
@@ -10734,10 +10768,13 @@ the limit, system-rid counter), the sim labels `restore-old-state-dir` and
 directory; the existing `inode_numbers_unique` oracle and the acknowledged-write
 oracles judge it; a copy that is behind takes the refusal and node 2 stays
 down), `crates/authority/src/mount.rs` (the refusal; the true directory over a
-crash and a power loss at every step) and
+crash and a power loss at every step),
+`crates/engine/src/mount_start_tests.rs` (whole engine starts: an empty
+directory, each refusal with the bucket compared byte by byte, the repair) and
 `crates/authority/src/core/coldcopy_tests.rs` (a cold copy against the node's
-own generation, with the real cores). Mutation rows in TESTING.md.
+own generation, with the real cores, and the loss when it is admitted). Mutation rows in TESTING.md.
 
 See: `crates/store-s3/src/mount.rs`, `crates/meta/src/store/mount.rs`,
-`crates/engine/src/mount_adopt.rs`, `crates/engine/src/forward.rs`
+`crates/engine/src/mount_adopt.rs`, `crates/engine/src/mount_record.rs`,
+`crates/engine/src/backend.rs` (`LocalDirStore`), `crates/engine/src/forward.rs`
 (`next_system_rid`), `crates/meta/src/rid.rs` (`INC_LIMIT`).
