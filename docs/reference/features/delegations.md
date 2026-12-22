@@ -830,8 +830,9 @@ and node, and evaluates it every tenth of the window:
   are answered `Final` at local speed after one archive wait for the grant
   record (the first op parks for it; `status.ack.classes.final` counts the
   rest), except that an op waits until the rows of other nodes' streams this node
-  had appended when it was submitted have shipped (while a peer writes in another
-  subtree, the root's own ops wait for S3; if S3 stays away, they fail with `EIO`
+  had appended, and its own changes outside the streams, when it was submitted have
+  shipped (while a peer writes in another subtree, or anybody through the root
+  outside the subtrees, the root's own ops wait for S3; if S3 stays away, they fail with `EIO`
   at their deadline without having run), and its messages to itself are delivered in the same step. Ops in `/`
   and in other nodes' subtrees still wait for the archive. The root releases
   its own grant only as the holder: after the long dwell below the floor, as soon

@@ -5031,12 +5031,16 @@ every op; its own subtrees are exactly the ones a sticky grant makes local.
 - **One rule for the root's own stream across a deposition (M1, M1', M5, S1).**
   A far delegate executes on a state that reflects only the rows the log
   carries plus its own stream. The root as its own holder also sees its
-  unshipped root rows; of those only the ones on the stream's keys matter (rows
-  on other keys commute: the ship plan's own argument). The rule has four parts:
+  unshipped root rows; of those only the ones on the stream's keys matter for the
+  honour (rows on other keys commute: the ship plan's own argument). That holds
+  for applying them, not for what a program saw: an op waits for the others too
+  ([ADR-101](#adr-101-an-own-stream-op-waits-for-every-peer-append-its-client-could-have-read)).
+  The rule has four parts:
   - *R-H (honour).* The stream is honoured when, and only from when, (a) the
     archive carries its last `DelegateNode` record, and (b) no root row at or
     below that record is unshipped whose keys resolve to the stream (per key, by
-    ownership: a held row in `/` does not park the subtree). After (b) holds
+    ownership: a held row in `/` neither delays the honour nor ends the grant;
+    ops do wait for it, ADR-101). After (b) holds
     once it holds for good: no root row under a live own generation enters the
     journal (R-I4), cross-boundary ops release the grant first, inbox ops are
     stream rows. Decided once per event from the ship state, cached per
@@ -5252,10 +5256,17 @@ without that row, the answered op was lost.
   applied, so the op's client can have read those). They count against the cap of
   the `deps` as any stream does ([ADR-69](#adr-69-an-op-whose-causal-past-overflows-the-stream-table-is-held-at-its-requester) holds an op past it). A newer
   append does not hold the op, so a peer that never stops writing does not either.
+- *The root's own rows outside every stream* count like appends: a deposition
+  takes them back too, and whoever read one can write in the subtree. An op waits
+  for those that changed a name or an inode and were journaled before it
+  (`deps.pending`). A refusal or a record of the lease's holds nobody.
 - *If a strand takes such a row back*, the op waits until the row returns. If the
   log ends the row's stream without it, the op is refused for good at once
-  (`EIO`, journaled), and does not run on `deps` taken afresh. (A peer's op is
-  sent back, as any executor does: its requester replays its own rows first.)
+  (`EIO`, journaled), and does not run on `deps` taken afresh. A row of the root's
+  own that a strand took back returns by its rid (`Meta::stranded_causes`): the op
+  waits until the log has it, and is refused if the log refused it. (A peer's op is sent back, as any executor does: its requester
+  replays its own rows first. A replay is not refused, for this node may have
+  acknowledged it: it takes its `deps` afresh, as a replay anywhere does.)
 - *An op that already has an outcome* is answered with it and waits for nothing.
 - *At the ship*: a row that waits for its chunks (ADR-94) keeps back every
   journaled row of another stream whose `deps` name it, as it already keeps back
@@ -5264,13 +5275,14 @@ without that row, the answered op was lost.
 - *Where*: one rule, `Meta::stream_premise`, judged where the row is journaled
   (`Meta::begin_local`, under the store's writer lock), whoever executes. The
   core asks it first and parks the op. The fast path is stricter: any unshipped
-  append sends the op to the core. Refusals, releases and cuts run no op and do
+  append or change of the root's own sends the op to the core. Refusals, releases and cuts run no op and do
   not wait; any other row of the stream that comes without its op is refused. A
   peer's op waits at most as long as any parked forward may and is then sent back
   to its requester, which asks again until its own deadline.
 - *What gets slower, and when*: the root's own ops in its own sticky subtree,
-  while a peer writes in **another** subtree: they wait for the peer's latest
-  append to reach S3, even when the two are unrelated. The measured cost, and why
+  while a peer writes in **another** subtree, or anybody changes something
+  through the root outside every subtree: they wait for the latest such row to
+  reach S3, even when the two are unrelated. The measured cost, and why
   the rule is not narrower, are in ADR-101. A root with a backup has no own
   stream (its ops wait for the backup), so the rule never applies there. (By the
   rule, a peer that forwards ops into the root's subtree and also has a stream of
@@ -5280,7 +5292,10 @@ without that row, the answered op was lost.
   before, they were answered at once. An op whose deadline passes is refused for
   good (`EIO`) without having run, and never runs later. Each waiting op holds
   its caller's thread until then.
-- *Seen in* `status.delegation.deps_waits`.
+- *Seen in* `status.held.waiting` (how many ops wait, the oldest change that is not
+  in the log, and what repairs it) and `status.delegation.deps_waits`. An op that
+  fails at its deadline logs a warning with the change and the repair; the error
+  itself can only be `EIO`.
 - *Rejected*: ending the peer's stream by a forced abandon (it cannot be made
   safe); holding an op while **any** append is unshipped (under a steady peer
   there always is one); waiting only for the rows the op itself touches or
@@ -5300,7 +5315,10 @@ without that row, the answered op was lost.
   strict one fails), or between the loss of the lease and the strand.
 - A row of the root's own journal (an op outside every stream) records no `deps`.
   It ships ahead of a row that waits for its chunks, also when its client had
-  read that row at the root.
+  read that row at the root. (To record them would keep every later op of the
+  root's back behind one chunk that does not come: ADR-59 lets them pass.)
+- A replay in the own stream names the rows recorded when it first ran. One that
+  first ran outside every stream recorded none, and waits for none.
 - **Open defect**, in every stream and not only the own one: an op that was
   waiting elsewhere (sent to a root that is gone, or held for the
   cap of its `deps`) when a row it names was lost, and comes to the own stream
@@ -11652,39 +11670,53 @@ of 2026-12-22); its cost without a backup is for the maintainer to accept.
 
 **Context**: a root with its own sticky stream (ADR-55) answers its ops at local
 speed, and such an answer is final. It also serves its clients the rows it
-appended for its peers, before they are in S3. When it is deposed, those appends
-are taken back and its own answered rows stay. An own op that rests on a peer's
-unshipped append is then an effect without its cause, or is lost with the
-peer's stream.
+appended for its peers and the changes it made outside every stream, before they
+are in S3. When it is deposed, those rows are taken back and its own answered
+stream rows stay. An own op that rests on such a row is then an effect without
+its cause, or is lost with the peer's stream.
 
 **Decision**: an own-stream op runs only when every append of another node's
-stream that this node held unshipped at the op's submission is in the log, and
-no unshipped append touches what the op acts on. It does not matter whether the
-op and the append have a key in common. An append that comes after the submission
-and touches nothing of the op does not hold it. The details are in ADR-55.
+stream, and every change of the root's own outside the streams, that this node
+held unshipped at the op's submission is in the log, and no unshipped append
+touches what the op acts on. It does not matter whether the op and the row have a
+key in common. One that comes after the submission and touches nothing of the op
+does not hold it. The details are in ADR-55.
+
+**Rows on other keys**: ADR-55 said that the root's own rows on other keys commute
+with the stream's. That holds for applying them, in either order. It does not
+hold for what a program saw: one that saw `/a` and then wrote in the subtree has
+ordered the two, whatever their keys. ADR-55's honour rule keeps its scope by
+keys, because it decides whether the stream may run at all.
+
+**With nothing pending** the rule costs an own op one atomic load and a comparison
+with zero (`Meta::causes_pending`): no lock, no read of the journal. The mark is
+raised when such a row is journaled, and taken back by the first look that finds
+none left. (An op whose `deps` name another node's stream still has the store's
+index of it read, as before.)
+
+**Which rows count** is one function, `may_have_been_seen` in `store/premise.rs`.
+Today: every one, whoever wrote it. When no read at the root shows another node's
+uncommitted row, only the rows of the root's own programs are left, and a peer
+that died before an upload no longer stops the subtree.
 
 **Why not only the op's own keys**: the narrower rule makes an op wait only for
 unsafe rows that its own transaction touches or names. That is enough only if no
 client can learn of an unsafe row in another way, because a program that saw
 such a row acts on it under any key. The rule that a read never shows an
 uncommitted change (ADR-102, proposed, not in force) closes most ways, not all.
-Judged from the code of that proposal; the combination was not tested.
+Judged from the text and code of that proposal; the combination was not tested.
 
-| Way to learn of a peer's unsafe row at the root | With ADR-102 |
+| Way to learn of an unsafe row at the root | With ADR-102 |
 |---|---|
-| lookup, getattr of a file, open, readlink, xattrs, `read`, listing pages, strict or not | closed |
-| the same reads under a lock that another node handed over | closed |
+| lookup, attributes, open, readlink, xattrs, `read`, `copy_file_range`, listing pages, strict or not, under a lock or not | closed |
 | `stat` of a directory: its times and link count | open, on purpose |
-| `read` of a file this node has open for writing, and the kernel page cache such a read fills | open |
-| `copy_file_range`: one wait at its start, none for a row that comes during the copy | open |
-| `statfs`: counts uncommitted rows | open |
-| any read on a root that counts as alone | open |
+| a code given before an op runs | open |
+| `statfs`, quota use, the control calls that list or create (snapshots, quotas, policies) | open |
 | an op's refusal (`EEXIST`, `ENOENT`, `ENOTEMPTY`) | closed only while the refusal waits for the whole watermark; a rule by keys has to keep that, or count what the refusal read |
-| control answers, reads of a snapshot, a program that sees an invalidation itself | not examined |
 
 One open way is enough to lose the cause of an answered op, so the wide rule
 stays. To narrow it, every open row must be closed, or counted among the op's
-dependencies, and the last row must be examined.
+dependencies.
 
 **Cost, without a backup**: two real daemons, S3 emulated at 30 ms ± 20, a WAN
 link, a create on the peer every 5 ms in another subtree; 4 runs of 300 ops of
@@ -11699,9 +11731,20 @@ each kind, medians of the runs, p50 / p90 / p99:
 about three times as long. With no active peer no op waited: the medians did not
 change, and the p99 of write + fsync was 4.1 ms before and 4.5 ms with the rule.
 With a backup the root has no own stream, no op waited, and nothing changed.
+These runs had no change through the root outside the subtrees; by the rule each
+costs the own ops behind it the same wait (not measured).
 
-**What the wait is made of**: S3 time. An append asks for a ship at once, a
-running round goes on until the journal is empty, and a waiting op is judged
+**When a chunk does not come**: a row that waits for its chunks stays unshipped
+until the upload is done or an operator drops the row
+(`repair drop-held --remote`). A stream's rows are sent only after their upload,
+so this is above all a file that a peer without a stream there wrote back through
+the root, and that peer died before the upload. Until the row is gone every op in
+the root's own subtree waits to its deadline and ends in `EIO`, whatever it acts
+on. `status.held.waiting` names the row and the command.
+
+**What the wait is made of**: S3 time. An append asks for a ship at once, and so
+does an op that starts to wait (`Core::ship_for_waiter`); one ship serves every op
+that waits. A running round goes on until the journal is empty, and a waiting op is judged
 again in the step in which the segment lands; there is no back-off to remove. An
 append that comes while a segment PUT runs waits for the rest of that PUT and
 then for its own. A round's wait for the chunk upload is not a part that counts:
