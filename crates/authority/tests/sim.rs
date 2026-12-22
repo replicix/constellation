@@ -600,7 +600,6 @@ fn replay_seed() {
         }
         Ok("locks-delegated-partition") => locks_delegated_partition_config(),
         Ok("locks-release-note-successor") => locks_release_note_successor_config(),
-        Ok("locks-root-own-successor-mirror") => locks_root_own_successor_mirror_config(),
         Ok("locks-released-writes") => with_lock_writes(locks_released_delegated_config(), "d2"),
         Ok("locks-failover-backup-writes") => with_lock_writes(locks_failover_backup_config(), ""),
         Ok("locks-writes") => with_lock_writes(locks_config(), ""),
@@ -9875,7 +9874,6 @@ fn base_config(label: &str) -> SimConfig {
         }
         "locks-delegated-partition" => locks_delegated_partition_config(),
         "locks-release-note-successor" => locks_release_note_successor_config(),
-        "locks-root-own-successor-mirror" => locks_root_own_successor_mirror_config(),
         "locks-released-delegated" => locks_released_delegated_config(),
         "locks-writes" => with_lock_writes(locks_config(), ""),
         "locks-delegated-writes" => with_lock_writes(locks_delegated_config(), "d2"),
@@ -22859,14 +22857,12 @@ fn locks_delegated_partition_config() -> SimConfig {
     }
 }
 
-/// A release note that reaches a successor root again. Node 2 holds one
-/// sticky stream over `d1` (the lock file's) and `d2`. The operator takes
-/// `d1` back at 2 s while node 2's client is inside a long critical section,
-/// and node 2 is cut from both peers around the root's acknowledgement, so it
-/// keeps the note: its client parks, the root outwaits it and grants the lock
-/// to node 3. The root then crashes, a peer takes over, and node 2 returns:
-/// it re-sends the note, then renews late. Admitted, its critical section
-/// resumes over node 3's completed one.
+/// A release that reaches a root around its crash. Node 2 holds one sticky
+/// stream over `d1` (the lock file's) and `d2`. The operator takes `d1` back
+/// at 2 s while clients are inside long critical sections, and node 2 is cut
+/// from both peers around the root's acknowledgement. The root crashes at
+/// 11 s, after it took releases in with the lock grants they hand back; it
+/// restarts, or a peer takes over, while their holders still use them.
 fn locks_release_note_successor_config() -> SimConfig {
     let cut = |a, b, at_ms| ScheduledFault {
         at_ms,
@@ -22910,40 +22906,19 @@ fn locks_release_note_successor_config() -> SimConfig {
     }
 }
 
-/// ADR-55: the root holds its own sticky stream on `d1`, where the lock file
-/// lives. A locker is cut from the others, the root loses S3 and its backup
-/// takes the lease over; the old root, now only the holder of its stream,
-/// outwaits the locker and grants the lock again. The operator then takes
-/// `d1` back through the new root, and the locker returns and renews late:
-/// the new root has the old root's final mirror, which lists the outwaited
-/// grant and not its successor.
-fn locks_root_own_successor_mirror_config() -> SimConfig {
-    SimConfig {
-        ops_per_client: 4,
-        lock_files: 1,
-        lock_ratio: 0.9,
-        lock_dir: Some("d1".into()),
-        lock_ios: (15, 30),
-        lock_io_ms: (80, 200),
-        faults: vec![
-            ScheduledFault {
-                at_ms: 2_500,
-                kind: FaultKind::PartitionLocker { for_ms: 17_000 },
-            },
-            ScheduledFault {
-                at_ms: 3_000,
-                kind: FaultKind::CutS3Holder { for_ms: 12_000 },
-            },
-            ScheduledFault {
-                at_ms: 16_000,
-                kind: FaultKind::UndelegateDir {
-                    dir: "d1".into(),
-                    within_ms: 4_000,
-                },
-            },
-        ],
-        ..with_lock_writes(far_root_writes_config(), "d1")
-    }
+/// Seed 1339: an exclusive grant beside a shared holder in its I/O, on the
+/// code before the release rows carried their locks' word (the restarted root
+/// knew nothing of the grant it had been handed). The schedule moved since:
+/// the control here, the failing test is the core's
+/// `a_root_restarted_after_a_release_waits_out_the_locks_it_was_handed`.
+#[test]
+fn regression_locks_release_note_successor_seed_1339() {
+    run_seed(1339, locks_release_note_successor_config()).unwrap_or_else(|e| {
+        panic!(
+            "locks-release-note-successor seed 1339: {e}\n  replay with \
+             AUTHORITY_SIM_CONFIG=locks-release-note-successor"
+        )
+    });
 }
 
 /// overload-cascade-2 review, must-fix 1: see

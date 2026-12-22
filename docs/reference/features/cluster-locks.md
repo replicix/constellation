@@ -1769,7 +1769,12 @@ owner has replaced it.
   fails only drops this copy. Windows that reach the holder another way (a
   predecessor's mirror, a grant that returns from a delegation that ended)
   raise the horizon too, but hold nothing back: a restart before that write
-  finds them covered by what was durable before. The wait applies to the
+  finds them covered by what was durable before. A write of theirs that fails
+  is tried again, and the holder grants nothing until one lands. The rows of a
+  delegate's batch that carries lock grants (a release, an unlink or rename of
+  a locked file) wait with them, for the write under way and their own; a
+  write reaches a quarter TTL ahead, so that a run of such batches waits
+  once in that time. The wait applies to the
   whole namespace. A restart after a
   reboot (another boot id) cannot read the time left on the raw clock and
   waits the span the horizon was written with (up to a lock's TTL, its margin,

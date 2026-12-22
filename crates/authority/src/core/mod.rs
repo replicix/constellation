@@ -2397,6 +2397,9 @@ pub struct Stats {
     /// (the write failed, or an older batch is held; the holder sends again).
     pub lock_horizon_batches_held: u64,
     pub lock_horizon_batches_dropped: u64,
+    /// Grants not made yet because the write that covers what came into this
+    /// node's table failed and is tried again (`LockState::cover_unwritten`).
+    pub lock_horizon_waits: u64,
     /// The read-grant horizons' write-ahead lane (`Action::PersistGrantHorizon`):
     /// the writes issued, the ones that failed, and the reads answered
     /// with no grant because no durable horizon covered it yet.
@@ -3695,6 +3698,8 @@ enum Timer {
     LockHeldReply(u64),
     LockGrantExpiry(constellation_meta::locks::GrantId),
     LockRenewTick,
+    /// The lock horizon's cover, whose write failed, is written again.
+    LockHorizonRetry,
     LockWaiterTick,
     /// Plan 43 F-b: the earliest end of a lock grace
     /// (`Core::lock_arm_grace_end`).
@@ -3779,6 +3784,7 @@ impl Timer {
             Timer::LockHeldReply(_) => TimerKind::LockHeldReply,
             Timer::LockGrantExpiry(_) => TimerKind::LockGrantExpiry,
             Timer::LockRenewTick => TimerKind::LockRenewTick,
+            Timer::LockHorizonRetry => TimerKind::LockHorizonRetry,
             Timer::LockReleaseWait(..) => TimerKind::LockReleaseWait,
             Timer::LockWaiterTick => TimerKind::LockWaiterTick,
             Timer::LockGraceEnd => TimerKind::LockGraceEnd,
@@ -5332,7 +5338,7 @@ impl Core {
                     if let Some(sent) = sent {
                         let unlocked = self.deleg_unpark_grown(now, gen, sent, out);
                         if !unlocked.is_empty() {
-                            self.lock_take_grace_dirs(now, &unlocked, lock_grace_ms);
+                            self.lock_take_grace_dirs(now.wait, &unlocked, lock_grace_ms);
                         }
                     }
                 }
@@ -5730,6 +5736,7 @@ impl Core {
             Timer::LockHeldReply(w) => self.on_lock_held_reply_timer(now, w, replica, out),
             Timer::LockGrantExpiry(id) => self.on_lock_grant_expiry(now, id, replica, out),
             Timer::LockRenewTick => self.on_lock_renew_tick(now, replica, out),
+            Timer::LockHorizonRetry => self.on_lock_horizon_retry(now, out),
             Timer::LockReleaseWait(ino, grant) => {
                 self.on_lock_flushed(now, ino, grant, true, None, replica, out)
             }

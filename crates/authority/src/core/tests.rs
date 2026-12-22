@@ -41659,6 +41659,13 @@ mod locks {
         n.hold(1, None);
         let out = request(&mut n, 4, 10, ino, X, false);
         assert!(grants_to(&out).is_empty(), "{why}: granted: {out:?}");
+        // No longer than a window that began as the process ended may last,
+        // with what a write reaches ahead (a quarter TTL, and the second
+        // `note_lock_grant_horizon` rounds up by).
+        let ttl = h.core.lock_ttl_ms() as u64;
+        let span = ttl + h.core.lock_margin_ms() as u64 + ttl / 4 + 1_000;
+        let last = h.clk().wait.plus(span);
+        assert!(n.meta.locks().quarantine_until() <= last, "{why}: too long");
         n.now = Ms(n.meta.locks().quarantine_until().0 + 1);
         n.hold(1, None);
         let out = request(&mut n, 4, 11, ino, X, false);
@@ -41888,7 +41895,8 @@ mod locks {
         assert!(r.core.lock_held_batches_of(3).unwrap().contains("own disk"));
         assert_eq!(r.core.lock_held_batches_of(2), None);
         let out = horizon_lands(&mut r, &out, true);
-        assert_eq!(stream_acks(&out), vec![(OpId(110), false)]);
+        // (Under the request it came with. A row's answer needs no more.)
+        assert_eq!(stream_acks(&out), vec![(OpId(100), false)]);
         assert!(generation_ended(&r));
         let until = r.meta.locks().get(id).expect("taken in").until;
         assert_eq!(until, first.plus(4_000 + r.core.lock_margin_ms() as u64));
@@ -41917,48 +41925,360 @@ mod locks {
         assert!(generation_ended(&r));
     }
 
-    /// One batch is held for a generation. A later one takes its place only if
-    /// it has all of it: one that lacks a grant the held one names is dropped
-    /// (its holder sends it again), whichever came last.
+    /// One batch is held for a generation, the first; whatever else comes
+    /// meanwhile is dropped unanswered, also one that says the same of the same
+    /// grants under a later row. Taken for a copy of the first and
+    /// acknowledged for it, the later release was never sent again, and the
+    /// grant it handed back (given to the generation again in between) was in
+    /// no table. Fails before: request 101 is acknowledged.
     #[test]
-    fn a_held_release_gives_way_only_to_one_that_contains_it() {
-        let two = |f: Ino| {
-            let mut both = handed(1, f, 4_000);
-            let other = handed(2, f + 1_000, 4_900);
-            both.grants.extend(other.grants);
-            both.carry.extend(other.carry);
-            both
-        };
-        let id = |seq| GrantId { node: 3, seq };
-        // The later one lacks the first one's grant.
+    fn a_release_that_came_beside_a_held_one_is_not_acknowledged_for_it() {
         let (mut r, _, f, _) = recalling_root(5_000);
+        let id = GrantId { node: 3, seq: 1 };
+        let note = |r: &mut Harness, req: u64, row: u64, left: Option<u64>| {
+            let mut locks = handed(1, f, left.unwrap_or(0));
+            locks.rows = vec![(id, row)];
+            if left.is_none() {
+                locks.carry.clear();
+            }
+            let dirs = r.core.dl.gens[&7].dirs.keys().copied().collect();
+            r.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::DelegateStream {
+                    req: OpId(req),
+                    gen: 7,
+                    round: 0,
+                    txs: Vec::new(),
+                    leaving: Vec::new(),
+                    leaving_barriers: Vec::new(),
+                    released: Some(constellation_meta::locks::ReleaseNote {
+                        dirs,
+                        locks,
+                        ..Default::default()
+                    }),
+                    stamp: None,
+                },
+            })
+        };
+        // Released under row 1, taken in, granted to the stream again.
+        note(&mut r, 99, 1, Some(4_000));
+        assert!(r.meta.locks().get(id).is_some());
+        r.advance(10);
+        r.core.lock_on_delegated(7, &r.meta);
+        let now = r.clk();
+        assert_eq!(r.core.lock_take_handoff(now, 7).0.len(), 1);
+        // The first release again, late, and the second.
+        r.advance(2_000);
         r.manual_horizon = true;
-        let out = release_batch(&mut r, 100, handed(1, f, 4_000), false);
-        let none = release_batch(&mut r, 101, handed(2, f + 1_000, 4_900), false);
+        let out = note(&mut r, 100, 1, None);
+        let none = note(&mut r, 101, 3, None);
         assert!(stream_acks(&none).is_empty(), "{none:?}");
-        assert_eq!(r.core.stats.lock_horizon_batches_dropped, 1);
-        let none = release_batch(&mut r, 102, Default::default(), true);
-        assert!(stream_acks(&none).is_empty(), "{none:?}");
-        assert_eq!(r.core.stats.lock_horizon_batches_dropped, 2);
         let out = horizon_lands(&mut r, &out, true);
         assert_eq!(stream_acks(&out), vec![(OpId(100), false)]);
-        assert!(r.meta.locks().get(id(1)).is_some());
-        // The later one has both, and lasts longer: the first write does not
-        // cover it, the second does.
+        assert!(r.meta.locks().get(id).is_none(), "the old release");
+        // Not acknowledged, the second comes again.
+        let out = note(&mut r, 102, 3, None);
+        assert_eq!(stream_acks(&out), vec![(OpId(102), false)]);
+        assert!(r.meta.locks().get(id).is_some(), "in no table");
+    }
+
+    /// A stream that has more to say with every send, on a disk slower than
+    /// the sends: the first write that lands takes a batch in. Fails before:
+    /// each batch took the held one's place and needed more than the write
+    /// under way.
+    #[test]
+    fn a_growing_release_is_taken_in_by_the_first_write() {
         let (mut r, _, f, _) = recalling_root(5_000);
         r.manual_horizon = true;
-        let out = release_batch(&mut r, 100, handed(1, f, 4_000), false);
-        r.advance(2_000);
-        let more = release_batch(&mut r, 101, two(f), false);
-        assert!(horizon_writes(&more).is_empty(), "one at a time: {more:?}");
-        assert_eq!(r.core.stats.lock_horizon_batches_dropped, 0);
-        let out = horizon_lands(&mut r, &out, true);
-        assert!(stream_acks(&out).is_empty(), "not covered: {out:?}");
-        assert!(!generation_ended(&r));
-        let out = horizon_lands(&mut r, &out, true);
-        assert_eq!(stream_acks(&out), vec![(OpId(101), false)]);
-        for seq in [1, 2] {
-            assert!(r.meta.locks().get(id(seq)).is_some(), "grant {seq}");
+        let grown = |n: u64| {
+            let mut all = handed(1, f, 4_900);
+            for seq in 2..=n {
+                let more = handed(seq, f + seq, 4_900);
+                all.grants.extend(more.grants);
+                all.carry.extend(more.carry);
+            }
+            all
+        };
+        let write = release_batch(&mut r, 100, grown(1), false);
+        for n in 2..=8 {
+            r.advance(500);
+            let out = release_batch(&mut r, 100 + n, grown(n), false);
+            assert!(stream_acks(&out).is_empty(), "{out:?}");
+            assert!(horizon_writes(&out).is_empty(), "{out:?}");
+        }
+        let out = horizon_lands(&mut r, &write, true);
+        assert_eq!(stream_acks(&out), vec![(OpId(100), false)]);
+        assert!(generation_ended(&r));
+    }
+
+    /// While a release waits for the write, no table has the grants it hands
+    /// back. Their holder's renewal is told to ask again, not that it lost the
+    /// lock.
+    #[test]
+    fn a_renewal_of_a_grant_in_a_held_release_is_asked_again() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        r.manual_horizon = true;
+        let id = GrantId { node: 3, seq: 1 };
+        let write = release_batch(&mut r, 100, handed(1, f, 4_000), false);
+        let out = renew(&mut r, 2, 40, f, id);
+        assert_eq!(
+            renewed(&out, 2),
+            Some(vec![LockRenewResult::NotOwner { owner: 1, gen: 0 }])
+        );
+        horizon_lands(&mut r, &write, true);
+        let out = renew(&mut r, 2, 41, f, id);
+        assert!(
+            matches!(
+                renewed(&out, 2).as_deref(),
+                Some([LockRenewResult::Ok { .. }])
+            ),
+            "{out:?}"
+        );
+    }
+
+    /// Unlinks of locked files on a delegate hand their grants to this root,
+    /// and each batch needs the horizon a little further out. The write reaches
+    /// ahead: a stream of them waits for one write in a quarter of the TTL, not
+    /// for one each. Fails before: 20 writes.
+    #[test]
+    fn a_stream_of_leaving_grants_waits_for_few_horizon_writes() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        let mut writes = 0;
+        for seq in 1..=20 {
+            r.advance(100);
+            let g = &r.core.dl.gens[&7];
+            let row = constellation_meta::DelegateTx {
+                idx: g.cursor + 1,
+                rid: None,
+                records: Vec::new(),
+                deps: Position::ZERO,
+            };
+            let out = r.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::DelegateStream {
+                    req: OpId(100 + seq),
+                    gen: 7,
+                    round: 0,
+                    txs: vec![row],
+                    leaving: handed(seq, f + seq, 0).grants,
+                    leaving_barriers: Vec::new(),
+                    released: None,
+                    stamp: None,
+                },
+            });
+            assert_eq!(stream_acks(&out), vec![(OpId(100 + seq), false)]);
+            writes += horizon_writes(&out).len();
+        }
+        assert!(writes <= 2, "{writes} writes for 20 batches in 2 s");
+    }
+
+    /// A handoff whose horizon write fails stands at the delegate, and the
+    /// write is tried again until it lands. Until then the delegate mints
+    /// nothing: a restart would know neither the handed grant nor what was
+    /// granted beside it.
+    #[test]
+    fn a_delegate_mints_nothing_until_a_failed_cover_is_written() {
+        let (mut d, _, f, req) = carry_delegate(5_000);
+        d.manual_horizon = true;
+        d.advance(2);
+        let back = handed(1, f, 4_000);
+        let round = round_of(&d, 7);
+        let out = d.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::DelegRenewed {
+                req,
+                gen: 7,
+                round,
+                ttl_ms: 60_000,
+                locks: back.grants,
+                lock_grace_ms: 0,
+                lock_floor: Position::ZERO,
+                lock_cut_at: 0,
+                lock_cut: Box::default(),
+                lock_barrier: 0,
+                lock_carry: back.carry,
+                sent_at: 0,
+                ends: true,
+            },
+        });
+        let out = horizon_lands(&mut d, &out, false);
+        assert!(horizon_writes(&out).is_empty(), "a write loop: {out:?}");
+        let retry = timer_of(&out, TimerKind::LockHorizonRetry);
+        // Another file of the subtree, which nobody holds.
+        let free = f + 1_000;
+        assert!(d.core.lk_cover_unwritten_for_test());
+        let now = d.clk();
+        let mut refused = Vec::new();
+        let r = d
+            .core
+            .lock_try_grant_for_test(now, 4, free, X, 7, &d.meta, &mut refused);
+        assert!(!r, "minted while the cover is unwritten: {refused:?}");
+        d.advance(250);
+        let out = d.step(Event::Timer { id: retry });
+        let out = horizon_lands(&mut d, &out, false);
+        let retry = timer_of(&out, TimerKind::LockHorizonRetry);
+        d.advance(250);
+        let out = d.step(Event::Timer { id: retry });
+        horizon_lands(&mut d, &out, true);
+        assert!(!d.core.lk_cover_unwritten_for_test());
+        let id = GrantId { node: 3, seq: 1 };
+        let until = d.meta.locks().get(id).expect("handed").until;
+        assert!(d.core.lock_horizon_durable() >= until);
+        let now = d.clk();
+        let mut out = Vec::new();
+        assert!(d
+            .core
+            .lock_try_grant_for_test(now, 4, free, X, 7, &d.meta, &mut out));
+    }
+
+    /// Both ends of a handoff restart before the delegate's horizon write
+    /// lands (it fails, and fails again). The root's new process does not know
+    /// what it had handed over; it does know until when a grant of the old one
+    /// may stand, and that comes with the delegate's first granting renewal.
+    #[test]
+    fn a_handoff_both_ends_forgot_is_waited_out_by_the_roots_grace() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        let back = handed(1, f, 4_000);
+        let id = back.grants[0].id;
+        release_note_only(&mut r, 3, 7, back);
+        let until = r.meta.locks().get(id).expect("handed back").until;
+        r.advance(10);
+        r.core.lock_on_delegated(7, &r.meta);
+        let now = r.clk();
+        assert_eq!(r.core.lock_take_handoff(now, 7).0.len(), 1);
+        // The root stops, and its next process answers the renewal of the
+        // delegate's next one.
+        let mut n = restart_on_its_disk(&r, 300);
+        n.core.cfg.lock_ttl_ms = 5_000;
+        n.hold(1, None);
+        let left = Core::lock_quarantine_until_for_test(&n.meta).since(n.clk().wait);
+        let (mut d, _, f, req) = carry_delegate(5_000);
+        d.now = n.now;
+        let round = round_of(&d, 7);
+        d.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::DelegRenewed {
+                req,
+                gen: 7,
+                round,
+                ttl_ms: 60_000,
+                locks: Vec::new(),
+                lock_grace_ms: left.max(0) as u64,
+                lock_floor: Position::ZERO,
+                lock_cut_at: 0,
+                lock_cut: Box::default(),
+                lock_barrier: 0,
+                lock_carry: Vec::new(),
+                sent_at: 0,
+                ends: true,
+            },
+        });
+        d.now = Ms(until.0 - 1);
+        d.renewed_for_test(7);
+        let out = request(&mut d, 4, 1, f, X, false);
+        assert!(grants_to(&out).is_empty(), "minted beside it: {out:?}");
+    }
+
+    /// The root takes a release in and acknowledges it, and is gone before any
+    /// of it reaches a peer (its lock mirror was lost): the next root knows of
+    /// no grant. One that takes the lease over before it ends waits a floor
+    /// from its marker, which outlasts a window that began before the
+    /// acknowledgement. (One that claims it by TTL finds every window over: a
+    /// delegate's locks end inside the renewal the root gave it, and that
+    /// inside the root's lease, `deleg_lock_until`, `grant_cap_ms`.)
+    #[test]
+    fn a_third_node_without_the_mirror_waits_a_handed_grant_out() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        release_note_only(&mut r, 3, 7, handed(1, f, 5_000));
+        let id = GrantId { node: 3, seq: 1 };
+        let until = r.meta.locks().get(id).expect("handed back").until;
+        // The worst case: it takes over in the same instant.
+        let mut n = Harness::new(4);
+        n.core.cfg.lock_ttl_ms = 5_000;
+        n.now = r.now;
+        n.core.lease.cached_holder = Some(1);
+        let mut prev = backup_lease_of(1, 1, r.now.0 + 5_000, vec![4]);
+        prev.granted_delegations = true;
+        claim_over(&mut n, &prev, true);
+        assert!(n.meta.locks().get(id).is_none(), "it knows of the grant");
+        let out = request(&mut n, 2, 8, f, X, false);
+        assert!(grants_to(&out).is_empty(), "before the marker: {out:?}");
+        let mut out = Vec::new();
+        n.core.note_marker_landed(n.clk(), &n.meta, &mut out);
+        let floor = n.meta.locks().quarantine_until();
+        assert!(
+            floor >= until,
+            "granted from {floor:?}, held until {until:?}"
+        );
+    }
+
+    /// A leaving node's release marks it as leaving once it is taken in, not
+    /// when it comes: one dropped with its failed write marks nobody.
+    #[test]
+    fn a_held_release_of_a_leaving_node_marks_it_when_taken_in() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        r.manual_horizon = true;
+        let send = |r: &mut Harness, req: u64| {
+            let dirs = r.core.dl.gens[&7].dirs.keys().copied().collect();
+            r.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::DelegateStream {
+                    req: OpId(req),
+                    gen: 7,
+                    round: 0,
+                    txs: Vec::new(),
+                    leaving: Vec::new(),
+                    leaving_barriers: Vec::new(),
+                    released: Some(constellation_meta::locks::ReleaseNote {
+                        dirs,
+                        locks: handed(1, f, 4_000),
+                        leaving: true,
+                        ..Default::default()
+                    }),
+                    stamp: None,
+                },
+            })
+        };
+        let out = send(&mut r, 100);
+        assert!(!r.core.dl.leaving.contains_key(&3), "marked while held");
+        horizon_lands(&mut r, &out, false);
+        assert!(!r.core.dl.leaving.contains_key(&3), "marked, but dropped");
+        let out = send(&mut r, 101);
+        horizon_lands(&mut r, &out, true);
+        assert!(r.core.dl.leaving.contains_key(&3), "not marked");
+    }
+
+    /// A leave note carries no lock grants (they come with their stream's
+    /// batch, which waits for the restart horizon). One that does is refused.
+    #[test]
+    fn a_leave_note_with_lock_grants_is_refused() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        for unknown in [false, true] {
+            let locks = if unknown {
+                Default::default()
+            } else {
+                handed(1, f, 4_000)
+            };
+            let out = r.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::DelegateStream {
+                    req: OpId(100),
+                    gen: 0,
+                    round: 0,
+                    txs: Vec::new(),
+                    leaving: Vec::new(),
+                    leaving_barriers: Vec::new(),
+                    released: Some(constellation_meta::locks::ReleaseNote {
+                        leaving: true,
+                        locks,
+                        locks_unknown: unknown,
+                        ..Default::default()
+                    }),
+                    stamp: None,
+                },
+            });
+            assert_eq!(stream_acks(&out), vec![(OpId(100), true)]);
+            assert!(!r.core.dl.leaving.contains_key(&3), "marked");
         }
     }
 
@@ -109626,7 +109946,8 @@ mod root_own_sticky {
         // The root applies the batch that carried the grant out.
         let wire = g.to_wire(h.clk());
         let now = h.clk();
-        h.core.lock_install_leaving(now, d.gen, vec![wire], &h.meta);
+        h.core
+            .lock_install_leaving(now, now.wait, d.gen, vec![wire], &h.meta);
         // The root acknowledged it: the stream drops what left its subtree.
         h.core.dl.mine.get_mut(&d.gen).unwrap().leaving = Some((0, vec![f]));
         h.core.deleg_drop_left(d.gen, &h.meta);
@@ -109884,7 +110205,7 @@ mod root_own_sticky {
         h.meta.locks().forget(released.id);
         let now = h.clk();
         h.core
-            .lock_install_returned(now, d.gen, back, &[d.dir], &h.meta);
+            .lock_install_returned(now, now.wait, d.gen, back, &[d.dir], &h.meta);
         let (gen, end) = in_table(&h, &kept).expect("the record is gone");
         assert_eq!(gen, 0, "not the root's");
         assert!(end >= until, "the record was shortened");
@@ -109917,7 +110238,8 @@ mod root_own_sticky {
         h.core.lk.mirror_dirty = false;
         let wire = g.to_wire(h.clk());
         let now = h.clk();
-        h.core.lock_install_leaving(now, d.gen, vec![wire], &h.meta);
+        h.core
+            .lock_install_leaving(now, now.wait, d.gen, vec![wire], &h.meta);
         h.core.dl.mine.get_mut(&d.gen).unwrap().leaving = Some((0, vec![f]));
         h.core.deleg_drop_left(d.gen, &h.meta);
         let kept = h
@@ -109940,7 +110262,8 @@ mod root_own_sticky {
         h.core.lk.mirror_dirty = false;
         let wire = g.to_wire(h.clk());
         let now = h.clk();
-        h.core.lock_install_leaving(now, d.gen, vec![wire], &h.meta);
+        h.core
+            .lock_install_leaving(now, now.wait, d.gen, vec![wire], &h.meta);
         let kept = h.meta.locks().get(g.id).expect("the record stays");
         assert_eq!(kept.gen, 0, "not re-tagged");
         assert_eq!(kept.until, until, "the end was shortened");
@@ -111365,7 +111688,8 @@ mod root_own_sticky {
         );
         let wire = h.meta.locks().get(id).unwrap().to_wire(h.clk());
         let now = h.clk();
-        h.core.lock_install_leaving(now, gen, vec![wire], &h.meta);
+        h.core
+            .lock_install_leaving(now, now.wait, gen, vec![wire], &h.meta);
         assert_eq!(h.meta.locks().get(id).map(|g| g.gen), Some(0));
         assert!(
             !h.core.lock_handed_ids(gen).contains(&id),

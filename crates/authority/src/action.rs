@@ -350,6 +350,8 @@ pub enum TimerKind {
     LockHeldReply,
     LockGrantExpiry,
     LockRenewTick,
+    /// A failed write of the lock restart horizon is tried again.
+    LockHorizonRetry,
     LockWaiterTick,
     /// Plan 43 F-b: a lock grace ends; the parked waiters are served.
     LockGraceEnd,

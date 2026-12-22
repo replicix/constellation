@@ -2639,7 +2639,7 @@ impl Core {
         // floor. The refused batch never installed them, and no batch
         // carries the note again (its rows left the journal): skipped, the
         // end and the carry would be lost.
-        self.lock_install_returned(now, gen, note.locks.clone(), &note.dirs, replica);
+        self.lock_install_returned(now, now.wait, gen, note.locks.clone(), &note.dirs, replica);
         if let Some(g) = self.dl.gens.get_mut(&gen) {
             g.cursor = replica.stream_fills_past(gen, row);
         }
@@ -4872,7 +4872,7 @@ impl Core {
             dropped = rest;
             if !kept.is_empty() {
                 let kept = kept.iter().map(|g| g.to_wire(now)).collect();
-                self.lock_install_leaving(now, gen, kept, replica);
+                self.lock_install_leaving(now, now.wait, gen, kept, replica);
             }
         }
         if !dropped.is_empty() {
@@ -16540,11 +16540,6 @@ impl Core {
             if let Some(g) = self.dl.gens.get_mut(&gen) {
                 g.delegate_heard = Some(now.wait);
             }
-            if released.as_ref().is_some_and(|n| n.leaving)
-                && !self.leave_note_stale(from, req, replica)
-            {
-                self.leave_mark(now, from, Some(req), replica);
-            }
             self.deleg_live_by_stream(now, gen);
             let g = self.dl.gens.get(&gen).expect("present");
             tracing::debug!(
@@ -16568,7 +16563,7 @@ impl Core {
                 (leaving, leaving_barriers),
                 released,
             );
-            let Some(b) = self.lock_hold_batch(now, gen, batch, out) else {
+            let Some(b) = self.lock_hold_batch(gen, batch, out) else {
                 return;
             };
             (
@@ -16580,6 +16575,16 @@ impl Core {
                 b.released,
             )
         };
+        // What the batch hands over is counted from its receipt, however long
+        // it was held: the horizon written for it covers it.
+        let received = held_since.unwrap_or(now.wait);
+        // (Taken in, not merely received: a batch that is dropped with a
+        // failed write marks nobody as leaving.)
+        if released.as_ref().is_some_and(|n| n.leaving)
+            && !self.leave_note_stale(from, req, replica)
+        {
+            self.leave_mark(now, from, Some(req), replica);
+        }
         let g = self.dl.gens.get(&gen).expect("present");
         // ADR-59 part B (drop contiguity): the cursor passes the positions a
         // `DropHeld` of the log fills.
@@ -16596,16 +16601,14 @@ impl Core {
         let mut cut_seen = false;
         if let Some(note) = &released {
             let dirs: Vec<Ino> = note.dirs.clone();
-            self.lock_as_received(held_since, |c| {
-                c.lock_install_returned(now, gen, note.locks.clone(), &dirs, replica);
-                // (A note that comes with release rows is judged at them, below.
-                // But a row the log brought here first is appended by no batch.)
-                if note.locks_unknown && note.end_at.is_some() {
-                    c.lock_fence_unknown(now, gen, &dirs);
-                } else if note.locks_unknown {
-                    c.lock_fence_gone(now, gen, &dirs);
-                }
-            });
+            self.lock_install_returned(now, received, gen, note.locks.clone(), &dirs, replica);
+            // (A note that comes with release rows is judged at them, below.
+            // But a row the log brought here first is appended by no batch.)
+            if note.locks_unknown && note.end_at.is_some() {
+                self.lock_fence_unknown(received, gen, &dirs);
+            } else if note.locks_unknown {
+                self.lock_fence_gone(received, gen, &dirs);
+            }
         }
         for tx in txs {
             if tx.idx <= cursor {
@@ -16725,7 +16728,7 @@ impl Core {
             unknown.extend(released.iter().flat_map(|n| n.dirs.iter().copied()));
         }
         if !unknown.is_empty() {
-            self.lock_as_received(held_since, |c| c.lock_fence_rows(now, &unknown));
+            self.lock_fence_rows(received, &unknown);
         }
         // The delegate's release rows are in this log: the subtrees are
         // sequenced here from now on (the table of this replica forgot them
@@ -16752,9 +16755,7 @@ impl Core {
         // Grants on inodes the batch takes out of the subtree: this
         // table's from the step its rows are applied in.
         if !leaving.is_empty() && cursor >= batch_last {
-            self.lock_as_received(held_since, |c| {
-                c.lock_install_leaving(now, gen, leaving, replica);
-            });
+            self.lock_install_leaving(now, received, gen, leaving, replica);
         }
         if !leaving_barriers.is_empty() && cursor >= batch_last {
             self.lock_install_leaving_barriers(leaving_barriers, replica);
@@ -19943,7 +19944,15 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let ok = self.cfg.delegation && self.cfg.p2p && self.root_usable(now) && note.is_some();
+        // (It carries no lock grants, and no word on any: they come with their
+        // stream's batch, which waits for the restart horizon,
+        // `lock_hold_batch`. One that does is not taken in here.)
+        let ok = self.cfg.delegation
+            && self.cfg.p2p
+            && self.root_usable(now)
+            && note
+                .as_ref()
+                .is_some_and(|n| n.locks == Default::default() && !n.locks_unknown);
         // Plan 46 M1.3 step 14: the note is acknowledged once this root lists
         // no live generation of the node. A grant this root journaled before
         // it had the note can reach the node's table after the node has
@@ -20311,8 +20320,7 @@ impl Core {
             if now.wait >= w.deadline {
                 // (A non-stealable stream of the node still live ends by an
                 // abandon, not by running the leave again.)
-                let mut stuck = None;
-                if w.who != me {
+                let stuck = if w.who != me {
                     // (The retirement does not follow: the node is not
                     // leaving, and may be granted again. Not while another
                     // operator's leave of it still waits: that one retires it.)
@@ -20321,16 +20329,17 @@ impl Core {
                     }
                     let held = self.non_stealable_live_dirs_of(w.who);
                     if !held.is_empty() {
-                        stuck = Some(Self::leave_abandon_first(w.who, &held));
+                        Some(Self::leave_abandon_first(w.who, &held))
                     } else {
-                        stuck = self.lock_held_batches_of(w.who);
+                        self.lock_held_batches_of(w.who)
                     }
                 } else {
-                    stuck = Self::leave_waits_for_log(replica)
+                    let why = Self::leave_waits_for_log(replica)
                         .or_else(|| Self::leave_waits_for_replays(replica))
                         .or_else(|| self.leave_unacked());
                     self.leave_self_abort(now, replica, out);
-                }
+                    why
+                };
                 out.push(Action::ControlDone {
                     op: w.op,
                     result: Err(stuck.unwrap_or_else(|| {

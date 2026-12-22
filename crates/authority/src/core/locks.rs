@@ -179,7 +179,14 @@ enum NotYet {
     Barrier,
     /// A delegate with too little authority left to grant anything.
     ShortAuthority,
+    /// What came into this node's table is not on its disk
+    /// (`LockState::cover_unwritten`).
+    Horizon,
 }
+
+/// How long after a failed write of the restart horizon the part that covers
+/// what came in is tried again.
+const HORIZON_RETRY_MS: u64 = 250;
 
 /// How often a release held back for tagged mutations in flight looks
 /// again (plan 30 §M14 phase 2). Only a fallback: the FUSE thread that
@@ -739,10 +746,11 @@ pub(crate) struct LockState {
     /// generation ([`Core::lock_hold_batch`]). Not acknowledged, so dropping
     /// one loses nothing: its holder sends it again.
     horizon_batches: BTreeMap<u64, HeldBatch>,
-    /// Set while a held batch is taken in: when it was received. What it
-    /// hands over ends by that receipt ([`Core::received_at`]), so the
-    /// horizon written for it covers it however long the write took.
-    batch_received: Option<WaitMs>,
+    /// A write that should have covered `horizon_cover` failed: until one
+    /// lands (it is tried again, [`Timer::LockHorizonRetry`]) this node mints
+    /// no grant, as a restart would not know what came in.
+    cover_unwritten: bool,
+    horizon_retry: Option<TimerId>,
     /// Plan 41 L0: the answer being built extends a window while the
     /// tenure's S3 liveness is stale or the tenure is not marked
     /// (`Core::renew_hold`); taken by `lock_answer`, or by the renewal
@@ -809,28 +817,10 @@ impl HeldBatch {
         }
     }
 
-    /// Every subtree, grant and row of `other` is in this batch, and it says
-    /// `locks_unknown` if `other` does.
-    fn contains(&self, other: &HeldBatch) -> bool {
-        let ids = |b: &HeldBatch| -> BTreeSet<GrantId> {
-            let note = b.released.iter().flat_map(|n| &n.locks.grants);
-            note.chain(&b.leaving).map(|g| g.id).collect()
-        };
-        let dirs = |b: &HeldBatch| -> BTreeSet<Ino> {
-            b.released.iter().flat_map(|n| &n.dirs).copied().collect()
-        };
-        let rows = |b: &HeldBatch| -> BTreeSet<u64> { b.txs.iter().map(|t| t.idx).collect() };
-        let said = |b: &HeldBatch| {
-            b.released
-                .as_ref()
-                .map(|n| (n.end_at, n.leaving, n.seal, n.no_stream))
-        };
-        let unknown = |b: &HeldBatch| b.released.as_ref().is_some_and(|n| n.locks_unknown);
-        ids(self).is_superset(&ids(other))
-            && dirs(self).is_superset(&dirs(other))
-            && rows(self).is_superset(&rows(other))
-            && (other.released.is_none() || said(self) == said(other))
-            && (unknown(self) || !unknown(other))
+    /// The batch hands over the lock grant `id`.
+    fn names(&self, id: GrantId) -> bool {
+        let note = self.released.iter().flat_map(|n| &n.locks.grants);
+        note.chain(&self.leaving).any(|g| g.id == id)
     }
 }
 
@@ -1066,15 +1056,14 @@ impl Core {
     /// what its holder measured. On this node's wait clock, where an
     /// owner's records run (plan 43 C7-H1).
     fn restamp(&self, now: Now) -> WaitMs {
-        self.received_at(now)
-            .plus((self.lock_ttl_ms() + self.lock_margin_ms()).max(0) as u64)
+        self.restamp_from(now.wait)
     }
 
-    /// What a moved grant's record, or a fence, is counted from: now, or the
-    /// receipt of the held batch being taken in. The sender extended nothing
-    /// after its send, so a holder's window is bounded from either.
-    fn received_at(&self, now: Now) -> WaitMs {
-        self.lk.batch_received.unwrap_or(now.wait)
+    /// [`Self::restamp`] for what was received at `received` and is taken in
+    /// later ([`Self::lock_hold_batch`]): the sender extended nothing after
+    /// its send, so a holder's window is bounded from there.
+    fn restamp_from(&self, received: WaitMs) -> WaitMs {
+        received.plus((self.lock_ttl_ms() + self.lock_margin_ms()).max(0) as u64)
     }
 
     /// The record of a moved grant that carried what was left of its
@@ -1097,14 +1086,14 @@ impl Core {
     /// before now), so the minimum of the two is as safe as each, and is
     /// never longer than a restamp (what a move gave before). Model:
     /// `MoveStamp::CarryAll` (`crates/model/src/locks.rs`).
-    fn carried_until(&self, now: Now, left_ms: u64) -> WaitMs {
+    fn carried_until(&self, received: WaitMs, left_ms: u64) -> WaitMs {
         WaitMs(
-            self.received_at(now)
+            received
                 .0
                 .saturating_add(left_ms.min(i64::MAX as u64) as i64)
                 .saturating_add(self.lock_margin_ms()),
         )
-        .min(self.restamp(now))
+        .min(self.restamp_from(received))
     }
 
     /// What is left of `g`'s record on the sender's clock at `now`, in
@@ -1661,7 +1650,8 @@ impl Core {
     ///
     /// Nothing waits for the write here: until it lands, a restart finds the
     /// lock covered another way (each caller says which). What nothing else
-    /// covers is held back first ([`Self::lock_hold_batch`]).
+    /// covers is held back first ([`Self::lock_hold_batch`]). A write that
+    /// fails is tried again, and this node mints nothing until one lands.
     pub(crate) fn lock_cover(&mut self, node: Option<NodeId>, until: WaitMs) {
         if self.cfg.locks && node != Some(self.cfg.node_id) {
             self.lk.horizon_cover = self.lk.horizon_cover.max(until);
@@ -1681,46 +1671,49 @@ impl Core {
     /// copy. `Some`: covered, take it in.
     pub(crate) fn lock_hold_batch(
         &mut self,
-        now: Now,
         gen: u64,
         mut batch: HeldBatch,
         out: &mut Vec<Action>,
     ) -> Option<HeldBatch> {
-        batch.need = self.lock_batch_need(now, gen, &batch);
+        batch.need = self.lock_batch_need(gen, &batch);
+        // One batch at a time: any other that comes meanwhile is dropped, the
+        // same again as well as one with more. Taken in its place, a batch
+        // that grew with every send would never be covered on a disk slower
+        // than the sends; and one that says something else must not be
+        // acknowledged for this one. What it has beyond this one comes again
+        // after this one's acknowledgement.
+        if self.lk.horizon_batches.contains_key(&gen) {
+            self.stats.lock_horizon_batches_dropped += 1;
+            return None;
+        }
         if batch.need <= self.lk.horizon_durable {
-            let held = self.lk.horizon_batches.get(&gen);
-            if held.is_some_and(|h| batch.contains(h)) {
-                self.lk.horizon_batches.remove(&gen);
-            }
             return Some(batch);
         }
-        match self.lk.horizon_batches.get_mut(&gen) {
-            // The same again (its holder gave up on the answer): the first
-            // copy's receipt bounds it, and the write for that one is on its
-            // way. Counted from each copy's own receipt, a disk slower than
-            // the re-send would never catch up. Answered as the latest.
-            Some(held) if held.from == batch.from && held.contains(&batch) => {
-                held.req = batch.req;
-                held.round = batch.round;
-            }
-            Some(held) if held.from == batch.from && !batch.contains(held) => {
-                self.stats.lock_horizon_batches_dropped += 1;
-            }
-            _ => {
-                self.stats.lock_horizon_batches_held += 1;
-                tracing::debug!(
-                    node = self.cfg.node_id,
-                    from = batch.from,
-                    gen = %constellation_meta::delegation::GenLabel::of(gen),
-                    need = batch.need.0,
-                    durable = self.lk.horizon_durable.0,
-                    "a release waits until this node's restart would honour its lock grants"
-                );
-                self.lock_persist_horizon(batch.need, out);
-                self.lk.horizon_batches.insert(gen, batch);
-            }
-        }
+        self.stats.lock_horizon_batches_held += 1;
+        tracing::debug!(
+            node = self.cfg.node_id,
+            from = batch.from,
+            gen = %constellation_meta::delegation::GenLabel::of(gen),
+            need = batch.need.0,
+            durable = self.lk.horizon_durable.0,
+            "a release waits until this node's restart would honour its lock grants"
+        );
+        self.lock_persist_horizon(self.lock_horizon_ahead(batch.need), out);
+        self.lk.horizon_batches.insert(gen, batch);
         None
+    }
+
+    /// What is written for a window that ends at `until`: further by the
+    /// quarter TTL an answer's is (`lock_need_horizon`), so that the next ones
+    /// find it durable.
+    fn lock_horizon_ahead(&self, until: WaitMs) -> WaitMs {
+        until.plus((self.lock_ttl_ms() / 4).max(0) as u64)
+    }
+
+    /// `id` is in a batch held for the horizon: neither table has it, its
+    /// holder's renewal must come again.
+    fn lock_in_held_batch(&self, id: GrantId) -> bool {
+        self.lk.horizon_batches.values().any(|b| b.names(id))
     }
 
     /// Why a leave of `node` did not end, if this root holds a release of its
@@ -1744,12 +1737,13 @@ impl Core {
     }
 
     /// How far the restart horizon must reach before `batch` is taken in.
-    fn lock_batch_need(&self, now: Now, gen: u64, batch: &HeldBatch) -> WaitMs {
+    fn lock_batch_need(&self, gen: u64, batch: &HeldBatch) -> WaitMs {
         let me = self.cfg.node_id;
         let none = WaitMs(i64::MIN);
         if !self.cfg.locks {
             return none;
         }
+        let whole = self.restamp_from(batch.received);
         let mut need = none;
         // (Of this node's own stream the grants are in this table already,
         // made here or taken in through here.)
@@ -1757,17 +1751,16 @@ impl Core {
             if let Some(note) = &batch.released {
                 for g in note.locks.grants.iter().filter(|g| g.node != me) {
                     let left = note.locks.carry.iter().find(|(id, _)| *id == g.id);
-                    let until =
-                        left.map_or(self.restamp(now), |(_, l)| self.carried_until(now, *l));
+                    let until = left.map_or(whole, |(_, l)| self.carried_until(batch.received, *l));
                     need = need.max(until);
                 }
             }
             if batch.leaving.iter().any(|g| g.node != me) {
-                need = need.max(self.restamp(now));
+                need = need.max(whole);
             }
         }
         if self.batch_fences(gen, batch) {
-            need = need.max(self.restamp(now));
+            need = need.max(whole);
         }
         need
     }
@@ -1828,16 +1821,17 @@ impl Core {
         }
     }
 
-    /// Run `f` with what it takes in counted from `received`.
-    pub(crate) fn lock_as_received<T>(
-        &mut self,
-        received: Option<WaitMs>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        self.lk.batch_received = received;
-        let r = f(self);
-        self.lk.batch_received = None;
-        r
+    /// The cover a failed write left open is tried again.
+    pub(crate) fn on_lock_horizon_retry(&mut self, now: Now, out: &mut Vec<Action>) {
+        self.lk.horizon_retry = None;
+        if self.lk.horizon_cover <= now.wait {
+            // What it was for is over.
+            self.lk.horizon_cover = self.lk.horizon_durable;
+            self.lk.cover_unwritten = false;
+        }
+        if self.lk.cover_unwritten {
+            self.lock_persist_horizon(self.lk.horizon_cover, out);
+        }
     }
 
     /// Send an owner's answer to a peer: at once if the horizon it needs
@@ -1938,8 +1932,36 @@ impl Core {
     /// the restart horizon is written for it (off the core, as for a grant;
     /// nothing waits for it, the floor itself holds the grants back).
     pub(crate) fn lock_persist_horizon(&mut self, until: WaitMs, out: &mut Vec<Action>) {
-        self.lk.horizon_want = self.lk.horizon_want.max(until);
+        self.lk.horizon_want = self.lk.horizon_want.max(until).max(self.lk.horizon_cover);
         self.lock_horizon_write(out);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lk_cover_unwritten_for_test(&self) -> bool {
+        self.lk.cover_unwritten
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_quarantine_until_for_test(replica: &dyn Replica) -> WaitMs {
+        Self::lock_quarantine_until(replica)
+    }
+
+    /// Whether [`Self::lock_try_grant`] mints for `to`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lock_try_grant_for_test(
+        &mut self,
+        now: Now,
+        to: NodeId,
+        ino: Ino,
+        mode: LockMode,
+        gen: u64,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let ttl = self.lock_ttl_ms();
+        self.lock_try_grant(now, now.wait, to, ino, mode, ttl, gen, false, out, replica)
+            .is_ok_and(|o| matches!(o, LockOutcome::Granted { .. }))
     }
 
     /// The restart horizon known durable (this process's wait clock).
@@ -1977,13 +1999,22 @@ impl Core {
         let failed = match durable {
             Some(d) => {
                 self.lk.horizon_durable = self.lk.horizon_durable.max(d);
+                self.lk.cover_unwritten &= self.lk.horizon_cover > self.lk.horizon_durable;
                 false
             }
             None => {
                 self.stats.lock_horizon_failed += 1;
-                // Asked again only by a later answer, or a later take-in.
+                // Asked again only by a later answer; what came in
+                // (`lock_cover`) stands meanwhile, and is tried again.
                 self.lk.horizon_want = self.lk.horizon_durable;
-                self.lk.horizon_cover = self.lk.horizon_durable;
+                if self.lk.horizon_cover > self.lk.horizon_durable {
+                    self.lk.cover_unwritten = true;
+                    if self.lk.horizon_retry.is_none() {
+                        let at = now.wait.plus(HORIZON_RETRY_MS);
+                        self.lk.horizon_retry =
+                            Some(self.set_timer_wait(at, Timer::LockHorizonRetry, out));
+                    }
+                }
                 true
             }
         };
@@ -2606,6 +2637,10 @@ impl Core {
         if gen == 0 && !self.lock_tenure_floor_ready(replica) {
             self.stats.lock_tenure_waits += 1;
             return Err(Blocked::NotYet(NotYet::TenureFloor));
+        }
+        if self.lk.cover_unwritten {
+            self.stats.lock_horizon_waits += 1;
+            return Err(Blocked::NotYet(NotYet::Horizon));
         }
         let own = replica.locks().own_grant(ino, from, now.wait);
         // An upgrade of a recalled grant (its node sends one only while
@@ -4388,6 +4423,11 @@ impl Core {
         // Renewed: the grant is in use (`LockState::served`).
         self.lk.served.remove(&(from, ino));
         self.lock_peer_heard(from, false);
+        // Handed back to this root, which has not taken it in yet: no other
+        // table has it.
+        if self.lock_in_held_batch(id) {
+            return self.lock_ask_again();
+        }
         let (cap_ms, gen) = match self.lock_route_answering(now, ino, replica, from, true) {
             Route::Me { cap_ms, gen } => (cap_ms, gen),
             Route::Node(n, gen) => return LockRenewResult::NotOwner { owner: n, gen },
@@ -8029,11 +8069,12 @@ impl Core {
     pub(crate) fn lock_install_leaving(
         &mut self,
         now: Now,
+        received: WaitMs,
         gen: u64,
         leaving: Vec<GrantWire>,
         replica: &dyn Replica,
     ) {
-        let until = self.restamp(now);
+        let until = self.restamp_from(received);
         let final_blocks = self.lock_final_blocks();
         let mut n = 0;
         let mut retagged = false;
@@ -8560,6 +8601,7 @@ impl Core {
     pub(crate) fn lock_install_returned(
         &mut self,
         now: Now,
+        received: WaitMs,
         gen: u64,
         back: constellation_meta::locks::LockHandback,
         dirs: &[Ino],
@@ -8677,10 +8719,10 @@ impl Core {
             )
         });
         if !left.is_empty() {
-            self.lock_install_leaving(now, gen, left, replica);
+            self.lock_install_leaving(now, received, gen, left, replica);
         }
         if !grants.is_empty() {
-            self.lock_install_moved(now, 0, grants, &carry, None, replica);
+            self.lock_install_moved_from(now, received, 0, grants, &carry, None, replica);
         }
     }
 
@@ -8707,6 +8749,21 @@ impl Core {
         req_sent: Option<HonourMs>,
         replica: &dyn Replica,
     ) {
+        self.lock_install_moved_from(now, now.wait, gen, grants, carry, req_sent, replica)
+    }
+
+    /// [`Self::lock_install_moved`] for what was received at `received`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lock_install_moved_from(
+        &mut self,
+        now: Now,
+        received: WaitMs,
+        gen: u64,
+        grants: Vec<GrantWire>,
+        carry: &[(GrantId, u64)],
+        req_sent: Option<HonourMs>,
+        replica: &dyn Replica,
+    ) {
         if gen != 0 && self.deleg_mine_until(gen).is_none() {
             // A handoff for a generation this node no longer serves (its
             // recall overtook the renewal reply carrying it, and was
@@ -8726,7 +8783,7 @@ impl Core {
         if gen == 0 && self.lock_final_blocks() {
             return;
         }
-        let restamp = self.restamp(now);
+        let restamp = self.restamp_from(received);
         let mut n = 0;
         // Plan 43 C7-F F-c: the batch that starts a generation's service
         // here is the move itself (its grants keep what they were); a later
@@ -8738,7 +8795,7 @@ impl Core {
         let first = gen == 0 || !self.lk.moved_started.contains(&gen);
         for g in grants {
             let left = carry.iter().find(|(id, _)| *id == g.id).map(|(_, l)| *l);
-            let until = left.map_or(restamp, |l| self.carried_until(now, l));
+            let until = left.map_or(restamp, |l| self.carried_until(received, l));
             // Tagged with the generation the move names (0: the root's
             // table) — never resolved from the delegation table, which
             // may not say yet (a handoff arrives with the renewal that
@@ -9051,13 +9108,11 @@ impl Core {
     /// carried its remaining grace on the stream's subtrees: no new grant on
     /// the new ones until it passes (as [`Self::lock_take_grace`] for a first
     /// grant).
-    pub(crate) fn lock_take_grace_dirs(&mut self, now: Now, dirs: &[Ino], grace_ms: u64) {
+    pub(crate) fn lock_take_grace_dirs(&mut self, received: WaitMs, dirs: &[Ino], grace_ms: u64) {
         if grace_ms == 0 {
             return;
         }
-        let until = self
-            .received_at(now)
-            .plus(grace_ms.saturating_add(self.lock_margin_ms().max(0) as u64));
+        let until = received.plus(grace_ms.saturating_add(self.lock_margin_ms().max(0) as u64));
         // Until the write lands: a root's fence of unknown grants was held for
         // it (`lock_hold_batch`); a grace a delegate inherits comes again with
         // the first granting renewal of its next process.
@@ -9076,7 +9131,7 @@ impl Core {
     /// grant may be honoured from the receipt; reclaims are admitted
     /// meanwhile. An empty hand-back alone would read as "no locks". Once a
     /// generation: the note rides every batch until it is acknowledged.
-    pub(crate) fn lock_fence_unknown(&mut self, now: Now, gen: u64, dirs: &[Ino]) {
+    pub(crate) fn lock_fence_unknown(&mut self, received: WaitMs, gen: u64, dirs: &[Ino]) {
         let Some(g) = self.dl.gens.get_mut(&gen) else {
             return;
         };
@@ -9087,20 +9142,20 @@ impl Core {
         under.extend(dirs.iter().filter(|d| !g.dirs.contains_key(*d)));
         self.stats.lock_unknown_fences += 1;
         let ttl = self.lock_ttl_ms().max(0) as u64;
-        self.lock_take_grace_dirs(now, &under, ttl);
+        self.lock_take_grace_dirs(received, &under, ttl);
     }
 
     /// Root: a release that does not know its locks names `dirs`. Those that
     /// have left this table (the log brought their release row, so no batch
     /// appends it) are fenced as in [`Self::lock_fence_unknown`], once each.
-    pub(crate) fn lock_fence_gone(&mut self, now: Now, gen: u64, dirs: &[Ino]) {
+    pub(crate) fn lock_fence_gone(&mut self, received: WaitMs, gen: u64, dirs: &[Ino]) {
         let Some(g) = self.dl.gens.get_mut(&gen) else {
             return;
         };
         let gone: BTreeSet<Ino> = g.gone_unfenced(dirs).collect();
         g.gone_fenced.extend(&gone);
         if !gone.is_empty() {
-            self.lock_fence_rows(now, &gone);
+            self.lock_fence_rows(received, &gone);
         }
     }
 
@@ -9108,11 +9163,11 @@ impl Core {
     /// been granted under them: fenced as in [`Self::lock_fence_unknown`]. A
     /// row is appended once, so a batch sent again does not repeat it, and a
     /// subtree granted and released again is fenced again.
-    pub(crate) fn lock_fence_rows(&mut self, now: Now, dirs: &BTreeSet<Ino>) {
+    pub(crate) fn lock_fence_rows(&mut self, received: WaitMs, dirs: &BTreeSet<Ino>) {
         let dirs: Vec<Ino> = dirs.iter().copied().collect();
         self.stats.lock_unknown_fences += 1;
         let ttl = self.lock_ttl_ms().max(0) as u64;
-        self.lock_take_grace_dirs(now, &dirs, ttl);
+        self.lock_take_grace_dirs(received, &dirs, ttl);
     }
 
     /// Delegate: generation `gen`'s first granting renewal carried the
@@ -9664,8 +9719,9 @@ impl Core {
         // What this event took in (`lock_cover`). Not `horizon_want`, which a
         // covered answer raises ahead of need: that is written with the next
         // answer that needs it.
-        if self.lk.horizon_cover > self.lk.horizon_durable {
-            self.lock_persist_horizon(self.lk.horizon_cover, out);
+        // (One that failed is tried again by its timer.)
+        if self.lk.horizon_cover > self.lk.horizon_durable && !self.lk.cover_unwritten {
+            self.lock_persist_horizon(self.lock_horizon_ahead(self.lk.horizon_cover), out);
         }
         self.lock_final_step(now, replica, out, false);
         if self.lk.mirror_dirty {
