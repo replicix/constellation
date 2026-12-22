@@ -645,6 +645,10 @@ pub struct NodeEnv {
     pub lock_lane_ignores_freshness: bool,
     /// See `SimConfig::swallow_lock_idle`.
     pub swallow_lock_idle: bool,
+    /// See `SimConfig::lose_candidate_acks`.
+    pub lose_candidate_acks: bool,
+    /// See `SimConfig::keeps_backups`.
+    pub keeps_backups: bool,
     /// See `SimConfig::skip_fence_recheck`.
     pub skip_fence_recheck: bool,
     /// See `SimConfig::lock_turn_delay_ms`.
@@ -1277,6 +1281,9 @@ impl NodeHandle {
             oracles: env.oracles.clone(),
             forwards: HashMap::new(),
             pending_peer_fwd: HashMap::new(),
+            lose_candidate_acks: env.lose_candidate_acks,
+            keeps_backups: env.keeps_backups,
+            backup_gap_since: None,
             lose_pending: None,
             lost: false,
             versions_seen_tip: 0,
@@ -1717,6 +1724,10 @@ struct Driver {
     /// when the store holds the outcome by another way, or when this node
     /// answers the forward with anything but `Accepted`.
     pending_peer_fwd: HashMap<Rid, (NodeId, u64)>,
+    lose_candidate_acks: bool,
+    keeps_backups: bool,
+    /// Since when this core has been `Core::backup_wanted_unlisted`.
+    backup_gap_since: Option<constellation_authority::WaitMs>,
     /// ADR-87 (`LoseAfterPeerExec`): the armed node ran a forward of its
     /// peer in this step (the rid): `dispatch` drops its stream frames.
     lose_pending: Option<Rid>,
@@ -4278,12 +4289,33 @@ impl Driver {
     }
 
     fn core_handle(&mut self, now: constellation_authority::Now, event: Event) -> Vec<Action> {
+        if self.lose_candidate_acks
+            && matches!(&event, Event::Peer { from, msg: PeerMsg::BackupAck { .. } }
+                if !self.core.lease().backups().contains(from))
+        {
+            return Vec::new();
+        }
         let meta = self.meta.clone();
         let out = self.core.handle(now, event, &*meta);
+        self.note_backup_gap(now);
         self.sample_gate();
         self.note_peer_runs();
         self.oracles.r2_note_store(self.id, &self.meta);
         out
+    }
+
+    fn note_backup_gap(&mut self, now: constellation_authority::Now) {
+        if !self.keeps_backups {
+            return;
+        }
+        if !self.core.backup_wanted_unlisted(now) {
+            self.backup_gap_since = None;
+            return;
+        }
+        let since = *self.backup_gap_since.get_or_insert(now.wait);
+        let mut worst = self.oracles.backup_gap_ms.lock().unwrap();
+        let worst = worst.entry(self.id).or_default();
+        *worst = (*worst).max(now.wait.since(since));
     }
 
     /// R2X (2.2): a peer's non-settle forward arrives; it is a run to watch

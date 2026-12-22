@@ -6599,6 +6599,36 @@ fn lag_does_not_cost_the_holder_its_backup() {
     );
 }
 
+/// The bound on the time without a listed backup
+/// (`SimConfig::keeps_backups`) finds a holder that never gets one: no
+/// acknowledgement of a candidate reaches it (`lose_candidate_acks`). Every
+/// other oracle passes such a run (its acknowledgements wait for S3).
+#[test]
+fn a_holder_that_never_gets_a_backup_is_found() {
+    use pinned::run_seed;
+    let config = SimConfig {
+        lose_candidate_acks: true,
+        ..backup_lag_keeps_its_backup_config()
+    };
+    assert_eq!(sim::run::backup_gap_bound_ms(&config), 5_100);
+    for seed in 0..10u64 {
+        let e = run_seed(seed, config.clone()).expect_err("no backup was ever listed");
+        assert!(
+            e.contains("no backup listed for longer than"),
+            "seed {seed}: {e}"
+        );
+    }
+    let r = run_seed(
+        0,
+        SimConfig {
+            keeps_backups: false,
+            ..config
+        },
+    )
+    .unwrap_or_else(|e| panic!("another oracle finds it: {e}"));
+    assert_eq!(r.stats.values().map(|s| s.backups_added).sum::<u64>(), 0);
+}
+
 /// The holder's lag and the watcher's (`other`), each 1.0–2.5 s, the
 /// peers' backlog stamped up to 0.6 s after.
 fn runtime_lag_faults(other: sim::run::LagOf) -> Vec<ScheduledFault> {
@@ -10440,6 +10470,15 @@ fn sweep_config() {
     // mutation after it (`Report::failover_ms`), over the sweep
     // (`SWEEP-FAILOVER`).
     let failover_all = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let backup_gaps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let backup_gap_bound = {
+        let config = config(&label);
+        if config.keeps_backups {
+            sim::run::backup_gap_bound_ms(&config)
+        } else {
+            0
+        }
+    };
     let guard_rises = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Plan 41 D3 review: lane answers decided on the root's own proof after
     // a successor's lease CAS, and the seeds with any (`SWEEP-PROBE-RACES`).
@@ -10483,6 +10522,7 @@ fn sweep_config() {
         let (parks, park_seeds) = (parks.clone(), park_seeds.clone());
         let (floors, floor_ms) = (floors.clone(), floor_ms.clone());
         let failover_all = failover_all.clone();
+        let backup_gaps = backup_gaps.clone();
         let guard_rises = guard_rises.clone();
         let probe_races = probe_races.clone();
         let kept_totals = kept_totals.clone();
@@ -10748,6 +10788,7 @@ fn sweep_config() {
                         .lock()
                         .unwrap()
                         .extend(report.failover_ms.iter().copied());
+                    backup_gaps.lock().unwrap().push(report.backup_gap_ms);
                     guard_rises.fetch_add(report.guard_rises, ord);
                     {
                         let sum = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
@@ -11129,6 +11170,19 @@ fn sweep_config() {
         }
     }
     oracle_totals.lock().unwrap().print(&label, seeds);
+    if backup_gap_bound > 0 {
+        let mut v = backup_gaps.lock().unwrap().clone();
+        v.sort_unstable();
+        let at = |p: usize| v.get(v.len().saturating_sub(1) * p / 100).copied();
+        eprintln!(
+            "SWEEP-BACKUP-GAP {label}: longest time without a listed backup over {} passing \
+             seeds, ms: p50 {:?} p99 {:?} max {:?} (bound {backup_gap_bound})",
+            v.len(),
+            at(50),
+            at(99),
+            v.last().copied()
+        );
+    }
     {
         let mut v = failover_all.lock().unwrap().clone();
         v.sort_unstable();

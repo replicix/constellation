@@ -4824,6 +4824,16 @@ impl Core {
             .collect()
     }
 
+    /// Whether this node holds the lease with no backup listed although a
+    /// peer could be one now ([`Self::backup_peers_in_budget`]): the state a
+    /// bring-up ends. The simulation bounds how long it may last.
+    pub fn backup_wanted_unlisted(&self, now: Now) -> bool {
+        self.lease.ship_epoch(now, &self.cfg).is_some()
+            && !self.lease.epoch_held()
+            && self.lease.backups().is_empty()
+            && self.backup_peers_in_budget(now).next().is_some()
+    }
+
     /// The peers that could back this node now, listed ones included:
     /// linked, listed by the roster in hand as write-eligible (a node linked
     /// after the read is a peer for the singleton test,

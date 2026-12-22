@@ -1123,8 +1123,15 @@ pub struct SimConfig {
     /// then never reaches the archive, and the obligation must say so.
     pub copies_lost_after_judged: bool,
     /// No holder drops a backup for want of acknowledgements
-    /// (`backup_ack_timeouts`): lag costs no reconfiguration either.
+    /// (`backup_ack_timeouts`): lag costs no reconfiguration either. Nor
+    /// does a holder stay without a listed backup, while a peer could be
+    /// one, for longer than a bring-up that lag spoils once
+    /// ([`backup_gap_bound_ms`]).
     pub keeps_backups: bool,
+    /// Negative control of that bound: the acknowledgements of a node not
+    /// listed as a backup never reach the holder, so no candidate is ever
+    /// listed.
+    pub lose_candidate_acks: bool,
     /// The off-core delegation renewal lane is modelled (a delegate's
     /// driver stuck in a step has its renewals sent for it,
     /// `deleg_lane_loop`). `false` is the code before it, the non-vacuity
@@ -1702,6 +1709,7 @@ impl Default for SimConfig {
             backup_acks_unpersisted: false,
             copies_lost_after_judged: false,
             keeps_backups: false,
+            lose_candidate_acks: false,
             deleg_lane: true,
             roster_refresh_ms: 0,
             deleg_root_lane: true,
@@ -1842,6 +1850,9 @@ pub struct Report {
     pub echo_bounds_unmatched: u64,
     pub echo_min_slack_ms: i64,
     pub seals_of_a_live_holder: u64,
+    /// The longest time a holder had no backup listed though a peer could be
+    /// one, ms (`SimConfig::keeps_backups` only).
+    pub backup_gap_ms: i64,
     pub permitted_claims: u64,
     /// The generic tester ran too (few tentative ops).
     pub stateright_checked: bool,
@@ -4395,6 +4406,27 @@ fn gen_faults(rng: &mut StdRng, cfg: &SimConfig, horizon_ms: u64) -> Vec<Schedul
         out.push(ScheduledFault { at_ms, kind });
     }
     out
+}
+
+/// How long a holder of `cfg` may have no backup listed while a peer could be
+/// one ([`SimConfig::keeps_backups`]): a bring-up that the longest lag of the
+/// fault plan spoils once. The candidate is given up after the
+/// acknowledgement timeout plus the lag window, is not asked again for the
+/// first back-off (twice `backup_reconfig_min_ms`,
+/// `core::backup::candidate_backoff_ms`), and the lag comes on top.
+pub fn backup_gap_bound_ms(cfg: &SimConfig) -> i64 {
+    let core = (cfg.core)(1, 1);
+    let lag = cfg
+        .faults
+        .iter()
+        .filter_map(|f| match f.kind {
+            FaultKind::RuntimeLag { for_ms, .. } => Some(for_ms.1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    (core.backup_ack_timeout_ms + core.backup_takeover_ms + 2 * core.backup_reconfig_min_ms + lag)
+        as i64
 }
 
 /// Whether a configuration injects clock faults, skew, offsets or rates of
@@ -7263,6 +7295,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         lane_loop: cfg.lane_loop,
         lock_lane_ignores_freshness: cfg.lock_lane_ignores_freshness,
         swallow_lock_idle: cfg.swallow_lock_idle,
+        lose_candidate_acks: cfg.lose_candidate_acks,
+        keeps_backups: cfg.keeps_backups,
         skip_fence_recheck: cfg.skip_fence_recheck,
         lock_turn_delay_ms: cfg.lock_turn_delay_ms,
         skip_close_on_recall: cfg.skip_close_on_recall,
@@ -8502,6 +8536,16 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         ));
     }
     if cfg.keeps_backups {
+        let bound = backup_gap_bound_ms(&cfg);
+        let gaps = oracles.backup_gap_ms.lock().unwrap().clone();
+        report.backup_gap_ms = gaps.values().copied().max().unwrap_or(0);
+        if report.backup_gap_ms > bound {
+            return Err(format!(
+                "a holder had no backup listed for longer than {bound} ms though a peer could be \
+                 one (longest per node, ms: {gaps:?})\n  faults: {:?}",
+                report.faults
+            ));
+        }
         let dropped: u64 = report.stats.values().map(|s| s.backup_ack_timeouts).sum();
         if dropped > 0 {
             return Err(format!(

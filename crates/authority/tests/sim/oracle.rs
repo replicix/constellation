@@ -334,6 +334,10 @@ pub struct Oracles {
     /// holders' released high-water and the rows the gates dropped as
     /// unacked (`check::gate_verdict`).
     pub gate: super::check::GateOracle,
+    /// The longest time (wait clock, ms) each node held the lease with no
+    /// backup listed although a peer could be one
+    /// (`Core::backup_wanted_unlisted`), for `SimConfig::keeps_backups`.
+    pub backup_gap_ms: Mutex<BTreeMap<NodeId, i64>>,
     pub answered_at_cut: std::sync::atomic::AtomicU64,
     pub rowless_held: std::sync::atomic::AtomicU64,
     pub exec_in_cut: std::sync::atomic::AtomicU64,
@@ -1039,6 +1043,7 @@ impl Oracles {
             held_releases: Mutex::new(HeldReleases::default()),
             cut_releases: Mutex::new(HeldReleases::default()),
             gate: Default::default(),
+            backup_gap_ms: Default::default(),
             answered_at_cut: Default::default(),
             rowless_held: Default::default(),
             exec_in_cut: Default::default(),
