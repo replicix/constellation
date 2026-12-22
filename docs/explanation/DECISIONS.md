@@ -9504,6 +9504,18 @@ never fenced.
     requester makes no conflict copy of it, as main does for an `Abandoned`
     entry, and placeholder and drop-held settles are journal replays, settled
     as on main.
+  - **A requester pins what it may still replay.** Its floor passes a rid when
+    the caller is answered, which can be before the log has the outcome: the
+    requester keeps the op (a shadow, an unshipped row of its own, an entry of
+    its replay queue) and runs it again by rid if the holder's journal is lost.
+    Those rids are pinned (`Meta::replayable_seqs`, `Core::publish_floor`)
+    until the log brings the outcome, so no store trims an outcome its
+    requester could still ask for, however long the requester sleeps or is cut
+    off. The pins are the rows themselves: they survive a restart of the
+    requester in the floors already logged, and they need no bound of their
+    own, since past `MAX_PINS` the floor is held back. The rows are read again
+    only after a segment was applied; until then the floor covers what was
+    decided at the last read.
   - **A journal replay is never fenced** (`DoubtFence::from_journal`, on every
     forward of a replayed row): it is the replay of a row that executed and may
     have been acknowledged. A batch op carries the flag too
@@ -9513,6 +9525,22 @@ never fenced.
     client's own settle of a dead rid in a batch is skipped, as the forward
     path answers it `Held`. Best-effort atime batches are exempt from the
     floor as from the echo.
+  - **The one exception: an outcome that may have been trimmed.** Versions
+    before the pin above logged floors that kill a rid its requester may still
+    replay. For such a rid "no outcome" has two readings, never ran and ran
+    long ago, and running it would put an old value over a newer one. Each
+    store therefore keeps, per requester incarnation, the highest seq whose
+    outcome it trimmed (`store::trims`), moved in the transaction that trims.
+    A rid above the mark never ran and runs. A rid at or below it, killed by a
+    floor and without an outcome, is not run by any executor
+    (`MetaError::OutcomeTrimmed`, in `execute_tagged`). The mark alone is not
+    enough: a trim skips pinned rids, so a lower rid may be pending below it;
+    the floor's pins say which. A store loaded from a commit or written by an
+    older version does not know what was trimmed and takes every rid a floor
+    killed for one that may have been. The requester keeps the op: content as
+    a conflict copy, any other op whole in `status.held.set_aside[]`; the next
+    `fsync` of what it touched reports it, and later ops go on. With pinned
+    floors the exception never applies, so O7 stands as it is.
 - **DF4, the echo at every executor.** `echo_governs` covers the root and every
   generation of the node, stealable or not, with no lease-holder exemption.
   The root judges a peer's forward at arrival and again, on a fresh reading,
@@ -10912,7 +10940,8 @@ repeated its inos:
 
 **Not built, and open** (listed for the operator and in the plan's triage):
 
-- **R, a floor fence on journal replays (H7), is not built.** The spec's R
+- **R, a floor fence on journal replays (H7), is not built.** (ADR-88 now has a
+  narrower rule, for rids whose outcome may have been trimmed.) The spec's R
   fenced a queued replay of an earlier incarnation whose rid is at or below
   the logged floor and has no `completed` row. That cannot tell an op the lost
   process executed (row pruned after the retention) from an acknowledged op

@@ -128,10 +128,19 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `deferred` | transactions waiting (not held) for a chunk still uploading — this node's, or one another node forwarded as pending |
 | `behind_inbox[]` | per requesting node (`node`), the `transactions` that wait only because an earlier inbox operation of it is held or deferred |
 | `remote[]` | each chunk another node is expected to upload: `ino`, `path`, `node`, `chunk` (hex), `age_s` |
+| `set_aside[]` | each acknowledged operation of this node that may have run before and whose outcome is no longer kept (only after an upgrade from a version whose requesters did not pin such operations): `rid`, `op`, `reason`, `age_s`. It is never run again and holds nothing back; compare it with the file system and repeat it by hand if it is missing |
 | `awaiting[]` | each row of another node that `repair drop-held` rolled back and whose answer was never given, waiting for its requester's retry (see below): `node`, `rid`, `age_s`, `keys` |
 
+**Upgrading from a version before `set_aside`.** Unmount every node cleanly and
+check, before stopping it, that `status` shows no pending replay
+(`speculation.pending_replay`) and nothing outstanding
+(`speculation.outstanding`, `speculation.local`). Stop all nodes before the first new one starts. Then nothing is left to replay and
+`set_aside` stays empty. A node that is stopped with work pending may find part
+of it there after the upgrade: the older version did not record whether that
+work had run.
+
 The web UI shows a red "held" line with the paths, and
-`constellation_held_transactions` (and `constellation_held_awaiting_retry`)
+`constellation_held_transactions` (and `constellation_held_awaiting_retry`, `constellation_held_set_aside`)
 are exported as metrics.
 
 ### `constellation repair drop-held`
