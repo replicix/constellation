@@ -1070,9 +1070,14 @@ every grant it holds
   the old retirement is refused. A restart in between settles this first, and
   does not mount without S3.
   `--force` skips none of this. A chunk that is lost for good is settled
-  with `repair drop-held` first. Not covered: rows the node holds as a
-  backup for others. Their owner has them too, but if it loses its disk
-  before it ships them and this node has left, they are gone;
+  with `repair drop-held` first.
+  **Open: the leave does not look at the rows the node holds for others** (as
+  a backup, a delegate's backup or an epoch member). Their owner has them too,
+  but if it loses its disk before it ships them and this node has left, they
+  are gone, though they were acknowledged. Until this is closed, leave only
+  when `status` shows a `journal_backlog` of 0 on **every** node, with the
+  writers stopped: a backlog that is 0 while others write says nothing about
+  the next moment;
 - `leave --node-id N` is for a node that is gone. What only that node has is
   lost with it, and no other node can say what that is: if it can come back,
   start it and run the leave there. The root refuses without `--force` a node

@@ -6603,6 +6603,23 @@ root of the generation is not seeded (the seal's own rule covers it). The cost:
 an operator who knows a holder is down abandons with `--force` in that window,
 or waits it out.
 
+**Amendment (a leave takes nothing answered with it)**: a self-leave also
+succeeds only once nothing of the node's own is left that the log lacks: its
+journal, its chunks, answered operations waiting to run again, and operations
+another node answered. The mounts' mutations are held back for that last look.
+Before the retirement is sent the node notes durably that it may be retired;
+while S3 has not said how it ended, the node runs no mutation, joins no epoch
+and acknowledges no row for another node, since a takeover would not ask a
+retired node for it.
+
+**Open**: rows the node acknowledged for others *before* that note, as a
+backup, a delegate's backup or an epoch member. The leave neither waits for
+them nor counts them. If their owner then loses its disk before it ships them,
+acknowledged rows are lost. Waiting alone does not close it, because a writing
+owner sends more: the node must first get out of its owners' backup sets.
+Until then an operator leaves only with the writers stopped and no journal
+backlog on any node.
+
 **Rejected**: an admin leave that abandons the dead holder itself (the
 abandon's word that the node is down is the operator's); answering the
 holder's own leave at its release row's acknowledgement.
