@@ -115052,6 +115052,16 @@ mod root_own_sticky {
                 &[first, later, first]
             };
             assert_eq!(queued(&h), expected, "{lone}: premise");
+            if !lone {
+                ship_all(&mut h);
+                let at = Some(constellation_meta::JournalPos {
+                    epoch: h.meta.holder_epoch(),
+                    jseq: h.meta.journal_tip().unwrap(),
+                });
+                let own = own_grant_of(&h, dirs[0]).expect("premise").gen;
+                let premise = Replica::stranded_causes(&h.meta, own, at, Some(later)).unwrap();
+                assert_eq!(premise, constellation_meta::StreamPremise::Absent);
+            }
             let mut order: Vec<Rid> = Vec::new();
             for _ in 0..60 {
                 ship_all(&mut h);
@@ -115106,8 +115116,11 @@ mod root_own_sticky {
             h.meta.prune_completed(i64::MAX / 2, 1).unwrap() > 0,
             "premise"
         );
-        let (early, mut all) = submit_in(&mut h, 2, dirs[0], "early");
         h.meta.drop_held(file, 1234).unwrap();
+        // (The lost write is refused: only the peer's change is undecided.)
+        ship_all(&mut h);
+        h.meta.create(ROOT_INO, "between", 0o644, 0, 0).unwrap();
+        let (early, mut all) = submit_in(&mut h, 2, dirs[0], "early");
         for _ in 0..20 {
             all.extend(drain_for(&mut h, 1));
             all.extend(some_ticks(&mut h));
