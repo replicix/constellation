@@ -139,6 +139,10 @@ pub use spec::{metric_view_label, ViewQos, ViewSpec, METRIC_LABELS};
 
 #[cfg(test)]
 mod chunk_image_tests;
+mod commit_doubt;
+pub(crate) use commit_doubt::FIRST_RID_SEQ;
+#[cfg(test)]
+mod commit_doubt_tests;
 #[cfg(test)]
 mod confine_tests;
 #[cfg(test)]

@@ -237,8 +237,11 @@ disjointly converge on both patches), a seal (eager upload, below) over
 the manifest current at the write, a read of the open file over the
 manifest current at the read. So the writer reads back what its flush
 would publish then, including another node's bytes in the same chunk
-once its replica has them. A chunk sealed for eager upload reads as it was
-sealed until the flush. If the manifest names something else there by then,
+once its replica has them. A flush whose commit ends in doubt is `EIO`, and the
+next one first asks what became of that commit, by its rid: if it landed, only
+what was written since is published, never the old bytes over newer ones
+([ADR-110](DECISIONS.md#adr-110-a-manifest-commit-in-doubt-is-asked-for-before-anything-else-is-committed)).
+A chunk sealed for eager upload reads as it was sealed until the flush. If the manifest names something else there by then,
 the flush makes the chunk again from the bytes the session wrote and the
 manifest's. The length follows the same rule: the session's writes and
 extensions reach as far as they do, and what it found beyond them is the

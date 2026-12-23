@@ -130,9 +130,36 @@ pub(super) struct WriteState {
     /// is no longer of that lineage ([`View::flush_inode`], in its
     /// publication half `publish_inode`).
     pub(super) under: Option<constellation_meta::locks::GrantId>,
+    /// The session's last commit, while nobody could say whether it landed.
+    pub(super) open: Option<Box<super::commit_doubt::OpenCommit>>,
 }
 
 impl WriteState {
+    /// `[start, end)` was written, and staging has it.
+    pub(super) fn note_written(&mut self, start: u64, end: u64) {
+        self.written.insert(start, end);
+        if let Some(open) = &mut self.open {
+            open.written.insert(start, end);
+        }
+    }
+
+    /// Nothing at or past `at` is written any more (a truncate).
+    pub(super) fn clip_written(&mut self, at: u64) {
+        self.written.clip(at);
+        if let Some(open) = &mut self.open {
+            open.written.clip(at);
+        }
+    }
+
+    /// The chunks `[start, end)` were punched or zeroed whole.
+    pub(super) fn note_zeroed(&mut self, start: u64, end: u64) {
+        self.holes.mark_range(start, end);
+        self.zeroed.mark_range(start, end);
+        if let Some(open) = &mut self.open {
+            open.zeroed.mark_range(start, end);
+        }
+    }
+
     /// Where the content of a base manifest of length `base_len` stops
     /// being valid for this session: its own `file_len` (a manifest's
     /// content is valid only below it — a truncate lowers it, see
@@ -424,6 +451,13 @@ impl WriteState {
         (self.ctime_ns > 0).then_some(self.ctime_ns)
     }
 
+    /// The chunks this session made that its next flush names: the sealed ones,
+    /// and those of a commit in doubt, which is asked for as it was.
+    fn names_to_publish(&self) -> impl Iterator<Item = &ChunkHash> {
+        let open = self.open.iter().flat_map(|open| &open.commit.dirty);
+        self.sealed.values().chain(open)
+    }
+
     /// Whether the session changed no data and holds nothing to publish:
     /// every data change stamps it ([`Self::changed`]), so only a refused
     /// first write or truncate (quota, staging space) leaves one, maybe
@@ -540,7 +574,7 @@ impl WriteShards {
         constellation_meta::LiveSessions {
             hashes: shard
                 .get(&ino)
-                .map(|ws| ws.sealed.values().copied().collect())
+                .map(|ws| ws.names_to_publish().copied().collect())
                 .unwrap_or_default(),
             in_flight: self.detached[ino as usize % WRITE_SHARDS]
                 .lock()
@@ -549,7 +583,7 @@ impl WriteShards {
         }
     }
 
-    /// Whether `ino`'s attached session has sealed a chunk of `lost`.
+    /// Whether `ino`'s attached session would publish a chunk of `lost`.
     pub(super) fn names_any_of(
         &self,
         ino: Ino,
@@ -558,7 +592,7 @@ impl WriteShards {
         let shard = self.lock(ino);
         shard
             .get(&ino)
-            .is_some_and(|ws| ws.sealed.values().any(|h| lost.contains(h)))
+            .is_some_and(|ws| ws.names_to_publish().any(|h| lost.contains(h)))
     }
 
     /// Every inode with a write session, attached or detached

@@ -653,16 +653,47 @@ impl Meta {
         ctime_ns: Option<i64>,
         dirty_hashes: &[replicix_chunkfmt::ChunkHash],
     ) -> Result<(), MetaError> {
+        self.set_manifest_dirty_as(
+            None,
+            ino,
+            base_manifest,
+            manifest,
+            size,
+            mtime_ns,
+            ctime_ns,
+            dirty_hashes,
+        )
+    }
+
+    /// [`Self::set_manifest_dirty`] as the op `rid`, by which its caller can
+    /// ask for its outcome later.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_manifest_dirty_as(
+        &self,
+        rid: Option<crate::rid::Rid>,
+        ino: Ino,
+        base_manifest: Option<&[u8]>,
+        manifest: &[u8],
+        size: u64,
+        mtime_ns: Option<i64>,
+        ctime_ns: Option<i64>,
+        dirty_hashes: &[replicix_chunkfmt::ChunkHash],
+    ) -> Result<(), MetaError> {
+        // A client's rid is also the transaction's own: a deposition replays
+        // it by the rid that its caller asks for. (`begin_local` looks at it.)
+        let _op = rid.map(|rid| crate::store::journal::PendingLocalOp::set_rid_only(Some(rid)));
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);
-        // (The holder's own manifest commit has no client rid. It completes one
-        // of its own (`Meta::finish_local`), so a replay can tell whether the
+        // (Without a client rid the commit completes one of its own
+        // (`Meta::finish_local`), so a replay can tell whether the
         // commit reached the log anyway — plan 30 §M9: a backup that took
         // the lease over adopted it from its backup tail. Without that the
         // replay evaluated it again against a file the successor had written
         // since and materialized a conflict copy of a version that was never
         // lost (harness `deposed-reintegration-backup`).)
+        let _completion = rid
+            .map(|rid| crate::store::journal::PendingCompletion::set(Some(rid), &self.recent_pos));
         let delta = Self::set_manifest_tx(
             &mut tx,
             &self.ns,

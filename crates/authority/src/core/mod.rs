@@ -4836,7 +4836,7 @@ impl Core {
                     self.lease.last_write = last_write;
                 }
                 for seq in acked_seqs {
-                    self.acked.mark_done(seq);
+                    self.acked.mark_reported(seq);
                 }
                 self.journal_own_floor(now, replica);
             }

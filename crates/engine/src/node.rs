@@ -756,7 +756,7 @@ impl Engine {
         // Plan 30 §M2: this node's incarnation is set before serving any
         // mutation. It is what keeps a rid unique across a crash: the
         // volatile per-incarnation seq counter (`ForwardState`'s
-        // `next_rid_seq`) restarts at 0 every mount, but the incarnation
+        // `next_rid_seq`) restarts at 1 every mount, but the incarnation
         // never repeats, so the pair never does either. The registry
         // grants it (and an ino range), above both its own record and this
         // state directory's counter, so a directory restored from an older
@@ -1982,7 +1982,7 @@ impl Engine {
             op_watch: OpWatch::from_env("fuse-watch"),
             node_id,
             incarnation,
-            next_rid_seq: Arc::new(AtomicU64::new(0)),
+            next_rid_seq: Arc::new(AtomicU64::new(crate::view::FIRST_RID_SEQ)),
             fsmeta,
             listing,
             backend_url,

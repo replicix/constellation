@@ -1320,6 +1320,33 @@ fn a_stranded_manifest_commit_replays_as_an_optimistic_set_manifest() {
     assert_eq!(meta.manifest(f).unwrap().as_deref(), Some(&b"base"[..]));
 }
 
+/// A manifest commit its caller can ask for by rid: that rid has the outcome
+/// here, and a strand queues the replay under it. Under another one, the
+/// commit could run twice: as the replay, and when its caller asks.
+#[test]
+fn a_stranded_manifest_commit_replays_under_its_callers_rid() {
+    let meta = Meta::open_in_memory().unwrap();
+    let f = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+    ship_all(&meta, 1);
+    meta.set_holder_epoch(1);
+    meta.set_manifest_dirty_as(Some(rid(7)), f, None, b"mine", 4, None, None, &[])
+        .unwrap();
+    assert!(meta.completed_outcome(rid(7)).unwrap().is_some());
+    let rows = MetaStore::take_journal(&meta, usize::MAX).unwrap();
+    let completed: Vec<Rid> = (rows.iter())
+        .filter_map(|(_, record)| match record {
+            LogRecord::Completed { rid } => Some(*rid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed, [rid(7)]);
+    meta.strand_below_epoch(2).unwrap();
+    let queued = meta.pending_replays().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].rid, rid(7));
+    assert!(meta.completed_outcome(rid(7)).unwrap().is_none());
+}
+
 /// A wholesale rebuild (a deposed root whose strand left journal rows)
 /// replaces the namespace with the log's and queues this node's unshipped
 /// journal for replay by rid. (Before 2026-10-31 this ran with holder

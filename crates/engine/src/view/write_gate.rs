@@ -79,6 +79,12 @@ pub(crate) enum MutateFail {
     /// was no longer live where it executed (the fencing token). Nothing
     /// ran; `EIO` to the caller, and what it publishes is discarded.
     LockLapsed,
+    /// Nobody could say whether the op ran: `EIO` to the caller. It may have,
+    /// or may still: only `rid` may be asked for again, never the op issued
+    /// under another.
+    InDoubt {
+        rid: constellation_meta::Rid,
+    },
 }
 
 /// How many times one mutation refused for its token's window is sent
@@ -109,6 +115,13 @@ impl View {
                 // retryable error rather than losing the update.
                 MutateFail::Conflict { .. } => Code::Again,
                 MutateFail::LockLapsed => Code::Io,
+                // Its caller will not ask for it.
+                MutateFail::InDoubt { rid } => {
+                    if let Some(h) = &self.sync {
+                        drop(h.own_rid(rid));
+                    }
+                    Code::Io
+                }
             })
     }
 
@@ -462,19 +475,14 @@ impl View {
         // caller that needs a genuinely new op after a rebase (e.g.
         // `SetManifest`'s optimistic-concurrency retry) calls back into
         // this function again, which allocates a fresh one.
-        let new_rid = || constellation_meta::Rid {
-            node: h.node_id,
-            incarnation: h.incarnation,
-            seq: h
-                .next_rid_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        };
-        let mut rid = new_rid();
+        let mut rid = h.new_rid();
         let started = std::time::Instant::now();
         let mut reissued = 0;
         let result = loop {
             let result = self.mutate_op_rebasable_with_rid(h, part_hint_ino, &op, rid);
-            h.acked.lock().unwrap().push(rid.seq);
+            if !matches!(result, Err(MutateFail::InDoubt { .. })) {
+                drop(h.own_rid(rid));
+            }
             // Plan 30 §M14 phase 2: refused for a lapsed grant, but this
             // node still holds and honours every grant the token named,
             // under a window renewed since: the executor judged the old
@@ -497,7 +505,7 @@ impl View {
             if again == crate::locks::Reissue::Yes {
                 reissued += 1;
                 let old = rid;
-                rid = new_rid();
+                rid = h.new_rid();
                 tracing::info!(
                     target: "constellation::locks",
                     ?old,
@@ -520,6 +528,24 @@ impl View {
         result
     }
 
+    /// Whether this node may change anything now, as a member of its cluster.
+    pub(super) fn takes_ops(&self, h: &SyncHandle) -> Result<(), Code> {
+        let is_set = |flag: &Option<Arc<std::sync::atomic::AtomicBool>>| {
+            flag.as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        if h.read_only_member {
+            return Err(Code::ReadOnly);
+        }
+        if is_set(&h.departed) {
+            return Err(Code::Io);
+        }
+        if is_set(&h.epoch_frozen) {
+            return Err(Code::ReadOnly);
+        }
+        Ok(())
+    }
+
     pub(super) fn mutate_op_rebasable_with_rid(
         &self,
         h: &SyncHandle,
@@ -527,21 +553,7 @@ impl View {
         op: &constellation_meta::MutateOp,
         rid: constellation_meta::Rid,
     ) -> Result<(), MutateFail> {
-        if h.read_only_member {
-            return Err(MutateFail::Errno(Code::ReadOnly));
-        }
-        if h.departed
-            .as_ref()
-            .is_some_and(|departed| departed.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return Err(MutateFail::Errno(Code::Io));
-        }
-        if h.epoch_frozen
-            .as_ref()
-            .is_some_and(|frozen| frozen.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return Err(MutateFail::Errno(Code::ReadOnly));
-        }
+        self.takes_ops(h).map_err(MutateFail::Errno)?;
         // While this node leaves, nothing new is answered: held here, not
         // run, until the leave has failed or the node is gone.
         let Some(_entered) = h.lease.leave_gate.enter(h.acquire_deadline) else {
@@ -826,9 +838,10 @@ impl View {
             // The row is journaled and may still reach the log: its
             // grants wait for its token's window before a release, as for
             // every other `EIO` an executed op can get.
-            Err(e) => {
+            Err(error) => {
+                tracing::warn!(?rid, %error, "a mutation's row could not be answered for");
                 crate::locks::note_tag_in_doubt(Some(rid));
-                Some(Err(mutate_fail(e)))
+                Some(Err(MutateFail::InDoubt { rid }))
             }
         }
     }
@@ -1073,7 +1086,7 @@ impl View {
             })
             .is_err()
         {
-            return Err(MutateFail::Errno(Code::Io));
+            return Err(MutateFail::InDoubt { rid });
         }
         // On the `fsync` path (plan 39) a forwarded commit's wait (its
         // forward deadline is tens of seconds) ends on the caller's death,
@@ -1091,7 +1104,7 @@ impl View {
                     crate::fsync_wait::note(crate::fsync_wait::Failure::Transient(
                         "metadata commit held".into(),
                     ));
-                    Err(MutateFail::Errno(Code::Io))
+                    Err(MutateFail::InDoubt { rid })
                 }
                 constellation_meta::MutateOutcome::Errno(e) => Err(MutateFail::Errno(e)),
                 // The name exists on the holder; the core installed the
@@ -1126,14 +1139,13 @@ impl View {
                     crate::fsync_wait::note(crate::fsync_wait::Failure::Transient(
                         "no sequencer answered the metadata commit".into(),
                     ));
-                    Err(MutateFail::Errno(Code::Io))
+                    Err(MutateFail::InDoubt { rid })
                 }
             },
             // Neither executed here nor answered by a holder within the
-            // deadline: `EIO`, and the op stays retryable — by the same
-            // rid, which is what lets an `fsync` retry it (plan 39: the
-            // base check refuses a duplicate and the rebase lays the
-            // flush over whatever survived).
+            // deadline: `EIO`, and the op stays retryable by the same rid
+            // only, which is how the next flush asks for a manifest commit
+            // (`View::settle_open_commit`).
             Ok(constellation_authority::ClientReply::InDoubt) => {
                 // It may still execute somewhere: its grants wait for its
                 // token's window before a release.
@@ -1141,11 +1153,11 @@ impl View {
                 crate::fsync_wait::note(crate::fsync_wait::Failure::Transient(
                     "metadata commit in doubt (S3 or the sequencer unreachable)".into(),
                 ));
-                Err(MutateFail::Errno(Code::Io))
+                Err(MutateFail::InDoubt { rid })
             }
             Err(_) => {
                 crate::locks::note_tag_in_doubt(Some(rid));
-                Err(MutateFail::Errno(Code::Io))
+                Err(MutateFail::InDoubt { rid })
             }
         }
     }

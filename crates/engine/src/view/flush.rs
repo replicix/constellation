@@ -2,6 +2,7 @@
 //! sequential writer's crossed chunks, and the flush that composes and
 //! commits a write session's manifest (locally, or forwarded with rebase).
 
+use super::commit_doubt::{Commit, Settled};
 use super::*;
 use crate::recovery::conflict_name_for_path;
 
@@ -582,6 +583,7 @@ impl View {
                 sealed_zeros: HashSet::new(),
                 floor: (size < manifest.file_len).then_some(size),
                 under: None,
+                open: None,
             });
         }
         let ws = writes.get_mut(&ino).unwrap();
@@ -1128,8 +1130,9 @@ impl View {
                     tracing::warn!(
                         target: "constellation::locks",
                         ino,
-                        "writes whose commit was refused (the lock grant they were made under has ended) \
-                         are kept as a conflict copy, not published into the file (EIO)"
+                        "writes whose commit was refused (the lock grant they were made under has ended), or \
+                         whose earlier commit nobody can tell the outcome of any more, are kept as a \
+                         conflict copy, not published into the file (EIO)"
                     );
                 } else {
                     tracing::error!(
@@ -1334,7 +1337,7 @@ impl View {
     pub(super) fn flush_detached(
         &self,
         ino: Ino,
-        ws: WriteState,
+        mut ws: WriteState,
         force_through: bool,
     ) -> Result<bool, FlushFail> {
         // Nothing is committed yet: the session is put back as it was, and the
@@ -1343,11 +1346,18 @@ impl View {
             errno,
             ws: Some(Box::new(ws)),
         };
-        let epoch_active = self.sync.as_ref().is_some_and(|h| {
-            h.epoch_active
-                .as_ref()
-                .is_some_and(|active| active.load(std::sync::atomic::Ordering::Relaxed))
-        });
+        // What became of the commit before comes first: laid over the file a
+        // second time, it could replace what another node wrote since.
+        match self.settle_open_commit(ino, &mut ws) {
+            Ok(Some(Settled::Landed { more: false })) => {
+                self.recall_after_own_commit(ino);
+                ws.staging.discard();
+                return Ok(self.owes_drain(force_through));
+            }
+            Ok(Some(Settled::Landed { more: true } | Settled::NeverRan) | None) => {}
+            Err(errno) => return Err(kept(errno, ws)),
+        }
+        let epoch_active = self.epoch_is_active();
         let base = match &ws.base {
             Some(m) => m.clone(),
             None => match self.load_manifest(ino) {
@@ -1668,98 +1678,75 @@ impl View {
         if holds_lease {
             // Plan 30 §M9: under a durability gate the commit is
             // acknowledged (the close returns) only once its row is
-            // durable, as `execute_mutate`'s fast path does; an in-doubt
-            // outcome re-commits through the core, so the inputs are kept.
+            // durable, as `execute_mutate`'s fast path does; one in doubt is
+            // asked for through the core, by its rid.
             //
             // Plan 43 C1-2: whether to wait is the committed row's own class
             // (as `execute_mutate`'s fast path).
-            // The inputs are kept for every commit this flush made under the
-            // lease (holder path with a sync handle): the durability wait can
-            // come back in doubt whatever the class was when the commit was
-            // journaled — a gate that came on, a singleton's lease that ran
-            // out, or a continuation epoch that closed under the wait
-            // (`write_gate`'s `Unexpected`) — and the in-doubt branch below
-            // re-commits through the core from them. A clone of what the
-            // commit consumes.
-            let keeps_inputs = admitted.is_some() && self.sync.is_some();
-            let retry =
-                keeps_inputs.then(|| (base.clone(), manifest_bytes.clone(), dirty_hashes.clone()));
+            let rid = self.sync.as_ref().map(|h| h.own_rid(h.new_rid()));
+            let floor = ws.floor;
             constellation_meta::clear_last_journaled();
-            let committed =
-                self.commit_manifest_local(ino, &mut ws, base, manifest_bytes, dirty_hashes);
+            let committed = self.commit_manifest_local(
+                rid.as_ref().map(|own| own.rid),
+                ino,
+                &mut ws,
+                base,
+                manifest_bytes,
+                dirty_hashes,
+            );
+            // (A rebase dropped it. The session's own base needs it as long as
+            // the commit is in doubt: that may be the file's again.)
+            ws.floor = floor;
             let target = match (&committed, &self.sync) {
-                (Ok(()), Some(h)) => self.fast_ack_target(h),
+                (Ok(_), Some(h)) => self.fast_ack_target(h),
                 _ => super::write_gate::FastAck::Now,
             };
             drop(owned);
             drop(admitted);
-            if let Err(errno) = committed {
-                return Err(FlushFail {
-                    errno,
-                    ws: Some(Box::new(ws)),
-                });
-            }
-            if let (Some(h), false) = (
-                &self.sync,
-                matches!(target, super::write_gate::FastAck::Now),
-            ) {
-                let waited = match target {
-                    super::write_gate::FastAck::Wait(target) => self.local_ack_durable(h, target),
-                    // ADR-52: the lease ran out under the commit: in doubt.
-                    _ => {
-                        self.meta.session().count_fast_ack_stale_lease();
-                        Ok(false)
-                    }
+            let commit = match committed {
+                Ok(commit) => commit,
+                Err(errno) => {
+                    return Err(FlushFail {
+                        errno,
+                        ws: Some(Box::new(ws)),
+                    });
+                }
+            };
+            let waited = match (&self.sync, target) {
+                (None, _) | (_, super::write_gate::FastAck::Now) => Ok(true),
+                (Some(h), super::write_gate::FastAck::Wait(target)) => {
+                    self.local_ack_durable(h, target)
+                }
+                // ADR-52: the lease ran out under the commit: in doubt.
+                (Some(_), super::write_gate::FastAck::InDoubt) => {
+                    self.meta.session().count_fast_ack_stale_lease();
+                    Ok(false)
+                }
+            };
+            if let (Some(rid), Ok(false) | Err(_)) = (rid, &waited) {
+                // In doubt: the row may be rolled back, or reach the log and
+                // be written over by another node.
+                ws.in_doubt(rid, commit);
+                let settled = match waited {
+                    Ok(_) => self.settle_open_commit(ino, &mut ws),
+                    // Plan 43 C1-2 (D4): the gate went off and the row could
+                    // not be re-tagged `Lone`: not acknowledged; the caller
+                    // retries.
+                    Err(_) => Err(Code::Io),
                 };
-                let acked = match waited {
-                    Ok(acked) => acked,
-                    // Plan 43 C1-2 (D4): the gate went off and the row
-                    // could not be re-tagged `Lone`: not acknowledged (the
-                    // staged state is kept; the caller retries).
-                    Err(_) => {
-                        return Err(FlushFail {
-                            errno: Code::Io,
-                            ws: Some(Box::new(ws)),
-                        });
-                    }
+                let again = match settled {
+                    Ok(Some(Settled::NeverRan)) => self.commit_anew(ino, &mut ws),
+                    Ok(Some(Settled::Landed { .. }) | None) => Ok(()),
+                    Err(errno) => Err(errno),
                 };
-                if !acked {
-                    let Some((base, bytes, dirty)) = retry else {
-                        // No inputs to re-commit from: the close fails, and
-                        // an `fsync` around it must retry, not give up.
-                        crate::fsync_wait::note(crate::fsync_wait::Failure::Transient(
-                            "commit in doubt at a hold change".into(),
-                        ));
-                        return Err(FlushFail {
-                            errno: Code::Io,
-                            ws: Some(Box::new(ws)),
-                        });
-                    };
-                    // In doubt (the lease was lost, or the backups never
-                    // answered): the row may be rolled back. Commit
-                    // again through the core, which resolves it — the
-                    // base check refuses a duplicate and the rebase then
-                    // lays this flush over whatever survived.
-                    if let Err(errno) =
-                        self.commit_manifest_forwarded(ino, &mut ws, base, bytes, dirty, false)
-                    {
-                        return Err(FlushFail {
-                            errno,
-                            ws: Some(Box::new(ws)),
-                        });
-                    }
+                if let Err(errno) = again {
+                    return Err(FlushFail {
+                        errno,
+                        ws: Some(Box::new(ws)),
+                    });
                 }
             }
-            // Plan 30 §M8: the sequencer's own manifest commit bypasses
-            // `execute_mutate`; it recalls read delegations on the file
-            // before the close returns, like every other local write.
-            if let Some(h) = &self.sync {
-                self.recall_after_local_inos(
-                    h,
-                    vec![ino],
-                    constellation_platform::clock::protocol().wait(),
-                );
-            }
+            self.recall_after_own_commit(ino);
         } else if let Err(errno) = self.commit_manifest_forwarded(
             ino,
             &mut ws,
@@ -1777,13 +1764,49 @@ impl View {
         // enrolled in `pending_upload`); the staging file is scratch
         // and safe to drop.
         ws.staging.discard();
+        Ok(self.owes_drain(force_through))
+    }
+
+    /// Whether a publication acts as `through`: its chunks must be in S3
+    /// before the close returns.
+    fn owes_drain(&self, force_through: bool) -> bool {
         let through = self.sync.as_ref().is_none_or(|handle| {
             handle
                 .write_mode
                 .effective(force_through, false, handle.fsync_s3)
                 == crate::writeback::WriteMode::Through
         });
-        Ok(through && !epoch_active)
+        through && !self.epoch_is_active()
+    }
+
+    /// Whether a continuation epoch is active: S3 is away.
+    pub(super) fn epoch_is_active(&self) -> bool {
+        self.sync.as_ref().is_some_and(|h| {
+            h.epoch_active
+                .as_ref()
+                .is_some_and(|active| active.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    }
+
+    /// Plan 30 §M8: the sequencer's own manifest commit bypasses
+    /// `execute_mutate`; it recalls read delegations on the file before the
+    /// close returns, like every other local write.
+    fn recall_after_own_commit(&self, ino: Ino) {
+        if let Some(h) = &self.sync {
+            let now = constellation_platform::clock::protocol().wait();
+            self.recall_after_local_inos(h, vec![ino], now);
+        }
+    }
+
+    /// Commit the session through the core: its commit as the lease holder
+    /// was rolled back.
+    fn commit_anew(&self, ino: Ino, ws: &mut WriteState) -> Result<(), Code> {
+        let base = match &ws.base {
+            Some(base) => base.clone(),
+            None => self.load_manifest(ino)?,
+        };
+        let (manifest, dirty) = self.compose_manifest(ws, &base, ws.file_len)?;
+        self.commit_manifest_forwarded(ino, ws, base, manifest, dirty, false)
     }
 
     /// Commit a whole-file manifest as the lease holder, rebasing if our
@@ -1799,12 +1822,13 @@ impl View {
     /// same inode with an image that never saw it.
     pub(super) fn commit_manifest_local(
         &self,
+        rid: Option<constellation_meta::Rid>,
         ino: Ino,
         ws: &mut WriteState,
         base: Manifest,
         manifest_bytes: Vec<u8>,
         dirty_hashes: Vec<ChunkHash>,
-    ) -> Result<(), Code> {
+    ) -> Result<Commit, Code> {
         let (mtime_ns, ctime_ns) = (ws.mtime_ns, ws.commit_ctime());
         self.commit_manifest_with_rebase(
             ino,
@@ -1823,7 +1847,8 @@ impl View {
                     })?;
                 self.meta
                     .with_lock_tag(&tag, crate::locks::now(), || {
-                        self.meta.set_manifest_dirty(
+                        self.meta.set_manifest_dirty_as(
+                            rid,
                             ino,
                             Some(&base.encode()),
                             manifest_bytes,
@@ -1945,12 +1970,7 @@ impl View {
                 // as the holder's own are. (A handoff of the hold would
                 // carry the chunks' manifest to this node instead, but a
                 // hold with an unshipped journal is no longer handed over.)
-                let epoch_active = self.sync.as_ref().is_some_and(|h| {
-                    h.epoch_active
-                        .as_ref()
-                        .is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-                });
-                if !epoch_active && !defer_upload {
+                if !self.epoch_is_active() && !defer_upload {
                     self.drain_inode(ino).map_err(MutateFail::Errno)?;
                 }
                 let result = self.mutate_op_rebasable(
@@ -1974,6 +1994,7 @@ impl View {
                 result
             },
         )
+        .map(|_commit| ())
     }
 
     /// Shared rebase-and-retry loop for a whole-file manifest commit.
@@ -1993,7 +2014,7 @@ impl View {
         mut manifest_bytes: Vec<u8>,
         mut dirty_hashes: Vec<ChunkHash>,
         mut attempt_commit: impl FnMut(&Manifest, &[u8], u64, &[ChunkHash]) -> Result<(), MutateFail>,
-    ) -> Result<(), Code> {
+    ) -> Result<Commit, Code> {
         // A session that cut the file itself, below its base, is a
         // truncate, and must not be silently re-extended by a peer's
         // length. Any other flush adopts the longer of the two so a
@@ -2006,30 +2027,36 @@ impl View {
         let mut file_len = ws.file_len;
         let mut cut_meanwhile = false;
         for attempt in 1..=MANIFEST_COMMIT_ATTEMPTS {
-            let current = match attempt_commit(&base, &manifest_bytes, file_len, &dirty_hashes) {
-                Ok(()) => return Ok(()),
+            let done = attempt_commit(&base, &manifest_bytes, file_len, &dirty_hashes);
+            let commit = Commit {
+                base,
+                manifest: manifest_bytes,
+                file_len,
+                dirty: dirty_hashes,
+            };
+            let current = match done {
+                Ok(()) => return Ok(commit),
                 Err(MutateFail::Errno(e)) => return Err(e),
+                Err(MutateFail::InDoubt { rid }) => {
+                    if let Some(h) = &self.sync {
+                        ws.in_doubt(h.own_rid(rid), commit);
+                    }
+                    return Err(Code::Io);
+                }
                 Err(MutateFail::LockLapsed) => {
                     // Plan 30 §M14 phase 2: written under a lock grant
                     // that ended before the commit landed — `flush_inode`
                     // keeps it as a conflict copy rather than ever
                     // publishing it into the file.
                     crate::locks::note_lapsed();
-                    REFUSED_COMMIT.with(|r| {
-                        *r.borrow_mut() = Some(RefusedCommit {
-                            ino,
-                            manifest: manifest_bytes.clone(),
-                            size: file_len,
-                            dirty: dirty_hashes.clone(),
-                        })
-                    });
+                    self.refuse_commit(ino, &commit, GRANT_ENDED);
                     return Err(Code::Io);
                 }
                 Err(MutateFail::Conflict { manifest }) => manifest,
             };
             // `None` means whichever node executed the mutation was us,
             // so our own replica already holds the authoritative image.
-            let superseded_len = base.file_len;
+            let superseded_len = commit.base.file_len;
             base = match current {
                 Some(bytes) => Manifest::decode(&bytes).map_err(|_| Code::Io)?,
                 None => self.load_manifest(ino)?,
@@ -2073,6 +2100,10 @@ impl View {
 #[derive(Debug)]
 struct StampMismatch;
 
+/// [`RefusedCommit::reason`] of a commit refused for its lock grant.
+pub(super) const GRANT_ENDED: &str =
+    "the lock grant it was written under had ended (fencing token)";
+
 /// Plan 30 §M14 phase 2: the manifest commit the sequencer refused for a
 /// lock grant that had ended, as `commit_manifest_with_rebase` last tried
 /// it (this thread's; `flush_inode` takes it).
@@ -2081,6 +2112,8 @@ struct RefusedCommit {
     manifest: Vec<u8>,
     size: u64,
     dirty: Vec<ChunkHash>,
+    /// Why it is not published, for whoever finds the copy.
+    reason: &'static str,
 }
 
 thread_local! {
@@ -2089,6 +2122,19 @@ thread_local! {
 }
 
 impl View {
+    /// `commit` is not to be published: `publish_inode` keeps it.
+    pub(super) fn refuse_commit(&self, ino: Ino, commit: &Commit, reason: &'static str) {
+        REFUSED_COMMIT.with(|r| {
+            *r.borrow_mut() = Some(RefusedCommit {
+                ino,
+                manifest: commit.manifest.clone(),
+                size: commit.file_len,
+                dirty: commit.dirty.clone(),
+                reason,
+            })
+        });
+    }
+
     /// Keep a refused commit's content as a conflict copy: its chunks stay
     /// enrolled for upload (the copy's manifest names them), and the
     /// commit is queued as a replay already refused, which the replay
@@ -2120,13 +2166,9 @@ impl View {
         if let Err(error) = rest {
             tracing::warn!(ino = c.ino, %error, "could not check the older chunks of a conflict copy in S3");
         }
-        let rid = constellation_meta::Rid {
-            node: h.node_id,
-            incarnation: h.incarnation,
-            seq: h
-                .next_rid_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        };
+        // (Nobody asks for it: reported once it is queued, and pinned then as
+        // a row to replay.)
+        let rid = h.own_rid(h.new_rid());
         // The copy goes under the conflict directory of this view's root
         // (the filesystem root, or a subtree mount's root: the copy stays
         // where the writer can see it and confined to it), named after
@@ -2158,10 +2200,10 @@ impl View {
             noreplace: false,
         };
         let refusal = constellation_meta::Refusal {
-            reason: "the lock grant it was written under had ended (fencing token)".into(),
+            reason: c.reason.into(),
             ts_unix: (constellation_fs_core::types::now_ns() / 1_000_000_000) as i64,
         };
-        match self.meta.queue_refused_replay(rid, &op, refusal) {
+        match self.meta.queue_refused_replay(rid.rid, &op, refusal) {
             Ok(()) => {
                 let _ = h.tx.send(SyncRequest::Nudge);
                 true

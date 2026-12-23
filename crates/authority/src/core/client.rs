@@ -806,12 +806,16 @@ pub(crate) struct AckTracker {
 pub(crate) struct Pin {
     pub until: Option<WaitMs>,
     pub inbox: bool,
+    /// The client has not reported the rid ([`AckTracker::mark_reported`]): the
+    /// op ended in doubt, or its answer may not have been heard, and the client
+    /// may ask for the outcome again.
+    pub asked: bool,
 }
 
 impl Pin {
     /// A pin that holds nothing back.
     fn is_empty(self) -> bool {
-        self.until.is_none() && !self.inbox
+        self.until.is_none() && !self.inbox && !self.asked
     }
 }
 
@@ -849,6 +853,32 @@ impl AckTracker {
         self.mark_done(seq);
     }
 
+    /// [`Self::mark_done_pinned`] for a rid whose client was answered. (One the
+    /// client reported before has nobody who would ask for it.)
+    pub fn mark_answered(&mut self, seq: u64, pin: Pin) {
+        let reported = seq <= self.floor || self.done.contains(&seq);
+        let asked = !reported || self.pins.get(&seq).is_some_and(|p| p.asked);
+        self.mark_done_pinned(seq, Pin { asked, ..pin });
+    }
+
+    /// The client is done with the rid: it knows the outcome, or will not ask.
+    pub fn mark_reported(&mut self, seq: u64) {
+        if let Some(pin) = self.pins.get_mut(&seq) {
+            pin.asked = false;
+            if pin.is_empty() {
+                self.pins.remove(&seq);
+            }
+        }
+        self.mark_done(seq);
+    }
+
+    /// The seqs whose client may ask for them again.
+    #[cfg(test)]
+    pub fn asked(&self) -> Vec<u64> {
+        let asked = self.pins.iter().filter(|(_, pin)| pin.asked);
+        asked.map(|(seq, _)| *seq).collect()
+    }
+
     pub fn floor(&self) -> u64 {
         self.floor
     }
@@ -876,7 +906,9 @@ impl AckTracker {
         let unread = std::mem::take(&mut self.inbox_unread);
         self.pins.retain(|&seq, p| {
             let read = moved || unread.contains(&seq);
-            p.until.is_some_and(|until| now < until) || (p.inbox && !(read && resolved(seq)))
+            p.asked
+                || p.until.is_some_and(|until| now < until)
+                || (p.inbox && !(read && resolved(seq)))
         });
         self.inbox_checked_at = applied;
         constellation_meta::FloorPins::from_seqs(
@@ -1530,7 +1562,8 @@ impl Core {
             // Plan 46 M0.2 (R5): settled from the start; nothing of the
             // op's own is ever routed.
             // It gets the same window and cap as a settle that began at a
-            // deadline, so the outwait hold applies to it too (I4).
+            // deadline, so the outwait hold applies to it too (I4). (One that
+            // is only settled for its token gets the op's whole deadline.)
             let until = now.wait.plus(tries_for);
             let cap = WaitMs(self.dl_t().settle_cap(now.wait.0, until.0));
             if let Some(c) = self.clients.get_mut(&rid) {
@@ -10370,6 +10403,8 @@ impl Core {
     /// (`ClientOp::promised`, on this node's wait clock: it never
     /// over-counts), and while a batch of it may be in the inbox, so it is
     /// pinned for that long; a rid that was never sent anywhere has no copy.
+    /// It is also pinned until its client has reported it: the client may have
+    /// missed the answer and ask again (ADR-110).
     fn mark_decided(&mut self, now: Now, rid: Rid, c: &ClientOp, replica: &dyn Replica) {
         if rid.node != self.cfg.node_id || rid.incarnation != self.cfg.incarnation {
             return;
@@ -10377,8 +10412,9 @@ impl Core {
         let pin = Pin {
             until: c.promised.filter(|until| now.wait < *until),
             inbox: !c.inbox_keys.is_empty(),
+            asked: true,
         };
-        self.acked.mark_done_pinned(rid.seq, pin);
+        self.acked.mark_answered(rid.seq, pin);
         self.journal_own_floor(now, replica);
     }
 
@@ -10861,6 +10897,7 @@ mod tests {
             Pin {
                 until: Some(WaitMs(100)),
                 inbox: false,
+                asked: false,
             },
         );
         t.mark_done_pinned(
@@ -10868,6 +10905,7 @@ mod tests {
             Pin {
                 until: None,
                 inbox: true,
+                asked: false,
             },
         );
         t.mark_done(9);
@@ -10900,6 +10938,7 @@ mod tests {
             Pin {
                 until: None,
                 inbox: true,
+                asked: false,
             },
         );
         let reads = std::cell::Cell::new(0u32);
@@ -10920,6 +10959,7 @@ mod tests {
             Pin {
                 until: None,
                 inbox: true,
+                asked: false,
             },
         );
         let fp = t.publish(WaitMs(0), [], Some(5), |_| true);

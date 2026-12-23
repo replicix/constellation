@@ -430,6 +430,16 @@ fn event_kind(event: &Event) -> &'static str {
     }
 }
 
+/// What an upload pass tells the core: only a round's does, with the rids
+/// reported since. Another one (a handoff's, a control flush's) leaves them
+/// for the next submit or round.
+fn round_activity(round: bool, last_write: WaitMs, pending: &Mutex<Vec<u64>>) -> Option<Event> {
+    round.then(|| Event::Activity {
+        last_write,
+        acked_seqs: std::mem::take(&mut *pending.lock().unwrap()),
+    })
+}
+
 fn action_kind(action: &Action) -> &'static str {
     match action {
         Action::Reply { .. } => "Reply",
@@ -5265,13 +5275,11 @@ impl Driver {
                     let tx = self.int_tx.clone();
                     let upload = self.uploader();
                     let epochs = self.deps.epochs.clone();
-                    let acked = self.drain_acks();
                     let last_write = WaitMs(self.deps.view.last_write_ms());
-                    if round {
-                        let _ = tx.send(Internal::Event(Event::Activity {
-                            last_write,
-                            acked_seqs: acked,
-                        }));
+                    if let Some(activity) =
+                        round_activity(round, last_write, &self.deps.pending_acks)
+                    {
+                        let _ = tx.send(Internal::Event(activity));
                     }
                     let sync_tx = self.sync_tx.clone();
                     let bulk = self.bulk_pass.clone();
@@ -12041,6 +12049,21 @@ mod tests {
             next_peers(&mut rx, Duration::from_millis(500)).await,
             Some(2)
         );
+    }
+
+    /// A rid reported before an upload pass that is no round (a lease handoff,
+    /// a control flush) still reaches the core, with the next round.
+    #[test]
+    fn an_upload_pass_that_is_no_round_keeps_the_reported_rids() {
+        let pending = std::sync::Mutex::new(vec![1, 2]);
+        let last_write = super::WaitMs(5);
+        assert!(super::round_activity(false, last_write, &pending).is_none());
+        let told = super::round_activity(true, last_write, &pending);
+        assert!(
+            matches!(&told, Some(super::Event::Activity { acked_seqs, .. }) if *acked_seqs == [1, 2]),
+            "{told:?}"
+        );
+        assert!(pending.lock().unwrap().is_empty());
     }
 
     /// I1 class 2: the fast path's veto. A lapse the probe reports and the

@@ -89,7 +89,7 @@ pub(super) fn holder_fs(
                 node_id: 1,
                 incarnation: 1,
                 locks: None,
-                next_rid_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                next_rid_seq: Arc::new(std::sync::atomic::AtomicU64::new(FIRST_RID_SEQ)),
                 acked: Arc::new(std::sync::Mutex::new(Vec::new())),
                 reads_abort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }),
@@ -3273,6 +3273,7 @@ fn mutations_wait_for_a_leave_and_run_only_if_it_failed() {
 fn fs_result(result: Result<(), MutateFail>) -> Result<(), Code> {
     result.map_err(|e| match e {
         MutateFail::Errno(code) => code,
+        MutateFail::InDoubt { .. } => Code::Io,
         _ => panic!("not an errno"),
     })
 }

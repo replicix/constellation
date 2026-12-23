@@ -671,7 +671,7 @@ impl View {
             self.unseal(ws, ino, slice.index)?;
             ws.holes.clear(slice.index);
             ws.staging.mark_dirty(slice.index);
-            ws.written.insert(write_start, write_end);
+            ws.note_written(write_start, write_end);
             if let Some(base) = restaged {
                 ws.staged_base.insert(
                     slice.index,
@@ -793,7 +793,7 @@ impl View {
             for base in ws.sealed_base.values_mut() {
                 base.until = base.until.min(new_size);
             }
-            ws.written.clip(new_size);
+            ws.clip_written(new_size);
             ws.runs.retain_mut(|(start, end)| {
                 *end = (*end).min(new_size);
                 *start < new_size
@@ -910,8 +910,7 @@ impl View {
             if full_start < full_end {
                 ws.sealed_zeros
                     .retain(|index| *index < full_start || *index >= full_end);
-                ws.holes.mark_range(full_start, full_end);
-                ws.zeroed.mark_range(full_start, full_end);
+                ws.note_zeroed(full_start, full_end);
                 let sealed: Vec<_> = ws
                     .sealed
                     .keys()

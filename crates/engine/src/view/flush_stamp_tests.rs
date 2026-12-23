@@ -537,3 +537,42 @@ fn xfile_stamp_a_replay_of_the_flush_carries_the_stamp() {
         commit.lock_tag
     );
 }
+
+/// A commit in doubt whose file is closed again by a process that holds a lock
+/// (on another file) under no honoured grant: its rid is not asked for, and as
+/// with any commit of such a process, the bytes go to a conflict copy.
+#[test]
+fn a_commit_in_doubt_of_a_fenced_caller_is_kept_as_a_conflict_copy() {
+    let mut f = stamped(true);
+    let (file, other) = (f.file("f"), f.file("g"));
+    f.write(file, b"in doubt");
+    let nobody_answers = |_: &LockTag, _| constellation_meta::MutateOutcome::Busy;
+    let (closed, seen) = f.serve(file, |fs| fs.flush_inode(file, false), nobody_answers);
+    assert_eq!((closed, seen.len()), (Err(Code::Io), 1));
+    assert!(f.fs.writes.has_session(file));
+    f.write(file, b"in doubt, and more");
+
+    f.hold(other, GG, 600_000);
+    f.lock(other, 5);
+    assert!(f.meta.locks().drop_held(other, GG));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let (closed, seen) = f.serve(
+        file,
+        |fs| {
+            let _close = locks.tag_scope(None, Some(5), None);
+            fs.flush_inode(file, false)
+        },
+        judge,
+    );
+    assert_eq!(closed, Err(Code::Io));
+    assert!(seen.is_empty(), "asked under no honoured grant: {seen:?}");
+    let copies = f.meta.pending_replays().unwrap();
+    let [copy] = copies.as_slice() else {
+        panic!("not one copy: {copies:?}");
+    };
+    let constellation_meta::MutateOp::Publish { manifest, .. } = &copy.op else {
+        panic!("{copy:?}");
+    };
+    let len = Manifest::decode(manifest).unwrap().file_len;
+    assert_eq!(len, 18, "the copy lacks what was written after the doubt");
+}

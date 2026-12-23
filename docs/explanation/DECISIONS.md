@@ -4832,8 +4832,8 @@ acknowledgement of a row that waited under a durability gate and is re-tagged
 a singleton's when the gate goes off (`local_ack_durable`, `Ungated`): the lease
 is read before the re-tag and after it, the re-tag being a store write, and a
 lease no longer usable leaves the op in doubt. A close (`flush_inode`) whose
-lone row is found in doubt keeps its inputs (the published class is a
-singleton's) and re-commits through the core as a gated close does, not `EIO`.
+lone row is found in doubt asks for its commit through the core by its rid, as
+a gated close does, not `EIO` (ADR-110).
 A hold reached after the node was deposed (`lease.lost`, before
 `finish_recovery`) is in doubt at once and, as at a deposition, marks the rid
 `replay.unacked` when its row is not gated, so that a refusal of the replay is
@@ -12074,3 +12074,61 @@ See: `crates/engine/src/view/shards.rs` (`begin_truncate`, `lock_for_change`,
 (`sealed_again`, `commit_manifest_with_rebase`), the tests
 `refused_truncate_tests`, `published_size_tests` and `sealed_chunk_tests`, and
 the harness scenario `fsync-truncate-fails`.
+
+## ADR-110: A manifest commit in doubt is asked for before anything else is committed
+
+**Status**: decided on 2026-12-23.
+
+**Context**: when the commit of a close or an `fsync` ended in doubt, the same
+bytes were committed again under a new rid, by the same call (the holder's own
+commit) or by the next one (every other `EIO`). That was meant to be harmless:
+the base check refuses the duplicate, and the rebase lays the bytes over
+whatever is there. But the first commit may have landed and another node may
+have written over it since. Then the rebase put the old bytes over newer ones
+that had been acknowledged.
+
+**Decision**: an op that may have run is never issued again under a new rid
+before its outcome is known.
+
+- The holder's own manifest commit has a client rid, like every other op.
+- A write session whose commit is in doubt keeps that commit with its rid. The
+  next publication asks for that rid first, with the same op: it is told the
+  outcome, or the op runs now if it never did.
+- The requester's floor ([ADR-88](#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals))
+  passes the rid, but lists it as pinned until the engine reports it, so the
+  sequencer keeps the outcome and still answers the rid. That goes for every
+  rid: a caller that gave up waiting may have missed the answer. (The holder's
+  own commit in doubt that cannot be handed to the core yet, in a frozen epoch
+  or with S3 away, is not done, and holds back the whole floor until it is.)
+
+What becomes of a commit in doubt:
+
+| What the next publication hears | The commit | What happens |
+|---|---|---|
+| accepted | landed | Only what was written, punched or cut since is published, over the manifest that landed, at that manifest's length. Nothing since: done. |
+| a refusal (`Abandoned`, a conflict, an errno, its token lapsed) | never ran, never will | The whole session is committed under a new rid. |
+| nothing: no sequencer answers, this node may not ask, or S3 lacks a chunk | unknown | `EIO`; the session and the rid stay, and the next publication asks again. |
+| its outcome was trimmed | decided, nobody knows how | `EIO` once; the session as it is now becomes a conflict copy. |
+| (not asked) the grant it was written under ended | unknown | The same. |
+
+The rid is reported, and its pin ends, with the first, second, fourth and fifth
+case, and when the session goes: discarded, its file deleted and closed, the
+node unmounted. The pins are in memory only; a new mount has a new incarnation.
+
+**Consequences**: a file whose commit is in doubt cannot be published until
+somebody knows what became of it. While there is an open commit, a session also
+records what it changes since then; without one it costs nothing more.
+
+A pin costs the sequencer one outcome row for as long as the file stays in
+doubt. A floor lists at most 256 ranges of pins. With more doubts than that
+(256 files in doubt at once, with other ops between them), it waits below the
+first one it cannot list, and the outcomes of all later ops of that node are
+kept until enough doubts are settled: a row of about 60 bytes per op, some
+200 MB an hour at 1,000 ops a second. That is growth, never a lost outcome.
+
+**Rejected**: comparing the content published now with that of the first
+commit: the same bytes written once more, after the other node's, would look
+like the old ones.
+
+See: `crates/engine/src/view/commit_doubt.rs`, its tests
+`commit_doubt_tests`, and `View::finish_flush`.

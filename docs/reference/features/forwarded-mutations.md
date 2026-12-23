@@ -628,6 +628,10 @@ extension survives. If a peer has cut the file meanwhile, only what this
 session wrote or extended reaches past the cut. A session that *cut* the
 file itself, below its base, is a truncate and keeps its own length instead.
 
+Only a refusal is rebased. A commit whose outcome is unknown is asked for again
+by its rid, and nothing else of the file is committed before the answer
+(ADR-110).
+
 ### Concurrent forwarding, correctly ordered
 
 A requester's forwards run concurrently, not one at a time: each network

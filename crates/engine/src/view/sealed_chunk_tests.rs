@@ -91,6 +91,30 @@ fn a_cut_to_nothing_leaves_only_what_was_written_here() {
     assert_eq!(nodes.close_here(), with(Vec::new(), OWN));
 }
 
+/// The other node makes the file longer, or shorter, before the close, which
+/// lays the session over that. What is written here afterwards leaves the file
+/// at that length.
+#[test]
+fn a_write_after_a_rebased_close_keeps_the_new_length() {
+    let nodes = Nodes::sealed(&old(), OWN);
+    nodes.write_there(100, b"longer");
+    let longer = nodes.close_here();
+    assert_eq!(longer.len(), 106);
+    nodes.here.do_write(nodes.ino, 2, b"x").unwrap();
+    let mut expected = longer;
+    expected[2] = b'x';
+    assert_eq!(nodes.close_here(), expected);
+
+    let nodes = Nodes::sealed(&old(), OWN);
+    nodes.cut_there(20);
+    let shorter = nodes.close_here();
+    assert_eq!(shorter.len(), AT + OWN.len());
+    nodes.here.do_write(nodes.ino, 2, b"x").unwrap();
+    let mut expected = shorter;
+    expected[2] = b'x';
+    assert_eq!(nodes.close_here(), expected);
+}
+
 #[test]
 fn a_cut_into_the_chunk() {
     let nodes = Nodes::sealed(&old(), OWN);

@@ -871,6 +871,7 @@ fn doubtfence_d11g2_an_answered_op_stays_pinned_until_its_outcome_is_in_the_log(
     assert_eq!(replies(&out).len(), 1, "decided: {out:?}");
     let rid = t.rid;
     let r = &mut t.requester;
+    r.core.acked.mark_reported(1);
     let next = |r: &mut Harness, seq: u64| {
         let rid = r.rid(seq);
         let op = r.create(&format!("n{seq}"));
@@ -916,6 +917,7 @@ fn doubtfence_d11g_a_requester_pins_what_may_still_run_and_flags_replays() {
     assert_eq!(replies(&out).len(), 1, "decided: {out:?}");
     let rid = t.rid;
     let r = &mut t.requester;
+    r.core.acked.mark_reported(1);
     // Its outcome is in the log here: nothing of it can be replayed.
     let done = [LogRecord::Completed { rid }];
     crate::replica::Replica::apply_segment(&r.meta, applied + 1, 1, 0, &[], &[], &done).unwrap();
@@ -983,6 +985,7 @@ fn doubtfence_d11g_a_requester_pins_what_may_still_run_and_flags_replays() {
     });
     let (acked, df) = forward_df(&out);
     assert_eq!((acked, df.pins), (2, vec![(2, 2)]), "{out:?}");
+    r.core.acked.mark_reported(2);
     // The budget passes: the pin is gone, the floor is where it was.
     r.advance(window(r) + 1_000);
     let rid4 = r.rid(4);
@@ -1251,6 +1254,7 @@ fn doubtfence_d11i_a_decided_rid_with_an_inbox_batch_stays_pinned_until_its_outc
         position,
     );
     let r = &mut t.requester;
+    r.core.acked.mark_reported(1);
     r.advance(window(r) + 1_000);
     let now = r.clk();
     let fp = r.core.publish_floor(now, &r.meta);

@@ -2,6 +2,7 @@
 //! answer it had is not in its log yet, its floor covers the rid, and the
 //! holder has dropped the outcome. A child of `tests` (its `Harness`).
 
+use super::super::client::{AckTracker, Pin};
 use super::*;
 
 /// How the requester was away.
@@ -696,6 +697,169 @@ fn a_row_of_an_op_decided_before_it_is_pinned() {
         .unwrap();
     let floor = r.core.publish_floor(r.clk(), &r.meta);
     assert_eq!((floor.floor, floor.pins), (3, vec![(1, 2)]));
+}
+
+/// What became of the op in doubt at the holder.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Doubt {
+    NeverArrived,
+    Ran,
+    /// It ran, and the core was told, but its client had given up waiting.
+    Unheard,
+}
+
+/// Node 2's op ends in doubt, and node 2 forwards another one afterwards,
+/// whose floor passes the first. Its client asks for the first one then, the
+/// holder of the time or the next: it hears what became of it. A rid the floor
+/// had killed would be told nothing, however often it is asked for. Once the
+/// client has reported the rid, nothing pins it any more.
+#[test]
+fn an_op_in_doubt_can_be_asked_for_until_its_client_reports_it() {
+    for doubt in [Doubt::NeverArrived, Doubt::Ran, Doubt::Unheard] {
+        for next_holder in [false, true] {
+            let case = format!("{doubt:?}, next holder: {next_holder}");
+            let (mut holder, mut requester) = pair();
+            let rid = requester.rid(1);
+            let out = requester.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op: set("one"),
+                tag: Default::default(),
+            });
+            if doubt != Doubt::NeverArrived {
+                let (_, request) = sends(&out)[0];
+                let msg = request.clone();
+                let answer = holder.step_archived(Event::Peer { from: 2, msg });
+                assert_eq!(value(&holder), "one", "setup");
+                let reply = sends(&answer)
+                    .into_iter()
+                    .find(|(to, m)| *to == 2 && matches!(m, PeerMsg::MutateReply { .. }));
+                if doubt == Doubt::Unheard {
+                    let (_, reply) = reply.expect("a reply");
+                    let msg = reply.clone();
+                    let out = requester.step(Event::Peer { from: 1, msg });
+                    assert_eq!(replies(&out).len(), 1, "setup: {out:?}");
+                }
+            }
+            let mut seconds = 0;
+            while requester.core.clients.contains_key(&rid) {
+                seconds += 1;
+                assert!(seconds < 600, "{case}: no end");
+                requester.advance(1000);
+                holder.advance(1000);
+                fire_due(&mut holder, &mut requester, Link::Cut, &mut Vec::new());
+            }
+            // Past every copy of it.
+            requester.advance(HOUR);
+            holder.advance(HOUR);
+            holder.hold(1, None);
+            requester.core.lease.cached_holder = Some(1);
+            let op = requester.create("f");
+            write(&mut holder, &mut requester, 2, op, 0);
+            let floor = holder.meta.seen_requester_floor(2, 1).unwrap();
+            assert_eq!(floor.floor, 1, "{case}: setup: the floor passes it");
+            // The outcome is kept past its retention.
+            holder.meta.journal_requester_floor(2, 1, &floor).unwrap();
+
+            if next_holder {
+                let records = ship(&mut holder);
+                let mut next = Harness::new(1);
+                crate::replica::Replica::apply_segment(&next.meta, 1, 1, 0, &[], &[], &records)
+                    .unwrap();
+                next.hold(2, None);
+                holder = next;
+            } else {
+                ship(&mut holder);
+            }
+            holder.meta.prune_completed(i64::MAX, 0).unwrap();
+            let out = requester.step(Event::SubmitInDoubt {
+                policy: Policy::Client,
+                rid,
+                op: set("one"),
+                tag: Default::default(),
+            });
+            let told = match (replies(&out).first(), sends(&out).first()) {
+                // (It knows the outcome from its own shadow.)
+                (Some((_, ClientReply::Outcome(outcome))), _) => Some(outcome.clone()),
+                (_, Some((_, request))) => {
+                    let msg = (*request).clone();
+                    let answer = holder.step_archived(Event::Peer { from: 2, msg });
+                    sends(&answer).into_iter().find_map(|(to, msg)| match msg {
+                        PeerMsg::MutateReply { outcome, .. } if to == 2 => Some(outcome.clone()),
+                        _ => None,
+                    })
+                }
+                _ => panic!("{case}: {out:?}"),
+            };
+            let ran = matches!(told, Some(MutateOutcome::Accepted { .. }));
+            assert!(ran, "{case}: told {told:?}");
+            assert_eq!(value(&holder), "one", "{case}");
+
+            assert!(requester.core.acked.asked().contains(&1), "{case}");
+            requester.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: vec![1, 2],
+            });
+            assert!(requester.core.acked.asked().is_empty(), "{case}");
+        }
+    }
+}
+
+/// A doubt whose client reported the rid before (it gave up waiting) is asked
+/// for by nobody: no pin, which would have no end.
+#[test]
+fn a_doubt_reported_before_it_ends_is_not_pinned() {
+    let mut acked = AckTracker::default();
+    let nothing = Pin {
+        until: None,
+        inbox: false,
+        asked: false,
+    };
+    acked.mark_reported(1);
+    acked.mark_answered(1, nothing);
+    // (Above the floor.)
+    acked.mark_reported(3);
+    acked.mark_answered(3, nothing);
+    assert!(acked.asked().is_empty());
+    acked.mark_answered(2, nothing);
+    acked.mark_answered(2, nothing);
+    assert_eq!(acked.asked(), [2]);
+    acked.mark_reported(2);
+    assert!(acked.asked().is_empty());
+    assert_eq!(acked.floor(), 3);
+}
+
+/// More doubts than one floor can list, each a range of its own: the floor
+/// waits below the first one left out, and moves on with each report. All
+/// that is above it stays live, so the holders keep those outcomes meanwhile.
+#[test]
+fn more_doubts_than_a_floor_lists_hold_it_back() {
+    let nothing = Pin {
+        until: None,
+        inbox: false,
+        asked: false,
+    };
+    let ranges = constellation_meta::MAX_PIN_RANGES as u64;
+    let mut acked = AckTracker::default();
+    // Every tenth op ends in doubt.
+    let ops = 10 * (ranges + 44);
+    for seq in 1..=ops {
+        match seq % 10 {
+            0 => acked.mark_answered(seq, nothing),
+            _ => acked.mark_reported(seq),
+        }
+    }
+    let floor = |acked: &mut AckTracker| {
+        let published = acked.publish(WaitMs(0), [], None, |_| true);
+        (published.floor, published.pins.len() as u64)
+    };
+    assert_eq!(floor(&mut acked), (10 * (ranges + 1) - 1, ranges));
+    acked.mark_reported(10);
+    assert_eq!(floor(&mut acked), (10 * (ranges + 2) - 1, ranges));
+    for seq in (20..=ops).step_by(10) {
+        acked.mark_reported(seq);
+    }
+    assert_eq!(floor(&mut acked), (ops, 0));
 }
 
 /// Rows that cannot be read let the floor pass nothing.
