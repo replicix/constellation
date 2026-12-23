@@ -94,7 +94,9 @@ fn flock_holder_pids(lock: &Path) -> Vec<u32> {
     // a line number. Locks dropped in between by any process of the host
     // move a line that was there throughout back over that boundary, and it
     // is skipped. A lock that reads as absent is therefore looked for again;
-    // one that is really released stays absent in every snapshot.
+    // one that is really released stays absent in every snapshot. A held one
+    // can still be skipped in all of them (the kernel offers no larger read):
+    // a caller that acts on an absence asks `Process::holds_flock`.
     for first_read in PROC_LOCKS_FIRST_READS {
         let Some(locks) = read_proc_locks(first_read) else {
             return Vec::new();
@@ -142,33 +144,49 @@ fn read_proc_locks(first_read: usize) -> Option<String> {
 /// daemon `kill -9`ed while another thread is stuck in the kernel) has no
 /// file table of its own any more; the stuck thread still has it.
 fn has_open(pid: u32, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let Ok(want) = std::fs::metadata(path) else {
         return false;
     };
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+    file_table(pid).any(|fd| is_file(&fd, &want))
+}
+
+/// `pid`'s descriptors, as `/proc/<pid>/task/<tid>/fd/<fd>`. Threads share one
+/// file table (the daemon never unshares it): those of the first thread that
+/// still has one.
+fn file_table(pid: u32) -> impl Iterator<Item = PathBuf> {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+    tasks
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|task| {
+            let fds = std::fs::read_dir(task.path().join("fd")).ok()?;
+            let mut fds = fds.flatten().map(|fd| fd.path()).peekable();
+            fds.peek().is_some().then_some(fds)
+        })
+        .into_iter()
+        .flatten()
+}
+
+/// Whether the open file behind `fd` is `want`'s.
+fn is_file(fd: &Path, want: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(fd).is_ok_and(|meta| meta.dev() == want.dev() && meta.ino() == want.ino())
+}
+
+/// Whether the open file behind `fd` (a `/proc/.../fd/<fd>`) holds an
+/// `flock`: its `fdinfo` lists the open file's own locks, read in one go
+/// under the lock of the file's lock list, whatever else the host locks.
+fn descriptor_holds_flock(fd: &Path) -> bool {
+    let (Some(table), Some(number)) = (fd.parent(), fd.file_name()) else {
         return false;
     };
-    for task in tasks.flatten() {
-        let Ok(fds) = std::fs::read_dir(task.path().join("fd")) else {
-            continue;
-        };
-        let mut any = false;
-        for fd in fds.flatten() {
-            any = true;
-            if let Ok(meta) = std::fs::metadata(fd.path()) {
-                if meta.dev() == want.dev() && meta.ino() == want.ino() {
-                    return true;
-                }
-            }
-        }
-        // Threads share one file table (the daemon never unshares it):
-        // the first thread that still has one has answered.
-        if any {
-            return false;
-        }
-    }
-    false
+    std::fs::read_to_string(table.with_file_name("fdinfo").join(number)).is_ok_and(|info| {
+        // `lock:\t1: FLOCK  ADVISORY  WRITE 161984 103:01:2098107 0 EOF`
+        info.lines()
+            .filter_map(|line| line.strip_prefix("lock:"))
+            .any(|lock| lock.split_whitespace().nth(1) == Some("FLOCK"))
+    })
 }
 
 /// The `major:minor` mountinfo reports for the mount `file` is on.
@@ -369,6 +387,15 @@ impl Process for LinuxProcess {
 
     fn is_alive(&self, pid: u32) -> bool {
         Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn holds_flock(&self, pid: u32, path: &Path) -> bool {
+        let Ok(want) = std::fs::metadata(path) else {
+            return false;
+        };
+        // (No other descriptor is asked for its file: a dead daemon's can be on
+        // a mount of its own, where the question waits for good.)
+        file_table(pid).any(|fd| descriptor_holds_flock(&fd) && is_file(&fd, &want))
     }
 
     fn facts(&self, pid: u32) -> io::Result<ProcessFacts> {
@@ -864,9 +891,10 @@ garbage line without the separator
         assert!(!locks.opened_by(std::process::id(), &path));
     }
 
-    /// `/proc/locks` is read piecemeal by the kernel: while other locks come
-    /// and go (here four threads taking and dropping their own), a lock held
-    /// throughout must still be attributed to its holder every time.
+    /// While other locks come and go (here four threads taking and dropping
+    /// their own), a lock held throughout is seen every time its holder is
+    /// asked. (`/proc/locks`, which the kernel hands out piecemeal, can
+    /// overlook it: 1 of 2,000 reads did on a loaded host.)
     #[test]
     fn a_held_flock_is_found_while_other_locks_churn() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -886,7 +914,7 @@ garbage line without the separator
             }
             let mut missed = 0;
             for _ in 0..2000 {
-                if !locks.holder_pids(&held).contains(&std::process::id()) {
+                if !LinuxProcess.holds_flock(std::process::id(), &held) {
                     missed += 1;
                 }
             }
@@ -894,6 +922,40 @@ garbage line without the separator
             assert_eq!(missed, 0, "a held lock read as released");
         });
         drop(guard);
+    }
+
+    /// The holder is the process whose own open file has the lock: not one
+    /// that has the file open beside it, and nobody once it is released.
+    #[test]
+    fn a_flock_is_its_holders_alone() {
+        let me = std::process::id();
+        let locks = file_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.lock");
+        let guard = locks.lock(open_lock_file(&path).unwrap()).unwrap();
+        // The child inherits an open file of its own on `path`, without a lock.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::from(open_lock_file(&path).unwrap()))
+            .spawn()
+            .unwrap();
+        let child_has_it_open = locks.opened_by(child.id(), &path);
+        let held_by = (
+            LinuxProcess.holds_flock(me, &path),
+            LinuxProcess.holds_flock(child.id(), &path),
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(child_has_it_open);
+        assert_eq!(held_by, (true, false));
+        // (Another test's child may hold a copy of the descriptor between its
+        // fork and its exec, so the release is prompt, not immediate.)
+        drop(guard);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while LinuxProcess.holds_flock(me, &path) {
+            assert!(std::time::Instant::now() < deadline, "still held");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// The same with a list longer than one `read(2)` returns (a page), of

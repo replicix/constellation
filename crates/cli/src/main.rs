@@ -3261,9 +3261,10 @@ fn cmd_mount_body(
                                     "previous daemon (pid {pid}) is dead but still holds this \
                                      state dir: {why}; taking over"
                                 );
-                                daemon_lock::take_over(state_dir, *pid)?;
-                                took_over = true;
-                                continue;
+                                if daemon_lock::take_over(state_dir, *pid)? {
+                                    took_over = true;
+                                    continue;
+                                }
                             }
                             _ => {}
                         }

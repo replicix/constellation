@@ -12,6 +12,7 @@
 //! module only reports.
 
 use std::io;
+use std::path::Path;
 use std::process::Command;
 
 /// One thread, as [`Process::current_thread`] saw it: an id for people
@@ -97,6 +98,15 @@ pub trait Process: Send + Sync {
     /// The kernel's view of `pid` (see [`ProcessFacts`]). The error names
     /// what could not be read.
     fn facts(&self, pid: u32) -> io::Result<ProcessFacts>;
+
+    /// Whether `pid` has `path`'s file open and holds an `flock` on it. The
+    /// host's word on this one process: unlike
+    /// [`FileLock::holder_pids`](replicix_platform_lite::FileLock::holder_pids)
+    /// it never overlooks a held lock. `false` too when it can't be seen
+    /// (no `/proc`, another user's process).
+    fn holds_flock(&self, _pid: u32, _path: &Path) -> bool {
+        false
+    }
 
     /// The supplementary group ids of process `pid`.
     fn supplementary_groups(&self, pid: u32) -> io::Result<Vec<u32>>;

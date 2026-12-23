@@ -77,10 +77,30 @@ impl std::fmt::Display for Holder {
 
 /// Identify and classify whoever holds `daemon.lock` in `state_dir`.
 pub fn holder(state_dir: &Path) -> Holder {
+    holder_among(state_dir, &lock_holder_pids(&state_dir.join(LOCK_NAME)))
+}
+
+/// [`holder`], `candidates` being the pids `/proc/locks` names.
+///
+/// `Wedged` allows a takeover, so it takes more than a process that is dead:
+/// it must be seen to hold the lock. `daemon.pid` outlives its daemon, and
+/// `/proc/locks` can overlook a lock: a new daemon that hasn't written its own
+/// pid yet may be the holder. `/proc/locks` also names who took the lock, which
+/// for a background mount is the command that started the daemon and is gone:
+/// the daemon's own files show it. What can't be seen (another pid namespace, no
+/// permission, a process just gone) is `Unknown`.
+fn holder_among(state_dir: &Path, candidates: &[u32]) -> Holder {
     let lock = state_dir.join(LOCK_NAME);
-    let candidates = lock_holder_pids(&lock);
+    // (Each process is seen to hold the lock before its state is read: found
+    // dead then, it was dead or let go of it. The other way round, a new
+    // process with the same pid could have taken it.)
+    let holds = |pid: u32| native().process.holds_flock(pid, &lock);
+    let named = pid_file(state_dir);
+    if let Some(pid) = named.filter(|pid| holds(*pid)) {
+        return classify_pid(pid);
+    }
     let pid = if candidates.is_empty() {
-        match pid_file(state_dir) {
+        match named {
             Some(pid) => pid,
             None => {
                 return Holder::Unknown {
@@ -89,24 +109,35 @@ pub fn holder(state_dir: &Path) -> Holder {
             }
         }
     } else {
-        match confirmed_holder(state_dir, &candidates) {
+        match confirmed_holder(state_dir, candidates) {
             Some(pid) => pid,
             None => {
                 return Holder::Unknown {
                     detail: format!(
-                        "/proc/locks names pid(s) {candidates:?} for a flock under daemon.lock's                          device and inode, but none is daemon.pid or has daemon.lock open (the                          key is shared: btrfs subvolumes number their inodes alike)"
+                        "/proc/locks names pid(s) {candidates:?} for a flock under daemon.lock's \
+                         device and inode, but none is daemon.pid or is seen to hold daemon.lock (the \
+                         key is shared: btrfs subvolumes number their inodes alike)"
                     ),
                 }
             }
         }
     };
-    classify_pid(pid)
+    let holds_it = candidates == [pid] || holds(pid);
+    match classify_pid(pid) {
+        Holder::Wedged { .. } if !holds_it => Holder::Unknown {
+            detail: format!(
+                "daemon.pid names pid {pid}, which is dead and isn't seen to hold daemon.lock; \
+                     `lslocks` as root on the host shows who does"
+            ),
+        },
+        found => found,
+    }
 }
 
 /// Of the pids `/proc/locks` names under `daemon.lock`'s device and inode
 /// (which may hold a lock on another subvolume's file of the same number,
 /// see `FileLock::holder_pids`), the one confirmed to hold *this* file:
-/// the pid in `daemon.pid`, or one that has this `daemon.lock` open.
+/// the pid in `daemon.pid`, or one whose open files show the lock.
 fn confirmed_holder(state_dir: &Path, candidates: &[u32]) -> Option<u32> {
     let pid_file = pid_file(state_dir);
     if let Some(pid) = candidates.iter().find(|&&pid| Some(pid) == pid_file) {
@@ -115,7 +146,7 @@ fn confirmed_holder(state_dir: &Path, candidates: &[u32]) -> Option<u32> {
     let lock = state_dir.join(LOCK_NAME);
     let mut confirmed = candidates
         .iter()
-        .filter(|&&pid| native().file_lock.opened_by(pid, &lock));
+        .filter(|&&pid| native().process.holds_flock(pid, &lock));
     match (confirmed.next(), confirmed.next()) {
         (Some(pid), None) => Some(*pid),
         _ => None,
@@ -137,6 +168,13 @@ fn pid_file(state_dir: &Path) -> Option<u32> {
 /// another file shares the key — confirm with `confirmed_holder`).
 fn lock_holder_pids(lock: &Path) -> Vec<u32> {
     native().file_lock.holder_pids(lock)
+}
+
+/// Whether `pid` holds the `flock` on `lock`. `/proc/locks` answers cheaply
+/// when it names `pid`; when it doesn't, it may have overlooked the lock, and
+/// `pid`'s own descriptors decide.
+fn holds_lock(pid: u32, lock: &Path) -> bool {
+    lock_holder_pids(lock).contains(&pid) || native().process.holds_flock(pid, lock)
 }
 
 /// Whether `pid` is a process that can still run (not gone, not a zombie
@@ -290,19 +328,18 @@ pub fn holder_for_takeover(state_dir: &Path) -> Holder {
 
 /// Take `state_dir` over from `pid`, a holder classified as
 /// [`Holder::Wedged`]: under the takeover mutex, re-verify that the lock
-/// is still held by that same wedged process, then unlink its
-/// `daemon.lock` inode and the stale control socket (with `control.path`) and `daemon.pid`. The
-/// caller then takes a fresh `daemon.lock` as usual.
-pub fn take_over(state_dir: &Path, pid: u32) -> Result<()> {
+/// is still held, by that same wedged process, then move its
+/// `daemon.lock` inode aside and unlink the stale control socket (with
+/// `control.path`) and `daemon.pid`. The caller then takes a fresh
+/// `daemon.lock` as usual. `false`: nothing was moved, as that process isn't
+/// seen to hold the lock now.
+pub fn take_over(state_dir: &Path, pid: u32) -> Result<bool> {
     let _mutex = takeover_mutex(state_dir)?;
-    match holder_for_takeover(state_dir) {
-        Holder::Wedged { pid: now, .. } if now == pid => {}
-        Holder::Unknown { .. } if lock_holder_pids(&state_dir.join(LOCK_NAME)).is_empty() => {
-            // Released meanwhile (or another mount already rotated it):
-            // nothing to do, the caller's next flock decides.
-            return Ok(());
-        }
-        other => bail!("daemon.lock changed hands during the takeover: {other}"),
+    if try_take_lock(state_dir).is_some() {
+        return Ok(false);
+    }
+    if !matches!(holder_for_takeover(state_dir), Holder::Wedged { pid: now, .. } if now == pid) {
+        return Ok(false);
     }
     let lock = state_dir.join(LOCK_NAME);
     let wedged = state_dir.join(format!("daemon.lock.wedged-{pid}"));
@@ -318,7 +355,7 @@ pub fn take_over(state_dir: &Path, pid: u32) -> Result<()> {
         "took the state dir over from a daemon the kernel has killed but that still held \
          daemon.lock and its control socket; its lock file is kept as daemon.lock.wedged-{pid}"
     );
-    Ok(())
+    Ok(true)
 }
 
 /// The takeover mutex, held for the returned guard's lifetime. Bounded:
@@ -598,14 +635,11 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
     let mut released_polls = 0u32;
     loop {
         std::thread::sleep(REAPER_POLL);
-        if !lock_holder_pids(&lock).contains(&parent) {
+        if !holds_lock(parent, &lock) {
             // Released (a clean exit, a crash whose file table closed, a
-            // takeover), or `/proc/locks` unreadable: nothing to reap.
-            // Leaving is for good, so a live parent must look released on
-            // several polls running: `/proc/locks` is a seq_file read a
-            // page per call, each call resuming at an index into a list
-            // other processes keep changing, so one read can skip our
-            // line on a busy host.
+            // takeover), or `/proc` unreadable: nothing to reap. Leaving is
+            // for good, so a live parent must look released on several
+            // polls running.
             released_polls += 1;
             if parent_gone(parent) {
                 // Gone however it died: what it left mounted goes too.
@@ -708,8 +742,8 @@ fn parent_gone(pid: u32) -> bool {
     }
 }
 
-/// `daemon.lock`, taken without waiting, for the reaper's own work on a
-/// state dir its daemon has left: while the reaper holds it no daemon of
+/// `daemon.lock`, taken without waiting: to see that nobody holds it, or for
+/// the reaper's own work on a state dir its daemon has left. While the reaper holds it no daemon of
 /// this state dir can start (a `mount` meanwhile sees a live holder that
 /// is not a daemon and retries within its attach timeout), so the records
 /// it reaps are the dead daemon's. `None` when anyone holds it (a new
@@ -1000,11 +1034,93 @@ mod tests {
             other => panic!("expected live, got {other:?}"),
         }
         // Not wedged, so a takeover refuses.
-        let err = take_over(dir.path(), std::process::id()).unwrap_err();
-        assert!(err.to_string().contains("changed hands"), "{err}");
+        assert!(!take_over(dir.path(), std::process::id()).unwrap());
         assert!(lock.exists());
         drop(file);
         assert_eq!(wait_released(&lock), Vec::<u32>::new());
+    }
+
+    /// `daemon.pid` in `state_dir` names a dead daemon that its parent hasn't
+    /// reaped (returned, to reap it).
+    #[cfg(target_os = "linux")]
+    fn leave_a_dead_daemon(state_dir: &Path) -> std::process::Child {
+        let dead = std::process::Command::new("true").spawn().unwrap();
+        std::fs::write(state_dir.join("daemon.pid"), dead.id().to_string()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(classify_pid(dead.id()), Holder::Wedged { .. }) {
+            assert!(Instant::now() < deadline, "the child never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        dead
+    }
+
+    /// A new daemon (this process) holds the lock and doesn't answer yet,
+    /// `/proc/locks` overlooks it, and `daemon.pid` still names the dead daemon
+    /// before it: the dead one isn't the holder. Taken for it twice, it had
+    /// the living daemon's lock file moved aside, and a second daemon started.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dead_daemon_is_not_taken_for_the_holder_of_a_lock_that_is_overlooked() {
+        let _hook = wedged_hook_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let mut dead = leave_a_dead_daemon(dir.path());
+        let lock = dir.path().join(LOCK_NAME);
+        let _living = native()
+            .file_lock
+            .lock(std::fs::File::create(&lock).unwrap())
+            .unwrap();
+        let found = holder_among(dir.path(), &[]);
+        let taken = take_over(dir.path(), dead.id());
+        let _ = dead.wait();
+        assert!(matches!(found, Holder::Unknown { .. }), "{found:?}");
+        assert!(!matches!(taken, Ok(true)), "{taken:?}");
+        assert!(lock.exists(), "a living daemon's lock was moved aside");
+    }
+
+    /// A background mount's daemon inherits the lock from the command that took
+    /// it and has exited, whose pid is the one `/proc/locks` goes on naming.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_inherited_lock_is_its_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK_NAME);
+        let mut daemon = std::process::Command::new("sh")
+            .args(["-c", "exec 9>\"$0\"; flock -n 9 && exec sleep 60"])
+            .arg(&lock)
+            .spawn()
+            .unwrap();
+        let pid = daemon.id();
+        std::fs::write(dir.path().join("daemon.pid"), pid.to_string()).unwrap();
+        let sleeps = || native().process.facts(pid).is_ok_and(|f| f.name == "sleep");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sleeps() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (listed, found) = (lock_holder_pids(&lock), holder(dir.path()));
+        let held = holds_lock(pid, &lock);
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        assert!(!listed.contains(&pid), "{listed:?}: not the case");
+        assert!(
+            matches!(found, Holder::Live { pid: p, .. } if p == pid),
+            "{found:?}"
+        );
+        assert!(held);
+    }
+
+    /// The same with the lock free by now: the next mount takes it as it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dead_daemon_that_does_not_hold_the_lock_is_not_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK_NAME);
+        std::fs::File::create(&lock).unwrap();
+        let mut dead = leave_a_dead_daemon(dir.path());
+        let (found, taken) = (holder(dir.path()), take_over(dir.path(), dead.id()));
+        let _ = dead.wait();
+        assert!(matches!(found, Holder::Unknown { .. }), "{found:?}");
+        assert!(matches!(taken, Ok(false)), "{taken:?}");
+        assert!(lock.exists(), "the lock file was moved aside");
     }
 
     /// Wait (up to 10 s) for this process to stop holding the flock on
@@ -1239,7 +1355,7 @@ mod tests {
             assume_wedged_for_test(other_pid);
             let taken = take_over(&a, other_pid);
             assume_wedged_for_test(0);
-            assert!(taken.is_err(), "took a over from b's holder");
+            assert!(!matches!(taken, Ok(true)), "took a over from b's holder");
             assert!(a.join(LOCK_NAME).exists());
             // A `daemon.pid` naming it is what confirms a holder.
             std::fs::write(a.join("daemon.pid"), other_pid.to_string()).unwrap();
@@ -1307,7 +1423,7 @@ mod tests {
         assume_wedged_for_test(pid);
         let outcome = take_over(dir.path(), pid);
         assume_wedged_for_test(0);
-        outcome.unwrap();
+        assert!(outcome.unwrap());
         assert!(!lock.exists());
         assert!(dir
             .path()
@@ -1320,5 +1436,12 @@ mod tests {
         let fresh = std::fs::File::create(&lock).unwrap();
         assert!(native().file_lock.try_lock(fresh).unwrap().is_some());
         drop(file);
+        // A lock that nobody holds isn't moved, whatever its last holder is.
+        std::fs::write(dir.path().join("daemon.pid"), pid.to_string()).unwrap();
+        assume_wedged_for_test(pid);
+        let outcome = take_over(dir.path(), pid);
+        assume_wedged_for_test(0);
+        assert!(!outcome.unwrap());
+        assert!(lock.exists());
     }
 }
