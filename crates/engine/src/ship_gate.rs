@@ -66,7 +66,7 @@
 //! them, and that ship is an ordinary one: the successor has no proof for
 //! chunks it never uploaded, so it enrols them and asks S3 for each. A
 //! chunk S3 lacks and the successor has no bytes of is recorded as lost
-//! (`Meta::note_unrecoverable_chunks`): its rows are held, with an error in
+//! (`Meta::note_lost_chunks`): its rows are held, with an error in
 //! the log and a line in `status`, and they are never shipped dangling. Its
 //! uploader still has the bytes, unevictable, for as long as its own row is
 //! not in the log.

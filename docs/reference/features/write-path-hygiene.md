@@ -268,6 +268,20 @@ refuses exactly those. A queued replay the drop leaves alone (another node's
 accepted shadow, or one queued after the decision) is counted in
 `queued_kept`, warned of, and keeps the chunk held for a later drop.
 
+**A later write of the same bytes keeps its upload.** Before the decision it ends
+the loss: its enrolment removes the record of it, and there is nothing to drop.
+For a write after it, the decision marks the pending rows it gives up; the
+mark goes when the drop is applied or cancelled. Whoever
+enrolls the chunk for the file again (a new write of the same bytes, here or
+forwarded) writes the row without the mark, and the apply removes only marked
+rows. It also leaves a row alone if a transaction of the file still in this
+node's journal names the chunk: a write of another part of the file enrolls only
+its own chunks. (A long chunk list counts as naming the chunk unless it can be
+read here and does not. Another file with the same bytes has a pending row of its
+own.)
+(A session that withdraws an older claim of the chunk while the drop waits takes
+the mark away too: the row stays, and the drop has to be run again.)
+
 **A dropper without the lease decides nothing of the root's rows, and follows
 the log for a record that was put.** The command on a node that is not the
 sequencer in force is refused before anything changes ("run it on the holder"):

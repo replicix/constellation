@@ -168,6 +168,41 @@ pub(crate) fn encode_claims(n: u32) -> Vec<u8> {
     n.to_le_bytes().to_vec()
 }
 
+/// What follows the claims in a pending row that a decided drop gives up, until
+/// the drop is applied or cancelled. A new claim writes the row without it:
+/// whoever enrolled since then needs the chunk, and the apply leaves the row.
+const GIVEN_UP: u8 = 1;
+
+/// Mark `(hash, ino)`'s pending row, if there is one, as given up by a drop, or
+/// take the mark back.
+pub(crate) fn set_given_up_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    hash: &ChunkHash,
+    ino: Ino,
+    given_up: bool,
+) -> Result<(), MetaError> {
+    let key = cr_key(hash, ino);
+    if let Some(row) = tx.get(&meta.pending_upload, &key)? {
+        let mut value = encode_claims(pending_claims(&row));
+        value.extend(given_up.then_some(GIVEN_UP));
+        tx.insert(&meta.pending_upload, key, value);
+    }
+    Ok(())
+}
+
+/// Whether `(hash, ino)` has a pending row that a drop gave up and nobody
+/// enrolled again since.
+pub(crate) fn is_given_up(
+    r: &impl Readable,
+    meta: &Meta,
+    hash: &ChunkHash,
+    ino: Ino,
+) -> Result<bool, MetaError> {
+    let row = r.get(&meta.pending_upload, cr_key(hash, ino))?;
+    Ok(row.is_some_and(|value| value.get(4) == Some(&GIVEN_UP)))
+}
+
 /// Add one claim to `(hash, ino)`'s pending row inside `tx` (and, for a
 /// new row, its `pending_upload_by_ino` mirror).
 pub(crate) fn add_pending_claim_tx(
@@ -188,7 +223,9 @@ pub(crate) fn add_pending_claim_tx(
         key,
         encode_claims(n.saturating_add(1)),
     );
-    Ok(())
+    // The loss is an older copy's: whoever enrolls the chunk has the bytes, or
+    // another node does. (Else the next upload pass records it again.)
+    super::held::forget_loss_tx(tx, meta, hash, ino)
 }
 
 /// Remove `(hash, ino)`'s pending row and its `pending_upload_by_ino`

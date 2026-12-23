@@ -15,7 +15,7 @@
 //! # What is held
 //!
 //! The upload pass records the unrecoverable `(chunk, ino)` pairs here
-//! ([`Meta::note_unrecoverable_chunks`], persisted under `local`'s
+//! ([`Meta::note_lost_chunks`], persisted under `local`'s
 //! `poisoned/` prefix, so a restart holds them back before its first
 //! upload pass). A ship then plans over the whole unshipped journal,
 //! transaction by transaction, in journal order ([`plan`]):
@@ -282,6 +282,21 @@ fn poison_key(hash: &ChunkHash, ino: Ino) -> Vec<u8> {
     k.extend_from_slice(&hash.0);
     k.extend_from_slice(&ino.to_be_bytes());
     k
+}
+
+/// `(hash, ino)`'s chunk is not known to be lost any more: remove the record.
+pub(crate) fn forget_loss_tx(
+    tx: &mut fjall::SingleWriterWriteTx,
+    meta: &Meta,
+    hash: &ChunkHash,
+    ino: Ino,
+) -> Result<(), MetaError> {
+    let key = poison_key(hash, ino);
+    if tx.get(&meta.local, &key)?.is_some() {
+        tx.remove(&meta.local, key);
+        counter_add_tx(tx, &meta.local, KV_POISONED_COUNT, -1)?;
+    }
+    Ok(())
 }
 
 fn pending_key(hash: &ChunkHash, ino: Ino) -> Vec<u8> {
@@ -1809,10 +1824,16 @@ impl Meta {
     /// missing from the local cache. With `complete` (a full pass over
     /// every pending row) the set is replaced; otherwise (a pass limited
     /// to one inode) the pairs are added.
-    pub fn note_unrecoverable_chunks(
+    ///
+    /// `is_here`: whether the cache has the chunk now. The pass looked a while
+    /// ago. A writer puts the bytes there and then enrolls them, which removes
+    /// the record: whether its enrolment comes before this transaction or
+    /// after it, the chunk is not recorded as lost.
+    pub fn note_lost_chunks(
         &self,
         missing: &[(ChunkHash, Ino)],
         complete: bool,
+        is_here: &dyn Fn(&ChunkHash) -> bool,
     ) -> Result<(), MetaError> {
         // Plan 30 §M4 round 2: the common case — nothing missing — costs
         // nothing on a limited pass (a write-through close's inode drain)
@@ -1826,24 +1847,29 @@ impl Meta {
                 return Ok(());
             }
         }
-        let r = self.db.read_tx();
-        let existing: BTreeSet<Vec<u8>> = r
+        // (Read and counted in the transaction that writes: another pass, or an
+        // enrolment, changes both.)
+        let mut tx = self.db.write_tx();
+        let existing: BTreeSet<Vec<u8>> = tx
             .prefix(&self.local, POISON_PREFIX)
             .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
             .collect::<Result<_, _>>()?;
-        drop(r);
-        let wanted: BTreeSet<Vec<u8>> = missing.iter().map(|(h, i)| poison_key(h, *i)).collect();
+        let wanted: BTreeSet<Vec<u8>> = missing
+            .iter()
+            .filter(|(hash, _)| !is_here(hash))
+            .map(|(hash, ino)| poison_key(hash, *ino))
+            .collect();
         let stale: Vec<&Vec<u8>> = if complete {
             existing.difference(&wanted).collect()
         } else {
             Vec::new()
         };
         let fresh: Vec<&Vec<u8>> = wanted.difference(&existing).collect();
-        if stale.is_empty() && fresh.is_empty() {
+        let marks = existing.len() - stale.len() + fresh.len();
+        let counted = counter_get(&tx, &self.local, KV_POISONED_COUNT)?;
+        if stale.is_empty() && fresh.is_empty() && counted == marks as u64 {
             return Ok(());
         }
-        let mut tx = self.db.write_tx();
-        let marks = existing.len() - stale.len() + fresh.len();
         for key in stale {
             tx.remove(&self.local, key.clone());
         }
@@ -1861,6 +1887,16 @@ impl Meta {
             );
         }
         Ok(())
+    }
+
+    /// Tests: [`Self::note_lost_chunks`] with a cache that has none of them.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn note_unrecoverable_chunks(
+        &self,
+        missing: &[(ChunkHash, Ino)],
+        complete: bool,
+    ) -> Result<(), MetaError> {
+        self.note_lost_chunks(missing, complete, &|_| false)
     }
 
     /// The first journal seq of every unshipped transaction the ship plan
@@ -2394,6 +2430,9 @@ impl Meta {
         // (Not a stream holder's: queued replays are root rows.)
         if stream.is_none() {
             plan.queued = queued_namers(&tx, self, ino, &missing)?;
+        }
+        for hash in &missing {
+            super::misc::set_given_up_tx(&mut tx, self, hash, ino, true)?;
         }
         if walked.seeds.is_empty() && plan.queued.is_empty() {
             // Nothing to carry in the log: a run after an earlier drop kept a
@@ -3240,11 +3279,27 @@ impl Meta {
             }
             self.finish_local(&mut tx, local)?;
         }
+        // What the file's rows since the decision name of them. (The planned
+        // rows are gone from the journal by now. A write of another file with
+        // the same bytes has a pending row of its own.)
+        let mut named_since = BTreeSet::new();
+        let from = journal::acked_watermark(&tx, &self.local)?.saturating_add(1);
+        for row in tx.range(&self.journal_ks, journal::seq_key(from)..) {
+            let (k, v) = row.into_inner()?;
+            let (_, rec) = journal::decode_row(&k, &v)?;
+            for named in rec.manifests().filter(|named| named.ino == ino) {
+                match self.chunks_named(named.manifest) {
+                    Some(chunks) => named_since.extend(chunks),
+                    None => named_since.extend(&missing),
+                }
+            }
+        }
         let mut pending_removed = 0;
-        let mut marks_removed = 0i64;
         let mut kept_pending: Vec<ChunkHash> = Vec::new();
         let mut kept_for: Vec<crate::rid::Rid> = Vec::new();
         for hash in &missing {
+            let given_up = super::misc::is_given_up(&tx, self, hash, ino)?;
+            super::misc::set_given_up_tx(&mut tx, self, hash, ino, false)?;
             // An op in flight here, or an open session, still names the
             // chunk: its row and marks stay. (An op this drop rolled back
             // is not in flight any more: its row is a seed, refused above.)
@@ -3262,22 +3317,17 @@ impl Meta {
                 kept_for.extend(live);
                 continue;
             }
-            if tx
-                .get(&self.pending_upload, pending_key(hash, ino))?
-                .is_some()
-            {
-                crate::store::misc::remove_pending_row_tx(&mut tx, self, hash, ino);
+            // (Enrolled again since the decision, here or for a node that
+            // forwarded it: the row is that write's now, with its mark.)
+            if given_up && !named_since.contains(hash) {
+                super::misc::remove_pending_row_tx(&mut tx, self, hash, ino);
                 pending_removed += 1;
+                // A row another node was to upload (`--remote`): its mark
+                // goes with the row.
+                super::remote::forget_remote_mark_tx(&mut tx, self, hash, ino)?;
             }
-            if tx.get(&self.local, poison_key(hash, ino))?.is_some() {
-                tx.remove(&self.local, poison_key(hash, ino));
-                marks_removed += 1;
-            }
-            // A row another node was to upload (`--remote`): its mark
-            // goes with the row.
-            super::remote::forget_remote_mark_tx(&mut tx, self, hash, ino)?;
+            forget_loss_tx(&mut tx, self, hash, ino)?;
         }
-        counter_add_tx(&mut tx, &self.local, KV_POISONED_COUNT, -marks_removed)?;
         // An adopted spilled manifest of this inode (plan 30 §M9) is
         // dropped with it: nothing is left to expand.
         let mut prefix = ADOPTED_SPILL_PREFIX.to_vec();
@@ -3754,6 +3804,9 @@ pub(crate) fn cancel_stream_drop_tx(
     let plan: DropPlan = postcard::from_bytes(&raw)?;
     tx.remove(&meta.local, drop_plan_key(ino));
     tx.remove(&meta.local, drop_unshipped_key(plan.jseq));
+    for hash in &plan.missing {
+        super::misc::set_given_up_tx(tx, meta, hash, ino, false)?;
+    }
     Ok(true)
 }
 
@@ -4073,6 +4126,119 @@ mod tests {
         assert_eq!(clean.file_len, 8);
         assert_eq!(clean.chunks, ChunkInfo::Inline(BTreeMap::from([(0u64, a)])));
         assert!(names_any(b"not a manifest", &BTreeSet::from([a])));
+    }
+
+    /// While a pass records a loss, another one records a second loss, or a
+    /// writer enrolls the lost chunk: the count matches the records, and a chunk
+    /// that was enrolled is not recorded.
+    #[test]
+    fn a_loss_is_recorded_whole_whatever_comes_in_between() {
+        let (first, second) = (ChunkHash::of(b"first"), ChunkHash::of(b"second"));
+        type Other = fn(&Meta, ChunkHash, ChunkHash);
+        let another_pass: Other = |meta, _, second| {
+            meta.note_unrecoverable_chunks(&[(second, 7)], false)
+                .unwrap()
+        };
+        let a_writer: Other = |meta, first, _| meta.add_pending_upload(&first, 7).unwrap();
+        for (other, recorded) in [
+            (another_pass, vec![first, second]),
+            (a_writer, vec![second]),
+        ] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.add_pending_uploads(&[first, second], 7).unwrap();
+            let is_writer = recorded.len() == 1;
+            let missing = [(first, 7), (second, 7)];
+            let missing = if is_writer {
+                &missing[..]
+            } else {
+                &missing[..1]
+            };
+            std::thread::scope(|threads| {
+                let (done, waits) = std::sync::mpsc::channel();
+                let started = std::cell::Cell::new(false);
+                let is_here = |_: &ChunkHash| {
+                    if !started.replace(true) {
+                        let (meta, done) = (&meta, done.clone());
+                        threads.spawn(move || {
+                            other(meta, first, second);
+                            let _ = done.send(());
+                        });
+                        // (It waits for the pass's transaction, or is through.)
+                        let _ = waits.recv_timeout(std::time::Duration::from_millis(500));
+                    }
+                    false
+                };
+                meta.note_lost_chunks(missing, false, &is_here).unwrap();
+            });
+            let r = meta.db.read_tx();
+            let count = counter_get(&r, &meta.local, KV_POISONED_COUNT).unwrap();
+            assert_eq!(count, recorded.len() as u64, "a writer: {is_writer}");
+            let lost = read_poisoned(&r, &meta).unwrap();
+            let wanted: BTreeSet<ChunkHash> = recorded.into_iter().collect();
+            assert!(lost[&7].iter().eq(&wanted), "{lost:?}");
+        }
+    }
+
+    /// A count that is off hides a recorded loss: the next pass corrects it,
+    /// also if it finds the same losses.
+    #[test]
+    fn a_pass_corrects_the_count_of_recorded_losses() {
+        let meta = Meta::open_in_memory().unwrap();
+        let hash = ChunkHash::of(b"lost");
+        meta.add_pending_upload(&hash, 7).unwrap();
+        meta.note_unrecoverable_chunks(&[(hash, 7)], true).unwrap();
+        let mut tx = meta.db.write_tx();
+        counter_set_tx(&mut tx, &meta.local, KV_POISONED_COUNT, 0);
+        tx.commit().unwrap();
+        assert!(meta.unrecoverable_chunks().unwrap().is_empty());
+        meta.note_unrecoverable_chunks(&[(hash, 7)], true).unwrap();
+        assert_eq!(meta.unrecoverable_chunks().unwrap().len(), 1);
+    }
+
+    /// The mark of a row that a drop gives up ends with the drop: cancelled, or
+    /// applied while an op in flight keeps the row.
+    #[test]
+    fn a_given_up_row_is_marked_only_while_its_drop_waits() {
+        use crate::MetaStore;
+        use constellation_fs_core::types::ROOT_INO;
+        let live = crate::rid::Rid {
+            node: 9,
+            incarnation: 1,
+            seq: 1,
+        };
+        for cancelled in [true, false] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_holder_epoch(1);
+            let ino = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+            let hash = ChunkHash::of(b"lost");
+            let manifest = Manifest {
+                layout: replicix_chunkfmt::ChunkLayout::new(4096),
+                file_len: 7,
+                chunks: ChunkInfo::Inline(BTreeMap::from([(0u64, hash)])),
+            }
+            .encode();
+            meta.set_manifest_dirty(ino, None, &manifest, 7, None, None, &[hash])
+                .unwrap();
+            meta.note_unrecoverable_chunks(&[(hash, ino)], false)
+                .unwrap();
+            let marked =
+                || super::super::misc::is_given_up(&meta.db.read_tx(), &meta, &hash, ino).unwrap();
+            let (no, sessions) = (|_| false, LiveSessions::default());
+            let decided = meta
+                .drop_held_knowing(ino, 1, false, &no, &|_| Vec::new(), &sessions, true)
+                .unwrap();
+            assert!(decided.pending.is_some() && marked());
+            if cancelled {
+                meta.drop_held_cancel(ino).unwrap();
+            } else {
+                let applied = meta
+                    .drop_held_apply(ino, 1, &no, &|_| vec![live], &sessions, true)
+                    .unwrap();
+                assert_eq!(applied.kept_pending, vec![hash]);
+            }
+            assert!(!marked(), "cancelled {cancelled}");
+            assert_eq!(meta.pending_uploads().unwrap(), vec![(hash, ino)]);
+        }
     }
 
     /// ADR-58 C1: a refusal journaled without observed keys (a settle's

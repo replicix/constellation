@@ -1026,7 +1026,7 @@ pub(crate) struct UploadReport {
 
 /// Upload every pending chunk (or one inode's). A chunk missing from the
 /// local cache is no longer an error (plan 30 §M4 item 2): it is reported,
-/// and recorded in `Meta::note_unrecoverable_chunks`, so the ship plan
+/// and recorded in `Meta::note_lost_chunks`, so the ship plan
 /// holds back just the records that need it and everything else ships.
 /// Any other failure (S3 unreachable, a PUT that keeps failing) is still
 /// an error for the round.
@@ -1649,7 +1649,9 @@ async fn upload_dirty_chunks_pass(
     // recorded set (a chunk that turned up again stops poisoning); a
     // limited pass only adds to it.
     crate::store_io::store_call(|| {
-        meta.note_unrecoverable_chunks(&missing_rows, only_ino.is_none())
+        meta.note_lost_chunks(&missing_rows, only_ino.is_none(), &|hash| {
+            cache.contains(hash)
+        })
     })
     .await?;
     if let Some(error) = first_error {
@@ -1736,6 +1738,7 @@ async fn upload_dirty_chunks_pass(
 pub(crate) mod pending_upload_tests {
     use super::*;
     use constellation_fs_core::cache::{CacheVerify, ChunkState};
+    use constellation_fs_core::Ino;
     use constellation_meta::MetaStore;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjPath;
@@ -2592,28 +2595,34 @@ pub(crate) mod pending_upload_tests {
         assert!(c.meta.held_summary().inodes.contains_key(&file.ino));
     }
 
-    /// The other way out: the predecessor never comes back, and the
-    /// operator drops the held manifest (`repair drop-held`): it becomes a
-    /// refused replay (a conflict copy with the lost chunk as a hole).
-    #[test]
-    fn an_adopted_manifest_with_a_lost_chunk_can_be_dropped() {
-        use constellation_fs_core::Manifest;
-        let f = fixture();
+    /// A held manifest of a file whose chunk went with the predecessor.
+    fn held_with_a_lost_chunk() -> (Fixture, Ino, ChunkHash) {
+        held_with_a_lost_chunk_in(fixture())
+    }
+
+    /// The file's manifest: `chunks` of 4096 bytes, the last one 25 bytes long.
+    fn manifest_of(chunks: &[ChunkHash]) -> Vec<u8> {
+        let size = 4096 * (chunks.len() as u64 - 1) + 25;
+        let chunks: constellation_fs_core::manifest::SparseChunks =
+            (0u64..).zip(chunks.iter().copied()).collect();
+        constellation_fs_core::Manifest::from_sparse_chunks(4096, size, chunks, 8, ChunkHash::of)
+            .0
+            .encode()
+    }
+
+    fn held_with_a_lost_chunk_in(f: Fixture) -> (Fixture, Ino, ChunkHash) {
         f.meta.set_holder_epoch(2);
         let file = f
             .meta
             .create(constellation_fs_core::types::ROOT_INO, "lost", 0o644, 0, 0)
             .unwrap();
-        let lost_hash = ChunkHash::of(b"gone with the predecessor");
-        let chunks: constellation_fs_core::manifest::SparseChunks =
-            [(0u64, lost_hash)].into_iter().collect();
-        let manifest = Manifest::from_sparse_chunks(4096, 25, chunks, 8, ChunkHash::of).0;
+        let lost_hash = ChunkHash::of(GONE);
         f.meta
             .apply_adopted_records(
                 &[constellation_meta::LogRecord::WriteManifest {
                     ino: file.ino,
                     base_manifest: None,
-                    manifest: manifest.encode(),
+                    manifest: manifest_of(&[lost_hash]),
                     size: 25,
                     time_ns: 1,
                     mtime_ns: 1,
@@ -2640,7 +2649,275 @@ pub(crate) mod pending_upload_tests {
             .flat_map(|(_, b)| b)
             .all(|(_, rec)| !matches!(rec, constellation_meta::LogRecord::WriteManifest { .. })));
         assert!(f.meta.held_summary().inodes.contains_key(&file.ino));
-        let dropped = f.meta.drop_held(file.ino, 1).unwrap();
+        (f, file.ino, lost_hash)
+    }
+
+    const GONE: &[u8] = b"gone with the predecessor";
+
+    fn decide_drop(f: &Fixture, ino: Ino) {
+        let (no, none) = (|_| false, |_: &ChunkHash| Vec::new());
+        let sessions = constellation_meta::LiveSessions::default();
+        let decided = f
+            .meta
+            .drop_held_knowing(ino, 1, false, &no, &none, &sessions, true)
+            .unwrap();
+        assert!(decided.pending.is_some(), "{decided:?}");
+    }
+
+    fn apply_drop(f: &Fixture, ino: Ino) -> constellation_meta::DroppedHeld {
+        let (no, none) = (|_| false, |_: &ChunkHash| Vec::new());
+        let sessions = constellation_meta::LiveSessions::default();
+        let applied = f
+            .meta
+            .drop_held_apply(ino, 1, &no, &none, &sessions, true)
+            .unwrap();
+        assert_eq!(applied.dropped, 1, "{applied:?}");
+        assert!(f.meta.unrecoverable_chunks().unwrap().is_empty());
+        applied
+    }
+
+    /// The file is written again, with the same bytes, while the decided drop
+    /// waits for the log: the drop takes the old write back, and the new one is
+    /// uploaded. So it is after a restart of the node.
+    #[test]
+    fn a_drop_leaves_a_chunk_written_after_the_decision_alone() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("meta.db");
+            let (mut f, ino, lost) = held_with_a_lost_chunk_in(Fixture {
+                meta: Meta::open(&path).unwrap(),
+                ..fixture()
+            });
+            decide_drop(&f, ino);
+            f.cache.insert(&lost, GONE, ChunkState::Dirty).unwrap();
+            let manifest = manifest_of(&[lost]);
+            f.meta
+                .set_manifest_dirty(ino, Some(&manifest), &manifest, 25, None, None, &[lost])
+                .unwrap();
+            if restart {
+                drop(std::mem::replace(
+                    &mut f.meta,
+                    Meta::open_in_memory().unwrap(),
+                ));
+                f.meta = Meta::open(&path).unwrap();
+                f.reopen_cache_simulating_crash();
+                restore_pending_dirty(&f.cache, &f.meta).unwrap();
+            }
+            let applied = apply_drop(&f, ino);
+            assert_eq!(applied.pending_removed, 0, "restart {restart}");
+            assert_eq!(f.meta.pending_uploads().unwrap(), vec![(lost, ino)]);
+            f.cache.prune_to(0).unwrap();
+            rt().block_on(upload_dirty_chunks_report(
+                &f.cache,
+                &f.meta,
+                &f.store,
+                CompressionSetting::RAW,
+                &UploadRuntime::for_test(true),
+                None,
+                None,
+            ))
+            .unwrap();
+            assert!(rt().block_on(f.store.chunk_durable(&lost)).unwrap());
+            assert!(f.meta.pending_uploads().unwrap().is_empty());
+        }
+    }
+
+    /// The same bytes are written again after the loss was recorded and before
+    /// anybody decides a drop: nothing is lost any more, so nothing is dropped,
+    /// and both writes get their chunk.
+    #[test]
+    fn a_drop_leaves_a_chunk_written_again_before_the_decision_alone() {
+        let (f, ino, lost) = held_with_a_lost_chunk();
+        f.cache.insert(&lost, GONE, ChunkState::Dirty).unwrap();
+        f.meta
+            .set_manifest_dirty(
+                ino,
+                Some(&manifest_of(&[lost])),
+                &manifest_of(&[lost]),
+                25,
+                None,
+                None,
+                &[lost],
+            )
+            .unwrap();
+        let (no, none) = (|_| false, |_: &ChunkHash| Vec::new());
+        let sessions = constellation_meta::LiveSessions::default();
+        let refused = f
+            .meta
+            .drop_held_knowing(ino, 1, false, &no, &none, &sessions, true);
+        let refused = refused.expect_err("the chunk is here").to_string();
+        assert!(refused.contains("nothing is held"), "{refused}");
+        rt().block_on(upload_dirty_chunks_report(
+            &f.cache,
+            &f.meta,
+            &f.store,
+            CompressionSetting::RAW,
+            &UploadRuntime::for_test(true),
+            None,
+            None,
+        ))
+        .unwrap();
+        assert!(rt().block_on(f.store.chunk_durable(&lost)).unwrap());
+        assert!(f.meta.pending_uploads().unwrap().is_empty());
+    }
+
+    /// An upload pass finds the chunk missing, the same bytes are written again,
+    /// and then the pass records what it found: the new write is not lost.
+    #[test]
+    fn a_pass_that_looked_before_the_write_records_no_loss() {
+        let (f, ino, lost) = held_with_a_lost_chunk();
+        f.failing.hold(&lost);
+        std::thread::scope(|threads| {
+            let pass = threads.spawn(|| {
+                rt().block_on(upload_dirty_chunks_report(
+                    &f.cache,
+                    &f.meta,
+                    &f.store,
+                    CompressionSetting::RAW,
+                    &UploadRuntime::for_test(true),
+                    None,
+                    None,
+                ))
+                .unwrap()
+            });
+            let started = std::time::Instant::now();
+            while f.failing.parked() == 0 {
+                assert!(started.elapsed().as_secs() < 20, "the pass asks S3");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            f.cache.insert(&lost, GONE, ChunkState::Dirty).unwrap();
+            f.meta
+                .set_manifest_dirty(
+                    ino,
+                    Some(&manifest_of(&[lost])),
+                    &manifest_of(&[lost]),
+                    25,
+                    None,
+                    None,
+                    &[lost],
+                )
+                .unwrap();
+            f.failing.release(&lost);
+            pass.join().unwrap();
+        });
+        assert!(f.meta.unrecoverable_chunks().unwrap().is_empty());
+        let (no, none) = (|_| false, |_: &ChunkHash| Vec::new());
+        let sessions = constellation_meta::LiveSessions::default();
+        let refused = f
+            .meta
+            .drop_held_knowing(ino, 1, false, &no, &none, &sessions, true);
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(f.meta.pending_uploads().unwrap(), vec![(lost, ino)]);
+    }
+
+    /// Write the lost file again as `chunks` (the chunk list goes to the cache if
+    /// it is long), over the version whose drop is decided. Only `lost` may still
+    /// wait for its upload.
+    fn write_again(f: &Fixture, ino: Ino, lost: ChunkHash, chunks: &[ChunkHash]) {
+        let size = 4096 * (chunks.len() as u64 - 1) + 25;
+        let numbered = (0u64..).zip(chunks.iter().copied()).collect();
+        let (manifest, list) = constellation_fs_core::Manifest::from_sparse_chunks(
+            4096,
+            size,
+            numbered,
+            8,
+            ChunkHash::of,
+        );
+        let mut enrolled: Vec<_> = chunks.iter().copied().filter(|h| *h != lost).collect();
+        if let Some(list) = list {
+            let blob = ChunkHash::of(&list);
+            f.cache.insert(&blob, &list, ChunkState::Dirty).unwrap();
+            enrolled.push(blob);
+        }
+        let (before, manifest) = (manifest_of(&[lost]), manifest.encode());
+        f.meta
+            .set_manifest_dirty(ino, Some(&before), &manifest, size, None, None, &enrolled)
+            .unwrap();
+        for hash in enrolled {
+            f.meta.ack_upload(&hash, ino).unwrap();
+        }
+    }
+
+    /// A drop removes the upload row of the lost chunk only if no write since the
+    /// decision needs it. A forwarded write has no journal row here, only its
+    /// claim, and a write of another part of the file keeps the chunk without a new
+    /// claim. A long chunk list counts as naming the chunk only if it does, or
+    /// cannot be read. Another file with the same bytes has a row of its own.
+    #[test]
+    fn a_drop_leaves_the_row_that_a_later_write_needs() {
+        type Write = fn(&Fixture, Ino, ChunkHash) -> Vec<Ino>;
+        let forwarded: Write = |f, ino, lost| {
+            f.meta.add_pending_upload(&lost, ino).unwrap();
+            vec![ino]
+        };
+        let from_another_node: Write = |f, ino, lost| {
+            f.meta.enroll_remote_chunks(ino, &[lost], 7).unwrap();
+            vec![ino]
+        };
+        let another_part: Write = |f, ino, lost| {
+            write_again(f, ino, lost, &[lost, ChunkHash::of(b"another part")]);
+            vec![ino]
+        };
+        fn many() -> Vec<ChunkHash> {
+            (0..12u8).map(|n| ChunkHash::of(&[n])).collect()
+        }
+        let long_list: Write = |f, ino, lost| {
+            gate(f);
+            write_again(f, ino, lost, &[&[lost][..], &many()].concat());
+            vec![ino]
+        };
+        let long_list_without_it: Write = |f, ino, lost| {
+            gate(f);
+            write_again(f, ino, lost, &many());
+            Vec::new()
+        };
+        let unknown_list: Write = |f, ino, lost| {
+            write_again(f, ino, lost, &many());
+            vec![ino]
+        };
+        let another_file: Write = |f, _, lost| {
+            let root = constellation_fs_core::types::ROOT_INO;
+            let ino = f.meta.create(root, "same bytes", 0o644, 0, 0).unwrap().ino;
+            f.meta
+                .set_manifest_dirty(ino, None, &manifest_of(&[lost]), 25, None, None, &[lost])
+                .unwrap();
+            vec![ino]
+        };
+        for (what, write) in [
+            ("nothing", (|_, _, _| Vec::new()) as Write),
+            ("forwarded", forwarded),
+            ("from another node", from_another_node),
+            ("another part", another_part),
+            ("a long list", long_list),
+            ("a long list without it", long_list_without_it),
+            ("a list that is not here", unknown_list),
+            ("another file", another_file),
+        ] {
+            let (f, ino, lost) = held_with_a_lost_chunk();
+            decide_drop(&f, ino);
+            let needed_by = write(&f, ino, lost);
+            apply_drop(&f, ino);
+            let mut rows = f.meta.pending_uploads().unwrap();
+            rows.retain(|(hash, _)| *hash == lost);
+            let needed: Vec<_> = needed_by.into_iter().map(|ino| (lost, ino)).collect();
+            assert_eq!(rows, needed, "{what}");
+            let awaits = f.meta.remote_chunk(&lost, ino).unwrap().is_some();
+            assert_eq!(awaits, what == "from another node", "{what}");
+        }
+    }
+
+    fn gate(f: &Fixture) {
+        let (cache, store) = (f.cache.clone(), f.store.clone());
+        crate::ship_gate::install(&f.meta, cache, store, None, Box::new(|| {}));
+    }
+
+    /// The other way out: the predecessor never comes back, and the
+    /// operator drops the held manifest (`repair drop-held`): it becomes a
+    /// refused replay (a conflict copy with the lost chunk as a hole).
+    #[test]
+    fn an_adopted_manifest_with_a_lost_chunk_can_be_dropped() {
+        let (f, ino, _) = held_with_a_lost_chunk();
+        let dropped = f.meta.drop_held(ino, 1).unwrap();
         assert_eq!(dropped.dropped, 1, "{dropped:?}");
         assert!(f.meta.pending_uploads().unwrap().is_empty());
         let queue = f.meta.pending_replays().unwrap();

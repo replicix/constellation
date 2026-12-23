@@ -339,6 +339,19 @@ impl Meta {
         self.ship_gate.read().unwrap().clone()
     }
 
+    /// The chunks `manifest` names, or `None` if nobody can tell now: it cannot be
+    /// decoded, or its chunk list is not at hand.
+    pub(super) fn chunks_named(&self, manifest: &[u8]) -> Option<HashSet<ChunkHash>> {
+        let manifest = Manifest::decode(manifest).ok()?;
+        if let ChunkInfo::Inline(chunks) = &manifest.chunks {
+            return Some(chunks.values().copied().collect());
+        }
+        match named(&*self.ship_gate()?, &manifest) {
+            Named::Chunks(chunks) => Some(chunks),
+            Named::Unknown(_) => None,
+        }
+    }
+
     /// The transaction about to commit journals these rows: hold what they
     /// add. (One that is dropped instead leaves holds under seqs the next
     /// one uses; they go with its rows.)
