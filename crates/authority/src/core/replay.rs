@@ -111,7 +111,7 @@ fn refusal_is_satisfied(op: &MutateOp, code: Code) -> bool {
 /// manifest commit for the same inode queued after it: the commit carries
 /// the final size, so the truncate is folded into it. (Not a commit that is
 /// queued ahead of it too: another node's copy of it may stand behind.)
-fn folded_into_later_manifest(op: &StrandedOp, queue: &[StrandedOp]) -> bool {
+pub(super) fn folded_into_later_manifest(op: &StrandedOp, queue: &[StrandedOp]) -> bool {
     let MutateOp::Setattr {
         ino,
         mode: None,

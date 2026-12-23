@@ -107858,14 +107858,17 @@ mod route_fence_carriage {
     /// holder. The holder is deposed: an older change that it had answered goes into
     /// the queue, and the one on its way ends in doubt. The one at the gate leaves this
     /// node behind the queued one, or that one lands on top of it.
+    /// (With delegation behind a queued one of another file too: whoever saw the newer
+    /// change has to see that one.)
     #[test]
     fn an_op_that_leaves_the_gate_goes_behind_what_is_queued() {
-        for delegation in [false, true] {
+        const OTHER: constellation_fs_core::Ino = 5_000;
+        for (delegation, on) in [(false, ROOT_INO), (true, ROOT_INO), (true, OTHER)] {
             let mut h = requester();
             h.core.cfg.delegation = delegation;
             let [queued, sent, waits, last] = [7, 8, 9, 10].map(|seq| h.rid(seq));
             let write = |rid: Rid| MutateOp::SetXattr {
-                ino: ROOT_INO,
+                ino: if rid == queued { on } else { ROOT_INO },
                 name: "user.v".into(),
                 value: rid.seq.to_string().into_bytes(),
                 mode: 0,
@@ -107927,7 +107930,7 @@ mod route_fence_carriage {
                 out.extend(due.into_iter().flat_map(|id| h.step(Event::Timer { id })));
             }
             let expected = [sent, queued, waits, last].map(|rid| rid.seq);
-            assert_eq!(left, expected, "delegation {delegation}");
+            assert_eq!(left, expected, "delegation {delegation}, on {on}");
         }
     }
 }
@@ -117911,6 +117914,28 @@ mod root_own_sticky {
         (h, file, [first, later], commit)
     }
 
+    /// A truncation is folded into a commit that is queued after it, and not into another
+    /// node's copy of the commit ahead of it.
+    #[test]
+    fn a_copy_of_the_commit_ahead_is_no_later_commit() {
+        let (h, _, [first, _], _) = a_commit_queued_ahead_of_a_truncation();
+        let queue = h.meta.pending_replays().unwrap();
+        let [commit, truncation] = &queue[..] else {
+            panic!("{queue:?}");
+        };
+        let mut copy = commit.clone();
+        copy.queue_seq = truncation.queue_seq + 1;
+        copy.source = Some(3);
+        let folded = |behind: &constellation_meta::StrandedOp| {
+            let queue = [commit, truncation, behind].map(Clone::clone);
+            replay::folded_into_later_manifest(truncation, &queue)
+        };
+        assert_eq!(copy.rid, first);
+        assert!(!folded(&copy));
+        copy.rid = h.rid(7);
+        assert!(folded(&copy));
+    }
+
     /// How a queued commit comes to run before the drain looks at its entry.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum RunsBefore {
@@ -118104,8 +118129,11 @@ mod root_own_sticky {
         }
     }
 
+    /// What a name stands for: inode, size, manifest.
+    type Named = (Ino, u64, Option<Vec<u8>>);
+
     /// What the two names stand for.
-    fn both_names(meta: &constellation_meta::Meta) -> [Option<(Ino, u64, Option<Vec<u8>>)>; 2] {
+    fn both_names(meta: &constellation_meta::Meta) -> [Option<Named>; 2] {
         ["f", "g"].map(|name| {
             let ino = meta.child_ino(ROOT_INO, name).unwrap()?;
             let size = meta.getattr(ino).unwrap().unwrap().size;

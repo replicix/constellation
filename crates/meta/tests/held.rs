@@ -1146,6 +1146,28 @@ fn a_write_taken_back_while_it_is_queued_is_queued_once() {
     );
 }
 
+/// A queued write ran, and its entry is not forgotten yet. A drop takes its row back:
+/// the write is dropped (it names the lost chunk) or becomes the placeholder of the
+/// other node's op. No second entry is left that would run it.
+#[test]
+fn a_drop_finds_the_entry_of_a_queued_write_that_ran() {
+    use constellation_meta::RowCommit;
+    let (meta, broken) = node_one_with_a_seed();
+    let (dropped, others) = (rid_of(1, 1), rid_of(7, 1));
+    let of_lost = write_whole(broken, b"bytes that are gone");
+    for (rid, op) in [(dropped, &of_lost), (others, &truncate(broken, 3))] {
+        meta.queue_replay(rid, op, &Default::default()).unwrap();
+        exec_as(&meta, RowCommit::ARCHIVE, rid, op);
+    }
+    meta.drop_held(broken, 1234).unwrap();
+    let queue = meta.pending_replays().unwrap();
+    let of = |rid| -> Vec<_> { queue.iter().filter(|q| q.rid == rid).collect() };
+    assert_eq!(of(dropped).len(), 1, "{queue:?}");
+    assert!(of(dropped)[0].refused.is_some(), "{queue:?}");
+    assert_eq!(of(others).len(), 1, "{queue:?}");
+    assert!(of(others)[0].is_await_retry(), "{queue:?}");
+}
+
 /// The holder runs the first write, and this node gets the row from the holder's
 /// stream before the answer. A new holder's segment without it takes it back: it goes
 /// ahead of the write that was queued behind it.

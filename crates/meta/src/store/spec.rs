@@ -10253,3 +10253,54 @@ mod rid_of_every_kind_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod queued_once_tests {
+    use super::*;
+
+    /// A change that is queued again has the content of its last run, and keeps from
+    /// the entry what that run does not say: that its client was told, the streams it
+    /// was ordered after, that its answer waited for others, and what a truncation cut.
+    #[test]
+    fn an_entry_keeps_what_the_last_run_does_not_say() {
+        let meta = Meta::open_in_memory().unwrap();
+        let rid = Rid {
+            node: 1,
+            incarnation: 1,
+            seq: 1,
+        };
+        let op = |run: u8| MutateOp::SetXattr {
+            ino: 5,
+            name: "user.run".into(),
+            value: vec![run],
+            mode: 0,
+        };
+        let streams = |ends: &[(u64, u64)]| {
+            let mut streams = Streams::NONE;
+            for (gen, idx) in ends {
+                assert!(streams.raise(*gen, *idx));
+            }
+            streams
+        };
+        let queue = |tx: &mut SingleWriterWriteTx, key, run, deps, acked| {
+            let tag = LockTag::NONE;
+            enqueue_replay_as_tx(tx, &meta, key, rid, op(run), tag, None, 0, deps, &[], acked)
+                .unwrap()
+        };
+        let mut tx = meta.db.write_tx();
+        assert_eq!(queue(&mut tx, 3, 1, streams(&[(7, 4), (8, 1)]), true), 3);
+        let mut first = queued_at(&tx, &meta, 3).unwrap().unwrap();
+        first.class = RowCommit::ROOT_GROUP;
+        first.truncate_base = Some(b"uncut".to_vec());
+        put_queued_tx(&mut tx, &meta, 3, &first).unwrap();
+        assert_eq!(queue(&mut tx, 9, 2, streams(&[(7, 2), (9, 6)]), false), 3);
+        let entry = queued_at(&tx, &meta, 3).unwrap().unwrap();
+        assert_eq!(entry.op, op(2));
+        assert!(entry.acked);
+        assert_eq!(entry.deps, streams(&[(7, 4), (8, 1), (9, 6)]));
+        assert_eq!(entry.class, first.class);
+        assert_eq!(entry.truncate_base, first.truncate_base);
+        tx.commit().unwrap();
+        assert_eq!(meta.pending_replays().unwrap().len(), 1);
+    }
+}
