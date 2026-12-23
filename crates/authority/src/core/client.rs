@@ -5081,6 +5081,19 @@ impl Core {
 
     // ---- the lease path ----
 
+    /// The park of an own op ended before the op ran, and it goes on to
+    /// another path. Still `Recalling`, it would read as an executed op whose
+    /// acknowledgement waits: no settle would begin, its deadline would find no
+    /// park to give up, and its client would never hear
+    /// (`locks-blips-tight-delegated` seeds 1351 and 1667).
+    pub(crate) fn unparked_unrun(&mut self, rid: Rid) {
+        if let Some(c) = self.clients.get_mut(&rid) {
+            if c.phase == Phase::Recalling {
+                c.phase = Phase::Backoff;
+            }
+        }
+    }
+
     /// `mutate_op_rebasable`'s `Busy | NotHolder` arm: ask for the lease
     /// and, once held, execute here — unless the rid already completed.
     pub(crate) fn lease_path(

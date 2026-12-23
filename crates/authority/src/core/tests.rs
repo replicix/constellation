@@ -13622,6 +13622,210 @@ mod cto {
         );
     }
 
+    /// Fires every timer that is due, `ms` later.
+    fn later(h: &mut Harness, ms: u64) -> Vec<Action> {
+        h.advance(ms);
+        let (wait, honour) = (h.clk().wait, h.honour());
+        let past = |at: &TimerAt| match at {
+            TimerAt::Wait(at) => *at <= wait,
+            TimerAt::Honour(at) => *at <= honour,
+        };
+        let timers = h.core.timers.iter().filter(|(_, (_, at))| past(at));
+        let ids: Vec<TimerId> = timers.map(|(id, _)| *id).collect();
+        ids.into_iter()
+            .flat_map(|id| h.step(Event::Timer { id }))
+            .collect()
+    }
+
+    fn epoch(frozen: bool) -> Event {
+        Event::Control {
+            op: OpId((1 << 40) + u64::from(frozen)),
+            req: Control::Epoch {
+                epoch_id: None,
+                open: frozen,
+                active: frozen,
+                frozen,
+                flushing: false,
+                base: 0,
+                members: if frozen { vec![1, 2, 3] } else { Vec::new() },
+                carrier: None,
+                stale_below: 2,
+            },
+        }
+    }
+
+    /// Node 1's own op, which node 2 was asked to run and did not answer. Node
+    /// 1 took the lease, and the op waited for a read grant to end when an
+    /// epoch that takes no writes froze. The grant has ended.
+    fn sent_op_whose_park_ended_in_a_frozen_epoch() -> (Harness, Ino, Rid) {
+        use constellation_meta::MetaStore;
+        let mut h = Harness::new(1);
+        let create = h.create("f");
+        let MutateOp::Create { ino, .. } = create else {
+            unreachable!()
+        };
+        constellation_meta::execute_mutate(&h.meta, &create, None).unwrap();
+        let rows = MetaStore::take_journal(&h.meta, 100).unwrap();
+        MetaStore::ack_journal(&h.meta, rows.last().unwrap().0).unwrap();
+        let link = crate::event::PeerLink {
+            node: 2,
+            connected: true,
+            last_seen: None,
+            rtt_ms: Some(1),
+            since: Some(WaitMs(0)),
+        };
+        h.step(Event::Peers {
+            registry_complete: true,
+            links: vec![link],
+            lapses: 0,
+        });
+        h.core.lease.cached_holder = Some(2);
+        let rid = h.rid(1);
+        let out = h.step(Event::Submit {
+            rid,
+            op: setattr(ino),
+            policy: Policy::Client,
+            tag: Default::default(),
+        });
+        let forward = sends(&out).into_iter().find_map(|(_, msg)| match msg {
+            PeerMsg::MutateRequest { req, .. } => Some(*req),
+            _ => None,
+        });
+        h.hold(1, None);
+        grant_of(&ask(&mut h, 2, 7, ino));
+        h.step(Event::PeerFailed {
+            req: forward.expect("forwarded"),
+            to: 2,
+            outage: false,
+        });
+        for _ in 0..40 {
+            later(&mut h, 50);
+        }
+        assert!(h.core.has_exec_parks(), "it waits for the grant");
+        h.step(epoch(true));
+        for _ in 0..40 {
+            if !h.core.has_exec_parks() {
+                break;
+            }
+            assert!(replies(&later(&mut h, 200)).is_empty());
+        }
+        assert!(!h.core.has_exec_parks(), "the grant has ended");
+        (h, ino, rid)
+    }
+
+    /// Such an op is settled as one in doubt: asked on, never run here, and
+    /// `EIO` only if nobody can say what became of it: node 2 can, and so can
+    /// this node once it has the lease again and its refusal is in the log. (Fails before: it stayed
+    /// `Recalling` with neither a park nor a timer, and its client never heard.)
+    #[test]
+    fn a_sent_op_whose_park_ends_in_a_frozen_epoch_is_settled() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Then {
+            Nothing,
+            Node2Answers,
+            LeaseBack,
+        }
+        for then in [Then::Nothing, Then::Node2Answers, Then::LeaseBack] {
+            let (mut h, ino, rid) = sent_op_whose_park_ended_in_a_frozen_epoch();
+            let before = mode_of(&h, ino);
+            let client = h.core.clients.get(&rid).expect("nobody could answer it");
+            assert!(client.settle, "{then:?}: {:?}", client.phase);
+            if then == Then::LeaseBack {
+                h.step(epoch(false));
+                h.core.lease.lost = false;
+                h.hold(2, None);
+                assert!(h.core.root_usable(h.clk()));
+            }
+            let mut told = Vec::new();
+            for _ in 0..2_000 {
+                let mut out = later(&mut h, 100);
+                if then == Then::LeaseBack {
+                    h.hold(2, None);
+                    out.extend(h.archive_lands());
+                }
+                let asks = sends(&out).into_iter().filter_map(|(to, msg)| match msg {
+                    PeerMsg::MutateRequest { req, settle, .. } => {
+                        assert!(*settle, "{then:?}: it is asked about, not sent to run");
+                        (to == 2).then_some(*req)
+                    }
+                    _ => None,
+                });
+                let asked = asks.max().filter(|_| then == Then::Node2Answers);
+                if let Some(req) = asked {
+                    out.extend(h.step(Event::Peer {
+                        from: 2,
+                        msg: PeerMsg::MutateReply {
+                            req,
+                            outcome: MutateOutcome::Errno(Code::Perm),
+                            base: None,
+                            position: constellation_meta::Position::ZERO,
+                            gen: 0,
+                            own_chunks: constellation_meta::OwnChunks::None,
+                            own_rows: None,
+                            committed: true,
+                            non_stealable: false,
+                            stamp: None,
+                        },
+                    }));
+                }
+                told.extend(replies(&out).into_iter().map(|(_, r)| format!("{r:?}")));
+            }
+            assert_eq!(mode_of(&h, ino), before, "{then:?}: it ran");
+            let expected = match then {
+                Then::Node2Answers => "Outcome(Errno(Perm))",
+                Then::LeaseBack => "Outcome(Abandoned)",
+                Then::Nothing => "InDoubt",
+            };
+            assert_eq!(told, [expected], "{then:?}");
+            assert!(!h.core.clients.contains_key(&rid), "{then:?}");
+        }
+    }
+
+    /// An op that ends in doubt as its park does is held while its outcome
+    /// can't be read, and told once it can. (Fails before: its deadline took it
+    /// for an executed one, every time.)
+    #[test]
+    fn an_unrun_op_with_an_unreadable_outcome_is_told_later() {
+        let fail_reads = |count| {
+            constellation_meta::fail_reads_on_this_thread_for_tests("completed_outcome", 0, count);
+        };
+        let mut h = Harness::new(1);
+        let create = h.create("f");
+        let MutateOp::Create { ino, .. } = create else {
+            unreachable!()
+        };
+        constellation_meta::execute_mutate(&h.meta, &create, None).unwrap();
+        h.hold(1, None);
+        grant_of(&ask(&mut h, 2, 7, ino));
+        let before = mode_of(&h, ino);
+        let rid = h.rid(1);
+        h.step(Event::Submit {
+            rid,
+            op: setattr(ino),
+            policy: Policy::BestEffort,
+            tag: Default::default(),
+        });
+        assert!(h.core.has_exec_parks(), "it waits for the grant");
+        h.step(epoch(true));
+        for _ in 0..40 {
+            if !h.core.has_exec_parks() {
+                break;
+            }
+            fail_reads(u32::MAX);
+            assert!(replies(&later(&mut h, 200)).is_empty());
+        }
+        fail_reads(0);
+        assert!(!h.core.has_exec_parks(), "the grant has ended");
+        assert!(h.core.stats.unreadable_held > 0, "it could not be read");
+        let mut told = Vec::new();
+        for _ in 0..2_000 {
+            let out = later(&mut h, 100);
+            told.extend(replies(&out).into_iter().map(|(_, r)| format!("{r:?}")));
+        }
+        assert_eq!(told, ["InDoubt"]);
+        assert_eq!(mode_of(&h, ino), before, "it ran");
+    }
+
     /// The sequencer's own writes (the core's local execution) recall too.
     #[test]
     fn a_local_write_recalls_before_its_reply() {

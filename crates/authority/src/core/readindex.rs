@@ -3562,6 +3562,7 @@ impl Core {
                         );
                         self.finish(now, rid, outcome, replica, out);
                     } else {
+                        self.unparked_unrun(rid);
                         self.lease_path(now, rid, replica, out);
                     }
                 }
