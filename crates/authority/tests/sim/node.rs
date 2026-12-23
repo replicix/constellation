@@ -5757,10 +5757,15 @@ impl Driver {
         // (the claim oracle's "without a permit").
         let permit = self.core.lease().takeover_permit;
         let oracles = self.oracles.clone();
+        // As the daemon's driver: nothing that moves the lease on once this
+        // node has acked an epoch.
+        let open = || self.shared.epoch.lock().unwrap().open;
+        let withheld = self.core.withholds(op, open);
         tokio::spawn(async move {
             let leases = LeaseStore::new(store.clone(), "p0", LeaseMode::Cas);
             let log = LogStore::new(store.clone());
             let result = match req {
+                _ if withheld => S3Result::LeasePut(Err(CasFailure::NotSent)),
                 S3Op::LeaseGet => {
                     S3Result::LeaseGet(leases.get().await.map_err(|e| S3Failure(e.to_string())))
                 }

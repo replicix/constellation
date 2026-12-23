@@ -540,14 +540,7 @@ impl Core {
         let mut renewed = self.lease.renewed_lease(now, &self.cfg, &cur);
         self.clear_covered_tail(&mut renewed);
         self.stats.release_unresolved_renewals += 1;
-        let op = self.issue_s3(
-            S3Op::LeaseSwap {
-                lease: renewed.clone(),
-                tag,
-            },
-            S3For::Job,
-            out,
-        );
+        let op = self.issue_moving_cas(&renewed, Some((&cur, tag)), out);
         self.set_phase_release_renew(renewed, op);
     }
 
@@ -581,6 +574,10 @@ impl Core {
                 // landed, or another write): read it again.
                 let op = self.issue_s3(S3Op::LeaseGet, S3For::Job, out);
                 self.set_release_reread_phase(Some(op));
+            }
+            Err(CasFailure::NotSent) => {
+                // This node is in an epoch: the fence stays until it is over.
+                self.set_release_reread_phase(None);
             }
             Err(CasFailure::Failed(e)) => {
                 // No answer: the renewal may land too, and the fence stays.

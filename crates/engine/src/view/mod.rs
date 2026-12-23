@@ -144,6 +144,8 @@ mod confine_tests;
 #[cfg(test)]
 mod durable_ack_tests;
 #[cfg(test)]
+mod epoch_renewal_tests;
+#[cfg(test)]
 mod failed_flush_tests;
 #[cfg(test)]
 mod flush_stamp_tests;

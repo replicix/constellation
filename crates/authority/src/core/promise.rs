@@ -308,7 +308,7 @@ pub(crate) struct PromiseState {
     /// The S3 lease object (and its tag) this node held at that close,
     /// while it is in `closed_tenure`: what it claims for a continuation
     /// epoch until the re-claim lands (`epoch_claim_view`), and holds
-    /// again if one carries it (`on_epoch_state`).
+    /// again if one carries it (`on_activation`).
     pub closed_lease: Option<(Lease, LeaseTag)>,
 }
 
@@ -649,7 +649,14 @@ impl Core {
         // (`EROFS`) until the heal even when the release failed.
         let mut in_doubt = false;
         let held = if self.lease.usable(now, &self.cfg) && !self.lease.epoch_held() {
-            self.lease.held.as_ref().map(|(l, _)| l.clone())
+            // As the object may be: a renewal that is out, or that got no
+            // answer, may land after the activation. With the end held now,
+            // the members took the lease for moved when it did and left the
+            // epoch, and could take the lease over beside the hold.
+            self.lease.held.as_ref().map(|(l, _)| Lease {
+                expires_unix_ms: self.lease.reach(l.epoch).unwrap_or(l.expires_unix_ms),
+                ..l.clone()
+            })
         } else {
             // Between an epoch's close and its re-claim the lease stands
             // in S3, this node's, though let go locally: it claims it as
@@ -694,7 +701,8 @@ impl Core {
     /// in flight: the usual case): if it landed, the object is
     /// `(me, e, X')` replacing the closed `(me, e, X)`, of this tenure too
     /// (`epoch_tenure_cas_in_doubt`). The claim is then the latest object
-    /// of the tenure, at the lease epoch the close let go: the other
+    /// of the tenure ([`LeaseState::reach`](super::lease::LeaseState::reach)
+    /// of it included), at the lease epoch the close let go: the other
     /// members of an epoch carrying it stay in it while S3 shows that
     /// object or an earlier one of the same holder and lease epoch (the
     /// CAS did not land), and close only once the object has moved past
@@ -758,7 +766,20 @@ impl Core {
                 }
             }
         }
+        // A CAS sent before the close, or since, whether or not it landed.
+        let reach = self.lease.reach(l.epoch);
+        latest.expires_unix_ms = latest.expires_unix_ms.max(reach.unwrap_or(i64::MIN));
         Some((latest, tag.clone()))
+    }
+
+    /// The lease object `(holder, epoch, end)` is of the closed tenure. A
+    /// claim of another node raises the lease epoch, so every object of this
+    /// node's at one of the tenure's epochs is; a peer's no later than the one
+    /// carried (past it, the peer took its lease back).
+    fn of_closed_tenure(&self, (holder, epoch, end): (NodeId, Epoch, i64)) -> bool {
+        let me = self.cfg.node_id;
+        let mut tenure = self.pr.closed_tenure.iter();
+        tenure.any(|t| (t.0, t.1) == (holder, epoch) && (holder == me || end <= t.2))
     }
 
     /// The object in S3 may become one the closed lease's claim does not
@@ -884,7 +905,7 @@ impl Core {
     /// This node holds again — by an acquisition whose CAS replaced
     /// `from` (`hold` false), or a hold of the carried lease `from` —
     /// after an epoch close kept its lock grants: they stand if `from`
-    /// is one of the objects the close let go (the tenure continues), and
+    /// is of the tenure the close let go (`of_closed_tenure`), and
     /// are dropped otherwise. A hold keeps the list: the S3 object is
     /// still that one, for the re-claim after the hold's own close.
     ///
@@ -902,7 +923,7 @@ impl Core {
         if self.pr.closed_tenure.is_empty() {
             return false;
         }
-        if from.is_some_and(|f| self.pr.closed_tenure.contains(&f)) {
+        if from.is_some_and(|f| self.of_closed_tenure(f)) {
             tracing::debug!(
                 node = self.cfg.node_id,
                 grants = replica.locks().grants_len(),
@@ -954,7 +975,7 @@ impl Core {
         if !prev.released
             && !sent.released
             && sent.holder == self.cfg.node_id
-            && self.pr.closed_tenure.contains(&p)
+            && self.of_closed_tenure(p)
             && !self.pr.closed_tenure.contains(&s)
         {
             tracing::debug!(
@@ -970,8 +991,9 @@ impl Core {
     }
 
     /// The lease object [`Self::epoch_closed_claim`] claims, when the
-    /// activation's carrier is exactly it. Whether or not it is still
-    /// usable now, as `carries_mine` holds a held lease again: the claim
+    /// activation carries it. (Its end may not be the carried one: a CAS the
+    /// driver did not send counts until its answer is here.) Whether or not it
+    /// is still usable now, as `carries_mine` holds a held lease again: the claim
     /// was usable when acked, and nobody can take the object over while
     /// the epoch is open (its members promise nothing). Checked against
     /// the clock, an activation that reached a paused carrier past the
@@ -979,9 +1001,8 @@ impl Core {
     /// closed (chunk epoch-liveness-gap, `flex-tight` seed 1913).
     pub(crate) fn epoch_closed_carried(&self) -> Option<(Lease, LeaseTag)> {
         let c = self.pr.carried?;
-        self.epoch_closed_latest().filter(|(l, _)| {
-            (c.node, c.epoch, c.expires_unix_ms) == (l.holder, l.epoch, l.expires_unix_ms)
-        })
+        self.epoch_closed_latest()
+            .filter(|(l, _)| (c.node, c.epoch) == (l.holder, l.epoch))
     }
 
     /// This node closed an epoch holding a lease that still stands (as
@@ -1540,10 +1561,11 @@ impl Core {
         fact: GateFact,
         replica: &dyn Replica,
     ) -> Result<(), constellation_meta::MetaError> {
-        let written = replica.persist_takeover_gate_claimed(fact);
-        self.gate_fact_noted(Some(fact), written)?;
+        // (After a failed write too: the sync may have failed behind the
+        // commit, and a release then writes its record again.)
         self.pr.release_record = None;
-        Ok(())
+        let written = replica.persist_takeover_gate_claimed(fact);
+        self.gate_fact_noted(Some(fact), written)
     }
 
     /// Brehold: the gate completed: the fact goes. A failed clear leaves it
@@ -1732,17 +1754,43 @@ impl Core {
         }
     }
 
-    /// The activation named this node's lease, exactly as held, as the
-    /// one the epoch carries.
+    /// The activation named this node's lease, as held or as a renewal sent
+    /// before the ack makes it, as the one the epoch carries, and no CAS sent
+    /// can take the object past it. (Past it, the members leave the epoch: no
+    /// hold may stand then.)
     pub(crate) fn carries_mine(&self) -> bool {
-        match (&self.lease.held, self.pr.carried) {
-            (Some((l, _)), Some(c)) => {
-                c.node == self.cfg.node_id
-                    && c.node == l.holder
-                    && c.epoch == l.epoch
-                    && c.expires_unix_ms == l.expires_unix_ms
-            }
-            _ => false,
+        self.carries_held() && !self.may_pass_carried()
+    }
+
+    /// The epoch carries the lease held.
+    pub(crate) fn carries_held(&self) -> bool {
+        let held = self.lease.held.as_ref();
+        self.pr
+            .carried
+            .is_some_and(|c| c.node == self.cfg.node_id && held.is_some_and(|(l, _)| c.covers(l)))
+    }
+
+    /// A CAS of this node's may take the lease past the carried one. In an
+    /// epoch that is one the driver did not send, before its answer.
+    pub(crate) fn may_pass_carried(&self) -> bool {
+        let carried = self.pr.carried;
+        carried.is_some_and(|c| self.lease.reach(c.epoch) > Some(c.expires_unix_ms))
+    }
+
+    /// A CAS was not sent, and the epoch may have been activated before the
+    /// answer: the hold not taken then for that CAS (`may_pass_carried`,
+    /// `epoch_closed_claim_in_doubt`) is taken now. Left out, nobody held the
+    /// epoch, and the writes stopped at the lease's end until S3 was back.
+    pub(crate) fn epoch_hold_after_not_sent(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if self.epoch.active && !self.lease.epoch_held() {
+            let members = self.pr.epoch_members.clone();
+            // (A stale claim was dealt with at the activation.)
+            self.on_activation(now, &members, 0, replica, out);
         }
     }
 
@@ -1764,14 +1812,9 @@ impl Core {
             // transferee's rows; the claim is checked like any other taker's
             // instead (a transferee that holds the hold still is reached by
             // the members' promises).
-            let key = Carrier {
-                node: prev.holder,
-                epoch: prev.epoch,
-                expires_unix_ms: prev.expires_unix_ms,
-            };
             let handed_over = matches!(
                 self.hold_record(),
-                Some(HoldRecord::Given { key: k, .. }) if *k == key
+                Some(HoldRecord::Given { key, .. }) if key.covers(prev)
             );
             if self.bk.sealed >= prev.epoch && handed_over {
                 self.stats.sealed_own_handed_over_checked += 1;
@@ -1808,14 +1851,7 @@ impl Core {
     /// tenure over like any other taker (`epoch_reclaim_due` has the same
     /// rule).
     pub(crate) fn owner_reclaims(&self, prev: &Lease) -> bool {
-        let key = Carrier {
-            node: prev.holder,
-            epoch: prev.epoch,
-            expires_unix_ms: prev.expires_unix_ms,
-        };
-        self.hold_ended_is(key, Reclaim::Owed)
-            && prev.holder == self.cfg.node_id
-            && self.pr.carried == Some(key)
+        prev.holder == self.cfg.node_id && self.owner_closed(prev)
     }
 
     /// ADR-51: this node held the hold of the epoch that carried the lease
@@ -1827,12 +1863,9 @@ impl Core {
     /// (`locks-blips` seed 545: every member waited for the lease to move
     /// and the transferee that closed waited for the members, 650 s).
     pub(crate) fn owner_closed(&self, prev: &Lease) -> bool {
-        let key = Carrier {
-            node: prev.holder,
-            epoch: prev.epoch,
-            expires_unix_ms: prev.expires_unix_ms,
-        };
-        self.hold_ended_is(key, Reclaim::Owed) && self.pr.carried == Some(key)
+        self.pr
+            .carried
+            .is_some_and(|c| c.covers(prev) && self.hold_ended_is(c, Reclaim::Owed))
     }
 
     /// Begin the check for `prev` (the job is in `Phase::PromiseCheck`).

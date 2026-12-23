@@ -5607,6 +5607,10 @@ impl Core {
             return;
         };
         self.lease.reading_sent = self.ack.s3_sent.get(&op).copied();
+        let not_sent = matches!(&result, S3Result::LeasePut(Err(CasFailure::NotSent)));
+        if not_sent {
+            self.lease.cas_not_sent(op);
+        }
         self.note_s3_liveness(now, op, &result);
         self.note_epoch_probe(&result);
         // Plan 43 C7b: every lease read, whatever asked for it, is observed
@@ -5683,6 +5687,9 @@ impl Core {
             S3For::RenewProbe => self.on_renew_probe(now, result, replica, out),
             S3For::RenewReread => self.on_renew_lane(now, op, result, replica, out),
             S3For::LeaseProbe { from, req } => self.on_lease_probe_read(from, req, result, out),
+        }
+        if not_sent {
+            self.epoch_hold_after_not_sent(now, replica, out);
         }
         self.lease.reading_sent = None;
         self.lease.reading_claimable = false;
@@ -6180,162 +6187,7 @@ impl Core {
             self.epoch_ask = EpochAsk::default();
         }
         if state.active && !before.active {
-            let mut adopt_via = Adopt::Fresh;
-            // A retry of an earlier activation's adoption is moot, except a
-            // closed-carried re-hold: its write failed, the lease was
-            // adopted before it (`epoch_closed_latest` finds nothing now),
-            // and as a fresh adoption the `Ended` record would refuse it,
-            // leaving the lease held with no hold until the epoch ends. The
-            // same re-hold is tried again, at the same number, where the
-            // chain below adopts a lease that is the carried one
-            // (`carries_mine`); the record still decides
-            // (`adoption_number`).
-            if self.pr.adopt_retry.take() == Some(Adopt::ClosedCarried) {
-                adopt_via = Adopt::ClosedCarried;
-            }
-            // A record a failed write left to be rolled back is made known
-            // first: a rollback that can land now costs no owed move.
-            self.hold_rec_load(replica);
-            let mut closed_carried = self.epoch_closed_carried();
-            // b677 (review M3): not the re-hold of a lease at or below this
-            // node's own seal: a deposition that kept the tenure's committed
-            // rows as a member copy sealed it, and `deposed()` keeps the
-            // closed claim. No hold; the epoch's move is owed.
-            let mut sealed_carried = false;
-            if closed_carried
-                .as_ref()
-                .is_some_and(|(l, _)| l.epoch <= self.bk.sealed)
-            {
-                self.stats.epoch_hold_sealed_refused += 1;
-                tracing::warn!(
-                    node = self.cfg.node_id,
-                    sealed = self.bk.sealed,
-                    "the continuation epoch carries a lease at or below this node's own seal: not held again"
-                );
-                closed_carried = None;
-                sealed_carried = true;
-            }
-            // FX-5: the record decides before the lease is touched. A
-            // record that forbids the re-hold (a `Given` of the carried
-            // lease: a peer may hold a later number; an unknown one)
-            // leaves neither the hold nor the lease: the branch below
-            // falls through as for no closed claim.
-            let mut record_unknown = false;
-            if closed_carried.is_some() {
-                let allowed = self
-                    .my_carried_key()
-                    .and_then(|key| self.adoption_number(key, Adopt::ClosedCarried))
-                    .is_some();
-                if !allowed {
-                    record_unknown = self.pr.hold_rec.is_unknown();
-                    closed_carried = None;
-                }
-            }
-            let alone = members.iter().all(|m| *m == self.cfg.node_id);
-            if closed_carried.is_some() && !alone && self.epoch_closed_claim_in_doubt() {
-                // The activation carries the lease this node's close let
-                // go, but a CAS of its own replacing it is out (or wrote
-                // another lease epoch): it may land and move the object
-                // past the carried one, and the other members close once
-                // it has (`EpochClaimView::claim`; chunk
-                // epoch-liveness-gap, `locks-blips-tight-faults` seed
-                // 409: the CAS landed after the hold was taken, the
-                // members closed and took the lease over at its expiry,
-                // and the hold owner, crashed meanwhile, re-adopted its
-                // persisted hold). No hold: this node owes the epoch's
-                // close and the lease's re-claim instead (`owes_move`),
-                // as for a lease it was releasing at the activation.
-                self.owe_epoch_move(replica);
-            } else if record_unknown || sealed_carried {
-                // The record cannot be read: fail closed. No hold and no
-                // lease; this node owes the epoch's close and the lease's
-                // re-claim, as in the doubt above.
-                self.owe_epoch_move(replica);
-            } else if let Some((lease, tag)) = closed_carried {
-                // The activation carries the lease this node's last
-                // epoch close let go, claimed while its re-claim was
-                // pending (`epoch_closed_claim`): it stood in S3 all
-                // along, this node's, and nobody else held it since (it
-                // is the claim at the highest epoch, and taking it needs
-                // a CAS on that very object, or this epoch's members'
-                // promises). Held again as before the close, the epoch
-                // carries it below as it carries any holder's, and the
-                // hold continues the tenure and its lock grants
-                // (`epoch_tenure_resumed`). Claiming nothing, the epoch
-                // carried no lease and refused every write (`EROFS`).
-                tracing::info!(
-                    node = self.cfg.node_id,
-                    epoch = lease.epoch,
-                    "the continuation epoch carries the lease its predecessor's close let go: \
-                     holding it again"
-                );
-                // The one edge from an `Ended` record back to `Held`
-                // (`Adopt::ClosedCarried`): kept at its number.
-                adopt_via = Adopt::ClosedCarried;
-                // The tenure continues under the lease it held: whoever
-                // wrote its mark is not known here, so it is its own.
-                self.ack.mark_own = lease.granted_delegations;
-                self.ack.mark_inherited = false;
-                // Brehold: not an open lease unless its takeover gate had
-                // completed: a gate pending at the close (the durable fact
-                // names this lease's epoch) comes back as a fence, and the
-                // re-claim after this epoch's close redoes the gate's work.
-                let gate = self.owed_gate_fence(lease.epoch, replica);
-                self.lease.adopt(now, lease, tag, gate);
-                self.sync_cfg_spans(replica);
-            }
-            self.skip_ship = true;
-            // Plan 30 §M10's claim resolution: a member whose lease claim
-            // is below an epoch another member knows of was taken over
-            // and has not heard yet — deposed, not carried.
-            if !self.lease.epoch_held() && self.epoch_claim_stale(stale_below) {
-                self.stats.epoch_stale_claims += 1;
-                let mine = self.lease.epoch().unwrap_or(0);
-                self.deposed(now, 0, stale_below, mine, replica, out);
-            } else if !self.lease.lost && self.epoch_carries_let_go() {
-                // Flex-crash seed 16364: the activation carries the lease
-                // this node is RELEASING (it acked while holding it, then
-                // its idle release began before the activation arrived:
-                // a paused node, its events late), or has released or
-                // given up in doubt since. The release CAS may land (or
-                // has), and a released lease is anyone's without
-                // promises, so no hold may stand on it. Adopting it
-                // anyway, the release's in-doubt give-up wiped the hold,
-                // nobody held the epoch, and its members waited for the
-                // carried lease to move for good. This node owes that
-                // move instead (`owes_move`): it closes its epoch once S3
-                // is back, and re-claims the lease if the release did not
-                // land (`epoch_carrier_checked`, `epoch_reclaim_due`); or
-                // it holds the epoch after all if the release ends with
-                // the lease kept (`epoch_hold_after_kept_release`).
-                //
-                // Not the lease an epoch's close let go, its re-claim
-                // pending (the block above): that lease was never
-                // released (no release CAS), stands in S3 as this node's,
-                // and is held again here as before the close.
-                self.owe_epoch_move(replica);
-            } else if !self.lease.lost && self.carries_mine() && self.epoch_may_carry(members) {
-                // The activation carries exactly this node's lease (the
-                // claim it acked: same epoch and expiry, `carries_mine`).
-                // Adopted whether or not the lease is still inside its
-                // usable window *now*: the claim was usable when acked,
-                // and the activation can arrive after the expiry margin
-                // (`epoch-member-lost`: 40 ms late, the hold was never
-                // adopted, the epoch carried a lease nobody held, and
-                // every write in it failed). Safe for the reason the
-                // restart path below gives: nobody else can hold the
-                // carried lease — the members promise nothing while the
-                // epoch is open, so no taker gets past the promise check.
-                let epoch = self.lease.epoch().unwrap_or(1);
-                self.adopt_epoch_hold(now, epoch, adopt_via, replica);
-            } else if self
-                .epoch_closed_claim(now)
-                .is_some_and(|(l, _)| l.epoch < stale_below)
-            {
-                // A member knows a later epoch: the lease the close let go
-                // was taken over meanwhile, and its tenure is over.
-                self.epoch_tenure_resumed(None, false, replica);
-            }
+            self.on_activation(now, members, stale_below, replica, out);
         } else if state.active {
             let via = self.pr.adopt_retry.unwrap_or(Adopt::Fresh);
             self.adopt_reaffirm(now, replica, via);
@@ -6373,6 +6225,182 @@ impl Core {
             // the lease hears it now rather than at its 2 × TTL deadline.
             // Idempotent: a repeated report finds nothing waiting.
             self.refuse_waiting_for_lease(now, Code::ReadOnly, replica, out);
+        }
+    }
+
+    /// The epoch is active: who holds it, this node with its lease or not.
+    /// (Again once a CAS was not sent, `epoch_hold_after_not_sent`.)
+    fn on_activation(
+        &mut self,
+        now: Now,
+        members: &[NodeId],
+        stale_below: Epoch,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let mut adopt_via = Adopt::Fresh;
+        // A retry of an earlier activation's adoption is moot, except a
+        // closed-carried re-hold: its write failed, the lease was
+        // adopted before it (`epoch_closed_latest` finds nothing now),
+        // and as a fresh adoption the `Ended` record would refuse it,
+        // leaving the lease held with no hold until the epoch ends. The
+        // same re-hold is tried again, at the same number, where the
+        // chain below adopts a lease that is the carried one
+        // (`carries_mine`); the record still decides
+        // (`adoption_number`).
+        if self.pr.adopt_retry.take() == Some(Adopt::ClosedCarried) {
+            adopt_via = Adopt::ClosedCarried;
+        }
+        // A record a failed write left to be rolled back is made known
+        // first: a rollback that can land now costs no owed move.
+        self.hold_rec_load(replica);
+        let mut closed_carried = self.epoch_closed_carried();
+        // b677 (review M3): not the re-hold of a lease at or below this
+        // node's own seal: a deposition that kept the tenure's committed
+        // rows as a member copy sealed it, and `deposed()` keeps the
+        // closed claim. No hold; the epoch's move is owed.
+        let mut sealed_carried = false;
+        if closed_carried
+            .as_ref()
+            .is_some_and(|(l, _)| l.epoch <= self.bk.sealed)
+        {
+            self.stats.epoch_hold_sealed_refused += 1;
+            tracing::warn!(
+                node = self.cfg.node_id,
+                sealed = self.bk.sealed,
+                "the continuation epoch carries a lease at or below this node's own seal: not held again"
+            );
+            closed_carried = None;
+            sealed_carried = true;
+        }
+        // FX-5: the record decides before the lease is touched. A
+        // record that forbids the re-hold (a `Given` of the carried
+        // lease: a peer may hold a later number; an unknown one)
+        // leaves neither the hold nor the lease: the branch below
+        // falls through as for no closed claim.
+        let mut record_unknown = false;
+        if closed_carried.is_some() {
+            let allowed = self
+                .my_carried_key()
+                .and_then(|key| self.adoption_number(key, Adopt::ClosedCarried))
+                .is_some();
+            if !allowed {
+                record_unknown = self.pr.hold_rec.is_unknown();
+                closed_carried = None;
+            }
+        }
+        let alone = members.iter().all(|m| *m == self.cfg.node_id);
+        let in_doubt = self.may_pass_carried() || (!alone && self.epoch_closed_claim_in_doubt());
+        if closed_carried.is_some() && in_doubt {
+            // The activation carries the lease this node's close let
+            // go, but a CAS of its own replacing it is out (or wrote
+            // another lease epoch): it may land and move the object
+            // past the carried one, and the other members close once
+            // it has (`EpochClaimView::claim`; chunk
+            // epoch-liveness-gap, `locks-blips-tight-faults` seed
+            // 409: the CAS landed after the hold was taken, the
+            // members closed and took the lease over at its expiry,
+            // and the hold owner, crashed meanwhile, re-adopted its
+            // persisted hold). No hold: this node owes the epoch's
+            // close and the lease's re-claim instead (`owes_move`),
+            // as for a lease it was releasing at the activation.
+            self.owe_epoch_move(replica);
+        } else if record_unknown || sealed_carried {
+            // The record cannot be read: fail closed. No hold and no
+            // lease; this node owes the epoch's close and the lease's
+            // re-claim, as in the doubt above.
+            self.owe_epoch_move(replica);
+        } else if let Some((lease, tag)) = closed_carried {
+            // The activation carries the lease this node's last
+            // epoch close let go, claimed while its re-claim was
+            // pending (`epoch_closed_claim`): it stood in S3 all
+            // along, this node's, and nobody else held it since (it
+            // is the claim at the highest epoch, and taking it needs
+            // a CAS on that very object, or this epoch's members'
+            // promises). Held again as before the close, the epoch
+            // carries it below as it carries any holder's, and the
+            // hold continues the tenure and its lock grants
+            // (`epoch_tenure_resumed`). Claiming nothing, the epoch
+            // carried no lease and refused every write (`EROFS`).
+            tracing::info!(
+                node = self.cfg.node_id,
+                epoch = lease.epoch,
+                "the continuation epoch carries the lease its predecessor's close let go: \
+                 holding it again"
+            );
+            // The one edge from an `Ended` record back to `Held`
+            // (`Adopt::ClosedCarried`): kept at its number.
+            adopt_via = Adopt::ClosedCarried;
+            // The tenure continues under the lease it held: whoever
+            // wrote its mark is not known here, so it is its own.
+            self.ack.mark_own = lease.granted_delegations;
+            self.ack.mark_inherited = false;
+            // Brehold: not an open lease unless its takeover gate had
+            // completed: a gate pending at the close (the durable fact
+            // names this lease's epoch) comes back as a fence, and the
+            // re-claim after this epoch's close redoes the gate's work.
+            let gate = self.owed_gate_fence(lease.epoch, replica);
+            self.lease.adopt(now, lease, tag, gate);
+            self.sync_cfg_spans(replica);
+        }
+        self.skip_ship = true;
+        // Plan 30 §M10's claim resolution: a member whose lease claim
+        // is below an epoch another member knows of was taken over
+        // and has not heard yet — deposed, not carried.
+        if !self.lease.epoch_held() && self.epoch_claim_stale(stale_below) {
+            self.stats.epoch_stale_claims += 1;
+            let mine = self.lease.epoch().unwrap_or(0);
+            self.deposed(now, 0, stale_below, mine, replica, out);
+        } else if !self.lease.lost && self.epoch_carries_let_go() {
+            // Flex-crash seed 16364: the activation carries the lease
+            // this node is RELEASING (it acked while holding it, then
+            // its idle release began before the activation arrived:
+            // a paused node, its events late), or has released or
+            // given up in doubt since. The release CAS may land (or
+            // has), and a released lease is anyone's without
+            // promises, so no hold may stand on it. Adopting it
+            // anyway, the release's in-doubt give-up wiped the hold,
+            // nobody held the epoch, and its members waited for the
+            // carried lease to move for good. This node owes that
+            // move instead (`owes_move`): it closes its epoch once S3
+            // is back, and re-claims the lease if the release did not
+            // land (`epoch_carrier_checked`, `epoch_reclaim_due`); or
+            // it holds the epoch after all if the release ends with
+            // the lease kept (`epoch_hold_after_kept_release`).
+            //
+            // Not the lease an epoch's close let go, its re-claim
+            // pending (the block above): that lease was never
+            // released (no release CAS), stands in S3 as this node's,
+            // and is held again here as before the close.
+            self.owe_epoch_move(replica);
+        } else if !self.lease.lost
+            && self.carries_held()
+            && self.may_pass_carried()
+            && self.epoch_may_carry(members)
+        {
+            // Until the answer of the CAS (`epoch_hold_after_not_sent`).
+            self.owe_epoch_move(replica);
+        } else if !self.lease.lost && self.carries_mine() && self.epoch_may_carry(members) {
+            // The activation carries exactly this node's lease (the
+            // claim it acked: same epoch and expiry, `carries_mine`).
+            // Adopted whether or not the lease is still inside its
+            // usable window *now*: the claim was usable when acked,
+            // and the activation can arrive after the expiry margin
+            // (`epoch-member-lost`: 40 ms late, the hold was never
+            // adopted, the epoch carried a lease nobody held, and
+            // every write in it failed). Safe for the reason the
+            // restart path below gives: nobody else can hold the
+            // carried lease — the members promise nothing while the
+            // epoch is open, so no taker gets past the promise check.
+            let epoch = self.lease.epoch().unwrap_or(1);
+            self.adopt_epoch_hold(now, epoch, adopt_via, replica);
+        } else if self
+            .epoch_closed_claim(now)
+            .is_some_and(|(l, _)| l.epoch < stale_below)
+        {
+            // A member knows a later epoch: the lease the close let go
+            // was taken over meanwhile, and its tenure is over.
+            self.epoch_tenure_resumed(None, false, replica);
         }
     }
 

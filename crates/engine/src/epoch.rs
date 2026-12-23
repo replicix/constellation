@@ -43,6 +43,9 @@ fn now_ms() -> i64 {
 /// `local` key of the current (or last) epoch's resolution.
 const CARRIER_KEY: &str = "epoch_carrier";
 
+#[cfg(test)]
+pub(crate) type OnClaim = Box<dyn FnMut(&EpochManager, &EpochClaimView) + Send>;
+
 pub struct EpochManager {
     node_id: u64,
     meta: Arc<Meta>,
@@ -78,6 +81,9 @@ pub struct EpochManager {
     slack: AtomicU32,
     /// The core's claim, mirrored by the driver after every step.
     claim: Mutex<EpochClaimView>,
+    /// Tests: runs right after the driver has published a claim.
+    #[cfg(test)]
+    pub(crate) on_claim: Mutex<Option<OnClaim>>,
     /// The current (or last) epoch's `(carrier, stale_below)`.
     carrier: Mutex<(Option<EpochCarrier>, u64)>,
     /// No new proposal before this (a declined one backs off).
@@ -210,6 +216,8 @@ impl EpochManager {
             flushing: AtomicBool::new(false),
             slack: AtomicU32::new(0),
             claim: Mutex::new(EpochClaimView::default()),
+            #[cfg(test)]
+            on_claim: Mutex::new(None),
             carrier: Mutex::new(carrier),
             propose_after: Mutex::new(None),
             waits_for: Mutex::new(Vec::new()),
@@ -342,7 +350,13 @@ impl EpochManager {
 
     /// The driver mirrors the core's claim here after every step.
     pub fn set_claim_view(&self, view: EpochClaimView) {
+        #[cfg(test)]
+        let published = view.clone();
         *self.claim.lock().unwrap() = view;
+        #[cfg(test)]
+        if let Some(on_claim) = self.on_claim.lock().unwrap().as_mut() {
+            on_claim(self, &published);
+        }
     }
 
     /// The current (or last) epoch's carried lease and stale floor.
@@ -379,7 +393,10 @@ impl EpochManager {
         taken
     }
 
-    /// This node's ack for an epoch of `members`: `(claim, known)`.
+    /// This node's ack for an epoch of `members`: `(claim, known)`. Read only
+    /// once the epoch shows as open (`publish`): the driver sends nothing
+    /// from then on that moves the lease on, and what it sent before is in the
+    /// claim (`Core::withholds`).
     fn my_claim(&self, members: &[u64]) -> (Option<EpochClaim>, u64) {
         let view = self.claim.lock().unwrap();
         tracing::debug!(node = self.node_id, ?view, "epoch claim");
@@ -2114,6 +2131,86 @@ mod tests {
         let closed = closed.map(over);
         let all = vec![1, 2, 3];
         mgr.handle_propose_checked(id.into(), all, vec![], from, 0, false, closed.as_ref())
+    }
+
+    /// The driver publishes the claim with a renewal's end in it, then looks
+    /// whether an epoch is open; a proposal shows it as open, then reads the
+    /// claim. In whichever order they meet, a renewal that is sent is in the
+    /// ack.
+    #[test]
+    fn a_renewal_that_is_sent_is_in_the_ack() {
+        let claim = |expires_unix_ms| EpochClaimView {
+            held: Some(replicix_objcas::Lease {
+                expires_unix_ms,
+                ..replicix_objcas::Lease::granted("p0", 2, 1, 1_000)
+            }),
+            known: 1,
+            ..Default::default()
+        };
+        let (mut sent, mut held_back) = (0, 0);
+        for i in 0..2_000u32 {
+            let (m, _meta) = manager(2, 0);
+            m.set_claim_view(claim(1_000));
+            let start = std::sync::Barrier::new(2);
+            let (ack, sends) = std::thread::scope(|s| {
+                let ack = s.spawn(|| {
+                    start.wait();
+                    propose(&m, "1-1", 1, None)
+                });
+                start.wait();
+                // (The ack takes a while to get there.)
+                for _ in 0..i * 8 {
+                    std::hint::spin_loop();
+                }
+                m.set_claim_view(claim(2_000));
+                let sends = !m.is_open();
+                (ack.join().unwrap(), sends)
+            });
+            let Payload::EpochAck {
+                accepted: true,
+                claim: Some(acked),
+                ..
+            } = ack
+            else {
+                panic!("{ack:?}");
+            };
+            if sends {
+                sent += 1;
+                assert_eq!(acked.expires_unix_ms, 2_000, "sent, and not in the ack");
+            } else {
+                held_back += 1;
+            }
+        }
+        assert!(sent > 0 && held_back > 0, "{sent} sent, {held_back} not");
+    }
+
+    /// A node that acked an epoch, and then another in its place, is in the
+    /// later one, and shows an epoch as open all the time, after a restart too:
+    /// the driver sends nothing that moves the lease on. The activation of the
+    /// first is not taken any more.
+    #[test]
+    fn the_epoch_acked_last_is_the_open_one_across_a_restart() {
+        let (m, meta) = manager(2, 0);
+        let open = |m: &EpochManager| m.is_open().then(|| m.status().epoch_id).flatten();
+        assert!(accepted(&propose(&m, "1-1", 1, None)));
+        assert_eq!(open(&m).as_deref(), Some("1-1"));
+        let given_up = EpochOver {
+            epoch_id: "1-1".into(),
+            activated: None,
+        };
+        let all = vec![1, 2, 3];
+        let ack = m.handle_propose_checked("1-2".into(), all, vec![], 1, 0, false, Some(&given_up));
+        assert!(accepted(&ack), "{ack:?}");
+        assert_eq!(open(&m).as_deref(), Some("1-2"));
+        let again = EpochManager::new(2, meta.clone(), constellation_net::Peers::disabled());
+        for m in [&m, &again] {
+            m.handle_activate(activation("1-1", Some(1)));
+            assert!(!m.is_active());
+            assert_eq!(open(m).as_deref(), Some("1-2"));
+        }
+        again.handle_activate(activation("1-2", Some(1)));
+        assert!(again.is_active());
+        assert_eq!(open(&again).as_deref(), Some("1-2"));
     }
 
     /// ADR-98: node 1 closed "1-1", gave up on "1-2" while this member was

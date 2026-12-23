@@ -7365,6 +7365,8 @@ impl Driver {
         let meta = self.deps.meta.clone();
         let heartbeats = constellation_store_s3::HeartbeatStore::new(self.deps.store_inner.clone());
         let uploader = self.uploader();
+        // (Now, after `refresh` published this step's claim.)
+        let withheld = self.core.withholds(op, || self.deps.epochs.is_open());
         // Of the batch this very step took (`Meta::take_journal_grouped`).
         let put_deadline = match &req {
             S3Op::SegmentPut { .. } => meta.ship_gate().and_then(|g| g.take_put_deadline()),
@@ -7372,6 +7374,7 @@ impl Driver {
         };
         tokio::spawn(async move {
             let result = match req {
+                _ if withheld => S3Result::LeasePut(Err(CasFailure::NotSent)),
                 S3Op::LeaseGet => S3Result::LeaseGet(leases.get().await.map_err(s3_failure)),
                 S3Op::LeaseCreate { lease } => {
                     S3Result::LeasePut(leases.try_create(&lease).await.map_err(cas_failure))

@@ -2594,6 +2594,37 @@ impl Core {
             })
     }
 
+    /// Issue the CAS that writes `lease` over the object `over` (`None`:
+    /// creates it) and moves the lease on: a renewal, a claim, or the renewal
+    /// that ends a release in doubt. No other CAS changes the lease's end.
+    pub(super) fn issue_moving_cas(
+        &mut self,
+        lease: &Lease,
+        over: Option<(&Lease, LeaseTag)>,
+        out: &mut Vec<Action>,
+    ) -> OpId {
+        let body = lease.clone();
+        let replaced = over.as_ref().map(|(l, _)| *l);
+        let req = match over {
+            Some((_, tag)) => S3Op::LeaseSwap { lease: body, tag },
+            None => S3Op::LeaseCreate { lease: body },
+        };
+        let op = self.issue_s3(req, S3For::Job, out);
+        self.lease.cas_sent(op, lease, replaced);
+        op
+    }
+
+    /// The driver does not send `op`, and answers [`CasFailure::NotSent`]: it
+    /// moves the lease on, and this node is in an epoch (`epoch_open`). The
+    /// members leave the epoch once the lease is past the one this node
+    /// claimed for it. The core may hear of the epoch later, so the driver
+    /// asks here, after it has published the claim ([`Self::epoch_claim_view`])
+    /// of the step that issued `op`. Whoever joins shows the epoch as open,
+    /// then reads the claim.
+    pub fn withholds(&self, op: OpId, epoch_open: impl FnOnce() -> bool) -> bool {
+        self.lease.is_last_cas(op) && epoch_open()
+    }
+
     /// W2 C3: the tenure of the lane, if it is the one held now. Level-
     /// triggered: a lane of a tenure that ended by any other path (a
     /// release, a deposition, a hold, a later epoch) is no lane, and its
@@ -3310,14 +3341,7 @@ impl Core {
         }
         let mut renewed = self.lease.renewed_lease(now, &self.cfg, &mine);
         self.clear_covered_tail(&mut renewed);
-        let op = self.issue_s3(
-            S3Op::LeaseSwap {
-                lease: renewed.clone(),
-                tag,
-            },
-            S3For::Job,
-            out,
-        );
+        let op = self.issue_moving_cas(&renewed, Some((&mine, tag)), out);
         self.set_phase(
             Phase::Renew {
                 retry,
@@ -5153,13 +5177,7 @@ impl Core {
                 let lease =
                     self.lease
                         .granted_lease(now, &self.cfg, None, false, self.singleton_now());
-                let op = self.issue_s3(
-                    S3Op::LeaseCreate {
-                        lease: lease.clone(),
-                    },
-                    S3For::Job,
-                    out,
-                );
+                let op = self.issue_moving_cas(&lease, None, out);
                 self.set_phase(
                     Phase::Cas {
                         plan: Plan::Create,
@@ -5589,14 +5607,7 @@ impl Core {
             // Nothing durable covers this claim's floor yet.
             self.ack.floor_mark_locks = None;
         }
-        let op = self.issue_s3(
-            S3Op::LeaseSwap {
-                lease: lease.clone(),
-                tag: tag.clone(),
-            },
-            S3For::Job,
-            out,
-        );
+        let op = self.issue_moving_cas(&lease, Some((prev, tag.clone())), out);
         self.set_phase(
             Phase::Cas {
                 plan,
@@ -5748,6 +5759,9 @@ impl Core {
             _ => None,
         };
         let Some(readopted) = self.kept_gate_tails(gate_prev.as_ref(), replica) else {
+            // (The record went with the gate fact: behind a write of it that
+            // is under way, too.)
+            self.release_superseded(true, out);
             self.note_acquire_cas_in_doubt(&plan, &sent);
             self.finish_acquire(now, false, replica, out);
             return;
@@ -6816,6 +6830,14 @@ impl Core {
                     out,
                 );
             }
+            (Phase::Renew { .. }, S3Result::LeasePut(Err(CasFailure::NotSent))) => {
+                self.finish_round(
+                    now,
+                    Some("lease renewal not sent: this node is in an epoch".into()),
+                    replica,
+                    out,
+                );
+            }
             // ---- the gate's marker ----
             (Phase::Marker { .. }, S3Result::SegmentPut(Ok(()))) => {
                 let seq = self.ship.next_seq;
@@ -7028,6 +7050,9 @@ impl Core {
                 tracing::warn!(node = self.cfg.node_id, error = %e, "lease CAS failed; re-reading the lease");
                 let op = self.issue_s3(S3Op::LeaseGet, S3For::Job, out);
                 self.set_phase(Phase::CasReread { plan, sent }, Some(op));
+            }
+            (Phase::Cas { .. }, S3Result::LeasePut(Err(CasFailure::NotSent))) => {
+                self.finish_acquire(now, false, replica, out);
             }
             (Phase::CasReread { plan, sent }, S3Result::LeaseGet(result)) => {
                 self.acquire_cas_reread(now, plan, *sent, result, replica, out)
@@ -7573,12 +7598,7 @@ impl Core {
         }
         let carried = self.pr.carried;
         let still_carried = match (&object, carried) {
-            (Some(l), Some(c)) => {
-                !l.released
-                    && l.holder == c.node
-                    && l.epoch == c.epoch
-                    && l.expires_unix_ms <= c.expires_unix_ms
-            }
+            (Some(l), Some(c)) => !l.released && c.covers(l),
             _ => false,
         };
         // Or the carried lease is this node's own and it owes the move

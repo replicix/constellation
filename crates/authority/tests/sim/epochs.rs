@@ -24,8 +24,9 @@
 //!   continuation-epoch hold coexists with another node's usable S3 lease
 //!   or another hold.
 
-use super::node::{NodeHandle, SimEpoch};
+use super::node::{CoreView, NodeHandle, SimEpoch};
 use super::run::Cluster;
+use super::store::{Fault, OpKind, Rule, When};
 use constellation_authority::{resolve_epoch_claims, NodeId};
 use constellation_meta::store::{EpochEnd, EpochFate};
 use constellation_net::{
@@ -33,6 +34,7 @@ use constellation_net::{
     EpochVerdict,
 };
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -164,17 +166,65 @@ pub enum OtherProposal {
     /// and lets the renewed lease go before it hears the activation
     /// (`let_go`).
     LetGo,
+    /// None, but the holder acks with a renewal out, which lands after the
+    /// activation (`let_go`).
+    RenewalOut,
+    /// As `LetGo`, but the holder's core has not heard of the epoch when it
+    /// goes to take the lease again, and the holder restarts before it hears
+    /// the activation.
+    TakenAgain,
+    /// As `TakenAgain`, but the release fails unanswered, and the holder goes
+    /// to end the doubt with a renewal.
+    KeptInDoubt,
+    /// The holder acks with two renewals unanswered, of which the first
+    /// landed. It closes the epoch, and S3 goes away again under its claim,
+    /// which lands. Then the next epoch forms (`sent_and_closed`).
+    ReclaimInDoubt,
+    /// The holder acks with a renewal unanswered that landed, and with a
+    /// reconfiguration under way: the epoch carries nothing. It closes it, and
+    /// the next one forms before it claims the lease (`sent_and_closed`).
+    ClosedUncarried,
+    /// The holder acks with two renewals unanswered, of which the first landed.
+    /// S3 is back for the other members first (`sent_and_closed`).
+    Unanswered,
+    /// As `Unanswered`, but the holder has given the epoch's hold to a member, and
+    /// S3 is back for everyone but that one first.
+    UnansweredGiven,
 }
 
 thread_local! {
-    /// The last run's activation reached a holder that had released the lease
-    /// renewed after its ack (`OtherProposal::LetGo`).
+    /// The last run's activation met the lease as the `OtherProposal` that
+    /// `let_go` plays says.
     pub static LET_GO: Cell<bool> = const { Cell::new(false) };
 }
 
-/// [`OtherProposal::LetGo`]: S3 is away from the holder for another
-/// `holder_ms` from the activation on; the others reach it.
-async fn let_go(cluster: Arc<Cluster>, holder_ms: u64, note: &impl Fn(String)) {
+/// The runs in which it did: a sweep of the labels checks that they are not
+/// about nothing.
+pub static LET_GO_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// `node`'s view shows `met`, or 5 s have passed.
+async fn until(node: &NodeHandle, met: impl Fn(&CoreView) -> bool) {
+    for _ in 0..5_000 {
+        if met(&node.view()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// [`OtherProposal::LetGo`] and those after it: S3 is away from the holder
+/// for another `holder_ms` from the activation on (once the renewal has
+/// landed); the others reach it.
+async fn let_go(
+    cluster: Arc<Cluster>,
+    other: OtherProposal,
+    holder_ms: u64,
+    note: &impl Fn(String),
+) {
+    let met = |it: bool| {
+        LET_GO.with(|l| l.set(it));
+        LET_GO_RUNS.fetch_add(u64::from(it), Ordering::Relaxed);
+    };
     LET_GO.with(|l| l.set(false));
     let bucket = &cluster.env.bucket;
     let ids = cluster.ids();
@@ -198,28 +248,79 @@ async fn let_go(cluster: Arc<Cluster>, holder_ms: u64, note: &impl Fn(String)) {
     let others: Vec<NodeId> = ids.iter().copied().filter(|n| *n != holder).collect();
     let cut_others = |cut| others.iter().for_each(|n| bucket.set_cut(*n, cut));
     cut_others(true);
-    let formed = try_form(&cluster, &ids, &[holder], others.first().copied());
+    let untold = (other == OtherProposal::TakenAgain).then_some(holder);
+    let formed = try_form(
+        &cluster,
+        &ids,
+        &[holder],
+        others.first().copied(),
+        untold,
+        None,
+    );
     let carried = cluster.get(others[0]).shared.epoch.lock().unwrap().carrier;
     let (Formation::Formed(members, _), Some(carried)) = (formed, carried) else {
         cut_others(false);
         return note("let-go: no epoch, or none with a lease".into());
     };
     let node = cluster.get(holder);
-    drop(node.control(constellation_authority::Control::Flush));
-    for _ in 0..5_000 {
-        if node.view().s3_held.is_none() {
-            break;
+    if other == OtherProposal::RenewalOut {
+        let end = || bucket.peek_lease().expect("a lease").expires_unix_ms;
+        let (before, out) = (end(), renewing() == Some(holder));
+        resolve_promised(&cluster, &ids);
+        for _ in 0..5_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if end() != before {
+                break;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        met(out && end() != before && node.view().epoch_held);
+        note(format!(
+            "t={} epoch of {members:?} carries {carried:?}; the lease ended at {before}, now at \
+             {}; S3 away from the holder for {holder_ms}ms",
+            cluster.env.clock.elapsed_ms(),
+            end(),
+        ));
+        bucket.set_cut(holder, holder_ms > 0);
+        cut_others(false);
+        tokio::time::sleep(Duration::from_millis(holder_ms)).await;
+        bucket.set_cut(holder, false);
+        unfreeze_after_heal(&cluster, &ids).await;
+        return;
+    }
+    if other == OtherProposal::KeptInDoubt {
+        let times_out = |op| Rule::new(Some(holder), op, "leases/", When::From(1), Fault::Timeout);
+        bucket.script(times_out(OpKind::Put).releases_only());
+        bucket.script(times_out(OpKind::Get));
+    }
+    let doubts = node.view().stats.release_unresolved;
+    drop(node.control(constellation_authority::Control::Flush));
+    if other == OtherProposal::KeptInDoubt {
+        until(&node, |v| v.stats.release_unresolved > doubts).await;
+        bucket.unscript(Some(holder), OpKind::Put, "leases/");
+        bucket.unscript(Some(holder), OpKind::Get, "leases/");
+        until(&node, |v| v.stats.release_unresolved_renewals > 0).await;
+        // (It lands, if it was sent.)
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    } else {
+        until(&node, |v| v.s3_held.is_none()).await;
     }
     let object = bucket.peek_lease().expect("a lease");
-    LET_GO.with(|l| {
-        l.set(
-            object.released
-                && (object.holder, object.epoch) == (carried.node, carried.epoch)
-                && object.expires_unix_ms != carried.expires_unix_ms,
-        );
+    let let_go = object.released && object.holder == carried.node && object.epoch == carried.epoch;
+    if other == OtherProposal::TakenAgain {
+        // (Until the pause after a release is over.)
+        let until = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < until && bucket.peek_lease().is_some_and(|l| l.released)
+        {
+            let done = node.control(constellation_authority::Control::Acquire);
+            let _ = tokio::time::timeout(Duration::from_secs(1), done).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    met(match other {
+        OtherProposal::KeptInDoubt => node.view().stats.release_unresolved_renewals > 0,
+        _ => let_go,
     });
+    let object = bucket.peek_lease().expect("a lease");
     note(format!(
         "t={} epoch of {members:?} carries {carried:?}; the holder hears it with the lease {} \
          (epoch {}, expires {}); S3 away from it for {holder_ms}ms",
@@ -229,9 +330,169 @@ async fn let_go(cluster: Arc<Cluster>, holder_ms: u64, note: &impl Fn(String)) {
         object.expires_unix_ms,
     ));
     bucket.set_cut(holder, holder_ms > 0);
+    // (A holder that is down restarts by the fault that took it down.)
+    if other != OtherProposal::LetGo && cluster.get(holder).alive() {
+        let now = cluster.env.clock.wall().0;
+        let at_ms = cluster.env.clock.elapsed_ms();
+        cluster.note_takedown(holder, Some(now), at_ms).await;
+        let meta = cluster.crash(holder);
+        cluster.host_resumed(holder).await;
+        cluster.restart(holder, Some(meta));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     resolve_promised(&cluster, &ids);
     // (The holder handles it first.)
     tokio::time::sleep(Duration::from_millis(5)).await;
+    cut_others(false);
+    tokio::time::sleep(Duration::from_millis(holder_ms)).await;
+    bucket.set_cut(holder, false);
+    unfreeze_after_heal(&cluster, &ids).await;
+}
+
+/// [`OtherProposal::ReclaimInDoubt`] and [`OtherProposal::ClosedUncarried`]:
+/// S3 is away from the holder for `holder_ms` from the second epoch on; the
+/// others reach it.
+async fn sent_and_closed(
+    cluster: Arc<Cluster>,
+    other: OtherProposal,
+    holder_ms: u64,
+    note: &impl Fn(String),
+) {
+    let uncarried = other == OtherProposal::ClosedUncarried;
+    let reclaim = !uncarried;
+    LET_GO.with(|l| l.set(false));
+    let bucket = &cluster.env.bucket;
+    let ids = cluster.ids();
+    let end = || bucket.peek_lease().map_or(0, |l| l.expires_unix_ms);
+    let phase =
+        |node: &NodeHandle, is: &str| node.view().job_phase.is_some_and(|p| p.starts_with(is));
+    let Some(lease) = super::node::read_lease(bucket).await else {
+        return note("sent-and-closed: no lease".into());
+    };
+    let holder = lease.holder;
+    if !ids.contains(&holder) {
+        return;
+    }
+    let node = cluster.get(holder);
+    let others: Vec<NodeId> = ids.iter().copied().filter(|n| *n != holder).collect();
+    let cut_others = |cut| others.iter().for_each(|n| bucket.set_cut(*n, cut));
+    let puts = |when, fault| {
+        bucket.unscript(Some(holder), OpKind::Put, "leases/");
+        bucket.script(Rule::new(Some(holder), OpKind::Put, "leases/", when, fault));
+    };
+    if !reclaim {
+        let listed = || bucket.peek_lease().is_some_and(|l| !l.backups.is_empty());
+        until(&node, |v| listed() && !v.claim.reconfig_busy).await;
+    }
+    // The renewals: the first lands, and none has an answer.
+    let first = end();
+    puts(When::Nth(1), Fault::AppliedThenTimeout);
+    for _ in 0..30_000 {
+        if end() != first {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    puts(When::From(1), Fault::Timeout);
+    until(&node, |_| !phase(&node, "Renew")).await;
+    if reclaim {
+        until(&node, |_| phase(&node, "Renew")).await;
+        until(&node, |_| !phase(&node, "Renew")).await;
+    }
+    if other == OtherProposal::UnansweredGiven {
+        // (It gives no hold away with rows that only it has.)
+        until(&node, |v| v.journal_len == 0).await;
+    }
+    cut_others(true);
+    let by = others.first().copied();
+    let formed = try_form(&cluster, &ids, &[], by, None, (!reclaim).then_some(holder));
+    let healed = || bucket.unscript(Some(holder), OpKind::Put, "leases/");
+    if !matches!(formed, Formation::Formed(..)) {
+        healed();
+        cut_others(false);
+        return note("sent-and-closed: no epoch".into());
+    }
+    let landed = end();
+    if matches!(
+        other,
+        OtherProposal::Unanswered | OtherProposal::UnansweredGiven
+    ) {
+        bucket.set_cut(holder, true);
+        healed();
+        let mut owner = node.clone();
+        if other == OtherProposal::UnansweredGiven {
+            owner = cluster.get(others[0]);
+            for _ in 0..50 {
+                if owner.view().epoch_held {
+                    break;
+                }
+                let done = owner.control(constellation_authority::Control::Acquire);
+                let _ = tokio::time::timeout(Duration::from_secs(1), done).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        until(&owner, |v| v.epoch_held).await;
+        let met = landed != first && owner.view().epoch_held;
+        LET_GO.with(|l| l.set(met));
+        LET_GO_RUNS.fetch_add(u64::from(met), Ordering::Relaxed);
+        note(format!(
+            "t={} the lease ended at {first}, now at {landed}; node {} holds the epoch: {met}; \
+             S3 away from it for {holder_ms}ms",
+            cluster.env.clock.elapsed_ms(),
+            owner.id,
+        ));
+        ids.iter().for_each(|n| bucket.set_cut(*n, *n == owner.id));
+        tokio::time::sleep(Duration::from_millis(holder_ms)).await;
+        bucket.set_cut(owner.id, false);
+        unfreeze_after_heal(&cluster, &ids).await;
+        return;
+    }
+    let first_carries = node.shared.epoch.lock().unwrap().carrier.is_some();
+    // The holder closes it. Then S3 goes away: under the claim, or before it.
+    puts(When::From(1), Fault::AppliedThenTimeout);
+    until(&node, |_| !node.shared.epoch.lock().unwrap().open).await;
+    if reclaim {
+        until(&node, |_| end() != landed).await;
+    }
+    bucket.set_cut(holder, true);
+    healed();
+    // (The claim waits for an answer, and then reads the lease, in vain.)
+    until(&node, |_| !phase(&node, "Cas")).await;
+    if !reclaim {
+        cut_others(false);
+        let open = |n: &NodeId| cluster.get(*n).shared.epoch.lock().unwrap().open;
+        for _ in 0..2_000 {
+            if !others.iter().any(open) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        cut_others(true);
+    }
+    let mut formed = None;
+    for _ in 0..100 {
+        if let Formation::Formed(members, _) = try_form(&cluster, &ids, &[], None, None, None) {
+            formed = Some(members);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let carried = node.shared.epoch.lock().unwrap().carrier;
+    let met = formed.is_some()
+        && first_carries == reclaim
+        && landed != first
+        && (end() != landed || !reclaim)
+        && carried.is_some_and(|c| c.node == holder);
+    LET_GO.with(|l| l.set(met));
+    LET_GO_RUNS.fetch_add(u64::from(met), Ordering::Relaxed);
+    note(format!(
+        "t={} second epoch of {formed:?} carries {carried:?}; the lease ended at {first}, then \
+         {landed}, now {}; held: {}; S3 away from the holder for {holder_ms}ms",
+        cluster.env.clock.elapsed_ms(),
+        end(),
+        node.view().epoch_held,
+    ));
     cut_others(false);
     tokio::time::sleep(Duration::from_millis(holder_ms)).await;
     bucket.set_cut(holder, false);
@@ -248,8 +509,18 @@ pub async fn late_proposal(
     log: Arc<Mutex<Vec<String>>>,
 ) {
     let note = |s: String| log.lock().unwrap().push(s);
-    if other == OtherProposal::LetGo {
-        return let_go(cluster, holder_ms, &note).await;
+    use OtherProposal::{
+        ClosedUncarried, KeptInDoubt, LetGo, ReclaimInDoubt, RenewalOut, TakenAgain, Unanswered,
+        UnansweredGiven,
+    };
+    if matches!(
+        other,
+        ReclaimInDoubt | ClosedUncarried | Unanswered | UnansweredGiven
+    ) {
+        return sent_and_closed(cluster, other, holder_ms, &note).await;
+    }
+    if matches!(other, LetGo | RenewalOut | TakenAgain | KeptInDoubt) {
+        return let_go(cluster, other, holder_ms, &note).await;
     }
     let Some(lease) = super::node::read_lease(&cluster.env.bucket).await else {
         note(format!("t={at_ms} late-proposal: no lease yet"));
@@ -271,7 +542,15 @@ pub async fn late_proposal(
         cluster.env.bucket.set_cut(*n, true);
     }
     let unheard: Vec<NodeId> = match other {
-        OtherProposal::LateActive | OtherProposal::LetGo => Vec::new(),
+        OtherProposal::LateActive
+        | LetGo
+        | RenewalOut
+        | TakenAgain
+        | KeptInDoubt
+        | ReclaimInDoubt
+        | ClosedUncarried
+        | Unanswered
+        | UnansweredGiven => Vec::new(),
         OtherProposal::Lost => ids
             .iter()
             .copied()
@@ -289,7 +568,7 @@ pub async fn late_proposal(
             continue;
         }
         if let Formation::Formed(members, _) =
-            try_form(&cluster, &ids, &unheard, Some(lease.holder))
+            try_form(&cluster, &ids, &unheard, Some(lease.holder), None, None)
         {
             note(format!("t={} epoch formed: {members:?}", at_ms + elapsed));
             if other == OtherProposal::Lost {
@@ -414,7 +693,7 @@ async fn drive_epoch(
             continue;
         }
         if follow.is_none() || continuing {
-            match try_form(cluster, cut, &[], None) {
+            match try_form(cluster, cut, &[], None, None, None) {
                 Formation::Formed(members, replaced) => {
                     let how = if replaced {
                         // It met an open epoch, as a continued one did.
@@ -704,12 +983,16 @@ enum Formation {
 ///
 /// The `unheard` members, and one paused right now, ack it and do not hear
 /// its activation: they stay promised (`resolve_promised`). `by`: its
-/// proposer, else a member that hears it.
+/// proposer, else a member that hears it. `untold`: a member whose core has
+/// not heard of its ack yet. `busy`: a member with a reconfiguration of its
+/// lease under way.
 fn try_form(
     cluster: &Cluster,
     cut: &[NodeId],
     unheard: &[NodeId],
     by: Option<NodeId>,
+    untold: Option<NodeId>,
+    busy: Option<NodeId>,
 ) -> Formation {
     let roster = cluster.ids();
     let f = cluster.slack as usize;
@@ -812,7 +1095,8 @@ fn try_form(
     let acks: Vec<_> = nodes
         .iter()
         .map(|n| {
-            let v = n.view();
+            let mut v = n.view();
+            v.claim.reconfig_busy |= busy == Some(n.id);
             (n.id, v.claim.claim(&members), v.claim.known)
         })
         .collect();
@@ -879,7 +1163,9 @@ fn try_form(
             let now = record_active(n, &formed);
             *n.shared.epoch.lock().unwrap() = now;
         }
-        n.report_epoch();
+        if untold != Some(n.id) {
+            n.report_epoch();
+        }
     }
     tracing::info!(
         ?members,

@@ -3582,3 +3582,74 @@ fn a_hold_taken_up_again_after_a_power_loss_is_no_proof_of_its_rows() {
         assert_eq!((asked, swapped), (want, !power_loss), "{power_loss}");
     }
 }
+
+/// The holder restarts under its hold, and the renewal its claim covers never
+/// landed. The members answer nothing before the lease moves, so a claim asks
+/// them nothing.
+#[test]
+fn a_restarted_holder_claims_a_lease_from_before_the_claimed_renewal() {
+    let mut h = Harness::new(1);
+    renewal_out(&mut h, 0);
+    let object = h.core.lease.held.as_ref().unwrap().0.clone();
+    let carried = acks(&mut h, "2-1");
+    h.step(epoch_report(carried, true, true, false, false));
+    restarted(&mut h);
+    h.step(epoch_report(carried, true, true, false, false));
+    assert!(h.core.lease.epoch_held(), "the hold is not restored");
+    h.core.cfg.kept_fetch_skipped = false;
+    h.core.cfg.takeover_promise_check = false;
+    let got = claim_of(&mut h, carried, &object);
+    assert_eq!(
+        got,
+        (true, BTreeSet::new(), true),
+        "(closed, asked, swapped)"
+    );
+}
+
+/// Node 1's renewal landed and got no answer; then it acked an epoch with node 2,
+/// which is active. The lease as S3 has it.
+fn after_an_unanswered_renewal() -> (Cluster, Lease) {
+    let mut hs = vec![Harness::new(1), Harness::new(2)];
+    let (op, sent) = renewal_out(&mut hs[0], 0);
+    hs[0].step(Event::S3 {
+        op,
+        result: S3Result::LeasePut(Err(CasFailure::Failed("timed out".into()))),
+    });
+    let key = acks(&mut hs[0], "2-1");
+    let members = vec![1, 2];
+    let mut c = Cluster {
+        hs,
+        key,
+        members: members.clone(),
+        ops: 100,
+    };
+    for id in members {
+        c.report(id, true, true, false);
+    }
+    c.node(2).core.lease.cached_holder = Some(1);
+    assert_eq!(c.holders(), [1]);
+    (c, sent)
+}
+
+/// S3 is back for the other member first and shows the renewed lease. The hold of the
+/// epoch stands, so the member does not leave it, nor claim the lease.
+#[test]
+fn a_member_stays_in_an_epoch_after_an_unanswered_renewal() {
+    let (mut c, object) = after_an_unanswered_renewal();
+    let key = c.key;
+    let got = claim_of(c.node(2), key, &object);
+    assert_eq!(got, (false, BTreeSet::new(), false));
+}
+
+/// The same with the hold given to node 2: node 1 does not claim its lease again
+/// beside it.
+#[test]
+fn a_giver_claims_nothing_after_an_unanswered_renewal() {
+    let (mut c, object) = after_an_unanswered_renewal();
+    let key = c.key;
+    c.exchange(2, 1, false);
+    assert_eq!(c.holders(), [2]);
+    c.node(1).core.cfg.kept_fetch_skipped = false;
+    let got = claim_of(c.node(1), key, &object);
+    assert_eq!(got, (false, BTreeSet::new(), false));
+}

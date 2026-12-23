@@ -156,19 +156,20 @@ impl Core {
     /// at the next epoch are on the epoch's members, not in this node's
     /// journal.
     fn carrier_handed_over(&self, prev: &Lease) -> bool {
-        let key = crate::event::Carrier {
-            node: prev.holder,
-            epoch: prev.epoch,
-            expires_unix_ms: prev.expires_unix_ms,
-        };
         prev.holder == self.cfg.node_id
             && match self.hold_record() {
-                Some(super::HoldRecord::Given { key: k, .. }) => *k == key,
+                Some(super::HoldRecord::Given { key: k, .. }) => k.covers(prev),
                 Some(super::HoldRecord::Ended {
                     key: k,
                     reclaim: super::Reclaim::Settled,
                     ..
-                }) => *k == key,
+                }) => {
+                    // Settled by the sight of this earlier object
+                    // (`carried_lease_seen_moved`): the members wait for its
+                    // re-claim, and answer nothing before it.
+                    let earlier = prev.expires_unix_ms < k.expires_unix_ms;
+                    k.covers(prev) && !(earlier && self.pr.hold_before_start == Some(*k))
+                }
                 _ => false,
             }
     }

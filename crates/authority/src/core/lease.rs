@@ -8,7 +8,7 @@
 //! simulation's paused clock governs expiry end to end.
 
 use super::Config;
-use crate::ids::{Epoch, HonourMs, NodeId, Now, WaitMs};
+use crate::ids::{Epoch, HonourMs, NodeId, Now, OpId, WaitMs};
 use replicix_objcas::lease::LEASE_VERSION;
 use replicix_objcas::{AckPolicy, Lease, LeaseTag, RenewalKey};
 
@@ -131,10 +131,30 @@ pub enum Plan {
     Refused(&'static str),
 }
 
+/// What this node's own CASes may still make of the lease object
+/// ([`LeaseState::reach`]).
+#[derive(Debug, Clone)]
+struct Reach {
+    /// The wall end of the object the last of them replaces (`None`: it
+    /// creates one).
+    over: Option<i64>,
+    epoch: Epoch,
+    /// The latest wall end sent at `epoch`.
+    end: i64,
+    /// The last of them.
+    op: OpId,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LeaseState {
     /// The lease we believe we hold, with the tag to swap it.
     pub held: Option<(Lease, LeaseTag)>,
+    /// The CASes sent that move the lease on: a renewal, a claim
+    /// ([`Self::reach`]). It outlives `held`: what was sent may land after an
+    /// epoch's close let the lease go.
+    sent: Option<Reach>,
+    /// `sent` without the last of them.
+    sent_before: Option<Reach>,
     /// Plan 46 M1.1 step 4: the `config_version` of the lease this node last
     /// held or was granted (0: never). A row journaled while the replica
     /// still has the holder's epoch but `held` is not set (a claim being
@@ -906,6 +926,61 @@ impl LeaseState {
         }
     }
 
+    /// `op` writes `lease` over the object `over`: it moves the lease on.
+    pub(crate) fn cas_sent(&mut self, op: OpId, lease: &Lease, over: Option<&Lease>) {
+        self.sent_before = self.sent.take();
+        let earlier = self.sent_before.as_ref();
+        let earlier = earlier.filter(|r| r.epoch == lease.epoch).map(|r| r.end);
+        self.sent = Some(Reach {
+            over: over.map(|l| l.expires_unix_ms),
+            epoch: lease.epoch,
+            end: lease.expires_unix_ms.max(earlier.unwrap_or(i64::MIN)),
+            op,
+        });
+    }
+
+    /// `op` is the last CAS that moves the lease on.
+    pub(crate) fn is_last_cas(&self, op: OpId) -> bool {
+        self.sent.as_ref().is_some_and(|r| r.op == op)
+    }
+
+    /// `op` was not sent after all.
+    pub(crate) fn cas_not_sent(&mut self, op: OpId) {
+        if self.is_last_cas(op) {
+            self.sent = self.sent_before.take();
+        }
+    }
+
+    /// The object has the wall end `end`: a CAS sent over one with another end
+    /// can no longer land. (What it sent does not count on: after a forward
+    /// step of the wall it is later than any end this node writes for long.)
+    ///
+    /// Another tag alone does not tell: the tag is a hash of the body, and a
+    /// waiter that registers in `wanted_by` and withdraws brings the replaced
+    /// body back. Another end does: only a CAS that moves the lease on
+    /// changes it (`Core::issue_moving_cas`), and that one writes the wait
+    /// clock's time too, so no later body is the replaced one, even at its
+    /// end after a step of the wall. All others (a release, a registration, a
+    /// withdrawal, a reconfiguration, a mark) copy both from the body read.
+    fn object_has(&mut self, end: i64) {
+        for sent in [&mut self.sent, &mut self.sent_before] {
+            sent.take_if(|r| r.over != Some(end));
+        }
+    }
+
+    /// The latest wall end this node's lease object of `epoch` may have: that
+    /// of the lease held, or of a CAS sent that is still out, or got no
+    /// answer.
+    pub(crate) fn reach(&self, epoch: Epoch) -> Option<i64> {
+        let held = self
+            .held
+            .as_ref()
+            .map(|(l, _)| (l.epoch, l.expires_unix_ms));
+        let sent = self.sent.as_ref().map(|r| (r.epoch, r.end));
+        let ends = held.into_iter().chain(sent);
+        ends.filter(|(e, _)| *e == epoch).map(|(_, end)| end).max()
+    }
+
     /// A requester's inbox batch said it wants the lease (M13, M5): the
     /// same as finding it in `wanted_by` at a renewal, learned at the
     /// next poll instead of the next half-TTL.
@@ -982,6 +1057,7 @@ impl LeaseState {
         self.observe_own(now, &lease, &tag);
         self.cached_holder = Some(lease.holder);
         self.last_config_version = lease.config_version;
+        self.object_has(lease.expires_unix_ms);
         self.held = Some((lease, tag));
         self.held_gen += 1;
         self.reconfig_doubt = None;
@@ -1032,6 +1108,7 @@ impl LeaseState {
         // version other than the held one settles the doubt.
         let same_version = self.held.as_ref().is_some_and(|(_, t)| *t == tag);
         self.last_config_version = lease.config_version;
+        self.object_has(lease.expires_unix_ms);
         self.held = Some((lease, tag));
         self.held_gen += 1;
         if !same_version {

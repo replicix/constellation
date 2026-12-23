@@ -73751,14 +73751,59 @@ gate fact, so a crash after the claim leaves no stale record.
 
 Open:
 
-- A renewal still out when the activation arrives. The holder takes the hold on
-  the lease as acked, and then the renewal lands. The lease object is now past
-  the carried one, so the other members close the epoch as if its lease had
-  moved, and may take the lease over at its end while the hold stands. With
-  that order forced, 1 of 264 runs with three nodes had two authorities
-  (none of 268 with two). Not fixed here. A claim that covers the renewal sent,
-  as the claim for a closed epoch already covers a write in doubt, would cost
-  no availability; refusing to carry the lease would.
 - A release under a promise is not narrowed: a promised holder may still give
   the lease up, and an epoch that carries it then has no holder until the
   lease has moved.
+
+## epochlate, part 4: no write takes the lease past the claim in an epoch (2026-12-23)
+
+Rule: the members leave an epoch once the lease is past the one it carries, so
+while a node is in an epoch none of its writes may take the lease there. It had
+four ways to: a renewal still out at the ack, a claim of the lease it had let
+go after the ack, the renewal that ends a release in doubt, and any of its
+lease writes from before an epoch closed that S3 had and the holder did not
+know of when the next epoch formed. With each, the
+members closed the epoch and could take the lease over while the holder, also
+after a restart, held it for the epoch: two authorities.
+
+- The claim in the ack has the latest end that any lease write of this node may
+  still give the object. It is one value (`LeaseState::reach`), which outlives
+  the close of an epoch.
+- Just before it sends a CAS that moves the lease on, the driver publishes the
+  claim and then reads whether an epoch is open; if one is, the CAS is not
+  sent, and the core is told so. The ack sets that flag and then reads the
+  claim, so one of the two sees the other. The simulator asks the same function
+  (`Core::withholds`); `the_driver_sends_no_renewal_once_an_epoch_is_acked` runs
+  the real driver.
+- An activation that comes before the core knows that its write was not sent
+  leaves the epoch without a hold only until it does. Before, it stayed so, and
+  writes stopped at the lease's end until S3 was back.
+- For the members and for the holder's own re-claim the carried lease is the
+  one with the claim's holder and lease epoch, at the claim's end or before it.
+
+The labels force these, with two, three and four nodes. Failing
+seeds of 1,000 (0-999):
+
+| label | before (2 / 3 / 4 nodes) | after |
+|---|---|---|
+| `renewal-out` | 118 / 84 / 89 | 0 / 0 / 0 |
+| `taken-again` | 291 / 235 / 187 | 0 / 0 / 0 |
+| `kept-in-doubt` | 123 / 119 / 165 | 0 / 0 / 0 |
+| `reclaim-in-doubt` | 117 / 68 / 61 | 0 / 0 / 0 |
+| `closed-uncarried` | 179 / 92 / 50 | 0 / 0 / 0 |
+| `unanswered` | 113 / 76 / 66 | 0 / 0 / 0 |
+| `unanswered-given` | 248 / 150 / 79 | 0 / 0 / 0 |
+
+`taken-again` needs a core that has not heard that its node is promised, and a
+claim after the pause that follows a release: the scenario forces both, and the
+order is not expected without that. Cost: one comparison for each lease write,
+and one atomic read if it moves the lease on. A holder with a release in doubt
+stays fenced until the epoch is over.
+
+A sent lease write counts until the object has another end, not another tag:
+the tag is a hash of the body, and a waiter that registers in the lease and
+withdraws brings the replaced body back.
+
+Three pinned seeds under slow lease reads left their path, because the renewal
+that ends a release in doubt is not sent in an epoch: 6179 (now 4276), 213 (now
+72) and 1040 (now 1587; 593, 1266 and 1358 would do as well).

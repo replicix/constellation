@@ -665,12 +665,24 @@ pub enum OfferKind {
 }
 
 /// Plan 30 §M10: the lease a continuation epoch carries, exactly as the
-/// lease object read when the member claimed it (holder, epoch, expiry).
+/// lease object read when the member claimed it (holder, epoch, expiry), or
+/// may read once a renewal the holder had sent by then lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Carrier {
     pub node: NodeId,
     pub epoch: Epoch,
     pub expires_unix_ms: i64,
+}
+
+impl Carrier {
+    /// Whether the epoch still carries `lease`: the object as claimed, or as
+    /// it was before the renewal the claim covers (that one did not land, or
+    /// not yet). The members' rule and the holder's: the lease has moved once
+    /// it is past the claim.
+    pub(crate) fn covers(&self, lease: &Lease) -> bool {
+        (lease.holder, lease.epoch) == (self.node, self.epoch)
+            && lease.expires_unix_ms <= self.expires_unix_ms
+    }
 }
 
 /// Why a node is asked to void the read delegations of a delegate stream
@@ -1767,11 +1779,14 @@ pub enum S3Result {
 /// Why a conditional PUT did not land. `Conflict` is a lost race (412,
 /// or 409 on a create); M4's `cas::put_conditional` folds its 409 retries
 /// and its own-write recognition in *before* the core sees a result, so
-/// the core only ever distinguishes "lost" from "the store failed".
+/// the core only ever distinguishes "lost" from "the store failed", and
+/// from "the driver did not send it" (in an epoch the core may not have heard
+/// of: `Core::withholds`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasFailure {
     Conflict,
     Failed(String),
+    NotSent,
 }
 
 /// A non-conditional request failed (timeout, 5xx, unreachable).

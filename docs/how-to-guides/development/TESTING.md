@@ -3682,7 +3682,25 @@ the outage every answer to its questions (ADR-99,
 hears the activation; it then loses S3 for 3 s. In `let-go-s3-up` it keeps S3.
 Before the fix 66, 66 and 21 of the first 100 seeds failed, with two
 authorities, answered ops missing from the log, or ops run again
-(`a_lease_released_after_the_ack_leaves_one_authority`). Seeds 545 and 652 of the two-node
+(`a_lease_released_after_the_ack_leaves_one_authority`). `renewal-out` (two
+nodes; three and four with `-3` and `-4`) has the holder ack with a renewal out
+that lands under the hold
+(`a_renewal_that_lands_under_the_hold_leaves_one_authority`). In `taken-again`
+and `kept-in-doubt` (same suffixes) the holder restarts before it hears the
+activation. By then it has released the lease and gone to claim it again before
+its core heard of the epoch, or it has gone to end a release in doubt with a
+renewal. In `reclaim-in-doubt` and `closed-uncarried` (same suffixes) a second
+epoch forms right after the first has closed, and a lease write from before the
+close is in S3 without the holder knowing: a renewal the first epoch did not
+carry, or the claim after the close
+(`what_was_sent_before_a_close_is_in_the_next_claim`). In `unanswered` (same
+suffixes) the holder acks with two renewals unanswered, of which the first
+landed, and the other members have S3 back first; in `unanswered-given` it has
+also given the epoch's hold to one of them
+(`an_unanswered_renewal_before_the_ack_leaves_one_authority`). In all of these
+the holder (or the member with the hold) loses S3 for 30 s. A sweep of these
+labels also fails if fewer than half of its seeds met the sequence, or a sixth
+for `unanswered-given`. Seeds 545 and 652 of the two-node
 labels `lost-activation`, `late-proposal`, `late-proposal-promised` and
 `two-proposers` are expected to fail ("returned before ... but follows it in
 the log") until a lone node's lease carries a mark (ADR-50 covers the lone

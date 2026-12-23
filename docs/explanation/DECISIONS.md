@@ -11697,6 +11697,27 @@ the rows, and ops the holder had answered were lost.
   even be the earlier one, after a backward step of the clock. This node may
   take the lease again at the same lease epoch; that ends the release, in
   memory and, in the write of the claim's gate fact, on disk.
+- The members leave an epoch once the lease is past the one it carries, so no
+  write of the holder may take it there. The claim in the ack has the latest
+  end that any lease CAS of this node may still give the object: a renewal or a
+  claim, answered or not, also one sent before the last epoch closed
+  (`LeaseState::reach`). Every such CAS raises that end when it is issued. It
+  goes down again only if the driver did not send the CAS, or once the object
+  has another end than the one the CAS replaces. Another tag is not enough: the
+  tag is a hash of the body, and a waiter that registers in the lease and
+  withdraws brings the old body back. Once the epoch
+  shows as open, the driver sends no CAS any more that moves the lease on: no
+  renewal, no claim, no renewal to end a release in doubt; the ack reads the
+  claim after that. (The core may hear of the epoch later, so its own checks do
+  not suffice.) An object that still has the end from before such a renewal is
+  the carried lease too, for the members and for the holder's own re-claim.
+- An activation may come before the core has the answer for a CAS that was not
+  sent. The node takes no hold then, since that CAS may be under way as far as
+  the core knows, and takes it as soon as the answer is there. S3 is not needed
+  for that.
+- So while a node is in an epoch the lease it acked is either the carried one
+  or released, also for a restart, which knows nothing of the claim. A holder
+  with a release in doubt stays fenced until the epoch is over.
 
 **Consequences**: a lost activation costs one question at the next round. If
 the proposer dies after the members acked and before any of them heard of the

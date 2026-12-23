@@ -465,6 +465,27 @@ fn replay_seed() {
         Ok("let-go") => let_go_config(2, 3_000),
         Ok("let-go-3") => let_go_config(3, 3_000),
         Ok("let-go-s3-up") => let_go_config(3, 0),
+        Ok("renewal-out") => moved_on_config(2, sim::epochs::OtherProposal::RenewalOut),
+        Ok("renewal-out-3") => moved_on_config(3, sim::epochs::OtherProposal::RenewalOut),
+        Ok("renewal-out-4") => moved_on_config(4, sim::epochs::OtherProposal::RenewalOut),
+        Ok("taken-again") => moved_on_config(2, sim::epochs::OtherProposal::TakenAgain),
+        Ok("taken-again-3") => moved_on_config(3, sim::epochs::OtherProposal::TakenAgain),
+        Ok("taken-again-4") => moved_on_config(4, sim::epochs::OtherProposal::TakenAgain),
+        Ok("kept-in-doubt") => moved_on_config(2, sim::epochs::OtherProposal::KeptInDoubt),
+        Ok("kept-in-doubt-3") => moved_on_config(3, sim::epochs::OtherProposal::KeptInDoubt),
+        Ok("kept-in-doubt-4") => moved_on_config(4, sim::epochs::OtherProposal::KeptInDoubt),
+        Ok("reclaim-in-doubt") => moved_on_config(2, sim::epochs::OtherProposal::ReclaimInDoubt),
+        Ok("reclaim-in-doubt-3") => moved_on_config(3, sim::epochs::OtherProposal::ReclaimInDoubt),
+        Ok("reclaim-in-doubt-4") => moved_on_config(4, sim::epochs::OtherProposal::ReclaimInDoubt),
+        Ok("closed-uncarried") => moved_on_config(2, sim::epochs::OtherProposal::ClosedUncarried),
+        Ok("closed-uncarried-3") => moved_on_config(3, sim::epochs::OtherProposal::ClosedUncarried),
+        Ok("closed-uncarried-4") => moved_on_config(4, sim::epochs::OtherProposal::ClosedUncarried),
+        Ok("unanswered") => moved_on_config(2, sim::epochs::OtherProposal::Unanswered),
+        Ok("unanswered-3") => moved_on_config(3, sim::epochs::OtherProposal::Unanswered),
+        Ok("unanswered-4") => moved_on_config(4, sim::epochs::OtherProposal::Unanswered),
+        Ok("unanswered-given") => moved_on_config(2, sim::epochs::OtherProposal::UnansweredGiven),
+        Ok("unanswered-given-3") => moved_on_config(3, sim::epochs::OtherProposal::UnansweredGiven),
+        Ok("unanswered-given-4") => moved_on_config(4, sim::epochs::OtherProposal::UnansweredGiven),
         Ok("two-proposers") => late_proposal_config(2, sim::epochs::OtherProposal::Own),
         Ok("two-proposers-3") => late_proposal_config(3, sim::epochs::OtherProposal::Own),
         Ok("flex-long") => flex_config(),
@@ -8402,6 +8423,76 @@ fn a_lease_released_after_the_ack_leaves_one_authority() {
     assert!(forced >= 18, "the lease was let go in {forced} of 24 runs");
 }
 
+/// The holder acks an epoch, and then the lease could move past the one it
+/// acked: a renewal that was out lands, or it claims the lease again after a
+/// release, or it ends a release in doubt with a renewal. The other members,
+/// back at S3, would leave the epoch then and take the lease over at its end,
+/// while the holder is still cut: it may hold no epoch with the lease it acked.
+fn moved_on_config(nodes: u64, other: sim::epochs::OtherProposal) -> SimConfig {
+    let mut config = late_proposal_config(nodes, other);
+    config.faults[0].kind = FaultKind::LateProposal {
+        other,
+        for_ms: 0,
+        holder_ms: 30_000,
+    };
+    if other == sim::epochs::OtherProposal::ClosedUncarried {
+        // (An epoch always carries a lease that lists no backup.)
+        config.core = std::sync::Arc::new(sim::run::backup_core_config);
+    }
+    config
+}
+
+fn moved_on(other: sim::epochs::OtherProposal) {
+    met_in(other, 18);
+}
+
+/// 24 runs without a failure, of which at least `least` met `other`.
+fn met_in(other: sim::epochs::OtherProposal, least: usize) {
+    let run = |seed, nodes| {
+        run_seed(seed, moved_on_config(nodes, other))
+            .unwrap_or_else(|e| panic!("{nodes} nodes, seed {seed}: {e}"));
+        sim::epochs::LET_GO.with(|l| l.get())
+    };
+    let forced = (0..8)
+        .flat_map(|seed| [(seed, 2), (seed, 3), (seed, 4)])
+        .filter(|(seed, nodes)| run(*seed, *nodes))
+        .count();
+    assert!(forced >= least, "{other:?} was met in {forced} of 24 runs");
+}
+
+#[test]
+fn a_renewal_that_lands_under_the_hold_leaves_one_authority() {
+    moved_on(sim::epochs::OtherProposal::RenewalOut);
+}
+
+#[test]
+fn a_restart_after_a_claim_in_an_epoch_leaves_one_authority() {
+    moved_on(sim::epochs::OtherProposal::TakenAgain);
+}
+
+#[test]
+fn a_restart_after_a_release_in_doubt_leaves_one_authority() {
+    moved_on(sim::epochs::OtherProposal::KeptInDoubt);
+}
+
+/// Another node has S3 back first, and sees the lease that an unanswered renewal of
+/// the holder left: the members of a two-node epoch, or the holder itself after it
+/// gave the hold away.
+#[test]
+fn an_unanswered_renewal_before_the_ack_leaves_one_authority() {
+    moved_on(sim::epochs::OtherProposal::Unanswered);
+    // (A holder gives the hold only with an empty journal: every third run or so.)
+    met_in(sim::epochs::OtherProposal::UnansweredGiven, 4);
+}
+
+/// What the holder sent before an epoch closed, or since, may stand in S3 when
+/// it acks the next one: that epoch's claim covers it.
+#[test]
+fn what_was_sent_before_a_close_is_in_the_next_claim() {
+    moved_on(sim::epochs::OtherProposal::ReclaimInDoubt);
+    moved_on(sim::epochs::OtherProposal::ClosedUncarried);
+}
+
 /// A member that has not heard its epoch's activation loses the holder and
 /// sees it again. It stays promised (`EpochMachine::note_live_members`):
 /// frozen, it would pass for a member of an activated epoch, take the lease
@@ -10061,6 +10152,27 @@ fn base_config(label: &str) -> SimConfig {
         "let-go" => let_go_config(2, 3_000),
         "let-go-3" => let_go_config(3, 3_000),
         "let-go-s3-up" => let_go_config(3, 0),
+        "renewal-out" => moved_on_config(2, sim::epochs::OtherProposal::RenewalOut),
+        "renewal-out-3" => moved_on_config(3, sim::epochs::OtherProposal::RenewalOut),
+        "renewal-out-4" => moved_on_config(4, sim::epochs::OtherProposal::RenewalOut),
+        "taken-again" => moved_on_config(2, sim::epochs::OtherProposal::TakenAgain),
+        "taken-again-3" => moved_on_config(3, sim::epochs::OtherProposal::TakenAgain),
+        "taken-again-4" => moved_on_config(4, sim::epochs::OtherProposal::TakenAgain),
+        "kept-in-doubt" => moved_on_config(2, sim::epochs::OtherProposal::KeptInDoubt),
+        "kept-in-doubt-3" => moved_on_config(3, sim::epochs::OtherProposal::KeptInDoubt),
+        "kept-in-doubt-4" => moved_on_config(4, sim::epochs::OtherProposal::KeptInDoubt),
+        "reclaim-in-doubt" => moved_on_config(2, sim::epochs::OtherProposal::ReclaimInDoubt),
+        "reclaim-in-doubt-3" => moved_on_config(3, sim::epochs::OtherProposal::ReclaimInDoubt),
+        "reclaim-in-doubt-4" => moved_on_config(4, sim::epochs::OtherProposal::ReclaimInDoubt),
+        "closed-uncarried" => moved_on_config(2, sim::epochs::OtherProposal::ClosedUncarried),
+        "closed-uncarried-3" => moved_on_config(3, sim::epochs::OtherProposal::ClosedUncarried),
+        "closed-uncarried-4" => moved_on_config(4, sim::epochs::OtherProposal::ClosedUncarried),
+        "unanswered" => moved_on_config(2, sim::epochs::OtherProposal::Unanswered),
+        "unanswered-3" => moved_on_config(3, sim::epochs::OtherProposal::Unanswered),
+        "unanswered-4" => moved_on_config(4, sim::epochs::OtherProposal::Unanswered),
+        "unanswered-given" => moved_on_config(2, sim::epochs::OtherProposal::UnansweredGiven),
+        "unanswered-given-3" => moved_on_config(3, sim::epochs::OtherProposal::UnansweredGiven),
+        "unanswered-given-4" => moved_on_config(4, sim::epochs::OtherProposal::UnansweredGiven),
         "two-proposers" => late_proposal_config(2, sim::epochs::OtherProposal::Own),
         "two-proposers-3" => late_proposal_config(3, sim::epochs::OtherProposal::Own),
         "metered-shared" => metered_shared_config(),
@@ -11594,6 +11706,26 @@ fn sweep_config() {
         probe_races[0].load(ord),
         probe_races[1].load(ord),
     );
+    // (A few seeds have no renewal, or no lease, to force it with.)
+    let forced = [
+        "let-go",
+        "renewal-out",
+        "taken-again",
+        "kept-in-doubt",
+        "reclaim-in-doubt",
+        "closed-uncarried",
+        "unanswered",
+    ];
+    if forced.iter().any(|l| label.starts_with(l)) {
+        let met = sim::epochs::LET_GO_RUNS.load(ord);
+        eprintln!("SWEEP-LET-GO {label}: the sequence was met in {met} of {seeds} seeds");
+        // (A hold is given only with an empty journal: in a quarter to a third.)
+        let share = if label.contains("-given") { 6 } else { 2 };
+        assert!(
+            seeds < 20 || met * share > seeds,
+            "{label} is about nothing"
+        );
+    }
     assert!(f.is_empty(), "failing seeds: {f:?}");
 }
 
@@ -16829,7 +16961,8 @@ fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
         // (227 until an epoch's first acknowledgement waited for its note.)
         ("flex-tight-late-applied", 344),
         ("flex-tight-late-applied-nocut", 63),
-        ("flex-tight-late-applied-shortcut", 213),
+        // (213 until a release in doubt renewed no lease in an epoch.)
+        ("flex-tight-late-applied-shortcut", 72),
     ] {
         let report = run_seed(seed, lr_config(label)).unwrap_or_else(|e| {
             panic!(
@@ -16848,12 +16981,16 @@ fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
 /// epochs waited for that lease to move, and the cluster never came to rest.
 /// The directed test is
 /// `only_an_object_past_the_carried_lease_settles_the_owed_reclaim`.
+///
+/// Seed 6179 left the path when a release in doubt stopped renewing its lease
+/// in an epoch. Seed 4276 is on it: any other object taken for a move, an
+/// operation ends unsettled although a sequencer was reachable (I4).
 #[test]
 fn a_carried_lease_its_holder_never_read_is_claimed_again_after_the_close() {
     let label = "flex-tight-late-applied-all+unsettled";
-    let report = run_seed(6179, lr_config(label)).unwrap_or_else(|e| {
+    let report = run_seed(4276, lr_config(label)).unwrap_or_else(|e| {
         panic!(
-            "{label} lr 6179: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+            "{label} lr 4276: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
              AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
         )
     });
@@ -30431,6 +30568,9 @@ fn i4_a_root_run_too_short_to_commit_is_none_in_time_not_a_violation() {
 /// The schedule moved; the fault this control needs is not gone. Of seeds
 /// 0..1,999 the finder gives 234, 506, 1040, 1345, 1587 and 1784; the pin runs
 /// 1040, whose span is the same before and after that change.)
+/// (A release in doubt sends no renewal in an epoch: seed 1040 reads its lease
+/// again 9 ms earlier and passes. Of seeds 0..1,999 the finder gives 593,
+/// 1266, 1358 and 1587; the pin runs 1587, which it gave before, too.)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -30438,10 +30578,10 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    let e = run_seed(1040, config).expect_err("seed 1040 still tells a violation");
+    let e = run_seed(1587, config).expect_err("seed 1587 still tells a violation");
     assert!(
         e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [27676, 28757]")
+            && e.contains("LeasePath during [26023, 26133]")
             && e.contains("(1 I4 "),
         "{e}"
     );
