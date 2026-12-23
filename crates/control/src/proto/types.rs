@@ -1871,6 +1871,8 @@ pub struct EpochStatus {
     /// ADR-99: why this node takes no part in epochs until it is restarted
     /// (a row of them could not be written).
     pub fault: Option<String>,
+    /// Why this node takes no write until S3 is back, e.g. a release in doubt.
+    pub writes_stopped: Option<String>,
     /// Proposals this node made (sent to its members).
     pub proposals: u64,
     /// Plan 30 §M10 counters (the core's): promises persisted and PUT;

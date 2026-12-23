@@ -1910,6 +1910,41 @@ that check them ([TESTING.md](../how-to-guides/development/TESTING.md),
 checked". Amends nothing yet; C1-C5 amend ADR-2, ADR-14, ADR-18, ADR-19,
 ADR-21, ADR-22, ADR-23 and ADR-25 as plan 43 §6 lists.
 
+**C1-1, when a doubt ends (2026-12-23)**: a conflict on a lease write proves
+that the object had another version when S3 answered, not that the write never
+lands: the store's client sends a request again after a server error (5xx, 408,
+409, 429), the answer is the last one's, and an earlier one lands once the
+object has the version it names again. A waiter that registers in the lease gives it
+another tag, and when it withdraws, the old body and with it the old tag are
+back. So a lease write that was not answered with success stays in doubt until
+S3 is seen with a version that it can no longer replace: another renewal, claim
+or `config_version`, never merely another tag. Until then
+- the version a reconfiguration would leave stays a constraint on
+  acknowledgements;
+- a holder whose release is in doubt stays fenced, until a renewal of its own
+  lands or the lease has run out;
+- a clear of an inherited mark is sent again over the body read, and no lock or
+  delegation is granted.
+
+The price: when S3 goes away right after a release got no answer or a conflict,
+and a continuation epoch forms, nobody can tell whether the release landed. The
+holder waits, fenced, until its lease has run out and then gives it up; nobody
+holds the epoch from then on. The node that gave up refuses every write at once
+(`EROFS`; `status.epoch.writes_stopped` and one log line say why). The other
+members don't know it: a write there is sent to that node again and again for up
+to 2 x TTL, and then ends in an error whose outcome is unknown. So the whole
+group writes nothing until S3 is back, however long that takes. Nothing
+acknowledged is lost, and writing starts again without an operator once S3 is
+back: the node that gave up closes the epoch and claims its lease again, and a
+write still waiting on another member goes through.
+
+A holder of the epoch itself doesn't wait, as no renewal may go out there. If the
+lease read is the held one but for the nodes waiting for it, it sends the release
+again over that read, three times at most; else, and after that, it gives the
+lease up. The body read becomes the held one first, so the next read is judged
+against the body the last release replaces. Of several releases under way only
+one can land: a released lease is no version any of them names.
+
 **C1-2 and C1-3 (plan 43)**: the class a row's answer waits for is decided
 when the row is journaled and stored with it (`RowClass`; the fast path's
 rows carry the class the core published with its gate; the one change

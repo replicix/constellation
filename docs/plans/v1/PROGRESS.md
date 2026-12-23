@@ -73807,3 +73807,43 @@ withdraws brings the replaced body back.
 Three pinned seeds under slow lease reads left their path, because the renewal
 that ends a release in doubt is not sent in an epoch: 6179 (now 4276), 213 (now
 72) and 1040 (now 1587; 593, 1266 and 1358 would do as well).
+
+## epochlate, part 5: a waiter's name, or a conflict, settles no lease write (2026-12-23)
+
+A lease write that got no answer, or a conflict, was taken for failed as soon as
+the lease had another tag. Both are wrong. The tag is a hash of the body: a
+waiter that registers changes it, and when it withdraws, the old body and tag are
+back. And the store's client may have sent the request before: the conflict is
+the last one's answer, the earlier one may still land.
+
+- A reconfiguration that lists a backup: the holder acknowledged rows on its own
+  disk alone, the write landed, the holder died, and the backup took over
+  without them.
+- A release that got a conflict: the holder lifted its fence on the read alone,
+  or with no read at all. The release landed, and anybody could take the lease
+  beside a holder that went on acknowledging.
+- The clear of an inherited mark: locks were granted while it could still land.
+
+Such a write now counts as lost only once the lease has another renewal, claim or
+`config_version`. Core tests, all failing before:
+`a_reconfig_that_lands_on_a_body_come_back_loses_no_acknowledged_row` (up to the
+takeover), `a_release_that_conflicts_keeps_the_fence_until_it_cannot_land`,
+`a_clear_in_doubt_rereads_before_any_grant`. The driver's guard over a journal
+with rows answers `NotSent` instead of a conflict, so the lease is kept at once
+(`a_release_that_was_not_sent_keeps_the_lease_without_s3`).
+
+Under an epoch hold no renewal may go out. If only the waiting nodes changed, the
+release is sent again over the lease read, which is the held one from then on,
+three times at most (`a_release_under_an_epoch_hold_that_conflicts_is_sent_again`).
+Over any other change it isn't, and the lease is given up
+(`a_release_in_doubt_is_not_sent_again_over_another_change`).
+
+Cost: after a conflict a release needs one renewal more before the holder goes
+on. With S3 gone at that moment and an epoch formed, the holder gives the lease
+up when it runs out, and the group writes nothing until S3 is back
+(`status.epoch.writes_stopped`); it goes on by itself then, also with a write
+that waited on another member
+(simulator: `writes_go_on_by_themselves_after_an_epoch_that_nobody_holds`). The
+other members don't hear that nobody holds the epoch: a write there waits out
+its deadline. The simulator cannot force
+this: its store counts tags up, so none ever comes back.

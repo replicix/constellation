@@ -5803,7 +5803,7 @@ impl Driver {
                             Ok(true)
                         ) =>
                 {
-                    S3Result::LeasePut(Err(CasFailure::Conflict))
+                    S3Result::LeasePut(Err(CasFailure::NotSent))
                 }
                 S3Op::LeaseSwap { lease, tag } => {
                     oracles.leases.note_attempt(id, lease.epoch, permit);

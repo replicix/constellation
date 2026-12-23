@@ -742,6 +742,11 @@ impl Core {
         self.set_phase(Phase::ReleaseReread { in_doubt: true }, op);
     }
 
+    /// The in-doubt release's CAS is out again.
+    pub(super) fn set_phase_release(&mut self, op: OpId) {
+        self.set_phase(Phase::Release, Some(op));
+    }
+
     /// The in-doubt release's renewal CAS is out.
     pub(super) fn set_phase_release_renew(&mut self, sent: Lease, op: OpId) {
         self.set_phase(
@@ -4156,6 +4161,7 @@ impl Core {
         // Unmarked, nothing may be left behind after all: no renewal is
         // served until the CAS is settled (`release_unmarked_in_flight`).
         self.lk.release_unmarked = !duty;
+        self.release_again = 0;
         let released = lease.released_granting(duty);
         let op = self.issue_s3(
             S3Op::LeaseSwap {
@@ -7069,7 +7075,18 @@ impl Core {
             (Phase::Release, S3Result::LeasePut(Ok(_))) => {
                 self.release_landed(now, kind, replica, out)
             }
-            (Phase::Release, S3Result::LeasePut(Err(CasFailure::Conflict))) => {
+            // A write came after the flush (the driver's guard): the lease is
+            // kept, and the next round decides again. Not if an earlier send
+            // of this release may still land.
+            (Phase::Release, S3Result::LeasePut(Err(CasFailure::NotSent)))
+                if self.release_again == 0 =>
+            {
+                self.release_job_tail(now, kind, replica, out);
+            }
+            (
+                Phase::Release,
+                S3Result::LeasePut(Err(CasFailure::Conflict | CasFailure::NotSent)),
+            ) => {
                 let op = self.issue_s3(S3Op::LeaseGet, S3For::Job, out);
                 self.set_phase(Phase::ReleaseReread { in_doubt: false }, Some(op));
             }

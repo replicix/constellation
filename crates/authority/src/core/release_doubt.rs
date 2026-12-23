@@ -38,9 +38,18 @@
 //! changes the object's version, so the failed PUT can never apply after it,
 //! and the fence is lifted only when it lands: only the node's own CAS lifts
 //! the fence. Where the node may not wait (a shutdown, an epoch hold, no
-//! honour left) it gives the lease up instead of keeping it. A release that
-//! failed with a conflict (`in_doubt: false`: the PUT was answered) has no
-//! late PUT behind it and keeps the lease on the read alone. A renewal that
+//! honour left) it gives the lease up instead of keeping it. Under an epoch
+//! hold it first sends the release again, over the lease read: no renewal may
+//! go out there, and that changes the object's version just as well. Whichever
+//! of the two lands, the lease is released; and no later tenure or renewal has
+//! the body the first one names (`Lease::renewal_key`).
+//!
+//! A release that failed with a conflict is no less in doubt. The store's
+//! client sends a request again after a server error, and the conflict answers
+//! the last one: an earlier one may still land, once the
+//! waiter that changed the tag has withdrawn. Only a lease read with another
+//! renewal, or another `config_version`, rules that out
+//! (`same_but_for_names`), and keeps the lease on the read alone. A renewal that
 //! conflicts reads again, one that gets no answer leaves the wait as it was.
 //!
 //! The decision table is the re-read's ([`Core::resolve_release_doubt`]).
@@ -53,6 +62,7 @@
 //! a peer's settle's `Held` holds its deadline while the term lasts (ADR-85).
 
 use super::jobs::JobKind;
+use super::lease::same_but_for_names;
 use super::{Core, S3For, Timer};
 use crate::action::{Action, S3Op};
 use crate::event::{PeerMsg, ProbedLease, S3Result};
@@ -61,6 +71,18 @@ use crate::replica::Replica;
 use constellation_types::Code;
 use replicix_objcas::{Lease, LeaseTag};
 use std::collections::BTreeMap;
+
+/// How often a release is sent again: each conflict takes a write of another
+/// node, and past this the lease is given up.
+const RELEASE_AGAIN_MAX: u32 = 3;
+
+/// `cur` is `held` but for the nodes it names as waiting: a node registered or
+/// withdrew, and nothing else happened to the lease.
+fn only_names_differ(cur: &Lease, held: &Lease) -> bool {
+    let mut cur = cur.clone();
+    cur.wanted_by.clone_from(&held.wanted_by);
+    cur == *held
+}
 
 /// The state of a release in doubt that is waiting for a read to resolve it
 /// (`Core::release_unresolved`). The job stays in `Phase::ReleaseReread {
@@ -83,7 +105,7 @@ pub(crate) struct ReleaseUnresolved {
 #[derive(Debug)]
 pub(crate) enum DoubtRead {
     /// This node's own re-read, with the tag it returned. `in_doubt`: the
-    /// release CAS it follows got no answer (a late PUT may be behind it).
+    /// release CAS it follows got no answer (`false`: a conflict).
     Own {
         object: Option<(Lease, LeaseTag)>,
         in_doubt: bool,
@@ -108,6 +130,24 @@ impl Core {
     #[must_use]
     pub fn release_in_doubt(&self) -> bool {
         self.release_unresolved.is_some()
+    }
+
+    /// Why this node takes no write because of a release in doubt
+    /// (`status.epoch.writes_stopped`).
+    pub(crate) fn writes_stopped(&self) -> Option<&'static str> {
+        if self.release_in_doubt() {
+            Some("release in doubt, waiting for S3")
+        } else if self.epoch.active && self.epoch_carried_given_up() {
+            // (After a restart only the release record tells it from another
+            // cause of an owed move.)
+            if self.pr.released == self.pr.given_up {
+                Some("this node gave its lease up with the release in doubt, so nobody holds the continuation epoch: writes start again once S3 is back")
+            } else {
+                Some("nobody holds the continuation epoch, which carries this node's lease: writes start again once S3 is back")
+            }
+        } else {
+            None
+        }
     }
 
     /// The job tail every exit of the release re-read shares: the release is
@@ -160,7 +200,7 @@ impl Core {
                 );
                 self.set_release_reread_phase(None);
             }
-            Err(e) if in_doubt => {
+            Err(e) => {
                 if self.may_wait_unresolved(now) {
                     tracing::warn!(
                         node = self.cfg.node_id,
@@ -176,10 +216,6 @@ impl Core {
                     "lease re-read failed after a release in doubt; giving the lease up"
                 );
                 self.give_up_release_in_doubt(now, &mine, replica, out);
-                self.release_job_tail(now, kind, replica, out);
-            }
-            Err(e) => {
-                tracing::warn!(node = self.cfg.node_id, error = %e.0, "lease re-read failed");
                 self.release_job_tail(now, kind, replica, out);
             }
         }
@@ -389,8 +425,8 @@ impl Core {
     /// | read | decision |
     /// |---|---|
     /// | this node, the held epoch, released | the release landed |
-    /// | this node, the held epoch, standing, own read, no wait began | kept (`renewed`) |
-    /// | the same, after the wait began | a renewal CAS; kept when it lands ([`Core::on_release_renew`]) |
+    /// | this node, the held epoch, standing, own read | a renewal CAS; kept when it lands ([`Core::on_release_renew`]) |
+    /// | the same after a conflict, no wait began, not the body released | kept (`renewed`) |
     /// | the same, a peer's read | inconclusive: still fenced (`release_unresolved_kept_by_peer`) |
     /// | this node, an older epoch, a peer's read | inconclusive |
     /// | another holder, a later epoch, or no object | deposed |
@@ -418,7 +454,13 @@ impl Core {
             .as_ref()
             .map(|st| st.mine)
             .unwrap_or((mine.epoch, mine.expires_unix_ms, mine.holder_expires_ms));
-        let read_in_doubt = matches!(read, DoubtRead::Own { in_doubt: true, .. });
+        let read_in_doubt = match &read {
+            DoubtRead::Own {
+                object: Some((cur, _)),
+                in_doubt,
+            } => *in_doubt || same_but_for_names(cur, &mine),
+            _ => false,
+        };
         let decision = match read {
             DoubtRead::Own {
                 object: Some((cur, _)),
@@ -474,6 +516,12 @@ impl Core {
             matches!((&decision, &read_in_doubt), (Decision::KeptOwn(..), true));
         if own_in_doubt_kept && self.release_unresolved.is_none() {
             if !self.may_wait_unresolved(now) {
+                if let Decision::KeptOwn(cur, tag) = &decision {
+                    if self.may_release_again() && only_names_differ(cur, &mine) {
+                        self.release_in_doubt_again(now, cur, tag.clone(), out);
+                        return;
+                    }
+                }
                 tracing::warn!(
                     node = self.cfg.node_id,
                     "a re-read showed the lease standing after a release in doubt, and the node may not wait for a renewal; giving the lease up"
@@ -530,6 +578,34 @@ impl Core {
             Decision::Inconclusive => return,
         }
         self.release_job_tail(now, kind, replica, out);
+    }
+
+    /// Under an epoch hold, and no shutdown waits for the release's end.
+    fn may_release_again(&self) -> bool {
+        self.lease.epoch_held()
+            && !self.job_is_stop_flush()
+            && !self.stop_flush_queued()
+            && self.release_again < RELEASE_AGAIN_MAX
+    }
+
+    /// Release the lease read, `cur`: the held one but for the nodes it names
+    /// ([`only_names_differ`]). It is held from here on: the next read is
+    /// judged against the body this release replaces, not an earlier one's.
+    /// The release record on disk covers it, and the mark is the first
+    /// release's: the fence is up, so nothing was granted since.
+    fn release_in_doubt_again(
+        &mut self,
+        now: Now,
+        cur: &Lease,
+        tag: LeaseTag,
+        out: &mut Vec<Action>,
+    ) {
+        self.lease.renewed(now, cur.clone(), tag.clone());
+        self.release_again += 1;
+        self.stats.release_unresolved_again += 1;
+        let lease = cur.released_granting(!self.lk.release_unmarked);
+        let op = self.issue_s3(S3Op::LeaseSwap { lease, tag }, S3For::Job, out);
+        self.set_phase_release(op);
     }
 
     /// The node's own re-read shows the lease standing after the wait began:
@@ -620,6 +696,11 @@ impl Core {
         if self.epoch_refuses_writes() {
             // Nobody holds the epoch now: what waits for the lease hears
             // `EROFS` at once, not at its deadline.
+            tracing::warn!(
+                node = self.cfg.node_id,
+                epoch = mine.epoch,
+                "nobody holds the continuation epoch: its release is in doubt; no write until S3 is back"
+            );
             self.refuse_waiting_for_lease(now, Code::ReadOnly, replica, out);
         }
     }

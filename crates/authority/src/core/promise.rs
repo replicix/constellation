@@ -278,8 +278,8 @@ pub(crate) struct PromiseState {
     /// When (wait clock) the job's release waited for its record: the
     /// release latency the off-core write adds (`on_release_record_persisted`).
     pub release_asked: Option<WaitMs>,
-    /// The lease this process gave up with its release in doubt (the
-    /// re-read failed too): while the open epoch carries it and nobody
+    /// The lease this node gave up with its release in doubt (the re-read
+    /// failed too), or, after a restart, owes the move of: while the open epoch carries it and nobody
     /// holds the epoch, writes are refused (`epoch_refuses_writes`).
     pub given_up: Option<(Epoch, i64)>,
     /// This node closed its epoch while owning the hold, and its journal
@@ -344,6 +344,11 @@ impl Core {
         self.pr.restore_pending = false;
         self.hold_rec_load(replica);
         self.pr.owes_move = replica.epoch_owes_move();
+        // No hold is taken on that lease again: nobody holds the epoch,
+        // unless this node gave its hold to another one.
+        let hold_given = matches!(self.hold_record(), Some(HoldRecord::Given { key, .. })
+            if self.pr.owes_move == Some((key.epoch, key.expires_unix_ms)));
+        self.pr.given_up = self.pr.owes_move.filter(|_| !hold_given);
         self.pr.release_record = replica.lease_released();
         if self.pr.release_record.is_some() {
             self.pr.released = self.pr.release_record;

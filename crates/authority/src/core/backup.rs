@@ -383,7 +383,7 @@ const HOUSEKEEPING_MS: i64 = 50;
 /// Plan 43 C7-F F-a0 (b): the least time between two attempts to clear an
 /// inherited mark (or two reads that settle one): a failed CAS is not
 /// retried on every event.
-const CLEAR_RETRY_MS: i64 = 1_000;
+pub(super) const CLEAR_RETRY_MS: i64 = 1_000;
 /// The longest a holder's [`PeerMsg::BackupHold`] holds this node's seal
 /// watch, whatever it asks.
 pub const BACKUP_HOLD_MAX_MS: u64 = 30_000;
@@ -572,8 +572,6 @@ pub(crate) struct Reconfig {
     /// retry against a fresher object marks too, whatever the duty is by
     /// then.
     marks: bool,
-    /// The version the CAS is conditioned on (`LeaseState::reconfig_doubt`).
-    tag: LeaseTag,
     /// The node being added or removed (for the counters).
     add: Option<NodeId>,
     remove: Option<NodeId>,
@@ -1536,6 +1534,8 @@ pub struct AckView {
     /// The same, also when nobody has asked since
     /// (`status.lease.waiting_for_group`).
     pub last_group_wait: Option<super::seal_tail::WaitingForGroup>,
+    /// `Core::writes_stopped`.
+    pub writes_stopped: Option<&'static str>,
     /// The member copies this node keeps of epochs it sealed.
     pub member_copies: usize,
     /// The persisted seal could not be read since the start: `sealed_epoch`
@@ -1654,6 +1654,7 @@ impl Core {
                 .collect(),
             waiting_for_group: self.asking_group(self.clk),
             last_group_wait: self.waiting_for_group(self.clk),
+            writes_stopped: self.writes_stopped(),
             member_copies: self.bk.member_epochs.len(),
             sealed_unread: self.bk.sealed_unread,
             lone: self.root_lone() || self.dl.reported.values().any(|r| r.commit.is_singleton()),
@@ -2293,11 +2294,12 @@ impl Core {
             .reconfig_doubt
             .iter()
             .flat_map(|d| d.sets.iter().map(Vec::as_slice));
-        let out = self.lease.held.iter().filter_map(|(held, tag)| {
+        let out = self.lease.held.iter().filter_map(|(held, _)| {
             self.ack
                 .reconfig
                 .as_ref()
-                .filter(|r| r.tag == *tag && (r.remove.is_some() || held.backups.is_empty()))
+                .filter(|r| self.lease.change_may_land(&r.lease))
+                .filter(|r| r.remove.is_some() || held.backups.is_empty())
                 .map(|r| r.lease.backups.as_slice())
         });
         doubt.chain(out)
@@ -3794,13 +3796,13 @@ impl Core {
         let none: &[NodeId] = &[];
         let (doubt, out) = match &self.lease.held {
             None => (none, none),
-            Some((held, tag)) => (
+            Some((held, _)) => (
                 self.lease
                     .reconfig_doubt
                     .as_ref()
                     .map_or(none, |d| d.backups.as_slice()),
                 match &self.ack.reconfig {
-                    Some(r) if held.backups.is_empty() && r.tag == *tag => {
+                    Some(r) if held.backups.is_empty() && self.lease.change_may_land(&r.lease) => {
                         r.lease.backups.as_slice()
                     }
                     _ => none,
@@ -4155,7 +4157,6 @@ impl Core {
             || !self.ack.renew_held_deleg.is_empty()
             || self.lease_cas_in_flight()
             || self.tenure_duty_live(now, replica)
-            || !replica.delegation_table().is_empty()
         {
             return;
         }
@@ -4165,6 +4166,11 @@ impl Core {
             epoch = lease.epoch,
             "nothing the inherited mark stands on is live any more: clearing it"
         );
+        self.stats.mark_clears += 1;
+        self.issue_clear(&lease, tag, out);
+    }
+
+    fn issue_clear(&mut self, lease: &Lease, tag: LeaseTag, out: &mut Vec<Action>) {
         let sent = lease.without_granted_delegations();
         let op = self.issue_s3(
             S3Op::LeaseSwap {
@@ -4176,7 +4182,6 @@ impl Core {
         );
         self.ack.unmarking = Some(op);
         self.ack.unmark_sent = Some(sent);
-        self.stats.mark_clears += 1;
     }
 
     /// Read the lease to settle a `ClearMark` (`unmarking` is the read).
@@ -4205,12 +4210,15 @@ impl Core {
                     }
                 }
                 self.ack.mark_inherited = false;
+                self.ack.unmark_unsettled = false;
             }
             // A conflict, a failure, an answer lost: the object may be
             // either version. The lease is read before anything else.
+            // Once it was sent again, at the pace of the housekeeping.
             _ => {
-                self.ack.unmark_unsettled = true;
-                self.issue_clear_reread(out);
+                if !std::mem::replace(&mut self.ack.unmark_unsettled, true) {
+                    self.issue_clear_reread(out);
+                }
             }
         }
     }
@@ -4245,11 +4253,27 @@ impl Core {
             S3Result::LeaseGet(Ok(Some((cur, tag))))
                 if cur.holder == self.cfg.node_id && cur.epoch == mine.epoch =>
             {
-                // Whichever mark it has: the clear landed or it did not.
+                self.lease.renewed(now, cur.clone(), tag.clone());
+                let sent = self.ack.unmark_sent.as_ref();
+                if sent.is_some_and(|sent| self.lease.change_may_land(sent)) {
+                    // Not landed, but it still may: sent again over the body
+                    // read, both say the same. (Beside a renewal or a release
+                    // only the next read tells. No duty is expected: until
+                    // this is settled `tenure_marked` is false, so nothing is
+                    // granted. With one, the next renewal settles it.)
+                    if !self.lease_cas_in_flight()
+                        && !self.lease.releasing
+                        && !self.tenure_duty_live(now, replica)
+                    {
+                        self.ack.last_clear_try = now.wait;
+                        self.issue_clear(&cur, tag, out);
+                    }
+                    return;
+                }
+                // Whichever mark it has: the clear landed or never will.
                 if !cur.granted_delegations {
                     self.ack.mark_inherited = false;
                 }
-                self.lease.renewed(now, cur, tag);
                 self.ack.unmark_unsettled = false;
                 self.reconcile_peers_with_lease();
             }
@@ -5491,7 +5515,7 @@ impl Core {
         self.issue_s3(
             S3Op::LeaseSwap {
                 lease: new.clone(),
-                tag: tag.clone(),
+                tag,
             },
             S3For::Reconfig,
             out,
@@ -5501,7 +5525,6 @@ impl Core {
             lease: new,
             attempts: 1,
             marks,
-            tag,
             add,
             remove,
             read_gen: 0,
@@ -5593,6 +5616,8 @@ impl Core {
                 self.reconcile_peers_with_lease();
             }
             S3Result::LeasePut(Err(crate::event::CasFailure::Conflict)) => {
+                // (`same_but_for_names`: no proof that it never lands.)
+                self.doubt_reconfig(&r.lease);
                 self.issue_s3(S3Op::LeaseGet, S3For::ReconfigReread, out);
                 self.ack.reconfig = Some(Reconfig {
                     read_gen: self.lease.held_gen(),
@@ -5600,28 +5625,7 @@ impl Core {
                 });
             }
             _ => {
-                // Plan 43 C7-F F-a0 L3: an answer lost may hide a CAS that
-                // landed: S3 may hold this version while this node holds
-                // the one it replaced, until the lease is next adopted from
-                // S3. Sealable and unmarked, nothing is answered unheld
-                // meanwhile (`reconfig_in_doubt`); and whatever it lists
-                // may seal this tenure, so acknowledgements rest on those
-                // nodes too (`durable_jseq`).
-                if self.lease.held.as_ref().is_some_and(|(_, t)| *t == r.tag) {
-                    let d = self.lease.reconfig_doubt.get_or_insert_default();
-                    d.unmarked_sealable |= lease_fast(&r.lease) && !r.lease.granted_delegations;
-                    for b in &r.lease.backups {
-                        if !d.backups.contains(b) {
-                            d.backups.push(*b);
-                        }
-                    }
-                    // Plan 43 C1-1: the set itself too, an empty one
-                    // included: acknowledgements rest on each version in
-                    // doubt as a whole (`ack_constraint_sets`).
-                    if !d.sets.contains(&r.lease.backups) {
-                        d.sets.push(r.lease.backups.clone());
-                    }
-                }
+                self.doubt_reconfig(&r.lease);
                 tracing::warn!(
                     node = self.cfg.node_id,
                     "backup reconfiguration CAS failed; retrying later"
@@ -5630,6 +5634,31 @@ impl Core {
         }
         self.report_durable(replica);
         self.complete_ready(now, replica, out);
+    }
+
+    /// Plan 43 C7-F F-a0 L3: a reconfiguration CAS that may have landed, or
+    /// may yet: S3 may hold this version while this node holds the one it
+    /// replaced, until the lease is next adopted from S3. Sealable and
+    /// unmarked, nothing is answered unheld meanwhile (`reconfig_in_doubt`);
+    /// and whatever it lists may seal this tenure, so acknowledgements rest on
+    /// those nodes too (`durable_jseq`).
+    fn doubt_reconfig(&mut self, sent: &Lease) {
+        if !self.lease.change_may_land(sent) {
+            return;
+        }
+        let d = self.lease.reconfig_doubt.get_or_insert_default();
+        d.unmarked_sealable |= lease_fast(sent) && !sent.granted_delegations;
+        for b in &sent.backups {
+            if !d.backups.contains(b) {
+                d.backups.push(*b);
+            }
+        }
+        // Plan 43 C1-1: the set itself too, an empty one included:
+        // acknowledgements rest on each version in doubt as a whole
+        // (`ack_constraint_sets`).
+        if !d.sets.contains(&sent.backups) {
+            d.sets.push(sent.backups.clone());
+        }
     }
 
     pub(crate) fn on_reconfig_reread(
@@ -5689,7 +5718,7 @@ impl Core {
                     self.issue_s3(
                         S3Op::LeaseSwap {
                             lease: new.clone(),
-                            tag: tag.clone(),
+                            tag,
                         },
                         S3For::Reconfig,
                         out,
@@ -5699,7 +5728,6 @@ impl Core {
                         lease: new,
                         attempts: r.attempts + 1,
                         marks,
-                        tag,
                         ..r
                     });
                 } else {

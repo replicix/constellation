@@ -2420,6 +2420,8 @@ pub struct Stats {
     pub release_unresolved_gave_up: u64,
     /// Renewal CASes a kept re-read made before lifting the fence.
     pub release_unresolved_renewals: u64,
+    /// Releases in doubt sent again over the lease read (`release_doubt.rs`).
+    pub release_unresolved_again: u64,
     pub release_unresolved_inconclusive: u64,
     pub release_unresolved_held: u64,
     /// ADR-85: of those, the replies to a peer's settle that hold its
@@ -3942,6 +3944,8 @@ pub struct Core {
     /// looks for the lease's state until a read resolves it
     /// (`release_doubt.rs`).
     release_unresolved: Option<release_doubt::ReleaseUnresolved>,
+    /// How often the release in the slot was sent again (`release_doubt.rs`).
+    release_again: u32,
     clients: BTreeMap<Rid, client::ClientOp>,
     /// Rids answered `InDoubt` and not yet resubmitted.
     in_doubt_rids: std::collections::BTreeSet<Rid>,
@@ -4216,6 +4220,7 @@ impl Core {
             pending_flushes: Vec::new(),
             flush_floor_timer: None,
             release_unresolved: None,
+            release_again: 0,
             clients: BTreeMap::new(),
             in_doubt_rids: std::collections::BTreeSet::new(),
             unsettled_designation_rids: std::collections::BTreeSet::new(),

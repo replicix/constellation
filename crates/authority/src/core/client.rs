@@ -5457,7 +5457,7 @@ impl Core {
 
     /// The active epoch carries the lease this node gave up in doubt, and
     /// it holds no epoch.
-    fn epoch_carried_given_up(&self) -> bool {
+    pub(super) fn epoch_carried_given_up(&self) -> bool {
         !self.lease.epoch_held()
             && self.lease.held.is_none()
             && self

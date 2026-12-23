@@ -2916,7 +2916,7 @@ pub fn split_name(meta: &Meta, name: &str) -> (u64, String) {
 
 /// `None`: a `Link` whose source name this replica does not have (the
 /// kernel's `link` fails its lookup before anything is sent).
-fn mutate_op(meta: &Meta, op: &NsOp) -> Option<MutateOp> {
+pub(super) fn mutate_op(meta: &Meta, op: &NsOp) -> Option<MutateOp> {
     Some(match op {
         NsOp::Create(name) => {
             let (parent, name) = split_name(meta, name);

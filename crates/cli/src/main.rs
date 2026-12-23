@@ -1980,6 +1980,9 @@ fn run() -> Result<()> {
             if let Some(line) = render_waiting_for_group(&s.lease) {
                 eprintln!("{line}");
             }
+            if let Some(why) = &s.epoch.writes_stopped {
+                eprintln!("no writes on this node: {why}");
+            }
             for line in render_waiting_generations(&s.delegation) {
                 eprintln!("{line}");
             }

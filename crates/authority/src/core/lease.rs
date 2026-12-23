@@ -283,9 +283,9 @@ pub struct LeaseState {
     /// outcome unknown (an answer lost: each may have landed) while this
     /// version was held: S3 may hold one of them instead. Until a version
     /// is next adopted from S3 (`renewed`: a renewal, a re-read, a mark
-    /// CAS; `adopt`), which settles the question. A read that carries the
-    /// held version's own tag does not: it may have been served before the
-    /// CAS landed.
+    /// CAS; `adopt`), which settles the question. A read of the held version
+    /// itself does not, whatever its `wanted_by` and its tag: the CAS may
+    /// land later.
     pub reconfig_doubt: Option<ReconfigDoubt>,
     /// Counts every change of the held body (adoption, renewal, release,
     /// loss): a lease read issued at one count and answered at the same one
@@ -314,7 +314,27 @@ pub struct ReconfigDoubt {
     pub sets: Vec<Vec<NodeId>>,
 }
 
+/// Whether the two lease bodies differ in the nodes they name as waiting
+/// (`wanted_by`) or retired at most. A waiter withdraws and brings the earlier
+/// body back, tag and all: a write over that body may still land then, also
+/// one answered with a conflict (the store's client sends a request again, and
+/// the answer is the last one's). No other change is ever undone: a renewal
+/// or a claim has a new [`Lease::renewal_key`], a release ends the tenure, and
+/// the rest has a new `config_version`.
+pub(super) fn same_but_for_names(a: &Lease, b: &Lease) -> bool {
+    a.renewal_key() == b.renewal_key() && a.config_version == b.config_version
+}
+
 impl LeaseState {
+    /// `sent`, a change of the held lease with a new `config_version` (a
+    /// reconfiguration, a mark's clear), may still land: the held version is
+    /// the one it replaces.
+    pub(crate) fn change_may_land(&self, sent: &Lease) -> bool {
+        self.held.as_ref().is_some_and(|(held, _)| {
+            held.renewal_key() == sent.renewal_key() && held.config_version < sent.config_version
+        })
+    }
+
     pub fn epoch(&self) -> Option<Epoch> {
         self.epoch_hold
             .or_else(|| self.held.as_ref().map(|(l, _)| l.epoch))
@@ -1113,11 +1133,14 @@ impl LeaseState {
         }
         self.last_seen = Some(lease.clone());
         self.observe_own(now, &lease, &tag);
-        // A read that carries the held tag is the held version again: if a
-        // reconfiguration CAS of ours was answered lost, the read may have
-        // been served before it landed, and says nothing of it. Only a
-        // version other than the held one settles the doubt.
-        let same_version = self.held.as_ref().is_some_and(|(_, t)| *t == tag);
+        // If a reconfiguration CAS of ours was answered lost, a read of the
+        // body it replaces may have been served before it landed, and says
+        // nothing of it. Nor does that body with other names in `wanted_by`,
+        // under another tag: once they are withdrawn it is back, tag and all.
+        let same_version = self
+            .held
+            .as_ref()
+            .is_some_and(|(held, _)| same_but_for_names(held, &lease));
         self.last_config_version = lease.config_version;
         self.object_has(lease.expires_unix_ms);
         self.held = Some((lease, tag));

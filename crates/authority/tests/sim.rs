@@ -8470,6 +8470,29 @@ fn a_restart_after_a_release_in_doubt_leaves_one_authority() {
     moved_on(sim::epochs::OtherProposal::KeptInDoubt);
 }
 
+/// S3 goes away while the holder waits for the answer to its release, an epoch
+/// forms, and the holder gives the lease up: nobody holds the epoch. S3 back,
+/// writing starts again by itself, also with a write that waited on another
+/// member (`given_up` checks the answers).
+#[test]
+fn writes_go_on_by_themselves_after_an_epoch_that_nobody_holds() {
+    let run = |seed, nodes| {
+        let mut config = late_proposal_config(nodes, sim::epochs::OtherProposal::GivenUp);
+        config.faults[0].kind = FaultKind::LateProposal {
+            other: sim::epochs::OtherProposal::GivenUp,
+            for_ms: 0,
+            holder_ms: 4_000,
+        };
+        run_seed(seed, config).unwrap_or_else(|e| panic!("{nodes} nodes, seed {seed}: {e}"));
+        sim::epochs::LET_GO.with(|l| l.get())
+    };
+    let met = (0..8)
+        .flat_map(|seed| [(seed, 2), (seed, 3), (seed, 4)])
+        .filter(|(seed, nodes)| run(*seed, *nodes))
+        .count();
+    assert!(met >= 18, "nobody held the epoch in {met} of 24 runs");
+}
+
 /// Another node has S3 back first, and sees the lease that an unanswered renewal of
 /// the holder left: the members of a two-node epoch, or the holder itself after it
 /// gave the hold away.

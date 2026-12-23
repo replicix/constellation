@@ -1781,7 +1781,9 @@ pub enum S3Result {
 /// and its own-write recognition in *before* the core sees a result, so
 /// the core only ever distinguishes "lost" from "the store failed", and
 /// from "the driver did not send it" (in an epoch the core may not have heard
-/// of: `Core::withholds`).
+/// of: `Core::withholds`; a release over a journal with rows). Only the last
+/// proves that it never lands: a request may have been sent more than once, and
+/// the race lost is the last one's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasFailure {
     Conflict,

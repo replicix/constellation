@@ -1439,6 +1439,12 @@ Operational rules:
   retired with `constellation leave --node-id`, which also fences its
   leases. On a member of the frozen epoch the holder carries, the leave
   fences without retiring; run it again on the root that takes over.
+- When S3 goes away while a holder gives its lease back, and a continuation
+  epoch forms, the group takes no writes until S3 is back: only S3 can tell
+  whether the lease was given back. `status.epoch.writes_stopped` on that node
+  says so; writes there get `EROFS`, those on the other members wait up to twice
+  the lease TTL and then fail with an unknown outcome. Nothing acknowledged is
+  lost, and no command is needed once S3 is back.
 - A member that acked a continuation epoch and heard neither that it became
   active nor that it was dropped asks the other members, and until one that
   knows answers it takes no lease over, also when S3 is back.

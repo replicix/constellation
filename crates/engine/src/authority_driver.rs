@@ -1271,22 +1271,21 @@ pub(crate) fn cas_failure(e: impl Into<StoreError>) -> CasFailure {
 ///
 /// A journal that cannot be read is not an empty one: one transient read
 /// error would release over an acknowledged row that never shipped (I1/I5).
-/// It fails the CAS too, as `Conflict` and not `Failed`, like a journal with
-/// rows in it: the CAS was never sent, so it cannot have landed, and `Failed`
-/// would make the core treat the release as in doubt (a wait, a renewal CAS,
-/// and a give-up if nothing resolves it, over rows that never shipped). `Conflict` re-reads the lease with
-/// `in_doubt: false`: a failed re-read keeps the lease and the next round
-/// decides again.
+/// It holds the CAS back too, like a journal with rows in it. The answer is
+/// `NotSent`, the one that proves the release cannot land: the core keeps the
+/// lease, and the next round decides again. `Conflict` and `Failed` would put
+/// the release in doubt (a wait, a renewal CAS, and a give-up if nothing
+/// resolves it, over rows that never shipped).
 fn release_guard(meta: &Meta) -> Result<(), CasFailure> {
     match constellation_meta::MetaStore::journal_is_empty(meta) {
         Ok(true) => Ok(()),
         Ok(false) => {
             tracing::debug!("a write landed before the release; keeping the lease");
-            Err(CasFailure::Conflict)
+            Err(CasFailure::NotSent)
         }
         Err(e) => {
             tracing::warn!(error = %e, "reading the journal before the release failed; keeping the lease");
-            Err(CasFailure::Conflict)
+            Err(CasFailure::NotSent)
         }
     }
 }
@@ -9882,18 +9881,12 @@ mod tests {
         meta.create(constellation_fs_core::types::ROOT_INO, "f", 0o644, 0, 0)
             .unwrap();
         assert!(
-            matches!(
-                super::release_guard(&meta),
-                Err(super::CasFailure::Conflict)
-            ),
+            matches!(super::release_guard(&meta), Err(super::CasFailure::NotSent)),
             "an unshipped row blocks, and the CAS it blocks was never sent"
         );
         meta.fail_journal_emptiness_reads_for_tests(1);
         assert!(
-            matches!(
-                super::release_guard(&meta),
-                Err(super::CasFailure::Conflict)
-            ),
+            matches!(super::release_guard(&meta), Err(super::CasFailure::NotSent)),
             "a read error is not a drained journal, and the CAS it blocks was never sent"
         );
     }

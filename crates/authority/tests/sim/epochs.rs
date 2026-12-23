@@ -24,19 +24,23 @@
 //!   continuation-epoch hold coexists with another node's usable S3 lease
 //!   or another hold.
 
+use super::history::NsOp;
 use super::node::{CoreView, NodeHandle, SimEpoch};
-use super::run::Cluster;
+use super::run::{mutate_op, Cluster};
 use super::store::{Fault, OpKind, Rule, When};
-use constellation_authority::{resolve_epoch_claims, NodeId};
+use constellation_authority::{resolve_epoch_claims, ClientReply, NodeId};
 use constellation_meta::store::{EpochEnd, EpochFate};
+use constellation_meta::MutateOutcome;
 use constellation_net::{
     proposer_of, resolve_promise, EpochCarrier, EpochMachine, EpochPromise, EpochResolved,
     EpochVerdict,
 };
+use constellation_types::Code;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot::error::TryRecvError;
 
 thread_local! {
     /// Authority samples taken by this thread's run.
@@ -190,6 +194,9 @@ pub enum OtherProposal {
     /// As `Unanswered`, but the holder has given the epoch's hold to a member, and
     /// S3 is back for everyone but that one first.
     UnansweredGiven,
+    /// None, but the holder's release got no answer when S3 went away, and it
+    /// gives the lease up in the epoch: nobody holds it (`given_up`).
+    GivenUp,
 }
 
 thread_local! {
@@ -499,6 +506,100 @@ async fn sent_and_closed(
     unfreeze_after_heal(&cluster, &ids).await;
 }
 
+/// [`OtherProposal::GivenUp`]: a write on the holder is refused at once, one on
+/// another member waits, and goes through when S3 is back `away_ms` later,
+/// within its deadline and with no operator.
+async fn given_up(cluster: Arc<Cluster>, away_ms: u64, note: &impl Fn(String)) {
+    LET_GO.with(|l| l.set(false));
+    let bucket = &cluster.env.bucket;
+    let ids = cluster.ids();
+    let Some(holder) = super::node::read_lease(bucket).await.map(|l| l.holder) else {
+        return note("given-up: no lease".into());
+    };
+    if !ids.contains(&holder) {
+        return;
+    }
+    let node = cluster.get(holder);
+    let before = node.view().stats;
+    let times_out = |op| Rule::new(Some(holder), op, "leases/", When::From(1), Fault::Timeout);
+    bucket.script(times_out(OpKind::Put).releases_only());
+    bucket.script(times_out(OpKind::Get));
+    drop(node.control(constellation_authority::Control::Flush));
+    until(&node, |v| {
+        v.stats.release_unresolved > before.release_unresolved
+    })
+    .await;
+    ids.iter().for_each(|n| bucket.set_cut(*n, true));
+    bucket.unscript(Some(holder), OpKind::Put, "leases/");
+    bucket.unscript(Some(holder), OpKind::Get, "leases/");
+    let formed = try_form(&cluster, &ids, &[], Some(holder), None, None);
+    resolve_promised(&cluster, &ids);
+    let gave_up =
+        |v: &CoreView| v.stats.release_unresolved_gave_up > before.release_unresolved_gave_up;
+    for _ in 0..2 {
+        until(&node, gave_up).await;
+    }
+    let nobody = || {
+        let e = node.shared.epoch.lock().unwrap();
+        e.active && e.carrier.is_some_and(|c| c.node == holder) && gave_up(&node.view())
+    };
+    // (A node may reboot at any time.)
+    let up = |n: &NodeId| *n != holder && cluster.get(*n).alive();
+    let member = ids.iter().copied().find(up);
+    let met = matches!(formed, Formation::Formed(..)) && nobody() && member.is_some();
+    note(format!(
+        "t={} nobody holds the epoch of node {holder}'s lease: {met}; S3 away for {away_ms}ms",
+        cluster.env.clock.elapsed_ms(),
+    ));
+    let (Some(member), true) = (member, met) else {
+        ids.iter().for_each(|n| bucket.set_cut(*n, false));
+        return unfreeze_after_heal(&cluster, &ids).await;
+    };
+    let write = |on: NodeId, name: &str| {
+        let on = cluster.get(on);
+        let op = NsOp::Create(name.into());
+        on.submit(on.next_rid(), mutate_op(&on.meta, &op).expect("a create"))
+    };
+    let refused = tokio::time::timeout(Duration::from_millis(100), write(holder, "refused"));
+    assert!(
+        matches!(
+            refused.await,
+            Ok(Ok(ClientReply::Outcome(MutateOutcome::Errno(
+                Code::ReadOnly
+            ))))
+        ),
+        "a write on the node that gave up is not refused at once"
+    );
+    let mut waits = write(member, "waits");
+    tokio::time::sleep(Duration::from_millis(away_ms)).await;
+    let early = waits.try_recv();
+    assert!(
+        early.is_err(),
+        "answered in an epoch that nobody holds: {early:?}"
+    );
+    ids.iter().for_each(|n| bucket.set_cut(*n, false));
+    let answer = async {
+        match early {
+            Err(TryRecvError::Closed) => Err(()),
+            _ => waits.await.map_err(drop),
+        }
+    };
+    let (answer, ()) = tokio::join!(answer, unfreeze_after_heal(&cluster, &ids));
+    let met = match answer {
+        Ok(answer) => {
+            assert!(
+                matches!(answer, ClientReply::Outcome(MutateOutcome::Accepted { .. })),
+                "the write that waited: {answer:?}"
+            );
+            true
+        }
+        // (The member rebooted.)
+        Err(_) => false,
+    };
+    LET_GO.with(|l| l.set(met));
+    LET_GO_RUNS.fetch_add(u64::from(met), Ordering::Relaxed);
+}
+
 /// The fault: see `FaultKind::LateProposal`. What the member does is the
 /// daemon's machine's answer (`EpochMachine`).
 pub async fn late_proposal(
@@ -510,9 +611,12 @@ pub async fn late_proposal(
 ) {
     let note = |s: String| log.lock().unwrap().push(s);
     use OtherProposal::{
-        ClosedUncarried, KeptInDoubt, LetGo, ReclaimInDoubt, RenewalOut, TakenAgain, Unanswered,
-        UnansweredGiven,
+        ClosedUncarried, GivenUp, KeptInDoubt, LetGo, ReclaimInDoubt, RenewalOut, TakenAgain,
+        Unanswered, UnansweredGiven,
     };
+    if other == GivenUp {
+        return given_up(cluster, holder_ms, &note).await;
+    }
     if matches!(
         other,
         ReclaimInDoubt | ClosedUncarried | Unanswered | UnansweredGiven
@@ -550,7 +654,8 @@ pub async fn late_proposal(
         | ReclaimInDoubt
         | ClosedUncarried
         | Unanswered
-        | UnansweredGiven => Vec::new(),
+        | UnansweredGiven
+        | GivenUp => Vec::new(),
         OtherProposal::Lost => ids
             .iter()
             .copied()

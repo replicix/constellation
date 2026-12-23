@@ -2918,6 +2918,13 @@
             "type": "integer"
           },
           "type": "array"
+        },
+        "writes_stopped": {
+          "description": "Why this node takes no write until S3 is back, e.g. a release in doubt.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
