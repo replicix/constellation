@@ -3205,6 +3205,8 @@ mod tests {
         let kept = current(&store);
         assert!(has_left(&kept));
         let first_uid = kept.metadata.uid.clone();
+        // (Replica b would go on retiring it, and take it from under replica a.)
+        drop(rb);
 
         // The holding replica's next hold, even with its hold live and
         // counted here, deletes it and waits for a fresh one.
