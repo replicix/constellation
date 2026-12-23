@@ -160,8 +160,10 @@ struct LockOp {
 enum Blocked {
     /// Live grants of other nodes conflict: to recall.
     Conflict(Vec<Grant>),
-    /// The requester's own grant is recalled and being given up.
-    Recalled,
+    /// The requester's own grant is recalled and being given up. To recall
+    /// again, if its record came here recalled: its holder may have released it
+    /// where the record was, and waits for the lock here.
+    Recalled(Grant),
     /// Nothing conflicts, but this owner may not grant yet.
     NotYet(NotYet),
     /// Grantable, but the waiter's last request is too old for a pushed
@@ -2448,7 +2450,8 @@ impl Core {
                     grace: true,
                 });
             }
-            Blocked::Recalled | Blocked::NotYet(_) | Blocked::AskAgain => Vec::new(),
+            Blocked::Recalled(own) => vec![own],
+            Blocked::NotYet(_) | Blocked::AskAgain => Vec::new(),
         };
         for g in conflicting {
             self.lock_recall(now, g, replica, out);
@@ -2710,13 +2713,13 @@ impl Core {
         // stays recalled: the owner asking for more may be the one whose
         // lock the release waits for.
         let upgrade_recalled = own.is_some_and(|g| g.recalled && !g.mode.covers(mode));
-        if own.is_some_and(|g| g.recalled) && !upgrade_recalled {
+        if let Some(own) = own.filter(|g| g.recalled && !upgrade_recalled) {
             // Recalled: the node gives it up once its local locks are
             // gone; nothing is granted meanwhile (a re-affirmation kept
             // the id, and the release then dropped a grant with locks
             // under it — the harness's SQLite run found this). The
             // request parks (or would block) until the release.
-            return Err(Blocked::Recalled);
+            return Err(Blocked::Recalled(own));
         }
         let mode = own.map_or(mode, |g| g.mode.max(mode));
         let reaffirm = own.is_some_and(|g| g.mode == mode);
@@ -4178,7 +4181,11 @@ impl Core {
                 }
                 Again::Hold
             }
-            Err(Blocked::Recalled | Blocked::NotYet(_)) => Again::Hold,
+            Err(Blocked::Recalled(own)) => {
+                self.lock_recall(now, own, replica, out);
+                Again::Hold
+            }
+            Err(Blocked::NotYet(_)) => Again::Hold,
             Err(Blocked::AskAgain) => Again::Ask,
         }
     }
@@ -5777,11 +5784,16 @@ impl Core {
             // recall that comes after is answered the same way, in
             // `on_lock_recall`). Never an install, and never for an id
             // that was installed here.
-            if cur.is_none()
-                && self.lock_unheld_ok(ino, Some(ttl_ms))
-                && replica
-                    .locks()
-                    .note_late_unheld(ino, id, now.honour, self.lock_unheld_keep_ms())
+            if cur.is_some() || !self.lock_unheld_ok(ino, Some(ttl_ms)) {
+                return;
+            }
+            // (Asked first: the note below takes the id.)
+            let Some(position) = self.lock_unheld_floor(ino, replica) else {
+                return;
+            };
+            if replica
+                .locks()
+                .note_late_unheld(ino, id, now.honour, self.lock_unheld_keep_ms())
             {
                 self.stats.lock_late_replies_released += 1;
                 self.lock_note_unheld_released(ino, id);
@@ -5799,7 +5811,7 @@ impl Core {
                     msg: PeerMsg::LockReleased {
                         ino,
                         grant: id,
-                        position: Position::ZERO,
+                        position,
                     },
                 });
             }
@@ -7377,12 +7389,7 @@ impl Core {
         // The same recall again (the release was lost, or this recall is a
         // duplicate): a grant released unheld here is released again.
         if replica.locks().held(ino).is_none() && self.lk.unheld_released.contains(&(ino, grant)) {
-            // (With the floor of the grant held before it, if there was one.)
-            let position = match replica.locks().released_last(ino) {
-                Some(last) => self.lock_released_floor(ino, last, replica),
-                None => Some(Position::ZERO),
-            };
-            if let Some(position) = position {
+            if let Some(position) = self.lock_unheld_floor(ino, replica) {
                 out.push(Action::Send {
                     to: from,
                     msg: PeerMsg::LockReleased {
@@ -7409,23 +7416,28 @@ impl Core {
         }
         // A late answer carrying this very id was refused here, nothing
         // of it was ever installed: release it at once (`lock_late_reply`).
-        if replica.locks().held(ino).is_none()
-            && self.lock_unheld_ok(ino, None)
-            && replica
-                .locks()
-                .take_late_unheld(ino, grant, now.honour, self.lock_unheld_keep_ms())
-        {
-            self.stats.lock_late_replies_released += 1;
-            self.lock_note_unheld_released(ino, grant);
-            out.push(Action::Send {
-                to: from,
-                msg: PeerMsg::LockReleased {
+        if replica.locks().held(ino).is_none() && self.lock_unheld_ok(ino, None) {
+            // (Asked first: the table's step takes the id.)
+            if let Some(position) = self.lock_unheld_floor(ino, replica) {
+                if replica.locks().take_late_unheld(
                     ino,
                     grant,
-                    position: Position::ZERO,
-                },
-            });
-            return;
+                    now.honour,
+                    self.lock_unheld_keep_ms(),
+                ) {
+                    self.stats.lock_late_replies_released += 1;
+                    self.lock_note_unheld_released(ino, grant);
+                    out.push(Action::Send {
+                        to: from,
+                        msg: PeerMsg::LockReleased {
+                            ino,
+                            grant,
+                            position,
+                        },
+                    });
+                    return;
+                }
+            }
         }
         // A newer id of the grant this node released last on the inode,
         // with nothing held or installed there since and no op here
@@ -7548,6 +7560,18 @@ impl Core {
             &self.lock_release_floor(replica),
             &|g| replica.shipped_idx(g),
         ))
+    }
+
+    /// The floor to release a grant on `ino` with that was never here: that of
+    /// the grant this node released there before, if any. The owner may be
+    /// another by now that has not heard of that release. `None` where that one
+    /// can't be named ([`Self::lock_released_floor`]): the owner outwaits the
+    /// grant.
+    fn lock_unheld_floor(&mut self, ino: Ino, replica: &dyn Replica) -> Option<Position> {
+        match replica.locks().released_last(ino) {
+            Some(last) => self.lock_released_floor(ino, last, replica),
+            None => Some(Position::ZERO),
+        }
     }
 
     /// `ino`'s grant with the ids `lineage` (the latest first) was released at
@@ -8228,7 +8252,7 @@ impl Core {
     /// recalled anew. Taken for recalled still, it was not, and its holder may
     /// have released it at the delegate meanwhile: nobody got the lock until the
     /// record had run out.
-    fn lock_records_left(&mut self, left: &[Grant]) {
+    pub(super) fn lock_records_left(&mut self, left: &[Grant]) {
         for g in left {
             // (Nor does its holder's silence here say that it is unreachable.)
             self.lk.unproven.remove(&g.id);

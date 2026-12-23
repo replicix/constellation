@@ -1016,13 +1016,10 @@ impl Core {
         // Their holders honour them until they lapse (a peer's, and this
         // node's own lockers'): nothing is granted over them meanwhile,
         // should no other tenure have intervened after all.
-        let until = replica
-            .locks()
-            .grants_snapshot()
-            .iter()
-            .map(|g| g.until)
-            .max();
+        let dropped = replica.locks().grants_snapshot();
+        let until = dropped.iter().map(|g| g.until).max();
         let n = replica.locks().clear_grants();
+        self.lock_records_left(&dropped);
         if let Some(until) = until {
             replica.locks().set_quarantine(until);
         }

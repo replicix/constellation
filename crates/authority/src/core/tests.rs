@@ -26155,85 +26155,120 @@ mod locks {
     /// when the delegation ended at once: its delegate had none to hand back. The
     /// next to ask has it recalled again. Its holder may have released it at the
     /// delegate, and says so then. (Before, the root took it for recalled, and
-    /// waited for its record's end.)
+    /// waited for its record's end.) The next to ask may be the holder itself.
+    /// It may also ask before what came in is on disk, and is tried again then.
     #[test]
     fn a_grant_that_comes_back_from_a_delegation_is_recalled_again() {
+        for (next, parked) in [(4, false), (2, false), (4, true), (2, true)] {
+            let mut h = Harness::new(1);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            h.hold(1, None);
+            let (dir, f) = delegated_file(&h.meta);
+            let log = |h: &Harness, seq: u64, record: LogRecord| {
+                crate::replica::Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], &[record])
+                    .unwrap();
+            };
+            let ended = |gen| LogRecord::DelegateNodeEnded {
+                node: 3,
+                gen,
+                through: 0,
+            };
+            log(&h, 2, ended(7));
+            let recalled = |out: &[Action], g| {
+                let to: Vec<NodeId> = recalls(out)
+                    .into_iter()
+                    .filter(|(_, _, i, id)| (*i, *id) == (f, g))
+                    .map(|(to, ..)| to)
+                    .collect();
+                to == [2]
+            };
+
+            // Node 2 gets it from the queue.
+            let out = request(&mut h, 5, 1, f, X, true);
+            let (first, _) = granted(&lock_replies(&out)[0].2);
+            request(&mut h, 2, 1, f, X, true);
+            h.advance(5);
+            h.step(Event::Peer {
+                from: 5,
+                msg: PeerMsg::LockReleased {
+                    ino: f,
+                    grant: first,
+                    position: at_seq(40),
+                },
+            });
+            let held = h.meta.locks().grants_snapshot();
+            assert_eq!((held.len(), held[0].node), (1, 2), "{held:?}");
+            let g = held[0].id;
+            assert!(h.core.lock_is_unproven(g));
+            h.advance(5);
+            let out = request(&mut h, 4, 2, f, X, true);
+            assert!(recalled(&out, g), "{out:?}");
+
+            let placed = constellation_meta::SubtreeKind::Placed;
+            log(&h, 3, LogRecord::delegate_one(3, 8, dir, placed));
+            let (now, mut out) = (h.clk(), Vec::new());
+            h.core.lock_on_delegated(8, &h.meta);
+            h.core.lock_reserve_all(now, &h.meta, &mut out);
+            assert_eq!(h.meta.locks().grants_len(), 0, "moved");
+            log(&h, 4, ended(8));
+            h.core.lock_on_generation_ended(now, 8, false, &h.meta);
+            assert!(h.meta.locks().get(g).is_some(), "came back");
+
+            h.advance(5);
+            h.core.lk_set_cover_unwritten_for_test(parked);
+            let mut out = request(&mut h, next, 3, f, X, true);
+            if parked {
+                assert!(recalls(&out).is_empty(), "nothing is decided yet: {out:?}");
+                h.core.lk_set_cover_unwritten_for_test(false);
+                out.clear();
+                h.core.lock_reserve_all(h.clk(), &h.meta, &mut out);
+            }
+            assert!(recalled(&out, g), "{next} {parked}: {out:?}");
+            assert!(
+                !h.core.lock_is_unproven(g),
+                "its use was the delegate's to see"
+            );
+            let out = h.step(Event::Peer {
+                from: 2,
+                msg: PeerMsg::LockReleased {
+                    ino: f,
+                    grant: g,
+                    position: at_seq(50),
+                },
+            });
+            assert!(
+                lock_replies(&out)
+                    .iter()
+                    .any(|(to, _, o)| *to == next && matches!(o, LockOutcome::Granted { .. })),
+                "{out:?}"
+            );
+        }
+    }
+
+    /// A tenure's grants are dropped when its lease isn't taken up again. One
+    /// that comes back is recalled anew.
+    #[test]
+    fn a_grant_dropped_with_its_tenure_leaves_no_recall_behind() {
         let mut h = Harness::new(1);
-        h.core.cfg.delegation = true;
-        h.core.cfg.p2p = true;
         h.hold(1, None);
-        let (dir, f) = delegated_file(&h.meta);
-        let log = |h: &Harness, seq: u64, record: LogRecord| {
-            crate::replica::Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], &[record])
-                .unwrap();
-        };
-        let ended = |gen| LogRecord::DelegateNodeEnded {
-            node: 3,
-            gen,
-            through: 0,
-        };
-        log(&h, 2, ended(7));
-        let recalled = |out: &[Action], g| {
-            let to: Vec<NodeId> = recalls(out)
-                .into_iter()
-                .filter(|(_, _, i, id)| (*i, *id) == (f, g))
-                .map(|(to, ..)| to)
-                .collect();
-            to == [2]
-        };
-
-        // Node 2 gets it from the queue.
-        let out = request(&mut h, 5, 1, f, X, true);
-        let (first, _) = granted(&lock_replies(&out)[0].2);
-        request(&mut h, 2, 1, f, X, true);
+        let out = request(&mut h, 2, 1, 42, X, true);
+        let (g, _) = granted(&lock_replies(&out)[0].2);
         h.advance(5);
-        h.step(Event::Peer {
-            from: 5,
-            msg: PeerMsg::LockReleased {
-                ino: f,
-                grant: first,
-                position: at_seq(40),
-            },
-        });
-        let held = h.meta.locks().grants_snapshot();
-        assert_eq!((held.len(), held[0].node), (1, 2), "{held:?}");
-        let g = held[0].id;
-        assert!(h.core.lock_is_unproven(g));
-        h.advance(5);
-        let out = request(&mut h, 4, 2, f, X, true);
-        assert!(recalled(&out, g), "{out:?}");
-
-        let placed = constellation_meta::SubtreeKind::Placed;
-        log(&h, 3, LogRecord::delegate_one(3, 8, dir, placed));
-        let (now, mut out) = (h.clk(), Vec::new());
-        h.core.lock_on_delegated(8, &h.meta);
-        h.core.lock_reserve_all(now, &h.meta, &mut out);
-        assert_eq!(h.meta.locks().grants_len(), 0, "moved");
-        log(&h, 4, ended(8));
-        h.core.lock_on_generation_ended(now, 8, false, &h.meta);
-        assert!(h.meta.locks().get(g).is_some(), "came back");
-
-        h.advance(5);
-        let out = request(&mut h, 4, 3, f, X, true);
-        assert!(recalled(&out, g), "{out:?}");
-        assert!(
-            !h.core.lock_is_unproven(g),
-            "its use was the delegate's to see"
-        );
-        let out = h.step(Event::Peer {
-            from: 2,
-            msg: PeerMsg::LockReleased {
-                ino: f,
-                grant: g,
-                position: at_seq(50),
-            },
-        });
-        assert!(
-            lock_replies(&out)
-                .iter()
-                .any(|(to, _, o)| *to == 4 && matches!(o, LockOutcome::Granted { .. })),
-            "{out:?}"
-        );
+        assert_eq!(recalls(&request(&mut h, 4, 2, 42, X, true)).len(), 1);
+        let grant = h.meta.locks().get(g).unwrap();
+        h.core.pr.closed_tenure = [(1, 1, 0)].into_iter().collect();
+        h.core.epoch_tenure_resumed(Some((3, 2, 0)), false, &h.meta);
+        assert_eq!(h.meta.locks().grants_len(), 0);
+        // (Nothing is recalled before the dropped ones have run out.)
+        let ttl = (h.core.lock_ttl_ms() + 2 * h.core.lock_margin_ms()) as u64;
+        h.advance(ttl);
+        let until = h.clk().wait.plus(ttl);
+        h.meta
+            .locks()
+            .install(constellation_meta::locks::Grant { until, ..grant });
+        let out = request(&mut h, 4, 3, 42, X, true);
+        assert_eq!(recalls(&out).len(), 1, "{out:?}");
     }
 
     /// The same at the delegate: it recalled a moved grant, its generation ended,
@@ -38390,6 +38425,75 @@ mod locks {
             "{out:?}"
         );
         assert!(r.meta.locks().held(42).is_none());
+    }
+
+    /// A grant that was never here is released with the floor of the one before
+    /// it, whether its late answer comes before its recall or after: the record
+    /// may have moved to an owner that has not heard of that release. The next
+    /// holder read what was there before it.
+    #[test]
+    fn a_late_grants_release_names_what_was_done_under_the_one_before() {
+        let late = GrantId { node: 1, seq: 4 };
+        let answer = |r: &mut Harness, req| {
+            r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockReply {
+                    req,
+                    outcome: grant_msg(late.seq),
+                },
+            })
+        };
+        for recalled_first in [true, false] {
+            let (mut r, _) = released_grant();
+            r.advance(10);
+            let req = timed_out_request(&mut r, 60, 42);
+            // Not while a change made here waits for its replay. The id is not
+            // used up by that.
+            let rid = Rid {
+                node: 2,
+                incarnation: 1,
+                seq: 5,
+            };
+            let tag = token(GrantId { node: 1, seq: 2 }, r.honour().0 + 1_000);
+            r.meta
+                .queue_replay(rid, &setattr_mtime(42, 5), &tag)
+                .unwrap();
+            for _ in 0..2 {
+                let out = if recalled_first {
+                    recall_from(&mut r, 3, 42, late)
+                } else {
+                    answer(&mut r, req)
+                };
+                assert!(releases(&out, 42, late).is_empty(), "{out:?}");
+            }
+            if !recalled_first {
+                let out = recall_from(&mut r, 3, 42, late);
+                assert!(releases(&out, 42, late).is_empty(), "{out:?}");
+            }
+            let queued = r.meta.pending_replays().unwrap();
+            r.meta.forget_replay(queued[0].queue_seq).unwrap();
+
+            let out = answer(&mut r, req);
+            assert_eq!(releases(&out, 42, late), vec![(3, at_seq(50))]);
+            let out = recall_from(&mut r, 3, 42, late);
+            assert_eq!(releases(&out, 42, late), vec![(3, at_seq(50))]);
+        }
+
+        // Its answer refused, and recalled then.
+        let (mut r, _) = released_grant();
+        r.advance(10);
+        let req = timed_out_request(&mut r, 60, 42);
+        assert!(releases(&answer(&mut r, req), 42, late).is_empty());
+        let out = recall_from(&mut r, 3, 42, late);
+        assert_eq!(releases(&out, 42, late), vec![(3, at_seq(50))]);
+
+        let (mut r, _) = released_grant();
+        r.core.lk.released_at.clear();
+        r.advance(10);
+        let req = timed_out_request(&mut r, 60, 42);
+        assert!(releases(&answer(&mut r, req), 42, late).is_empty());
+        let out = recall_from(&mut r, 3, 42, late);
+        assert!(releases(&out, 42, late).is_empty(), "{out:?}");
     }
 
     /// Review M3: after an unheld release on the inode a request sent
