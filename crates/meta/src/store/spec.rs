@@ -5568,13 +5568,17 @@ pub struct QueueSnapshot {
     pub entries: Vec<StrandedOp>,
     keys: Vec<TouchSet>,
     lookup_dependent: Vec<bool>,
+    /// By rid, the index of its first entry.
+    places: std::collections::HashMap<Rid, usize>,
 }
 
 impl QueueSnapshot {
     fn build(gen: u64, entries: Vec<StrandedOp>) -> Self {
         let mut keys = Vec::with_capacity(entries.len());
         let mut lookup_dependent = Vec::with_capacity(entries.len());
-        for e in &entries {
+        let mut places = std::collections::HashMap::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            places.entry(e.rid).or_insert(i);
             let (k, dep) = match &e.await_retry {
                 Some(a) => (a.keys.clone(), false),
                 None => {
@@ -5591,7 +5595,13 @@ impl QueueSnapshot {
             entries,
             keys,
             lookup_dependent,
+            places,
         }
+    }
+
+    /// Where `rid` stands in the queue.
+    pub fn place_of(&self, rid: Rid) -> Option<usize> {
+        self.places.get(&rid).copied()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -9771,9 +9781,18 @@ impl Meta {
         Ok(())
     }
 
+    /// Tests: how often [`Self::queue_snapshot`] was asked for.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn queue_reads(&self) -> u64 {
+        self.queue_reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The replay queue as a [`QueueSnapshot`], decoded once per
     /// generation of the queue. One counter read when it is empty.
     pub fn queue_snapshot(&self) -> Result<std::sync::Arc<QueueSnapshot>, MetaError> {
+        #[cfg(any(test, feature = "test-util"))]
+        self.queue_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         read_faults::check("replay queue")?;
         let r = self.db.read_tx();
         if counter_get(&r, &self.local, KV_PENDING_REPLAY_COUNT)? == 0 {

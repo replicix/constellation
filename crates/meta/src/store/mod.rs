@@ -1111,6 +1111,9 @@ pub struct Meta {
     /// Tests: how often the replay queue was decoded (`Meta::queue_snapshot`).
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) queue_builds: AtomicU64,
+    /// Tests: how often it was asked for.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) queue_reads: AtomicU64,
     /// Through this journal seq no row that is not a delegate-stream row and
     /// changed a name is left unshipped (`Meta::unshipped_root_change`'s memo).
     pub(crate) root_changes_clear: AtomicU64,
@@ -2016,6 +2019,8 @@ impl Meta {
             queue_looks: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             queue_builds: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-util"))]
+            queue_reads: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             cause_looks: AtomicU64::new(0),
             root_changes_clear: AtomicU64::new(0),

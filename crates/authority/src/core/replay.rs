@@ -2,7 +2,7 @@
 //! local replay the takeover gate runs (`recovery::replay_locally`), and
 //! the conflict-copy retries of refused replays (plan 30 §M4 round 2).
 
-use super::client::{completed_as_outcome, Origin};
+use super::client::{completed_as_outcome, Origin, Phase};
 use super::Core;
 use crate::action::{Action, ControlOk};
 use crate::event::Policy;
@@ -192,6 +192,11 @@ impl Core {
     /// for the lease itself, whose gate replays locally.
     pub(crate) fn on_drain_tick(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         self.drain_tick(now, replica, out);
+        // (Who waits at the gate goes by the queue, which may have changed: an op got
+        // an entry of its own, or the entry it waited for is gone.)
+        if self.clients.values().any(|c| c.phase == Phase::Gated) {
+            self.release_gated(now, replica, out);
+        }
         // (Whatever the tick forgot, the ops parked behind the queue look
         // again: plan 46 M0.2, R3.)
         self.wake_queue_parks(now, replica, out);

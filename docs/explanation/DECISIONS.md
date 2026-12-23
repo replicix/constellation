@@ -11812,6 +11812,11 @@ changes only towards the head. As in the drain, an entry that cannot run now (it
 requester has to ask again, say) holds only those on its keys. A client that joined
 the later replay hears its outcome as before.
 
+A client can ask again for a change that is queued (a commit in doubt, ADR-110). It
+keeps the place of its entry: what is queued behind it waits for it, and it waits
+neither for that nor for a new change (`Core::gated`). Otherwise the two waited for
+each other until one of them ran into its deadline.
+
 A later replay that was already sent is not called back. If it stays without an
 answer, it waits as above before it is sent again.
 

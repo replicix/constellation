@@ -1665,21 +1665,26 @@ impl Core {
     /// (`fuse-inval-storm` on uring: an unlink behind its own rename). Two
     /// replays go in the order of the queue: the later one may have been
     /// submitted first, and waits for the other (`replay_waits_its_turn`).
-    fn gated(&self, rid: Rid, replica: &dyn Replica) -> bool {
+    /// So does a client's op whose rid is queued (a drop or a deposition took its
+    /// row back, and the client asks for it again): the replays behind its entry
+    /// wait for it, and so does the drain, which stops at it. It waits neither for
+    /// them nor for an op that is not queued, which may wait for them.
+    pub(super) fn gated(&self, rid: Rid, replica: &dyn Replica) -> bool {
         let Some(me) = self.clients.get(&rid) else {
             return false;
         };
         let replay = |c: &ClientOp| matches!(c.origin, Origin::Replay { .. });
-        // (The queue's order is that of the list. Unreadable: not gated here; such a
-        // replay does not run, `replay_waits_its_turn`.)
+        // (The queue's order is that of the list. Unreadable: as if nothing was
+        // queued; a replay does not run then, `replay_waits_its_turn`. Looked at once,
+        // and only if there is another op on the keys.)
+        let queue = std::cell::OnceCell::new();
+        let place_of = |rid: Rid| {
+            let queue = queue.get_or_init(|| replica.queue_snapshot().ok());
+            queue.as_ref().and_then(|queue| queue.place_of(rid))
+        };
+        let queued = || place_of(rid).is_some();
         let ahead_in_queue = |other: Rid| {
-            replica.queue_snapshot().is_ok_and(|queue| {
-                let first = queue
-                    .entries
-                    .iter()
-                    .find(|q| q.rid == other || q.rid == rid);
-                first.is_some_and(|q| q.rid == other)
-            })
+            place_of(other).is_some_and(|place| place_of(rid).is_none_or(|mine| place < mine))
         };
         self.clients.iter().any(|(other, c)| {
             *other != rid
@@ -1690,8 +1695,9 @@ impl Core {
                 && c.keys.overlaps(&me.keys)
                 && match (replay(c), replay(me)) {
                     (true, true) => ahead_in_queue(*other),
-                    (true, false) => true,
                     (false, true) => false,
+                    (_, false) if queued() => ahead_in_queue(*other),
+                    (true, false) => true,
                     (false, false) => c.order < me.order,
                 }
         })
@@ -5264,6 +5270,10 @@ impl Core {
             self.schedule_acquire_retry(now, rid, out);
         }
         self.acquire_retry_hint = None;
+        if acquired {
+            // The queue can run now, not only at its next tick.
+            self.on_drain_tick(now, replica, out);
+        }
     }
 
     /// Plan 46 M1.3 step 3 (bucket A, `delegated-holder-cut` 252): this
