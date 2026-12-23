@@ -29,6 +29,8 @@ struct Nodes {
     ino: Ino,
     core: tokio::sync::mpsc::UnboundedReceiver<SyncRequest>,
     /// The rids the core was given.
+    /// The closer's signal ends its wait for the lock token, under these locks.
+    interrupted: Option<Arc<crate::locks::ClusterLocks>>,
     asked: Mutex<HashSet<Rid>>,
 }
 
@@ -88,6 +90,7 @@ impl Nodes {
             there,
             ino,
             core,
+            interrupted: None,
             asked: Mutex::default(),
         }
     }
@@ -123,7 +126,9 @@ impl Nodes {
                         );
                     })));
                 }
+                let scope = nodes.interrupted.as_ref().map(|l| l.interrupted_scope());
                 let r = nodes.here.flush_inode(nodes.ino, false);
+                drop(scope);
                 constellation_meta::set_after_write_hook_for_tests(None);
                 r
             });
@@ -732,6 +737,41 @@ fn an_interrupted_fsync_leaves_its_commit_to_be_asked_for() {
     assert!(acked.lock().unwrap().contains(&rid.seq));
 }
 
+/// A signal ends the wait for the lock token of the question what became of the
+/// commit: nothing was asked, so the commit stays in doubt under its rid.
+#[test]
+fn an_interrupted_question_leaves_the_commit_in_doubt() {
+    let mut nodes = Nodes::new();
+    nodes.here.do_write(nodes.ino, AT as u64, OWN).unwrap();
+    // (It lands unheard.)
+    let closed = nodes.close(
+        true,
+        |_| {},
+        |n, op, rid| {
+            sequencer(&n.s, op, rid);
+            ClientReply::InDoubt
+        },
+    );
+    assert_eq!(closed, Err(Code::Io));
+    nodes.interrupted = Some(Arc::new(crate::locks::ClusterLocks {
+        meta: nodes.s.meta.clone(),
+        tx: tokio::sync::mpsc::unbounded_channel().0,
+        inval: None,
+        lineage: Default::default(),
+        owner_wait_max: Duration::from_secs(50),
+        poll_hint: Duration::from_millis(50),
+        waits: Default::default(),
+        orphans: Default::default(),
+        kq: Default::default(),
+    }));
+    assert!(nodes.close_until_known().is_err());
+    nodes.interrupted = None;
+    nodes.write_there(AT, NEWER);
+    assert_eq!(nodes.close_until_known(), Ok(()));
+    assert_eq!(nodes.asked.lock().unwrap().len(), 1, "committed again");
+    assert_eq!(nodes.file(), with(old(), AT, NEWER));
+}
+
 /// The commit in doubt was undone, and with it the claims that send its chunks
 /// to S3. Asked for, it may run elsewhere: they are claimed again before.
 #[test]
@@ -769,6 +809,8 @@ fn a_dropped_chunk_of_a_commit_in_doubt_ends_the_session() {
     assert_eq!(closed, Err(Code::Io));
     let manifest = nodes.here.load_manifest(nodes.ino).unwrap();
     let lost = nodes.here.chunk_list(&manifest).unwrap()[&1];
+    // (Written again, the session itself no longer names it.)
+    nodes.here.do_write(nodes.ino, AT as u64, NEWER).unwrap();
     let live = nodes.here.live_write_sessions(nodes.ino);
     assert!(live.hashes.contains(&lost));
     let fate = nodes
@@ -781,7 +823,8 @@ fn a_dropped_chunk_of_a_commit_in_doubt_ends_the_session() {
 /// sequencer need not keep the outcome for it any longer.
 #[test]
 fn a_rid_in_doubt_is_reported_however_its_session_ends() {
-    let ends: [(&str, fn(Nodes)); 3] = [
+    type End = fn(Nodes);
+    let ends: [(&str, End); 3] = [
         ("dropped", |n| assert!(n.here.drop_writes(n.ino))),
         ("the file deleted", |n| {
             n.s.meta.unlink(ROOT_INO, "f").unwrap();

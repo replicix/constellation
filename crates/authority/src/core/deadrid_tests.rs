@@ -822,7 +822,9 @@ fn a_doubt_reported_before_it_ends_is_not_pinned() {
     acked.mark_answered(3, nothing);
     assert!(acked.asked().is_empty());
     acked.mark_answered(2, nothing);
-    acked.mark_answered(2, nothing);
+    // (Decided again, with a pin for another reason.)
+    let until = Some(WaitMs(1));
+    acked.mark_answered(2, Pin { until, ..nothing });
     assert_eq!(acked.asked(), [2]);
     acked.mark_reported(2);
     assert!(acked.asked().is_empty());

@@ -2534,6 +2534,14 @@ impl ClusterLocks {
         st.counted = self.meta.locks().ino_begin(&[ino]);
         TagScope::enter(st)
     }
+
+    /// The scope of an op whose caller's signal ended the wait for its token.
+    #[cfg(test)]
+    pub(crate) fn interrupted_scope(self: &Arc<Self>) -> TagScope {
+        let mut st = ScopeState::new(self.clone(), None, None, None, Some(Err(OwnerFenced)), None);
+        st.interrupted = true;
+        TagScope::enter(st)
+    }
 }
 
 impl ClusterLocks {
