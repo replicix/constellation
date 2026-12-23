@@ -543,6 +543,7 @@ pub const SKIPPED: &[(&str, Skip)] = &[
     ),
     ("backup-partition", Skip::Local(&[P2P_CUT, NODES3])),
     ("epoch-missing-node", Skip::Local(&[S3_FAULTS, P2P_OFF, NODES3])),
+    ("epoch-member-restarts-with-chunk", Skip::Local(&[KILL, S3_FAULTS, NODES3])),
     ("epoch-member-dies-with-chunk", Skip::Local(&[STOP, S3_FAULTS, NODES3])),
     ("epoch-holder-retired", Skip::Local(&[KILL, S3_FAULTS, ADMIN])),
     (

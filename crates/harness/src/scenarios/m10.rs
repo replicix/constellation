@@ -563,6 +563,89 @@ pub fn epoch_holder_retired(_seed: u64) -> Result<()> {
     Ok(())
 }
 
+/// `epoch-member-restarts-with-chunk`: a member writes into a file that another
+/// node created, inside an epoch, and is killed before S3 is back. Its disk has
+/// the only copy of the chunk. Once it runs again with S3, it uploads the chunk,
+/// and every node reads the write.
+pub fn epoch_member_restarts_with_chunk(seed: u64) -> Result<()> {
+    const NAME: &str = "epoch-member-restarts-with-chunk";
+    let (env, root) = setup(NAME)?;
+    env.s3_proxy()?;
+    let proxies = [
+        env.counting_proxy()?,
+        env.counting_proxy()?,
+        env.counting_proxy()?,
+    ];
+    let prefix = format!("{NAME}-{}", ts());
+    let backend = format!("s3://{BUCKET}/{prefix}");
+    let mut a = node(root.path(), "a", &proxies[0], &backend, &[])?;
+    let mut b = node(root.path(), "b", &proxies[1], &backend, &[])?;
+    let mut c = node(root.path(), "c", &proxies[2], &backend, &[])?;
+    a.fs_create()?;
+    a.mount()?;
+    b.mount()?;
+    c.mount()?;
+    wait_for_p2p(&[&a, &b, &c])?;
+    std::fs::write(a.mnt.join("file"), b"written on A")?;
+    eventually("A holds the lease", Duration::from_secs(20), || {
+        anyhow::ensure!(lease_of(&a)?["held"] == true, "{}", lease_of(&a)?);
+        Ok(())
+    })?;
+    eventually("C has A's file", Duration::from_secs(20), || {
+        anyhow::ensure!(std::fs::read(c.mnt.join("file"))? == b"written on A");
+        Ok(())
+    })?;
+    let a_id = node_id(&a)?;
+    for proxy in &proxies {
+        proxy.cut();
+    }
+    for x in [&a, &b, &c] {
+        eventually(
+            &format!("{} is in the epoch of 3", x.name),
+            Duration::from_secs(40),
+            || {
+                let e = epoch_of(x)?;
+                anyhow::ensure!(e["active"] == true, "{}: {e}", x.name);
+                anyhow::ensure!(e["carrier"].as_u64() == Some(a_id), "{}: {e}", x.name);
+                Ok(())
+            },
+        )?;
+    }
+    let bytes = seed.wrapping_add(1).to_le_bytes().repeat(24 * 1024);
+    std::fs::write(c.mnt.join("file"), &bytes).context("C's write in the epoch")?;
+    let key = chunk_key(&prefix, &bytes);
+    anyhow::ensure!(!raw_exists(&env.direct_endpoint, &key), "setup: S3 has it");
+    c.kill9()?;
+    for proxy in &proxies {
+        proxy.heal();
+    }
+    c.mount()?;
+    let uploaded = eventually("C uploads the chunk", Duration::from_secs(120), || {
+        anyhow::ensure!(raw_exists(&env.direct_endpoint, &key), "chunk {key}");
+        Ok(())
+    });
+    if let Err(error) = uploaded {
+        let c = c.control_status()?;
+        let held = a.control_status()?["held"].clone();
+        anyhow::bail!("{error:#}; C: {}, A: held {held}", c["writeback"]);
+    }
+    for x in [&a, &b, &c] {
+        eventually(
+            &format!("{} reads C's write", x.name),
+            Duration::from_secs(60),
+            || {
+                let got = std::fs::read(x.mnt.join("file"))?;
+                anyhow::ensure!(got == bytes, "{} bytes", got.len());
+                Ok(())
+            },
+        )?;
+    }
+    c.unmount()?;
+    b.unmount()?;
+    a.unmount()?;
+    Ok(())
+}
+
 /// `epoch-member-dies-with-chunk`: a member dies holding the only copy of
 /// a chunk its epoch write named (plan 30 §M10 × §M9: members follow the
 /// hold owner's stream, which in an epoch streams manifests whose chunks

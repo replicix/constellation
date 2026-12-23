@@ -1382,6 +1382,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: m10::epoch_missing_node,
     },
     Scenario {
+        name: "epoch-member-restarts-with-chunk",
+        desc: "3 nodes, all lose S3 and form an epoch; C writes into a file that A created and is killed: its disk has the only copy of the chunk. S3 returns, C starts again, uploads the chunk, and every node reads the write",
+        requires: &[],
+        caps: &[],
+        run: m10::epoch_member_restarts_with_chunk,
+    },
+    Scenario {
         name: "epoch-member-dies-with-chunk",
         desc: "plan 30 M10 x M9: 3 nodes, f = 0, all lose S3; C writes two files in the epoch (manifests streamed to B, chunks only on C), B reads the first from C; C stops: B's read of the second fails (never other bytes), S3 returns and A ships everything but the manifests naming C's chunks (deferred; a fresh S3-only node reads the files empty, never a missing chunk), B keeps them as speculation; C returns and every node reads both files",
         requires: &[],

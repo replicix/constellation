@@ -1115,6 +1115,9 @@ stranded-branch recovery:
   <ino> --remote` on A, and every node converges on the two files as
   empty (conflict copies on A, the refusals in the log, B's streamed
   copies and C's own rolled back once C returns).
+- `epoch-member-restarts-with-chunk`: in an epoch of three, C writes into a
+  file that A created and is killed before S3 is back. Once it runs again with
+  S3, it uploads the chunk, and every node reads the write.
 - `epoch-member-lost` stops one promised member with `SIGSTOP`; the
   survivor must freeze and return `EROFS`, then resume cleanly when the
   member returns and converge after S3 heals. Both scenarios run a 20 s
