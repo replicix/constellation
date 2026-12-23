@@ -22,7 +22,7 @@ use constellation_meta::delegation::Ownership;
 use constellation_meta::locks::LockTag;
 use constellation_meta::{
     CompletedOutcome, HintInstall, HoldKind, KeySet, LogRecord, MetaError, MutateOp, MutateOutcome,
-    OwnChunks, Position, Rid, ShadowInstall, Streams, TouchSet, WideDeps, WideStep,
+    OwnChunks, Position, Rid, ShadowInstall, StrandedOp, Streams, TouchSet, WideDeps, WideStep,
 };
 use constellation_types::Code;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1584,19 +1584,8 @@ impl Core {
             ) {
                 return;
             }
-            // (ADR-47, §4.2: not a rid that was ever in an inbox: a drain may
-            // still hold its batch, and the lease holder alone is not a
-            // designee that could run it beside a drain's refusal.)
-            if self.cfg.forwarding && self.cfg.p2p && !self.clients[&rid].inbox_ever {
-                if let Ownership::Delegated(d) =
-                    replica.resolve_ownership(&super::holder::keys_of_op_in(&op_ref, replica))
-                {
-                    if d.node != self.cfg.node_id && self.reaches(now, d.node) {
-                        self.stats.deleg_forwarded += 1;
-                        self.send_forward(now, rid, d.node, d.gen, replica, out);
-                        return;
-                    }
-                }
+            if self.forward_to_delegate(now, rid, replica, out) {
+                return;
             }
         }
         // The local fast path: the view is open, so execute here with no
@@ -1617,6 +1606,33 @@ impl Core {
             return;
         }
         self.route(now, rid, replica, out);
+    }
+
+    /// Send an op under another node's delegation to that delegate, if it is reached.
+    fn forward_to_delegate(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        // (ADR-47, §4.2: not a rid that was ever in an inbox: a drain may
+        // still hold its batch, and the lease holder alone is not a
+        // designee that could run it beside a drain's refusal.)
+        let c = &self.clients[&rid];
+        if !self.cfg.delegation || !self.cfg.forwarding || !self.cfg.p2p || c.inbox_ever {
+            return false;
+        }
+        let keys = super::holder::keys_of_op_in(&c.op, replica);
+        let Ownership::Delegated(d) = replica.resolve_ownership(&keys) else {
+            return false;
+        };
+        if d.node == self.cfg.node_id || !self.reaches(now, d.node) {
+            return false;
+        }
+        self.stats.deleg_forwarded += 1;
+        self.send_forward(now, rid, d.node, d.gen, replica, out);
+        true
     }
 
     /// ADR-44: this node's own op or settle, routed while this node is the
@@ -1760,13 +1776,22 @@ impl Core {
                 continue;
             }
             // It leaves this node, but not ahead of what came into the queue while it
-            // was here: it stays at the gate until that is done.
+            // was here: it stays at the gate until that is done. It does not wait for
+            // the rows of a delegate that is still there, which streams them itself: it
+            // takes its deps afresh, and they name them.
             let c = &self.clients[&rid];
             if !c.settle {
-                if self.queue_gate_blocks(rid, &c.op, replica) {
+                let table = replica.delegation_table();
+                let streamed = |q: &StrandedOp| q.gen != 0 && table.has_gen(q.gen);
+                if self.queue_blocks(rid, &c.op, &|q| !streamed(q), replica) {
                     continue;
                 }
-                if self.hold_for_lost_deps(now, rid, replica, out) {
+                if self.queue_blocks(rid, &c.op, &streamed, replica) {
+                    self.clients.get_mut(&rid).expect("present").deps_held = true;
+                }
+                if self.hold_for_lost_deps(now, rid, replica, out)
+                    || self.forward_to_delegate(now, rid, replica, out)
+                {
                     continue;
                 }
             }

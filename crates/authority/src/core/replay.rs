@@ -826,6 +826,17 @@ impl Core {
     /// answers it), nor is a settle (it executes nothing). One counter read
     /// when the queue is empty.
     pub(crate) fn queue_gate_blocks(&self, rid: Rid, op: &MutateOp, replica: &dyn Replica) -> bool {
+        self.queue_blocks(rid, op, &|_| true, replica)
+    }
+
+    /// [`Self::queue_gate_blocks`], by the entries that `counts` names.
+    pub(super) fn queue_blocks(
+        &self,
+        rid: Rid,
+        op: &MutateOp,
+        counts: &dyn Fn(&StrandedOp) -> bool,
+        replica: &dyn Replica,
+    ) -> bool {
         // An unreadable queue holds the op, parked until it can be read: run
         // now, it could overtake an acknowledged op queued on its keys.
         let Ok(snap) = replica.queue_snapshot() else {
@@ -851,6 +862,7 @@ impl Core {
             own.is_none_or(|own| ahead.queue_seq < own)
                 && ahead.rid != rid
                 && ahead.refused.is_none()
+                && counts(ahead)
                 && snap.keys_of(i, &lookup).overlaps(&keys)
                 && !matches!(completed_as_outcome(replica, ahead.rid, 0), Ok(Some(_)))
         })

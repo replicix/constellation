@@ -107933,6 +107933,81 @@ mod route_fence_carriage {
             assert_eq!(left, expected, "delegation {delegation}, on {on}");
         }
     }
+
+    /// Two changes of a file were made while its delegate was away: the second waits at
+    /// the gate for the first, which went to the root. The delegate is back, and the
+    /// root goes. An older change that the delegate had answered is in the queue, but it
+    /// streams that one itself: the one at the gate goes to it at once, as a new op does,
+    /// and names it.
+    #[test]
+    fn an_op_that_leaves_the_gate_goes_on_to_the_delegate() {
+        let mut h = Harness::new(2);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let dir = delegated_to_me(&h.meta, 3);
+        let write = |rid: Rid| MutateOp::SetXattr {
+            ino: dir,
+            name: "user.v".into(),
+            value: rid.seq.to_string().into_bytes(),
+            mode: 0,
+        };
+        let [answered, sent, waits] = [1, 2, 3].map(|seq| h.rid(seq));
+        let submit = |h: &mut Harness, rid| {
+            h.step(Event::Submit {
+                rid,
+                op: write(rid),
+                policy: Policy::Client,
+                tag: Default::default(),
+            })
+        };
+        let out = submit(&mut h, answered);
+        let records = vec![
+            LogRecord::SetXattr {
+                ino: dir,
+                name: "user.v".into(),
+                value: b"1".to_vec(),
+                time_ns: 1,
+            },
+            LogRecord::Completed { rid: answered },
+        ];
+        let done = MutateOutcome::Accepted { epoch: 1, records };
+        let mut answer = reply_from(3, req_of(&out), done, 7);
+        if let Event::Peer {
+            msg: PeerMsg::MutateReply { base, position, .. },
+            ..
+        } = &mut answer
+        {
+            *base = Some(0);
+            assert!(position.streams.raise(7, 1));
+        }
+        h.step(answer);
+        assert!(!h.core.clients.contains_key(&answered), "premise");
+        h.core.note_p2p_result(h.clk(), 3, false);
+        h.advance(h.core.cfg.inbox_p2p_grace_ms);
+        submit(&mut h, sent);
+        submit(&mut h, waits);
+        h.core.note_p2p_result(h.clk(), 3, true);
+        assert_eq!(
+            h.core.clients[&waits].phase,
+            client::Phase::Gated,
+            "premise"
+        );
+        h.meta.strand_recalled_speculation(7).unwrap();
+        let queue = h.meta.pending_replays().unwrap();
+        let queued: Vec<_> = queue.iter().map(|q| (q.rid, q.gen)).collect();
+        assert_eq!(queued, [(answered, 7)], "premise");
+
+        let mut out = Vec::new();
+        h.core.finish_in_doubt(h.clk(), sent, &h.meta, &mut out);
+        let went = sends(&out).into_iter().find_map(|(to, msg)| match msg {
+            PeerMsg::MutateRequest { rid, deps, .. } if *rid == waits => {
+                Some((to, deps.streams.get(7)))
+            }
+            _ => None,
+        });
+        assert_eq!(went, Some((3, Some(1))), "{out:?}");
+    }
 }
 
 /// ADR-47, the delegate fence: a node runs (or parks) a forward under one

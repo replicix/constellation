@@ -11820,7 +11820,9 @@ each other until one of them ran into its deadline.
 An op that waited at the gate can leave this node when the lease is lost. A change can
 have been queued on its keys meanwhile, one made and acknowledged before it. It stays
 at the gate until that has run (`Core::release_gated`). Before, it was sent to the new
-holder at once, and the older change ran after it.
+holder at once, and the older change ran after it. It does
+not wait for a change that a delegate which is still there had answered: the delegate
+streams that one itself, and the op names it and goes on, to the delegate too.
 
 A later replay that was already sent is not called back. If it stays without an
 answer, it waits as above before it is sent again.
