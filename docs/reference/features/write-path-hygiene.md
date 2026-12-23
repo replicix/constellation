@@ -342,7 +342,8 @@ is aborted (`Busy`) in the same step, so the retry comes at once. Every other ro
 keeps its replayable copy: one whose answer has left, or may have (the core was
 restarted since, and its parked answers are gone; or a lone sequencer ran a change
 again from its queue that had been answered before), an epoch hold's, and this node's
-own.
+own. The queue's own run of a change waits for the log or the group as well, but that
+is not the answer to the node that asked: that one may have had it long ago.
 
 - What depends on it waits. The replay drain holds every later entry on
   those keys behind the placeholder (entries on other keys run), and an op

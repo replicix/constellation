@@ -979,7 +979,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let unanswered = |rid: Rid| self.answer_parked(rid).is_some();
+        let unanswered = |rid: Rid| self.unanswered(rid);
         let live = self.ops_naming_manifests_of(ino);
         // An op this drop rolls back keeps nothing held only while this node
         // stays the sequencer (its retry meets the shipped refusal): a

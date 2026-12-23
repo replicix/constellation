@@ -1397,7 +1397,7 @@ impl Core {
                 .map(|(rid, _)| *rid)
                 .collect()
         };
-        let unanswered = |rid: Rid| self.answer_parked(rid).is_some();
+        let unanswered = |rid: Rid| self.unanswered(rid);
         // The `Refused` rows the apply journals are the archive's, at the
         // configuration this tenure's journal is in (plan 46 M1.1 step 4).
         let _class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::group(
@@ -1628,6 +1628,22 @@ impl Core {
                 ParkedWhat::Finish { rid: r, outcome: MutateOutcome::Accepted { .. }, .. } if *r == rid
             ))
             .then_some(*id)
+        })
+    }
+
+    /// Whether whoever asked for `rid` has certainly had no answer yet: it is parked here
+    /// ([`Self::answer_parked`]). The drain's own run of a queued change says nothing
+    /// about that: the change may have been answered before it was queued. (Unless the
+    /// client is here again, which it is only when it got none.)
+    pub(crate) fn unanswered(&self, rid: Rid) -> bool {
+        let Some(id) = self.answer_parked(rid) else {
+            return false;
+        };
+        if !matches!(self.rd.parked[&id].what, ParkedWhat::Finish { .. }) {
+            return true;
+        }
+        self.clients.get(&rid).is_some_and(|c| {
+            c.also_client || !matches!(c.origin, super::client::Origin::Replay { .. })
         })
     }
 

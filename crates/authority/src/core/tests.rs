@@ -81489,20 +81489,25 @@ mod await_retry {
         let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
         let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
         h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
-        let lost = ChunkHash::of(b"bytes that are gone");
+        write_lost_content(&h, broken, b"bytes that are gone");
+        (h, broken)
+    }
+
+    /// This node writes `content` to `ino`, and its chunk is lost before it is uploaded.
+    fn write_lost_content(h: &Harness, ino: Ino, content: &[u8]) {
+        let (lost, len) = (ChunkHash::of(content), content.len() as u64);
         let manifest = Manifest {
             layout: ChunkLayout::new(4096),
-            file_len: 19,
+            file_len: len,
             chunks: ChunkInfo::Inline([(0u64, lost)].into_iter().collect()),
         }
         .encode();
         h.meta
-            .set_manifest_dirty(broken, None, &manifest, 19, None, None, &[lost])
+            .set_manifest_dirty(ino, None, &manifest, len, None, None, &[lost])
             .unwrap();
         h.meta
-            .note_unrecoverable_chunks(&[(lost, broken)], true)
+            .note_unrecoverable_chunks(&[(lost, ino)], true)
             .unwrap();
-        (h, broken)
     }
 
     /// A drop while the answers to the other nodes' rows wait, parked, in the core.
@@ -83945,6 +83950,34 @@ mod await_retry {
             "an answered group row keeps its op: {:?}",
             h.meta.pending_replays().unwrap()
         );
+    }
+
+    /// Another node's change was answered under its group, and a drop queued it. Under
+    /// `ack=s3` the drain's run of it waits for the archive: nobody but the drain waits
+    /// for that answer. The next drop that takes the row back keeps the op.
+    #[test]
+    fn an_answered_row_that_the_drain_runs_again_keeps_its_op() {
+        let (mut h, broken) = holder_with_a_seed();
+        h.core.lease.held.as_mut().unwrap().0.ack_policy = replicix_objcas::AckPolicy::S3;
+        let answered = rid_of(2, 1);
+        exec_as(&h, RowCommit::ROOT_GROUP, answered, &chmod(broken, 0o600));
+        h.meta.drop_held(broken, 1).unwrap();
+        assert!(queue(&h).contains(&(2, 1, false)), "premise");
+        write_lost_content(&h, broken, b"more bytes that are gone");
+        drain(&mut h);
+        assert!(h.core.answer_parked(answered).is_some(), "premise");
+
+        drop_held_via_core(&mut h, broken);
+        assert!(queue(&h).contains(&(2, 1, false)), "{:?}", queue(&h));
+        // The run that was taken back ends with the next round, and is tried again.
+        ship_round(&mut h, 100, &mut Vec::new());
+        h.advance(250);
+        let id = h.core.clients[&answered].timer.expect("a backoff");
+        h.step_archived(Event::Timer { id });
+        ticks(&mut h, 1);
+        let mode = h.meta.getattr(broken).unwrap().unwrap().mode & 0o7777;
+        assert_eq!(mode, 0o600, "it ran again");
+        assert!(!queue(&h).iter().any(|q| q.0 == 2), "{:?}", queue(&h));
     }
 
     /// After a restart nothing is parked and nothing is known: a drop without the core's
@@ -107937,11 +107970,11 @@ mod route_fence_carriage {
         }
     }
 
-    /// Two changes of a file were made while its delegate was away: the second waits at
-    /// the gate for the first, which went to the root. The delegate is back, and the
-    /// root goes. An older change that the delegate had answered is in the queue, but it
-    /// streams that one itself: the one at the gate goes to it at once, as a new op does,
-    /// and names it.
+    /// A file's delegate is asked for a change and answers late. Two more changes were
+    /// made meanwhile, when it was away: the first goes to the root then, and the second
+    /// waits at the gate for that. The delegate is back, and the root goes. The change
+    /// that the delegate had answered is in the queue, but it streams that one itself: the
+    /// one at the gate goes to it at once, as a new op does, and names it.
     #[test]
     fn an_op_that_leaves_the_gate_goes_on_to_the_delegate() {
         let mut h = Harness::new(2);
@@ -107984,12 +108017,12 @@ mod route_fence_carriage {
             *base = Some(0);
             assert!(position.streams.raise(7, 1));
         }
-        h.step(answer);
-        assert!(!h.core.clients.contains_key(&answered), "premise");
         h.core.note_p2p_result(h.clk(), 3, false);
         h.advance(h.core.cfg.inbox_p2p_grace_ms);
         submit(&mut h, sent);
         submit(&mut h, waits);
+        h.step(answer);
+        assert!(!h.core.clients.contains_key(&answered), "premise");
         h.core.note_p2p_result(h.clk(), 3, true);
         assert_eq!(
             h.core.clients[&waits].phase,
