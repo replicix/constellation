@@ -724,16 +724,9 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
         if since.elapsed() < REAPER_GRACE {
             continue;
         }
-        // `/proc/locks` names the parent under daemon.lock's key, but the
-        // key is shared across btrfs subvolumes: once the state dir is
-        // taken over (the parent's lock moved aside as
-        // `daemon.lock.wedged-<pid>`), a parent seen there holds another
-        // file, and the mounts recorded now are the new daemon's. Act
-        // only on a parent confirmed to hold this very `daemon.lock`.
-        if confirmed_holder(state_dir, &[parent]) != Some(parent) {
+        let Some(stale) = abort_mounts_of(parent, state_dir) else {
             continue;
-        }
-        let stale = abort_stale_mounts(state_dir);
+        };
         let mut log = String::new();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -787,6 +780,18 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
         );
         return Ok(());
     }
+}
+
+/// Abort the mounts recorded in `state_dir`, if they are `parent`'s.
+///
+/// Once the state dir is taken over they are the new daemon's, while `parent`
+/// still holds the lock file moved aside, which `/proc/locks` can name under
+/// `daemon.lock`'s key (btrfs subvolumes share it). So only a parent confirmed
+/// to hold this very `daemon.lock` counts, and the takeover mutex keeps it so
+/// until the mounts are aborted. `None`: not `parent`'s, or not known now.
+fn abort_mounts_of(parent: u32, state_dir: &Path) -> Option<Vec<StaleMount>> {
+    let _mutex = takeover_mutex(state_dir).ok()?;
+    (confirmed_holder(state_dir, &[parent]) == Some(parent)).then(|| abort_stale_mounts(state_dir))
 }
 
 /// Whether `pid` is gone for good: no longer in the process table, or
@@ -1216,6 +1221,60 @@ mod tests {
             assert!(locked_in_place(dir.path(), &guard).unwrap());
             assert!(try_lock(dir.path()).unwrap().is_none(), "locked twice");
         }
+    }
+
+    /// The reaper looks who holds `daemon.lock`, then aborts the mounts
+    /// recorded: a takeover in between would make them the new daemon's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_takeover_gets_between_the_reapers_check_and_its_abort() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let me = std::process::id();
+        let _held = try_lock(state).unwrap().unwrap();
+        std::fs::create_dir(state.join(MOUNTS_DIR)).unwrap();
+        let record = state.join(MOUNTS_DIR).join("1");
+
+        // The abort reads the record: a pipe stops it there.
+        let path = std::ffi::CString::new(record.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        std::thread::scope(|threads| {
+            let reaper = threads.spawn(|| abort_mounts_of(me, state));
+            // (Opens once the abort has the other end open.)
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pipe = loop {
+                let mut open = std::fs::OpenOptions::new();
+                match open
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&record)
+                {
+                    Ok(pipe) => break pipe,
+                    Err(e) => assert!(Instant::now() < deadline, "no abort: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let mutex = replicix_platform_lite::open_lock_file(&state.join(TAKEOVER_MUTEX));
+            let mutex = native().file_lock.try_lock(mutex.unwrap()).unwrap();
+            drop(pipe);
+            assert!(reaper.join().unwrap().is_some());
+            assert!(mutex.is_none(), "a takeover could move the lock now");
+        });
+
+        // A takeover under way when the reaper comes to its check.
+        std::fs::write(&record, "/new/daemons/mount\nits-name\n").unwrap();
+        std::thread::scope(|threads| {
+            let takeover = takeover_mutex(state).unwrap();
+            let reaper = threads.spawn(|| abort_mounts_of(me, state));
+            std::thread::sleep(Duration::from_millis(200));
+            std::fs::rename(state.join(LOCK_NAME), state.join("aside")).unwrap();
+            std::fs::write(state.join(LOCK_NAME), "").unwrap();
+            drop(takeover);
+            assert!(reaper.join().unwrap().is_none(), "aborted another's mounts");
+        });
+        assert!(record.exists(), "dropped another's record");
     }
 
     /// Wait (up to 10 s) for this process to stop holding the flock on
