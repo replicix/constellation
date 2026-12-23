@@ -8614,6 +8614,115 @@ mod tests {
         assert!(late(&[rec_write(11)], &[rec_unlink(1, "unknown")]));
     }
 
+    /// An op whose keys the log does not give (here: a record that names no key is
+    /// among its own) still moves and removes names. What lands after it is judged
+    /// by the files that are there then, and is excused no more often for it.
+    #[test]
+    fn i4_an_op_of_unknown_keys_still_changes_the_names() {
+        let link = |ino, name: &str| LogRecord::Link {
+            ino,
+            parent: 1,
+            name: name.into(),
+            time_ns: 0,
+        };
+        let late = |changes: &[LogRecord], later: LogRecord, doubted: LogRecord| {
+            // /f and /f2 10, /g and /g2 11, /d 20, /d/h 22, /k 23 (an empty
+            // directory). The second names keep the two files known.
+            let mut before = vec![
+                rec_create(1, "f", 10),
+                rec_create(1, "g", 11),
+                rec_mkdir(1, "d", 20),
+                rec_create(20, "h", 22),
+                rec_mkdir(1, "k", 23),
+                link(10, "f2"),
+                link(11, "g2"),
+                LogRecord::Completed { rid: rid(9, 2) },
+                LogRecord::SetQuota {
+                    max_logical_bytes: None,
+                },
+            ];
+            before.extend_from_slice(changes);
+            late_behind(&before, &[later], &[doubted], ran_once())
+        };
+        let swap = [LogRecord::Exchange {
+            parent: 1,
+            name: "f".into(),
+            new_parent: 1,
+            new_name: "g".into(),
+            time_ns: 0,
+            ino: 10,
+            new_ino: 11,
+        }];
+
+        // Shares an inode that only the unknown op put at the name.
+        assert!(late(&swap, rec_write(11), rec_unlink(1, "f")));
+        assert!(late(&swap, rec_unlink(1, "f"), rec_write(11)));
+        assert!(late(&swap, rec_write(10), rec_unlink(1, "g")));
+        // As replay does it: a second time changes nothing, nor does a swap with
+        // a name that is gone, and what the names hold is what is swapped.
+        let twice = [swap[0].clone(), swap[0].clone()];
+        assert!(late(&twice, rec_write(11), rec_unlink(1, "f")));
+        let one_gone = [rec_unlink(1, "f"), swap[0].clone()];
+        assert!(!late(&one_gone, rec_write(10), rec_unlink(1, "g")));
+        let other = [link(22, "h2"), rec_rename(20, "h", 1, "f"), swap[0].clone()];
+        assert!(late(&other, rec_write(22), rec_unlink(1, "g")));
+        let replaced = [rec_rename(1, "f", 1, "g")];
+        assert!(late(&replaced, rec_write(10), rec_unlink(1, "g")));
+        let linked = [rec_unlink(1, "f"), link(11, "f")];
+        assert!(late(&linked, rec_write(11), rec_unlink(1, "f")));
+        // Below a directory that only the unknown op put above it.
+        let moved = [rec_rename(1, "d", 23, "d")];
+        assert!(late(&moved, rec_rename(1, "k", 1, "k2"), rec_write(22)));
+        assert!(late(&moved, rec_write(22), rec_rename(1, "k", 1, "k2")));
+        // By a second name there, though the first is still known.
+        let linked_below = [LogRecord::Link {
+            ino: 22,
+            parent: 23,
+            name: "x".into(),
+            time_ns: 0,
+        }];
+        assert!(late(
+            &linked_below,
+            rec_rename(1, "k", 1, "k2"),
+            rec_write(22)
+        ));
+        // Below the directory a clone went to, by a cloned file with a second name.
+        let node = |parent, name: &str, ino, kind| constellation_meta::CloneNode {
+            parent,
+            name: name.into(),
+            ino,
+            kind,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            mtime_ns: 0,
+            rdev: Default::default(),
+            target: None,
+            manifest: None,
+            xattrs: Vec::new(),
+        };
+        let cloned = [
+            LogRecord::Clone {
+                source_path: "/d".into(),
+                snapshot: "s".into(),
+                root_hash: String::new(),
+                nodes: vec![node(23, "c", 40, 1), node(40, "h", 41, 0)],
+            },
+            LogRecord::Completed { rid: rid(9, 3) },
+            link(41, "l"),
+        ];
+        assert!(late(&cloned, rec_rename(1, "k", 1, "k2"), rec_write(41)));
+
+        // What the unknown op made gives nobody an excuse.
+        let made = [rec_create(1, "new", 30)];
+        assert!(late(&made, rec_write(11), rec_write(30)));
+        assert!(late(&made, rec_write(30), rec_write(11)));
+        // Ops that it did not touch, and that share nothing, keep theirs.
+        assert!(!late(&swap, rec_write(22), rec_unlink(1, "k")));
+        assert!(!late(&moved, rec_write(10), rec_unlink(1, "g")));
+    }
+
     /// The record of a `repair drop-held` between two ops is neither's: the op
     /// behind it is judged by its own keys (`flex-crash` seed 4130: an unlink
     /// held until the drop, a create of another file ahead of it). An op that

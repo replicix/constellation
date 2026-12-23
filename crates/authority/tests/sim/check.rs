@@ -482,11 +482,31 @@ impl OpKeys {
 /// The keys of every op the log completed, read off the log alone (not from
 /// the ship plan this judges). An op whose keys the log does not give in full
 /// has no entry, and may not be overtaken or overtake.
+///
+/// Read twice, and two ops share nothing only if both readings say so.
 #[derive(Debug, Default)]
-pub struct LandedKeys(HashMap<Rid, OpKeys>);
+pub struct LandedKeys {
+    /// The names an op whose keys are not known changed are not followed: what
+    /// it made is unknown to every later op, but what it moved or removed still
+    /// looks to be where it was.
+    known_ops: HashMap<Rid, OpKeys>,
+    /// The names follow every op, so a later one is not judged by a file that is
+    /// no longer there. On its own this would also give keys to ops that have
+    /// none in the other reading, and so excuse more.
+    every_op: HashMap<Rid, OpKeys>,
+}
 
 impl LandedKeys {
     pub fn of(oracle: &Oracle) -> Self {
+        LandedKeys {
+            known_ops: Self::read(oracle, false),
+            every_op: Self::read(oracle, true),
+        }
+    }
+
+    /// The keys of every op. `follow`: an op whose keys are not known changes
+    /// the names too.
+    fn read(oracle: &Oracle, follow: bool) -> HashMap<Rid, OpKeys> {
         let mut out = HashMap::new();
         let mut twice = BTreeSet::new();
         let mut names: BTreeMap<(u64, String), u64> = BTreeMap::new();
@@ -522,13 +542,24 @@ impl LandedKeys {
                 LogRecord::Refused { .. } => (op, records) = (Some(OpKeys::default()), 0),
                 _ => {
                     records += 1;
+                    let left = if follow {
+                        names_left(rec, &names)
+                    } else {
+                        vec![]
+                    };
                     if !op.as_mut().is_some_and(|op| op.add(rec, &mut names)) {
                         op = None;
+                    }
+                    for (name, ino) in left {
+                        match ino {
+                            Some(ino) => names.insert(name, ino),
+                            None => names.remove(&name),
+                        };
                     }
                 }
             }
         }
-        LandedKeys(out)
+        out
     }
 
     /// Whether `later` may land before `doubted`, an op in doubt: `doubted`
@@ -545,10 +576,102 @@ impl LandedKeys {
             .get(doubted)
             .is_some_and(|w| w.held_at_eio && w.ran.is_none() && w.behind_copy.is_none());
         ran_before
-            && match (self.0.get(doubted), self.0.get(later)) {
-                (Some(a), Some(b)) => !a.meets(b),
-                _ => false,
+            && [&self.known_ops, &self.every_op].into_iter().all(|keys| {
+                match (keys.get(doubted), keys.get(later)) {
+                    (Some(a), Some(b)) => !a.meets(b),
+                    _ => false,
+                }
+            })
+    }
+}
+
+/// The names `rec` changes and the inode each has after it (`None`: gone, or not
+/// known), from the `names` before it.
+fn names_left(
+    rec: &LogRecord,
+    names: &BTreeMap<(u64, String), u64>,
+) -> Vec<((u64, String), Option<u64>)> {
+    match rec {
+        LogRecord::Mkdir {
+            parent, name, ino, ..
+        }
+        | LogRecord::Create {
+            parent, name, ino, ..
+        }
+        | LogRecord::Symlink {
+            parent, name, ino, ..
+        }
+        | LogRecord::Mknod {
+            parent, name, ino, ..
+        }
+        | LogRecord::Link {
+            parent, name, ino, ..
+        } => vec![((*parent, name.clone()), Some(*ino))],
+        LogRecord::Unlink { parent, name, .. } | LogRecord::Rmdir { parent, name, .. } => {
+            vec![((*parent, name.clone()), None)]
+        }
+        LogRecord::Rename {
+            parent,
+            name,
+            new_parent,
+            new_name,
+            ..
+        } => {
+            let from = (*parent, name.clone());
+            let moved = names.get(&from).copied();
+            vec![(from, None), ((*new_parent, new_name.clone()), moved)]
+        }
+        LogRecord::Exchange {
+            parent,
+            name,
+            new_parent,
+            new_name,
+            ino,
+            new_ino,
+            ..
+        } => {
+            // As replay does it: what the names hold now is swapped, unless it
+            // was already, or one of them is gone.
+            let (a, b) = ((*parent, name.clone()), (*new_parent, new_name.clone()));
+            let (at_a, at_b) = (names.get(&a).copied(), names.get(&b).copied());
+            let swapped = at_a == Some(*new_ino) && at_b == Some(*ino);
+            if swapped || at_a.is_none() || at_b.is_none() {
+                vec![(a, at_a), (b, at_b)]
+            } else {
+                vec![(a, at_b), (b, at_a)]
             }
+        }
+        LogRecord::Clone { nodes, .. } => nodes
+            .iter()
+            .map(|node| ((node.parent, node.name.clone()), Some(node.ino)))
+            .collect(),
+        LogRecord::Setattr { .. }
+        | LogRecord::WriteManifest { .. }
+        | LogRecord::SetXattr { .. }
+        | LogRecord::RemoveXattr { .. }
+        | LogRecord::SnapCreate { .. }
+        | LogRecord::SnapCreate2 { .. }
+        | LogRecord::SnapDelete { .. }
+        | LogRecord::SnapHold { .. }
+        | LogRecord::SetQuota { .. }
+        | LogRecord::Atime { .. }
+        | LogRecord::Completed { .. }
+        | LogRecord::Refused { .. }
+        | LogRecord::Unvouched { .. }
+        | LogRecord::InboxAck { .. }
+        | LogRecord::RequesterFloor { .. }
+        | LogRecord::NodeLeaving { .. }
+        | LogRecord::TailFollows { .. }
+        | LogRecord::TailFollowsThrough { .. }
+        | LogRecord::TailOf { .. }
+        | LogRecord::GroupAbandoned { .. }
+        | LogRecord::DropHeld { .. }
+        | LogRecord::DelegateNode { .. }
+        | LogRecord::DelegateNodeGroup { .. }
+        | LogRecord::DelegateNodeEnded { .. }
+        | LogRecord::SubtreeReleased { .. }
+        | LogRecord::StreamReleased { .. }
+        | LogRecord::ReleaseCut { .. } => vec![],
     }
 }
 
