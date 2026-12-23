@@ -8624,7 +8624,7 @@ fn a_deposed_holders_adopted_manifest_commit_is_not_replayed() {
         adopted.iter().any(|r| matches!(
             r,
             LogRecord::Completed { rid }
-                if rid.incarnation == constellation_meta::LOCAL_REPLAY_INCARNATION
+                if rid.incarnation & constellation_meta::LOCAL_REPLAY_FLAG != 0
         )),
         "the manifest commit carries its replay rid's completion: {adopted:?}"
     );
@@ -115356,7 +115356,8 @@ mod root_own_sticky {
         assert_eq!(polls(&out), 0, "a second round beside the first: {out:?}");
         assert_eq!(h.core.stats.deps_cap_open, 2);
         let cause = h.meta.oldest_cause().unwrap().expect("pending");
-        assert_eq!(cause.seq, named, "what `status` names");
+        // (The last row of its transaction is the completion.)
+        assert_eq!(cause.seq, named - 1, "what `status` names");
         mkdir(&h, "later");
         let out = ship(&mut h, named);
         assert!(accepted(&out, rid), "held by a later row: {out:?}");

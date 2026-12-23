@@ -944,6 +944,16 @@ mod tests {
         .unwrap()
     }
 
+    /// The next commit. A pack that a round has swept puts the publish off once.
+    async fn lands(writer: &mut TreePublisher) -> constellation_store_s3::Commit {
+        for _ in 0..2 {
+            if let Some(commit) = writer.publish(1).await.unwrap() {
+                return commit;
+            }
+        }
+        panic!("the publish does not land");
+    }
+
     /// A round retires old commits, reclaims the packs only they kept
     /// alive — deleting whole dead packs and rewriting partially dead
     /// ones — and leaves every retained commit readable, node by node,
@@ -1024,7 +1034,7 @@ mod tests {
         // locations for moved nodes are stale, and the miss path finds
         // the replacement packs.
         meta.create(d, "after-gc", 0o644, 0, 0).unwrap();
-        let next = writer.publish(1).await.unwrap().unwrap();
+        let next = lands(&mut writer).await;
         assert!(readable(&store, next.root(SHARD0).unwrap()).await > 0);
 
         // A second round finds nothing more to do for the retained set.
@@ -1239,15 +1249,7 @@ mod tests {
 
         apply(&a, 2);
         apply(&a, 3);
-        // (A pack that is gone defers the publish once.)
-        let mut landed = None;
-        for _ in 0..5 {
-            landed = writer.publish(1).await.unwrap();
-            if landed.is_some() {
-                break;
-            }
-        }
-        let landed = landed.expect("the publish lands");
+        let landed = lands(&mut writer).await;
         assert_eq!(landed.seq, theirs.seq + 1);
         assert!(readable(&store, landed.root(LOG_FACTS).unwrap()).await > 2);
     }
@@ -1450,7 +1452,7 @@ mod tests {
         // A second file dedups against the same content before the
         // round that would otherwise condemn it.
         meta.symlink(ROOT_INO, "second", &target, 0, 0).unwrap();
-        writer.publish(1).await.unwrap().unwrap();
+        lands(&mut writer).await;
 
         let report = run(store.clone(), None, &meta, &cfg, false, &mut lease)
             .await

@@ -49,6 +49,7 @@ fn a_held_snapshot_replays_byte_identically() {
                 LogRecord::SnapCreate2 { id, origin: 1, policy_ino: 4096, creator: 11,
                                          refer_bytes: Some(_), .. },
                 LogRecord::SnapHold { held: true, by: Some(by), .. },
+                LogRecord::Completed { .. },
             ] if id == "id0" && by == "csi:content-uid"
         ),
         "{records:?}"
@@ -65,11 +66,14 @@ fn a_held_snapshot_replays_byte_identically() {
     assert!(
         matches!(
             records.as_slice(),
-            [LogRecord::SnapHold {
-                held: false,
-                by: None,
-                ..
-            }]
+            [
+                LogRecord::SnapHold {
+                    held: false,
+                    by: None,
+                    ..
+                },
+                LogRecord::Completed { .. }
+            ]
         ),
         "{records:?}"
     );
@@ -154,9 +158,11 @@ fn an_owner_without_a_hold_is_normalized_away() {
     assert_eq!(stored.owner(), None);
 
     let records = drain(&writer);
-    assert_eq!(
-        records.len(),
-        1,
+    assert!(
+        matches!(
+            records.as_slice(),
+            [LogRecord::SnapCreate2 { .. }, LogRecord::Completed { .. }]
+        ),
         "no hold record for an unheld row: {records:?}"
     );
     follower.apply_records(&records).unwrap();
@@ -280,7 +286,9 @@ fn snapshots_are_deleted_by_their_computed_id() {
             records.as_slice(),
             [
                 LogRecord::SnapDelete { id: a, path: pa, name: na },
+                LogRecord::Completed { .. },
                 LogRecord::SnapDelete { id: b, path: pb, name: nb },
+                LogRecord::Completed { .. },
             ] if a == &daily && pa == "/data" && na == "daily"
                 && b == &weekly && pb == "/data" && nb == "weekly"
         ),

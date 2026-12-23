@@ -106,14 +106,14 @@ fn completion_marker_never_attaches_to_a_concurrent_writer() {
         .into_iter()
         .map(|(_, r)| r)
         .collect();
-    let completions = journal
-        .iter()
-        .filter(|r| matches!(r, LogRecord::Completed { .. }))
-        .count();
+    // (The ops' own: a snapshot row completes a rid of another incarnation.)
+    let of_an_op =
+        |r: &LogRecord| matches!(r, LogRecord::Completed { rid } if rid.incarnation == 1);
+    let completions = journal.iter().filter(|r| of_an_op(r)).count();
     assert_eq!(completions as u64, OPS, "every op completed exactly once");
     // Per-pair adjacency: each completion directly follows its own op's
     // record, under that op's rid.
-    for pair in journal.windows(2) {
+    for pair in journal.windows(2).filter(|pair| of_an_op(&pair[1])) {
         if let LogRecord::Completed { rid } = &pair[1] {
             assert!(
                 matches!(&pair[0], LogRecord::Create { name, .. } if *name == format!("f{}", rid.seq)),

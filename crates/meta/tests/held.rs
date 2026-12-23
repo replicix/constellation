@@ -264,8 +264,8 @@ fn drop_held_turns_the_seed_into_a_conflict_copy_and_keeps_the_rest() {
     assert!(dropped.follow_ups == 0);
     assert_eq!(
         s.meta.journal_len().unwrap(),
-        3,
-        "the chmod stays; the drop's DropHeld record and the dropped op's refusal join it"
+        4,
+        "the chmod and its outcome stay; the drop's DropHeld record and the dropped op's refusal join them"
     );
     assert!(s.meta.pending_uploads().unwrap().is_empty());
     assert!(s.meta.unrecoverable_chunks().unwrap().is_empty());
@@ -311,6 +311,7 @@ fn drop_held_turns_the_seed_into_a_conflict_copy_and_keeps_the_rest() {
             recs.as_slice(),
             [
                 LogRecord::Setattr { mode: Some(0o600), .. },
+                LogRecord::Completed { .. },
                 LogRecord::DropHeld { rolled_back: idents, .. },
                 LogRecord::Refused { rid, code: Code::Io }
             ] if *rid == seed.rid && idents.len() == 1
@@ -382,8 +383,8 @@ fn drop_held_remote_drops_a_transaction_deferred_on_a_departed_nodes_chunk() {
     );
     assert_eq!(
         meta.journal_len().unwrap(),
-        3,
-        "the chmod stays; the DropHeld record and the refusal wait to ship"
+        4,
+        "the chmod and its outcome stay; the DropHeld record and the refusal wait to ship"
     );
     assert!(meta.pending_uploads().unwrap().is_empty());
     assert!(meta.remote_chunks().unwrap().is_empty());
@@ -410,6 +411,7 @@ fn drop_held_remote_drops_a_transaction_deferred_on_a_departed_nodes_chunk() {
             recs.as_slice(),
             [
                 LogRecord::Setattr { mode: Some(0o600), .. },
+                LogRecord::Completed { .. },
                 LogRecord::DropHeld { rolled_back: idents, .. },
                 LogRecord::Refused { rid, code: Code::Io }
             ] if *rid == queued[0].rid && idents.len() == 1
@@ -2097,9 +2099,9 @@ fn a_reappended_seed_drop(parked: bool) {
     assert!(lost_rids.contains(&rid), "{done:?}");
     assert!(done.rolled_back.contains(&rid), "{done:?}");
     for r in lost_rids.iter().chain(&done.rolled_back) {
-        assert_ne!(
-            r.incarnation,
-            constellation_meta::LOCAL_REPLAY_INCARNATION,
+        assert_eq!(
+            r.incarnation & constellation_meta::LOCAL_REPLAY_FLAG,
+            0,
             "a synthetic rid named: {done:?}"
         );
     }

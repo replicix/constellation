@@ -9541,7 +9541,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     for (id, stats) in &report.stats {
         if stats.deleg_append_uncompleted > 0 {
             return Err(format!(
-                "node {id}: {} appended delegate row(s) with a rid and no Completed/Refused for it\n  stats: {:#?}",
+                "node {id}: {} appended delegate row(s) that complete no rid\n  stats: {:#?}",
                 stats.deleg_append_uncompleted, report.stats
             ));
         }

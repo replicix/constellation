@@ -2322,8 +2322,7 @@ pub(crate) fn member_rules_tx(
                     }
                     continue;
                 }
-                if !row.class.is_singleton() && super::spec::queue_abandoned_tx(tx, meta, e, &row)?
-                {
+                if !row.class.is_singleton() && super::spec::queue_abandoned_tx(tx, meta, &row)? {
                     out.abandoned += 1;
                 }
                 tx.remove(&meta.backup_tail, key);

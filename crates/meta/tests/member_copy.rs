@@ -1945,16 +1945,12 @@ fn a_marker_without_tail_follows_drops_only_archive_rows() {
     assert_eq!(meta.member_copy_rows(1).unwrap().unwrap().1.len(), 1);
 }
 
-/// The operator abandoned the group: its member rows (but a lone node's
-/// own) are queued as the lone branch's replay, once.
-/// Every member of an abandoned group that holds a transaction completing
-/// no rid (a local manifest commit, a snapshot row) queues it under the same
-/// rid, the transaction's identity, so that the holder executing the replays
-/// runs it once whichever members come back. Fails on the parent: each node
-/// queued it under a rid of its own (`node prefix`, journal seq), and the
-/// holder executed it once per member.
+/// Every member of an abandoned group that holds a transaction no op gave a rid
+/// (a local manifest commit, a snapshot row) queues it under the one its records
+/// complete, so that the holder executing the replays runs it once whichever
+/// members come back.
 #[test]
-fn an_abandoned_rid_less_row_is_queued_under_one_rid_on_every_member() {
+fn an_abandoned_row_without_an_op_is_queued_under_one_rid_on_every_member() {
     let queued_on = |node: u64, epoch: u64, records: Vec<LogRecord>| -> Vec<Rid> {
         let meta = Meta::open_in_memory().unwrap();
         meta.set_node_prefix(node).unwrap();
@@ -1975,9 +1971,9 @@ fn an_abandoned_rid_less_row_is_queued_under_one_rid_on_every_member() {
             .map(|q| q.rid)
             .collect()
     };
-    let plain = vec![create("m", ino(7), 10)];
+    let plain = vec![create("m", ino(7), 10), completed(rid(7))];
     let holder = queued_on(HOLDER, 1, plain.clone());
-    assert_eq!(holder.len(), 1);
+    assert_eq!(holder, [rid(7)]);
     assert_eq!(
         queued_on(5, 1, plain),
         holder,
@@ -1993,10 +1989,13 @@ fn an_abandoned_rid_less_row_is_queued_under_one_rid_on_every_member() {
             last: 3,
         },
         create("m", ino(7), 10),
+        completed(rid(7)),
     ];
     assert_eq!(queued_on(6, 2, reshipped), holder);
 }
 
+/// The operator abandoned the group: its member rows (but a lone node's
+/// own) are queued as the lone branch's replay, once.
 #[test]
 fn group_abandoned_moves_the_member_copy_to_the_replay_queue() {
     let meta = Meta::open_in_memory().unwrap();

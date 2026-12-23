@@ -1135,7 +1135,10 @@ mod tests {
         assert_eq!(own.unwrap_err().code(), Code::Exists);
         // A free name: an ordinary rename.
         let records = execute(&m, &rename_op(ROOT_INO, "a", ROOT_INO, "c", true), None).unwrap();
-        assert!(matches!(records.as_slice(), [LogRecord::Rename { .. }]));
+        assert!(matches!(
+            records.as_slice(),
+            [LogRecord::Rename { .. }, LogRecord::Completed { .. }]
+        ));
         assert_eq!(ino_at(&m, ROOT_INO, "c"), Some(a.ino));
         assert_eq!(ino_at(&m, ROOT_INO, "a"), None);
         // The op crosses the wire with its flag.
@@ -1324,7 +1327,10 @@ mod tests {
         let d_before = m.getattr(d.ino).unwrap().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let records = execute(&m, &exchange_op(ROOT_INO, "a", d.ino, "b"), None).unwrap();
-        assert!(matches!(records.as_slice(), [LogRecord::Exchange { .. }]));
+        assert!(matches!(
+            records.as_slice(),
+            [LogRecord::Exchange { .. }, LogRecord::Completed { .. }]
+        ));
         assert_eq!(ino_at(&m, ROOT_INO, "a"), Some(b.ino));
         assert_eq!(ino_at(&m, d.ino, "b"), Some(a.ino));
         // Both inodes keep their link count and get a ctime; both parents
@@ -1537,10 +1543,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(records.len(), 1);
         assert!(matches!(
-            &records[0],
-            LogRecord::Create { name, ino, .. } if name == "f" && *ino == (1 << 40) | 7
+            &records[..],
+            [LogRecord::Create { name, ino, .. }, LogRecord::Completed { .. }]
+                if name == "f" && *ino == (1 << 40) | 7
         ));
         assert!(m.lookup(ROOT_INO, "f").unwrap().is_some());
     }
@@ -1566,9 +1572,10 @@ mod tests {
         assert_eq!(MutateOp::from_postcard(&bytes).unwrap(), op);
 
         let records = execute(&m, &op, None).unwrap();
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), 4);
         assert!(matches!(records[0], LogRecord::Create { .. }));
         assert!(matches!(records[1], LogRecord::WriteManifest { .. }));
+        assert!(matches!(records[3], LogRecord::Completed { .. }));
         assert!(matches!(
             &records[2],
             LogRecord::SetXattr { name, .. } if name == "user.passsage.meta"

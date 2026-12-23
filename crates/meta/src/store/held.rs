@@ -3032,23 +3032,18 @@ impl Meta {
             ),
             ts_unix: now_unix,
         };
-        // The rolled-back rows with no rid at all (a local manifest commit, a
-        // snapshot row) are listed under the synthetic one (the strand's, for
+        // The rolled-back rows that no op gave a rid (a local manifest commit, a
+        // snapshot row) are listed under their own (the strand's, for
         // a queued row; an appended row with no rid is never queued, and a
         // seed of that kind is named by it here too). Only the debug check
         // below reads the set.
         #[cfg(debug_assertions)]
-        let synthetic_rids: Vec<crate::rid::Rid> = {
-            let mut rids = Vec::new();
-            for row in walked
-                .rows
-                .iter()
-                .filter(|row| row.in_s && row.rid.is_none())
-            {
-                rids.push(spec::replay_rid_for(&tx, self, row.first)?);
-            }
-            rids
-        };
+        let synthetic_rids: Vec<crate::rid::Rid> = walked
+            .rows
+            .iter()
+            .filter(|row| row.in_s && row.rid.is_none())
+            .filter_map(|row| row.completed)
+            .collect();
         // Each seed: its queued replay becomes a refused one carrying the
         // manifest with the lost chunks as holes, so the drain makes the
         // conflict copy and never re-executes the seed. (A clone is one
@@ -3076,7 +3071,9 @@ impl Meta {
             let rid = match (queued, own_rid) {
                 (Some((rid, _)), _) => rid,
                 (None, Some(rid)) => rid,
-                (None, None) => spec::replay_rid_for(&tx, self, t.first)?,
+                (None, None) => {
+                    spec::rid_to_run_again(own.and_then(|row| row.completed), &[], t.first)?
+                }
             };
             // (A seed with no queued replay is listed unless its own row's
             // class says its answer certainly has not left; one with no rid
@@ -3836,6 +3833,8 @@ struct WalkedRow {
     /// Rolled back (else redone in place).
     in_s: bool,
     rid: Option<crate::rid::Rid>,
+    /// The rid that its records complete.
+    completed: Option<crate::rid::Rid>,
     /// The class the row was journaled under, from the `journal_tx` row
     /// (`None` when the row was not there). Read before anything strands it.
     class: Option<local::RowCommit>,
@@ -3925,6 +3924,7 @@ fn walk_drop(
         let row = local::get_journal_tx(tx, meta, t.first)?;
         let rid = tx_rid(&t, row.as_ref());
         chain.add(&keys);
+        let records: Vec<LogRecord> = t.rows.iter().map(|(_, rec)| rec.clone()).collect();
         out.rows.push(WalkedRow {
             first: t.first,
             gen: row.as_ref().map_or(0, |row| row.gen),
@@ -3932,6 +3932,7 @@ fn walk_drop(
             appended: row.as_ref().is_some_and(|row| row.appended),
             in_s,
             rid,
+            completed: spec::completed_rid(&records),
             class: row.as_ref().map(|row| row.class),
         });
         if !in_s {
@@ -3945,7 +3946,6 @@ fn walk_drop(
             out.fills.push((row.gen, row.idx));
         }
         let placeholder = placeholder_keys(&t, &keys);
-        let records: Vec<LogRecord> = t.rows.iter().map(|(_, rec)| rec.clone()).collect();
         let head_epoch = super::local::get_journal_tx_head(tx, meta, t.first)?.map(|h| h.epoch);
         match rolled_back_ident(head_epoch, t.first, &records) {
             Some(ident) => out.idents.push((ident, rid)),
@@ -4419,7 +4419,7 @@ mod tests {
         ship();
         assert_eq!(
             *positions.borrow(),
-            vec![1],
+            vec![1, 1], // the change and its outcome
             "only index 1 ships ahead of the seed"
         );
         let none = |_: crate::rid::Rid| false;
@@ -4437,6 +4437,7 @@ mod tests {
                 .any(|r| matches!(r, LogRecord::DropHeld { .. })),
             "{records:?}"
         );
+        positions.borrow_mut().dedup();
         assert_eq!(*positions.borrow(), vec![1, 2, 4]);
         assert_eq!(
             replica.log_stream_idx(gen).unwrap(),
@@ -4446,6 +4447,7 @@ mod tests {
         meta.drop_held_apply(files[1], 0, &none, &no_ops, &sessions, true)
             .unwrap();
         ship();
+        positions.borrow_mut().dedup();
         assert_eq!(*positions.borrow(), vec![1, 2, 4, 3, 5]);
         assert!(meta.delegate_rows_for_audit(gen).unwrap().is_empty());
         // Every index of the stream is in the log, once.
@@ -4536,7 +4538,7 @@ mod tests {
         ship();
         assert_eq!(
             *order.borrow(),
-            vec![1],
+            vec![1, 1], // the change and its outcome
             "only row 1 ships ahead of the seed"
         );
         let held: Vec<u64> = meta.journal_held_back().unwrap().into_iter().collect();

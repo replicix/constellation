@@ -1596,7 +1596,7 @@ pub struct Stats {
     /// fails a seed that has any.
     pub deleg_append_skipped: u64,
     /// Appended delegate rows with a rid and no `Completed`/`Refused` for
-    /// it (must stay 0; the sim fails a seed that has one).
+    /// it, or that could run again and complete none (must stay 0; the sim fails a seed that has one).
     pub deleg_append_uncompleted: u64,
     /// Delegate rows not appended because the log refused their rid
     /// (`Meta::apply_delegate_tx`; must stay 0): the generation stops there.

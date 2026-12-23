@@ -134,27 +134,16 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// The incarnation of the rid a stranded `Local` transaction without one
-/// of its own (a local manifest commit, a snapshot row, a conflict copy)
-/// is replayed under: `Rid { node: this node, incarnation: this, seq: the
-/// transaction's first journal seq }`. Journal seqs are never reused on a
-/// replica, and `u32::MAX` is taken by `cli::forward`'s system rids, so
-/// this collides with nothing a mount allocates.
-pub const LOCAL_REPLAY_INCARNATION: u32 = u32::MAX - 1;
-
-/// Plan 43 C1-4: the incarnation of the rid an abandoned group's member
-/// copy queues a transaction that completes no rid under (`GroupAbandoned`,
-/// `queue_abandoned_tx`): `Rid { node: ABANDON_REPLAY_NODE | epoch,
-/// incarnation: this, seq: jseq }` of the transaction's identity — the
-/// `(epoch, first)` of the journal that first held it, one per transaction
-/// across the group, so that every member queues the same rid. Below
-/// `LOCAL_REPLAY_INCARNATION`, far above any mount's.
-pub const ABANDON_REPLAY_INCARNATION: u32 = u32::MAX - 2;
-
-/// The node part of such a rid is the identity's epoch with the top bit set:
-/// never a node id (node ids are inode-number prefixes, below 2^24), so no
-/// node takes it for one of its own requests.
-const ABANDON_REPLAY_NODE: u64 = 1 << 63;
+/// Set in the incarnation of the rid a `Local` transaction without one of its
+/// own (a local manifest commit, a snapshot row, a conflict copy) is replayed
+/// under: `Rid { node: this node, incarnation: this | the mount that journaled
+/// it, seq: the transaction's first journal seq }`. A power loss takes the
+/// journal's counter back, so a seq alone names two transactions; the mount's
+/// incarnation comes from the registry, synced before anything is journaled, and
+/// no other mount has it (`store::mount`). Above every mount's incarnation
+/// ([`crate::INC_LIMIT`]) and apart from the system rids of `engine::forward`
+/// (bit 31).
+pub const LOCAL_REPLAY_FLAG: u32 = 1 << 30;
 
 // ---------------------------------------------------------------- types
 
@@ -746,32 +735,16 @@ pub struct AwaitRetry {
 pub(crate) fn queue_abandoned_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
-    epoch: u64,
     row: &super::member::MemberTx,
 ) -> Result<bool, MetaError> {
-    // A transaction that completes no rid is queued under its identity
-    // (`ABANDON_REPLAY_INCARNATION`): every member of the group that holds
-    // it queues the same rid, and the holder runs it once. (Under
-    // `replay_rid_for`, the node's own, each member that came back ran it
-    // again.)
-    let rid = match row.rid {
-        Some(rid) => rid,
-        None => match row.tx.records.iter().find_map(|r| match r {
-            LogRecord::Completed { rid } => Some(*rid),
-            _ => None,
-        }) {
-            Some(rid) => rid,
-            None => {
-                let (e, jseq) =
-                    super::member::tail_identity(&row.tx.records).unwrap_or((epoch, row.tx.first));
-                Rid {
-                    node: ABANDON_REPLAY_NODE | e,
-                    incarnation: ABANDON_REPLAY_INCARNATION,
-                    seq: jseq,
-                }
-            }
-        },
+    let op = match &row.op {
+        Some(op) => Some(op.clone()),
+        None => derive_replay_op(&row.tx.records),
     };
+    let Some(op) = op else {
+        return Ok(false);
+    };
+    let rid = rid_to_run_again(row.rid, &row.tx.records, row.tx.first)?;
     let in_log = tx
         .get(&meta.completed, rid.to_key())?
         .and_then(|v| {
@@ -782,13 +755,6 @@ pub(crate) fn queue_abandoned_tx(
     if in_log {
         return Ok(false);
     }
-    let op = match &row.op {
-        Some(op) => Some(op.clone()),
-        None => derive_replay_op(&row.tx.records),
-    };
-    let Some(op) = op else {
-        return Ok(false);
-    };
     let key = next_spec_seq_tx(tx, &meta.local)?;
     enqueue_replay_as_tx(
         tx,
@@ -2405,41 +2371,7 @@ fn truncate_pre_manifest(
 /// "edit-vs-edit"); anything else is re-applied through the replay path
 /// as-is (`MutateOp::Records`).
 fn derive_replay_op(records: &[LogRecord]) -> Option<MutateOp> {
-    // Plan 30 §M13: a refusal or an inbox ack is an outcome of the lost
-    // tenure, not an effect to redo. A transaction made only of those
-    // (an inbox refusal, a deduplicated batch position) replays nothing:
-    // the requester re-submits, or the successor's drain re-evaluates.
-    // Plan 30 §M11: so is a lost tenure's `DelegateNode` or `DelegateNodeEnded`: the
-    // delegation table is the root's own, decided by the tenure that
-    // wrote it. Replayed as plain records through the successor, a
-    // deposed root's re-delegation became a grant *to the successor
-    // itself* that nothing tracked or ended, and every op of the
-    // successor under it parked on a recall that never came
-    // (long-delegated-backup seed 71792).
-    let effective: Vec<&LogRecord> = records
-        .iter()
-        .filter(|rec| {
-            !matches!(
-                rec,
-                LogRecord::Completed { .. }
-                    | LogRecord::Atime { .. }
-                    | LogRecord::Refused { .. }
-                    | LogRecord::InboxAck { .. }
-                    | LogRecord::RequesterFloor { .. }
-                    | LogRecord::Unvouched { .. }
-                    | LogRecord::DelegateNode { .. }
-                    | LogRecord::SubtreeReleased { .. }
-                    | LogRecord::StreamReleased { .. }
-                    | LogRecord::ReleaseCut { .. }
-                    | LogRecord::DelegateNodeEnded { .. }
-                    | LogRecord::DelegateNodeGroup { .. }
-                    | LogRecord::NodeLeaving { .. }
-                    // Plan 43 C1-4: bookkeeping of a re-shipped tail, no
-                    // effect to redo.
-                    | LogRecord::TailOf { .. }
-            )
-        })
-        .collect();
+    let effective: Vec<&LogRecord> = records.iter().filter(|rec| runs_again(rec)).collect();
     match effective.as_slice() {
         [] => None,
         // The record's times go with it: the writer's mtime, and its
@@ -2466,13 +2398,97 @@ fn derive_replay_op(records: &[LogRecord]) -> Option<MutateOp> {
     }
 }
 
+/// Whether a transaction with `rec` that leaves the journal without a segment
+/// is queued, to run again by its rid. One that is completes a rid when it is
+/// journaled: its op's, or else its own (`Meta::finish_local`). Everyone who
+/// has a copy of it then has the same rid, and the log says whether it ran
+/// (ADR-93).
+pub(crate) fn runs_again(rec: &LogRecord) -> bool {
+    match rec {
+        LogRecord::Mkdir { .. }
+        | LogRecord::Create { .. }
+        | LogRecord::Symlink { .. }
+        | LogRecord::Mknod { .. }
+        | LogRecord::Link { .. }
+        | LogRecord::Unlink { .. }
+        | LogRecord::Rmdir { .. }
+        | LogRecord::Rename { .. }
+        | LogRecord::Exchange { .. }
+        | LogRecord::Setattr { .. }
+        | LogRecord::WriteManifest { .. }
+        | LogRecord::SetXattr { .. }
+        | LogRecord::RemoveXattr { .. }
+        | LogRecord::Clone { .. }
+        | LogRecord::SnapCreate { .. }
+        | LogRecord::SnapCreate2 { .. }
+        | LogRecord::SnapDelete { .. }
+        | LogRecord::SnapHold { .. }
+        | LogRecord::SetQuota { .. } => true,
+        // Merged from wherever it was read.
+        LogRecord::Atime { .. }
+        // An outcome of the lost tenure, not an effect: the requester submits
+        // again, or the successor's drain evaluates again.
+        | LogRecord::Completed { .. }
+        | LogRecord::Refused { .. }
+        | LogRecord::InboxAck { .. }
+        | LogRecord::RequesterFloor { .. }
+        | LogRecord::Unvouched { .. }
+        // The delegation table is the root's own, decided by the tenure that
+        // wrote it. Run again through the successor, a deposed root's
+        // re-delegation became a grant *to the successor itself* that nothing
+        // tracked or ended, and every op of the successor under it parked on a
+        // recall that never came (long-delegated-backup seed 71792).
+        | LogRecord::DelegateNode { .. }
+        | LogRecord::SubtreeReleased { .. }
+        | LogRecord::StreamReleased { .. }
+        | LogRecord::ReleaseCut { .. }
+        | LogRecord::DelegateNodeEnded { .. }
+        | LogRecord::DelegateNodeGroup { .. }
+        | LogRecord::NodeLeaving { .. }
+        // What a claim says of the tail before it, and of the rows it carries.
+        | LogRecord::TailOf { .. }
+        | LogRecord::TailFollows { .. }
+        | LogRecord::TailFollowsThrough { .. }
+        | LogRecord::GroupAbandoned { .. }
+        // Its dropper lost the lease before it shipped: the drop never happened.
+        | LogRecord::DropHeld { .. } => false,
+    }
+}
+
+/// The rid that the transaction `records` completes.
+pub(crate) fn completed_rid(records: &[LogRecord]) -> Option<Rid> {
+    records.iter().find_map(|rec| match rec {
+        LogRecord::Completed { rid } => Some(*rid),
+        _ => None,
+    })
+}
+
+/// The rid by which the transaction `records` runs again: `rid`, its op's, or
+/// the one it completed. Never made up here: another node would make another.
+/// Without one the caller's transaction is dropped, nothing of it is written.
+pub(crate) fn rid_to_run_again(
+    rid: Option<Rid>,
+    records: &[LogRecord],
+    first: u64,
+) -> Result<Rid, MetaError> {
+    rid.or_else(|| completed_rid(records)).ok_or_else(|| {
+        MetaError::Invalid(format!(
+            "the transaction at journal row {first} can run again and completed no rid"
+        ))
+    })
+}
+
+/// The rid that a transaction of this node's own completes, which no op gave
+/// one ([`LOCAL_REPLAY_FLAG`]). Only for the one being journaled
+/// ([`rid_to_run_again`]).
 pub(crate) fn replay_rid_for(r: &impl Readable, meta: &Meta, first: u64) -> Result<Rid, MetaError> {
+    let mount = super::mount::incarnation_at(r, meta)?;
     let node = kv_get_tx(r, &meta.local, KV_NODE_PREFIX)?
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     Ok(Rid {
         node,
-        incarnation: LOCAL_REPLAY_INCARNATION,
+        incarnation: LOCAL_REPLAY_FLAG | mount,
         seq: first,
     })
 }
@@ -2561,18 +2577,15 @@ fn strand_local_tx(
     // own replay of the same rid landed (plan 30 §M11 phase 2b,
     // long-delegated seeds 70039/70075/70078: the completion forgotten,
     // the replay's dedup reply installed a shadow nothing retired).
-    let rid = match row.rid {
-        Some(rid) => rid,
-        None => replay_rid_for(&*tx, meta, first)?,
-    };
-    // (A rid-less transaction's replay rid carries a `completed` row too
-    // when it journaled its own marker — the holder's manifest commit.)
-    meta.forget_stranded_outcome_tx(tx, rid, first..=row.last)?;
-    meta.forget_recent(rid);
     let records: Vec<LogRecord> = rows.into_iter().map(|(_, rec)| rec).collect();
-    if row.gen == 0 && row.epoch != 0 && !log_carries(&*tx, meta, &rid)? {
-        let next = super::journal::peek_next_seq(&*tx, &meta.local)?;
-        meta.note_root_row_stranded(row.epoch, (first, next), rid, &records);
+    if let Some(rid) = row.rid.or_else(|| completed_rid(&records)) {
+        meta.forget_stranded_outcome_tx(tx, rid, first..=row.last)?;
+        meta.forget_recent(rid);
+        // (What changes a name always has a rid.)
+        if row.gen == 0 && row.epoch != 0 && !log_carries(&*tx, meta, &rid)? {
+            let next = super::journal::peek_next_seq(&*tx, &meta.local)?;
+            meta.note_root_row_stranded(row.epoch, (first, next), rid, &records);
+        }
     }
     // Plan 30 §M13: a refusal this tenure journaled but never shipped was
     // evaluated against state that is being rolled back; its `completed`
@@ -2777,6 +2790,7 @@ fn strand_local_tx(
                     .load(std::sync::atomic::Ordering::SeqCst),
             "a root's append of a delegate's row is queued for replay"
         );
+        let rid = rid_to_run_again(row.rid, &records, first)?;
         enqueue_replay_as_tx(
             tx,
             meta,
@@ -9914,5 +9928,147 @@ mod replay_destination_tests {
         meta.forget_replay(seq).unwrap();
         let r = meta.db.read_tx();
         assert!(r.get(&meta.local, replay_dest_key(seq)).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod rid_of_every_kind_tests {
+    use super::*;
+    use crate::store::journal;
+
+    /// One record of every kind there is. (Ones decode as names and lists of one
+    /// byte: a kind that is added is here by itself.)
+    fn every_kind() -> Vec<LogRecord> {
+        let ones = |kind: u8| {
+            let mut bytes = vec![1; 200];
+            bytes[0] = kind;
+            postcard::take_from_bytes::<LogRecord>(&bytes).map(|(rec, _)| rec)
+        };
+        let kinds: Vec<LogRecord> = (0..=127).map_while(|kind| ones(kind).ok()).collect();
+        let more = (0..=127).filter(|kind| ones(*kind).is_ok()).count();
+        assert_eq!(kinds.len(), more, "a kind that ones are no record of");
+        assert!(kinds.len() >= 37, "{}", kinds.len());
+        kinds
+    }
+
+    fn journaled(rec: &LogRecord) -> Meta {
+        journaled_as(1, None, rec)
+    }
+
+    /// `rec` journaled in the tenure `epoch` (0: without a lease), or as the
+    /// delegate of a generation.
+    fn journaled_as(epoch: u64, gen: Option<u64>, rec: &LogRecord) -> Meta {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_node_prefix(3).unwrap();
+        meta.set_holder_epoch(epoch);
+        let _class = journal::PendingClass::set(RowCommit::LONE);
+        if let Some(gen) = gen {
+            let op = MutateOp::Records {
+                records: vec![rec.clone()],
+            };
+            let now = constellation_types::clock::Now::same(0);
+            let (deps, tag) = Default::default();
+            meta.delegate_execute(&op, None, gen, deps, &tag, now)
+                .unwrap();
+            return meta;
+        }
+        let mut tx = meta.db.write_tx();
+        let local = meta.begin_local(&tx).unwrap();
+        journal::append_tx(&mut tx, &meta.journal_ks, &meta.local, &meta.completed, rec).unwrap();
+        meta.finish_local(&mut tx, local).unwrap();
+        tx.commit().unwrap();
+        meta
+    }
+
+    /// The only transaction that `meta` has journaled.
+    fn only_row(meta: &Meta) -> Vec<LogRecord> {
+        let mut txs = meta.journal_txs_from(1, usize::MAX).unwrap();
+        assert_eq!(txs.len(), 1, "{txs:?}");
+        txs.remove(0).records
+    }
+
+    /// A row has its rid from whoever ran it: a holder, a node without a lease, a
+    /// delegate. The root that appends the delegate's row keeps that one.
+    #[test]
+    fn a_row_has_the_rid_of_whoever_ran_it() {
+        let quota = LogRecord::SetQuota {
+            max_logical_bytes: Some(10),
+        };
+        let gen = (1 << 32) | 1;
+        for (epoch, gen) in [(1, None), (0, None), (0, Some(gen))] {
+            let row = only_row(&journaled_as(epoch, gen, &quota));
+            let own = completed_rid(&row).expect("a rid");
+            assert_eq!(row, [quota.clone(), LogRecord::Completed { rid: own }]);
+            let Some(gen) = gen else { continue };
+            let root = Meta::open_in_memory().unwrap();
+            root.set_node_prefix(4).unwrap();
+            root.set_holder_epoch(1);
+            assert!(root
+                .apply_delegate_tx(&row, None, gen, 1, Default::default())
+                .unwrap());
+            assert_eq!(only_row(&root), row);
+        }
+    }
+
+    /// A row that could run again and has no rid (a damaged one) is named, and
+    /// nothing is changed.
+    #[test]
+    fn a_row_without_a_rid_is_named_and_kept() {
+        let quota = LogRecord::SetQuota {
+            max_logical_bytes: Some(10),
+        };
+        let meta = journaled(&quota);
+        let mut tx = meta.db.write_tx();
+        tx.remove(&meta.journal_ks, journal::seq_key(2));
+        tx.commit().unwrap();
+        meta.set_holder_epoch(0);
+        let error = meta.strand_deposed(9).unwrap_err().to_string();
+        assert!(error.contains("journal row 1 "), "{error}");
+        assert_eq!(only_row(&meta), [quota]);
+        assert!(meta.pending_replays().unwrap().is_empty());
+    }
+
+    /// The rids that `meta` queues what it has journaled under.
+    fn queued(meta: &Meta) -> Vec<Rid> {
+        meta.set_holder_epoch(0);
+        meta.strand_deposed(9).unwrap();
+        let queued = meta.pending_replays().unwrap();
+        queued.into_iter().map(|q| q.rid).collect()
+    }
+
+    /// Whatever can run again has a rid in its row, and runs again by that one; also
+    /// at another node that took the row over.
+    #[test]
+    fn what_can_run_again_says_by_which_rid() {
+        for rec in every_kind() {
+            let meta = journaled(&rec);
+            let txs = meta.journal_txs_from(1, usize::MAX).unwrap();
+            let [tx] = &txs[..] else {
+                panic!("{rec:?}: {txs:?}");
+            };
+            let own = match (&rec, completed_rid(&tx.records)) {
+                (LogRecord::Completed { .. }, _) => None,
+                (_, rid) => rid,
+            };
+            assert_eq!(own.is_some(), runs_again(&rec), "{rec:?}");
+            let next = tx.clone();
+            assert_eq!(queued(&meta), Vec::from_iter(own), "{rec:?}");
+            if !matches!(rec, LogRecord::SetQuota { .. }) {
+                continue;
+            }
+            let successor = Meta::open_in_memory().unwrap();
+            successor.set_node_prefix(4).unwrap();
+            successor.set_holder_epoch(2);
+            successor.backup_append(1, &[next]).unwrap();
+            let tail = TailArgs {
+                epoch: 1,
+                through: tx.last,
+                config_version: 1,
+                class: Some(RowCommit::LONE),
+            };
+            let report = successor.reship_at_takeover(None, Some(tail)).unwrap();
+            assert_eq!(report.tail_applied, 1);
+            assert_eq!(queued(&successor), Vec::from_iter(own));
+        }
     }
 }

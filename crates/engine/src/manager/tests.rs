@@ -861,7 +861,8 @@ fn unshipped_store(dir: &Path, node_id: Option<&str>) {
         meta.kv_set_durable("node_id", id).unwrap();
     }
     MetaStore::mkdir(&meta, ROOT_INO, "acked", 0o755, 0, 0).unwrap();
-    assert!(!meta.journal_is_empty().unwrap(), "the change is journaled");
+    // (The change and its outcome.)
+    assert_eq!(meta.journal_len().unwrap(), 2, "the change is journaled");
 }
 
 /// Nothing answers on the control socket.
@@ -940,7 +941,7 @@ fn export_keeps_a_dead_daemons_unshipped_changes_and_does_not_retire_it() {
         unshipped_store(&dir, claimed.then_some(id_text.as_str()));
         let e = f.export("fs", false, &gone()).unwrap_err();
         assert!(e.message.contains("not in the bucket"), "{e:?}");
-        assert!(e.message.contains("1 journal rows"), "{e:?}");
+        assert!(e.message.contains("2 journal rows"), "{e:?}");
         kept(&f, &dir, "fs");
         let node =
             f.rt.block_on(constellation_store_s3::get_node(store.inner().clone(), id))
@@ -952,7 +953,7 @@ fn export_keeps_a_dead_daemons_unshipped_changes_and_does_not_retire_it() {
         assert!(
             notes
                 .iter()
-                .any(|n| matches!(n, ExportNote::Discarded(w) if w.contains("1 journal rows"))),
+                .any(|n| matches!(n, ExportNote::Discarded(w) if w.contains("2 journal rows"))),
             "{notes:?}"
         );
         assert!(!dir.exists());

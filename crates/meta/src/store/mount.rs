@@ -56,6 +56,12 @@ const MANY_PENDING_NONCES: usize = 1024;
 /// How many confirmed nonces a directory remembers (see `KV_MOUNT_RECENT`).
 const MAX_RECENT_NONCES: usize = 64;
 
+/// [`Meta::local_incarnation`] as of `r`.
+pub(crate) fn incarnation_at(r: &impl Readable, meta: &Meta) -> Result<u32, MetaError> {
+    let v = kv_get_u64(r, &meta.local, KV_INCARNATION)?.unwrap_or(0);
+    u32::try_from(v).map_err(|_| MetaError::Invalid("incarnation is not a u32".into()))
+}
+
 /// The pending nonces as stored: comma-separated, oldest first.
 fn pending_nonces(raw: Option<String>) -> Vec<String> {
     raw.map(|r| {
@@ -71,9 +77,7 @@ impl Meta {
     /// This state directory's own incarnation counter (0 before the first
     /// mount): the local half of `max(registry, local) + 1`.
     pub fn local_incarnation(&self) -> Result<u32, MetaError> {
-        let r = self.db.read_tx();
-        let v = kv_get_u64(&r, &self.local, KV_INCARNATION)?.unwrap_or(0);
-        u32::try_from(v).map_err(|_| MetaError::Invalid("incarnation is not a u32".into()))
+        incarnation_at(&self.db.read_tx(), self)
     }
 
     /// The node-local ino counter: the local half of the reservation's lower

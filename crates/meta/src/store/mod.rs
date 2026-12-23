@@ -32,9 +32,9 @@
 //! - `journal` — `seq: u64 BE -> postcard(LogRecord)`. `seq` is a
 //!   persisted counter in `local` (`next_journal_seq`), incremented in
 //!   the same write transaction as the journal insert — the
-//!   replacement for SQLite's `AUTOINCREMENT` (monotonic, never reused
-//!   even across deletes, since the counter itself is never rolled
-//!   back).
+//!   replacement for SQLite's `AUTOINCREMENT` (monotonic, and not
+//!   reused across deletes). A power loss takes it back with the rows it
+//!   counted: what must stay unique names the epoch or the mount too.
 //! - `atime_journal` — `ino: u64 BE -> postcard(atime_ns, time_ns)`,
 //!   the not-yet-shipped atime outbox (distinct from `atime`, the live
 //!   merged value). Plan 29 M0a removed namespace partitions, so unlike
@@ -1267,7 +1267,8 @@ pub struct Meta {
     /// ([`Meta::take_deleg_append_skipped`]).
     deleg_append_skipped: AtomicU64,
     /// Appended rows with a rid whose records carry no `Completed` or
-    /// `Refused` for it ([`Meta::take_deleg_append_uncompleted`]).
+    /// `Refused` for it, or that could run again and complete no rid
+    /// ([`Meta::take_deleg_append_uncompleted`]).
     deleg_append_uncompleted: AtomicU64,
     /// Stream rows refused because the log refused their rid
     /// ([`Meta::take_deleg_append_over_refusal`]), and which (each counts
@@ -3735,7 +3736,8 @@ mod tests {
         let before = meta.journal_len().unwrap();
         let f = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
         assert!(meta.getattr(f.ino).unwrap().is_some());
-        assert_eq!(meta.journal_len().unwrap(), before + 1);
+        // (With its outcome.)
+        assert_eq!(meta.journal_len().unwrap(), before + 2);
     }
 
     /// Plan 30 §M2: the incarnation counter is what keeps a rid unique

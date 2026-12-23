@@ -243,8 +243,10 @@ fn a_shipped_transaction_retires_its_local_speculation() {
         !meta.has_outstanding_speculation(),
         "a holder's own work is not requester speculation"
     );
-    let rows = meta.take_journal(1).unwrap();
-    meta.ack_journal_rows_at(&[rows[0].0], 1).unwrap();
+    // (The first create and its outcome.)
+    let rows = meta.take_journal(2).unwrap();
+    meta.ack_journal_rows_at(&[rows[0].0, rows[1].0], 1)
+        .unwrap();
     assert_eq!(meta.speculation_counts().unwrap().local, 2);
     ship_all(&meta, 2);
     let counts = meta.speculation_counts().unwrap();
@@ -1275,7 +1277,7 @@ fn a_stranded_snapshot_row_replays_as_records() {
     assert_eq!(queued[0].rid.node, 3);
     assert_eq!(
         queued[0].rid.incarnation,
-        constellation_meta::LOCAL_REPLAY_INCARNATION
+        constellation_meta::LOCAL_REPLAY_FLAG
     );
     assert!(
         matches!(&queued[0].op, MutateOp::Records { records }

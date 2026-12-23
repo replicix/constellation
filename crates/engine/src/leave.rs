@@ -1728,7 +1728,7 @@ mod tests {
         assert_eq!(
             owed_now(&meta),
             Owed {
-                journal: 1,
+                journal: 2, // the change and its outcome
                 ..Owed::default()
             }
         );

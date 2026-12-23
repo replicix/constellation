@@ -10957,6 +10957,15 @@ repeated its inos:
   mount's incarnation with a flag bit in `Rid::incarnation` and the full 64-bit
   counter in `seq`, so they neither wrap inside a mount nor meet across mounts
   (they keep their own `recent` bucket, one per mount).
+- **A transaction that no client gave a rid** (a manifest commit, a snapshot row)
+  is replayed under one made of its journal seq and of the mount that journaled it
+  (`LOCAL_REPLAY_FLAG`), not of the seq alone. The journal's counter goes back with
+  the rows a power loss took, so a later holder took a new, acknowledged change for
+  the lost one that the log has. It is fixed when the transaction is journaled, and
+  journaled with it as its completion. Whoever has the row (after a restart, a root
+  that appended a delegate's row, a successor, a member of an abandoned group) runs
+  it by that rid and makes none up. Rows of a delegate and rows without a lease are
+  covered, too.
 - **Every write of the record carries a nonce** the state directory stores
   (synced) before the write is sent and keeps after it (`Meta::note_mount_write`,
   confirmed by `adopt_mount` or an extension). A record whose nonce the

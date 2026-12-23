@@ -112,7 +112,7 @@ pub use store::spec::{
     created_ino_of, AwaitRetry, BeyondGapTx, FwdKind, HintInstall, OrphanProof, QueueSnapshot,
     Refusal, ReplayDestination, ReshipReport, SegmentApplied, ShadowInstall, SpecKind,
     SpeculationCounts, StrandArgs, Stranded, StrandedOp, TailArgs, ABANDONED_CODE,
-    LOCAL_REPLAY_INCARNATION,
+    LOCAL_REPLAY_FLAG,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use store::spec::{

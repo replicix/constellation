@@ -121,6 +121,11 @@ thread_local! {
 pub(crate) struct PendingLocalOp;
 
 impl PendingLocalOp {
+    /// The rid that the op being executed was given.
+    pub(crate) fn rid() -> Option<Rid> {
+        PENDING_OP.with(|c| c.borrow().as_ref().and_then(|(rid, _)| *rid))
+    }
+
     pub(crate) fn set(rid: Option<Rid>, op: &crate::mutate::MutateOp) -> PendingLocalOpGuard {
         PENDING_OP.with(|c| *c.borrow_mut() = Some((rid, Some(op.clone()))));
         PendingLocalOpGuard
@@ -796,7 +801,30 @@ impl OwnRows {
 }
 
 thread_local! {
+    static RUNS_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COMPLETES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OWN_RID: std::cell::Cell<Option<Rid>> = const { std::cell::Cell::new(None) };
     static NAMING_ROWS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the local transaction open on this thread can run again
+/// (`spec::runs_again`) and has completed no rid: `Meta::finish_local` gives it
+/// one.
+pub(crate) struct OwnRid;
+
+impl OwnRid {
+    /// `own`: the rid for a transaction that no op gave one.
+    pub(crate) fn begin(own: Option<Rid>) {
+        RUNS_AGAIN.with(|c| c.set(false));
+        COMPLETES.with(|c| c.set(false));
+        OWN_RID.with(|c| c.set(own));
+    }
+
+    /// The rid that the transaction has to complete yet.
+    pub(crate) fn owed() -> Option<Rid> {
+        let owes = RUNS_AGAIN.with(std::cell::Cell::get) && !COMPLETES.with(std::cell::Cell::get);
+        OWN_RID.with(std::cell::Cell::take).filter(|_| owes)
+    }
 }
 
 /// The rows of the local transaction open on this thread that name chunks
@@ -928,6 +956,9 @@ pub(crate) fn append_tx(
     tx.insert(journal, seq_key(seq), record.to_postcard()?);
     OwnRows::note(seq, record);
     NamingRows::note(seq, record);
+    if crate::store::spec::runs_again(record) {
+        RUNS_AGAIN.with(|c| c.set(true));
+    }
     if matches!(record, LogRecord::TailOf { .. }) {
         crate::store::kv_set_tx(tx, local, &tail_unnoted_key(seq), "");
     }
@@ -950,6 +981,7 @@ pub(crate) fn append_tx(
         let completed_row = LogRecord::Completed { rid };
         tx.insert(journal, seq_key(cseq), completed_row.to_postcard()?);
         OwnRows::note(cseq, &completed_row);
+        COMPLETES.with(|c| c.set(true));
         let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
         completed.put(tx, rid, Meta::encode_completed_row(cseq, now_ms, local));
         PendingCompletion::note_position(rid, cseq);
@@ -983,6 +1015,7 @@ pub(crate) fn append_completion_tx(
     let completed_row = LogRecord::Completed { rid };
     tx.insert(journal, seq_key(cseq), completed_row.to_postcard()?);
     OwnRows::note(cseq, &completed_row);
+    COMPLETES.with(|c| c.set(true));
     let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
     completed.put(tx, rid, Meta::encode_completed_row(cseq, now_ms, local));
     positions.note(rid, cseq);

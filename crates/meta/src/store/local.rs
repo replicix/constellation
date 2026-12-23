@@ -938,12 +938,6 @@ pub(crate) struct LocalTx {
 }
 
 impl LocalTx {
-    /// The journal seq this transaction's first row gets (its
-    /// `journal_tx` key).
-    pub(crate) fn start(&self) -> u64 {
-        self.start
-    }
-
     /// The `ns::Dirty` every `ns` write of this transaction goes through:
     /// plain dirty-tracking, plus before-image capture when it applies.
     pub(crate) fn dirty<'a>(&'a self, meta: &'a Meta) -> ns::Dirty<'a> {
@@ -1000,6 +994,10 @@ impl Meta {
         journal::PendingLockTag::check_at_write(&self.locks)?;
         let start = journal::peek_next_seq(tx, &self.local)?;
         journal::NamingRows::begin();
+        journal::OwnRid::begin(match journal::PendingLocalOp::rid() {
+            Some(_) => None,
+            None => Some(spec::replay_rid_for(tx, self, start)?),
+        });
         let epoch = self.holder_epoch.load(Ordering::SeqCst);
         // A holder always captures; a non-holder only while speculation
         // exists — answered from two counters, not a scan of `spec`.
@@ -1075,9 +1073,22 @@ impl Meta {
         tx: &mut SingleWriterWriteTx,
         local: LocalTx,
     ) -> Result<(), MetaError> {
-        let end = journal::peek_next_seq(&*tx, &self.local)?;
+        let mut end = journal::peek_next_seq(&*tx, &self.local)?;
         if end <= local.start {
             return Ok(());
+        }
+        // Every transaction that can run again says in the log by which rid it
+        // ran: the one of its op, or one of its own.
+        if let Some(rid) = journal::OwnRid::owed() {
+            journal::append_completion_tx(
+                tx,
+                &self.journal_ks,
+                &self.local,
+                &self.completed,
+                &self.recent_pos,
+                rid,
+            )?;
+            end = journal::peek_next_seq(&*tx, &self.local)?;
         }
         self.hold_chunks_of_rows(&*tx, &journal::NamingRows::take())?;
         #[cfg(debug_assertions)]
@@ -3113,6 +3124,10 @@ impl Meta {
         };
         let mut local = self.begin_local(&*tx)?;
         local.execution = how == Journaled::Plain;
+        if verbatim {
+            // (Another node's rows, journaled as they are: they have their rid.)
+            journal::OwnRid::begin(None);
+        }
         let staged = UsageTracker::staging();
         let (skipped, applied) = {
             let cx = ApplyCx {
@@ -3171,19 +3186,24 @@ impl Meta {
             }
             // The rid completes only if the stream says so (the old append
             // always completed it): a row with a rid and no `Completed` or
-            // `Refused` for it would leave the rid open.
-            let completed = rid.is_none_or(|r| {
-                applied.iter().any(|rec| {
+            // `Refused` for it would leave the rid open. One without a rid that
+            // can run again completes its own (`Self::finish_local`, where it
+            // was run).
+            let completed = match rid {
+                Some(r) => applied.iter().any(|rec| {
                     matches!(rec, LogRecord::Completed { rid: x }
                         | LogRecord::Refused { rid: x, .. } if *x == r)
-                })
-            });
+                }),
+                None => {
+                    !records.iter().any(spec::runs_again) || spec::completed_rid(records).is_some()
+                }
+            };
             if !completed {
                 self.deleg_append_uncompleted
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             debug_assert!(
-                completed,
+                completed || rid.is_none(),
                 "a delegate's row with a rid carries no Completed or Refused for it"
             );
             debug_assert!(
@@ -7334,7 +7354,8 @@ mod verbatim_append_tests {
     }
 
     /// A row with a rid whose records carry no `Completed`/`Refused` for it
-    /// is counted (and trips a debug assertion); a normal row is not.
+    /// is counted (and trips a debug assertion), and so is one that could run
+    /// again and completes no rid at all; a normal row is not.
     #[test]
     fn an_appended_row_with_a_rid_and_no_completion_is_counted() {
         let meta = Meta::open_in_memory().unwrap();
@@ -7349,6 +7370,10 @@ mod verbatim_append_tests {
             .unwrap();
         let ridless = vec![create("c", 3)];
         meta.apply_delegate_tx(&ridless, None, 9, 3, Default::default())
+            .unwrap();
+        assert_eq!(meta.take_deleg_append_uncompleted(), 1);
+        let own = vec![create("d", 4), LogRecord::Completed { rid: rid(4) }];
+        meta.apply_delegate_tx(&own, None, 9, 4, Default::default())
             .unwrap();
         assert_eq!(meta.take_deleg_append_uncompleted(), 0);
         // A fresh store: the debug assertion unwinds out of the call, the
