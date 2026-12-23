@@ -2978,6 +2978,9 @@ mod tests {
         let x = std::fs::metadata(&n).unwrap().ino();
         let y = std::fs::metadata(&m).unwrap().ino();
         let fd = o_path(&m);
+        // (Another process may drop the host's caches: without its entry `n` is
+        // looked up afresh, and nothing is revalidated.)
+        let held = o_path(&n);
         rename_elsewhere(&vfs, "m", "n");
         vfs.delay_forget(Some((y, Duration::from_millis(500))));
         // Past the reference filesystem's entry TTL (1 s).
@@ -3000,7 +3003,7 @@ mod tests {
             stats.forgets_partial() > partial,
             "the revalidation's forget was partial"
         );
-        drop(fd);
+        drop((fd, held));
         end(control, thread);
     }
 
@@ -3197,6 +3200,8 @@ mod tests {
         let listed = getdents_names(m.dir.path(), 4096);
         assert!(listed.contains(&"n".to_string()) && listed.contains(&"m".to_string()));
         let fd = o_path(&mm);
+        // (As above: for its entry.)
+        let held = o_path(&n);
         assert_eq!(
             vfs.calls_of(OpKind::Lookup).len(),
             lookups,
@@ -3223,7 +3228,7 @@ mod tests {
             stats.forgets_partial() > partial,
             "the revalidation's forget was partial"
         );
-        drop(fd);
+        drop((fd, held));
         let _ = settled_refs(&stats);
         assert_eq!(stats.forgets_unknown(), 0);
         assert_eq!(stats.forgets_underflow(), 0);
