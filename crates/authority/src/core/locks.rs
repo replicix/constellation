@@ -7535,7 +7535,7 @@ impl Core {
             .released_at
             .iter()
             .find(|r| r.ino == ino && r.lineage[0] == grant)?;
-        let (floor, lineage) = (released.floor.clone(), released.lineage.clone());
+        let (floor, lineage) = (released.floor, released.lineage.clone());
         self.lk.replay_cache = None;
         let unresolved =
             self.replay_unresolved(&lineage, replica) || self.replay_unresolved_ino(ino, replica);
@@ -7563,7 +7563,7 @@ impl Core {
         kept.push_back(Released {
             ino,
             lineage,
-            floor: floor.clone(),
+            floor: *floor,
         });
     }
 

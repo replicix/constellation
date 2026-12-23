@@ -27883,7 +27883,7 @@ mod locks {
                     ino: i,
                     grant: g,
                     position,
-                } if (*i, *g) == (ino, grant) => Some((to, position.clone())),
+                } if (*i, *g) == (ino, grant) => Some((to, *position)),
                 _ => None,
             })
             .collect()
@@ -28015,7 +28015,7 @@ mod locks {
             pending: Some(constellation_meta::JournalPos { epoch: 1, jseq: 7 }),
             streams: Default::default(),
         };
-        r.core.lk.released_at[0].floor = own.clone();
+        r.core.lk.released_at[0].floor = own;
         r.meta.session().note_frontier(&at_seq(60));
         let out = recall_from(&mut r, 3, 42, g);
         let released = releases(&out, 42, g);
@@ -57690,7 +57690,7 @@ fn a_waiting_row_is_sent_by_the_tick_if_nothing_else_says_that_it_can_go() {
         tag: Default::default(),
     });
     assert_eq!(stream_batch(&out, 1), None);
-    let mut tick = |h: &mut Harness| {
+    let tick = |h: &mut Harness| {
         h.advance(h.core.cfg.delegation_stream_tick_ms);
         let due: Vec<TimerId> = h
             .core
