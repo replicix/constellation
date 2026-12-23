@@ -99,7 +99,9 @@ the same argument shape for both commands; `umount` just never takes a
   already-running daemon this one merely attached to) are never touched
   by that rollback.
 - `umount NAME:/sub` detaches one view; bare `umount NAME` detaches
-  every view the daemon currently has mounted. The daemon exits once its
+  every view the daemon currently has mounted. If that subtree is not mounted,
+  it is an error and nothing is detached. The same holds with `--state-dir` for a
+  name that is not registered on this host. The daemon exits once its
   last view is gone. See [what `umount` waits for](#what-umount-waits-for).
 
 ### What `umount` waits for

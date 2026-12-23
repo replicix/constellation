@@ -207,8 +207,9 @@ enum Command {
     /// drain could not ship everything. Ctrl-C stops waiting (the daemon
     /// drains on in the background).
     Umount {
-        /// A registered name ("myfs") or a name with a subtree selector
-        /// ("myfs:/data") identifying the view(s) to detach.
+        /// A name ("myfs": every view) or a name with a subtree selector
+        /// ("myfs:/data": only that view). A name that is not registered
+        /// here needs --state-dir, and so does a bare subtree ("/data").
         target: String,
         #[arg(long)]
         state_dir: Option<PathBuf>,
@@ -3584,21 +3585,22 @@ async fn umount_resolved(
         .await
     };
     let listing = list().await?;
-    let targets: Vec<api::ViewInfo> = match &resolved {
-        target::Target::Named {
-            path: Some(subtree),
-            ..
-        } => {
-            let want = subtree.as_str();
-            listing
-                .views
-                .iter()
-                .filter(|m| m.subtree == want)
-                .cloned()
-                .collect()
-        }
-        _ => listing.views.clone(),
+    // `NAME:/sub` is that one subtree also where the registry does not know the
+    // name (in an engine pod, say), and so is a literal path. Only a bare name is
+    // every view.
+    let subtree = match &resolved {
+        target::Target::Named { path, .. } => path.clone(),
+        target::Target::Raw(raw) => match target::split_name(raw) {
+            Some((_, path)) => path,
+            None => Some(raw.clone()),
+        },
     };
+    let targets: Vec<api::ViewInfo> = listing
+        .views
+        .iter()
+        .filter(|view| subtree.as_ref().is_none_or(|want| view.subtree == *want))
+        .cloned()
+        .collect();
     // Who serves the views, to wait for its exit; and from when on an
     // outcome it records is this shutdown's.
     let daemon_pid = match daemon_lock::holder(&dir) {
@@ -5647,6 +5649,100 @@ mod umount_tests {
         waiter.join().unwrap();
     }
 
+    /// `umount` ends the views it names and no other, whether the registry knows
+    /// the name or not: `pool:/sub` of an unknown `pool` ended every view of the
+    /// daemon.
+    #[test]
+    fn umount_ends_only_the_views_that_were_named() {
+        use constellation_control::transport::{
+            ensure_socket_dir, record_socket, UnixSocketListener,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let run = root.path().join("run");
+        ensure_socket_dir(&run).unwrap();
+        let socket = run.join("control.sock");
+        let registry = root.path().join("registry.toml");
+        let mut reg = registry::Registry::load_locked_at(registry.clone()).unwrap();
+        let known = registry::FsOverrides {
+            s3: Some("file:///nowhere".into()),
+            ..Default::default()
+        };
+        reg.merge_and_save("myfs", known).unwrap();
+        drop(reg);
+        let manager = manager::Manager::at(registry, constellation_platform::native().clone());
+
+        // A daemon that stays, serving `views` (mounted at `/mnt` + the subtree).
+        const ALL: [&str; 3] = ["/", "/sub", "/sub2"];
+        let views = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
+        let mut router = constellation_control::Router::new();
+        let listed = views.clone();
+        router.register::<cm::ViewList, _, _>(move |_, _| {
+            let views = listed.lock().unwrap().clone();
+            async move {
+                let view = |subtree: &str| api::ViewInfo {
+                    id: ALL.iter().position(|s| *s == subtree).unwrap() as u64,
+                    mountpoint: format!("/mnt{subtree}"),
+                    subtree: subtree.into(),
+                    ..Default::default()
+                };
+                Ok(api::ViewListing {
+                    views: views.into_iter().map(view).collect(),
+                    exits_when_empty: false,
+                })
+            }
+        });
+        let served = views.clone();
+        router.register::<cm::ViewUnmount, _, _>(move |_, p| {
+            let gone = p.mountpoint.display().to_string();
+            served
+                .lock()
+                .unwrap()
+                .retain(|subtree| format!("/mnt{subtree}") != gone);
+            async { Ok(api::Ack::new("unmounted")) }
+        });
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = {
+            let _guard = rt.enter();
+            let listener = UnixSocketListener::bind(&socket).unwrap();
+            record_socket(&state_dir, &socket).unwrap();
+            constellation_control::server::serve_router(listener, std::sync::Arc::new(router))
+                .unwrap()
+        };
+
+        for (target, left) in [
+            // (`myfs` is registered, `pool` is not.)
+            ("myfs:/sub", Some(vec!["/", "/sub2"])),
+            ("pool:/sub", Some(vec!["/", "/sub2"])),
+            ("/sub", Some(vec!["/", "/sub2"])),
+            ("pool:/", Some(vec!["/sub", "/sub2"])),
+            ("myfs:/su", None),
+            ("pool:/su", None),
+            ("/su", None),
+            ("pool:/sub/", None),
+            ("pool:/mnt/sub", None),
+            ("myfs", Some(vec![])),
+            ("pool", Some(vec![])),
+        ] {
+            *views.lock().unwrap() = ALL.to_vec();
+            let resolved = manager.resolve(target).unwrap();
+            let answer = rt.block_on(async {
+                let umount = umount_resolved(target, resolved, Some(state_dir.clone()), false);
+                tokio::time::timeout(std::time::Duration::from_secs(60), umount).await
+            });
+            let answer = answer.expect("umount hung");
+            assert_eq!(answer.is_ok(), left.is_some(), "{target}: {answer:?}");
+            let left = left.unwrap_or(ALL.to_vec());
+            assert_eq!(*views.lock().unwrap(), left, "{target}");
+        }
+        rt.block_on(server.shutdown());
+    }
+
     /// How the stand-in daemon of
     /// [`umount_goes_by_the_daemons_record_when_it_exits_before_answering`]
     /// ends the `view.unmount` call it never answers.
@@ -5713,6 +5809,7 @@ mod umount_tests {
             Ok(api::ViewListing {
                 views: vec![api::ViewInfo {
                     id: 1,
+                    subtree: "/".to_string(),
                     mountpoint: "/stand-in".to_string(),
                     ..Default::default()
                 }],

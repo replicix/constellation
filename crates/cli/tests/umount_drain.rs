@@ -335,6 +335,12 @@ fn umount_waits_for_the_drain_and_a_mount_meanwhile_waits_too() {
         "fresh mount",
     );
     check_files(&fresh_mnt, "a fresh node");
+    // A subtree that is not mounted ends nothing (the name is not registered).
+    let fresh_state = dir.join("fresh-state");
+    let args = ["umount", "other:/none", "--state-dir", p(&fresh_state)];
+    let refused = run(dir, &hold, &args);
+    assert!(!refused.status.success(), "umount of a view there is not");
+    assert!(mounted(&fresh_mnt), "umount ended another view");
     ok(
         &run(
             dir,
