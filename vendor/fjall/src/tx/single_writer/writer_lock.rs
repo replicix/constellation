@@ -38,6 +38,9 @@ struct State {
     priority_held: bool,
     priority_waiting: usize,
     overdue: usize,
+    /// Who took the lock, while it is held.
+    #[cfg(debug_assertions)]
+    holder: Option<std::thread::ThreadId>,
 }
 
 #[derive(Default)]
@@ -68,8 +71,17 @@ impl WriterLock {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// In debug builds a thread that holds the lock already panics: it would
+    /// wait for itself, and every other writer with it.
+    #[track_caller]
     pub fn lock(&self) -> WriterGuard<'_> {
         let mut s = self.state();
+        #[cfg(debug_assertions)]
+        assert_ne!(
+            s.holder,
+            Some(std::thread::current().id()),
+            "this thread has a write transaction of this database open: a second one never starts"
+        );
         let priority = PRIORITY.with(Cell::get);
         if priority {
             s.priority_waiting += 1;
@@ -111,6 +123,10 @@ impl WriterLock {
         }
         s.held = true;
         s.priority_held = priority;
+        #[cfg(debug_assertions)]
+        {
+            s.holder = Some(std::thread::current().id());
+        }
         WriterGuard { lock: self }
     }
 }
@@ -119,6 +135,10 @@ impl Drop for WriterGuard<'_> {
     fn drop(&mut self) {
         let mut s = self.lock.state();
         s.held = false;
+        #[cfg(debug_assertions)]
+        {
+            s.holder = None;
+        }
         if s.priority_held && s.overdue > 0 {
             self.lock.ordinary.notify_all();
         } else if s.priority_waiting > 0 {
@@ -179,6 +199,21 @@ mod tests {
             median < Duration::from_millis(100),
             "median priority wait {median:?}; all: {waits:?}"
         );
+    }
+
+    /// A second transaction on the thread that has one open fails at once
+    /// instead of waiting for itself; one after it, or of another database, is
+    /// fine.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_thread_never_waits_for_itself() {
+        let (lock, other) = (WriterLock::default(), WriterLock::default());
+        let first = lock.lock();
+        drop(other.lock());
+        let second = std::panic::AssertUnwindSafe(|| drop(lock.lock()));
+        assert!(std::panic::catch_unwind(second).is_err());
+        drop(first);
+        drop(lock.lock());
     }
 
     /// Ordinary writers are never starved by a priority writer that keeps

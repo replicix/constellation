@@ -196,8 +196,11 @@ under one writer's hold (5 ms) with this lock.
   waiter which could not take the lock is never the last one.
 - There is no new lock-order constraint: a priority writer waits only for
   the current holder, as with the mutex.
+- In debug builds a thread that opens a second write transaction of the same
+  database while its first one lives panics, at the caller's line. It would wait
+  for itself, and every other writer of the node with it.
 
-`writer_lock.rs` has two unit tests (`cargo test --manifest-path
+`writer_lock.rs` has three unit tests (`cargo test --manifest-path
 vendor/fjall/Cargo.toml --lib`, not run by the workspace; listed in
 `docs/how-to-guides/development/TESTING.md`);
 `crates/meta/src/store/gate.rs` tests the same through `Meta`.

@@ -58,6 +58,7 @@ impl TxDatabase {
     /// Starts a new writeable transaction.
     #[must_use]
     #[expect(clippy::missing_panics_doc)]
+    #[track_caller]
     pub fn write_tx(&self) -> WriteTransaction<'_> {
         let guard = self.single_writer_lock.lock();
 
