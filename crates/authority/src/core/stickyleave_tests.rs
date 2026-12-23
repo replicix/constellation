@@ -653,6 +653,22 @@ fn an_fsync_alone_finds_the_root_dead() {
     }
 }
 
+/// The root gave its lease back before it was gone: nothing has to run out, and
+/// the fsync alone has its node take the lease at the first look.
+#[test]
+fn an_fsync_alone_takes_a_released_lease() {
+    let (mut h, dir) = holder(SubtreeKind::Placed);
+    let (out, _) = forward(&mut h, dir, 2, (1, 500), "f");
+    let ttl = h.core.cfg.ttl_ms;
+    let free = Lease {
+        released: true,
+        ..lease_of(1, 1, h.now.0 + ttl as i64)
+    };
+    let (reads, acquired) = alone_with_a_silent_root(&mut h, out, true, 10 * ttl, |_| free.clone());
+    assert_eq!(reads.len(), 1, "reads at {reads:?}");
+    assert!(acquired.is_some_and(|t| t < ttl), "acquired {acquired:?}");
+}
+
 /// A root that lives and renews its lease, out of this node's reach, keeps
 /// it: one read per ttl. With every row acknowledged the fsync reads nothing.
 #[test]
