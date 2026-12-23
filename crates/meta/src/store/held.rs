@@ -110,9 +110,9 @@
 //! The queue keeps every rolled-back transaction in journal order, but
 //! not every entry is a copy of its op (plan 46 M0.2, the drop-held
 //! proposal's option B). An operator's drop re-executes only this node's
-//! own rows: another node's row whose answer was never given (journaled
-//! `Archive`, which a held, unshipped row never reaches, and with no
-//! outcome in the log — [`spec::mark_await_retry_tx`]) belongs to its
+//! own rows: another node's row whose answer was never given (it is still
+//! parked in the core, and the log has no
+//! outcome — [`spec::mark_await_retry_tx`]) belongs to its
 //! requester, whose client entry retries it by rid. Queued as well, it
 //! would run twice, and its dependents would run without its effect and
 //! ahead of the retry. It becomes a *placeholder* (`spec::AwaitRetry`)

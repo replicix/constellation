@@ -335,17 +335,14 @@ in the replay queue instead, in the place it had, as a *placeholder*
 (`status.held.awaiting[]`): its request id, the keys it touched, no op to
 run.
 
-*Certainly never given* is what the sequencer can know. The drop runs in the
-node's core (`constellation repair drop-held` is a request to it), which
-knows two things: a lone sequencer answers another node only once the log
-carries its row, and a held row never ships, so the answer of an `Archive`
-row was never given; and a row journaled for the backup group has its answer
-parked in the core until the group holds it, so a group row whose answer is
-still parked has not been answered either (that parked answer is aborted,
-`Busy`, in the same step, so the retry comes at once). Nothing else is known:
-a group row whose answer has left (or may have: the core was restarted since,
-and its parked answers are gone), an epoch hold's row and this node's own
-keep their replayable copy.
+*Certainly never given* is what the node's core can know (`constellation repair
+drop-held` is a request to it): the answer is still parked there, until the log
+carries the row (a lone sequencer's) or the backup group holds it. That parked answer
+is aborted (`Busy`) in the same step, so the retry comes at once. Every other row
+keeps its replayable copy: one whose answer has left, or may have (the core was
+restarted since, and its parked answers are gone; or a lone sequencer ran a change
+again from its queue that had been answered before), an epoch hold's, and this node's
+own.
 
 - What depends on it waits. The replay drain holds every later entry on
   those keys behind the placeholder (entries on other keys run), and an op

@@ -900,6 +900,20 @@ fn exec_as(
     constellation_meta::execute_mutate(meta, op, Some(rid)).unwrap();
 }
 
+/// A drop while the answers of `rids` wait, parked, in the core.
+fn drop_held_unanswered(
+    meta: &Meta,
+    ino: Ino,
+    now: i64,
+    rids: &[constellation_meta::Rid],
+) -> constellation_meta::DroppedHeld {
+    let unanswered = |rid| rids.contains(&rid);
+    let no_ops = |_: &ChunkHash| Vec::new();
+    let sessions = Default::default();
+    meta.drop_held_knowing_now(ino, now, false, &unanswered, &no_ops, &sessions, true)
+        .unwrap()
+}
+
 /// A node 1 holder with `broken` created (ships), its manifest naming a
 /// lost chunk (the seed), and the chunk marked unrecoverable.
 fn node_one_with_a_seed() -> (Meta, Ino) {
@@ -944,8 +958,7 @@ fn drop_held_marks_remote_rows_await_retry() {
     #[allow(non_upper_case_globals)]
     const RootGroup: RowCommit = RowCommit::ROOT_GROUP;
     let (meta, broken) = node_one_with_a_seed();
-    // Another node's unanswered rows: gated by the archive, which a held
-    // (unshipped) row never reaches.
+    // Another node's rows: the answers wait for the archive.
     exec_as(&meta, Archive, rid_of(7, 1), &truncate(broken, 3));
     // Another node's row its group held: answered, perhaps.
     exec_as(&meta, RootGroup, rid_of(8, 1), &truncate(broken, 4));
@@ -955,7 +968,7 @@ fn drop_held_marks_remote_rows_await_retry() {
     let other = meta.create(ROOT_INO, "other", 0o644, 0, 0).unwrap().ino;
     exec_as(&meta, Archive, rid_of(7, 2), &chmod(other, 0o600));
 
-    let dropped = meta.drop_held(broken, 1234).unwrap();
+    let dropped = drop_held_unanswered(&meta, broken, 1234, &[rid_of(7, 1)]);
     assert_eq!((dropped.dropped, dropped.requeued), (1, 3), "{dropped:?}");
 
     let queue = meta.pending_replays().unwrap();
@@ -1007,6 +1020,41 @@ fn drop_held_marks_remote_rows_await_retry() {
     // The independent row was never held.
     assert!(!queue.iter().any(|q| q.rid == rid_of(7, 2)), "{queue:?}");
     assert_eq!(queue.len(), 4, "{queue:?}");
+}
+
+/// Another node's change was answered under a backup group, and a drop queued it. The
+/// root is alone when it runs the change again: the row waits for the archive now, but no
+/// answer does. The next drop that takes the row back keeps the change in the queue,
+/// whether the entry had been forgotten or not: nobody will send it again.
+#[test]
+fn a_change_that_was_answered_before_it_ran_again_is_no_placeholder() {
+    use constellation_meta::RowCommit;
+    let answered = rid_of(7, 1);
+    for forgotten in [false, true] {
+        let (meta, broken) = node_one_with_a_seed();
+        exec_as(&meta, RowCommit::ROOT_GROUP, answered, &truncate(broken, 3));
+        meta.drop_held(broken, 1234).unwrap();
+        let queue = meta.pending_replays().unwrap();
+        let entry = queue.iter().find(|q| q.rid == answered).expect("premise");
+        assert_eq!(entry.class, RowCommit::ROOT_GROUP, "premise");
+        // Another content of the file is lost.
+        let lost = ChunkHash::of(b"more bytes that are gone");
+        let manifest = manifest_naming(lost, 24);
+        meta.set_manifest_dirty(broken, None, &manifest, 24, None, None, &[lost])
+            .unwrap();
+        meta.note_unrecoverable_chunks(&[(lost, broken)], true)
+            .unwrap();
+        exec_as(&meta, RowCommit::ARCHIVE, answered, &entry.op);
+        if forgotten {
+            assert!(meta.forget_accepted_replay(entry.queue_seq).unwrap());
+        }
+        let dropped = meta.drop_held(broken, 1235).unwrap();
+        assert_eq!(dropped.requeued, 1, "premise: {dropped:?}");
+        let queue = meta.pending_replays().unwrap();
+        let entry = queue.iter().find(|q| q.rid == answered).expect("queued");
+        assert!(!entry.is_await_retry(), "forgotten {forgotten}: {entry:?}");
+        assert!(matches!(&entry.op, MutateOp::Setattr { size: Some(3), .. }));
+    }
 }
 
 /// Run the first `n` entries of the queue that are not refused as a node alone
@@ -1159,7 +1207,7 @@ fn a_drop_finds_the_entry_of_a_queued_write_that_ran() {
         meta.queue_replay(rid, op, &Default::default()).unwrap();
         exec_as(&meta, RowCommit::ARCHIVE, rid, op);
     }
-    meta.drop_held(broken, 1234).unwrap();
+    drop_held_unanswered(&meta, broken, 1234, &[others]);
     let queue = meta.pending_replays().unwrap();
     let of = |rid| -> Vec<_> { queue.iter().filter(|q| q.rid == rid).collect() };
     assert_eq!(of(dropped).len(), 1, "{queue:?}");
@@ -1358,7 +1406,7 @@ fn drop_held_keeps_the_rows_that_need_the_content_in_journal_order() {
     exec_as(&meta, Lone, rid_of(1, 7), &truncate(broken, 8));
     exec_as(&meta, Archive, rid_of(8, 1), &truncate(broken, 7));
 
-    let dropped = meta.drop_held(broken, 1).unwrap();
+    let dropped = drop_held_unanswered(&meta, broken, 1, &[rid_of(7, 1), rid_of(8, 1)]);
     assert_eq!(
         (dropped.dropped, dropped.requeued, dropped.redone),
         (1, 4, 1),
@@ -1394,7 +1442,7 @@ fn drop_held_keeps_the_rows_that_need_the_content_in_journal_order() {
         "queue order is the journal's"
     );
     // The acknowledged ones are listed: the seed and the own rows (the
-    // remote archive rows are placeholders, never answered).
+    // remote rows are placeholders, never answered).
     let lost: Vec<_> = dropped.acked_lost.iter().map(|(r, _)| *r).collect();
     assert!(
         lost.contains(&seed) && lost.contains(&rid_of(1, 5)),
@@ -1504,7 +1552,7 @@ fn the_queue_snapshot_is_cached_and_every_change_invalidates_it() {
     let (meta, broken) = node_one_with_a_seed();
     assert!(meta.queue_snapshot().unwrap().is_empty());
     exec_as(&meta, Archive, rid_of(7, 1), &truncate(broken, 3));
-    meta.drop_held(broken, 5).unwrap();
+    drop_held_unanswered(&meta, broken, 5, &[rid_of(7, 1)]);
     let first = meta.queue_snapshot().unwrap();
     assert_eq!(first.entries.len(), 2);
     assert!(
@@ -1557,7 +1605,7 @@ fn the_fast_path_refuses_an_op_on_keys_the_queue_holds() {
         meta.root_fast_path(&chmod(broken, 0o700)).is_some(),
         "empty queue"
     );
-    meta.drop_held(broken, 5).unwrap();
+    drop_held_unanswered(&meta, broken, 5, &[rid_of(7, 1)]);
     assert!(
         meta.root_fast_path(&chmod(broken, 0o700)).is_none(),
         "behind the placeholder and the seed"
@@ -1575,7 +1623,7 @@ fn a_read_of_a_sibling_of_a_placeholders_name_is_not_blocked() {
     const Archive: RowCommit = RowCommit::ARCHIVE;
     let (meta, broken) = node_one_with_a_seed();
     exec_as(&meta, Archive, rid_of(7, 1), &truncate(broken, 3));
-    meta.drop_held(broken, 1).unwrap();
+    drop_held_unanswered(&meta, broken, 1, &[rid_of(7, 1)]);
     let queue = meta.pending_replays().unwrap();
     assert_eq!(
         queue.iter().filter(|q| q.is_await_retry()).count(),
@@ -1605,7 +1653,7 @@ fn a_placeholder_holds_the_keys_its_row_wrote_not_only_the_ones_it_names() {
     const Archive: RowCommit = RowCommit::ARCHIVE;
     let (meta, broken) = node_one_with_a_seed();
     exec_as(&meta, Archive, rid_of(7, 1), &truncate(broken, 3));
-    meta.drop_held(broken, 1).unwrap();
+    drop_held_unanswered(&meta, broken, 1, &[rid_of(7, 1)]);
     let queue = meta.pending_replays().unwrap();
     let keys = &queue
         .iter()
@@ -1639,7 +1687,7 @@ fn a_remote_row_the_log_completed_is_not_a_placeholder() {
         &TouchSet::default(),
     )
     .unwrap();
-    meta.drop_held(broken, 1).unwrap();
+    drop_held_unanswered(&meta, broken, 1, &[rid_of(7, 1), rid_of(7, 2)]);
     let queue = meta.pending_replays().unwrap();
     let entry = |rid| queue.iter().find(|q| q.rid == rid).expect("queued");
     assert!(!entry(rid_of(7, 1)).is_await_retry(), "{queue:?}");

@@ -2596,10 +2596,11 @@ settles the request id as abandoned after the bound (`Refused { rid,
 ABANDONED }`, `drop_held_await_ms`: at most the client deadline minus two settle
 windows, 60 s at the defaults, so that this node's own ops on the placeholder's
 keys keep their window) and what waited goes on. "Never given" is
-what the node's core knows: a lone sequencer's row (its answer waits for the
-log), or a backed row whose answer is still parked for its group — that
-parked answer is aborted in the same step. An answer that may have been given
-(a group's, once released; an epoch hold's) keeps its replayable copy: its
+what the node's core knows: the row's answer is still parked, for the log (a
+lone sequencer's) or for its group — that
+parked answer is aborted in the same step. A row whose answer may have been given
+(a group's, once released; an epoch hold's; a change that was answered before, and
+that a lone sequencer ran again from the queue) keeps its replayable copy: its
 requester is not retrying it.
 
 Three more rules close the drop on a backed root. A lost chunk that an op of

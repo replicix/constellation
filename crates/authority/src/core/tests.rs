@@ -81505,8 +81505,14 @@ mod await_retry {
         (h, broken)
     }
 
+    /// A drop while the answers to the other nodes' rows wait, parked, in the core.
     pub(super) fn drop_held(h: &Harness, ino: Ino) {
-        h.meta.drop_held(ino, h.now.0 / 1000).unwrap();
+        let unanswered = |rid: Rid| rid.node != h.core.cfg.node_id;
+        let no_ops = |_: &ChunkHash| Vec::new();
+        let (now, sessions) = (h.now.0 / 1000, Default::default());
+        h.meta
+            .drop_held_knowing_now(ino, now, false, &unanswered, &no_ops, &sessions, true)
+            .unwrap();
     }
 
     /// The queue as `(node, seq, placeholder)`, in order.
@@ -83941,23 +83947,20 @@ mod await_retry {
         );
     }
 
-    /// After a restart nothing is parked and nothing is known: the
-    /// offline form keeps the op of a group row.
+    /// After a restart nothing is parked and nothing is known: a drop without the core's
+    /// word keeps the op of a row, also of one whose answer should wait for the archive.
     #[test]
-    fn a_group_row_is_kept_when_nothing_says_it_was_not_answered() {
-        let (h, broken) = holder_with_a_seed();
-        exec_as(
-            &h,
-            RowCommit::ROOT_GROUP,
-            rid_of(2, 1),
-            &chmod(broken, 0o600),
-        );
-        drop_held(&h, broken);
-        assert!(
-            queue(&h).contains(&(2, 1, false)),
-            "{:?}",
-            h.meta.pending_replays().unwrap()
-        );
+    fn a_row_keeps_its_op_when_nothing_says_it_was_not_answered() {
+        for class in [RowCommit::ROOT_GROUP, RowCommit::ARCHIVE] {
+            let (h, broken) = holder_with_a_seed();
+            exec_as(&h, class, rid_of(2, 1), &chmod(broken, 0o600));
+            h.meta.drop_held(broken, 1).unwrap();
+            assert!(
+                queue(&h).contains(&(2, 1, false)),
+                "{class:?}: {:?}",
+                h.meta.pending_replays().unwrap()
+            );
+        }
     }
 
     /// A holder with a seed and the remote rename of `broken` (node 2,

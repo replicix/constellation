@@ -2330,7 +2330,8 @@ fn queued_at(r: &impl Readable, meta: &Meta, key: u64) -> Result<Option<QueuedRe
 }
 
 /// Plan 43 C1-4: say what the queued entry at `key` stands for (see
-/// `QueuedReplay::class`).
+/// `QueuedReplay::class`). A merged entry keeps the gated class it had: its first answer
+/// may have left under that rule, whatever the last run waited for.
 fn mark_queued_class_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
@@ -2342,8 +2343,10 @@ fn mark_queued_class_tx(
     }
     if let Some(v) = tx.get(&meta.pending_replay, seq_key(key))? {
         let mut row: QueuedReplay = crate::record::from_bytes_exact(&v)?;
-        row.class = class;
-        put_queued_tx(tx, meta, key, &row)?;
+        if !row.class.gated() {
+            row.class = class;
+            put_queued_tx(tx, meta, key, &row)?;
+        }
     }
     Ok(())
 }
@@ -5316,19 +5319,14 @@ pub(crate) fn strand_seqs_tx(
 ///   row of the rolled-back transaction (`strand_local_tx`), and a row an
 ///   applied segment carries (position 0) stays: the log has the rid, the
 ///   drain finds it done, and nothing needs a place;
-/// - the row was journaled `Archive`: a lone sequencer's answer to another
-///   node waits for an applied segment, and a held transaction (the only
-///   kind an operator drops) never ships. A `RootGroup`/`DelegateNodeGroup` row's
-///   answer leaves once the group has the row, which only the core knows
-///   (the group's acknowledgements are its memory): it is a placeholder
-///   only when `unanswered(rid)` says the answer certainly has not left —
-///   it still waits, parked in the core — and otherwise (it may have left;
-///   after a restart nothing says) the entry stays the only copy that can
-///   execute. A
-///   `NonStealable` (hold) answer left at once; a `Lone` one is the
-///   node's own. Those keep their op. A reclassed row
-///   (`reclass_journal_tx`: the answer left with the gate off) is no
-///   longer `Archive`, so it is kept too.
+/// - `unanswered(rid)` says that the answer certainly has not left: it still waits,
+///   parked in the core, for the log (a lone sequencer's, `Archive`) or for the group
+///   (`RootGroup`, `DelegateNodeGroup`). Its requester asks for it, and will ask again.
+///   Otherwise it may have left, and the entry stays the only copy that can execute.
+///   The class alone does not say it, not even `Archive`: a change that was answered
+///   under a group and queued has that class once a root alone has run it again, and an
+///   epoch's hold can release the answer. After a restart nothing is known. An answer
+///   that waits for nothing (`Lone`, `NonStealable`) left at once.
 ///
 /// The entry keeps its place (`key`) in the queue, its rid, and the keys
 /// its records touched; its op becomes inert and its class `Lone`, so it
@@ -5349,13 +5347,7 @@ pub(crate) fn mark_await_retry_tx(
     let node: u64 = kv_get_tx(&*tx, &meta.local, KV_NODE_PREFIX)?
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let never_given = if row.class.is_archive() {
-        true
-    } else if row.class.gated() {
-        unanswered(row.rid)
-    } else {
-        false
-    };
+    let never_given = row.class.gated() && unanswered(row.rid);
     if row.rid.node == node
         || !never_given
         || row.refused.is_some()
@@ -10294,6 +10286,7 @@ mod queued_once_tests {
         first.truncate_base = Some(b"uncut".to_vec());
         put_queued_tx(&mut tx, &meta, 3, &first).unwrap();
         assert_eq!(queue(&mut tx, 9, 2, streams(&[(7, 2), (9, 6)]), false), 3);
+        mark_queued_class_tx(&mut tx, &meta, 3, RowCommit::ARCHIVE).unwrap();
         let entry = queued_at(&tx, &meta, 3).unwrap().unwrap();
         assert_eq!(entry.op, op(2));
         assert!(entry.acked);

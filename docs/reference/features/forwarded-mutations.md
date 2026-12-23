@@ -417,9 +417,8 @@ always a prefix of the durable log plus speculation it can take back:
 - **A dropped row of another node is a placeholder.** `repair drop-held`
   (run by the core) rolls back the held rows and everything on their keys.
   This node's own are replayed by rid as below. Another node's row whose
-  answer was certainly never given (a lone sequencer's, which waits for a
-  log the held rows block; or a backed one's, still parked for its group and
-  aborted in the same step) is not: its requester retries it, so it stays in
+  answer was certainly never given (it is still parked in the core, for the log
+  or for a backup group, and aborted in the same step) is not: its requester retries it, so it stays in
   the queue as a placeholder (its request id, its keys, no op), the drain
   holds the entries behind it on those keys, an op arriving on them from
   another node, or this node's own, waits for the queue entries ahead of it
