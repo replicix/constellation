@@ -800,7 +800,8 @@ mod tests {
         let prefix = format!("constellation-harness-locktest-{}", std::process::id());
         let tmp = tempfile::tempdir().unwrap();
         let lock = PrefixLock::acquire(&prefix).unwrap();
-        let st = std::process::Command::new(std::env::current_exe().unwrap())
+        // (Captured: its result lines would mix with this run's own.)
+        let probe = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "s3env::tests::a_prefix_lock_is_seen_whatever_tmpdir_says",
                 "--exact",
@@ -808,13 +809,19 @@ mod tests {
             ])
             .env(PROBE, &prefix)
             .env("TMPDIR", tmp.path())
-            .status()
+            .output()
             .unwrap();
         drop(lock);
         let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().flatten().collect();
         let free = !prefix_in_use(&prefix);
         let _ = std::fs::remove_file(prefix_lock_path(&prefix));
-        assert!(st.success(), "the probe under another TMPDIR: {st}");
+        assert!(
+            probe.status.success(),
+            "the probe under another TMPDIR: {}\n{}{}",
+            probe.status,
+            String::from_utf8_lossy(&probe.stdout),
+            String::from_utf8_lossy(&probe.stderr),
+        );
         assert!(left.is_empty(), "lock files under TMPDIR: {left:?}");
         assert!(free, "{prefix} still looks held after the drop");
     }
