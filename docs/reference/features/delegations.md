@@ -774,8 +774,11 @@ up for them (`deleg_release_rows_restreamed`); it tells the root to wait for the
 only if they can go now, else the root ends the stream without them and they are
 replayed by rid. The note says `locks_unknown` when there may be lock grants in
 the subtrees that it does not name: the holder lost the stream's state (that
-case, and a restart), or an earlier root had the release, or may have had it, and
-may have granted there itself. The root then installs the grants named and makes
+case, and a restart). One that is sent again (`resent`), because the root is
+another or the link to it broke, may have reached a root that granted there
+itself. The root that granted the stream, in the same process and tenure, knows
+that it was that one and what it granted. Any other takes such a note as
+`locks_unknown`. The root then installs the grants named and makes
 no new one in those subtrees for one lock TTL plus the margin (21 s by default),
 reclaims admitted (`lock_unknown_fences`). The nodes of a cluster are all stopped
 for the upgrade that brings this field: a holder and a root of different versions

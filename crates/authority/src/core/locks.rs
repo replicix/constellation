@@ -1838,14 +1838,14 @@ impl Core {
             return false;
         };
         let note = batch.released.as_ref();
-        let unknown = note.filter(|n| n.locks_unknown);
+        let unknown = note.filter(|n| self.note_locks_unknown(gen, n));
         if unknown.is_some_and(|n| match n.end_at {
             Some(_) => !g.locks_fenced,
             None => g.gone_unfenced(&n.dirs).next().is_some(),
         }) {
             return true;
         }
-        let known = note.filter(|n| !n.locks_unknown);
+        let known = note.filter(|n| !self.note_locks_unknown(gen, n));
         batch
             .txs
             .iter()
@@ -9319,11 +9319,34 @@ impl Core {
         self.dl.gens.get(&gen).is_some_and(|g| g.node != me)
     }
 
+    /// Root: whether this process granted generation `gen` and has held the
+    /// lease ever since: it has seen everything. The epoch alone doesn't say
+    /// so, since a node that takes its own lease again keeps it. But the
+    /// states go with the lease (`deleg_on_lease_gone`), and one read back from
+    /// the table is `GenState::inherited`, as after a restart.
+    fn generation_granted_here(&self, gen: u64) -> bool {
+        let epoch = constellation_meta::delegation::gen_epoch(gen);
+        self.dl.gens.get(&gen).is_some_and(|g| !g.inherited)
+            && self.lease.held_epoch() == Some(epoch)
+    }
+
+    /// Root: whether there may be lock grants in the subtrees `note` releases
+    /// that neither it nor this root names. One sent again, which another root
+    /// may have had, says so only to a root that did not grant the generation
+    /// itself: no other was there meanwhile.
+    pub(crate) fn note_locks_unknown(
+        &self,
+        gen: u64,
+        note: &constellation_meta::locks::ReleaseNote,
+    ) -> bool {
+        note.locks_unknown || (note.resent && !self.generation_granted_here(gen))
+    }
+
     /// Root: the grants a release note or batch `leaving` list of generation
     /// `gen` carries, as this tenure may keep them. A tenure that granted the
-    /// generation has seen everything since: the number carries its lease
-    /// epoch, and the state is not one re-read from the table
-    /// (`GenState::inherited`). Any other root may keep them `settled` if the
+    /// generation has seen everything since
+    /// ([`Core::generation_granted_here`]). Any other root may keep them
+    /// `settled` if the
     /// note was made for a request of this process (`asked`) and it has not
     /// ended the generation: the grants were in the holder's table until then,
     /// so no earlier root had them back, and the holder says `settled` only
@@ -9346,14 +9369,11 @@ impl Core {
         grants: &mut [GrantWire],
         replica: &dyn Replica,
     ) -> Vec<GrantId> {
-        let epoch = constellation_meta::delegation::gen_epoch(gen);
         let me = self.cfg.node_id;
-        let trusted = self.dl.gens.get(&gen).is_some_and(|g| {
-            let granted_here = !g.inherited && self.lease.held_epoch() == Some(epoch);
-            let asked_here =
-                asked.is_some_and(|(n, r)| n == me && g.release_asks.contains(&OpId(r)));
-            granted_here || (asked_here && !g.ended)
+        let asked_here = self.dl.gens.get(&gen).is_some_and(|g| {
+            !g.ended && asked.is_some_and(|(n, r)| n == me && g.release_asks.contains(&OpId(r)))
         });
+        let trusted = asked_here || self.generation_granted_here(gen);
         if trusted {
             return Vec::new();
         }

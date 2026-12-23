@@ -650,10 +650,13 @@ pub struct ReleaseNote {
     /// has answered.
     pub no_stream: bool,
     /// There may be grants in the subtrees that `locks` does not name: the
-    /// releasing node lost the stream's state, or an earlier root had the
-    /// release and may have granted there. The root installs `locks` and
+    /// releasing node lost the stream's state. The root installs `locks` and
     /// makes no new grant for as long as one may be honoured.
     pub locks_unknown: bool,
+    /// The note was on its way to a root before, which may have had the release
+    /// and granted in the subtrees: as `locks_unknown`, but not to a root that
+    /// knows that it was that one (`Core::note_locks_unknown`).
+    pub resent: bool,
     /// The root and its request (`ReleaseRequest`) for which every grant in
     /// `locks` left the holder's table. A copy of the note keeps it, whichever
     /// root it is sent to; `None`: for no request, or for several. That root
@@ -667,7 +670,7 @@ impl ReleaseNote {
     /// that one may have had the grants back and granted against them, so the
     /// request proves nothing any more, not even to the root that sent it.
     pub fn asked_alone(&self) -> Option<(u64, u64)> {
-        self.asked.filter(|_| !self.locks_unknown)
+        self.asked.filter(|_| !self.locks_unknown && !self.resent)
     }
 }
 
@@ -7683,7 +7686,7 @@ mod tests {
     use super::*;
 
     /// No node reads a release note of the encoding before or after the one
-    /// that has `locks_unknown`: the batch that carries it is dropped and sent
+    /// that has `resent`: the batch that carries it is dropped and sent
     /// again, never taken as "no locks" (all nodes stop for the upgrade).
     #[test]
     fn a_release_note_of_another_encoding_is_refused_both_ways() {
@@ -7696,6 +7699,7 @@ mod tests {
             seal: bool,
             no_stream: bool,
             locks_unknown: bool,
+            asked: Option<(u64, u64)>,
         }
         let old = postcard::to_allocvec(&Before::default()).unwrap();
         assert!(crate::from_bytes_exact::<Before>(&old).is_ok());

@@ -936,6 +936,7 @@ impl PendingRelease {
         note.locks.barrier = note.locks.barrier.max(new.locks.barrier);
         note.leaving |= new.leaving;
         note.locks_unknown |= new.locks_unknown;
+        note.resent |= new.resent;
         note.seal |= new.seal;
         note.no_stream &= new.no_stream;
         self.note = note;
@@ -8845,8 +8846,9 @@ impl Core {
                         // (The old root had the subtrees, or may have, its
                         // acknowledgement lost: what it granted in them this
                         // node does not know, and a client honours it for the
-                        // lock TTL.)
-                        r.note.locks_unknown = true;
+                        // lock TTL. This one may be the old one, its link back:
+                        // it can tell.)
+                        r.note.resent = true;
                     }
                     self.stats.deleg_restreams += 1;
                     tracing::info!(
@@ -12315,6 +12317,7 @@ impl Core {
                 no_stream: seal && !runs,
                 // (No state: what was granted under the stream went with it.)
                 locks_unknown: seal,
+                resent: false,
                 // (It names no lock grant.)
                 asked: None,
             };
@@ -12625,6 +12628,7 @@ impl Core {
             seal,
             no_stream: false,
             locks_unknown: false,
+            resent: false,
             // (The grants left this node's table for this request, above:
             // until then nobody else could grant there.)
             asked: req.map(|r| (from, r.0)),
@@ -13140,6 +13144,7 @@ impl Core {
                 seal,
                 no_stream: false,
                 locks_unknown: false,
+                resent: false,
                 // (Taken now, for no request: with grants in both notes, the
                 // two together name none.)
                 asked: None,
@@ -17475,9 +17480,10 @@ impl Core {
             );
             // (A note that comes with release rows is judged at them, below.
             // But a row the log brought here first is appended by no batch.)
-            if note.locks_unknown && note.end_at.is_some() {
+            let unknown = self.note_locks_unknown(gen, note);
+            if unknown && note.end_at.is_some() {
                 self.lock_fence_unknown(received, gen, &dirs);
-            } else if note.locks_unknown {
+            } else if unknown {
                 self.lock_fence_gone(received, gen, &dirs);
             }
         }
@@ -17588,7 +17594,9 @@ impl Core {
         // unknown, not none. Before anything that waits on the release runs.
         // (Also for a row of this node's own stream: another root may have
         // had the release meanwhile, and a restart forgot the note.)
-        let known = released.as_ref().filter(|n| !n.locks_unknown);
+        let known = released
+            .as_ref()
+            .filter(|n| !self.note_locks_unknown(gen, n));
         let mut unknown: BTreeSet<Ino> = released_rows
             .iter()
             .filter(|dir| known.is_none_or(|n| !n.dirs.contains(dir)))
@@ -20927,7 +20935,7 @@ impl Core {
             && self.root_usable(now)
             && note
                 .as_ref()
-                .is_some_and(|n| n.locks == Default::default() && !n.locks_unknown);
+                .is_some_and(|n| n.locks == Default::default() && !n.locks_unknown && !n.resent);
         // Plan 46 M1.3 step 14: the note is acknowledged once this root lists
         // no live generation of the node. A grant this root journaled before
         // it had the note can reach the node's table after the node has

@@ -831,6 +831,7 @@ fn release_answer(
         seal: false,
         no_stream: false,
         locks_unknown: false,
+        resent: false,
         asked: None,
     };
     deliver_stream(h, node, gen, vec![row], Some(note))
@@ -853,6 +854,7 @@ fn release_note_only(
         seal: false,
         no_stream: false,
         locks_unknown: false,
+        resent: false,
         asked: None,
     };
     deliver_stream(h, node, gen, Vec::new(), Some(note))
@@ -45738,6 +45740,7 @@ mod locks {
                     seal: false,
                     no_stream: false,
                     locks_unknown,
+                    resent: false,
                     asked: None,
                 }),
                 stamp: None,
@@ -46392,15 +46395,16 @@ mod locks {
     }
 
     /// A leave note carries no lock grants (they come with their stream's
-    /// batch, which waits for the restart horizon). One that does is refused.
+    /// batch, which waits for the restart horizon). One that does is refused, and
+    /// so is one that says there may be others.
     #[test]
     fn a_leave_note_with_lock_grants_is_refused() {
         let (mut r, _, f, _) = recalling_root(5_000);
-        for unknown in [false, true] {
-            let locks = if unknown {
-                Default::default()
-            } else {
+        for why in ["grants", "unknown", "sent again"] {
+            let locks = if why == "grants" {
                 handed(1, f, 4_000)
+            } else {
+                Default::default()
             };
             let out = r.step(Event::Peer {
                 from: 3,
@@ -46414,14 +46418,15 @@ mod locks {
                     released: Some(constellation_meta::locks::ReleaseNote {
                         leaving: true,
                         locks,
-                        locks_unknown: unknown,
+                        locks_unknown: why == "unknown",
+                        resent: why == "sent again",
                         ..Default::default()
                     }),
                     stamp: None,
                 },
             });
             assert_eq!(stream_acks(&out), vec![(OpId(100), true)]);
-            assert!(!r.core.dl.leaving.contains_key(&3), "marked");
+            assert!(!r.core.dl.leaving.contains_key(&3), "{why}");
         }
     }
 
@@ -47217,6 +47222,7 @@ mod locks {
             seal: false,
             no_stream: false,
             locks_unknown,
+            resent: false,
             asked,
         });
         // `Ahead`: the batch carries the row with its note.
@@ -51676,6 +51682,7 @@ mod s3_no_loops {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            resent: false,
             asked: None,
         };
         deliver_stream(&mut h, 3, gen, Vec::new(), Some(note));
@@ -51717,6 +51724,7 @@ mod s3_no_loops {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            resent: false,
             asked: None,
         };
         deliver_stream(&mut h, 3, gen, Vec::new(), Some(note));
@@ -97097,6 +97105,7 @@ mod step9_one_stream_per_node {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            resent: false,
             asked: None,
         };
         deliver_stream(&mut h, 3, gen, vec![row], Some(note));
@@ -97219,6 +97228,7 @@ mod step9_one_stream_per_node {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            resent: false,
             asked: None,
         };
         // The release row alone: the delegate's earlier row is missing (a
@@ -100024,6 +100034,7 @@ mod step9_one_stream_per_node {
             seal: false,
             no_stream: false,
             locks_unknown: false,
+            resent: false,
             asked: None,
         };
         deliver_stream(&mut r, 3, gen, Vec::new(), Some(note));
@@ -100761,6 +100772,7 @@ mod step9_one_stream_per_node {
                 seal: false,
                 no_stream: false,
                 locks_unknown: false,
+                resent: false,
                 asked: None,
             },
             row: Some(4),
@@ -104925,6 +104937,91 @@ mod step5_sticky_release {
         assert!(fenced(&r, dirs[0]) && !fenced(&r, dirs[1]));
     }
 
+    /// A release was on its way when the link to the root went down and came
+    /// up again, or was lost with it: it is sent again. The root that granted
+    /// the stream in the tenure it still has knows of every lock there, and
+    /// makes no one wait. To the same node after a restart, or in a later
+    /// tenure, the locks are unknown, and so they are when the node that
+    /// releases says so.
+    #[test]
+    fn a_release_sent_again_to_the_root_that_granted_the_stream_fences_nothing() {
+        for case in [
+            "same root",
+            "restarted",
+            "lease taken again",
+            "later tenure",
+            "unknown locks",
+        ] {
+            for lost in [false, true] {
+                let (mut h, dirs) = sticky_holder(&["a", "b"]);
+                let link = |up| Event::Peers {
+                    registry_complete: true,
+                    links: vec![crate::event::PeerLink {
+                        node: 1,
+                        connected: up,
+                        last_seen: None,
+                        rtt_ms: up.then_some(1),
+                        since: up.then_some(WaitMs(0)),
+                    }],
+                    lapses: 0,
+                };
+                h.step(link(true));
+                poke(&mut h);
+                h.advance(2_000);
+                let mut out = release(&mut h, 50, vec![dirs[0]], false);
+                if lost {
+                    out.retain(|x| !matches!(x, Action::Send { .. }));
+                }
+                h.step(link(false));
+                h.advance(50);
+                out.extend(h.step(link(true)));
+                if case == "unknown locks" {
+                    let d = h.core.dl.mine.get_mut(&7).unwrap();
+                    d.release.as_mut().unwrap().note.locks_unknown = true;
+                }
+                let (mut r, _) = root_of_two_subtrees();
+                r.core.dl.gens.get_mut(&7).unwrap().inherited = case == "restarted";
+                if case != "later tenure" {
+                    r.hold(constellation_meta::delegation::gen_epoch(7), None);
+                }
+                if case == "lease taken again" {
+                    let mut out = Vec::new();
+                    r.core.deleg_on_lease_gone(r.clk(), &r.meta, &mut out);
+                    r.hold(constellation_meta::delegation::gen_epoch(7), None);
+                    r.core.delegation_sync(r.clk(), &r.meta, &mut out);
+                }
+                for _ in 0..40 {
+                    for (to, m) in sends(&out) {
+                        if matches!((to, m), (1, PeerMsg::DelegateStream { gen: 7, .. })) {
+                            r.step(Event::Peer {
+                                from: 3,
+                                msg: m.clone(),
+                            });
+                        }
+                    }
+                    let synced = out
+                        .iter()
+                        .any(|x| matches!(x, Action::SyncDelegStream { gen: 7, .. }));
+                    let next = if synced {
+                        flush(&mut h, &out)
+                    } else {
+                        Vec::new()
+                    };
+                    h.advance(250);
+                    out = next;
+                    out.extend(poke(&mut h));
+                }
+                assert_eq!(h.core.stats.deleg_restreams, 1, "{case}, lost {lost}");
+                assert_eq!(r.core.dl.gens[&7].cursor, 1, "{case}, lost {lost}");
+                assert_eq!(
+                    fenced(&r, dirs[0]),
+                    case != "same root",
+                    "{case}, lost {lost}"
+                );
+            }
+        }
+    }
+
     /// Kept for its acknowledged row, the stream is released once more,
     /// rowless, for a subtree a late grow listed, and the root is deposed
     /// before it acknowledges that. The next root gets both rows with one
@@ -104970,7 +105067,7 @@ mod step5_sticky_release {
         };
         assert_eq!(txs.len(), 2);
         assert_eq!(note.locks.grants.len(), 1, "the lock is gone: {note:?}");
-        assert!(note.locks_unknown && note.dirs.contains(&b), "{note:?}");
+        assert!(note.resent && note.dirs.contains(&b), "{note:?}");
         let gone = sent_at.since(granted_at) as u64;
         assert!(
             gone >= 2_000 && note.locks.carry[0].1 <= 10_000 - gone,
@@ -105012,8 +105109,10 @@ mod step5_sticky_release {
         for (a, b) in [(true, false), (false, true), (false, false)] {
             let (mut x, mut y) = (both.clone(), both.clone());
             (x.note.locks_unknown, y.note.locks_unknown) = (a, b);
+            (x.note.resent, y.note.resent) = (b, a);
             let joined = x.merge_kept(y, h.clk().wait);
             assert_eq!(joined.note.locks_unknown, a || b);
+            assert_eq!(joined.note.resent, a || b);
         }
         h.advance(1_000);
         assert_eq!(both.note_at(h.clk().wait).locks.carry[0].1, had - 4_000);
@@ -105036,7 +105135,7 @@ mod step5_sticky_release {
         let f = h.meta.lookup(a, "f1").unwrap().expect("f1").ino;
         let first = poke(&mut h);
         let notes = stream_to(2, &mut h, &mut r, first);
-        assert!(notes.iter().all(|n| n.locks_unknown), "{notes:?}");
+        assert!(notes.iter().all(|n| n.resent), "{notes:?}");
         assert_root_has_all_once(&r);
         let answer = lock_answer(&mut r, 901, f);
         assert!(
@@ -111145,6 +111244,7 @@ mod step14_release_seal {
             seal,
             no_stream: false,
             locks_unknown: false,
+            resent: false,
             asked: None,
         };
         deliver_stream(h, 3, 7, Vec::new(), Some(note))
@@ -111452,6 +111552,7 @@ mod step14_release_seal {
             seal: true,
             no_stream: true,
             locks_unknown: false,
+            resent: false,
             asked: None,
         };
         let out = deliver_stream(&mut h, 3, 7, Vec::new(), Some(note));
@@ -125357,6 +125458,7 @@ mod root_own_sticky {
             seal: true,
             no_stream: true,
             locks_unknown: false,
+            resent: false,
             asked: None,
         };
         h.step(Event::Peer {
