@@ -22094,6 +22094,30 @@ mod backup_crash {
         assert!(h.core.singleton_now());
     }
 
+    /// ADR-50: a node that was linked after the installed read is a peer
+    /// until a complete read issued after the link lists the cluster without
+    /// it. Its link going down is no such read: one late request takes a
+    /// link down, and the node can still claim the lease.
+    #[test]
+    fn a_link_that_goes_down_does_not_end_the_evidence_of_an_unlisted_node() {
+        let mut h = Harness::new(1);
+        backup_node(&mut h, vec![1]);
+        h.step(roster_ev(vec![1], w(h.now)));
+        h.hold(1, None);
+        link_2(&mut h, false, None, 0);
+        assert!(h.core.singleton_now(), "alone before node 2 is linked");
+        h.advance(10);
+        link_2(&mut h, true, Some(5), 0);
+        assert!(!h.core.singleton_now(), "linked, listed by no read yet");
+        h.advance(10);
+        link_2(&mut h, false, None, 0);
+        assert!(!h.core.singleton_now(), "a request of node 2's was late");
+        // A read issued after the link that does not list it ends it.
+        h.advance(10);
+        h.step(roster_ev(vec![1], w(h.now)));
+        assert!(h.core.singleton_now());
+    }
+
     /// ADR-50 (S1): a committed backup that a later complete read omits, or
     /// lists as read-only, is removed even while it keeps answering; a read
     /// that lists it leaves it be. (Fails before: nothing removes it.)
@@ -86458,6 +86482,318 @@ mod m11_step5 {
         assert!(swap_lease(&out).is_some_and(|l| !l.singleton), "{out:?}");
     }
 
+    /// ADR-50: node 2 registered and linked after the read in hand, and one
+    /// late request took its link down before a read listed it and before it
+    /// sent anything. It can claim the lease, so this node's own client is
+    /// not answered from this disk alone.
+    #[test]
+    fn an_unlisted_node_whose_link_went_down_keeps_an_op_from_a_lone_answer() {
+        let answered = |out: &[Action], rid: Rid| {
+            out.iter()
+                .any(|a| matches!(a, Action::Reply { rid: r, .. } if *r == rid))
+        };
+        let mut h = Harness::new(1);
+        backup_node(&mut h, vec![1]);
+        h.step(roster_ev(vec![1], w(h.now)));
+        h.hold(1, None);
+        link_2(&mut h, false, None, 0);
+        let (rid, mut out) = submit(&mut h, 1, "alone");
+        out.extend(release(&mut h));
+        assert!(answered(&out, rid), "premise: a lone answer: {out:?}");
+        h.advance(10);
+        link_2(&mut h, true, Some(5), 0);
+        assert!(!h.core.root_lone(), "premise: linked");
+        h.advance(10);
+        link_2(&mut h, false, None, 0);
+        let (rid, mut out) = submit(&mut h, 2, "late");
+        out.extend(release(&mut h));
+        assert!(
+            !answered(&out, rid),
+            "answered from this disk alone, node 2 linked: {:?}",
+            h.core.root_commit(Asker::Own).versionless()
+        );
+    }
+
+    /// `ms` of directory snapshots that show node 2 `connected`. Every lease
+    /// write lands, no registry read is answered, and the lease stays
+    /// renewed. Returns the `singleton` flags written.
+    fn unread(h: &mut Harness, connected: bool, ms: u64) -> Vec<bool> {
+        let mut landed = Vec::new();
+        for _ in 0..ms / 100 {
+            h.advance(100);
+            let until = h.now.plus(10_000).0;
+            let until_wait = until + h.wait_off;
+            if let Some((l, _)) = h.core.lease.held.as_mut() {
+                l.expires_unix_ms = until;
+                l.holder_expires_ms = until;
+                l.holder_wait_ms = until_wait;
+            }
+            for a in link_2(h, connected, Some(5), 100) {
+                if let Action::S3 {
+                    op,
+                    req: S3Op::LeaseSwap { lease, .. },
+                } = a
+                {
+                    landed.push(lease.singleton);
+                    h.step(Event::S3 {
+                        op,
+                        result: S3Result::LeasePut(Ok(tag())),
+                    });
+                }
+            }
+        }
+        landed
+    }
+
+    /// The same with the lease's own changes landed in between: the link
+    /// ended the singleton's configuration, and its loss must not bring it
+    /// back, however long no registry read succeeds. (Fails before: the
+    /// change was answered with no copy but this disk's, and a takeover by
+    /// node 2 did not have it.)
+    #[test]
+    fn an_unlisted_node_whose_link_went_down_does_not_bring_the_lone_configuration_back() {
+        let mut alone = Vec::new();
+        for no_read_ms in [4_000, 60_000] {
+            let mut h = Harness::new(1);
+            backup_node(&mut h, vec![1]);
+            h.step(roster_ev(vec![1], w(h.now)));
+            h.hold(1, None);
+            let up = unread(&mut h, true, 4_000);
+            assert_eq!(up.last(), Some(&false), "premise: the lone rule ended");
+            let down = unread(&mut h, false, no_read_ms);
+            let (rid, mut out) = submit(&mut h, 1, "late");
+            out.extend(release(&mut h));
+            let answered = out
+                .iter()
+                .any(|a| matches!(a, Action::Reply { rid: r, .. } if *r == rid));
+            if !answered && !down.contains(&true) {
+                continue;
+            }
+            // What a successor could have of the change if this node died now.
+            let left = out
+                .iter()
+                .any(|a| matches!(a, Action::S3 { .. } | Action::Send { .. }));
+            alone.push(format!(
+                "no read for {no_read_ms} ms: answered {answered} by {:?}, lone rule written \
+                 {down:?}; sent or uploaded {left}, backups {:?}, journal {:?}, archived {}",
+                h.core.root_commit(Asker::Own).versionless(),
+                h.core.lease.backups(),
+                h.meta.journal_tip(),
+                h.core.ack.shipped_through,
+            ));
+        }
+        assert!(alone.is_empty(), "{alone:#?}");
+    }
+
+    /// An S3 of its own for a node's whole run: the lease and the log stand
+    /// here, every peer is unreachable, and a registry read is answered with
+    /// `registry` (`None`: it fails).
+    #[derive(Default)]
+    struct Store {
+        lease: Option<Lease>,
+        log: BTreeMap<u64, Vec<u8>>,
+        registry: Option<Vec<NodeId>>,
+        timers: BTreeMap<TimerId, Ms>,
+        answered: Vec<Rid>,
+    }
+
+    impl Store {
+        fn answer(&mut self, req: &S3Op) -> S3Result {
+            match req {
+                S3Op::LeaseGet => {
+                    S3Result::LeaseGet(Ok(self.lease.clone().map(|lease| (lease, tag()))))
+                }
+                S3Op::LeaseCreate { lease } | S3Op::LeaseSwap { lease, .. } => {
+                    self.lease = Some(lease.clone());
+                    S3Result::LeasePut(Ok(tag()))
+                }
+                S3Op::SegmentPut { seq, payload } => {
+                    let new = self.log.insert(*seq, payload.clone()).is_none();
+                    assert!(new, "segment {seq} was there");
+                    S3Result::SegmentPut(Ok(()))
+                }
+                S3Op::SegmentRun { from, width } => S3Result::SegmentRun(Ok((*from..)
+                    .take(*width)
+                    .map_while(|seq| Some((seq, self.log.get(&seq)?.clone())))
+                    .collect())),
+                S3Op::SegmentGap { from } => {
+                    S3Result::SegmentGap(Ok(self.log.range(from..).next().map(|(seq, _)| *seq)))
+                }
+                other => answer_from_bucket(other, &root_lease(1, 1, Ms(0)), &mut None),
+            }
+        }
+
+        /// Take `out` in, with all that follows from it.
+        fn settle(&mut self, h: &mut Harness, out: Vec<Action>) {
+            let mut todo: std::collections::VecDeque<Action> = out.into();
+            while let Some(action) = todo.pop_front() {
+                let event = match action {
+                    Action::S3 { op, req } => {
+                        let result = self.answer(&req);
+                        Event::S3 { op, result }
+                    }
+                    Action::UploadDirtyChunks { op, .. } => Event::UploadsDone {
+                        op,
+                        result: UploadResult::Done { held: 0 },
+                    },
+                    Action::SetTimer { id, after_ms, .. } => {
+                        self.timers.insert(id, h.now.plus(after_ms));
+                        continue;
+                    }
+                    Action::CancelTimer { id } => {
+                        self.timers.remove(&id);
+                        continue;
+                    }
+                    Action::Reply { rid, .. } => {
+                        self.answered.push(rid);
+                        continue;
+                    }
+                    Action::Send { to, msg } => match msg.requests() {
+                        Some(req) => Event::PeerFailed {
+                            req,
+                            to,
+                            outage: true,
+                        },
+                        None => continue,
+                    },
+                    Action::RefreshRoster => match self.registry.clone() {
+                        Some(nodes) => roster_ev(nodes, w(h.now)),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                todo.extend(h.step(event));
+            }
+        }
+
+        /// `ms` of time: due timers fire, and each 100 ms brings a directory
+        /// snapshot that shows node 2 `connected`. Ends early once `rid` is
+        /// answered.
+        fn run(&mut self, h: &mut Harness, connected: bool, ms: u64, rid: Option<Rid>) {
+            for _ in 0..ms / 100 {
+                if rid.is_some_and(|rid| self.answered.contains(&rid)) {
+                    return;
+                }
+                h.advance(100);
+                let due: Vec<TimerId> = self
+                    .timers
+                    .iter()
+                    .filter(|(_, at)| **at <= h.now)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in due {
+                    self.timers.remove(&id);
+                    let out = h.step(Event::Timer { id });
+                    self.settle(h, out);
+                }
+                let out = link_2(h, connected, Some(5), 100);
+                self.settle(h, out);
+            }
+        }
+
+        fn client(&mut self, h: &mut Harness, seq: u64, name: &str) -> Rid {
+            let (rid, mut out) = submit(h, seq, name);
+            out.extend(release(h));
+            self.settle(h, out);
+            rid
+        }
+
+        /// Node 1 alone in the registry, holding the lease.
+        fn alone() -> (Self, Harness) {
+            let mut h = Harness::new(1);
+            backup_node(&mut h, vec![1]);
+            h.step(roster_ev(vec![1], w(h.now)));
+            h.hold(1, None);
+            let mut store = Store {
+                lease: h.core.lease.held.as_ref().map(|(lease, _)| lease.clone()),
+                ..Store::default()
+            };
+            let mut out = Vec::new();
+            h.core.start(h.clk(), &h.meta, &mut out);
+            store.settle(&mut h, out);
+            store.run(&mut h, false, 1_000, None);
+            assert!(h.core.singleton_now(), "premise: alone");
+            (store, h)
+        }
+    }
+
+    /// ADR-50, the whole of it: node 1 is alone, node 2 registers and is
+    /// linked, one late request takes the link down, and no registry read
+    /// succeeds. Node 1 answers a client and dies in that moment. Node 2
+    /// takes over: it has what the client was told is done. (Fails before:
+    /// the change was on node 1's disk alone.)
+    #[test]
+    fn a_change_answered_after_an_unlisted_nodes_link_went_down_outlives_this_node() {
+        let mut lost = Vec::new();
+        for no_read_ms in [4_000, 60_000] {
+            let (mut store, mut h) = Store::alone();
+            let first = store.client(&mut h, 1, "before");
+            store.run(&mut h, false, 5_000, None);
+            assert!(store.answered.contains(&first), "premise: node 1 serves");
+            store.run(&mut h, true, 4_000, None);
+            store.run(&mut h, false, no_read_ms, None);
+            let late = store.client(&mut h, 2, "late");
+            store.run(&mut h, false, 30_000, Some(late));
+            assert!(store.answered.contains(&late), "never answered");
+            drop(h);
+
+            let mut n2 = Harness::new(2);
+            let mut store = Store {
+                lease: store.lease,
+                log: store.log,
+                registry: Some(vec![1, 2]),
+                ..Store::default()
+            };
+            n2.now = n2.now.plus(200_000);
+            backup_node(&mut n2, vec![1, 2]);
+            let mut out = Vec::new();
+            n2.core.start(n2.clk(), &n2.meta, &mut out);
+            store.settle(&mut n2, out);
+            let own = store.client(&mut n2, 1, "own");
+            store.run(&mut n2, false, 120_000, Some(own));
+            let holder = store.lease.as_ref().map(|lease| lease.holder);
+            assert_eq!(holder, Some(2), "premise: node 2 took over");
+            let has = |name: &str| n2.meta.lookup(ROOT_INO, name).unwrap().is_some();
+            assert!(has("before"), "premise: node 2 read the log");
+            if !has("late") {
+                lost.push(format!("no read for {no_read_ms} ms: the change is gone"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:?}");
+    }
+
+    /// The peer that dies before any read lists it is not waited for. Its
+    /// changes wait for the archive, not for the node; once a read shows
+    /// that it has left the cluster, node 1 answers alone again.
+    #[test]
+    fn an_unlisted_node_that_died_holds_nothing_up_and_ends_when_it_leaves() {
+        let (mut store, mut h) = Store::alone();
+        store.run(&mut h, true, 4_000, None);
+        store.run(&mut h, false, 1_000, None);
+        assert!(!h.core.singleton_now(), "premise: a peer");
+        let waits = store.client(&mut h, 1, "waits");
+        store.run(&mut h, false, 5_000, Some(waits));
+        assert!(store.answered.contains(&waits), "waits for the dead node");
+        assert!(!store.log.is_empty(), "answered by the archive");
+        // It is still registered: listed now, a peer like any other.
+        let out = h.step(roster_ev(vec![1, 2], w(h.now)));
+        store.settle(&mut h, out);
+        store.run(&mut h, false, 1_000, None);
+        assert!(!h.core.singleton_now(), "registered");
+        // It left, or its registration went.
+        let out = h.step(roster_ev(vec![1], w(h.now)));
+        store.settle(&mut h, out);
+        store.run(&mut h, false, 5_000, None);
+        assert!(h.core.singleton_now(), "it has left");
+        let (rid, mut out) = submit(&mut h, 2, "alone");
+        out.extend(release(&mut h));
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::Reply { rid: r, .. } if *r == rid)),
+            "not answered alone again: {out:?}"
+        );
+    }
+
     /// ADR-50 S10-I4: a live generation another node holds ends the
     /// singleton whatever the roster says (that node takes over with its
     /// tail); once it has ended, the root is one again. (Fails before:
@@ -89788,6 +90124,36 @@ mod kept_fetch {
         h.advance(10);
         let out = h.step(roster_ev(vec![1, 2, 3], h.clk().wait));
         assert_eq!(asks(&out).len(), 2, "a read after the sight: {out:?}");
+    }
+
+    /// A member the read in hand does not list, linked and then down: the
+    /// claim does not go on without it. The fetch waits for a read issued
+    /// after the lease was first seen, which lists it.
+    #[test]
+    fn an_unlisted_member_whose_link_went_down_is_asked_for_its_kept_rows() {
+        let mut h = Harness::new(3);
+        h.core.cfg.kept_fetch_skipped = false;
+        h.core.cfg.takeover_promise_check = false;
+        h.core.cfg.epoch_slack = 1;
+        let lease = fenced();
+        let seen = h.clk().wait;
+        h.step(roster_ev(vec![1, 3], WaitMs(seen.0 - 1)));
+        super::backup_crash::link_2(&mut h, true, Some(5), 0);
+        h.advance(10);
+        super::backup_crash::link_2(&mut h, false, None, 0);
+        h.core.lease.observe(h.clk(), Some(&(lease.clone(), tag())));
+        h.advance(10);
+        let out = acquire(&mut h, &lease);
+        assert!(asks(&out).is_empty(), "{out:?}");
+        assert!(
+            !s3_ops(&out)
+                .iter()
+                .any(|(_, r)| matches!(r, S3Op::LeaseSwap { .. })),
+            "claimed without asking node 2: {out:?}"
+        );
+        h.advance(10);
+        let out = h.step(roster_ev(vec![1, 2, 3], h.clk().wait));
+        assert!(asks(&out).iter().any(|a| a.0 == 2), "{out:?}");
     }
 
     // ---- the promise window ----

@@ -22,10 +22,11 @@
 //!   So a record that is corrupt, or vanishes between the LIST and the GET,
 //!   or a read that arrives late, never shrinks what the node knows.
 //! - **The nodes heard from** (`heard`): a node that sent this one a request,
-//!   with the wait clock of its latest message. Only a complete read issued
-//!   after that message, which does not list the node, drops it: an older
-//!   read may predate the node's registration, and a directory snapshot says
-//!   nothing of a link being up.
+//!   with the wait clock of its latest message, or whose link came up after
+//!   the read in hand was issued (`note_linked`). Only a complete read issued
+//!   after that, which does not list the node, drops it: an older read may
+//!   predate the node's registration, and a directory snapshot that shows
+//!   the link down says nothing of the node having left.
 //! - **The links** (the peer directory): reachability only. A snapshot also
 //!   counts the lapses the driver had handed this core before it took it.
 //! - **The audience**: every node that was on the roster or in the directory
@@ -89,8 +90,8 @@ pub(crate) struct Roster {
     /// unknown.
     last_incomplete: Option<ReadStamp>,
     /// Nodes that sent this node a request (a forward, a settle, an inbox
-    /// batch) since the directory last showed them, each with the wait clock
-    /// of its latest request.
+    /// batch), or whose link came up, after the read in hand was issued, each
+    /// with the wait clock of the latest of these.
     heard: BTreeMap<NodeId, WaitMs>,
     /// The directory's view of the peers.
     links: BTreeMap<NodeId, PeerLink>,
@@ -207,6 +208,25 @@ impl Roster {
     pub(crate) fn note_links_at(&mut self, at: WaitMs) {
         if self.links_since.is_none() && self.peers_lapses >= self.lapses_seen {
             self.links_since = Some(at);
+        }
+    }
+
+    /// The directory snapshot just installed shows links the read in hand
+    /// cannot speak for ([`Self::link_is_peer`]): each is evidence of a peer
+    /// as a message of its is, until a complete read issued after the link
+    /// came up. A link that goes down, for one late request or because the
+    /// node died, does not take back that the node registered and can claim
+    /// the lease.
+    pub(crate) fn note_linked(&mut self, me: NodeId, now: WaitMs) {
+        let linked: Vec<(NodeId, WaitMs)> = self
+            .links
+            .values()
+            .filter(|l| !self.lists(l.node) && self.link_is_peer(me, l))
+            .map(|l| (l.node, l.since.unwrap_or(now)))
+            .collect();
+        for (node, at) in linked {
+            let heard = self.heard.entry(node).or_insert(at);
+            *heard = (*heard).max(at);
         }
     }
 
@@ -647,6 +667,27 @@ mod tests {
         r.note_heard(9, w(50));
         r.install_read(read(49, &[1], true));
         assert!(r.has_heard(), "a read issued before its message");
+    }
+
+    /// The same for a link: a read issued before it came up, arriving after
+    /// it went down, says nothing of the node.
+    #[test]
+    fn a_linked_node_is_dropped_only_by_a_read_issued_after_its_link() {
+        let mut r = Roster::new();
+        assert!(r.install_read(read(2, &[1], true)));
+        let mut up = link(8);
+        up.since = Some(w(20));
+        r.install_links(vec![up], true, 0);
+        r.note_linked(1, w(21));
+        up.connected = false;
+        up.since = None;
+        r.install_links(vec![up], true, 0);
+        r.note_linked(1, w(25));
+        assert!(!r.singleton(1), "linked, then down");
+        assert!(r.install_read(read(10, &[1], true)));
+        assert!(!r.singleton(1), "a read issued before the link");
+        assert!(r.install_read(read(30, &[1], true)));
+        assert!(r.singleton(1), "a read issued after it, not listing it");
     }
 
     /// ADR-50 S10-I1: a joiner heard through the inbox, shown by a snapshot

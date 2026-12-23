@@ -4837,6 +4837,7 @@ impl Core {
                 self.note_rtt_samples(now.wait, &links);
                 self.roster.install_links(links, registry_complete, lapses);
                 self.roster.note_links_at(now.wait);
+                self.roster.note_linked(self.cfg.node_id, now.wait);
                 self.stream_on_peers(now);
                 self.deleg_on_peers();
                 self.inbox_reroute_if_linked(now, replica, &mut out);

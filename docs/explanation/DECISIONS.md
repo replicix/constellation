@@ -4584,6 +4584,12 @@ a complete read replaces the lists and drops a node heard from only if the
 read was issued after the node's last message and does not list it (a
 directory snapshot never drops one: it says nothing of a link being up); a node
 the read lists as read-only is no evidence. Unknown means "has peers".
+(2026-12-24: a link newer than the read in hand is evidence like a message,
+from the snapshot that shows it until such a read. Before, it counted only
+while the link was up: one late request took the evidence back, and a root
+that had been told of the peer answered alone again. The cost: after such a
+link the root's answers wait for the archive until the next successful
+registry read.)
 
 A root is a singleton (`Core::singleton_now`) only if its last complete read
 lists no write-eligible node but itself, nothing newer is incomplete, no lapse
