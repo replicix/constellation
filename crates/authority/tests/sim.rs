@@ -6860,10 +6860,12 @@ fn lag_does_not_cost_the_holder_its_backup() {
 }
 
 /// A candidate given up before it answered anything is no backup dropped
-/// (seeds 362, 873, 1045 and 1552: asked while it lagged).
+/// (seeds 362, 1045 and 1552: asked while it lagged).
+/// (873 is off the path since a client reports the rids it is done with: the
+/// other three are all of 0..5,999; before, there were four.)
 #[test]
 fn a_candidate_that_never_answered_is_no_backup_dropped() {
-    for seed in [362u64, 873, 1045, 1552] {
+    for seed in [362u64, 1045, 1552] {
         let r = pinned::run_seed(seed, backup_lag_keeps_its_backup_config())
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let sum =
@@ -6877,6 +6879,8 @@ fn a_candidate_that_never_answered_is_no_backup_dropped() {
 /// silence measured as before `Config::liveness_lag_aware` (in seeds 1166
 /// and 1653 it costs only a candidate, one that had answered), and a listed
 /// backup whose append acknowledgements do not count as answers.
+/// (A client's reports of the rids it is done with moved 3040 and 8518 off that
+/// path: of 0..29,999 four are on it, six before.)
 #[test]
 fn a_lagging_backup_dropped_by_either_old_rule_is_found() {
     let found = |seed: u64, config: SimConfig| {
@@ -6902,7 +6906,7 @@ fn a_lagging_backup_dropped_by_either_old_rule_is_found() {
         found(seed, with_rule(|c| c.liveness_lag_aware = false));
     }
     let no_answer = with_rule(|c| c.append_ack_is_no_answer = true);
-    for seed in [3_040u64, 5_887, 8_518] {
+    for seed in [5_887u64, 9_574, 14_046] {
         found(seed, no_answer.clone());
         pinned::run_seed(seed, backup_lag_keeps_its_backup_config())
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
@@ -25957,7 +25961,9 @@ fn c2f_a_lone_root_answers_other_nodes_from_the_archive() {
 /// `locks-core-stall-backup-beats` 298, 443, 570, 1399 and 1849 (of 0..2,999)
 /// took their places, and 1399 is the seed whose copies-lost run fires the
 /// obligation. No seed of `metered-shared` in 0..11,999 passes both tests now:
-/// the label has no pin.
+/// the label has no pin. A client's reports of the rids it is done with moved
+/// `locks-core-stall-backup-beats` 570 off the path; 223 took its place (10 of
+/// 0..2,999 pass both tests, as before).
 const ROOT_GROUP_BY_EPOCH_PINS: [(&str, u64); 8] = [
     ("placement-hot", 378),
     ("placement-hot", 606),
@@ -25965,7 +25971,7 @@ const ROOT_GROUP_BY_EPOCH_PINS: [(&str, u64); 8] = [
     ("locks-core-stall-backup-beats", 1399),
     ("locks-core-stall-backup-beats", 298),
     ("locks-core-stall-backup-beats", 443),
-    ("locks-core-stall-backup-beats", 570),
+    ("locks-core-stall-backup-beats", 223),
     ("locks-core-stall-backup-beats", 1849),
 ];
 
