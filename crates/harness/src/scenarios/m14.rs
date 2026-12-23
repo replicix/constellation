@@ -283,6 +283,190 @@ fn flock_cross_node_cluster() -> Result<()> {
     result
 }
 
+// ------------------------------------------------------------------ lock-two-processes
+
+/// The pages that every holder in `lock-two-processes` rewrites, each word of
+/// them the file's version. (One more page follows, for the slow write.)
+const TWO_PAGES: usize = 64 * 4096;
+
+fn two_write(f: &File, version: u64) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let words = version.to_be_bytes().repeat(TWO_PAGES / 8);
+    f.write_all_at(&words, 0)
+        .with_context(|| format!("writing version {version}"))
+}
+
+/// Under the lock: the file must be `version` in every word.
+fn two_check(who: &str, f: &File, version: u64) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut got = vec![0u8; TWO_PAGES];
+    f.read_exact_at(&mut got, 0)
+        .with_context(|| format!("{who}: reading version {version}"))?;
+    let other = got
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .position(|w| *w != version.to_be_bytes());
+    if let Some(word) = other {
+        let have = u64::from_be_bytes(got[word * 8..][..8].try_into().unwrap());
+        bail!("{who} read version {have} under its lock at word {word}, expected {version}");
+    }
+    Ok(())
+}
+
+/// Lock, check the last holder's version, write the next one if the lock is
+/// exclusive, unlock.
+fn two_turn(who: &str, f: &File, op: libc::c_int, version: &AtomicU64) -> Result<()> {
+    flock(f, op).map_err(|e| anyhow::anyhow!("{who}: flock: {e}"))?;
+    let v = version.load(Ordering::SeqCst);
+    two_check(who, f, v)?;
+    if op == libc::LOCK_EX {
+        two_write(f, v + 1)?;
+        version.store(v + 1, Ordering::SeqCst);
+    }
+    flock(f, libc::LOCK_UN).map_err(|e| anyhow::anyhow!("{who}: unlock: {e}"))
+}
+
+/// ADR-116: every holder of a lock reads what the last one wrote, through a
+/// descriptor that it has kept open, so that old pages of the kernel would show.
+/// Node B has two lock owners (two open files, as two processes have) that ask
+/// at the same moment, right after a change on A, while a third one keeps
+/// reading there without a lock. Then a slow write is in flight on B when A
+/// changes the file: B's locks cannot be given yet. A non-blocking one is
+/// refused, a blocking one waits, A gets the lock back from B meanwhile, and
+/// B's waiter then reads A's change.
+pub fn lock_two_processes(_seed: u64) -> Result<()> {
+    const NAME: &str = "lock-two-processes";
+    const ROUNDS: usize = 100;
+    const SLOW_WRITE: Duration = Duration::from_secs(30);
+    let (_env, _root, mut clients, _) = cluster(NAME, &["a", "b"], &[], 0)?;
+    let result = (|| -> Result<()> {
+        let path_a = clients[0].mnt.join("two");
+        let path_b = clients[1].mnt.join("two");
+        let a = open_rw(&path_a)?;
+        a.set_len(TWO_PAGES as u64 + 4096)?;
+        a.sync_all()?;
+        eventually("the file on b", Duration::from_secs(30), || {
+            let len = std::fs::metadata(&path_b)?.len();
+            anyhow::ensure!(len == TWO_PAGES as u64 + 4096, "{len} bytes");
+            Ok(())
+        })?;
+
+        let version = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let b = [open_rw(&path_b)?, open_rw(&path_b)?];
+        let unlocked = open_rw(&path_b)?;
+        std::thread::scope(|s| -> Result<()> {
+            s.spawn(|| {
+                use std::os::unix::fs::FileExt;
+                let mut buf = vec![0u8; TWO_PAGES];
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = unlocked.read_at(&mut buf, 0);
+                }
+            });
+            let rounds = (0..ROUNDS).try_for_each(|round| {
+                two_turn("a", &a, libc::LOCK_EX, &version)?;
+                let op = [libc::LOCK_SH, libc::LOCK_EX][round % 2];
+                let start = std::sync::Barrier::new(2);
+                let (start, version) = (&start, &version);
+                std::thread::scope(|s| {
+                    let turns = [("b1", &b[0]), ("b2", &b[1])].map(|(who, f)| {
+                        s.spawn(move || {
+                            start.wait();
+                            two_turn(who, f, op, version)
+                        })
+                    });
+                    turns
+                        .into_iter()
+                        .try_for_each(|t| t.join().expect("a turn panicked"))
+                })
+                .with_context(|| format!("round {round}"))
+            });
+            stop.store(true, Ordering::Relaxed);
+            rounds
+        })?;
+        eprintln!("    {NAME}: {ROUNDS} rounds, every holder read the last one's version");
+        drop((b, unlocked));
+
+        let slow = SLOW_WRITE.as_micros().to_string();
+        clients[1].unmount()?;
+        clients[1].set_env("CONSTELLATION_FAULT_VIEW_WRITE_DELAY_US", &slow);
+        clients[1].mount()?;
+        wait_for_p2p(&[&clients[0], &clients[1]])?;
+        two_slow_write(NAME, &clients, &a, &path_b, &version, SLOW_WRITE)
+    })();
+    for c in &clients {
+        print_locks(NAME, c);
+    }
+    if result.is_err() {
+        keep_logs(NAME, &clients);
+    }
+    for c in clients.iter_mut().rev() {
+        let _ = c.unmount();
+    }
+    result
+}
+
+/// The second part of [`lock_two_processes`]: each write on B takes `slow`.
+fn two_slow_write(
+    name: &str,
+    clients: &[Client],
+    a: &File,
+    path_b: &Path,
+    version: &AtomicU64,
+    slow: Duration,
+) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let b = [open_rw(path_b)?, open_rw(path_b)?];
+    let slow_file = open_rw(path_b)?;
+    // (Shared: a turn that writes would be slow itself.)
+    two_turn("b1", &b[0], libc::LOCK_SH, version)?;
+    let refused = || -> Result<u64> {
+        let locks = locks_of(&clients[1])?;
+        Ok(locks["grants_not_ready"].as_u64().unwrap_or(0))
+    };
+    std::thread::scope(|s| -> Result<()> {
+        let started = Instant::now();
+        let write = s.spawn(|| slow_file.write_all_at(b"slow", TWO_PAGES as u64));
+        std::thread::sleep(Duration::from_millis(500));
+        two_turn("a", a, libc::LOCK_EX, version)?;
+
+        // Nobody else wants the lock. (B may be refused at once while A still
+        // gives its grant back.)
+        while refused()? == 0 {
+            anyhow::ensure!(!write.is_finished(), "B's lock was never refused");
+            if flock(&b[0], libc::LOCK_SH | libc::LOCK_NB).is_ok() {
+                two_check("b1", &b[0], version.load(Ordering::SeqCst))?;
+                bail!("b1 got its lock with an older request in flight");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!(
+            "    {name}: B's lock refused {:?} into its write",
+            started.elapsed()
+        );
+
+        // B waits for its copy, and A for B's grant: A is first.
+        let waiter = s.spawn(|| two_turn("b2", &b[1], libc::LOCK_SH, version));
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = Instant::now();
+        two_turn("a", a, libc::LOCK_EX, version)?;
+        eprintln!("    {name}: A's turn took {:?}", asked.elapsed());
+        anyhow::ensure!(
+            !write.is_finished(),
+            "A got the lock only when B's {slow:?} write had ended"
+        );
+        waiter.join().expect("b2 panicked")?;
+        anyhow::ensure!(
+            started.elapsed() >= slow,
+            "b2 got its lock with an older request in flight"
+        );
+        write.join().expect("the write panicked")?;
+        two_turn("b1", &b[0], libc::LOCK_SH, version)?;
+        two_turn("a", a, libc::LOCK_EX, version)
+    })
+}
+
 /// For the record: `--locks local` is node-local locking.
 fn flock_cross_node_local() -> Result<()> {
     const NAME: &str = "flock-cross-node";

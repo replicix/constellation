@@ -2919,7 +2919,7 @@ impl Vfs for View {
                                 .meta
                                 .locks()
                                 .with_stats(|s| s.grace_wait_refused_ring += 1);
-                            r.done(err(Code::Again));
+                            r.done(locks.refused_wait(ino).map_err(VfsError::from));
                             return;
                         }
                     };

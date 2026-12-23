@@ -12132,3 +12132,78 @@ like the old ones.
 
 See: `crates/engine/src/view/commit_doubt.rs`, its tests
 `commit_doubt_tests`, and `View::finish_flush`.
+
+## ADR-116: A lock is given only over a current copy of the file
+
+**Status**: decided on 2026-12-23 (chunk grantinval).
+
+**Context**: a program that takes a lock reads what the previous holder wrote.
+For that the node's replica has to be at the grant's position, and the kernel
+must not have older pages of the file: a read of a cached page never asks the
+daemon. Both were waited for, but
+
+- only by the request that the grant came for. The grant was in the table
+  before that, and any other process of the node took a lock under it at once;
+- with a bound (the session budget, then 1 s), after which the lock was given
+  all the same, with a warning at most;
+- "sent" counted as "dropped", also when the kernel could not be told (the
+  session is handed over, the write failed).
+
+So a program could read old bytes under its lock, silently.
+
+**Decision**:
+
+- A grant is not ready when it comes in. It gives a new lock only once a request
+  has seen the replica reach its position and then every kernel of the node drop
+  the file's pages. Any request can do that, whoever the grant came for. An owner
+  that re-asserts or downgrades a range it holds goes on.
+- Only a delivered invalidation counts: every kernel's walk over the file's pages
+  ran. One that is not delivered is tried again.
+- A view that is added may have old pages (a mount that is handed over): no
+  grant stays ready, and an invalidation that began before does not count. A
+  view without a kernel cache (the control service's) is never asked.
+- A blocking request waits up to 60 s in all, as long as a read may wait for a
+  chunk, and then fails `ENOLCK`; a signal ends it at any time. A non-blocking
+  one waits for the session budget and 1 s, then fails `EAGAIN`; not on the
+  thread that serves the kernel's requests, which the kernel may need for writing
+  the file's dirty pages back.
+- The grant of a refused request gives no lock to anyone until it is ready. If
+  another node waits for it, it goes back at once, else when one asks. A recalled
+  grant is not kept longer for a request that still waits: that one notices at
+  once, and asks for the next grant.
+- The requests under one grant share its invalidation: one at a time for each
+  file, so a file whose pages the kernel does not let go keeps one thread only.
+- A delegation that ended while the replica was away is looked up again during
+  the wait: its rows do not come any more.
+- The invalidation for a lock waits for the requests on the file that began
+  before it, and not for later ones: overlapping reads would hold it back for
+  ever.
+- It goes out from threads of its own, so a grant behind a slow read delays no
+  other notification. A release's launder (ADR-92) would give up behind it, and
+  the pages written under that lock would be refused.
+
+**Consequences**: one invalidation for each grant, as before, and none for later
+locks under it. (A new grant is one with a new id: also after a recall, or when
+the owner grants anew what it could have renewed.) A second process of the node waits for it too. A lock can now
+fail where it was given over old data: if the replica is behind, or a request
+that began before it on the same file takes longer than 60 s.
+
+The wait can be a cycle: a request that the kernel's answer depends on may itself
+wait for the lock's owner. It then ends with the bound. It is not recognised
+earlier, as the daemon does not know whom a request in the kernel waits for.
+
+**Rejected**: the common notification thread (above); giving the lock and
+reading past the page cache (a descriptor that is open and a mapping do not ask
+the daemon); waiting without a bound (the cycle); a shorter bound (a read may
+wait that long in a short outage of the store, and its lock would fail for
+nothing).
+
+**The simulator does not cover this**: it has no page cache, and its clients take
+their locks with `local_set`, past the check. The harness scenario
+`lock-two-processes` does, with two real nodes and two lock owners on one of
+them: contents read under the lock, and a grant given back that the other node
+waits for.
+
+See: `crates/meta/src/locks.rs` (`local_set_when_ready`, `confirm_ready`),
+`crates/engine/src/locks.rs` (`make_ready`), `crates/engine/src/kernel_inval.rs`
+(`drop_pages_for_lock`) and the tests `grant_ready_tests`.

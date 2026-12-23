@@ -770,12 +770,70 @@ fn k12_a_grant_with_a_quarantine_runs_the_clear_job_not_the_plain_invalidation()
     e.kernel.store(e.file, 0, b"x");
     assert_eq!(e.kernel.flusher(e.file)[0].1, Err(Code::Io));
     e.hold(GG, 20_000);
-    e.cluster()
-        .granted(e.file, &constellation_meta::Position::ZERO);
+    let lock = LocalLock {
+        owner: HOLDER,
+        pid: 0,
+        pid_start: 0,
+        write: true,
+        start: 0,
+        end: u64::MAX,
+    };
+    let taken = e.cluster().lock_here(e.file, lock, true, None, None);
+    assert_eq!(taken, Ok(()));
     assert_eq!(e.kernel.calls(), vec![LaunderPurpose::Clear]);
     assert_eq!(e.kernel.plain.load(O::SeqCst), 0, "no plain invalidation");
     assert!(!e.kq(), "delivered, and no captured owner: cleared");
     assert_eq!(e.kernel.refused_folios(), 0);
+}
+
+/// K12b (ADR-116): the kernel takes long to drop another file's pages for a
+/// lock grant, of several files at that. The release of this one, with a dirty
+/// page, does not wait behind them: the page is published under the grant, and
+/// nothing is quarantined.
+#[test]
+fn k12b_a_release_does_not_wait_behind_a_stuck_lock_grant() {
+    struct SlowFiles(std::sync::RwLock<()>);
+    impl FrontendEvents for SlowFiles {
+        fn invalidate(&self, _batch: &[Invalidation]) {}
+        fn launder(&self, _ino: Ino, purpose: LaunderPurpose) -> Laundered {
+            match purpose {
+                LaunderPurpose::Release => Laundered::Clean,
+                LaunderPurpose::Clear => {
+                    drop(self.0.read().unwrap());
+                    Laundered::Delivered
+                }
+            }
+        }
+    }
+    let e = env();
+    let slow = Arc::new(SlowFiles(Default::default()));
+    let stuck = slow.0.write().unwrap();
+    e.inval.register(2, slow.clone(), ROOT_INO);
+    let grants: Vec<_> = (0..3)
+        .map(|n| {
+            let inodes = e.inval.inodes();
+            let grant = GrantId { node: 9, seq: n };
+            std::thread::spawn(move || inodes.drop_pages_for_lock(1_000 + n, grant, 0, &|| true))
+        })
+        .collect();
+    let end = Instant::now() + Duration::from_secs(10);
+    while e.kernel.calls().len() < grants.len() {
+        assert!(Instant::now() < end, "a grant waits behind another's");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    e.hold(GF, 20_000);
+    e.kernel.handles.store(1, O::SeqCst);
+    e.turn();
+    e.kernel.store(e.file, 0, b"kept");
+    let out = e.release();
+    assert!(out.ok);
+    assert_eq!(out.kernel, constellation_authority::KernelState::Clean);
+    assert_eq!(e.content(0, 4), b"kept".to_vec());
+    assert!(!e.kq());
+    drop(stuck);
+    for grant in grants {
+        assert_eq!(grant.join().unwrap(), Laundered::Delivered);
+    }
 }
 
 /// K13: the grant lapses right after the release's launder wrote the pages

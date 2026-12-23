@@ -1576,10 +1576,16 @@ node, without the sequencer.
 
 ### Coherence from one holder to the next
 
-A grant carries a position, and before the local lock is taken the node
-waits for its replica to reach it and drops the kernel's cached pages
-and attributes for the file (the invalidation is waited for at most
-1 s). The position covers *everything* the previous holders did under
+A grant carries a position, and before the first local lock is taken under it
+the node waits for its replica to reach it and for the kernel to drop its
+cached pages and attributes of the file. Until both are done the grant gives no
+lock, whichever process of the node asks
+([ADR-116](../../explanation/DECISIONS.md#adr-116-a-lock-is-given-only-over-a-current-copy-of-the-file)).
+A blocking request waits for this up to 60 s in all (a signal ends it at once)
+and then fails `ENOLCK`; a non-blocking one waits up to
+`CONSTELLATION_SESSION_WAIT_MS` and 1 s (3 s by default) and then fails
+`EAGAIN`. The grant is not used then and goes to the next node that asks. The
+position covers *everything* the previous holders did under
 the lock, not only the locked file:
 
 - the sequencer's position for the file;
@@ -1683,13 +1689,13 @@ floor:
   that can be reached is not outwaited.
 
 `status.locks` says whether that ever failed: `grants_waited` and
-`grant_wait_ms_total` count the grants whose floor the replica had not
-reached on arrival (the first read under the lock waited), and
-`grants_degraded` the ones that gave up after the session budget — the
-reads under such a grant answer from what the replica has, and the
-daemon logs it at WARN with the floor and its applied position. Under
-a fault-free run `grants_degraded` stays 0 (EC2 campaign 8: 0 on AWS,
-1 in 30 minutes on OVH).
+`grant_wait_ms_total` count the lock requests that waited for the replica to
+reach the floor, `grants_degraded` the waits longer than the session budget
+(the request goes on waiting), and `grants_not_ready` the requests refused
+because this node could not make its copy of the file current in time, logged at
+WARN with the floor and the applied position. Under a fault-free run
+`grants_degraded` stays 0 (EC2 campaign 8: 0 on AWS, 1 in 30 minutes on OVH),
+and `grants_not_ready` too.
 
 The position also becomes the new holder's session watermark, so a read
 of *any* file on that node waits for it (bounded by
@@ -2408,6 +2414,7 @@ off. Use `--locks local`, or turn P2P on.
   [`crates/engine/src/locks.rs`](../../../crates/engine/src/locks.rs) (mount option and FUSE side),
   [`crates/engine/src/view/lock_gate.rs`](../../../crates/engine/src/view/lock_gate.rs) (the fences)
 - Model: `crates/model/src/locks.rs`; harness: `flock-cross-node`,
+  `lock-two-processes`,
   `sqlite-two-nodes`, `lock-holder-partitioned`, `lock-failover`,
   `lock-latency`, `git-under-flock-b2b` and `-rounds` (the owner fence),
   `git-under-flock-faults` with `GIT_FLOCK_STRICT=1` (the fencing

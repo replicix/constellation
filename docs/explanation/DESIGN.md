@@ -2512,6 +2512,11 @@ dependency goes with the replay. This text changes with the code.*
 
 ### Lock holders
 
+A lock is given only over a current copy of the file: this node's replica has
+reached the grant's position and the kernel has dropped the file's pages. If
+that takes too long the lock is refused
+([ADR-116](DECISIONS.md#adr-116-a-lock-is-given-only-over-a-current-copy-of-the-file)).
+
 A node partitioned from a file's sequencer past the lock TTL loses its
 grant. Its I/O under the grant waits while it asks for the grant back
 (§6, Fencing); unless the sequencer admits that request, it is fenced:

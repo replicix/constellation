@@ -559,6 +559,29 @@ fn set_reports_the_gates_own_reason_not_the_shared_status_slot() {
     assert_eq!(f.last_parse_error()[2], json!("SOMEONE ELSE'S REASON"));
 }
 
+/// The service opens a view of its own for these calls. It has no kernel, so it
+/// must not count as one that did not drop a file's pages: no lock would be
+/// given on this node any more (ADR-116).
+#[test]
+fn the_services_own_view_does_not_hold_locks_back() {
+    let f = Fixture::new();
+    let dir = f.mkdir("/proj");
+    f.ok(
+        "snapshot.policy.set",
+        json!({"path": "/proj", "expr": "1h:1d"}),
+    );
+    f.ok(
+        "quota.set",
+        json!({"subtree": "/proj", "max_bytes": 1 << 30}),
+    );
+    let grant = constellation_meta::locks::GrantId { node: 1, seq: 1 };
+    let answer = f
+        .engine
+        .inodes()
+        .drop_pages_for_lock(dir, grant, 0, &|| true);
+    assert_eq!(answer, constellation_vfs::Laundered::Delivered);
+}
+
 #[test]
 fn a_write_to_a_directory_renamed_since_evaluation_is_a_conflict() {
     let f = Fixture::new();

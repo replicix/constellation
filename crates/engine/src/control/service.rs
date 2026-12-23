@@ -897,6 +897,7 @@ impl EngineControl {
                     grants_waited: l.grants_waited,
                     grant_wait_ms_total: l.grant_wait_ms_total,
                     grants_degraded: l.grants_degraded,
+                    grants_not_ready: l.grants_not_ready,
                     grace_waits: l.grace_waits,
                     grace_wait_ms_total: l.grace_wait_ms_total,
                     grace_wait_gave_up: l.grace_wait_gave_up,

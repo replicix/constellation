@@ -210,46 +210,59 @@ pub fn default_state_dir(host: &HostServices, meta: &FsMeta) -> PathBuf {
 /// needs the view first. Invalidations before [`Self::set`] are dropped
 /// (nothing can be cached yet).
 #[derive(Default)]
-pub struct DeferredEvents(OnceLock<Arc<dyn FrontendEvents>>);
+pub struct DeferredEvents {
+    events: OnceLock<Arc<dyn FrontendEvents>>,
+    /// The kernel has pages from before (a mount that is handed over).
+    resumed: bool,
+}
 
 impl DeferredEvents {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
+    /// For a mount that this process takes over: until the frontend exists, its
+    /// kernel cannot be told to drop the pages that it has.
+    pub fn resumed() -> Arc<Self> {
+        Arc::new(Self {
+            resumed: true,
+            ..Self::default()
+        })
+    }
+
     /// Deliver to `events` from now on (the first call wins).
     pub fn set(&self, events: Arc<dyn FrontendEvents>) {
-        let _ = self.0.set(events);
+        let _ = self.events.set(events);
     }
 }
 
 impl FrontendEvents for DeferredEvents {
     fn invalidate(&self, batch: &[constellation_vfs::Invalidation]) {
-        if let Some(events) = self.0.get() {
+        if let Some(events) = self.events.get() {
             events.invalidate(batch);
         }
     }
 
     fn undelivered(&self, batch: &[constellation_vfs::Invalidation]) {
-        if let Some(events) = self.0.get() {
+        if let Some(events) = self.events.get() {
             events.undelivered(batch);
         }
     }
 
-    /// ADR-92: before the frontend exists no kernel holds a page of any
-    /// file, so a release has nothing to write back or drop; a quarantine
-    /// is cleared only by a delivered invalidation, which nobody delivered.
+    /// ADR-92: before the frontend of a new mount exists its kernel holds no
+    /// page of any file, so there is nothing to write back or drop. That of a
+    /// resumed mount may have pages, and nobody can tell it to drop them.
     fn launder(
         &self,
         ino: constellation_vfs::Ino,
         purpose: constellation_vfs::LaunderPurpose,
     ) -> constellation_vfs::Laundered {
-        match self.0.get() {
+        match self.events.get() {
             Some(events) => events.launder(ino, purpose),
-            None if purpose == constellation_vfs::LaunderPurpose::Release => {
-                constellation_vfs::Laundered::Delivered
+            None if self.resumed && purpose == constellation_vfs::LaunderPurpose::Clear => {
+                constellation_vfs::Laundered::NotDelivered
             }
-            None => constellation_vfs::Laundered::NotDelivered,
+            None => constellation_vfs::Laundered::Delivered,
         }
     }
 }
@@ -2161,6 +2174,9 @@ impl Engine {
             snapshot::normalize_path(&spec.root)
         };
         let frozen = spec.is_frozen();
+        // (A frontend that caches nothing has nothing to drop, and could not
+        // answer that it did.)
+        let caches = caps.push_inval != constellation_vfs::PushInval::None;
         let mut view = View::new(
             FsDependencies {
                 inflight: self
@@ -2281,8 +2297,10 @@ impl Engine {
             id,
             Arc::downgrade(&(view.clone() as Arc<dyn crate::holds::OpenHandles>)),
         );
-        if let (Some(k), false) = (&self.kernel_inval, frozen) {
+        if let (Some(k), true) = (&self.kernel_inval, caches && !frozen) {
             k.register(id, events, view.view_root());
+            // In this order: see `ClusterLocks::make_ready`.
+            self.meta.locks().view_added();
         }
         self.lifecycle.register_view(id, Arc::downgrade(&view));
         self.views.lock().unwrap().insert(
@@ -2301,6 +2319,12 @@ impl Engine {
             },
         );
         Ok(view)
+    }
+
+    /// Has the kernels of this node's views drop files' pages.
+    #[cfg(test)]
+    pub(crate) fn inodes(&self) -> kernel_inval::InodeInvalidator {
+        self.kernel_inval.as_ref().expect("an invalidator").inodes()
     }
 
     /// The frontend serving `view` is gone: unregister it, remove its
@@ -3514,6 +3538,55 @@ mod tests {
             p2p: P2pMode::Off,
             ..EngineProfile::desktop()
         }
+    }
+
+    /// ADR-116: a mount that is taken over may have old pages until its frontend
+    /// can be told, and makes no grant ready before. A new one has none.
+    #[test]
+    fn a_resumed_mount_holds_locks_back_until_its_frontend_exists() {
+        struct Told;
+        impl FrontendEvents for Told {
+            fn invalidate(&self, _batch: &[constellation_vfs::Invalidation]) {}
+            fn launder(
+                &self,
+                _ino: constellation_vfs::Ino,
+                _purpose: constellation_vfs::LaunderPurpose,
+            ) -> constellation_vfs::Laundered {
+                constellation_vfs::Laundered::Delivered
+            }
+        }
+        use constellation_vfs::Laundered;
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let engine = Engine::start(
+            config(&rt, &backend, root.path().join("state")),
+            HostServices::native(),
+            offline(),
+        )
+        .expect("Engine::start");
+        let caps = FrontendCaps::linux_fuse(false);
+        let grant = constellation_meta::locks::GrantId { node: 1, seq: 1 };
+        let drop_pages = || engine.inodes().drop_pages_for_lock(7, grant, 0, &|| true);
+        let views = || engine.meta().locks().views_added();
+        let _new = engine
+            .open_view(ViewSpec::new("/"), caps.clone(), DeferredEvents::new())
+            .unwrap();
+        assert_eq!(drop_pages(), Laundered::Delivered);
+        let before = views();
+        let events = DeferredEvents::resumed();
+        let _resumed = engine
+            .open_view(ViewSpec::new("/"), caps, events.clone())
+            .unwrap();
+        assert!(views() > before, "no grant stays ready");
+        assert_eq!(drop_pages(), Laundered::NotDelivered);
+        events.set(Arc::new(Told));
+        assert_eq!(drop_pages(), Laundered::Delivered);
     }
 
     /// `Engine::start` on a local backend, two views (the root and a

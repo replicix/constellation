@@ -329,19 +329,27 @@ const LOCAL_POLL: Duration = Duration::from_millis(15);
 /// publication or op in doubt re-checks (see [`close_wait`]).
 const PREDECESSOR_POLL: Duration = Duration::from_micros(200);
 
-/// How long a granted lock waits for the kernel to drop its cache of the
-/// file before it is used anyway (the invalidation thread can be held up
-/// by a notification waiting on an unrelated FUSE request).
+/// How long a launder waits for the kernel without progress. (The
+/// invalidation thread can be held up by a notification waiting on an
+/// unrelated FUSE request.)
 pub(crate) const INVAL_WAIT: Duration = Duration::from_secs(1);
+
+/// ADR-116: how long a blocking lock request waits in all for this node's copy
+/// of the file to become current under a grant, before it fails `ENOLCK`: as
+/// long as a read may wait for a chunk, which is what holds the kernel's
+/// answer up. A non-blocking one waits for the session budget and
+/// [`INVAL_WAIT`], then fails `EAGAIN`.
+const READY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 
 /// How far up the process tree the owner fence looks for a fenced
 /// process (`flock(1) sh -c 'git …'`: git is two levels below the lock).
 const LINEAGE_DEPTH: usize = 64;
 
 /// How long after its install a recalled grant still waits for the local
-/// lock it was asked for: what [`ClusterLocks::granted`] may wait (the
-/// session budget, then the kernel invalidation) plus the lease margin's
-/// ceiling (1 s). Past it the grant is released rather than renewed.
+/// lock it was asked for: the session budget and [`INVAL_WAIT`], plus the
+/// lease margin's ceiling (1 s). Past it the grant is released rather than
+/// renewed: the other nodes do not wait for this one's copy to become current
+/// ([`READY_WAIT`]), and the request asks for a new grant.
 pub fn first_use_budget_ms(meta: &Meta) -> i64 {
     (meta.session().budget() + INVAL_WAIT).as_millis() as i64 + 1_000
 }
@@ -350,6 +358,19 @@ pub fn first_use_budget_ms(meta: &Meta) -> i64 {
 /// round trips that did not end in a lock (each one lost to a recall that
 /// overtook it: another node wants the file).
 const TRY_ROUNDS: u32 = 4;
+
+/// ADR-116: how [`ClusterLocks::make_ready`] ended without an error.
+enum Ready {
+    Yes,
+    /// This node does not hold the grant any more: ask for another.
+    Gone,
+    /// Not in time.
+    No,
+}
+
+/// How long one look at the replica's position lasts: after each, the
+/// delegations that have ended since are looked up again.
+const FLOOR_SLICE: Duration = Duration::from_secs(2);
 
 /// How a [`ClusterLocks::set_inner`] pass ended without an error.
 enum Step {
@@ -525,12 +546,8 @@ pub struct ClusterLocks {
 
 /// Plan 43 C7-F F-b N2 (review): the core's answers still owed to requests
 /// that ended before them (a signal or a deadline while the answer was in
-/// flight). A grant in one lands in the tables with nobody to do what a
-/// grant's requester does ([`ClusterLocks::granted`]: wait for its floor,
-/// what the previous holders wrote, and drop the kernel's caches of the
-/// file), and the next request for the inode would take its lock under it
-/// at once: that request takes the answer first and does it. One relaxed
-/// load while there is none.
+/// flight). The next request for the inode waits for them first: a grant in
+/// one may be the grant it needs. One relaxed load while there is none.
 #[derive(Default)]
 pub struct Orphans {
     state: Arc<OrphanState>,
@@ -539,23 +556,25 @@ pub struct Orphans {
 #[derive(Default)]
 struct OrphanState {
     n: std::sync::atomic::AtomicUsize,
-    next_id: std::sync::atomic::AtomicU64,
-    answers: Mutex<Vec<(Ino, Orphan)>>,
+    /// The inodes of the answers owed, one entry each.
+    owed: Mutex<Vec<Ino>>,
     /// Signalled when an answer owed comes in.
     landed: std::sync::Condvar,
 }
 
-/// An answer [`Orphans`] keeps.
-enum Orphan {
-    /// Not in yet: a thread waits for it (the id names the entry).
-    Owed(u64),
-    /// A grant, its floor not waited for.
-    Granted(Position),
+impl OrphanState {
+    fn end(&self, ino: Ino) {
+        let mut v = self.owed.lock().unwrap();
+        if let Some(at) = v.iter().position(|i| *i == ino) {
+            v.swap_remove(at);
+        }
+        self.n.store(v.len(), std::sync::atomic::Ordering::Relaxed);
+        self.landed.notify_all();
+    }
 }
 
 impl Orphans {
-    /// Keep `answer`, owed to a request for `ino` that ended. What no longer
-    /// matters goes: grants no longer held.
+    /// Keep `answer`, owed to a request for `ino` that ended.
     ///
     /// A grant that lands in `answer` after this (the request ended while
     /// its answer was in flight: a waiter killed as the lock was let go)
@@ -575,73 +594,41 @@ impl Orphans {
         ino: Ino,
         answer: tokio::sync::oneshot::Receiver<LockAnswer>,
     ) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let id = self.state.next_id.fetch_add(1, Relaxed);
         {
-            let mut v = self.state.answers.lock().unwrap();
-            v.retain(|(i, o)| matches!(o, Orphan::Owed(_)) || meta.locks().held(*i).is_some());
-            v.push((ino, Orphan::Owed(id)));
-            self.state.n.store(v.len(), Relaxed);
+            let mut v = self.state.owed.lock().unwrap();
+            v.push(ino);
+            self.state
+                .n
+                .store(v.len(), std::sync::atomic::Ordering::Relaxed);
         }
-        let (state, meta2, tx2) = (self.state.clone(), meta.clone(), tx.clone());
+        let (state, meta, tx) = (self.state.clone(), meta.clone(), tx.clone());
         let spawned = std::thread::Builder::new()
             .name("lock-orphan".into())
             .spawn(move || {
-                let answer = answer.blocking_recv();
-                let mut landed = false;
-                {
-                    let mut v = state.answers.lock().unwrap();
-                    if let Some(at) = v
-                        .iter()
-                        .position(|(_, o)| matches!(o, Orphan::Owed(i) if *i == id))
-                    {
-                        match answer {
-                            Ok(LockAnswer::Granted { position }) => {
-                                v[at].1 = Orphan::Granted(position);
-                                landed = true;
-                            }
-                            _ => {
-                                v.remove(at);
-                            }
-                        }
-                        state.n.store(v.len(), Relaxed);
-                    }
-                }
-                state.landed.notify_all();
-                if landed && meta2.locks().abandon_first_use(ino, now()) {
-                    let _ = tx2.send(SyncRequest::LockIdle { ino });
+                let landed = matches!(answer.blocking_recv(), Ok(LockAnswer::Granted { .. }));
+                state.end(ino);
+                if landed && meta.locks().abandon_first_use(ino, now()) {
+                    let _ = tx.send(SyncRequest::LockIdle { ino });
                 }
             });
         if spawned.is_err() {
             // The first-use budget gives such a grant up, as it always did.
-            let mut v = self.state.answers.lock().unwrap();
-            v.retain(|(_, o)| !matches!(o, Orphan::Owed(i) if *i == id));
-            self.state.n.store(v.len(), Relaxed);
+            self.state.end(ino);
         }
     }
 
-    /// The next answer kept for `ino` once it is in: a grant, taken. `None`
-    /// when none is kept (or the one owed was not a grant). Waits, in
-    /// slices of [`ANSWER_SLICE`] that look at the request's cancellation,
-    /// for an answer still owed.
-    fn take_next(&self, ino: Ino, interrupt: Interrupt<'_>) -> Result<Option<Position>, Code> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.state.n.load(Relaxed) == 0 {
-            return Ok(None);
+    /// Wait for the answers owed for `ino`, in slices of [`ANSWER_SLICE`]
+    /// that look at the request's cancellation.
+    fn wait_for(&self, ino: Ino, interrupt: Interrupt<'_>) -> Result<(), Code> {
+        if self.state.n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Ok(());
         }
-        let mut v = self.state.answers.lock().unwrap();
-        loop {
-            let Some(at) = v.iter().position(|(i, _)| *i == ino) else {
-                return Ok(None);
-            };
-            if let Orphan::Granted(position) = v[at].1 {
-                v.remove(at);
-                self.state.n.store(v.len(), Relaxed);
-                return Ok(Some(position));
-            }
+        let mut v = self.state.owed.lock().unwrap();
+        while v.contains(&ino) {
             interrupt.check()?;
             v = self.state.landed.wait_timeout(v, ANSWER_SLICE).unwrap().0;
         }
+        Ok(())
     }
 }
 
@@ -1031,7 +1018,11 @@ impl ClusterLocks {
             LocalOutcome::Conflict(l) => Some((l.start, l.end.min(OFFSET_MAX), l.write, l.pid)),
             // (`local_test` never answers `Predecessor`: only a lock
             // waits for an earlier turn.)
-            LocalOutcome::Done | LocalOutcome::Predecessor | LocalOutcome::Parked => None,
+            // (Nor `Unready`, a lock's.)
+            LocalOutcome::Done
+            | LocalOutcome::Predecessor
+            | LocalOutcome::Parked
+            | LocalOutcome::Unready { .. } => None,
             LocalOutcome::NeedGrant(mode) => {
                 constellation_vfs::watch::stage("lock test (core reply)");
                 let (reply, answer) = tokio::sync::oneshot::channel();
@@ -1212,7 +1203,7 @@ impl ClusterLocks {
         if sleep {
             let mut asked = false;
             let r = self
-                .set_inner(ino, lock, true, interrupt, deadline, &mut asked)
+                .set_inner(ino, lock, true, false, interrupt, deadline, &mut asked)
                 .map(|_| ());
             return self.settled(ino, r, asked);
         }
@@ -1222,7 +1213,7 @@ impl ClusterLocks {
         let mut waited = false;
         let mut poll = None;
         let result = loop {
-            match self.nb_step(ino, lock, interrupt, deadline) {
+            match self.nb_step(ino, lock, false, interrupt, deadline) {
                 NbStep::Done(r) => break r,
                 NbStep::Wait(d) => {
                     let d = self.next_wait(&mut poll, d);
@@ -1280,18 +1271,26 @@ impl ClusterLocks {
         r
     }
 
+    /// The answer to a non-blocking request that was to wait
+    /// ([`NbStep::Wait`]) and cannot. (A grant may have come for it.)
+    pub fn refused_wait(&self, ino: Ino) -> Result<(), Code> {
+        self.settled(ino, Err(Code::Again), true)
+    }
+
     /// One attempt of a non-blocking request for a `lock` already
     /// [`prepared`](Self::prepared) and an `interrupt` already
-    /// [`nonblocking`](Self::nonblocking).
+    /// [`nonblocking`](Self::nonblocking). `on_worker`: it can wait elsewhere
+    /// ([`Self::set_inner`]).
     fn nb_step(
         &self,
         ino: Ino,
         lock: LocalLock,
+        on_worker: bool,
         interrupt: Interrupt<'_>,
         deadline: Option<std::time::Instant>,
     ) -> NbStep {
         let mut asked = false;
-        match self.set_inner(ino, lock, false, interrupt, deadline, &mut asked) {
+        match self.set_inner(ino, lock, false, on_worker, interrupt, deadline, &mut asked) {
             Ok(Step::Done) => NbStep::Done(Ok(())),
             Ok(Step::Wait(d)) => NbStep::Wait(d),
             Err(e) => NbStep::Done(self.settled(ino, Err(e), asked)),
@@ -1356,7 +1355,7 @@ impl ClusterLocks {
             until: None,
             late,
         };
-        self.nb_step(ino, Self::prepared(lock), interrupt, Some(deadline))
+        self.nb_step(ino, Self::prepared(lock), true, interrupt, Some(deadline))
     }
 
     /// A non-blocking request the owner cannot grant yet (its first
@@ -1458,7 +1457,7 @@ impl ClusterLocks {
                     .locks()
                     .with_stats(|s| s.grace_wait_refused_pool += 1);
                 self.note_grace_waited(task.started);
-                (task.done)(Err(Code::Again));
+                (task.done)(self.refused_wait(task.ino));
             }
         } else {
             counted();
@@ -1612,13 +1611,13 @@ impl ClusterLocks {
             late: None,
         };
         let result = if let Err(code) = interrupt.check() {
-            Err(code)
+            self.settled(task.ino, Err(code), true)
         } else if task.started.elapsed() >= self.owner_wait_max {
             self.meta.locks().with_stats(|s| s.grace_wait_gave_up += 1);
-            Err(Code::Again)
+            self.settled(task.ino, Err(Code::Again), true)
         } else {
             constellation_vfs::watch::stage("lock grace (owner)");
-            match self.nb_step(task.ino, task.lock, interrupt, None) {
+            match self.nb_step(task.ino, task.lock, false, interrupt, None) {
                 NbStep::Done(r) => r,
                 NbStep::Wait(d) => {
                     let d = self.next_wait(&mut task.poll, d);
@@ -1798,22 +1797,15 @@ impl ClusterLocks {
         }
     }
 
-    /// The answers owed to requests for `ino` that ended before them
-    /// ([`Orphans`]): each awaited (as this request's own would be), and a
-    /// grant among them is waited for as its requester would have
-    /// ([`Self::granted`]) before this request takes a lock under it.
-    fn adopt_orphans(&self, ino: Ino, interrupt: Interrupt<'_>) -> Result<(), Code> {
-        while let Some(position) = self.orphans.take_next(ino, interrupt)? {
-            self.granted(ino, &position);
-        }
-        Ok(())
-    }
-
+    /// `on_worker`: this thread serves requests of the frontend, and the caller
+    /// can send the request to the [`WaitPool`] instead (`Step::Wait`).
+    #[allow(clippy::too_many_arguments)]
     fn set_inner(
         &self,
         ino: Ino,
         lock: LocalLock,
         sleep: bool,
+        on_worker: bool,
         interrupt: Interrupt<'_>,
         mut deadline: Option<std::time::Instant>,
         asked: &mut bool,
@@ -1829,9 +1821,19 @@ impl ClusterLocks {
         // recall (or to another client of this node) keeps its place in
         // the owner's queue instead of joining it again at the back.
         let started = std::time::Instant::now();
+        // How much longer this request waits for grants to become ready.
+        let mut ready_left = if sleep {
+            READY_WAIT
+        } else if on_worker {
+            // Not longer on a thread that may have to answer the writeback of
+            // the pages that the kernel is to drop.
+            close_wait()
+        } else {
+            self.meta.session().budget() + INVAL_WAIT
+        };
         loop {
-            self.adopt_orphans(ino, interrupt)?;
-            let outcome = self.meta.locks().local_set(ino, lock, now());
+            self.orphans.wait_for(ino, interrupt)?;
+            let outcome = self.meta.locks().local_set_when_ready(ino, lock, now());
             if outcome == LocalOutcome::Predecessor && !predecessor_counted {
                 // Once per request, however often it looks again.
                 predecessor_counted = true;
@@ -1839,6 +1841,28 @@ impl ClusterLocks {
             }
             match outcome {
                 LocalOutcome::Done => return Ok(Step::Done),
+                LocalOutcome::Unready { grant, position } => {
+                    let began = std::time::Instant::now();
+                    let until = began + ready_left;
+                    match self.make_ready(ino, grant, &position, until, interrupt)? {
+                        Ready::Yes | Ready::Gone => {}
+                        Ready::No if on_worker => return Ok(Step::Wait(Duration::ZERO)),
+                        Ready::No => {
+                            self.meta.locks().with_stats(|s| s.grants_not_ready += 1);
+                            tracing::warn!(
+                                target: "constellation::locks",
+                                ino,
+                                floor = ?position,
+                                applied = ?self.meta.session().applied(),
+                                waited = ?began.elapsed(),
+                                "a lock is refused: the cluster lock is held here, but this \
+                                 node could not make its copy of the file current in time"
+                            );
+                            return Err(if sleep { Code::NoLock } else { Code::Again });
+                        }
+                    }
+                    ready_left = ready_left.saturating_sub(began.elapsed());
+                }
                 // Plan 43 C7-F F-c: the grant held is lapsing and its
                 // owner has not said yet: wait for the verdict (a
                 // non-blocking request from the wait pool, like one that
@@ -1925,15 +1949,13 @@ impl ClusterLocks {
                         .map_err(|_| Code::Io)?;
                     let answered = Self::await_core(&mut answer, interrupt);
                     if let Err(code @ (Code::Intr | Code::TimedOut)) = answered {
-                        // Ended before its answer: the core answers nobody,
-                        // and a grant it brings is the next request's to
-                        // wait for (`Orphans`).
+                        // Ended before its answer: the core answers nobody
+                        // (`Orphans`).
                         self.orphans.keep(&self.meta, &self.tx, ino, answer);
                         return Err(code);
                     }
                     match answered? {
-                        LockAnswer::Granted { position } => {
-                            self.granted(ino, &position);
+                        LockAnswer::Granted { .. } => {
                             granted_round = sleep;
                         }
                         LockAnswer::WouldBlock => {
@@ -1964,76 +1986,100 @@ impl ClusterLocks {
         }
     }
 
-    /// A grant arrived: what the previous holder wrote under its lock is
-    /// at or before `position` — to this file and to every other one
-    /// (the owner joins the releaser's frontier in). Wait for the replica
-    /// to reach it, then drop the kernel's pages and attributes of the
-    /// file, which may predate it.
+    /// ADR-116: make `grant` ready ([`LocalOutcome::Unready`]). What the
+    /// previous holder wrote under its lock is at or before `position`, to
+    /// this file and to every other one (the owner joins the releaser's
+    /// frontier in): wait for the replica to reach it, then have the kernel
+    /// drop the file's pages, which may predate it. Not before `until`: the
+    /// grant gives no lock then, and the next request tries again.
     ///
-    /// `position` also becomes this session's `observed` watermark, so a
-    /// read of any *other* file waits for it too, however the wait for
-    /// the locked file itself ended (a speculation that covers it, or the
-    /// session budget): the application reads the refs next to the lock
-    /// file, not only the lock file (EC2 campaign 4 B-1).
-    pub(crate) fn granted(&self, ino: Ino, position: &Position) {
+    /// `position` also becomes this session's `observed` watermark: the
+    /// application reads the refs next to the lock file, not only the lock
+    /// file (EC2 campaign 4 B-1).
+    fn make_ready(
+        &self,
+        ino: Ino,
+        grant: GrantId,
+        position: &Position,
+        until: std::time::Instant,
+        interrupt: Interrupt<'_>,
+    ) -> Result<Ready, Code> {
+        use constellation_meta::SessionWait;
+        let locks = self.meta.locks();
+        let left = || until.saturating_duration_since(std::time::Instant::now());
+        let held = || locks.held(ino).is_some_and(|h| h.id == grant);
+        // (The grant is released while the request waits if another node wants
+        // it for longer than the first use's budget.)
+        let stop = || {
+            interrupt.arm_late();
+            interrupt.check().is_err() || !held()
+        };
+        let not_ready = || if held() { Ready::No } else { Ready::Gone };
         self.meta.session().raise_observed(*position);
         constellation_vfs::watch::stage("session wait after a lock grant");
         // The floor alone: a hold (ADR-57) is waited for by every read under
         // the grant, not here, where it would keep the cluster lock from
         // the other lockers for up to the read hold span.
-        let waited = self.meta.session_wait_floor(&[ReadKey::Ino(ino)], position);
+        let began = std::time::Instant::now();
+        let waited = loop {
+            let slice = left().clamp(Duration::from_millis(1), FLOOR_SLICE);
+            let keys = [ReadKey::Ino(ino)];
+            let waited = self.meta.session_wait_floor(&keys, position, slice, &stop);
+            if !matches!(waited, SessionWait::TimedOut(_)) || left().is_zero() {
+                break waited;
+            }
+        };
         tracing::debug!(target: "constellation::locks", ino, ?position, ?waited, "lock granted");
-        match waited {
-            constellation_meta::SessionWait::Waited(d) => {
-                self.meta.locks().with_stats(|s| {
-                    s.grants_waited += 1;
-                    s.grant_wait_ms_total += d.as_millis() as u64;
-                });
-            }
-            constellation_meta::SessionWait::TimedOut(d) => {
-                // The guarantee the grant carries — the holder reads what
-                // the previous holders wrote — does not hold for this
-                // turn: the replica has not reached the floor, and the
-                // reads under the lock answer from what it has. Counted
-                // (`locks.grants_degraded`) and said out loud, every time.
-                self.meta.locks().with_stats(|s| {
-                    s.grants_waited += 1;
-                    s.grant_wait_ms_total += d.as_millis() as u64;
-                    s.grants_degraded += 1;
-                });
-                tracing::warn!(
-                    target: "constellation::locks",
-                    ino,
-                    floor = ?position,
-                    applied = ?self.meta.session().applied(),
-                    waited = ?d,
-                    "a lock grant's floor was not reached within the session budget: the reads \
-                     under this grant are degraded (they may not see what the previous holder wrote)"
-                );
-            }
-            _ => {}
+        if matches!(waited, SessionWait::Waited(_) | SessionWait::TimedOut(_))
+            || began.elapsed() >= FLOOR_SLICE
+        {
+            let long = began.elapsed() > self.meta.session().budget();
+            locks.with_stats(|s| {
+                s.grants_waited += 1;
+                s.grant_wait_ms_total += began.elapsed().as_millis() as u64;
+                s.grants_degraded += u64::from(long);
+            });
         }
-        if let Some(inval) = &self.inval {
-            constellation_vfs::watch::stage("kernel invalidation after a lock grant");
-            // ADR-92: while the inode is quarantined, the grant's
-            // invalidation is the clear job, run here: the plain one would
-            // write back pages (the refused bytes of a clean page among
-            // them) under the new grant and clear nothing.
-            if self.meta.locks().kq_has(ino) {
-                if !self.kq_clear_inline(ino) {
-                    tracing::debug!(
-                        target: "constellation::locks",
-                        ino,
-                        "quarantine not cleared at a lock grant: the holder's page writebacks \
-                         are refused until it is"
-                    );
+        if !matches!(
+            waited,
+            SessionWait::Fast | SessionWait::Covered | SessionWait::Waited(_)
+        ) {
+            interrupt.check()?;
+            return Ok(not_ready());
+        }
+        constellation_vfs::watch::stage("kernel invalidation after a lock grant");
+        loop {
+            // Before the kernels are told: a view added since is not among them.
+            let views = locks.views_added();
+            // ADR-92: delivered, it clears the file's quarantine too,
+            // unless a fenced owner still has a lock on it or a set came
+            // since it began.
+            let seq = locks.kq_seq();
+            let answer = match &self.inval {
+                Some(inval) => {
+                    inval.drop_pages_for_lock(ino, grant, seq, &|| !stop() && !left().is_zero())
                 }
-            } else if !inval.invalidate_and_wait(ino, INVAL_WAIT) {
-                tracing::debug!(
-                    target: "constellation::locks",
-                    ino,
-                    "kernel cache invalidation after a lock grant timed out"
-                );
+                None => Laundered::Delivered,
+            };
+            let quarantined = locks.kq_has(ino);
+            if quarantined {
+                self.note_launder(answer);
+            }
+            // (`Clean` never answers this: not believed if it did.)
+            if answer == Laundered::Delivered {
+                if quarantined && !locks.captured_on(ino) {
+                    locks.kq_clear(ino, seq);
+                }
+                if locks.confirm_ready(ino, grant, views) {
+                    return Ok(Ready::Yes);
+                }
+            }
+            interrupt.check()?;
+            if left().is_zero() || !held() {
+                return Ok(not_ready());
+            }
+            if answer != Laundered::Delivered {
+                std::thread::sleep(LOCAL_POLL);
             }
         }
     }
@@ -2060,29 +2106,6 @@ impl ClusterLocks {
             Laundered::Delivered => s.kernel_launders += 1,
             Laundered::NotDelivered => s.kernel_launder_failed += 1,
         });
-    }
-
-    /// The clear job for `ino`, once, now (`granted()`'s, bounded like its
-    /// invalidation): a delivered whole-file invalidation clears the
-    /// quarantine unless a fenced owner still has a lock on the file or a
-    /// set came since it began. `true`: the inode is not quarantined now.
-    fn kq_clear_inline(&self, ino: Ino) -> bool {
-        let Some(inval) = &self.inval else {
-            return false;
-        };
-        let locks = self.meta.locks();
-        let seq = locks.kq_seq();
-        let answer = inval.launder_and_wait_for(ino, LaunderPurpose::Clear, INVAL_WAIT);
-        self.note_launder(answer);
-        match answer {
-            Laundered::Delivered if !locks.captured_on(ino) => {
-                locks.kq_clear(ino, seq);
-            }
-            // `Clean` never answers `Clear` (the sink writes the
-            // invalidation): not believed if it did.
-            Laundered::Delivered | Laundered::Clean | Laundered::NotDelivered => {}
-        }
-        !locks.kq_has(ino)
     }
 
     /// ADR-92: a release is laundering `ino` until the guard drops
@@ -3496,12 +3519,7 @@ mod tests {
         assert_eq!(idle, Some(ino), "the grant was not given up");
         assert!(!meta.locks().held(ino).unwrap().first_use);
         assert_eq!(meta.locks().stats().first_use_abandoned, 1);
-        // The next request for the file still waits for the floor.
-        assert!(locks
-            .orphans
-            .take_next(ino, Interrupt::NONE)
-            .unwrap()
-            .is_some());
+        assert_eq!(locks.orphans.wait_for(ino, Interrupt::NONE), Ok(()));
     }
 
     /// The other order: the grant is already there, unused and recalled,

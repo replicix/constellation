@@ -65,7 +65,7 @@ pub enum LaunderPurpose {
 
 /// The frontend's side of the engine's events.
 pub trait FrontendEvents: Send + Sync + 'static {
-    /// Deliver `batch` to the frontend's cache. Called from one dedicated
+    /// Deliver `batch` to the frontend's cache. Called from the engine's
     /// notifier thread, never while the engine holds a lock: a frontend's
     /// delivery mechanism (a `write(2)` on `/dev/fuse`, a WinFsp notify
     /// call, an Android `ContentResolver` call) may itself block on
@@ -89,7 +89,8 @@ pub trait FrontendEvents: Send + Sync + 'static {
     /// Write back and drop every page of `ino` (the kernel's dirty pages of
     /// a shared writable mapping are written back through the daemon as
     /// page writebacks, which the engine stamps with the lock grant held).
-    /// Called from the engine's notifier thread, like [`Self::invalidate`].
+    /// Called from the engine's notifier thread, like [`Self::invalidate`], and
+    /// for lock grants (ADR-116) from up to 16 other threads at the same time.
     /// The default has no page cache to launder: [`Laundered::NotDelivered`],
     /// the fail-closed answer.
     fn launder(&self, ino: Ino, purpose: LaunderPurpose) -> Laundered {

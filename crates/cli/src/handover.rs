@@ -1581,7 +1581,7 @@ pub(crate) fn resume_mount(node: &Arc<NodeRuntime>, m: MountHandoff) -> Result<M
     let fuse_fd = unsafe { OwnedFd::from_raw_fd(m.fuse_fd) };
     let engine = node.engine().clone();
     let caps = constellation_frontend_fuse::caps(engine.locks_cluster() && !m.read_only);
-    let events = constellation_engine::DeferredEvents::new();
+    let events = constellation_engine::DeferredEvents::resumed();
     let open: Vec<constellation_vfs::Ino> = m.view.handles.open_inos().collect();
     // Plan 42 §5.1.2: the handles the kernel holds from before the
     // handover, seeded into the resumed session's (empty) page-cache table.

@@ -2296,15 +2296,17 @@ pub struct LockStatus {
     /// writes.
     pub horizon_held: u64,
     pub horizon_writes: u64,
-    /// Grants whose floor this replica had not reached on arrival (the
-    /// first read under the lock waited), how long those waits took in
-    /// all, and the ones that timed out after the session budget: under
-    /// such a grant the holder's reads were answered degraded, so the
-    /// lock's visibility guarantee did not hold for that turn (logged at
-    /// WARN too).
+    /// Lock requests that waited for this replica to reach their grant's
+    /// position, how long those waits took in all, and the waits longer than
+    /// the session budget (the request went on waiting).
     pub grants_waited: u64,
     pub grant_wait_ms_total: u64,
     pub grants_degraded: u64,
+    /// Lock requests refused (`ENOLCK`, `EAGAIN` for a non-blocking one)
+    /// because this node could not make its copy of the file current in time:
+    /// the replica did not reach the grant's position, or the kernel did not
+    /// drop the file's pages. Logged at WARN too.
+    pub grants_not_ready: u64,
     /// Plan 43 F-b: non-blocking requests that waited for an owner that
     /// could not grant yet (a grace after a takeover or a restart, the
     /// tenure's floor, a barrier, a delegate's short authority) instead of

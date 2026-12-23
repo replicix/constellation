@@ -1520,6 +1520,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: m14::flock_cross_node,
     },
     Scenario {
+        name: "lock-two-processes",
+        desc: "two nodes; each lock holder checks through a descriptor it kept open that the whole file has the last holder's version: two owners on one node ask at the same moment right after a change on the other, with unlocked reads beside them, 100 rounds, shared and exclusive; then, with a 30 s write in flight on that node, its non-blocking lock is refused, its blocking one waits, the other node gets the lock back meanwhile and the waiter then reads that node's change (ADR-116)",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::lock_two_processes,
+    },
+    Scenario {
         name: "append-setattr-size",
         desc: "the K5 kind lane's busy-writer loss: two nodes (a holds, b its backup, 1 MiB chunks); on b, then on a, one O_APPEND descriptor appends 64 KiB blocks while a second descriptor fsyncs every second and the file is chown'd, chmod'ed, touched and hard-linked every 100 ms (kubelet's fsGroup pass on every republish); every acknowledged block is in the file, in order, on both nodes and on a fresh third node (was: a setattr/link reply carried the committed size, the kernel appended there, the file came up short with every call and close() succeeding)",
         requires: &[],

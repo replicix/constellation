@@ -158,6 +158,8 @@ mod foreign_file_restart_tests;
 #[cfg(test)]
 mod fsync_drain_tests;
 #[cfg(test)]
+mod grant_ready_tests;
+#[cfg(test)]
 mod kbuf_tests;
 #[cfg(test)]
 mod kernel_cache_tests;

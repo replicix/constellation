@@ -5597,6 +5597,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "grants_not_ready": {
+          "description": "Lock requests refused (`ENOLCK`, `EAGAIN` for a non-blocking one)\nbecause this node could not make its copy of the file current in time:\nthe replica did not reach the grant's position, or the kernel did not\ndrop the file's pages. Logged at WARN too.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "grants_table": {
           "description": "Live grants in this node's table.",
           "format": "uint64",
@@ -5604,7 +5610,7 @@
           "type": "integer"
         },
         "grants_waited": {
-          "description": "Grants whose floor this replica had not reached on arrival (the\nfirst read under the lock waited), how long those waits took in\nall, and the ones that timed out after the session budget: under\nsuch a grant the holder's reads were answered degraded, so the\nlock's visibility guarantee did not hold for that turn (logged at\nWARN too).",
+          "description": "Lock requests that waited for this replica to reach their grant's\nposition, how long those waits took in all, and the waits longer than\nthe session budget (the request went on waiting).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -6086,6 +6092,7 @@
         "grants_waited",
         "grant_wait_ms_total",
         "grants_degraded",
+        "grants_not_ready",
         "grace_waits",
         "grace_wait_ms_total",
         "grace_wait_gave_up",

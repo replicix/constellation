@@ -990,17 +990,16 @@ pub struct LockStats {
     /// Recalls that named a newer id of the same owner than the held
     /// one (adopted; see `recall_held`).
     pub recalled_superseded: u64,
-    /// The grant's read wait (`locks::granted`): grants whose floor the
-    /// replica had not reached when they arrived (the first read under
-    /// the lock waited), the milliseconds those waits took, and the ones
-    /// that gave up after the session budget — the read under the lock
-    /// was then answered degraded, and the guarantee that the next
-    /// holder reads what the previous one wrote did not hold for it
-    /// (EC2 campaign 8 B-1: the counter that says whether it ever
-    /// happened).
+    /// Lock requests that waited for the replica to reach their grant's
+    /// position, the milliseconds those waits took, and the waits that were
+    /// longer than the session budget (each budget counts; the request goes on
+    /// waiting, ADR-116).
     pub grants_waited: u64,
     pub grant_wait_ms_total: u64,
     pub grants_degraded: u64,
+    /// ADR-116: lock requests refused because this node could not make its
+    /// copy of the file current in time.
+    pub grants_not_ready: u64,
     /// Plan 43 F-b: non-blocking requests that waited for an owner that
     /// could not grant yet (a grace, the tenure's floor, a barrier), the
     /// milliseconds those waits took in all, and the ones that gave up
@@ -1512,6 +1511,13 @@ struct Inner {
     /// fence captured after the lapsed grant left `held`
     /// ([`FencedOwner::grant`]).
     last_held: BTreeMap<u64, GrantId>,
+    /// ADR-116, node side: the grant held on each inode under which this
+    /// node's copy of the file is known to be current (the replica reached the
+    /// grant's position, then the kernel dropped its pages). A grant that is
+    /// not here gives no new lock ([`LockTables::local_set_when_ready`]).
+    ready: BTreeMap<u64, GrantId>,
+    /// ADR-116: how often a view was added ([`LockTables::view_added`]).
+    views: u64,
     /// Node side (phase 2): told when a grant's last tagged mutation in
     /// flight ended, so a release that waits for it goes on at once
     /// ([`LockTables::set_release_wake`]).
@@ -1774,6 +1780,9 @@ impl Inner {
     /// (`install_held_inner`); an id that came in under a held grant (a
     /// renewal answer's new id) is not there yet.
     fn ended_here(&mut self, ino: u64, id: GrantId) {
+        if self.ready.get(&ino) == Some(&id) {
+            self.ready.remove(&ino);
+        }
         self.tombstone(id);
         let n = self.newest.entry((ino, id.node)).or_insert(id.seq);
         *n = (*n).max(id.seq);
@@ -2801,6 +2810,12 @@ pub enum LocalOutcome {
     /// late renewal of it): wait and ask again (a non-blocking request, as
     /// for a grace, from the wait pool).
     Parked,
+    /// ADR-116, only of [`LockTables::local_set_when_ready`]: the grant held
+    /// covers the lock and nothing is in the way, but this node may still have
+    /// an older copy of the file. Wait for the replica to reach `position`,
+    /// have the kernel drop the file's pages, say so
+    /// ([`LockTables::confirm_ready`]) and ask again.
+    Unready { grant: GrantId, position: Position },
 }
 
 /// What [`LockTables::take_where_outside_not_of_gen`] did.
@@ -7153,6 +7168,50 @@ impl LockTables {
     /// the way. The grant must cover the request and be honoured and
     /// not recalled; else `NeedGrant`.
     pub fn local_set(&self, ino: u64, lock: LocalLock, now: Now) -> LocalOutcome {
+        self.local_set_in(ino, lock, now, false)
+    }
+
+    /// [`Self::local_set`] for a node with a page cache (ADR-116): a grant
+    /// gives a new lock only once it is ready. It is not when it comes in,
+    /// whoever asked for it; any requester makes it ready. (A re-assert or
+    /// downgrade of a range that the owner holds goes on.)
+    pub fn local_set_when_ready(&self, ino: u64, lock: LocalLock, now: Now) -> LocalOutcome {
+        self.local_set_in(ino, lock, now, true)
+    }
+
+    /// How often a view was added: read before the kernels are told to drop a
+    /// file's pages, for [`Self::confirm_ready`].
+    pub fn views_added(&self) -> u64 {
+        self.lock().views
+    }
+
+    /// ADR-116: a view was added, whose kernel may have pages from before (a
+    /// mount that was handed over). What the other kernels dropped so far does
+    /// not count for it: no grant is ready, and no quarantine is cleared by an
+    /// invalidation that began before.
+    pub fn view_added(&self) {
+        let mut g = self.lock();
+        g.views += 1;
+        g.ready.clear();
+        g.kq_seq += 1;
+        let at = g.kq_seq;
+        g.kq.values_mut().for_each(|e| e.gen = at);
+    }
+
+    /// This node's copy of `ino` is current as of `grant`
+    /// ([`LocalOutcome::Unready`]) in the views there were at `views`
+    /// ([`Self::views_added`]). `false`, and nothing changes, if that grant is
+    /// not held any more or a view was added since.
+    pub fn confirm_ready(&self, ino: u64, grant: GrantId, views: u64) -> bool {
+        let mut g = self.lock();
+        let current = g.views == views && g.held.get(&ino).is_some_and(|h| h.id == grant);
+        if current {
+            g.ready.insert(ino, grant);
+        }
+        current
+    }
+
+    fn local_set_in(&self, ino: u64, lock: LocalLock, now: Now, when_ready: bool) -> LocalOutcome {
         let need = lock.mode();
         let mut g = self.lock();
         // A handover's export is final (`export_handover_locked`): no lock
@@ -7275,6 +7334,16 @@ impl LockTables {
                 }
             }
             return LocalOutcome::Predecessor;
+        }
+        if when_ready && !own_range {
+            if let Some(h) = g.held.get(&ino) {
+                if g.ready.get(&ino) != Some(&h.id) {
+                    return LocalOutcome::Unready {
+                        grant: h.id,
+                        position: h.position,
+                    };
+                }
+            }
         }
         if let Some(since) = g.gate_waiting.remove(&key) {
             if continuing {
@@ -9283,6 +9352,76 @@ mod supersede_tests {
         };
         assert!(matches!(t.install_held(7, other), Installed::Ok { .. }));
         assert!(t.held(7).unwrap().first_use);
+    }
+
+    /// ADR-116: a grant gives a new lock once it is ready, a newer id has to
+    /// become ready again, and a push of the same id does not.
+    #[test]
+    fn a_grant_gives_a_new_lock_only_when_it_is_ready() {
+        let t = LockTables::default();
+        let other = |write, start, end| LocalLock {
+            owner: 77,
+            write,
+            start,
+            end,
+            ..lock()
+        };
+        let set = |l| t.local_set_when_ready(7, l, Now::same(0));
+        let unready = |seq| LocalOutcome::Unready {
+            grant: GrantId { node: 1, seq },
+            position: Position::ZERO,
+        };
+        let _ = t.install_held(7, held(4));
+        assert_eq!(set(other(true, 0, 9)), unready(4));
+        assert!(!t.confirm_ready(7, GrantId { node: 1, seq: 3 }, 0));
+        assert_eq!(set(other(true, 0, 9)), unready(4), "of another grant");
+        assert!(t.confirm_ready(7, GrantId { node: 1, seq: 4 }, 0));
+        assert_eq!(set(other(true, 0, 9)), LocalOutcome::Done);
+        let _ = t.install_held(7, held(4));
+        assert_eq!(set(other(true, 20, 29)), LocalOutcome::Done, "a push");
+        let _ = t.install_held(7, held(5));
+        assert_eq!(set(other(true, 40, 49)), unready(5));
+        assert_eq!(set(other(false, 0, 9)), LocalOutcome::Done, "a downgrade");
+        assert!(t.drop_held(7, GrantId { node: 1, seq: 5 }));
+        assert!(!t.confirm_ready(7, GrantId { node: 1, seq: 5 }, 0));
+        assert!(t.lock().ready.is_empty());
+    }
+
+    /// ADR-116: a view that is added may have old pages: no grant stays ready,
+    /// and what the kernels dropped before it came makes none ready.
+    #[test]
+    fn a_grant_is_not_ready_for_a_view_that_was_added_since() {
+        let t = LockTables::default();
+        let id = GrantId { node: 1, seq: 4 };
+        let set = |owner| {
+            let lock = LocalLock {
+                owner,
+                write: false,
+                ..lock()
+            };
+            t.local_set_when_ready(7, lock, Now::same(0))
+        };
+        let _ = t.install_held(7, held(4));
+        let before = t.views_added();
+        assert!(t.confirm_ready(7, id, before));
+        assert_eq!(set(1), LocalOutcome::Done);
+        t.view_added();
+        assert!(matches!(set(2), LocalOutcome::Unready { .. }));
+        assert!(!t.confirm_ready(7, id, before));
+        assert!(matches!(set(2), LocalOutcome::Unready { .. }));
+        assert!(t.confirm_ready(7, id, t.views_added()));
+        assert_eq!(set(2), LocalOutcome::Done);
+    }
+
+    /// The same for a quarantine (ADR-92).
+    #[test]
+    fn a_quarantine_is_not_cleared_for_a_view_that_was_added_since() {
+        let t = LockTables::default();
+        t.lock().kq_set(7);
+        let before = t.kq_seq();
+        t.view_added();
+        assert!(!t.kq_clear(7, before));
+        assert!(t.kq_clear(7, t.kq_seq()));
     }
 }
 

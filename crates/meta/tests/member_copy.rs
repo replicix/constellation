@@ -569,7 +569,8 @@ fn a_floor_wait_does_not_wait_for_a_hold() {
     meta.set_read_hold_span(std::time::Duration::from_millis(300));
     let a = [ReadKey::Dentry(ROOT_INO, "a".into())];
     let t = std::time::Instant::now();
-    let w = meta.session_wait_floor(&a, &Position::ZERO);
+    let budget = std::time::Duration::from_secs(2);
+    let w = meta.session_wait_floor(&a, &Position::ZERO, budget, &|| false);
     assert!(
         !matches!(
             w,

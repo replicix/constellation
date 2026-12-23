@@ -44,11 +44,12 @@
 //! - **Never answered from a thread that waits on the notification.** The
 //!   answer comes from a FUSE worker, possibly by way of the sync task, so
 //!   neither may ever wait for this thread. Notifications are sent from
-//!   one dedicated thread, fed through a queue nothing blocks on; the one
-//!   waiter (`InodeInvalidator::invalidate_and_wait`, the lock-grant path)
-//!   is bounded and told when its notification was dropped instead. The
+//!   one dedicated thread, fed through a queue nothing blocks on. The
 //!   send happens with no lock of this module held, so a FUSE worker's
 //!   `InFlightGuard` never queues behind a notification in the kernel.
+//! - **A lock grant's go out from threads of their own** ([`lock_lane`],
+//!   ADR-116): the grant waits until its file's pages are gone, and nothing
+//!   else waits behind it.
 //! - **Not issued while a request on the same inode is known to be in
 //!   flight** (`InFlight`, maintained by the views' ops): the
 //!   notification is held back and sent as soon as the last such request
@@ -125,8 +126,7 @@
 //! 31 C4. Nothing in it is FUSE-specific except the sink, so the
 //! machinery — the queue, the dedicated `kernel-inval` thread and its
 //! `kernel-inval-watchdog`, the TTL drop, the in-flight hold-back registry
-//! the views' ops maintain, and the bounded [`InodeInvalidator::
-//! invalidate_and_wait`] of the lock path — is the engine's: it maps the
+//! the views' ops maintain, and the bounded waits of the lock path — is the engine's: it maps the
 //! replica's log records (`constellation_meta::LogRecord`) and the views'
 //! root renumbering, both engine concepts, and every frontend inherits the
 //! three rules above instead of re-deriving them. A view's frontend only
@@ -135,10 +135,11 @@
 //! the exact notification stuck in a kernel. (FUSE's is a 1:1 rename of
 //! the `NotifySink` impl on `fuser::Notifier`: `constellation-frontend-
 //! fuse`'s `FuseNotifySink`.) One such thread per node serves every
-//! mounted view, as it always did.
+//! mounted view, as it always did, beside those of the lock grants.
 
 use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::Ino;
+use constellation_meta::locks::GrantId;
 use constellation_meta::LogRecord;
 use constellation_vfs::{FrontendEvents, Invalidation, LaunderPurpose, Laundered, NameBuf};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -154,6 +155,13 @@ use std::time::{Duration, Instant};
 /// notification is reported to the frontend
 /// ([`FrontendEvents::undelivered`]), whose next open then drops them.
 pub const DEFER_MAX: Duration = Duration::from_millis(crate::view::TTL.as_millis() as u64 + 500);
+
+/// Most threads that drop files' pages for lock grants ([`lock_lane`]).
+const LOCK_THREADS: usize = 16;
+
+/// How often a lock grant that waits for its file's pages to be dropped looks
+/// at its request's cancellation and bound.
+const LOCK_WAIT_SLICE: Duration = Duration::from_millis(50);
 
 /// The watchdog's period.
 const WATCHDOG_TICK: Duration = Duration::from_secs(1);
@@ -230,20 +238,11 @@ impl Inval {
 }
 
 enum Msg {
-    Register {
-        id: u64,
-        sink: Arc<dyn FrontendEvents>,
-        view_root: Ino,
-    },
-    Unregister(u64),
     Batch(Vec<Inval>),
     /// Plan 42 §5.1.5 (Q3): a batch for every view but the one numbered
     /// here — a commit through that view changed what the others' kernels
     /// may hold, while its own kernel holds what it wrote.
     BatchExcept(u64, Vec<Inval>),
-    /// Plan 30 §M14: a batch someone waits for (`true` once sent, `false`
-    /// when dropped).
-    Waited(Vec<Inval>, mpsc::Sender<bool>),
     /// ADR-92: write back and drop every page of one inode, answering what
     /// the views' frontends reached. Never merged with another message.
     Launder(Ino, LaunderPurpose, mpsc::Sender<Laundered>),
@@ -253,8 +252,8 @@ impl Msg {
     /// The batch this message queues, if it is one.
     fn batch(&self) -> Option<&[Inval]> {
         match self {
-            Msg::Batch(b) | Msg::BatchExcept(_, b) | Msg::Waited(b, _) => Some(b),
-            Msg::Register { .. } | Msg::Unregister(_) | Msg::Launder(..) => None,
+            Msg::Batch(b) | Msg::BatchExcept(_, b) => Some(b),
+            Msg::Launder(..) => None,
         }
     }
 }
@@ -282,9 +281,56 @@ struct State {
     /// ADR-92: page writebacks (`FUSE_WRITE_CACHE` writes) in flight per
     /// inode: what a launder's walk is waiting on and being answered by.
     wb_inflight: HashMap<Ino, u32>,
+    /// The registered views.
+    views: Vec<ViewSink>,
+    /// ADR-116: lock grants waiting for their file's pages to be dropped, the
+    /// number of the last request, and the threads that serve the grants
+    /// ([`lock_lane`]): how many run, and how many of those have nothing to do.
+    lock_waits: Vec<LockWait>,
+    lock_round: u64,
+    lock_threads: usize,
+    lock_idle: usize,
+}
+
+/// ADR-116: a lock grant that waits for its file's pages to be dropped. Its
+/// notification goes out once the requests that were in flight on the file when
+/// it began have been answered: not behind the later ones, or overlapping reads
+/// of the file would hold it back for ever.
+struct LockWait {
+    round: u64,
+    ino: Ino,
+    grant: GrantId,
+    /// The tables' sequence number that the last of its requests read before it
+    /// went out ([`InodeInvalidator::drop_pages_for_lock`]).
+    since: u64,
+    /// Of the requests in flight when it began, those not answered yet.
+    older: u32,
+    /// When a thread began to write it.
+    writing: Option<Instant>,
+    /// The lock requests under the grant, by their number: one notification
+    /// answers them all, as each saw the replica at the grant's position before.
+    requests: Vec<(u64, mpsc::Sender<Laundered>)>,
 }
 
 impl State {
+    /// The next lock grant to serve: one at a time for each file.
+    fn next_lock_wait(&mut self) -> Option<&mut LockWait> {
+        let writing: Vec<Ino> = self
+            .lock_waits
+            .iter()
+            .filter(|w| w.writing.is_some())
+            .map(|w| w.ino)
+            .collect();
+        self.lock_waits
+            .iter_mut()
+            .find(|w| w.older == 0 && !writing.contains(&w.ino))
+    }
+
+    fn end_lock_wait(&mut self, round: u64) -> Option<LockWait> {
+        let i = self.lock_waits.iter().position(|w| w.round == round)?;
+        Some(self.lock_waits.swap_remove(i))
+    }
+
     fn data_pending_add(&mut self, ino: Ino, by: i64) {
         let c = self.data_pending.entry(ino).or_insert(0);
         *c = (*c as i64 + by).max(0) as u32;
@@ -319,6 +365,8 @@ pub struct Stats {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    /// Wakes the threads of [`lock_lane`].
+    lock_wake: Condvar,
     /// Signalled when [`State::idle`] becomes true.
     idle: Condvar,
     /// The notification being written to the kernel right now, and since
@@ -372,14 +420,41 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    /// How long the current notification has been blocked in the kernel,
+    /// How long the oldest notification in the kernel has been blocked there,
     /// and what it is.
     fn stalled_for(&self) -> Option<(Duration, Inval)> {
-        self.busy
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(since, what)| (since.elapsed(), what.clone()))
+        let busy = self.busy.lock().unwrap().clone();
+        let st = self.state.lock().unwrap();
+        let of_locks = st.lock_waits.iter().filter_map(|w| {
+            let what = Inval::Inode {
+                ino: w.ino,
+                data: true,
+            };
+            Some((w.writing?, what))
+        });
+        let oldest = busy.into_iter().chain(of_locks).min_by_key(|(at, _)| *at);
+        oldest.map(|(since, what)| (since.elapsed(), what))
+    }
+
+    /// Have a thread serve the lock grants that are ready: one that has nothing
+    /// to do, or one more.
+    fn serve_locks(self: &Arc<Self>, st: &mut State) {
+        if st.lock_idle > 0 {
+            self.lock_wake.notify_one();
+        } else if st.lock_threads < LOCK_THREADS {
+            let shared = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("kernel-inval-lock".into())
+                .spawn(move || lock_lane(shared));
+            match spawned {
+                Ok(_) => st.lock_threads += 1,
+                // Nobody serves them: their requests try again.
+                Err(_) if st.lock_threads == 0 => {
+                    st.lock_waits.iter_mut().for_each(|w| w.requests.clear())
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     fn inflight_of(&self, ino: Ino) -> u32 {
@@ -437,8 +512,14 @@ impl KernelInvalidator {
                 idle: true,
                 data_pending: HashMap::new(),
                 wb_inflight: HashMap::new(),
+                views: Vec::new(),
+                lock_waits: Vec::new(),
+                lock_round: 0,
+                lock_threads: 0,
+                lock_idle: 0,
             }),
             wake: Condvar::new(),
+            lock_wake: Condvar::new(),
             idle: Condvar::new(),
             busy: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -469,7 +550,7 @@ impl KernelInvalidator {
     /// A view mounted with `view_root` as its root directory, whose
     /// frontend's cache `sink` drops.
     pub fn register(&self, id: u64, sink: Arc<dyn FrontendEvents>, view_root: Ino) {
-        self.shared.push(Msg::Register {
+        self.shared.state.lock().unwrap().views.push(ViewSink {
             id,
             sink,
             view_root,
@@ -477,7 +558,8 @@ impl KernelInvalidator {
     }
 
     pub fn unregister(&self, id: u64) {
-        self.shared.push(Msg::Unregister(id));
+        let mut st = self.shared.state.lock().unwrap();
+        st.views.retain(|v| v.id != id);
     }
 
     /// Plan 30 §M14: a handle for the lock path, which drops one file's
@@ -557,8 +639,12 @@ impl KernelInvalidator {
 
 impl Drop for KernelInvalidator {
     fn drop(&mut self) {
+        // Under the state lock, so a thread between its check and its wait
+        // cannot miss the wake-up.
+        let _st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.wake.notify_all();
+        self.shared.lock_wake.notify_all();
     }
 }
 
@@ -670,26 +756,66 @@ impl InodeInvalidator {
         }
     }
 
-    /// [`Self::launder_and_wait`] bounded by `bound` in all (the lock
-    /// grant's, which never waits longer than its invalidation did).
-    pub fn launder_and_wait_for(
+    /// ADR-116: have every view's kernel drop its pages of `ino` for the lock
+    /// `grant`, whose position this replica has reached, waiting for the answer
+    /// as long as `go_on` says. Only [`Laundered::Delivered`] means that they are
+    /// gone.
+    ///
+    /// `since`: `LockTables::kq_seq`, read before. A notification that is out
+    /// already answers this request too, unless something changed between the two
+    /// that it may have missed: a quarantine set, a view added.
+    pub fn drop_pages_for_lock(
         &self,
         ino: Ino,
-        purpose: LaunderPurpose,
-        bound: Duration,
+        grant: GrantId,
+        since: u64,
+        go_on: &dyn Fn() -> bool,
     ) -> Laundered {
-        let (done, wait) = mpsc::channel();
-        self.shared.push(Msg::Launder(ino, purpose, done));
-        wait.recv_timeout(bound).unwrap_or(Laundered::NotDelivered)
-    }
-
-    /// `true` once sent; `false` on timeout, or when it was dropped for a
-    /// request in flight on the file that outlasted the TTL.
-    pub fn invalidate_and_wait(&self, ino: Ino, timeout: Duration) -> bool {
-        let (done, wait) = mpsc::channel();
-        self.shared
-            .push(Msg::Waited(vec![Inval::Inode { ino, data: true }], done));
-        matches!(wait.recv_timeout(timeout), Ok(true))
+        let (done, answer) = mpsc::channel();
+        let mut st = self.shared.state.lock().unwrap();
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Laundered::NotDelivered;
+        }
+        st.lock_round += 1;
+        let me = st.lock_round;
+        let shared = |w: &&mut LockWait| {
+            (w.ino, w.grant) == (ino, grant) && (w.writing.is_none() || w.since == since)
+        };
+        if let Some(under_way) = st.lock_waits.iter_mut().find(shared) {
+            under_way.since = since;
+            under_way.requests.push((me, done));
+        } else {
+            let older = st.inflight.get(&ino).copied().unwrap_or(0);
+            st.lock_waits.push(LockWait {
+                round: me,
+                ino,
+                grant,
+                since,
+                older,
+                writing: None,
+                requests: vec![(me, done)],
+            });
+        }
+        self.shared.serve_locks(&mut st);
+        drop(st);
+        let answer = loop {
+            match answer.recv_timeout(LOCK_WAIT_SLICE) {
+                Ok(answer) => break answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Laundered::NotDelivered,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.shared.closed.load(Ordering::SeqCst) || !go_on() {
+                        break Laundered::NotDelivered;
+                    }
+                }
+            }
+        };
+        let mut st = self.shared.state.lock().unwrap();
+        for w in &mut st.lock_waits {
+            w.requests.retain(|(request, _)| *request != me);
+        }
+        st.lock_waits
+            .retain(|w| w.writing.is_some() || !w.requests.is_empty());
+        answer
     }
 }
 
@@ -772,8 +898,10 @@ impl InFlight {
         let mut held = [0 as Ino; 2];
         let n = inos.len().min(2);
         held[..n].copy_from_slice(&inos[..n]);
+        let mut lock_round = 0;
         if let Some(shared) = &self.0 {
             let mut st = shared.state.lock().unwrap();
+            lock_round = st.lock_round;
             for ino in &held[..n] {
                 *st.inflight.entry(*ino).or_insert(0) += 1;
             }
@@ -782,6 +910,7 @@ impl InFlight {
             shared: self.0.clone(),
             inos: held,
             n,
+            lock_round,
             answers_writeback: false,
         }
     }
@@ -874,6 +1003,8 @@ pub struct InFlightGuard {
     shared: Option<Arc<Shared>>,
     inos: [Ino; 2],
     n: usize,
+    /// [`State::lock_round`] when it began.
+    lock_round: u64,
     /// A page writeback: counted as a launder's progress when it ends.
     answers_writeback: bool,
 }
@@ -895,7 +1026,7 @@ impl Drop for InFlightGuard {
                 }
             }
         }
-        let mut idle = false;
+        let (mut idle, mut lock_ready) = (false, false);
         for ino in &self.inos[..self.n] {
             if let Some(c) = st.inflight.get_mut(ino) {
                 *c -= 1;
@@ -904,6 +1035,15 @@ impl Drop for InFlightGuard {
                     idle = true;
                 }
             }
+            for w in &mut st.lock_waits {
+                if w.ino == *ino && w.round > self.lock_round {
+                    w.older -= 1;
+                    lock_ready |= w.older == 0;
+                }
+            }
+        }
+        if lock_ready {
+            shared.serve_locks(&mut st);
         }
         if idle && st.gated {
             drop(st);
@@ -1027,6 +1167,7 @@ fn in_view(ino: Ino, view_root: Ino) -> Option<Ino> {
 }
 
 /// One registered view: its frontend's sink, and its root.
+#[derive(Clone)]
 struct ViewSink {
     id: u64,
     sink: Arc<dyn FrontendEvents>,
@@ -1034,11 +1175,9 @@ struct ViewSink {
 }
 
 /// A notification not sent yet: since when (the latest apply that asked
-/// for it — what the kernel cached before then is what it is for), and
-/// who waits for it.
+/// for it — what the kernel cached before then is what it is for).
 struct Pending {
     since: Instant,
-    waiters: Vec<mpsc::Sender<bool>>,
     /// The one view it is not for (`Msg::BatchExcept`); `None`: every
     /// view. Merging widens it: one queued for every view, or for every
     /// view but another, is sent to every view.
@@ -1053,7 +1192,6 @@ fn merge(
     pending: &mut BTreeMap<Inval, Pending>,
     batch: Vec<Inval>,
     now: Instant,
-    waiter: Option<mpsc::Sender<bool>>,
     except: Option<u64>,
 ) {
     for inval in batch {
@@ -1068,16 +1206,9 @@ fn merge(
                 if p.except != except {
                     p.except = None;
                 }
-                if let Some(w) = &waiter {
-                    p.waiters.push(w.clone());
-                }
             }
             std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(Pending {
-                    since: now,
-                    waiters: waiter.iter().cloned().collect(),
-                    except,
-                });
+                v.insert(Pending { since: now, except });
             }
         }
     }
@@ -1130,7 +1261,7 @@ impl Drop for ThreadExit {
 
 fn run(shared: Arc<Shared>) {
     let _exit = ThreadExit(shared.clone());
-    let mut views: Vec<ViewSink> = Vec::new();
+    let mut views: Vec<ViewSink>;
     let mut pending: BTreeMap<Inval, Pending> = BTreeMap::new();
     let mut to_send: Vec<Inval> = Vec::new();
     let mut to_drop: Vec<Inval> = Vec::new();
@@ -1153,22 +1284,9 @@ fn run(shared: Arc<Shared>) {
                 let queued = std::mem::take(&mut st.queue);
                 for msg in queued {
                     match msg {
-                        Msg::Register {
-                            id,
-                            sink,
-                            view_root,
-                        } => views.push(ViewSink {
-                            id,
-                            sink,
-                            view_root,
-                        }),
-                        Msg::Unregister(id) => views.retain(|v| v.id != id),
-                        Msg::Batch(batch) => merge(&mut st, &mut pending, batch, now, None, None),
+                        Msg::Batch(batch) => merge(&mut st, &mut pending, batch, now, None),
                         Msg::BatchExcept(view, batch) => {
-                            merge(&mut st, &mut pending, batch, now, None, Some(view))
-                        }
-                        Msg::Waited(batch, done) => {
-                            merge(&mut st, &mut pending, batch, now, Some(done), None)
+                            merge(&mut st, &mut pending, batch, now, Some(view))
                         }
                         Msg::Launder(ino, purpose, done) => launders.push(PendingLaunder {
                             ino,
@@ -1214,6 +1332,7 @@ fn run(shared: Arc<Shared>) {
                     || !to_launder.is_empty()
                     || !launders_dropped.is_empty()
                 {
+                    views = st.views.clone();
                     break;
                 }
                 if pending.is_empty() && launders.is_empty() && !st.idle {
@@ -1250,9 +1369,6 @@ fn run(shared: Arc<Shared>) {
                 shared.state.lock().unwrap().data_pending_add(ino, -1);
             }
             shared.stats.sent.fetch_add(1, Ordering::Relaxed);
-            for w in p.waiters {
-                let _ = w.send(true);
-            }
         }
         for l in to_launder.drain(..) {
             // Checked again right before the write, as above: one gone busy
@@ -1314,14 +1430,66 @@ fn run(shared: Arc<Shared>) {
             if let Some(ino) = data_ino(&inval) {
                 shared.state.lock().unwrap().data_pending_add(ino, -1);
             }
-            for w in p.waiters {
-                let _ = w.send(false);
-            }
         }
         if !pending.is_empty() || !launders.is_empty() {
             shared.stats.deferred.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// ADR-116: a thread that has the kernel drop the pages of files for lock
+/// grants. Not the thread of the other notifications: a grant's may sit in the
+/// kernel behind a slow read, and a release's launder (ADR-92) that waited
+/// behind it would give up. Several, so that one slow file does not keep the
+/// locks of the others back.
+fn lock_lane(shared: Arc<Shared>) {
+    /// The bookkeeping, however the thread ends (a sink that panics).
+    struct Exit {
+        shared: Arc<Shared>,
+        round: Option<u64>,
+    }
+    impl Drop for Exit {
+        fn drop(&mut self) {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.lock_threads -= 1;
+            if let Some(round) = self.round {
+                drop(st.end_lock_wait(round));
+            }
+        }
+    }
+    let mut exit = Exit {
+        shared: shared.clone(),
+        round: None,
+    };
+    let mut st = shared.state.lock().unwrap();
+    while !shared.closed.load(Ordering::SeqCst) {
+        let Some(wait) = st.next_lock_wait() else {
+            if st.lock_idle > 0 {
+                // One that waits is enough.
+                break;
+            }
+            st.lock_idle += 1;
+            st = shared.lock_wake.wait(st).unwrap();
+            st.lock_idle -= 1;
+            continue;
+        };
+        wait.writing = Some(Instant::now());
+        let (round, ino) = (wait.round, wait.ino);
+        exit.round = Some(round);
+        if st.next_lock_wait().is_some() {
+            shared.serve_locks(&mut st);
+        }
+        let views = st.views.clone();
+        drop(st);
+        let answer = launder_views(&views, ino, LaunderPurpose::Clear);
+        shared.stats.sent.fetch_add(1, Ordering::Relaxed);
+        st = shared.state.lock().unwrap();
+        exit.round = None;
+        for (_, done) in st.end_lock_wait(round).into_iter().flat_map(|w| w.requests) {
+            let _ = done.send(answer);
+        }
+    }
+    drop(st);
 }
 
 fn now_since(t: Instant) -> Duration {
@@ -1665,8 +1833,10 @@ mod tests {
     fn every_dropped_notification_is_counted_and_the_warning_is_rate_limited() {
         let (k, _rec) = started(Duration::from_millis(100));
         let _guard = k.inflight().enter(&[7, 8]);
-        assert!(!k.inodes().invalidate_and_wait(7, Duration::from_secs(5)));
-        assert!(!k.inodes().invalidate_and_wait(8, Duration::from_secs(5)));
+        for ino in [7, 8] {
+            k.inodes().invalidate(ino);
+            assert!(k.wait_idle(Duration::from_secs(5)));
+        }
         assert_eq!(k.stats().dropped.load(Ordering::Relaxed), 2);
 
         let t0 = Instant::now();
@@ -1687,11 +1857,12 @@ mod tests {
     }
 
     #[test]
-    fn a_notification_held_back_past_the_bound_is_dropped_and_its_waiter_told() {
+    fn a_notification_held_back_past_the_bound_is_dropped_and_the_frontend_told() {
         let (k, rec) = started(Duration::from_millis(200));
         let _guard = k.inflight().enter(&[7]);
         let t = Instant::now();
-        assert!(!k.inodes().invalidate_and_wait(7, Duration::from_secs(5)));
+        k.inodes().invalidate(7);
+        assert!(k.wait_idle(Duration::from_secs(5)));
         assert!(t.elapsed() >= Duration::from_millis(200));
         assert!(t.elapsed() < Duration::from_secs(4));
         // Not delivered; reported as such (plan 42: pages have no TTL).
@@ -1701,13 +1872,6 @@ mod tests {
         );
         assert_eq!(k.stats().dropped.load(Ordering::Relaxed), 1);
         assert_eq!(k.stats().sent.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn a_waited_notification_answers_true_once_sent() {
-        let (k, rec) = started(DEFER_MAX);
-        assert!(k.inodes().invalidate_and_wait(9, Duration::from_secs(5)));
-        assert_eq!(rec.got(), vec!["inode 9 data=true"]);
     }
 
     #[test]
@@ -2100,6 +2264,144 @@ mod tests {
             Laundered::Delivered,
             "nothing in flight: written"
         );
+    }
+
+    fn grant(seq: u64) -> GrantId {
+        GrantId { node: 1, seq }
+    }
+
+    /// ADR-116: the requests under one grant share one launder, those under the
+    /// next one another, after it. A file whose pages the kernel does not let go
+    /// keeps no thread but one from the other files, however many ask for it,
+    /// and the watchdog sees it.
+    #[test]
+    fn the_locks_of_a_grant_share_one_launder_and_leave_the_other_files_theirs() {
+        /// Files below 100 are stuck.
+        struct Stuck {
+            calls: StdMutex<Vec<Ino>>,
+            block: StdMutex<bool>,
+            changed: Condvar,
+        }
+        impl FrontendEvents for Stuck {
+            fn invalidate(&self, _batch: &[Invalidation]) {}
+            fn launder(&self, ino: Ino, _purpose: LaunderPurpose) -> Laundered {
+                self.calls.lock().unwrap().push(ino);
+                let mut block = self.block.lock().unwrap();
+                while ino < 100 && *block {
+                    block = self.changed.wait(block).unwrap();
+                }
+                Laundered::Delivered
+            }
+        }
+        let k = KernelInvalidator::start_with(Duration::from_millis(50));
+        let sink = Arc::new(Stuck {
+            calls: Default::default(),
+            block: StdMutex::new(true),
+            changed: Condvar::new(),
+        });
+        k.register(1, sink.clone(), ROOT_INO);
+        let ask = |seq, since| {
+            let inodes = k.inodes();
+            std::thread::spawn(move || inodes.drop_pages_for_lock(7, grant(seq), since, &|| true))
+        };
+        let mut requests = vec![ask(1, 0)];
+        while k.stalled_for().is_none() {
+            std::thread::yield_now();
+        }
+        // Under its grant, under its grant after a quarantine was set, and under
+        // the next grant.
+        for _ in 0..13 {
+            requests.extend([ask(1, 0), ask(1, 5), ask(2, 5)]);
+        }
+        let asked = || -> usize {
+            let st = k.shared.state.lock().unwrap();
+            st.lock_waits.iter().map(|w| w.requests.len()).sum()
+        };
+        while asked() < requests.len() {
+            std::thread::yield_now();
+        }
+        for ino in 100..140 {
+            let answer = k.inodes().drop_pages_for_lock(ino, grant(1), 0, &|| true);
+            assert_eq!(answer, Laundered::Delivered);
+        }
+        let of_the_file = || {
+            let calls = sink.calls.lock().unwrap();
+            calls.iter().filter(|ino| **ino == 7).count()
+        };
+        assert_eq!(of_the_file(), 1, "one at a time");
+        let (_, what) = k.stalled_for().expect("in the kernel");
+        assert_eq!(what.gate(), Some(7));
+        *sink.block.lock().unwrap() = false;
+        sink.changed.notify_all();
+        for request in requests {
+            assert_eq!(request.join().unwrap(), Laundered::Delivered);
+        }
+        assert_eq!(of_the_file(), 3, "one for each of these");
+    }
+
+    /// ADR-116: a frontend that panics does not keep the file's next lock.
+    #[test]
+    fn a_locks_launder_that_panicked_is_over() {
+        struct Panics(AtomicBool);
+        impl FrontendEvents for Panics {
+            fn invalidate(&self, _batch: &[Invalidation]) {}
+            fn launder(&self, _ino: Ino, _purpose: LaunderPurpose) -> Laundered {
+                assert!(self.0.swap(true, Ordering::SeqCst), "(the test's)");
+                Laundered::Delivered
+            }
+        }
+        let k = KernelInvalidator::start_with(Duration::from_millis(50));
+        k.register(1, Arc::new(Panics(AtomicBool::new(false))), ROOT_INO);
+        let end = Instant::now() + Duration::from_secs(10);
+        let ask = || {
+            let go_on = || Instant::now() < end;
+            k.inodes().drop_pages_for_lock(7, grant(1), 0, &go_on)
+        };
+        assert_eq!(ask(), Laundered::NotDelivered);
+        assert_eq!(ask(), Laundered::Delivered);
+        assert!(Instant::now() < end);
+    }
+
+    /// ADR-116: a lock's launder waits, past the bound of the others, for the
+    /// requests that began before it, and not for a later one.
+    #[test]
+    fn a_locks_launder_waits_for_the_older_requests_only() {
+        let k = KernelInvalidator::start_with(Duration::from_millis(50));
+        let sink = Launderer::new(Laundered::Delivered, false);
+        k.register(1, sink.clone(), ROOT_INO);
+        let inflight = k.inflight();
+        let older = [inflight.enter(&[7]), inflight.enter(&[7, 8])];
+        let (tx, rx) = mpsc::channel();
+        let inodes = k.inodes();
+        std::thread::spawn(move || tx.send(inodes.drop_pages_for_lock(7, grant(1), 0, &|| true)));
+        while k.shared.state.lock().unwrap().lock_waits.is_empty() {
+            std::thread::yield_now();
+        }
+        // (One later request ends before the older ones, one never does.)
+        let _later = inflight.enter(&[7]);
+        drop([inflight.enter(&[7]), inflight.enter(&[7])]);
+        for guard in older {
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+            assert_eq!(sink.calls.load(Ordering::SeqCst), 0);
+            drop(guard);
+        }
+        let answer = rx.recv_timeout(Duration::from_secs(10));
+        assert_eq!(answer, Ok(Laundered::Delivered));
+        assert!(k.shared.state.lock().unwrap().lock_waits.is_empty());
+    }
+
+    /// ADR-116: nobody waits for it any more: it is not written.
+    #[test]
+    fn a_locks_launder_whose_request_gave_up_is_not_written() {
+        let k = KernelInvalidator::start_with(Duration::from_millis(50));
+        let sink = Launderer::new(Laundered::Delivered, false);
+        k.register(1, sink.clone(), ROOT_INO);
+        let read = k.inflight().enter(&[7]);
+        let answer = k.inodes().drop_pages_for_lock(7, grant(1), 0, &|| false);
+        assert_eq!(answer, Laundered::NotDelivered);
+        drop(read);
+        assert!(k.wait_idle(Duration::from_secs(10)));
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 0);
     }
 
     /// The wait gives up after `INVAL_WAIT` with no page writeback answered

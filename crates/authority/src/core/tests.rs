@@ -36941,6 +36941,30 @@ mod locks {
             .any(|a| matches!(a, Action::LockFlush { ino: 42, .. })));
     }
 
+    /// ADR-116: a request that is refused although its grant came (this node's
+    /// copy of the file did not become current) gives the grant up. The next
+    /// node that asks gets it: the recall releases it at once.
+    #[test]
+    fn a_refused_requests_grant_goes_to_the_next_node_that_asks() {
+        let mut r = requester();
+        let req = lock_control(&mut r, 50, 42, true);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(1),
+            },
+        });
+        assert!(matches!(lock_answer(&out, 50), LockAnswer::Granted { .. }));
+        assert!(!r.meta.locks().abandon_first_use(42, r.clk()), "no recall");
+        let out = recall_of(&mut r, 1);
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::LockFlush { ino: 42, .. })),
+            "{out:?}"
+        );
+    }
+
     /// A request whose first copy timed out and was re-sent (the old
     /// request id is only a "done" one now); returns its id.
     fn timed_out_request(r: &mut Harness, op: u64, ino: Ino) -> OpId {

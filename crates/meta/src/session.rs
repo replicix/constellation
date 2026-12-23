@@ -2634,11 +2634,29 @@ impl crate::store::Meta {
     }
 
     /// The floor wait alone, without the hold phase: a lock grant's
-    /// (`View::granted`). Every read under the grant checks the holds of
-    /// the keys it reads; a grant that waited out a hold would starve the
-    /// other lockers of the cluster lock it holds for nothing.
-    pub fn session_wait_floor(&self, keys: &[ReadKey], floor: &Position) -> SessionWait {
-        self.session_wait_inner(keys, floor, None, None)
+    /// (`ClusterLocks::make_ready`), for `budget`, whatever the session's (a
+    /// budget of 0 turns the reads' waits off, not this one). Every read under
+    /// the grant checks the holds of the keys it reads; a grant that waited
+    /// out a hold would starve the other lockers of the cluster lock it holds
+    /// for nothing.
+    pub fn session_wait_floor(
+        &self,
+        keys: &[ReadKey],
+        floor: &Position,
+        budget: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> SessionWait {
+        let phase = crate::session::HoldPhase {
+            holds: &|| false,
+            span: Duration::ZERO,
+            on_refused: &|_| {},
+            reconcile: &|| false,
+            cancelled,
+        };
+        // A delegation that ended while the replica was away from it, or since
+        // the last look: its rows do not come any more.
+        self.void_ended_among(self.session.unreached_deps(floor));
+        self.session_wait_in(keys, floor, Some(&phase), Some(budget))
     }
 
     fn session_wait_inner(
@@ -2648,7 +2666,6 @@ impl crate::store::Meta {
         cancelled: Option<&dyn Fn() -> bool>,
         budget: Option<Duration>,
     ) -> SessionWait {
-        self.void_ended_generations();
         let holds = || self.member_copy_touches(keys);
         let refused = |waited| self.note_read_hold_refused(waited);
         let reconcile = || self.reconcile_read_holds();
@@ -2659,6 +2676,17 @@ impl crate::store::Meta {
             reconcile: &reconcile,
             cancelled,
         });
+        self.session_wait_in(keys, floor, phase.as_ref(), budget)
+    }
+
+    fn session_wait_in(
+        &self,
+        keys: &[ReadKey],
+        floor: &Position,
+        phase: Option<&crate::session::HoldPhase<'_>>,
+        budget: Option<Duration>,
+    ) -> SessionWait {
+        self.void_ended_generations();
         let waited = self.session.wait_with_holds(
             keys,
             floor,
@@ -2671,7 +2699,7 @@ impl crate::store::Meta {
                 )
             },
             || self.held_any.load(Ordering::Relaxed),
-            phase.as_ref(),
+            phase,
             budget,
         );
         // Holds of rows that came back, seen by the check above.

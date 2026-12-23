@@ -1099,6 +1099,7 @@ async fn upgrade_lock(
                     Awaited::Late => {}
                 }
             }
+            LocalOutcome::Unready { .. } => unreachable!("only of `local_set_when_ready`"),
             LocalOutcome::Parked | LocalOutcome::Conflict(_) | LocalOutcome::Predecessor => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1201,6 +1202,7 @@ pub async fn client_lock(
         let now = h.clock.now();
         match h.meta.locks().local_set(ino, lock, now) {
             LocalOutcome::Done => break,
+            LocalOutcome::Unready { .. } => unreachable!("only of `local_set_when_ready`"),
             // Plan 43 C7-F F-c: the grant held is lapsing and its owner has
             // not said yet: the request waits for the verdict (the engine's
             // `LocalOutcome::Parked`), it does not ask for a fresh grant.
