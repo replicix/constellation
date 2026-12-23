@@ -166,6 +166,26 @@ impl JournalManager {
         }
     }
 
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 14): deletes every
+    /// sealed journal in `folder`. The caller flushed every keyspace, and nobody
+    /// writes. ([`Self::maintenance`] may keep one even so: a compaction that drops
+    /// the newest deletes puts a keyspace below its watermark.) Each deletion is
+    /// durable before the next: a journal left without its successor would bring
+    /// back what that one deletes.
+    pub(crate) fn delete_all_sealed(&mut self, folder: &std::path::Path) -> crate::Result<()> {
+        loop {
+            // Also with nothing left: a flush worker may have deleted the last one.
+            crate::file::fsync_directory(folder)?;
+            super::rotation::after_sync(folder);
+            let Some(item) = self.items.first() else {
+                return Ok(());
+            };
+            std::fs::remove_file(&item.path)?;
+            self.disk_space_in_bytes = self.disk_space_in_bytes.saturating_sub(item.size_in_bytes);
+            self.items.remove(0);
+        }
+    }
+
     /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 7): switches
     /// the writer to `next` without syncing; the caller syncs the returned
     /// sealed journal after releasing the journal lock.

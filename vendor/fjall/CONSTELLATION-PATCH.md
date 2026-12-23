@@ -10,7 +10,7 @@ and both texts stay here unchanged.
 
 ## What is changed
 
-There are eleven changes, numbered 1-9, 11 and 12 (10 was plan 41's journal write outside the writer lock, dropped: plan 41 §4 D8), each marked `CONSTELLATION PATCH`:
+There are thirteen changes, numbered 1-9 and 11-14 (10 was plan 41's journal write outside the writer lock, dropped: plan 41 §4 D8), each marked `CONSTELLATION PATCH`:
 
 1. **`src/db.rs`, `impl Drop for DatabaseInner`**: this is the fix. The
    worker shutdown loop never blocks now.
@@ -59,6 +59,11 @@ There are eleven changes, numbered 1-9, 11 and 12 (10 was plan 41's journal writ
     version GC frees the stale versions after it released
     `keyspaces.read()`. See
     [Change 12](#change-12-version-gc-frees-outside-the-keyspaces-lock).
+13. **`src/poison.rs`** and the callers of `poison()`: the database keeps the error
+    that poisoned it. See [Change 13](#change-13-why-the-database-is-poisoned).
+14. **`src/db.rs`, `src/journal/manager.rs`**: `begin_new_journal()`, which leaves
+    no journal of an earlier process. See
+    [Change 14](#change-14-a-new-journal-at-the-open).
 
 The directory is also listed in the workspace `exclude` list. That way it is
 built as a plain dependency, and `cargo clippy --workspace`, `cargo fmt --all`
@@ -397,8 +402,9 @@ new one, `L` the marker's seqno:
   journals whose data every keyspace has flushed to tables.
 - A rotation from a writer that wrote no batch (a recovered journal with
   no writes since) writes no marker: recovery syncs every journal on open
-  (`Database::recover`) and a new journal is synced on creation, so that
-  journal has no tail to lose.
+  (`Database::recover`) and a new journal is synced on creation. That does
+  not prove the journal whole if a sync of it had failed before: see
+  [Change 14](#change-14-a-new-journal-at-the-open).
 
 Not changed: fjall never syncs the journal before a flush, so a flushed
 table can hold a write whose predecessors (in another keyspace) are in an
@@ -600,6 +606,34 @@ a test-only hook (`stale_gc_hook`) sleeps 300 ms while a rotation handles a
 keyspace's stale versions; a forced journal rotation
 (`rotate_journal_and_evict`) waits for `keyspaces.write()` meanwhile, and a
 commit into another keyspace must take under 100 ms (before: 249 ms).
+
+## Change 13: why the database is poisoned
+
+`PoisonSignal` keeps the error that poisoned the database, as a `WriteFailure`: its
+text, and the operating system's error kind if it has one. A later call gets
+`Error::Poisoned`, which does not say whether the disk was full or broken. Every
+caller of `poison()` passes its error.
+
+## Change 14: a new journal at the open
+
+Recovery appends to the last journal of the previous process. If a sync of that
+file had failed, the kernel may count its pages for written although they never
+reached the disk. The next process reads them, and its syncs of the file
+succeed. After a power loss the journal has a hole, the replay ends there, and
+what was synced behind it, in this journal or a later one, is lost.
+
+`Database::begin_new_journal`, which the metadata store calls at every open
+before it writes anything, flushes every keyspace, rotates the journal and
+deletes every sealed one (`JournalManager::delete_all_sealed`). It does not use
+`maintenance`: that keeps a journal when a compaction dropped a keyspace's newest
+deletes, since the keyspace's highest seqno is below the watermark then. The
+folder is synced after each deletion, oldest journal first. The wait for the
+flushes has no limit, and ends when one fails (the database is poisoned).
+
+The tests: `journal::rotation_test::a_new_journal_leaves_no_old_one`, and in
+`crates/meta/src/store/close_tests.rs`
+`what_is_synced_after_a_failed_sync_and_a_restart_survives_a_power_loss` and
+`a_start_that_cannot_move_the_journal_refuses_and_keeps_it`.
 
 ## Tests
 

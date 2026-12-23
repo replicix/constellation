@@ -7,14 +7,15 @@
 )]
 
 use super::rotation::{test_hooks, RotationPoint};
-use crate::{Database, KeyspaceCreateOptions};
+use crate::{Database, KeyspaceCreateOptions, PersistMode};
+use lsm_tree::AbstractTree;
 use std::{
     collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -716,5 +717,106 @@ fn an_eviction_on_demand_keeps_what_a_keyspace_has_not_flushed() -> crate::Resul
     db.rotate_journal_and_evict()?;
     assert_eq!(db.journal_count(), 1, "every keyspace flushed past it");
     assert_eq!(journal_files(&folder)?, 1);
+    Ok(())
+}
+
+/// The journals in `folder` and what they hold.
+fn journals(folder: &Path) -> std::io::Result<HashMap<PathBuf, Vec<u8>>> {
+    std::fs::read_dir(folder)?
+        .map(|entry| entry.map(|e| e.path()))
+        .filter(|p| {
+            !p.as_ref()
+                .is_ok_and(|p| p.extension().is_none_or(|e| e != "jnl"))
+        })
+        .map(|path| path.and_then(|p| Ok((p.clone(), std::fs::read(p)?))))
+        .collect()
+}
+
+/// CONSTELLATION PATCH (change 14): `begin_new_journal` leaves no old journal,
+/// also where maintenance keeps one (a compaction dropped the deletes that were a
+/// keyspace's newest rows), and none comes back in a power loss after it returned.
+#[test]
+fn a_new_journal_leaves_no_old_one() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("db");
+    let db = Database::builder(&folder).worker_threads(2).open()?;
+    let queue = db.keyspace("queue", KeyspaceCreateOptions::default)?;
+    let other = db.keyspace("other", KeyspaceCreateOptions::default)?;
+    for i in 0..100 {
+        other.insert(key(i), b"o")?;
+        queue.insert(key(i), b"q")?;
+    }
+    for i in 0..100 {
+        queue.remove(key(i))?;
+    }
+    // `other` keeps this journal while `queue` is flushed and compacted away.
+    db.rotate_journal_and_evict()?;
+    other.insert("later", b"o")?;
+    queue.rotate_memtable_and_wait()?;
+    queue.major_compact()?;
+    assert_eq!(queue.tree.get_highest_persisted_seqno(), None, "setup");
+    other.rotate_memtable_and_wait()?;
+    db.rotate_journal_and_evict()?;
+    assert!(db.journal_count() > 1, "setup: maintenance keeps a journal");
+
+    // What a power loss brings back: the journals there at the last sync of the
+    // folder.
+    let durable = Arc::new(Mutex::new(HashMap::new()));
+    let (seen, watched) = (durable.clone(), folder.clone());
+    test_hooks::set_sync_hook(&folder, move |path| {
+        if path == watched {
+            *seen.lock().expect("lock is poisoned") = journals(path).expect("read the journals");
+        }
+    });
+    db.begin_new_journal().expect("a new journal");
+    assert_eq!((db.journal_count(), journal_files(&folder)?), (1, 1));
+    other.insert("synced", b"o")?;
+    db.persist(PersistMode::SyncAll)?;
+    drop((queue, other, db));
+    test_hooks::clear(&folder);
+    for (path, mut bytes) in durable.lock().expect("lock is poisoned").drain() {
+        if !path.exists() {
+            // Never on the disk: a page of it, whose sync had failed.
+            let used = bytes.iter().rposition(|b| *b != 0).unwrap_or(0);
+            bytes[used / 2..used].fill(0);
+            std::fs::write(path, bytes)?;
+        }
+    }
+    let db = Database::builder(&folder).worker_threads(2).open()?;
+    let queue = db.keyspace("queue", KeyspaceCreateOptions::default)?;
+    let other = db.keyspace("other", KeyspaceCreateOptions::default)?;
+    assert!(other.get("synced")?.is_some(), "a synced write is lost");
+    assert_eq!((queue.iter().count(), other.iter().count()), (0, 102));
+    Ok(())
+}
+
+/// CONSTELLATION PATCH (change 14): a flush worker deletes a journal without a
+/// sync of the folder. When it was faster, `begin_new_journal` finds none left and
+/// still owes that sync.
+#[test]
+fn a_journal_that_a_worker_deleted_stays_deleted() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("db");
+    let db = Database::builder(&folder).worker_threads(1).open()?;
+    let data = db.keyspace("data", KeyspaceCreateOptions::default)?;
+    data.insert("a", b"a")?;
+    data.rotate_memtable_and_wait()?;
+    db.rotate_journal_and_evict()?;
+    assert_eq!(db.journal_count(), 1, "setup: maintenance deleted it");
+
+    let synced = Arc::new(AtomicBool::new(false));
+    let (seen, watched) = (synced.clone(), folder.clone());
+    test_hooks::set_sync_hook(&folder, move |path| {
+        if path == watched {
+            seen.store(true, Ordering::SeqCst);
+        }
+    });
+    db.supervisor
+        .journal_manager
+        .write()
+        .expect("lock is poisoned")
+        .delete_all_sealed(&folder)?;
+    test_hooks::clear(&folder);
+    assert!(synced.load(Ordering::SeqCst), "the deletion is not durable");
     Ok(())
 }

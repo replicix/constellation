@@ -337,6 +337,60 @@ impl Database {
             .maintenance()
     }
 
+    /// Moves what the journals hold into tables, starts a new journal and deletes
+    /// every other one: for an open, before anything is written to the database.
+    ///
+    /// Recovery appends to the last journal. But if a sync of a journal had
+    /// failed, the kernel may count pages for written that never reached the
+    /// disk: they are read, and later syncs of the file succeed. A power loss
+    /// then leaves a hole, the replay ends there, and what was synced behind it
+    /// (in that journal, or in the next ones) is lost.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 14).
+    ///
+    /// # Errors
+    ///
+    /// Returns error, if a table or a journal could not be written, or a journal
+    /// not deleted. No row is lost then, and the next open does it all again.
+    #[doc(hidden)]
+    pub fn begin_new_journal(&self) -> Result<(), crate::WriteFailure> {
+        #[expect(clippy::expect_used)]
+        let keyspaces: Vec<_> = {
+            let keyspaces = self.supervisor.keyspaces.read().expect("lock is poisoned");
+            keyspaces.values().cloned().collect()
+        };
+        for keyspace in &keyspaces {
+            keyspace.rotate_memtable().map_err(|e| self.failure(&e))?;
+        }
+        let started = std::time::Instant::now();
+        let mut told = 0;
+        while keyspaces.iter().any(|k| k.sealed_memtable_count() > 0) {
+            // Nobody flushes what a failed flush left.
+            if self.is_poisoned.is_poisoned() {
+                return Err(self.failure(&crate::Error::Poisoned));
+            }
+            let tens = started.elapsed().as_secs() / 10;
+            if tens > told {
+                told = tens;
+                log::warn!("moving the journals into tables: {} s so far", tens * 10);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        crate::journal::rotation::rotate_now(&self.supervisor).map_err(|e| self.failure(&e))?;
+        #[expect(clippy::expect_used)]
+        self.supervisor
+            .journal_manager
+            .write()
+            .expect("lock is poisoned")
+            .delete_all_sealed(&self.config.path)
+            .map_err(|e| self.failure(&e))
+    }
+
+    /// `error`, or what poisoned the database before it.
+    fn failure(&self, error: &crate::Error) -> crate::WriteFailure {
+        self.is_poisoned.cause().unwrap_or_else(|| error.into())
+    }
+
     /// Whether a flush or a journal write failed and poisoned the database:
     /// the worker that hit it is gone, and the memtables it left sealed are
     /// never flushed, so a caller waiting for them gives up.
@@ -439,7 +493,7 @@ impl Database {
                 log::error!(
                     "flush failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.is_poisoned.poison();
+                self.is_poisoned.poison(e);
             })?;
 
         Ok(())

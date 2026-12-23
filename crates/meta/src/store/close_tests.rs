@@ -261,6 +261,19 @@ fn set_tree_read_only(dir: &Path, ro: bool) {
     }
 }
 
+/// Root does: a test that makes writes fail so has nothing to see then.
+fn writes_read_only_folders(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    set_tree_read_only(dir, true);
+    let writes = std::fs::write(probe.join("x"), b"x").is_ok();
+    set_tree_read_only(dir, false);
+    if writes {
+        eprintln!("skipped: a read-only folder is writable here (root)");
+    }
+    writes
+}
+
 /// A flush that fails poisons the store and ends its worker, so nothing
 /// ever flushes what it left sealed: `close` gives up at once instead of
 /// holding the exit (and `Drop`) for `CLOSE_FLUSH_TIMEOUT`, and a reopen
@@ -270,13 +283,7 @@ fn set_tree_read_only(dir: &Path, ro: bool) {
 #[test]
 fn close_gives_up_at_once_when_a_flush_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let probe = dir.path().join("probe");
-    std::fs::create_dir(&probe).unwrap();
-    set_tree_read_only(dir.path(), true);
-    let writable = std::fs::write(probe.join("x"), b"x").is_ok();
-    set_tree_read_only(dir.path(), false);
-    if writable {
-        eprintln!("skipped: a read-only folder is writable here (root)");
+    if writes_read_only_folders(dir.path()) {
         return;
     }
     let db = dir.path().join("m.db");
@@ -296,4 +303,107 @@ fn close_gives_up_at_once_when_a_flush_fails() {
     drop(meta);
     let meta = Meta::open(&db).unwrap();
     assert_all_there(&meta, 1_000);
+}
+
+/// The bytes `file` holds up to its last one that is not zero (the rest is
+/// the room a new journal is given).
+fn used(file: &Path) -> usize {
+    let bytes = std::fs::read(file).unwrap();
+    bytes.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1)
+}
+
+/// A journal sync fails and the process ends. The kernel counts the pages for
+/// written, so the next process reads them, and its syncs succeed; the disk has a
+/// hole there. What that process then syncs must survive a power loss.
+#[test]
+fn what_is_synced_after_a_failed_sync_and_a_restart_survives_a_power_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let meta = Meta::open(&db).unwrap();
+    meta.create(ROOT_INO, "synced", 0o644, 0, 0).unwrap();
+    meta.sync().unwrap();
+    let journal = db.join(journal_names(&db).pop().unwrap());
+    let from = used(&journal);
+    meta.create(ROOT_INO, "sync failed", 0o644, 0, 0).unwrap();
+    meta.drop_without_close_for_tests();
+    let to = used(&journal);
+    assert!(from < to, "the second create is in the same journal");
+
+    let meta = Meta::open(&db).unwrap();
+    assert!(meta.lookup(ROOT_INO, "sync failed").unwrap().is_some());
+    meta.create(ROOT_INO, "synced later", 0o644, 0, 0).unwrap();
+    meta.sync().unwrap();
+    meta.drop_without_close_for_tests();
+
+    // The power loss: the pages of the failed sync were never on the disk.
+    if journal.exists() {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&journal)
+            .unwrap();
+        file.write_all_at(&vec![0; to - from], from as u64).unwrap();
+    }
+    let meta = Meta::open(&db).unwrap();
+    for name in ["synced", "synced later"] {
+        assert!(meta.lookup(ROOT_INO, name).unwrap().is_some(), "{name}");
+    }
+}
+
+/// A start that cannot write the tables (a full disk) refuses the store, says
+/// what to do, and leaves every row for the start that can, although part of the
+/// rows were moved already.
+#[test]
+fn a_start_that_cannot_move_the_journal_refuses_and_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    if writes_read_only_folders(dir.path()) {
+        return;
+    }
+    let db = dir.path().join("m.db");
+    let meta = Meta::open(&db).unwrap();
+    fill(&meta, 1_000);
+    meta.sync().unwrap();
+    meta.drop_without_close_for_tests();
+    let keyspaces = db.join("keyspaces");
+    let mut folders: Vec<_> = std::fs::read_dir(&keyspaces)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    folders.sort();
+    // Each time some keyspaces take their rows and the others do not.
+    for full in [&folders[folders.len() / 2..], &folders[..folders.len() / 2]] {
+        full.iter().for_each(|f| set_tree_read_only(f, true));
+        let refused = Meta::open(&db).err().map(|e| e.to_string());
+        full.iter().for_each(|f| set_tree_read_only(f, false));
+        let refused = refused.expect("a start that cannot write is refused");
+        assert!(refused.contains("Delete nothing"), "{refused}");
+        assert!(
+            !refused.contains("Free space"),
+            "not a full disk: {refused}"
+        );
+    }
+    let meta = Meta::open(&db).unwrap();
+    assert_all_there(&meta, 1_000);
+}
+
+/// What an open costs, by what the last process left, in the store
+/// `CLOSE_TEST_DIR`, after `CLOSE_TEST_CREATES` creates.
+#[test]
+#[ignore]
+fn open_cost() {
+    let db = std::path::PathBuf::from(std::env::var("CLOSE_TEST_DIR").unwrap());
+    let n = creates(300_000);
+    if n > 0 {
+        let meta = Meta::open(&db).unwrap();
+        fill(&meta, n);
+        meta.sync().unwrap();
+        return meta.drop_without_close_for_tests();
+    }
+    for left in ["a crash", "a close", "a close again"] {
+        let t = Instant::now();
+        let meta = Meta::open(&db).unwrap();
+        eprintln!("open after {left}: {:?}", t.elapsed());
+        meta.close().unwrap();
+        drop(meta);
+    }
 }

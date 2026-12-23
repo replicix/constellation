@@ -104,7 +104,7 @@ impl WorkerPool {
                                 }
                                 Err(e) => {
                                     log::error!("Worker #{i} crashed: {e:?}");
-                                    poison_dart.poison();
+                                    poison_dart.poison(&e);
                                     return Err(e);
                                 }
                             }

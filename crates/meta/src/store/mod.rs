@@ -2092,6 +2092,17 @@ impl Meta {
         if let Some(fault) = recorded {
             meta.settle_recorded_fault(fault)?;
         }
+        if meta.path.is_some() {
+            // Before anything is confirmed: the last process may have left a journal
+            // with a hole that only the disk knows of.
+            meta.db.inner().begin_new_journal().map_err(|failed| {
+                MetaError::StoreFault(format!(
+                    "the store cannot begin a new journal: {}. {}",
+                    failed.text,
+                    store_fault::write_advice(failed.kind)
+                ))
+            })?;
+        }
         meta.init_trims()?;
         meta.init_root_tx_hint()?;
         meta.init_replays_queued()?;

@@ -135,8 +135,8 @@ impl Writer {
     /// The sealed journal's buffer is written to the OS first, and `next`
     /// starts with the rotation marker: an empty batch whose seqno is the
     /// last one written here. A journal this writer has not written to was
-    /// fully synced when it was opened or created (recovery syncs every
-    /// journal), so it has no tail to lose and gets no marker.
+    /// synced when it was opened or created, and gets no marker. (A sync
+    /// after a failed one proves nothing: `Database::begin_new_journal`.)
     pub(crate) fn swap_to(&mut self, mut next: Self) -> crate::Result<SealedJournal> {
         log::debug!(
             "Sealing active journal at {}, rotating to {}",

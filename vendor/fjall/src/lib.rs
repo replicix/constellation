@@ -149,6 +149,7 @@ pub use {
     db::Database,
     db_config::Config,
     error::{Error, Result},
+    poison::WriteFailure,
     guard::Guard,
     iter::Iter,
     journal::{error::RecoveryError as JournalRecoveryError, writer::PersistMode},

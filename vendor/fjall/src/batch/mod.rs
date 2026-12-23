@@ -139,7 +139,7 @@ impl WriteBatch {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.db.is_poisoned.poison();
+                self.db.is_poisoned.poison(e);
             })?;
 
         timing.mark(Phase::JournalWrite);
@@ -148,7 +148,7 @@ impl WriteBatch {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.db.is_poisoned.poison();
+                self.db.is_poisoned.poison(e);
             })?;
         }
 

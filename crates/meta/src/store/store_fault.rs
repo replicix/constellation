@@ -840,6 +840,20 @@ pub(crate) struct RecordedFault {
     record: Record,
 }
 
+/// What an operator can do about a store that takes no writes, by what the system
+/// said to the one that failed.
+pub(crate) fn write_advice(kind: Option<std::io::ErrorKind>) -> String {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    let first = match kind {
+        Some(StorageFull | QuotaExceeded) => "Free space on the disk of the state directory",
+        _ => "Check the disk of the state directory",
+    };
+    format!(
+        "{first}, and start again with the same directory. Delete nothing in it: it holds the \
+         changes and file contents this node has not shipped yet"
+    )
+}
+
 /// What an operator can do. There is no repair command.
 pub(crate) fn advice(dir: &Path) -> String {
     format!(
