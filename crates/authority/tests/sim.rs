@@ -32530,7 +32530,10 @@ fn the_controls_also_fire_under_the_fixes_answers() {
             },
             sticky_ttl_config(),
             &[2, 3, 4],
+            // (A debug build trips the core's own `debug_assert` on such an
+            // answer before an oracle reads it.)
             &[
+                "an answer disagrees with its rid's row",
                 "nonholder_refused_a_designee_ran",
                 "refused_and_completed",
                 "was refused (Erofs) but completed",
