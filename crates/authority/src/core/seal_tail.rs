@@ -274,7 +274,11 @@ impl Core {
             .as_ref()
             .map(|(l, _)| (l.epoch, l.config_version));
         let holds_rows = match held_epoch {
-            Some((e, cv)) => e == epoch && !self.lease.epoch_held() && config_version >= cv,
+            // (Holding a continuation epoch is being alive under it: such a
+            // node goes on acknowledging. A restarted one has no lease held
+            // here, only the restored hold.)
+            _ if self.lease.epoch_held() => false,
+            Some((e, cv)) => e == epoch && config_version >= cv,
             None if self.lease.lost => false,
             None => match replica.journal_has_epoch_rows(epoch) {
                 Some(held) => held,

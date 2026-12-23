@@ -1040,6 +1040,11 @@ impl AckPath<'_> {
                         epoch: row.epoch,
                         archive: row.class.is_archive(),
                     })
+                // (After the row's commit, never before it: a claimant that is
+                // given this node's journal asks once the lease has run out,
+                // so a `Singleton` row that is answered here is in it. No
+                // lock says so. A `Final` one is answered under a hold, whose
+                // end stops the answers before it copies the journal.)
                 } else if row.class.is_singleton() && !h.lease.usable() {
                     FastAck::InDoubt
                 } else {

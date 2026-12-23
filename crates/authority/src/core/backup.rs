@@ -6529,12 +6529,28 @@ impl Core {
             "no other member of the epoch can acknowledge this hold (each sealed its stream for a \
              claimant, or is unreachable): the hold ends as deposed"
         );
-        // As a claimant's seal of this node's own epoch does (`seal_tail_hold`,
-        // case 1): the epoch is sealed here, the journal is kept as the member
-        // copy of it, and the node claims the lease again at the next epoch,
-        // from that copy. A hold that formed after the claimant's seals (a
-        // restarted owner re-adopting its tenure) is thereby the tenure's
-        // end, not a stalled epoch no claimant can enter.
+        // A hold that formed after the claimant's seals (a restarted owner
+        // re-adopting its tenure) is thereby the tenure's end, not a stalled
+        // epoch no claimant can enter.
+        self.end_sealed_hold(now, epoch, replica, out);
+    }
+
+    /// Ends the hold of `epoch` as a claimant's seal of this node's own epoch
+    /// does (`seal_tail_hold`, case 1): the epoch is sealed here, the journal
+    /// is kept as the member copy of it, and the node claims the lease again
+    /// at the next epoch, from that copy.
+    pub(super) fn end_sealed_hold(
+        &mut self,
+        now: Now,
+        epoch: Epoch,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let me = self.cfg.node_id;
+        // Before the copy is taken: a change written beside this thread is
+        // answered only if the hold still answers after the write
+        // (`Session::durable_lone_ok`), so an answered one is in the copy.
+        self.clear_holder_epoch(replica);
         let cv = self
             .lease
             .held
@@ -6543,9 +6559,14 @@ impl Core {
         let first = replica.journal_acked_seq().unwrap_or(0) + 1;
         if replica.backup_seal(epoch) {
             self.bk.sealed = self.bk.sealed.max(epoch);
-            if replica.member_copy_put_journal(epoch, cv, first).is_some()
-                && !self.bk.member_epochs.contains(&epoch)
-            {
+            if replica.member_copy_put_journal(epoch, cv, first).is_none() {
+                self.stats.hold_copy_failed += 1;
+                tracing::error!(
+                    node = me,
+                    epoch,
+                    "the rows of the sealed hold could not be kept for the next holder"
+                );
+            } else if !self.bk.member_epochs.contains(&epoch) {
                 self.bk.member_epochs.push(epoch);
             }
         }

@@ -128061,6 +128061,222 @@ mod readopt_after_deposition {
         assert!(!h.core.lease.epoch_held());
         assert!(h.core.stats.epoch_hold_sealed_refused >= 1);
     }
+
+    /// A node that holds a continuation epoch refuses to seal it for a
+    /// claimant that asks for its tail, also after a restart. The restart
+    /// brings the hold back but not the lease (`lease.held` is empty), and
+    /// the rows of the epoch in the journal then passed for those of a holder
+    /// that is gone: the node sealed the epoch, answered the claimant, and
+    /// went on acknowledging under the hold.
+    #[test]
+    fn a_restored_epoch_hold_is_not_sealed_for_a_claimant() {
+        for restarted in [false, true] {
+            let mut h = lone_epoch_holder(restarted);
+            let answer = seal_answer(&mut h);
+            let sealed = h.meta.backup_sealed_epoch().unwrap();
+            let holds = h.core.lease.epoch_held();
+            let after = submit(&mut h, 2, "b");
+            assert_eq!(answer, Some((false, false, 0)), "restarted {restarted}");
+            assert_eq!(sealed, 0, "restarted {restarted}");
+            assert!(holds && after, "restarted {restarted}: the hold goes on");
+        }
+    }
+
+    /// Whatever seals the epoch of a restored hold, the hold ends with it: the
+    /// ship tripwire seals too, and ended the tenure only of a node with a
+    /// held lease.
+    #[test]
+    fn a_restored_epoch_hold_ends_once_its_epoch_is_sealed() {
+        let mut h = lone_epoch_holder(true);
+        assert!(submit(&mut h, 2, "b"), "the hold answers");
+        h.meta.backup_seal(1).unwrap();
+        h.core.bk.sealed = 1;
+        h.step(Event::Timer { id: TimerId(0) });
+        assert!(!h.core.lease.epoch_held(), "the hold ended");
+        assert!(h.core.lease.lost);
+        assert_eq!(h.core.stats.hold_sealed_ended, 1);
+        assert!(!submit(&mut h, 3, "c"), "and answers nothing more");
+        let (_, kept) = h.meta.member_copy(1).unwrap().expect("a copy");
+        assert_eq!(kept.len(), 2, "every answered change is kept");
+    }
+
+    /// Nothing answered is missing from the rows kept at the hold's end: the
+    /// node stops answering before it reads them, also for a change that a
+    /// client's thread writes past the core at that moment. That change, not
+    /// answered, is kept all the same, and the next claim ships it once.
+    #[test]
+    fn a_change_written_while_a_sealed_hold_ends_is_kept_once_and_not_answered() {
+        let mut h = lone_epoch_holder(true);
+        let (now, rid, op) = (h.clk(), h.rid(9), h.create("late"));
+        let empty = constellation_meta::Meta::open_in_memory().unwrap();
+        let meta = std::sync::Arc::new(std::mem::replace(&mut h.meta, empty));
+        assert!(meta.session().durable_lone_ok(), "the hold answers");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (at_read, beside) = (seen.clone(), meta.clone());
+        constellation_meta::run_before_read_on_this_thread_for_tests(
+            "journal_txs_from",
+            Box::new(move || {
+                Replica::execute(&*beside, &op, Some(rid), &Default::default(), now).unwrap();
+                at_read.set(Some(beside.session().durable_lone_ok()));
+            }),
+        );
+        h.core.end_sealed_hold(now, 1, &*meta, &mut Vec::new());
+        assert_eq!(seen.get(), Some(false), "not answered");
+        assert!(!h.core.lease.epoch_held());
+        h.meta = std::sync::Arc::try_unwrap(meta).ok().expect("one owner");
+        let (_, kept) = h.meta.member_copy(1).unwrap().expect("a copy");
+        assert_eq!(kept.len(), 2);
+
+        let mut d = recovered(h);
+        d.readopt();
+        assert_eq!(d.swaps, [2], "the lease is claimed again");
+        for name in ["a", "late"] {
+            let creates =
+                |r: &&LogRecord| matches!(r, LogRecord::Create { name: n, .. } if n == name);
+            let shipped = d.puts.iter().flatten().filter(creates).count();
+            assert_eq!(shipped, 1, "{name}: {:?}", d.puts);
+        }
+    }
+
+    /// A node whose sealed hold ended, restarted with S3 back: recovered.
+    fn recovered(mut h: Harness) -> Deposed {
+        let own = lease_of(1, 1, h.now.plus(30_000).0);
+        let mut puts = Vec::new();
+        h.core = Core::new(h.core.cfg.clone());
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        assert!(h.core.lease.lost, "the deposition is on its disk");
+        out.extend(epoch_report(&mut h, false, 2));
+        for _ in 0..12 {
+            out = drive(&mut h, out, &own, &mut puts, |h| !h.core.lease.lost);
+            if !h.core.lease.lost {
+                break;
+            }
+            h.advance(6_000);
+            out = Vec::new();
+            h.core.on_poll(h.clk(), &h.meta, &mut out);
+        }
+        assert!(!h.core.lease.lost, "the recovery ran: {out:?}");
+        let _ = drive(&mut h, out, &own, &mut puts, |h| h.core.job().is_none());
+        Deposed {
+            h,
+            own,
+            puts,
+            rids: Vec::new(),
+            firsts: Vec::new(),
+            cas_conflicts: false,
+            s3: None,
+            swaps: Vec::new(),
+        }
+    }
+
+    /// A change in flight when the hold ends: with a second member it waits
+    /// for that member's word. It is kept with the others, and its answer is
+    /// never given on this hold, however late the word comes.
+    #[test]
+    fn a_change_in_flight_at_the_end_of_a_sealed_hold_is_kept_and_not_answered() {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let ev = carried_epoch(&h, true);
+        h.step(ev);
+        assert!(!submit(&mut h, 1, "a"), "it waits for node 2");
+        let tip = h.meta.journal_tip().unwrap();
+        h.meta.backup_seal(1).unwrap();
+        h.core.bk.sealed = 1;
+        let out = h.step(Event::Timer { id: TimerId(0) });
+        assert!(replies(&out).is_empty(), "{out:?}");
+        let (_, kept) = h.meta.member_copy(1).unwrap().expect("a copy");
+        assert_eq!(kept.iter().map(|t| t.last).max(), Some(tip));
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::StreamAheadAck {
+                epoch: 1,
+                through: tip,
+            },
+        });
+        assert!(replies(&out).is_empty(), "{out:?}");
+    }
+
+    /// The claimant that a restored hold refuses does not wait for good: once
+    /// the epoch has ended here, the node seals its tenure for it and gives
+    /// its rows.
+    #[test]
+    fn a_claimant_gets_the_rows_once_the_restored_hold_has_ended() {
+        let mut h = lone_epoch_holder(true);
+        assert_eq!(seal_answer(&mut h), Some((false, false, 0)));
+        let ev = carried_epoch(&h, false);
+        h.step(ev);
+        assert!(!h.core.lease.epoch_held());
+        assert_eq!(seal_answer(&mut h), Some((true, false, 1)));
+        assert_eq!(h.meta.backup_sealed_epoch().unwrap(), 1);
+    }
+
+    /// Claimant 3 asks node 1 for the tail of epoch 1: `(held, empty, rows)`.
+    fn seal_answer(h: &mut Harness) -> Option<(bool, bool, usize)> {
+        let out = h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::SealTail {
+                req: OpId(40),
+                epoch: 1,
+                config_version: 1,
+                from: 0,
+                key: lease_of(1, 1, 0).renewal_key(),
+                kept: false,
+                tenure: (0, 0),
+                closed_hold: false,
+            },
+        });
+        sends(&out).into_iter().find_map(|(_, m)| match m {
+            PeerMsg::SealedTail {
+                held, empty, txs, ..
+            } => Some((*held, *empty, txs.len())),
+            _ => None,
+        })
+    }
+
+    /// Node 1, the only member of the continuation epoch that carries its
+    /// lease, with one change journaled and answered under the hold. Restarted
+    /// since: the hold is back, the lease is not (`lease.held`).
+    fn lone_epoch_holder(restarted: bool) -> Harness {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let alone = |h: &Harness| {
+            let mut ev = carried_epoch(h, true);
+            if let Event::Control {
+                req: Control::Epoch { members, .. },
+                ..
+            } = &mut ev
+            {
+                *members = vec![1];
+            }
+            ev
+        };
+        let ev = alone(&h);
+        h.step(ev);
+        assert!(submit(&mut h, 1, "a"), "the hold answers");
+        assert!(h.meta.journal_has_epoch_rows(1).unwrap());
+        if restarted {
+            h.core = Core::new(h.core.cfg.clone());
+            let mut out = Vec::new();
+            h.core.start(h.clk(), &h.meta, &mut out);
+            let ev = alone(&h);
+            h.step(ev);
+            assert!(h.core.lease.held.is_none());
+        }
+        assert!(h.core.lease.epoch_held(), "restarted {restarted}");
+        h
+    }
+
+    /// Submit a create; whether it was answered.
+    fn submit(h: &mut Harness, seq: u64, name: &str) -> bool {
+        let out = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid: h.rid(seq),
+            op: h.create(name),
+            tag: Default::default(),
+        });
+        !replies(&out).is_empty()
+    }
 }
 
 #[path = "fx5_tests.rs"]

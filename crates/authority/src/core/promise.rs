@@ -506,6 +506,20 @@ impl Core {
         // then would lose it.
         self.epoch_reclaim_settle(replica);
         self.hold_rec_load(replica);
+        // A sealed epoch is a claimant's: no hold of it stands (none is
+        // adopted or restored at or below the seal either), whatever sealed
+        // it. The code that seals ends the tenure of a held lease itself; a
+        // restored hold has none (`lease.held` is empty).
+        if let Some(epoch) = self.lease.epoch_hold().filter(|e| *e <= self.bk.sealed) {
+            self.stats.hold_sealed_ended += 1;
+            tracing::error!(
+                node = self.cfg.node_id,
+                epoch,
+                sealed = self.bk.sealed,
+                "this node sealed the epoch it holds: the hold ends as deposed"
+            );
+            self.end_sealed_hold(now, epoch, replica, out);
+        }
         if self.hold_rec_dirty() {
             self.end_epoch_hold(replica, false);
         }

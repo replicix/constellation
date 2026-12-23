@@ -3044,6 +3044,12 @@ pub struct Stats {
     /// of their epoch had sealed their stream.
     pub stream_ahead_sealed_refused: u64,
     pub hold_ended_sealed: u64,
+    /// Holds ended because this node had sealed their epoch itself. Not
+    /// expected: every seal of a held epoch is refused or ends the tenure.
+    pub hold_sealed_ended: u64,
+    /// The rows of a hold that ended sealed could not be copied for the
+    /// next holder (a store fault).
+    pub hold_copy_failed: u64,
     /// ADR-51: kept fetches begun and completed; those the operator's abandon
     /// completed with a source unanswered.
     pub kept_fetches: u64,
