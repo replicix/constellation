@@ -396,7 +396,9 @@ So there are two ways:
   answer; a signal ends the wait with `EINTR`, 30 s end it with `EIO`. Reads,
   closes and the release of a lock do not wait. (The kernel holds back the
   writeback of `mmap` pages of a file during its truncate by itself.) Other
-  nodes see the new size as they see any change of attributes.
+  nodes see the new size as they see any change of attributes. Once answered
+  it is done: a length that differs by then is a later change of another
+  node's, and nothing here cuts it again.
 
 A truncate that ends with `EIO` because nobody answered may still have been
 done, or be done a little later (a request that is on its way,

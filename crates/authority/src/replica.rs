@@ -109,6 +109,9 @@ pub trait Replica {
     /// The records a same-tenure execution of `rid` produced, if still
     /// held (`Meta::recent_outcome`).
     fn recent_outcome(&self, rid: Rid) -> Option<Vec<LogRecord>>;
+    /// [`Self::effects_installed`] of one op, and an error if that cannot
+    /// be read.
+    fn effect_here(&self, rid: Rid) -> Result<bool, MetaError>;
     fn remember_outcome(&self, rid: Rid, records: &[LogRecord]);
     /// ADR-88 (DF0): the floor and pins a forward of `(node, incarnation)`
     /// carried (`Meta::note_requester_floor`): kept as the seen floor, and
@@ -1351,6 +1354,10 @@ impl Replica for Meta {
         now: Now,
     ) -> Result<Vec<LogRecord>, MetaError> {
         execute_tagged(self, op, rid, tag, now)
+    }
+
+    fn effect_here(&self, rid: Rid) -> Result<bool, MetaError> {
+        Ok(Meta::effects_installed(self, &[rid])?.contains(&rid))
     }
 
     fn recent_outcome(&self, rid: Rid) -> Option<Vec<LogRecord>> {

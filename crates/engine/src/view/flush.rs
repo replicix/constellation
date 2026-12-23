@@ -578,6 +578,7 @@ impl View {
                 file_len: size,
                 own_end: 0,
                 own_cut: None,
+                only_longer: false,
                 base: Some(manifest.clone()),
                 sealed: HashMap::new(),
                 sealed_names: HashMap::new(),
@@ -2088,6 +2089,12 @@ impl View {
                 }
                 Err(MutateFail::Conflict { manifest }) => manifest,
             };
+            // (Sealed: by a write that failed later and stamped nothing.)
+            if ws.only_longer && ws.sealed.is_empty() {
+                // The content is newer than the truncate, whatever its
+                // length: nothing of this session is left to publish.
+                return Ok(commit);
+            }
             // `None` means whichever node executed the mutation was us,
             // so our own replica already holds the authoritative image.
             let superseded_len = commit.base.file_len;

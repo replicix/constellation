@@ -7572,6 +7572,129 @@ fn touch_ls_stat_after_forwarded_creates_take_the_fast_path() {
     );
 }
 
+/// A truncate is answered as done only once this replica has its record, or a
+/// shadow of it: the view then takes any other length for a later change
+/// (`View::end_truncate`). By the root and by a delegate; on a base that this
+/// replica has, and on one that it lacks, until the log or the holder's stream
+/// brings the record; and with the stream ahead of the answer.
+#[test]
+fn a_truncate_is_answered_once_its_record_is_here() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Comes {
+        WithTheAnswer,
+        ByTheLog,
+        ByTheStreamBefore,
+        ByTheStreamAfter,
+    }
+    let log_has = |h: &Harness, records: &[LogRecord]| {
+        let next = h.meta.applied_seq().unwrap() + 1;
+        crate::replica::Replica::apply_segment(&h.meta, 1, next, 0, &[], &[], records).unwrap();
+    };
+    for gen in [0, 7] {
+        for comes in [
+            Comes::WithTheAnswer,
+            Comes::ByTheLog,
+            Comes::ByTheStreamBefore,
+            Comes::ByTheStreamAfter,
+        ] {
+            let case = format!("gen {gen}, {comes:?}");
+            let at_once = matches!(comes, Comes::WithTheAnswer | Comes::ByTheStreamBefore);
+            let (mut holder, mut requester) = pair();
+            let create = requester.create("f");
+            let MutateOp::Create { ino, .. } = create else {
+                unreachable!()
+            };
+            let rid = requester.rid(1);
+            let out = forward_through(&mut holder, &mut requester, rid, create);
+            let [(_, ClientReply::Outcome(MutateOutcome::Accepted { records, .. }))] =
+                replies(&out).as_slice()
+            else {
+                panic!("{case}: {out:?}")
+            };
+            log_has(&requester, records);
+            let size = |r: &Harness| r.meta.getattr(ino).unwrap().unwrap().size;
+            assert_eq!(size(&requester), 0, "{case}");
+            let rid = requester.rid(2);
+            let op = MutateOp::Setattr {
+                ino,
+                mode: None,
+                uid: None,
+                gid: None,
+                size: Some(77),
+                atime_ns: None,
+                mtime_ns: None,
+            };
+            let out = requester.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            });
+            let sent = sends(&out);
+            let [(1, request)] = sent.as_slice() else {
+                panic!("{case}: {out:?}")
+            };
+            let answer = holder.step_archived(Event::Peer {
+                from: 2,
+                msg: (*request).clone(),
+            });
+            let mut reply = sends(&answer)
+                .into_iter()
+                .find(|(to, m)| *to == 2 && matches!(m, PeerMsg::MutateReply { .. }))
+                .expect("answered")
+                .1
+                .clone();
+            let PeerMsg::MutateReply {
+                outcome: MutateOutcome::Accepted { records, .. },
+                base,
+                gen: by,
+                ..
+            } = &mut reply
+            else {
+                panic!("{case}: {reply:?}")
+            };
+            *by = gen;
+            *base = at_once.then(|| requester.meta.applied_seq().unwrap());
+            let records = records.clone();
+            let streamed = |h: &Harness| {
+                let mut all = records.clone();
+                all.push(LogRecord::Completed { rid });
+                h.meta.install_streamed(1, 1, 5, 5, &all).unwrap();
+            };
+            if comes == Comes::ByTheStreamBefore {
+                streamed(&requester);
+            }
+            let out = requester.step(Event::Peer {
+                from: 1,
+                msg: reply,
+            });
+            assert_eq!(!replies(&out).is_empty(), at_once, "{case}: {out:?}");
+            if !at_once {
+                assert_eq!(size(&requester), 0, "{case}");
+                let (now, mut out) = (requester.clk(), Vec::new());
+                if comes == Comes::ByTheLog {
+                    log_has(&requester, &records);
+                    requester
+                        .core
+                        .answer_awaiting_log(now, &requester.meta, &mut out);
+                } else {
+                    streamed(&requester);
+                    let keys = constellation_meta::KeySet::from_records(&records);
+                    requester.core.answer_awaiting_streamed(
+                        now,
+                        &[(rid, keys)],
+                        &requester.meta,
+                        &mut out,
+                    );
+                }
+                assert_eq!(replies(&out).len(), 1, "{case}: {out:?}");
+            }
+            assert_eq!(size(&requester), 77, "{case}");
+            assert_eq!(requester.core.stats.truncates_answered_early, 0, "{case}");
+        }
+    }
+}
+
 /// `delegated-backup+links+stalebase` seed 138: a holder answers an op it
 /// executed before from its `completed` dedup, `Accepted` with no records.
 /// Installed as a shadow, that empty row stood for the op's effect: the

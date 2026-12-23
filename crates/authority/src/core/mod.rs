@@ -1456,6 +1456,10 @@ pub struct Stats {
     /// it executed, held back at this node's own client: two deciders.
     /// Ceiling 0.
     pub requester_answer_mismatch_log: u64,
+    /// A truncate answered as done to this node's client while this replica
+    /// has neither its record nor a shadow of it: until that comes, the
+    /// client reads the length from before. Ceiling 0.
+    pub truncates_answered_early: u64,
     /// ADR-88 (DF2): an errno answer for a rid this node's own unshipped
     /// journal ran while it holds the lease, withheld until the recovery of
     /// a deposition it has not learned yet rolls the row back. A wait, not

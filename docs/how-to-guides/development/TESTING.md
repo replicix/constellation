@@ -6804,7 +6804,8 @@ published floor. `crates/meta/src/store/trims_tests.rs` has the marks.
 outcome ADR-88 lets it trim, without a retention; no label trims otherwise.
 
 Counters (`Stats`): `final_refusals_journaled`, `unjournaled_final_refusals`,
-`answer_row_mismatch` and `requester_answer_mismatch_log` (ceiling 0 each),
+`answer_row_mismatch`, `requester_answer_mismatch_log` and
+`truncates_answered_early` (ceiling 0 each),
 `requester_answer_withheld_own_row` (no ceiling: a deposed holder that has not
 learned of its deposition withholds a refusal for its own row until the
 recovery rolls it back), `held_unrecorded`, `shadow_install_waits`,

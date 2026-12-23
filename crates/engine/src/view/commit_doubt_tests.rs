@@ -32,6 +32,8 @@ struct Nodes {
     /// The closer's signal ends its wait for the lock token, under these locks.
     interrupted: Option<Arc<crate::locks::ClusterLocks>>,
     asked: Mutex<HashSet<Rid>>,
+    /// Node 1 loses its lease while it waits for its answer to be durable.
+    deposed_at_the_answer: bool,
 }
 
 fn old() -> Vec<u8> {
@@ -92,6 +94,7 @@ impl Nodes {
             core,
             interrupted: None,
             asked: Mutex::default(),
+            deposed_at_the_answer: false,
         }
     }
 
@@ -161,6 +164,19 @@ impl Nodes {
                         let new = nodes.asked.lock().unwrap().insert(rid);
                         assert!(new || in_doubt, "{rid:?} asked for as if it were new");
                         reply.send(answer(nodes, &op, rid)).unwrap();
+                    }
+                    Ok(SyncRequest::Nudge | SyncRequest::Journaled)
+                        if nodes.deposed_at_the_answer =>
+                    {
+                        let lease = &nodes.here.sync.as_ref().unwrap().lease;
+                        lease.mirror(
+                            &LeaseState::default(),
+                            Now::same(now_unix_ms()),
+                            &Config::defaults(1, 1),
+                            false,
+                        );
+                        let session = nodes.s.meta.session();
+                        session.set_durable(false, 0, true, RowCommit::LONE, false);
                     }
                     Ok(_) => {}
                     Err(_) if close.is_finished() => break,
@@ -568,6 +584,91 @@ fn a_commit_in_doubt_is_asked_for_until_it_is_known() {
     assert!(!acked.lock().unwrap().contains(&asked[0].seq));
     assert_eq!(nodes.close_until_known(), Ok(()));
     assert!(acked.lock().unwrap().contains(&asked[0].seq));
+}
+
+/// A truncate made node 1's file longer: a session that has only the length,
+/// for the close to publish.
+fn longer(nodes: &Nodes, size: u64) {
+    let (here, ino) = (&nodes.here, nodes.ino);
+    here.writers.lock().unwrap().insert(ino, 1);
+    let truncating = here.begin_truncate(ino, size).unwrap().unwrap();
+    let truncate = MutateOp::Setattr {
+        ino,
+        mode: None,
+        uid: None,
+        gid: None,
+        size: Some(size),
+        atime_ns: None,
+        mtime_ns: None,
+    };
+    constellation_meta::execute_mutate(&nodes.s.meta, &truncate, None).unwrap();
+    here.end_truncate(truncating, ino, size).unwrap();
+    assert!(here.writes.has_session(ino), "setup: nothing to publish");
+}
+
+/// Node 2 cuts the file.
+fn cut_there(nodes: &Nodes, size: u64) {
+    nodes.there.truncate(nodes.ino, size).unwrap();
+    nodes.there.flush_inode(nodes.ino, false).unwrap();
+}
+
+/// The commit of a longer length is in doubt, and node 2 cuts the file after
+/// it: whether it landed or never ran, the file stays cut.
+#[test]
+fn a_longer_length_in_doubt_gives_way_to_a_later_cut() {
+    for landed in [true, false] {
+        let mut nodes = Nodes::new();
+        let h = nodes.here.sync.as_mut().unwrap();
+        h.lease = Arc::new(crate::lease::LeaseView::default());
+        longer(&nodes, 100);
+        let closed = nodes.close(
+            false,
+            |_| {},
+            |n, op, rid| {
+                if landed {
+                    sequencer(&n.s, op, rid);
+                }
+                ClientReply::InDoubt
+            },
+        );
+        assert_eq!(closed, Err(Code::Io), "landed: {landed}");
+        assert!(nodes.here.writes.has_session(nodes.ino));
+        cut_there(&nodes, 40);
+        assert_eq!(nodes.close_until_known(), Ok(()), "landed: {landed}");
+        assert_eq!(nodes.file(), old()[..40], "landed: {landed}");
+        assert!(!nodes.here.writes.has_session(nodes.ino));
+    }
+}
+
+/// Node 1's own commit of a longer length gave way to node 2's cut, and node 1
+/// loses its lease before that answer is durable. The commit that was refused
+/// is asked for by its rid, refused again, and the file stays cut.
+#[test]
+fn a_longer_length_that_gave_way_stays_so_in_doubt() {
+    let mut nodes = Nodes::new();
+    longer(&nodes, 100);
+    cut_there(&nodes, 40);
+    let (mut holder, _dir, core) = holder_fs(nodes.s.meta.clone(), true);
+    (nodes.here.sync, nodes.core) = (holder.sync.take(), core);
+    nodes.deposed_at_the_answer = true;
+    let session = nodes.s.meta.session();
+    session.set_durable(true, 0, false, RowCommit::LONE, false);
+    let doubted = Mutex::new(Vec::new());
+    let closed = nodes.close(
+        false,
+        |_| {},
+        |n, op, rid| {
+            let answer = sequencer(&n.s, op, rid);
+            let refused = matches!(answer, ClientReply::Outcome(MutateOutcome::Conflict { .. }));
+            doubted.lock().unwrap().push(refused);
+            answer
+        },
+    );
+    assert_eq!(closed, Ok(()));
+    // (By its rid, and once more under a new one.)
+    assert_eq!(doubted.into_inner().unwrap(), [true, true]);
+    assert_eq!(nodes.file(), old()[..40]);
+    assert!(!nodes.here.writes.has_session(nodes.ino));
 }
 
 /// What `nodes`' file has once the commit in doubt landed and `since` was done

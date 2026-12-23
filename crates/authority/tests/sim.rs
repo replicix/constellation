@@ -10407,7 +10407,7 @@ fn write_doubt_line(label: &str, seed: u64, report: &Report) {
     };
     let line = format!(
         "SWEEP-DOUBT {label} seed {seed}: final_refusals_journaled={} unjournaled_final_refusals={} \
-         answer_row_mismatch={} requester_answer_mismatch_log={} requester_answer_withheld_own_row={} held_unrecorded={} shadow_install_waits={} \
+         answer_row_mismatch={} requester_answer_mismatch_log={} truncates_answered_early={} requester_answer_withheld_own_row={} held_unrecorded={} shadow_install_waits={} \
          echo_bound_root={} echo_exempt_best_effort={} echo_exempt_journal_replay={} \
          echo_expired={} echo_challenged={} below_floor_fenced={} below_floor_batch_ops_skipped={} \
          replay_retired_below_floor={} settle_below_floor={} \
@@ -10416,6 +10416,7 @@ fn write_doubt_line(label: &str, seed: u64, report: &Report) {
         sum(|s| s.unjournaled_final_refusals),
         sum(|s| s.answer_row_mismatch),
         sum(|s| s.requester_answer_mismatch_log),
+        sum(|s| s.truncates_answered_early),
         sum(|s| s.requester_answer_withheld_own_row),
         sum(|s| s.held_unrecorded),
         sum(|s| s.shadow_install_waits),

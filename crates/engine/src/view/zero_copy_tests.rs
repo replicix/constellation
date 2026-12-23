@@ -437,31 +437,42 @@ fn a_chunk_removed_as_corrupt_is_never_served_from_the_old_file() {
 
 /// A file grown by `truncate` reads its new bytes as zeros whichever path
 /// answers: before the growth is published only the ordinary path can (a
-/// write session holds it), after it the chunk file holds them.
+/// write session holds it for the descriptor that can write), after it the
+/// chunk file holds them. Without such a descriptor the truncate publishes it.
 #[test]
 fn a_file_grown_by_truncate_reads_zeros_on_either_path() {
-    let e = env();
-    let (ino, data) = file(&e, "grown", 4096, 9);
-    Blocking::run(|r| {
-        e.fs.setattr(
-            &e.cx(OpKind::Setattr),
-            ino,
-            None,
-            &constellation_vfs::SetAttr {
-                size: Some(8192),
-                ..Default::default()
-            },
-            r,
-        )
-    })
-    .expect("truncate up");
-    let mut want = data;
-    want.resize(8192, 0);
-    let o = e.open(ino, OpenFlags::READ);
-    assert!(!o.zero_copy, "a write session holds the growth");
-    assert_eq!(materialized(&e.read(ino, o.fh, 0, 8192)), want);
-    e.fs.flush_inode(ino, false).unwrap();
-    let o = e.open(ino, OpenFlags::READ);
-    assert!(o.zero_copy);
-    assert_eq!(materialized(&e.read(ino, o.fh, 0, 8192)), want);
+    for writer in [true, false] {
+        let e = env();
+        let (ino, data) = file(&e, "grown", 4096, 9);
+        let writer = writer.then(|| e.open(ino, OpenFlags::WRITE));
+        Blocking::run(|r| {
+            e.fs.setattr(
+                &e.cx(OpKind::Setattr),
+                ino,
+                None,
+                &constellation_vfs::SetAttr {
+                    size: Some(8192),
+                    ..Default::default()
+                },
+                r,
+            )
+        })
+        .expect("truncate up");
+        let mut want = data;
+        want.resize(8192, 0);
+        let publishes = if writer.is_some() {
+            "close"
+        } else {
+            "truncate"
+        };
+        if let Some(writer) = writer {
+            let o = e.open(ino, OpenFlags::READ);
+            assert!(!o.zero_copy, "a write session holds the growth");
+            assert_eq!(materialized(&e.read(ino, o.fh, 0, 8192)), want);
+            e.release(ino, writer.fh, OpenFlags::WRITE);
+        }
+        let o = e.open(ino, OpenFlags::READ);
+        assert!(o.zero_copy, "published by the {publishes}");
+        assert_eq!(materialized(&e.read(ino, o.fh, 0, 8192)), want);
+    }
 }

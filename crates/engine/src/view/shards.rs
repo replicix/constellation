@@ -23,6 +23,10 @@ pub(super) struct WriteState {
     /// same as `floor`, which can also come from another node's cut that was
     /// applied while the session was opened.
     pub(super) own_cut: Option<u64>,
+    /// The session holds nothing but the length of a truncate that is
+    /// committed and made the file longer ([`View::end_truncate`]): its
+    /// commit gives way to any other content the file got meanwhile.
+    pub(super) only_longer: bool,
     pub(super) base: Option<Manifest>,
     pub(super) sealed: HashMap<u64, ChunkHash>,
     /// The cache's hold on each sealed chunk: nothing else names it until a
@@ -441,6 +445,7 @@ impl WriteState {
         let now = constellation_meta::hlc::now_ns();
         self.mtime_ns = Some(now);
         self.ctime_ns = now;
+        self.only_longer = false;
     }
 
     /// What the commit carries as the writer's last data change: the
@@ -753,10 +758,18 @@ impl View {
         Ok(Some(self.truncates.begin(ino)))
     }
 
-    /// The sequencer has made `ino` `size` long. There is nothing left to do
-    /// once this node's manifest says so. Else a session does: until the
-    /// replica has the record, for an unlinked file, and after an extension,
-    /// which only the close's commit puts into the manifest.
+    /// The sequencer has made `ino` `size` long: `ino`'s record here says so,
+    /// or what came after it (the answer comes with the record, or behind
+    /// it). Another length is a later change of another node's, and is left
+    /// alone: cut a second time, here, the file would lose what that node
+    /// was told is written.
+    ///
+    /// Only a longer file needs more: its manifest keeps its length until a
+    /// commit makes that longer too, which is what another node's open
+    /// session merges with. The close of a descriptor that can write does
+    /// that, together with what it wrote; without one it is done here, as
+    /// nobody else would, and no session stays, whatever becomes of it: it
+    /// holds nothing but the length, which the record has.
     pub(super) fn end_truncate(
         &self,
         truncating: Truncating<'_>,
@@ -765,10 +778,86 @@ impl View {
     ) -> Result<(), Code> {
         let _op = self.inode_ops.lock(ino);
         drop(truncating);
-        let attr = self.meta.getattr(ino).map_err(|e| e.code())?;
-        if attr.is_some_and(|attr| attr.size == size) && self.load_manifest(ino)?.file_len == size {
+        // (Gone since: nothing to make longer.)
+        if self.meta.getattr(ino).map_err(|e| e.code())?.is_none() {
             return Ok(());
         }
+        let manifest = self.load_manifest(ino)?;
+        if manifest.file_len >= size {
+            return Ok(());
+        }
+        #[cfg(test)]
+        super::ops::BEFORE_LONGER.with(super::ops::run_hook);
+        let opened = self.open_longer(ino, size, &manifest);
+        if opened == Ok(true) && self.writers.lock().unwrap().contains_key(&ino) {
+            return Ok(());
+        }
+        let published = match opened {
+            Ok(true) => self.flush_inode(ino, false),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
+        self.drop_writes(ino);
+        published
+    }
+
+    /// A session that makes `manifest` as long as the record of `ino`.
+    /// `false`: that is not `size` (any more).
+    fn open_longer(&self, ino: Ino, size: u64, manifest: &Manifest) -> Result<bool, Code> {
+        let mut writes = self.writes.lock(ino);
+        let ws = self.write_state(&mut writes, ino, manifest)?;
+        // (The length the session took from the record: read separately, a cut
+        // that arrives in between would be undone.)
+        if ws.file_len != size {
+            return Ok(false);
+        }
+        ws.changed();
+        ws.only_longer = true;
+        Ok(true)
+    }
+
+    /// A descriptor of `ino` that could write is gone, and its close ended
+    /// with `published`. If it was the last one: what a truncate left to that
+    /// close after it had published ([`Self::begin_truncate`],
+    /// [`Self::end_truncate`]) is published now, and a length that cannot be
+    /// published stays with nobody.
+    pub(super) fn after_a_writers_close(
+        &self,
+        ino: Ino,
+        published: Result<(), Code>,
+    ) -> Result<(), Code> {
+        // (Without the operation lock, which another descriptor's flush may
+        // hold: a truncate looks for writers only once its session is there.)
+        if !self.writes.has_session(ino) {
+            return published;
+        }
+        let _op = self.inode_ops.lock(ino);
+        let session = |is: fn(&WriteState) -> bool| self.writes.lock(ino).get(&ino).is_some_and(is);
+        if self.writers.lock().unwrap().contains_key(&ino) {
+            return published;
+        }
+        let published = published.and_then(|()| {
+            if session(|ws| !ws.changed_nothing()) {
+                self.flush_inode(ino, false)?;
+            }
+            Ok(())
+        });
+        if published.is_err() && session(|ws| ws.only_longer && ws.sealed.is_empty()) {
+            self.drop_writes(ino);
+        }
+        published
+    }
+
+    /// `ino` is unlinked, and `size` long by its record here: the content is
+    /// cut in a session, which this node's reads see and nobody publishes.
+    pub(super) fn end_orphan_truncate(
+        &self,
+        truncating: Truncating<'_>,
+        ino: Ino,
+        size: u64,
+    ) -> Result<(), Code> {
+        let _op = self.inode_ops.lock(ino);
+        drop(truncating);
         self.truncate(ino, size)
     }
 }

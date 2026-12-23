@@ -187,14 +187,15 @@ impl View {
             },
         ) {
             // An unlinked-but-open file (see `View::setattr`).
-            Err(Code::NotFound) if self.unlinked(ino) => self
-                .meta
-                .orphan_setattr(ino, None, None, None, Some(size), None, None)
-                .map(|_| ())
-                .map_err(|error| error.code()),
-            other => other,
-        }?;
-        self.end_truncate(truncating, ino, size)
+            Err(Code::NotFound) if self.unlinked(ino) => {
+                self.meta
+                    .orphan_setattr(ino, None, None, None, Some(size), None, None)
+                    .map_err(|error| error.code())?;
+                self.end_orphan_truncate(truncating, ino, size)
+            }
+            Err(error) => Err(error),
+            Ok(()) => self.end_truncate(truncating, ino, size),
+        }
     }
 
     /// The open half of [`Self::create_or_open`]: `Ok(None)` when `name`

@@ -27,6 +27,22 @@ thread_local! {
     /// before it lets go of what the inode holds.
     pub(super) static AFTER_LAST_CLOSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests: runs once in a `release` that has published, before the
+    /// descriptor stops counting as a writer.
+    pub(super) static BEFORE_WRITER_GONE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Tests: runs once in a truncate that is about to make the manifest
+    /// longer, after it has compared the lengths.
+    pub(super) static BEFORE_LONGER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn run_hook(hook: &std::cell::RefCell<Option<Box<dyn FnOnce()>>>) {
+    let hook = hook.borrow_mut().take();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// The stored form of a name, or answer `NameTooLong` and return.
@@ -576,6 +592,7 @@ impl Vfs for View {
             && atime_ns.is_none()
             && mtime_ns.is_none();
         let only_cut_here = set.size.is_some() && size.is_none() && nothing_else;
+        let mut orphan = false;
         let set_here = if only_cut_here {
             Ok(())
         } else {
@@ -593,11 +610,13 @@ impl Vfs for View {
             ) {
                 // `fchmod`/`ftruncate`/... on a descriptor of an unlinked
                 // file: nothing to publish, the orphan's own record changes.
-                Err(Code::NotFound) if self.unlinked(ino) => self
-                    .meta
-                    .orphan_setattr(ino, set.mode, set.uid, set.gid, size, atime_ns, mtime_ns)
-                    .map_err(|error| error.code())
-                    .and_then(|attr| attr.map(|_| ()).ok_or(Code::NotFound)),
+                Err(Code::NotFound) if self.unlinked(ino) => {
+                    orphan = true;
+                    self.meta
+                        .orphan_setattr(ino, set.mode, set.uid, set.gid, size, atime_ns, mtime_ns)
+                        .map_err(|error| error.code())
+                        .and_then(|attr| attr.map(|_| ()).ok_or(Code::NotFound))
+                }
                 done => done,
             }
         };
@@ -605,6 +624,9 @@ impl Vfs for View {
             // (Against a flush: the session and its times change together.)
             let _op = op.or_else(|| set.size.map(|_| self.inode_ops.lock(ino)));
             match (set.size, truncating) {
+                (Some(size), Some(truncating)) if orphan => {
+                    self.end_orphan_truncate(truncating, ino, size)?
+                }
                 (Some(size), Some(truncating)) => self.end_truncate(truncating, ino, size)?,
                 (Some(size), None) => self.truncate(ino, size)?,
                 (None, _) => {}
@@ -1931,7 +1953,7 @@ impl Vfs for View {
         // As in `flush`: the turn's publication ends with its commit, not
         // with the drain after it.
         drop(publishing);
-        let flush_result = published.and_then(|(owed, drain)| {
+        let mut flush_result = published.and_then(|(owed, drain)| {
             if drain {
                 self.drain_inode(ino)?;
             }
@@ -1964,7 +1986,12 @@ impl Vfs for View {
         // disk cache's pin on it (plan 38 §3(c)). `release` does not name
         // which handle closed, so what is dropped is whatever the inode
         // holds beyond the handles still open on it.
+        #[cfg(test)]
+        BEFORE_WRITER_GONE.with(run_hook);
         self.note_writer_release(ino, flags);
+        if publishes {
+            flush_result = self.after_a_writers_close(ino, flush_result);
+        }
         // ADR-92: a write handle of the predecessor process, or the last
         // write handle of a quarantined file: the quarantine may clear.
         if passthrough::writes(flags) {

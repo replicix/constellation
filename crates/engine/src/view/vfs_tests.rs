@@ -1780,6 +1780,35 @@ fn an_unlinked_open_file_keeps_working_until_its_last_close() {
     assert!(c.view.meta.orphans().unwrap().is_empty());
 }
 
+/// What an unlinked open file loses to a truncate stays lost: made longer
+/// again, it reads zeros there, not the published bytes that were cut off.
+#[test]
+fn an_unlinked_open_file_stays_cut() {
+    for by_path in [false, true] {
+        let c = client();
+        let (e, o) = c.create(ROOT_INO, "f").unwrap();
+        let ino = e.attr.ino;
+        c.write(ino, o.fh, 0, b"abcdefgh").unwrap();
+        c.fsync(ino, o.fh).unwrap();
+        c.unlink(ROOT_INO, "f").unwrap();
+        for size in [3, 8] {
+            if by_path {
+                let mut waiter = super::lock_gate::Waiter::cancel(None);
+                c.view.setattr_size(ino, size, &mut waiter).unwrap();
+            } else {
+                let set = SetAttr {
+                    size: Some(size),
+                    ..SetAttr::default()
+                };
+                assert_eq!(c.setattr(ino, &set).unwrap().size, size);
+            }
+        }
+        let left = c.read(ino, o.fh, 0, 64).unwrap();
+        assert_eq!(left, b"abc\0\0\0\0\0", "by path: {by_path}");
+        c.close(ino, o.fh).unwrap();
+    }
+}
+
 /// Plan 39 §3.7: a discard of writes made under a lapsed lock grant is an
 /// error event reported errseq-style — every open file description that
 /// was open when it happened sees `EIO` exactly once, at its next `fsync`

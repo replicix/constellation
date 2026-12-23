@@ -10603,6 +10603,33 @@ impl Core {
         source
     }
 
+    /// The view takes a truncate that is answered as done for done here, too
+    /// (`View::end_truncate`). (Truncates only: it is a read of the store.)
+    fn check_truncate_is_here(
+        &mut self,
+        rid: Rid,
+        c: &ClientOp,
+        outcome: &MutateOutcome,
+        replica: &dyn Replica,
+    ) {
+        if !matches!(outcome, MutateOutcome::Accepted { .. })
+            || !matches!(c.op, MutateOp::Setattr { size: Some(_), .. })
+            || !(matches!(c.origin, Origin::Client) || c.also_client)
+        {
+            return;
+        }
+        // (Unreadable says nothing: the client's own reads fail as well.)
+        if matches!(replica.effect_here(rid), Ok(false)) {
+            self.stats.truncates_answered_early += 1;
+            tracing::error!(
+                node = self.cfg.node_id,
+                ?rid,
+                "a truncate is answered as done, and its record is not here"
+            );
+            debug_assert!(false, "a truncate answered before its record: {rid:?}");
+        }
+    }
+
     /// Deliver the op's outcome to whoever submitted it.
     pub(crate) fn finish(
         &mut self,
@@ -10842,6 +10869,7 @@ impl Core {
                 self.stats.settled_late_success += 1;
             }
         }
+        self.check_truncate_is_here(rid, &c, &outcome, replica);
         match c.origin {
             Origin::Client => {
                 // Plan 30 §M2 GC: every completion path marks the rid

@@ -12097,6 +12097,16 @@ what another node had published in it, where the session had written nothing.
   unknown leaves nothing here that depends on it.
 - A file with unpublished writes that no open handle can write (what a failed
   last close left) is published first: no close would publish the cut.
+- An accepted truncate is done. If the file has another length by the time the
+  answer is here, that is a later change of another node's, and is left alone:
+  the answer comes only once this node has the truncate's record (counted if it
+  ever does not, `truncates_answered_early`). A truncate that made the file
+  longer still needs its manifest made longer: the close of a descriptor that
+  can write does it, also for a truncate that comes after that close has
+  published, and without one the truncate itself. If that fails, the caller gets
+  the error, the size is committed all the same, and the added part reads as
+  zeros on every node. If the file has got other content by then, that is newer
+  and stands, whatever its length.
 - A close brings in the bytes its session wrote and the length they and its
   extensions reach. Everything else is the manifest's its commit checks,
   recomposed at each conflict. For a sealed chunk that is known from the hash
@@ -12110,13 +12120,29 @@ what another node had published in it, where the session had written nothing.
 `fsync` or close, not by itself, and other nodes see it then: that call commits
 the cut and the writes as one record and answers once it is committed, as any
 `fsync` does. The truncate itself costs no request. Without unpublished writes
-it is one request, as before; one that cuts an idle file leaves no session and no second commit.
+it is one request, as before; one that cuts an idle file leaves no session and
+no second commit. One that makes a file longer that nobody here has open for
+writing is two.
 After a cut elsewhere, the session's own reads keep their length until the
 close, as they keep other changes of the size.
 
 **Open**: another node's truncate to a larger size changes no manifest before
 that node closes the file, so a close here meanwhile does not notice it and
 publishes the size it knows. No bytes are wrong, but the extension is lost.
+The other way round, a cut elsewhere that leaves the manifest as it is (not
+below the length from before the extension) is undone when the longer manifest
+is committed: at once for a truncate by path, at the close for a file that is
+open for writing here. The cut part comes back as zeros.
+
+**Corrected on 2026-12-24** (chunk trunctwice): when an accepted truncate found
+another length, this node cut the file again, in a session of its own. With
+another node's `fsync` between the truncate and its answer (6 of 480 attempts
+to hit it, no fault injected) the session stayed, as nobody had the file open:
+this node showed its own length, and the next program here that closed the file
+after opening it for writing, or a `daemon --upgrade`, published that cut over
+whatever had been written since. A daemon with the fault may still hold such a
+session: unmount and mount to get to a fixed version, both end it without
+publishing it; the handover of `--upgrade` publishes every session first.
 
 **Rejected**: keeping the cut bytes until the answer comes (a request in doubt
 has none, and every later write would have to work with both outcomes);
