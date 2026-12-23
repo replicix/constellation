@@ -1441,11 +1441,11 @@ Operational rules:
 - Use `fsync` for file content that must survive the loss of the node that
   wrote it: a close in an epoch leaves the content on that node alone, and the
   `fsync` waits until it is in the bucket, uploaded here or by a peer.
-- `fs set epoch-slack` refuses `f ≥ N` and warns when `f > N − 2`: a
-  single crashed holder then blocks TTL failover until it returns or is
-  retired with `constellation leave --node-id`, which also fences its
-  leases. On a member of the frozen epoch the holder carries, the leave
-  fences without retiring; run it again on the root that takes over.
+- **With few nodes, `f > 0` is a trap: leave it at 0.** Once fewer than `f`
+  nodes besides the taker can promise (with two nodes and `f = 1`: as soon as
+  the holder is gone), no node takes over by itself: see
+  [No node takes the lease over](#no-node-takes-the-lease-over).
+  `fs set epoch-slack` refuses `f ≥ N` and warns when `f > N − 2`.
 - When S3 goes away while a holder gives its lease back, and a continuation
   epoch forms, the group takes no writes until S3 is back: only S3 can tell
   whether the lease was given back. `status.epoch.writes_stopped` on that node
@@ -2017,15 +2017,43 @@ Check `ack.candidate` and the peer's RTT in `status.p2p`. The peer must
 be write-eligible, connected for at least 2 s, and within the budget.
 A filesystem created with `--ack-policy s3` uses no backups.
 
-### A takeover is refused with `epoch_slack` set
+### No node takes the lease over
 
-`epoch.takeovers_refused_promises` rises: fewer than `f` other nodes
-have evidence for the lease key being claimed. Either enough nodes are unreachable
-that an epoch could be holding the lease, or `f` is too large for the
-cluster. Bring nodes back, retire the dead holder with
-`constellation leave --node-id` (on a member of its frozen epoch this fences
-the holder and leaves the epoch; run it again on the root that then takes
-over), or lower `f`.
+`fsck` reports a `stale_lease` and changes no lease, or the log says "takeover
+refused" and `epoch.takeovers_refused_promises` rises: with `epoch_slack` = `f`
+above 0, fewer than `f` other nodes have evidence for the lease key being
+claimed, so an epoch may be holding the lease. The log line names the nodes
+that did not answer and those that are alive and gave no promise. If it says
+that no node was asked, the claim is tried again. If it keeps saying so, check
+that P2P is on, then go on with step 1.
+
+1. Start the nodes that did not answer, the holder first, with their old state
+   directories, or restore the network to them. This is the only step that
+   loses nothing.
+2. Read `constellation status` on every old node that still runs. A member of
+   an epoch (`status.epoch`: `members`, `carrier`) gives no promise and waits,
+   also after S3 is back, until the node that has the epoch's hold, normally
+   the holder (`carrier`), is there again. If the holder is gone for good, run
+   `constellation leave --node-id <holder>` on such a member: it fences the
+   holder and leaves the epoch. `status.epoch.waits_for` and
+   `status.epoch.unblock` name the node and the command where a member waits
+   for a node's word. What only the holder had is lost. Run the leave again on
+   the node that then takes over, which retires the holder. Elsewhere, and
+   before any node has taken over, `leave --node-id` is refused.
+3. New nodes are the last way, and only if **no old node runs any more**, the
+   mounted ones that wait included: then start `f` + 1 new nodes, where `f` is
+   the `slack` in the log line (one node if it is 0). If an old node still
+   runs, two nodes can serve at the same time and changes are lost. What only
+   the old nodes had is lost with them. If `status.lease.waiting_for_group` is
+   set on a new node, the lease names nodes that hold acknowledged changes, and
+   the claim waits for one of them: see
+   [A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail),
+   which has `repair abandon --epoch` and what it costs.
+
+Lowering `f` does not help: a taker honours the largest `f` that any registered
+node advertised, and the missing nodes' last heartbeats still name the old one.
+A node that runs with `f` = 0 gives no promise at all, so if `f` was lowered to
+0, set it back with `fs set epoch-slack` before starting new nodes.
 
 ### An application hangs in `fsync` during a bucket outage
 

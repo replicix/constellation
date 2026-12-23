@@ -63,11 +63,12 @@ use crate::event::{Carrier, PeerMsg, S3Result};
 use crate::ids::{Epoch, HonourMs, NodeId, Now, OpId, TimerId, WaitMs};
 use crate::replica::{GateFact, Replica};
 use constellation_store_s3::heartbeat::{
-    effective_slack, takeover_check, Evidence, Promise, PromiseConfig, PROMISE_TTL_LEASE_DIVISOR,
+    effective_slack, takeover_check, Evidence, Promise, PromiseConfig, NO_TAKEOVER_DOCS,
+    PROMISE_TTL_LEASE_DIVISOR,
 };
 use replicix_objcas::RenewalKey;
 use replicix_objcas::{AckPolicy, Lease, LeaseTag};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether a continuation epoch of `members` may carry `lease` (plan 30
 /// §M10's claim rule, enforced since M9): an acknowledgement policy
@@ -331,6 +332,38 @@ pub(crate) struct Check {
     /// Promise requests went out (at `f = 0` only once the heartbeats
     /// show a larger slack).
     pub asked_any: bool,
+    /// The peers asked that have not answered (a failed request's too).
+    pub silent: BTreeSet<NodeId>,
+}
+
+impl Check {
+    /// What the operator is told when the claim is refused.
+    pub(crate) fn advice(&self) -> String {
+        if self.silent.is_empty() && self.replies.is_empty() {
+            return "no node was asked for a promise; the claim is tried again".into();
+        }
+        let mut advice = Vec::new();
+        if !self.silent.is_empty() {
+            advice.push(format!(
+                "no answer from nodes {:?}: start them with their old state directories, or \
+                 restore the network to them",
+                self.silent
+            ));
+        }
+        let declined: Vec<NodeId> = self
+            .replies
+            .iter()
+            .filter(|(_, (granted, _))| !granted)
+            .map(|(node, _)| *node)
+            .collect();
+        if !declined.is_empty() {
+            advice.push(format!(
+                "nodes {declined:?} are alive and gave no promise: read `constellation status` there"
+            ));
+        }
+        advice.push(NO_TAKEOVER_DOCS.into());
+        advice.join("; ")
+    }
 }
 
 impl Core {
@@ -1914,6 +1947,7 @@ impl Core {
             timer: None,
             timed_out: false,
             asked_any: false,
+            silent: BTreeSet::new(),
         };
         self.issue_s3(S3Op::HeartbeatRead, S3For::Heartbeats, out);
         // At `f = 0` only the heartbeat read (a larger advertised slack
@@ -1949,6 +1983,7 @@ impl Core {
         for peer in peers {
             let req = self.op_id();
             check.asked.insert(req, peer);
+            check.silent.insert(peer);
             self.stats.promise_requests_sent += 1;
             out.push(Action::Send {
                 to: peer,
@@ -2002,6 +2037,7 @@ impl Core {
             "a promise request went out before its observation ran out"
         );
         // A refusal still tells the slack the peer runs with.
+        check.silent.remove(&peer);
         check.replies.insert(peer, (granted, epoch_slack));
         self.promise_check_evaluate(now, replica, out);
     }
@@ -2099,7 +2135,8 @@ impl Core {
                 slack,
                 ?verdict,
                 "takeover refused: too few promises outlast the lease (a continuation \
-                 epoch may hold it)"
+                 epoch may hold it): {}",
+                check.advice()
             );
             self.stats.takeovers_refused_promises += 1;
             self.promise_check_finish(now, false, replica, out);

@@ -2920,7 +2920,6 @@ mod tests {
             replicix_chunkfmt::CompressionSetting::RAW,
             LeaseMode::Cas,
             true,
-            None,
             &GcTail::standalone(LogStore::new(fx.store.clone()), &fx.meta).unwrap(),
         )
         .await
@@ -2982,7 +2981,6 @@ mod tests {
             replicix_chunkfmt::CompressionSetting::RAW,
             LeaseMode::Cas,
             false,
-            None,
             &GcTail::Daemon {
                 sync: tx,
                 stalled_after: None,

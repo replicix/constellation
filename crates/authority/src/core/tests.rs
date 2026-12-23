@@ -19290,6 +19290,63 @@ mod m10 {
         assert!(h.core.job().is_none(), "the acquisition finished");
     }
 
+    /// Node 2 declines (its epoch may be frozen for good), node 3 is silent:
+    /// each is named with what to do there, and nothing says that it goes on
+    /// by itself or that a new node helps.
+    #[test]
+    fn a_refused_claim_names_the_silent_and_the_declining_nodes() {
+        let mut h = flex(1);
+        let expires = h.now.0 - 1_000;
+        let out = acquire_against(&mut h, lease_of(2, 3, expires));
+        let asked = promise_requests(&out);
+        h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::PromiseReply {
+                req: asked[0].1,
+                granted: false,
+                epoch_slack: 1,
+            },
+        });
+        h.step(Event::PeerFailed {
+            req: asked[1].1,
+            to: 3,
+            outage: true,
+        });
+        let advice = h.core.pr.check.as_ref().unwrap().advice();
+        assert!(
+            advice.contains("no answer from nodes {3}: start"),
+            "{advice}"
+        );
+        assert!(advice.contains("nodes [2] are alive"), "{advice}");
+        assert!(!advice.contains("goes on"), "{advice}");
+        assert!(advice.contains("before starting a new node"), "{advice}");
+    }
+
+    /// A fenced lease is claimed before its observation ran out, and nobody
+    /// is asked: the nodes may all be alive, so no node is named as missing.
+    #[test]
+    fn a_refused_claim_that_asked_nobody_gives_no_steps() {
+        let mut h = flex(1);
+        let lease = Lease {
+            ttl_ms: 60_000,
+            ..lease_of(2, 3, h.now.0 + 60_000)
+        };
+        let fenced = lease.fenced_for_retirement(2, h.now.0);
+        let out = acquire_against(&mut h, fenced);
+        assert!(promise_requests(&out).is_empty(), "{out:?}");
+        let advice = h.core.pr.check.as_ref().unwrap().advice();
+        assert_eq!(
+            advice,
+            "no node was asked for a promise; the claim is tried again"
+        );
+        let hb = heartbeat_read(&out);
+        h.step(Event::S3 {
+            op: hb,
+            result: S3Result::Heartbeats(Ok(Vec::new())),
+        });
+        assert_eq!(h.core.stats.takeovers_refused_promises, 1);
+    }
+
     #[test]
     fn a_larger_advertised_slack_is_honoured_at_f_0() {
         let mut h = flex(0);

@@ -3343,8 +3343,6 @@ pub struct GcRunParams {
 pub struct FsckRunParams {
     #[serde(default)]
     pub repair: bool,
-    #[serde(default)]
-    pub force_release: Option<String>,
 }
 
 /// The result of `gc.run`: `cli::gc::GcReport` as JSON. Opaque **for now**:

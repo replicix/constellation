@@ -15,7 +15,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
 use replicix_chunkfmt::ChunkHash;
 use replicix_chunkfmt::CompressionSetting;
-use replicix_objcas::{LeaseMode, LeaseStore};
+use replicix_objcas::LeaseMode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
@@ -83,7 +83,6 @@ pub async fn run(
     compression: CompressionSetting,
     lease_mode: LeaseMode,
     repair: bool,
-    force_release: Option<&str>,
     tail: &gc::GcTail,
 ) -> Result<FsckReport> {
     let mut issues = Vec::new();
@@ -99,7 +98,7 @@ pub async fn run(
     .await?;
     check_metadata_objects(&store, logs, repair, &mut issues).await?;
     check_metadata_tree(logs, &meta, state_dir, &mut issues).await?;
-    check_leases(&store, lease_mode, repair, force_release, &mut issues).await?;
+    check_leases(&store, lease_mode, &mut issues).await?;
     check_cache_cruft(state_dir, repair, &mut issues)?;
     check_gc_journal(&store, &meta, &mut issues).await?;
 
@@ -745,11 +744,12 @@ async fn check_quarantine(
     Ok(())
 }
 
+/// Leases that ran out without a release. No lease is ever changed here, not
+/// with `--repair` either: a release says that the log has everything the
+/// tenure acknowledged, and only the holder knows that. A takeover checks.
 async fn check_leases(
     store: &Arc<dyn ObjectStore>,
     mode: LeaseMode,
-    repair: bool,
-    force_release: Option<&str>,
     issues: &mut Vec<FsckIssue>,
 ) -> Result<()> {
     let now = replicix_objcas::lease::now_unix_ms();
@@ -763,29 +763,49 @@ async fn check_leases(
             continue;
         };
         if !lease.released && lease.is_expired(now) {
-            let requested = force_release == Some(lease.partition.as_str());
-            let repaired = if repair && requested {
-                let lease_store = LeaseStore::new(store.clone(), &lease.partition, mode);
-                if let Some((current, tag)) = lease_store.get().await? {
-                    lease_store.try_swap(&current.released(), &tag).await?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
             issues.push(FsckIssue {
                 class: "stale_lease".into(),
                 key: Some(object.location.to_string()),
-                detail: "expired lease left untouched unless --repair --force-release names it"
-                    .into(),
-                repaired,
+                detail: stale_lease_text(&lease, mode),
+                repaired: false,
                 unrepairable: false,
             });
         }
     }
     Ok(())
+}
+
+fn stale_lease_text(lease: &replicix_objcas::Lease, mode: LeaseMode) -> String {
+    use constellation_store_s3::heartbeat::NO_TAKEOVER_DOCS;
+    let holder = lease.holder;
+    // `_gc`, `_prune`, `_snapsched`: the holder is a process, not a node.
+    if lease.partition.starts_with('_') {
+        return "a background job stopped without releasing its lease; its next run takes it \
+                over by itself"
+            .into();
+    }
+    if mode == LeaseMode::SingleWriter {
+        let holder_state = if lease.is_fenced() {
+            format!("node {holder} was retired")
+        } else {
+            format!("start node {holder} with its old state directory")
+        };
+        return format!(
+            "node {holder}'s lease ran out without a release, and this bucket has no If-Match: no \
+             other node can take it over; {holder_state}"
+        );
+    }
+    if lease.is_fenced() {
+        return format!(
+            "node {holder} was retired, its lease is free once the checks of a takeover pass. If \
+             no mounted node takes it over: {NO_TAKEOVER_DOCS}"
+        );
+    }
+    format!(
+        "node {holder}'s lease ran out without a release. A mounted node takes it over once the \
+         checks of a takeover pass. If none does: start node {holder} with its old state \
+         directory, or {NO_TAKEOVER_DOCS}"
+    )
 }
 
 fn check_cache_cruft(
@@ -978,7 +998,6 @@ mod tests {
             CompressionSetting::RAW,
             LeaseMode::Cas,
             true,
-            None,
             &tail,
         )
         .await
@@ -1550,5 +1569,115 @@ mod tests {
                 &format!("inode {LINK} has nlink 2; the reverse index has 3 of its names"),
             );
         }
+    }
+
+    /// `fsck --repair` leaves the root lease as it found it, whatever its
+    /// state: only a takeover's checks can tell whether it may move.
+    #[tokio::test]
+    async fn repair_changes_no_lease() {
+        let held = replicix_objcas::Lease::granted("p0", 7, 3, 60_000);
+        let expired = replicix_objcas::Lease {
+            expires_unix_ms: 1,
+            ..held.clone()
+        };
+        // What an epoch without S3 leaves in the bucket: nobody renews it.
+        let in_epoch = expired.reconfigured(vec![8], replicix_objcas::AckPolicy::Backup);
+        let json = |lease: &replicix_objcas::Lease| serde_json::to_vec(lease).unwrap();
+        for (state, body, reported) in [
+            ("live", json(&held), None),
+            ("released", json(&expired.released()), None),
+            ("expired", json(&expired), Some("old state directory")),
+            (
+                "epoch without S3",
+                json(&in_epoch),
+                Some("old state directory"),
+            ),
+            (
+                "fenced",
+                json(&expired.fenced_for_retirement(7, 1)),
+                Some("retired"),
+            ),
+            ("unreadable", b"{torn".to_vec(), None),
+        ] {
+            for mode in [LeaseMode::Cas, LeaseMode::SingleWriter] {
+                let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let key = replicix_objcas::lease::lease_path("p0");
+                store.put(&key, body.clone().into()).await.unwrap();
+                let before = store.head(&key).await.unwrap();
+                let logs = LogStore::new(store.clone());
+                let meta = Arc::new(Meta::open_in_memory().unwrap());
+                let tail = gc::GcTail::standalone(logs.clone(), &meta).unwrap();
+                let report = run(
+                    store.clone(),
+                    Arc::new(constellation_store_s3::ChunkStore::new(store.clone())),
+                    &logs,
+                    meta,
+                    None,
+                    CompressionSetting::RAW,
+                    mode,
+                    true,
+                    &tail,
+                )
+                .await
+                .unwrap();
+                // The tag too: not even the same bytes are written again.
+                assert_eq!(store.head(&key).await.unwrap(), before, "{state}");
+                assert_eq!(bytes_of(&store, &key).await, body, "{state}");
+                let stale: Vec<_> = report
+                    .issues
+                    .iter()
+                    .filter(|i| i.class == "stale_lease")
+                    .collect();
+                assert_eq!(stale.len(), usize::from(reported.is_some()), "{state}");
+                if let Some(says) = reported {
+                    // Without If-Match only the holder itself can go on.
+                    let says = match mode {
+                        LeaseMode::Cas => says,
+                        LeaseMode::SingleWriter => "no other node can take it over",
+                    };
+                    assert!(!stale[0].repaired);
+                    assert!(
+                        stale[0].detail.contains(says),
+                        "{state}: {}",
+                        stale[0].detail
+                    );
+                }
+            }
+        }
+    }
+
+    /// The holder alone may be gone while members of its epoch wait: the text
+    /// must not say that a new node helps once the missing ones are gone.
+    #[test]
+    fn a_stale_lease_never_advises_a_new_node() {
+        let lease = replicix_objcas::Lease::granted("p0", 7, 3, 60_000);
+        for lease in [lease.fenced_for_retirement(7, 1), lease] {
+            let text = stale_lease_text(&lease, LeaseMode::Cas);
+            assert!(!text.contains("start a new"), "{text}");
+            assert!(
+                text.ends_with(constellation_store_s3::heartbeat::NO_TAKEOVER_DOCS),
+                "{text}"
+            );
+        }
+    }
+
+    /// A background job's holder is no node to start again.
+    #[tokio::test]
+    async fn a_jobs_stale_lease_names_no_node() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let lease = replicix_objcas::Lease {
+            expires_unix_ms: 1,
+            ..replicix_objcas::Lease::granted("_prune", 77, 1, 60_000)
+        };
+        let key = replicix_objcas::lease::lease_path("_prune");
+        let body = serde_json::to_vec(&lease).unwrap();
+        store.put(&key, body.into()).await.unwrap();
+        let mut issues = Vec::new();
+        check_leases(&store, LeaseMode::Cas, &mut issues)
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].detail.contains("next run"), "{issues:?}");
+        assert!(!issues[0].detail.contains("77"), "{issues:?}");
     }
 }

@@ -415,7 +415,7 @@ Stored in the bucket's `meta.json` and read by every mount.
 
 `fs set epoch-slack` refuses `N` at or above the write-eligible roster
 size and warns when `N > roster − 2`, because a single crashed holder
-then blocks TTL failover until it returns. Mounted nodes pick up a
+then blocks TTL failover until it returns: with few nodes leave it at 0. Mounted nodes pick up a
 change within about a minute. With `f > 0`, `CONSTELLATION_PROMISE_TTL_S`
 must be at most a quarter of `REPLICIX_LEASE_TTL_MS`; otherwise
 `fs create`, `fs set` and the mount fail. A mounted node that started

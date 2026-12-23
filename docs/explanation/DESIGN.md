@@ -2717,7 +2717,7 @@ or the iroh tunnel), and scripts. Surfaces: dashboard (health, sync lag,
 spool backlog + headroom, see §9), peers (RTT, direct/relay, registry), file
 browser (rename/move/delete/up/download, inspect, history), cache (states,
 hit rates, prefetch efficiency, pins), leases/designations (+ admin
-force-release), snapshots/clones (create, browse, delete, mounts),
+release of a lease this node holds), snapshots/clones (create, browse, delete, mounts),
 compression settings, ops (log tail, fsck, doctor), Prometheus `/metrics`.
 The socket is served by a thread of its own, apart from the engine's shared
 runtime, so the control plane answers while that runtime is saturated or

@@ -309,6 +309,11 @@ pub fn takeover_check(
     }
 }
 
+/// Where an operator is sent when no node takes a lease over: the one place
+/// that says when new nodes or `leave --node-id` are safe.
+pub const NO_TAKEOVER_DOCS: &str = "see \"No node takes the lease over\" in \
+     docs/reference/features/durability-and-failover.md before starting a new node";
+
 /// `heartbeat/*` I/O.
 pub struct HeartbeatStore {
     store: Arc<dyn ObjectStore>,

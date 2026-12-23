@@ -2492,18 +2492,13 @@ impl EngineControl {
         serde_json::to_value(&report).map_err(|e| format!("{e:#}"))
     }
 
-    pub(crate) fn fsck_run(
-        &self,
-        repair: bool,
-        force_release: Option<&str>,
-    ) -> std::result::Result<serde_json::Value, String> {
+    pub(crate) fn fsck_run(&self, repair: bool) -> std::result::Result<serde_json::Value, String> {
         let store = self.store.clone();
         let chunks = self.pins.chunks();
         let meta = self.meta.clone();
         let lease_mode = self.lease_mode;
         let state_dir = self.state_dir.clone();
         let compression = self.compression;
-        let force_release = force_release.map(str::to_string);
         let tail = gc::GcTail::Daemon {
             sync: self.sync_tx.clone(),
             stalled_after: Some(gc::FSCK_STALLED_AFTER),
@@ -2525,7 +2520,6 @@ impl EngineControl {
                     compression,
                     lease_mode,
                     repair,
-                    force_release.as_deref(),
                     &tail,
                 )
                 .await

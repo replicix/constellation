@@ -587,9 +587,6 @@ enum Command {
         state_dir: Option<PathBuf>,
         #[arg(long)]
         repair: bool,
-        /// Explicitly release this expired partition lease while repairing.
-        #[arg(long, requires = "repair")]
-        force_release: Option<String>,
     },
     /// Repair verbs for a running mount (plan 30 §M4).
     Repair {
@@ -1168,7 +1165,8 @@ enum FsCommand {
 enum FsSetting {
     /// Plan 30 §M10: set `epoch_slack` (`f`). Refused when `f` is at
     /// least the write-eligible roster size; warns when `f > N − 2` (a
-    /// single crashed holder then blocks TTL failover until it returns).
+    /// single crashed holder then blocks TTL failover until it returns):
+    /// with few nodes leave it at 0.
     /// Mounted nodes pick it up within a minute; a node still on the old
     /// value keeps advertising it in its heartbeat, and a taker honours
     /// the largest advertised.
@@ -1805,7 +1803,8 @@ fn run() -> Result<()> {
                 SlackFit::NoTtlFailover => eprintln!(
                     "warning: epoch-slack {slack} > N - 2 (N = {}): an S3 takeover needs {slack} \
                      other live nodes' promises, so one crashed holder blocks TTL failover \
-                     until it returns (seal-based and ack=s3 failover are unaffected)",
+                     until it returns (seal-based and ack=s3 failover are unaffected). With few \
+                     nodes leave it at 0",
                     roster.len()
                 ),
                 SlackFit::Ok => {}
@@ -2530,19 +2529,12 @@ fn run() -> Result<()> {
             s3,
             state_dir,
             repair,
-            force_release,
         } => {
             let t = resolve(&target)?;
             let s3 = target::s3_url(s3, &t)?;
             let dir = target::state_dir_opt(state_dir, &t);
             let pin = e2e_pin::PinTarget::for_target(&t, &s3);
-            let report = rt.block_on(run_fsck_cli(
-                &s3,
-                &pin,
-                dir,
-                repair,
-                force_release.as_deref(),
-            ))?;
+            let report = rt.block_on(run_fsck_cli(&s3, &pin, dir, repair))?;
             let code = report.exit_code();
             println!("{}", serde_json::to_string_pretty(&report)?);
             if code != 0 {
@@ -3837,7 +3829,6 @@ async fn run_fsck_cli(
     pin: &e2e_pin::PinTarget,
     state_dir: Option<PathBuf>,
     repair: bool,
-    force_release: Option<&str>,
 ) -> Result<fsck::FsckReport> {
     let backend = backend::open_backend(s3).await?;
     let plain = ChunkStore::new(backend.clone());
@@ -3867,16 +3858,7 @@ async fn run_fsck_cli(
     // over the control socket when one is up for this state dir; a
     // failed/absent connection means nothing is mounted here, so fall
     // through to opening the store directly exactly as before.
-    match control::try_call::<cm::FsckRun>(
-        &dir,
-        api::FsckRunParams {
-            repair,
-            force_release: force_release.map(str::to_string),
-        },
-        None,
-    )
-    .await
-    {
+    match control::try_call::<cm::FsckRun>(&dir, api::FsckRunParams { repair }, None).await {
         Ok(Ok(report)) => return Ok(serde_json::from_value(report.report.0)?),
         Ok(Err(e)) => bail!("fsck failed in the running daemon: {}", e.message),
         Err(_) => {}
@@ -3907,7 +3889,6 @@ async fn run_fsck_cli(
         compression,
         mode,
         repair,
-        force_release,
         &tail,
     )
     .await

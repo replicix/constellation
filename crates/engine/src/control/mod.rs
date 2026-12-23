@@ -718,7 +718,7 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
             .map_err(failed)
     });
     unary::<FsckRun>(r, svc, |s, _, p| {
-        s.fsck_run(p.repair, p.force_release.as_deref())
+        s.fsck_run(p.repair)
             .map(|report| FsckReport {
                 report: JsonValue(report),
             })

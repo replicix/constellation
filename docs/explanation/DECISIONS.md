@@ -682,6 +682,17 @@ access could legally take an expired lease: two writers). A steady
 heartbeat refresh (it costs PUTs forever for an event that may never
 happen). A second bucket as a witness (ADR-27).
 
+**Amendment (2026-12-23: no command releases another node's lease)**:
+`fsck --repair --force-release` is gone. A release says that the log has
+everything the tenure acknowledged, so the next claim skips the promise
+check, the group's tail and the marker, and `fsck` cannot know that. The one
+state in which only it seemed to help, fewer than `f` nodes left to promise,
+is the one where that check tells a dead holder from one working in an epoch.
+What the operator can do is in one place, "No node takes the lease over" in
+[Durability and failover](../reference/features/durability-and-failover.md#no-node-takes-the-lease-over),
+and the messages point there. An `f` above 0 with few nodes leads there: for
+them the default, 0, is the right value.
+
 **Amendment (capture under an epoch hold)**: the hold owner's epoch
 journal is speculation in ADR-19's sense — captured with before-images,
 under the epoch its flush will ship under: the carried lease's epoch

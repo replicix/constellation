@@ -3451,13 +3451,6 @@
     "FsckRunParams": {
       "description": "`fsck.run`.",
       "properties": {
-        "force_release": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "repair": {
           "default": false,
           "type": "boolean"

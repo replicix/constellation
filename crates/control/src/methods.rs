@@ -42,7 +42,7 @@
 //! | destructive or cluster-wide | admin | `node.leave/handoff/lifecycle`, `prune.run`, `gc.run`, `fsck.run`, `snapshot.delete/delete_many`, `snapshot.policy.set/remove/pause`, `snapshot.sched.run`, `locks.*`, `repair.abandon`, `quota.set`, `view.mount/unmount`, `browse.delete`, `fs.create/import/export/passwd/unlock` |
 //!
 //! `fsck.run` is admin although a dry run only reads: one method, one role,
-//! and the same method repairs and force-releases. `browse.xattr` is
+//! and the same method repairs. `browse.xattr` is
 //! operator and audited although `Get`/`List` only read: the role is a
 //! property of the method, not of its arguments. `fs.export` is admin but
 //! not audited (it changes nothing); it can name credential sources.
