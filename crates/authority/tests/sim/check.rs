@@ -1181,6 +1181,78 @@ pub fn inode_numbers_unique<'a>(
     Ok(())
 }
 
+/// The `Stats` that tell a state, not a count.
+const LAST: [&str; 7] = [
+    "floor_lag",
+    "floor_pins",
+    "deps_cap_open",
+    "deps_cap_oldest_ms",
+    "deleg_last_freeze_ms",
+    "deleg_last_freeze_gen",
+    "deleg_last_silent_gen",
+];
+
+/// A node's counters over all its incarnations: those `before` the running one,
+/// and its own (`now`). A high-water mark (`max` in its name) is the highest of
+/// them, a state (`LAST`) is the running one's, everything else is added up.
+pub fn add_incarnation(before: &Stats, now: &Stats) -> Stats {
+    use serde_json::Value;
+    fn join(name: &str, before: &Value, now: &mut Value) {
+        if let (Value::Array(before), Value::Array(now)) = (before, &mut *now) {
+            for (b, n) in before.iter().zip(now) {
+                join(name, b, n);
+            }
+            return;
+        }
+        let (b, n) = (
+            before.as_u64().expect("a counter"),
+            now.as_u64().expect("a counter"),
+        );
+        let high_water = name.contains("_max") || name == "inbox_largest_batch_ops";
+        *now = if high_water { b.max(n) } else { b + n }.into();
+    }
+    if *before == Stats::default() {
+        return *now;
+    }
+    let before = serde_json::to_value(before).expect("counters");
+    let mut sum = serde_json::to_value(now).expect("counters");
+    for (name, now) in sum.as_object_mut().expect("a struct") {
+        if !LAST.contains(&name.as_str()) {
+            join(name, &before[name], now);
+        }
+    }
+    serde_json::from_value(sum).expect("counters")
+}
+
+#[test]
+fn incarnations_add_up_by_the_kind_of_counter() {
+    let of = |n: u64| {
+        let mut s = Stats {
+            segments_shipped: n,
+            settle_dur_ms_max: n,
+            inbox_largest_batch_ops: n,
+            deps_cap_open: n,
+            ..Stats::default()
+        };
+        s.ack_classes[2] = n;
+        s
+    };
+    for (before, now) in [(5, 3), (3, 5), (5, 0), (0, 5)] {
+        let want = {
+            let mut s = of(before + now);
+            s.settle_dur_ms_max = before.max(now);
+            s.inbox_largest_batch_ops = before.max(now);
+            s.deps_cap_open = now;
+            s
+        };
+        assert_eq!(add_incarnation(&of(before), &of(now)), want);
+    }
+    let names = serde_json::to_value(Stats::default()).unwrap();
+    for name in LAST {
+        assert!(names.get(name).is_some(), "{name}");
+    }
+}
+
 /// W6: what the sealed-tail gates of one node did, summed over its
 /// incarnations (a restart builds a new core whose `Stats` start at zero, and
 /// the re-ship that counted a cut cleared the tail in its own transaction:

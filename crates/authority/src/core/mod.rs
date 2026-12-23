@@ -1045,6 +1045,8 @@ impl Config {
 /// production counter it replaced (`SpoolInfo`, `ForwardState`,
 /// `InboxStats`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+// (The simulation adds up a node's incarnations by field.)
+#[cfg_attr(feature = "test-util", derive(serde::Serialize, serde::Deserialize))]
 pub struct Stats {
     pub rounds_completed: u64,
     pub segments_shipped: u64,

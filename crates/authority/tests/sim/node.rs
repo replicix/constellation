@@ -322,17 +322,12 @@ pub struct Shared {
     /// that answers them from the archive, read as rolled back after that
     /// answer).
     pub queued_seen: Mutex<BTreeSet<(Rid, u64)>>,
-    /// `Stats::ungated_shadows` of this node's earlier incarnations.
-    pub ungated_shadows_before: AtomicU64,
+    /// The counters of this node's earlier incarnations (`NodeHandle::stats`):
+    /// a restarted node starts its own from zero.
+    pub stats_before: Mutex<Stats>,
     /// A release of this node is held on read recalls, or cut and waiting
     /// for them (`FaultKind::SuspendWhenReleaseHeld` watches it).
     pub release_open: AtomicBool,
-    /// `Stats::settle_frozen_asks` of this node's earlier incarnations.
-    pub settle_asks_before: AtomicU64,
-    /// Round 9: the delegate-stream resume counters of this node's earlier
-    /// incarnations (`resume_counts`): a rebooted node starts its `Stats`
-    /// from zero, so a root that sent resumes and then restarted lost them.
-    pub resumes_before: Mutex<[u64; 11]>,
     /// `Meta::unjustified_ships` of this node's earlier incarnations (a meta
     /// that did not survive the restart; plan 46 M0.4).
     pub unjustified_ships_before: AtomicU64,
@@ -966,10 +961,8 @@ impl NodeHandle {
             tentative: Mutex::new(BTreeSet::new()),
             rolled_back_at: Mutex::new(BTreeMap::new()),
             queued_seen: Mutex::new(BTreeSet::new()),
-            ungated_shadows_before: AtomicU64::new(0),
+            stats_before: Mutex::new(Stats::default()),
             release_open: AtomicBool::new(false),
-            settle_asks_before: AtomicU64::new(0),
-            resumes_before: Mutex::new([0; 11]),
             unjustified_ships_before: AtomicU64::new(0),
             journaled_refusals: Mutex::new(BTreeSet::new()),
             commits: env.commits.clone(),
@@ -1421,6 +1414,15 @@ impl NodeHandle {
 
     pub fn view(&self) -> CoreView {
         self.shared.view.lock().unwrap().clone()
+    }
+
+    /// The node's counters over all its incarnations (`CoreView::stats` are the
+    /// running one's).
+    pub fn stats(&self) -> Stats {
+        super::check::add_incarnation(
+            &self.shared.stats_before.lock().unwrap(),
+            &self.view().stats,
+        )
     }
 
     /// Plan 30 §M10: report the node's epoch state to its core.

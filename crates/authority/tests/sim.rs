@@ -258,6 +258,35 @@ fn bug_b_config() -> SimConfig {
     }
 }
 
+/// A node that crashes and comes back reports what it counted before the crash
+/// too: the nodes shipped every segment that landed, but for the marker of the
+/// takeover, which is not counted, and one in flight at the crash.
+#[test]
+fn a_restarted_nodes_counters_keep_what_it_counted_before_the_crash() {
+    for seed in 0..10 {
+        let cfg = SimConfig {
+            faults: vec![ScheduledFault {
+                at_ms: 1_200,
+                kind: FaultKind::CrashHolder {
+                    restart_ms: Some(2_000),
+                    keep_journal: true,
+                },
+            }],
+            random_faults: 0,
+            clock_faults: false,
+            ..SimConfig::default()
+        };
+        let r = run_seed(seed, cfg).expect("the run");
+        assert_eq!(r.faults.len(), 1, "seed {seed}: the holder crashed");
+        let shipped: u64 = r.stats.values().map(|s| s.segments_shipped).sum();
+        let landed = r.segments_landed.0;
+        assert!(
+            shipped <= landed && landed - shipped <= 2,
+            "seed {seed}: {shipped} segments counted, {landed} landed"
+        );
+    }
+}
+
 /// Replay one seed with `AUTHORITY_SIM_SEED` (and `AUTHORITY_SIM_CONFIG`
 /// = `default` | `buga` | `bugb` | `s3:<i>` | `single` | `long` | `inbox` |
 /// `long-sessions` | `sessions` | `sessions-inbox` | `plain` (the default

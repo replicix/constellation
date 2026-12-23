@@ -2640,9 +2640,8 @@ impl Cluster {
             .unwrap_or_default();
         // Plan 43 C2f: the oracle's dating of the rolled-back rows (the
         // replay queue survives with the journal: an entry queued before the
-        // crash keeps its date) and the shadows counted outside the commit
-        // rule, over every incarnation.
-        let (rolled_back_at, queued_seen, ungated_before, unjustified_before) = self
+        // crash keeps its date), and the counters over every incarnation.
+        let (rolled_back_at, queued_seen, stats_before, unjustified_before) = self
             .nodes
             .lock()
             .unwrap()
@@ -2651,10 +2650,7 @@ impl Cluster {
                 (
                     old.shared.rolled_back_at.lock().unwrap().clone(),
                     old.shared.queued_seen.lock().unwrap().clone(),
-                    old.shared
-                        .ungated_shadows_before
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        + old.view().stats.ungated_shadows,
+                    old.stats(),
                     // (A kept meta is the same object: counted once, at the end.)
                     old.shared
                         .unjustified_ships_before
@@ -2667,39 +2663,16 @@ impl Cluster {
                 )
             })
             .unwrap_or_default();
-        let asks_before = self
-            .nodes
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|old| {
-                old.shared
-                    .settle_asks_before
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    + old.view().stats.settle_frozen_asks
-            })
-            .unwrap_or_default();
-        let resumes_before = self
-            .nodes
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|old| {
-                let st = old.view().stats;
-                let mut c = *old.shared.resumes_before.lock().unwrap();
-                for (c, n) in c.iter_mut().zip(resume_counts_of(&st)) {
-                    *c += n;
-                }
-                c
-            })
-            .unwrap_or_default();
-        let rebuilds = self.nodes.lock().unwrap().get(&id).map(|old| {
+        let counted = self.nodes.lock().unwrap().get(&id).map(|old| {
             (
                 old.shared
                     .rebuilds_ok
                     .load(std::sync::atomic::Ordering::Relaxed),
                 old.shared
                     .rebuilds_failed
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                old.shared
+                    .held_processed_late
                     .load(std::sync::atomic::Ordering::Relaxed),
             )
         });
@@ -2708,10 +2681,11 @@ impl Cluster {
             // (Its synced rows survived: a group member that holds a tail.)
             self.env.oracles.reach.journal_kept(id);
         }
-        if let Some((ok, failed)) = rebuilds {
+        if let Some((ok, failed, late)) = counted {
             let ord = std::sync::atomic::Ordering::Relaxed;
             handle.shared.rebuilds_ok.store(ok, ord);
             handle.shared.rebuilds_failed.store(failed, ord);
+            handle.shared.held_processed_late.store(late, ord);
         }
         handle.shared.tentative.lock().unwrap().extend(tentative);
         *handle.shared.floor_ms.lock().unwrap() = floors;
@@ -2719,15 +2693,7 @@ impl Cluster {
         if meta_kept {
             *handle.shared.queued_seen.lock().unwrap() = queued_seen;
         }
-        handle
-            .shared
-            .ungated_shadows_before
-            .store(ungated_before, std::sync::atomic::Ordering::Relaxed);
-        handle
-            .shared
-            .settle_asks_before
-            .store(asks_before, std::sync::atomic::Ordering::Relaxed);
-        *handle.shared.resumes_before.lock().unwrap() = resumes_before;
+        *handle.shared.stats_before.lock().unwrap() = stats_before;
         handle
             .shared
             .unjustified_ships_before
@@ -8754,7 +8720,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             }
         }
         report.by_req_at_quiesce += n.view().by_req_len;
-        report.stats.insert(id, n.view().stats);
+        report.stats.insert(id, n.stats());
         report.floor_truncated += n.meta.session().stats().floor_truncated;
         report.floor_join_truncated = constellation_meta::locks::floor_join_truncated_here()
             .saturating_sub(floor_join_before);
@@ -9670,8 +9636,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 stats.tail_own_gated_beyond_gap, report.stats
             ));
         }
-        // W6: the last incarnation's own count (the oracle's sum over every
-        // incarnation, `oracles.gate`, is checked below as well).
+        // W6 (the oracle's own sum, `oracles.gate`, is checked below as well).
         if stats.tail_beyond_gap_cut > 0 {
             return Err(format!(
                 "node {id}: {} committed row(s) of a sealed tail cut at the gate (tail_beyond_gap_cut)\n  stats: {:#?}",
@@ -10913,28 +10878,10 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     // one installed for an answer its sequencer did not say is committed is
     // an answer outside the commit rule that the I1 oracle judged at the
     // sequencer (or a non-stealable one's: none in a `strict_commit` run).
-    report.settle_frozen_asks = report
-        .stats
-        .values()
-        .map(|s| s.settle_frozen_asks)
-        .sum::<u64>()
-        + cluster
-            .ids()
-            .into_iter()
-            .map(|id| {
-                cluster
-                    .get(id)
-                    .shared
-                    .settle_asks_before
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
-            .sum::<u64>();
-    for id in cluster.ids() {
-        let n = cluster.get(id);
-        let before = *n.shared.resumes_before.lock().unwrap();
-        let now = resume_counts_of(&n.view().stats);
-        for (i, c) in report.resume_counts.iter_mut().enumerate() {
-            *c += before[i] + now[i];
+    report.settle_frozen_asks = (report.stats.values()).map(|s| s.settle_frozen_asks).sum();
+    for stats in report.stats.values() {
+        for (c, n) in report.resume_counts.iter_mut().zip(resume_counts_of(stats)) {
+            *c += n;
         }
     }
     // (Printed before the verdict, so a failing seed shows them too.)
@@ -10945,22 +10892,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             report.seed
         );
     }
-    report.ungated_shadows = report
-        .stats
-        .values()
-        .map(|s| s.ungated_shadows)
-        .sum::<u64>()
-        + cluster
-            .ids()
-            .into_iter()
-            .map(|id| {
-                cluster
-                    .get(id)
-                    .shared
-                    .ungated_shadows_before
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
-            .sum::<u64>();
+    report.ungated_shadows = report.stats.values().map(|s| s.ungated_shadows).sum();
     // Plan 46 M0.4: a delegate row of a generation the log never granted
     // reached the shipper (a takeover that missed its strand).
     report.unjustified_ships = cluster
