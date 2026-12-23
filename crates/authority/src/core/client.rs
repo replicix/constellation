@@ -1759,6 +1759,17 @@ impl Core {
                 self.finish(now, rid, outcome, replica, out);
                 continue;
             }
+            // It leaves this node, but not ahead of what came into the queue while it
+            // was here: it stays at the gate until that is done.
+            let c = &self.clients[&rid];
+            if !c.settle {
+                if self.queue_gate_blocks(rid, &c.op, replica) {
+                    continue;
+                }
+                if self.hold_for_lost_deps(now, rid, replica, out) {
+                    continue;
+                }
+            }
             if let Some(c) = self.clients.get_mut(&rid) {
                 c.phase = Phase::WaitingLease;
             }

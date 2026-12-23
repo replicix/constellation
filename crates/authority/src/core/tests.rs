@@ -107853,6 +107853,83 @@ mod route_fence_carriage {
         }
         assert_eq!(h.core.in_doubt_evicted_max, None);
     }
+
+    /// A newer change of a file waits at the gate for one that is on its way to the
+    /// holder. The holder is deposed: an older change that it had answered goes into
+    /// the queue, and the one on its way ends in doubt. The one at the gate leaves this
+    /// node behind the queued one, or that one lands on top of it.
+    #[test]
+    fn an_op_that_leaves_the_gate_goes_behind_what_is_queued() {
+        for delegation in [false, true] {
+            let mut h = requester();
+            h.core.cfg.delegation = delegation;
+            let [queued, sent, waits, last] = [7, 8, 9, 10].map(|seq| h.rid(seq));
+            let write = |rid: Rid| MutateOp::SetXattr {
+                ino: ROOT_INO,
+                name: "user.v".into(),
+                value: rid.seq.to_string().into_bytes(),
+                mode: 0,
+            };
+            let mut out = Vec::new();
+            for rid in [sent, waits, last] {
+                out.extend(h.step(Event::Submit {
+                    rid,
+                    op: write(rid),
+                    policy: Policy::Client,
+                    tag: Default::default(),
+                }));
+            }
+            assert_eq!(
+                h.core.clients[&waits].phase,
+                client::Phase::Gated,
+                "premise"
+            );
+            h.meta
+                .queue_replay(queued, &write(queued), &Default::default())
+                .unwrap();
+            h.core.finish_in_doubt(h.clk(), sent, &h.meta, &mut out);
+            let mut left = Vec::new();
+            for _ in 0..20 {
+                let mut answers = Vec::new();
+                for (_, msg) in sends(&out) {
+                    let PeerMsg::MutateRequest { req, rid, .. } = msg else {
+                        continue;
+                    };
+                    left.push(rid.seq);
+                    let records = vec![
+                        LogRecord::SetXattr {
+                            ino: ROOT_INO,
+                            name: "user.v".into(),
+                            value: rid.seq.to_string().into_bytes(),
+                            time_ns: 1,
+                        },
+                        LogRecord::Completed { rid: *rid },
+                    ];
+                    let done = MutateOutcome::Accepted { epoch: 7, records };
+                    let mut answer = reply_from(2, *req, done, 0);
+                    if let Event::Peer {
+                        msg: PeerMsg::MutateReply { base, .. },
+                        ..
+                    } = &mut answer
+                    {
+                        *base = Some(0);
+                    }
+                    answers.push(answer);
+                }
+                out = answers.into_iter().flat_map(|a| h.step(a)).collect();
+                h.advance(h.core.cfg.replay_drain_ms);
+                h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+                let now = h.clk().wait;
+                let due: Vec<TimerId> = (h.core.timers.iter())
+                    .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now))
+                    .map(|(id, _)| *id)
+                    .collect();
+                out.extend(due.into_iter().flat_map(|id| h.step(Event::Timer { id })));
+            }
+            let expected = [sent, queued, waits, last].map(|rid| rid.seq);
+            assert_eq!(left, expected, "delegation {delegation}");
+        }
+    }
 }
 
 /// ADR-47, the delegate fence: a node runs (or parks) a forward under one
@@ -117892,9 +117969,277 @@ mod root_own_sticky {
         }
     }
 
+    /// The ops of one file at a lone root, and what their clients heard.
+    struct OneFile {
+        h: Harness,
+        name: &'static str,
+        /// (`None`: it was removed.)
+        file: Option<Ino>,
+        /// Each op, and the ones that were done before it was made. (Of two that are under
+        /// way at the same time either may be first.)
+        made: Vec<(Rid, MutateOp, Vec<Rid>)>,
+        /// Whether the op is done or refused.
+        told: BTreeMap<Rid, bool>,
+        /// Those that got no answer.
+        to_ask: BTreeSet<Rid>,
+        /// The rids that the log has.
+        log: Vec<Rid>,
+        state: u64,
+        /// What happened, for a failure.
+        moves: Vec<String>,
+    }
+
+    impl OneFile {
+        fn new(case: u64) -> Self {
+            let (mut h, _dirs) = root_with_peer(Some(500));
+            ship_all(&mut h);
+            now_lone(&mut h);
+            let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+            ship_all(&mut h);
+            OneFile {
+                h,
+                name: "f",
+                file: Some(file),
+                made: Vec::new(),
+                told: BTreeMap::new(),
+                to_ask: BTreeSet::new(),
+                log: Vec::new(),
+                state: (case + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                moves: Vec::new(),
+            }
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            self.state % n
+        }
+
+        /// The next op, and whether it writes the file's content.
+        fn make(&mut self) -> (Rid, MutateOp, bool) {
+            let n = self.made.len() as u64 + 1;
+            let what = self.below(8);
+            let size = 1 + self.below(12);
+            let other = if self.name == "f" { "g" } else { "f" };
+            let (parent, name) = (ROOT_INO, self.name.to_string());
+            let op = match (self.file, what) {
+                (None, _) => {
+                    let ino = ROOT_INO + 1_000_000 + n;
+                    self.file = Some(ino);
+                    MutateOp::Create {
+                        parent,
+                        name,
+                        ino,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                    }
+                }
+                (Some(file), 0..=2) => truncate_to(file, size),
+                (Some(file), 3..=5) => commit_of(file, None, &vec![n as u8; size as usize]),
+                (Some(_), 6) => {
+                    self.name = other;
+                    MutateOp::Rename {
+                        parent,
+                        name,
+                        new_parent: ROOT_INO,
+                        new_name: other.into(),
+                        noreplace: false,
+                    }
+                }
+                (Some(_), _) => {
+                    self.file = None;
+                    MutateOp::Unlink { parent, name }
+                }
+            };
+            // (Not in the order of the rids.)
+            let rid = self.h.rid(200 - n);
+            self.moves.push(format!("make {}", rid.seq));
+            let before = self.told.keys().chain(&self.to_ask).copied().collect();
+            self.made.push((rid, op.clone(), before));
+            let content = matches!(op, MutateOp::Setattr { .. } | MutateOp::SetManifest { .. });
+            (rid, op, content)
+        }
+
+        fn hear(&mut self, out: &[Action]) {
+            for (rid, reply) in replies(out) {
+                self.moves.push(format!(
+                    "{} hears {}",
+                    rid.seq,
+                    format!("{reply:?}").chars().take(16).collect::<String>()
+                ));
+                if matches!(reply, ClientReply::InDoubt) {
+                    self.to_ask.insert(rid);
+                    continue;
+                }
+                let done = matches!(reply, ClientReply::Outcome(MutateOutcome::Accepted { .. }));
+                assert_eq!(self.told.insert(rid, done), None, "{rid:?} hears twice");
+            }
+        }
+
+        /// Whether the op that is asked for was still in the queue.
+        fn ask(&mut self, rid: Rid) -> bool {
+            self.to_ask.remove(&rid);
+            self.moves.push(format!("ask {}", rid.seq));
+            let queued = queued_rids(&self.h).contains(&rid);
+            let of = self.made.iter().find(|(of, ..)| *of == rid).unwrap();
+            let out = submit_in_doubt(&mut self.h, rid, &of.1.clone());
+            self.hear(&out);
+            queued
+        }
+
+        fn ship(&mut self) {
+            self.moves.push("ship".into());
+            self.log.extend(journaled(&self.h));
+            let out = ship_all(&mut self.h);
+            self.hear(&out);
+        }
+
+        fn drain(&mut self) {
+            self.moves.push("drain".into());
+            let mut out = drain_for(&mut self.h, 1);
+            out.extend(some_ticks(&mut self.h));
+            self.hear(&out);
+        }
+    }
+
+    /// What the two names stand for.
+    fn both_names(meta: &constellation_meta::Meta) -> [Option<(Ino, u64, Option<Vec<u8>>)>; 2] {
+        ["f", "g"].map(|name| {
+            let ino = meta.child_ino(ROOT_INO, name).unwrap()?;
+            let size = meta.getattr(ino).unwrap().unwrap().size;
+            Some((ino, size, Replica::manifest(meta, ino)))
+        })
+    }
+
     fn run_as_lone(meta: &constellation_meta::Meta, rid: Rid, op: &MutateOp) {
         let _class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
         constellation_meta::execute_mutate(meta, op, Some(rid)).unwrap();
+    }
+
+    /// Writes, truncations, renames, an unlink and a create, all of one file, ran at a
+    /// lone root. It loses the lease and gets it again at any step, more than once. Some
+    /// clients got no answer, and ask at any step. New ops come at any step. The log has
+    /// each op whose client was told that it is done, once, behind those that were done
+    /// before it was made, and no other. The file is as if they had run in that order.
+    #[test]
+    fn the_changes_of_a_file_are_what_the_clients_were_told() {
+        let (mut lost_twice, mut asked_while_queued) = (0, 0);
+        let mut wrong = Vec::new();
+        for case in 0..400 {
+            let mut f = OneFile::new(case);
+            let mut unanswered = Vec::new();
+            for _ in 0..2 + f.below(3) {
+                let (rid, op, content) = f.make();
+                run_as_lone(&f.h.meta, rid, &op);
+                // (Nobody uses a new name before it knows what became of the old.)
+                if content && f.below(3) == 0 {
+                    unanswered.push(rid);
+                    f.to_ask.insert(rid);
+                } else {
+                    f.told.insert(rid, true);
+                }
+            }
+            let (mut losses, mut holds) = (0, true);
+            for step in 0..12 {
+                let mut out = Vec::new();
+                match (holds, f.below(8)) {
+                    (true, what) if step == 0 || what == 0 => {
+                        f.moves.push("lose".into());
+                        lose_the_lease(&mut f.h, &unanswered, &mut out);
+                        unanswered.clear();
+                        holds = false;
+                        losses += 1;
+                    }
+                    (false, 0..=2) => {
+                        f.moves.push("regain".into());
+                        regain_the_lease(&mut f.h, &mut out);
+                        holds = true;
+                    }
+                    (true, 1) => f.ship(),
+                    (_, 3) => {
+                        let (rid, op, _) = f.make();
+                        out = f.h.step(Event::Submit {
+                            rid,
+                            op,
+                            policy: Policy::Client,
+                            tag: Default::default(),
+                        });
+                    }
+                    (true, _) => f.drain(),
+                    (false, _) => {}
+                }
+                f.hear(&out);
+                for rid in f.to_ask.clone() {
+                    if f.below(4) == 0 {
+                        asked_while_queued += u64::from(f.ask(rid));
+                    }
+                }
+                if !holds {
+                    let mut out = Vec::new();
+                    tick_without_a_holder(&mut f.h, &mut out);
+                    f.hear(&out);
+                }
+            }
+            lost_twice += u64::from(losses > 1);
+            if !holds {
+                let mut out = Vec::new();
+                regain_the_lease(&mut f.h, &mut out);
+                f.hear(&out);
+            }
+            let since = f.h.now;
+            let waits = |f: &OneFile| f.told.len() < f.made.len() || !queued_rids(&f.h).is_empty();
+            while waits(&f) && f.h.now.since(since) < 8_000 {
+                for rid in f.to_ask.clone() {
+                    f.ask(rid);
+                }
+                f.drain();
+                f.ship();
+            }
+            f.ship();
+
+            let is_done = |rid: &Rid| f.told.get(rid) == Some(&true);
+            let place = |rid: &Rid| f.log.iter().position(|of| of == rid);
+            let in_order = f.log.len() == f.told.values().filter(|done| **done).count()
+                && f.made.iter().filter(|(rid, ..)| is_done(rid)).all(|made| {
+                    let (rid, _, before) = made;
+                    let mut before = before.iter().filter(|rid| is_done(rid));
+                    place(rid).is_some() && before.all(|other| place(other) < place(rid))
+                });
+            let expected = OneFile::new(case).h.meta;
+            for rid in f.log.iter().filter(|rid| is_done(rid)) {
+                let made = f.made.iter().find(|(of, ..)| of == rid).unwrap();
+                run_as_lone(&expected, *rid, &made.1);
+            }
+            let as_told = both_names(&f.h.meta) == both_names(&expected);
+            if waits(&f) || !in_order || !as_told {
+                let seqs = |rids: &[Rid]| rids.iter().map(|r| r.seq).collect::<Vec<_>>();
+                let made: Vec<_> = (f.made.iter())
+                    .map(|(rid, op, _)| {
+                        let op = format!("{op:?}");
+                        let op = op.split(' ').next().unwrap_or_default().to_string();
+                        (rid.seq, f.told.get(rid), op)
+                    })
+                    .collect();
+                let live: Vec<_> = (f.h.core.clients.iter())
+                    .map(|(rid, c)| format!("{} {:?}", rid.seq, c.phase))
+                    .collect();
+                let queue = f.h.meta.pending_replays().unwrap();
+                let queue: Vec<_> = (queue.iter())
+                    .map(|q| (q.rid.seq, q.foreign, q.refused.is_some()))
+                    .collect();
+                wrong.push(format!(
+                    "case {case}: log {:?}, in order {in_order}, as told {as_told}, made {made:?}, \
+                     live {live:?}, queue {queue:?}, moves {:?}",
+                    seqs(&f.log),
+                    f.moves,
+                ));
+            }
+        }
+        let reached = (lost_twice, asked_while_queued);
+        assert!(lost_twice > 100 && asked_while_queued > 100, "{reached:?}");
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// The writer asks for its commit with a token that no longer covers the file: the
