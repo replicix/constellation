@@ -96824,6 +96824,34 @@ mod step9_one_stream_per_node {
         );
     }
 
+    /// Such a cut below a row that a rebuild took asks the root to seal the
+    /// stream's backup: it may have the row.
+    #[test]
+    fn a_due_cut_below_a_lost_row_asks_for_the_backups_rows() {
+        let (mut h, d1, _d2, _d3, _f1, _f2) = delegate_of_three();
+        let until = h.clk().wait.plus(5_000);
+        h.meta.read_delegations().grant(2, d1, until);
+        let out = release_request(&mut h, 5, vec![d1]);
+        let r1 = sends(&out)
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                PeerMsg::DelegationRecall { req, .. } => Some(*req),
+                _ => None,
+            })
+            .expect("recall");
+        let d = h.core.dl.mine.get_mut(&7).unwrap();
+        d.lost_from = Some(2);
+        d.row_lost = true;
+        d.stopped = true;
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::DelegationRecalled { req: r1 },
+        });
+        assert_eq!(h.core.stats.deleg_cut_rowless_after, 1);
+        let note = release_note_to(&out, 1).unwrap_or_else(|| panic!("no note: {out:?}"));
+        assert_eq!((note.end_at, note.seal), (Some(1), true), "{note:?}");
+    }
+
     /// ADR-64 (review S-1): a whole release journaled while a cut waits for
     /// its row (the cut's grant expired by the clock before its timer) takes
     /// the cut into its note: no row of the cut follows the stream's.
@@ -103002,6 +103030,26 @@ mod step5_sticky_release {
         let at: Vec<u64> = rows.iter().map(|(idx, ..)| *idx).collect();
         assert_eq!(at, [2, 3, 4, 5], "premise");
         (h, a, d, f5, log)
+    }
+
+    /// A decided drop on the stream goes first: the stream goes on until the drop
+    /// is applied or cancelled, and only then ends below the hole.
+    #[test]
+    fn a_stream_with_a_hole_goes_on_while_a_drop_is_decided() {
+        let (mut h, _, log, sent, _) = holder_rebuilt_with_an_unsent_row(false, true, false);
+        let mut r = root_from_log(1, &log);
+        // (Its record is above the hole: the rows below it are still sent.)
+        h.meta.put_stream_drop_plan_for_tests(99, 7, 9);
+        assert!(h.meta.stream_drop_pending(7), "premise");
+        talk(&mut h, &mut r, sent);
+        let d = &h.core.dl.mine[&7];
+        assert!(!d.row_lost && !d.stopped);
+        h.meta.drop_held_cancel(99).unwrap();
+        talk(&mut h, &mut r, Vec::new());
+        talk(&mut h, &mut r, Vec::new());
+        assert_eq!(h.core.stats.deleg_rows_lost_stopped, 1);
+        let (_, log) = settle(&mut h, &mut r);
+        assert_eq!(times_made(&log, "f1"), 1);
     }
 
     /// It ends the stream at its start, and all it answered is done once, in order.
