@@ -2721,6 +2721,16 @@ pub fn scope_caller() -> Option<ScopeCaller> {
     })
 }
 
+/// Whether the caller of the op this thread serves lost a lock it still has
+/// ([`ClusterLocks::owner_fenced`]; `false` outside a scope).
+pub fn caller_fenced() -> bool {
+    SCOPE.with(|s| {
+        let s = s.borrow();
+        s.as_ref()
+            .is_some_and(|st| st.locks.owner_fenced(st.pid, st.lock_owner) == Fence::Fenced)
+    })
+}
+
 /// The fencing token for a mutation of the op this thread serves (empty
 /// outside a scope, or for a caller that holds no lock). Which grants it
 /// names is worked out once per op, at its first call, which counts the

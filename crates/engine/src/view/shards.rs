@@ -744,6 +744,9 @@ impl View {
         }
         // (What a refused first write left holds nothing.)
         self.drop_writes(ino);
+        // Its token is the one of a lock that is still good here: a grant that
+        // comes while the sequencer is asked is not taken for it.
+        crate::locks::current_tag_for(|| vec![ino])?;
         self.stage_under(ino, None)?;
         self.quota_check(ino, size)?;
         Ok(Some(self.truncates.begin(ino)))

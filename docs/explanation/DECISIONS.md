@@ -10600,7 +10600,12 @@ live grant, judged exactly at its owner, after the next holder's writes
   stamp, and a publication past its own check would commit them. So the stamp is
   taken where they are staged, and a change that finds a taint there, or a local
   lock that no grant covers, fails with `EIO` and stages nothing
-  (`LockTables::stage_under`).
+  (`LockTables::stage_under`). Nor may it take the stamp of F's next grant, which a
+  second program here may have brought meanwhile: once the stamp is chosen, the
+  owner fence is asked again (`caller_fenced`). It names the change's own program,
+  so what the second one writes is not refused. A page's writeback has no program to
+  ask about; its check is F's quarantine, whose sequence number shows that a grant
+  ended in between, whatever came after it (ADR-92).
   The publication itself (`flush_inode`, the one path of every close,
   release, `fsync`, `O_SYNC` write, `syncfs`, release flush and rename out
   of scratch) names the current id of the stamp's lineage as a file token,

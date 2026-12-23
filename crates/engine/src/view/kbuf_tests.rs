@@ -388,10 +388,15 @@ impl Env {
 
     /// `id` held here on the file, recalled (a release is under way).
     fn hold(&self, id: GrantId, ms: u64) {
-        self.hold_on(self.file, id, ms)
+        self.hold_on(self.file, id, ms, true)
     }
 
-    fn hold_on(&self, file: Ino, id: GrantId, ms: u64) {
+    /// A grant that no other node waits for: any program here may lock under it.
+    fn grant(&self, id: GrantId) {
+        self.hold_on(self.file, id, 60_000, false)
+    }
+
+    fn hold_on(&self, file: Ino, id: GrantId, ms: u64, recalled: bool) {
         let now = crate::locks::now().honour;
         let until = now.plus(ms);
         self.locks().install_held(
@@ -402,10 +407,10 @@ impl Env {
                 until,
                 renew_at: until,
                 owner: 9,
-                recalled: true,
+                recalled,
                 position: constellation_meta::Position::ZERO,
                 renewing: None,
-                releasing: true,
+                releasing: recalled,
                 first_use: false,
                 idle_since: None,
                 installed: now,
@@ -770,50 +775,51 @@ fn k31_a_publication_right_after_a_late_writeback_does_not_commit_it() {
     );
 }
 
-/// K32: a write, truncate, allocation or copy is past its fence and waits for the
-/// file's operation lock while the grant ends, and so does another program's `fsync`
-/// past its own fence. The change is refused: staged without a grant, that `fsync`
-/// would commit it over what the next holder wrote.
-#[test]
-fn k32_a_change_that_outlives_its_grant_before_it_is_staged_is_refused() {
-    use constellation_vfs::{CopyFlags, Durability, FallocateMode, Fh, OpenOwner, SetAttr};
-    #[derive(Clone, Copy, Debug)]
-    enum Change {
-        Write,
-        Truncate,
-        Allocate,
-        Copy,
-    }
-    for change in [
-        Change::Write,
-        Change::Truncate,
-        Change::Allocate,
-        Change::Copy,
-    ] {
-        let e = env();
-        let from = e.meta.create(ROOT_INO, "from", 0o644, 0, 0).unwrap().ino;
-        e.fs.do_write(from, 0, b"copy").unwrap();
-        e.fs.flush_inode(from, true).unwrap();
-        e.hold(GF, 60_000);
-        e.turn();
-        e.settle();
-        let written = || e.locks().held(e.file).expect("held").written;
-        assert!(!written());
+/// What changes a file's bytes, but for a page's writeback.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Write,
+    Truncate,
+    Allocate,
+    Copy,
+}
+
+const CHANGES: [Change; 4] = [
+    Change::Write,
+    Change::Truncate,
+    Change::Allocate,
+    Change::Copy,
+];
+
+impl Env {
+    /// `change` of the file by a program with the lock owner `owner`. Returns once
+    /// it is past its fence; the caller holds the file's operation lock, and a grant.
+    fn begin_change(
+        &self,
+        change: Change,
+        owner: Option<u64>,
+    ) -> std::thread::JoinHandle<Result<(), Code>> {
+        use constellation_vfs::{CopyFlags, FallocateMode, OpenOwner, SetAttr};
+        let caller = Caller::new(0, 0, Some(777));
+        let from = self.meta.create(ROOT_INO, "from", 0o644, 0, 0).unwrap().ino;
+        self.fs.do_write(from, 0, b"copy").unwrap();
+        self.fs.flush_inode(from, true).unwrap();
         let open = |ino, flags| {
-            let caller = Caller::new(0, 0, Some(777));
             let cx = OpCtx::new(OpKind::Open, &caller);
-            let opened = Blocking::run(|r| e.fs.open(&cx, ino, flags, OpenOwner::NONE, r));
+            let opened = Blocking::run(|r| self.fs.open(&cx, ino, flags, OpenOwner::NONE, r));
             opened.expect("open").fh
         };
-        let (source, fh) = (
-            open(from, OpenFlags::READ),
-            open(e.file, OpenFlags::READ | OpenFlags::WRITE),
-        );
-        let op = e.fs.inode_ops.lock(e.file);
-        let (fs, file) = (e.fs.clone(), e.file);
+        let source = open(from, OpenFlags::READ);
+        let fh = open(self.file, OpenFlags::READ | OpenFlags::WRITE);
+        let written = || self.locks().held(self.file).expect("held").written;
+        assert!(!written());
+        let (fs, file) = (self.fs.clone(), self.file);
         let changed = std::thread::spawn(move || {
             let caller = Caller::new(0, 0, Some(777));
-            let cx = |kind| OpCtx::new(kind, &caller);
+            let cx = |kind| OpCtx {
+                lock_owner: owner,
+                ..OpCtx::new(kind, &caller)
+            };
             let len = 4;
             match change {
                 Change::Write => Blocking::run(|r| {
@@ -842,7 +848,25 @@ fn k32_a_change_that_outlives_its_grant_before_it_is_staged_is_refused() {
             .map_err(|error| error.code())
         });
         wait_for("the change to be past its fence", written);
-        let fs = e.fs.clone();
+        changed
+    }
+}
+
+/// K32: a write, truncate, allocation or copy is past its fence and waits for the
+/// file's operation lock while the grant ends, and so does another program's `fsync`
+/// past its own fence. The change is refused: staged without a grant, that `fsync`
+/// would commit it over what the next holder wrote.
+#[test]
+fn k32_a_change_that_outlives_its_grant_before_it_is_staged_is_refused() {
+    use constellation_vfs::{Durability, Fh};
+    for change in CHANGES {
+        let e = env();
+        e.hold(GF, 60_000);
+        e.turn();
+        e.settle();
+        let op = e.fs.inode_ops.lock(e.file);
+        let changed = e.begin_change(change, None);
+        let (fs, file) = (e.fs.clone(), e.file);
         let synced = std::thread::spawn(move || {
             let caller = Caller::new(0, 0, Some(778));
             let cx = OpCtx::new(OpKind::Fsync, &caller);
@@ -859,6 +883,88 @@ fn k32_a_change_that_outlives_its_grant_before_it_is_staged_is_refused() {
         assert_eq!(e.fs.flush_inode(e.file, true), Ok(()), "{change:?}");
         let size = e.meta.getattr(e.file).unwrap().unwrap().size;
         assert_eq!(size, 0, "{change:?} was committed");
+    }
+}
+
+/// K34: as K32, by a program that holds a lock. Before its change has the operation
+/// lock, a second program here asks for a lock on another range: that discards what
+/// the lost grant left, and brings a new grant. The change is not the new grant's:
+/// another node may have held the first program's range in between. What the second
+/// program writes is.
+#[test]
+fn k34_a_change_under_a_lost_lock_is_not_staged_under_the_files_next_grant() {
+    const SECOND: u64 = 6;
+    let lock = |e: &Env, owner, start| {
+        let lock = LocalLock {
+            owner,
+            pid: 0,
+            pid_start: 0,
+            write: true,
+            start,
+            end: start + 99,
+        };
+        let done = e.locks().local_set(e.file, lock, crate::locks::now());
+        assert_eq!(done, LocalOutcome::Done);
+    };
+    // The second program writes before the first one's change is staged, or after.
+    let orders = |change| [(change, false), (change, true)];
+    for (change, before) in CHANGES.into_iter().flat_map(orders) {
+        let e = env();
+        e.grant(GF);
+        lock(&e, HOLDER, 0);
+        e.settle();
+        let op = e.fs.inode_ops.lock(e.file);
+        let changed = e.begin_change(change, Some(HOLDER));
+        assert!(e.locks().drop_held(e.file, GF));
+        // (What `setlk` does; this thread has the operation lock already.)
+        let mut w = lock_gate::Waiter::cancel(None);
+        assert_eq!(e.fs.lock_discard_tainted(e.file, &mut w), Ok(()));
+        e.grant(GG);
+        lock(&e, SECOND, 100);
+        if before {
+            e.write(100, b"second");
+        }
+        drop(op);
+        assert_eq!(changed.join().unwrap(), Err(Code::Io), "{change:?}");
+        assert_eq!(e.fs.flush_inode(e.file, true), Ok(()), "{change:?}");
+        let size = || e.meta.getattr(e.file).unwrap().unwrap().size;
+        assert_eq!(size(), if before { 106 } else { 0 }, "{change:?}");
+        assert_eq!(e.content(0, 4), [0; 4], "{change:?} was committed");
+        // The second program's own write is not refused.
+        let caller = Caller::new(0, 0, Some(778));
+        let cx = OpCtx {
+            lock_owner: Some(SECOND),
+            ..OpCtx::new(OpKind::Write, &caller)
+        };
+        let data = WriteData::Shared(bytes::Bytes::from_static(b"second"));
+        let fh = constellation_vfs::Fh(9);
+        let wrote = Blocking::run(|r| e.fs.write(&cx, e.file, fh, 100, data, OpenFlags::WRITE, r));
+        assert_eq!(wrote.map_err(|error| error.code()), Ok(6), "{change:?}");
+        assert_eq!(e.fs.flush_inode(e.file, true), Ok(()), "{change:?}");
+        assert_eq!(size(), 106, "{change:?}");
+    }
+}
+
+/// K35: a truncate that the sequencer decides carries the token of the grant it
+/// began under, not of one that came while it had no lock here.
+#[test]
+fn k35_a_truncate_on_its_way_to_the_sequencer_does_not_take_the_next_grant() {
+    let e = env();
+    e.grant(GF);
+    e.lock(HOLDER);
+    let l = e.fs.cluster_locks().expect("cluster locks").clone();
+    let _scope = l.tag_scope(None, Some(HOLDER), None);
+    let op = e.fs.inode_ops.lock(e.file);
+    let truncating = e.fs.begin_truncate(e.file, 4).expect("begun");
+    assert!(truncating.is_some());
+    drop(op);
+    assert!(e.locks().drop_held(e.file, GF));
+    e.locks().take_discard(e.file, crate::locks::now(), false);
+    e.grant(GG);
+    let tag = crate::locks::current_tag_for(|| vec![e.file]);
+    if let Ok(tag) = tag {
+        assert!(!tag.is_empty());
+        assert!(tag.0.iter().all(|token| token.grant != GG), "{tag:?}");
     }
 }
 
@@ -906,7 +1012,7 @@ fn k33_a_write_without_a_lock_is_not_refused_for_a_grant_that_ended() {
             }
         }
         let other = e.meta.create(ROOT_INO, "other", 0o644, 0, 0).unwrap().ino;
-        e.hold_on(other, GH, 60_000);
+        e.hold_on(other, GH, 60_000, true);
         let op = e.fs.inode_ops.lock(e.file);
         let (fs, file) = (e.fs.clone(), e.file);
         let written = std::thread::spawn(move || {

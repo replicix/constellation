@@ -600,23 +600,27 @@ impl View {
     /// [`Self::write_state`], after its fence (`lock_discard_tainted_for_write`).
     /// `EIO` when a grant ended since that fence (the op waited for the file's
     /// operation lock, or was throttled): staged without a stamp, the bytes would
-    /// be committed by a publication that is past its own fence.
+    /// be committed by a publication that is past its own fence. Where a second
+    /// program has brought the file's next grant since, the stamp is that one: the
+    /// caller's own fence is asked after it is taken, and refuses.
     /// Two relaxed loads while this node holds no grant, lock or taint.
     pub(super) fn stage_under(
         &self,
         ino: Ino,
         ws: Option<&WriteState>,
     ) -> Result<Option<constellation_meta::locks::GrantId>, Code> {
-        if let Some(under) = ws.and_then(|ws| ws.under) {
-            return Ok(Some(under));
-        }
         let locks = self.meta.locks();
-        if locks.nothing_to_discard() {
-            return Ok(None);
+        let under = match ws.and_then(|ws| ws.under) {
+            Some(under) => Some(under),
+            None if locks.nothing_to_discard() => return Ok(None),
+            None => locks
+                .stage_under(ino, crate::locks::now())
+                .map_err(|_| Code::Io)?,
+        };
+        if crate::locks::caller_fenced() {
+            return Err(Code::Io);
         }
-        locks
-            .stage_under(ino, crate::locks::now())
-            .map_err(|_| Code::Io)
+        Ok(under)
     }
 
     /// ADR-91 (M2 option A): the file token a publication of `ws` carries —
