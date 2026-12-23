@@ -346,6 +346,20 @@ impl<'a> Files<'a> {
         .map_err(|e| e.code())
     }
 
+    /// By path: no descriptor.
+    pub(super) fn truncate(&self, ino: Ino, size: u64) -> Result<(), Code> {
+        let set = constellation_vfs::SetAttr {
+            size: Some(size),
+            ..Default::default()
+        };
+        Blocking::run(|r| {
+            self.fs
+                .setattr(&self.cx(OpKind::Setattr), ino, None, &set, r)
+        })
+        .map(drop)
+        .map_err(|e| e.code())
+    }
+
     pub(super) fn sync_view(&self) -> Result<(), Code> {
         Blocking::run(|r| self.fs.sync_view(&self.cx(OpKind::SyncView), r)).map_err(|e| e.code())
     }
