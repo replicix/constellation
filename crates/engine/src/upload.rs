@@ -1256,7 +1256,7 @@ async fn check_in_s3(
         }
         round = now;
         // Ship what waited for these now, not when the pass ends.
-        gate.held_back(&[]);
+        gate.can_ship();
     }
     tracing::info!(
         chunks = total,

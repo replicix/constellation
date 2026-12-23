@@ -138,9 +138,16 @@ pub trait ShipGate: Send + Sync {
     fn checks(&self) -> Vec<ChunkHash>;
     /// S3 was asked for `hash`, or nothing waits for it any more.
     fn checked(&self, hash: &ChunkHash);
-    /// These chunks were enrolled again, or (empty) rows can ship now or
-    /// wait for a tail: run a round.
+    /// These chunks were enrolled again, or (empty) rows wait for a look or
+    /// a tail: run a round. One is asked for at a time, until its upload pass
+    /// begins ([`Self::pass_begins`]).
     fn held_back(&self, enrolled: &[(Ino, ChunkHash)]);
+    /// An upload pass over all files begins. It sees all that waits by now.
+    fn pass_begins(&self);
+    /// Rows may be able to ship now: run a round, whatever was asked for
+    /// before. A pass on its way may still take long, and these rows do not
+    /// need the next one. (Not for a caller that runs on every event.)
+    fn can_ship(&self);
     /// Rows of these files passed.
     fn passed(&self, inos: &[Ino]);
     /// The files whose rows wait here, oldest first (`status`).

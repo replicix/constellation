@@ -82,6 +82,7 @@ use constellation_store_s3::ChunkStore;
 use constellation_types::clock::HonourMs;
 use replicix_chunkfmt::ChunkHash;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -182,6 +183,12 @@ pub(crate) struct Gate {
     existence: Option<Weak<crate::existence::Existence>>,
     /// Asks the driver for a round.
     nudge: Box<dyn Fn() + Send + Sync>,
+    /// A round is asked for, and no upload pass has begun since: that pass
+    /// looks for whatever waits now. Rows that wait are judged on every
+    /// event of a delegate, and a round is one more event: if each judgement
+    /// asked for a round, their number would grow without end, and what
+    /// peers send would wait behind them.
+    asked: AtomicBool,
     state: Mutex<State>,
     /// Tests: how long a segment's PUT may take from here.
     #[cfg(test)]
@@ -200,6 +207,7 @@ impl Gate {
             store,
             existence: existence.as_ref().map(Arc::downgrade),
             nudge,
+            asked: AtomicBool::new(false),
             state: Mutex::default(),
             #[cfg(test)]
             put_bound: Mutex::default(),
@@ -451,6 +459,16 @@ impl ShipGate for Gate {
                 "rows wait until their chunks are checked in S3 again"
             );
         }
+        if !self.asked.swap(true, Ordering::AcqRel) {
+            (self.nudge)();
+        }
+    }
+
+    fn pass_begins(&self) {
+        self.asked.store(false, Ordering::Release);
+    }
+
+    fn can_ship(&self) {
         (self.nudge)();
     }
 
@@ -667,8 +685,11 @@ pub(crate) async fn put_segment(
     result
 }
 
-/// Look at the condemned pointer, if the gate asks for it.
+/// An upload pass over all files begins: look at the condemned pointer, if
+/// the gate asks for it.
 pub(crate) async fn look_at_rounds(gate: &dyn ShipGate, store: &ChunkStore) {
+    // (Before the look: what waits from here on may need another one.)
+    gate.pass_begins();
     if !gate.wants_round() {
         return;
     }
@@ -720,7 +741,7 @@ pub(crate) fn insert_dirty_within(
         if holders < fewest {
             fewest = holders;
             since = asked_now();
-            gate.held_back(&[]);
+            gate.can_ship();
         }
         if holders == 0 || asked_now().0.saturating_sub(since.0) >= patience {
             return Err(full);

@@ -1126,13 +1126,18 @@ fn a_write_into_a_cache_full_of_held_chunks_waits_for_the_ship() {
         Err(constellation_fs_core::CoreError::CacheFull { .. })
     ));
     assert!(cache.contains(&old_hash));
+    // (Asked for already: a pass is under way, and may take long.)
+    gate.held_back(&[]);
     nudges.store(0, Relaxed);
     std::thread::scope(|s| {
         s.spawn(|| {
             // Once the writer waits, and has asked for a round.
-            while nudges.load(Relaxed) == 0 {
+            let began = std::time::Instant::now();
+            while nudges.load(Relaxed) == 0 && began.elapsed() < Duration::from_secs(60) {
                 std::thread::yield_now();
             }
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(nudges.load(Relaxed), 1, "not on every try");
             gate.release(vec![row]);
         });
         insert(60_000).unwrap();
@@ -1395,6 +1400,88 @@ fn production() -> (Env, Arc<Watched>) {
     let (e, bucket) = watched_production(1 << 10);
     look(&e);
     (e, bucket)
+}
+
+/// A delegate judges its waiting row on every event, and a round that is asked
+/// for is one more event. It is asked for once, until its upload pass begins:
+/// asked for by each judgement, the rounds multiplied (over 60,000 a second),
+/// and a release request waited behind them until the delegation had run out.
+#[test]
+fn a_row_that_waits_asks_for_one_round() {
+    let e = writer();
+    let (ino, bytes) = uploaded_file(&e, "f", 2);
+    let chunks: std::collections::HashSet<_> =
+        bytes.chunks(CHUNK as usize).map(ChunkHash::of).collect();
+    look(&e);
+    time_passes(&e, 8 * DAY);
+    e.gate.vouched(&chunks, (0, 0));
+    e.nudges.store(0, Relaxed);
+    let judged = || {
+        for _ in 0..1_000 {
+            let sent = stream(&e);
+            assert!(!sent.iter().any(|tx| names(tx, ino)), "it has to wait");
+        }
+        e.nudges.swap(0, Relaxed)
+    };
+    assert_eq!(judged(), 1, "one look may do");
+    look(&e);
+    assert_eq!(judged(), 1, "the look was not enough: S3 is asked");
+    e.upload_round();
+    assert!(stream(&e).iter().any(|tx| names(tx, ino)));
+}
+
+fn names(tx: &DelegateTx, ino: Ino) -> bool {
+    tx.records
+        .iter()
+        .flat_map(|record| record.manifests())
+        .any(|named| named.ino == ino)
+}
+
+/// A row was judged to wait, and before it asked for a round the pass that is
+/// on its way began, or began and ended: that pass may not have seen it.
+#[test]
+fn a_row_that_begins_to_wait_during_a_pass_asks_for_another() {
+    let e = writer();
+    let asked = || e.nudges.swap(0, Relaxed);
+    asked();
+    e.gate.held_back(&[]);
+    e.gate.held_back(&[(1, ChunkHash::of(b"new"))]);
+    assert_eq!(asked(), 1, "the pass that is to come sees both");
+    look(&e);
+    e.gate.held_back(&[]);
+    assert_eq!(asked(), 1);
+    e.gate.held_back(&[]);
+    assert_eq!(asked(), 0);
+}
+
+/// The checks of a pass that has long to go find chunks in S3: what waited for
+/// them ships at once, also if a row that began to wait during the pass has
+/// asked for a round already. Asked for once for all of them.
+#[test]
+fn rows_whose_checks_are_in_do_not_wait_for_the_pass_to_end() {
+    let (e, bucket) = watched_writer();
+    uploaded_file(&e, "f", 3);
+    time_passes(&e, 8 * DAY);
+    e.meta.take_journal_grouped(10_000).unwrap();
+    let (cache, meta, store) = (e.cache.clone(), e.meta.clone(), e.store.clone());
+    let (go, pass) = bucket.stopped("HEAD", move |rt| {
+        rt.block_on(crate::upload::upload_dirty_chunks(
+            &cache,
+            &meta,
+            &store,
+            CompressionSetting::RAW,
+            &crate::upload::UploadRuntime::for_test(true),
+            None,
+            None,
+        ))
+        .unwrap();
+    });
+    e.nudges.store(0, Relaxed);
+    e.gate.held_back(&[]);
+    assert_eq!(e.nudges.swap(0, Relaxed), 1, "the pass has begun");
+    go.send(()).unwrap();
+    pass.join().unwrap();
+    assert_eq!(e.nudges.load(Relaxed), 1);
 }
 
 /// Where chunks are deleted, a delete can be on its way to a chunk the last

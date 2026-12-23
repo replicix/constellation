@@ -57126,6 +57126,57 @@ fn streaming_delegate() -> (Harness, constellation_fs_core::Ino) {
     (h, dir)
 }
 
+/// A row waits for a chunk, and nothing tells the delegate that the chunk is
+/// up: the stream's own timer sends it, within a tick.
+#[test]
+fn a_waiting_row_is_sent_by_the_tick_if_nothing_else_says_that_it_can_go() {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, last) = stream_batch(&out, 1).unwrap();
+    h.step(stream_ack(1, req, round, last));
+    let ino = h.meta.child_ino(dir, "f1").unwrap().unwrap();
+    let chunk = replicix_chunkfmt::ChunkHash::of(b"not up yet");
+    h.meta.add_pending_upload(&chunk, ino).unwrap();
+    let manifest = constellation_fs_core::Manifest {
+        layout: replicix_chunkfmt::ChunkLayout::new(4096),
+        file_len: 7,
+        chunks: constellation_fs_core::ChunkInfo::Inline([(0u64, chunk)].into()),
+    }
+    .encode();
+    let op = MutateOp::SetManifest {
+        ino,
+        base_manifest: None,
+        manifest,
+        size: 7,
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    let out = h.step(Event::Submit {
+        policy: Policy::Client,
+        rid: h.rid(2),
+        op,
+        tag: Default::default(),
+    });
+    assert_eq!(stream_batch(&out, 1), None);
+    let mut tick = |h: &mut Harness| {
+        h.advance(h.core.cfg.delegation_stream_tick_ms);
+        let due: Vec<TimerId> = h
+            .core
+            .timers
+            .iter()
+            .filter(|(_, (t, _))| matches!(t, Timer::DelegStream))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(due.len(), 1, "armed while the row waits");
+        h.step(Event::Timer { id: due[0] })
+    };
+    for _ in 0..3 {
+        assert_eq!(stream_batch(&tick(&mut h), 1), None);
+    }
+    h.meta.cancel_pending_upload(&chunk, ino).unwrap();
+    assert!(stream_batch(&tick(&mut h), 1).is_some());
+}
+
 /// The batch of generation 7 in `out` to `root`: `(req, round, first,
 /// last)`.
 fn stream_batch(out: &[Action], root: NodeId) -> Option<(OpId, u64, u64, u64)> {
