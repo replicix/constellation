@@ -5243,6 +5243,20 @@ order, a lost `SWEEP-FP` line. Record payloads still carry host-clock HLC
 stamps (segment bytes and `SWEEP-SIG stored` differ per run; schedule and
 fingerprint do not).
 
+### Does a pinned seed prove its guard?
+
+A seed that no longer reaches its guard, or stays green without it, pins
+nothing, and a change of the schedule can turn any pin into one. The check
+builds the sim with the guard in and with it taken out by a patch, and asks of
+every listed seed that it passes in the first and that the run fails in the
+second (a test's own assertion on a counter does not count):
+
+```bash
+tools/sim-pin-check.sh guard-out.patch pins.txt   # pins.txt: LABEL SEED [AUTHORITY_SIM_...=VALUE ...] a line
+```
+
+### The sweeps
+
 `sweep_config` runs any `long_*` configuration in parallel, prints every
 failing seed (`SWEEP-FAIL`), and fails at the end: `long-sessions`
 (`long_random`), `long-strict`, `long-backup` and `long-acks3`
