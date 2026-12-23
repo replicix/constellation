@@ -658,7 +658,7 @@ fn gc_verify(env: &Env, prefix: &str) -> Result<(BTreeSet<String>, u64, u64)> {
     let dir = tempfile::tempdir()?;
     let url = format!("s3://{BUCKET}/{prefix}");
     let out = std::process::Command::new(crate::client::constellation_bin())
-        .args(["gc", "verify", &url, "--s3", &url, "--state-dir"])
+        .args(["gc", "verify", "/", "--s3", &url, "--state-dir"])
         .arg(dir.path().join("state"))
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("config"))

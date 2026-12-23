@@ -1,5 +1,6 @@
 //! Constellation entry point: CLI, daemon, and FUSE mount in one binary.
 
+mod cli_target;
 mod control;
 mod daemon_lock;
 mod daemonize;
@@ -23,6 +24,7 @@ use constellation_engine::{
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use cli_target::{FsPath, RawTarget, WholeFs};
 use constellation_control::methods as cm;
 use constellation_control::proto::types as api;
 use constellation_meta::Meta;
@@ -61,7 +63,7 @@ enum Command {
         /// name with a subtree/snapshot selector ("myfs:/data"), or a
         /// literal path/selector ("/", "/data") for an ad-hoc, unregistered
         /// mount, which needs `--s3` and `--state-dir`.
-        target: String,
+        target: FsPath,
         /// Where to mount. Omit to reuse the target's stored mountpoint,
         /// or (for a bare name with no subtree) to mount every view
         /// already registered for that name.
@@ -210,7 +212,7 @@ enum Command {
         /// A name ("myfs": every view) or a name with a subtree selector
         /// ("myfs:/data": only that view). A name that is not registered
         /// here needs --state-dir, and so does a bare subtree ("/data").
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Return once the views are detached, leaving the daemon to
@@ -233,7 +235,7 @@ enum Command {
     },
     /// Verify backend capabilities (conditional writes, filesystem state).
     Doctor {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         s3: Option<String>,
     },
@@ -249,8 +251,8 @@ enum Command {
     /// descriptor refers to it any more: closed, and forgotten by the
     /// kernel).
     Daemon {
-        /// A registered name, or (with `--state-dir`) anything.
-        target: Option<String>,
+        /// A registered name; or only `--state-dir`.
+        target: Option<WholeFs>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Upgrade the running daemon in place.
@@ -356,7 +358,7 @@ enum Command {
     /// scripts); the human summary (snapshot scheduler, accounting, and the
     /// "snapshots are silently not being taken" warning) goes to stderr.
     Status {
-        target: Option<String>,
+        target: Option<WholeFs>,
         #[arg(long, conflicts_with = "state_dir")]
         s3: Option<String>,
         /// State dir of a running mount: query its control socket.
@@ -367,26 +369,26 @@ enum Command {
     Pin {
         /// `myfs`, `myfs:/data`, or (with `--state-dir`) a literal path.
         /// A bare name means the whole filesystem (root).
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     /// Stop keeping a subtree resident; its chunks become evictable.
     Unpin {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     /// List this node's pinned subtrees.
     Pins {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     /// Designate this node for exclusive local-speed writes under a
     /// subtree while it stays reachable.
     Offline {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Grant a read guarantee (pin) without write authority; other
@@ -396,20 +398,20 @@ enum Command {
     },
     /// Release this node's designation for a subtree.
     Online {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     /// List active offline designations visible to this node.
     Designations {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     /// Plan 30 §M11: delegate a directory's subtree to a node (this
     /// node must hold the lease).
     Delegate {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// The delegate's node id.
@@ -425,7 +427,7 @@ enum Command {
     /// ends when its holder releases it; `repair abandon` is the way out
     /// when the holder is unreachable).
     Undelegate {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -439,7 +441,7 @@ enum Command {
     /// example "drop pending"). An unmount and a suspension do this by
     /// themselves; this is for a planned network change.
     Release {
-        target: Option<String>,
+        target: Option<FsPath>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Subtrees to release (paths inside the file system).
@@ -451,7 +453,7 @@ enum Command {
     },
     /// Plan 30 §M11: list the live delegation table.
     Delegations {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -460,7 +462,7 @@ enum Command {
     /// current holder (plan 30 M3b; it also runs by itself on the next sync
     /// round).
     Reintegrate {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -472,7 +474,7 @@ enum Command {
     /// node's delegations are ended first (the admin form runs on the node
     /// that holds the root lease).
     Leave {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Admin form: retire a different node id. Without `--force` a node
@@ -493,7 +495,7 @@ enum Command {
     /// Change a running mount's write policy. Switching to `through`
     /// drains the durable pending-upload queue before it takes effect.
     WriteMode {
-        target: String,
+        target: WholeFs,
         mode: String,
         #[arg(long)]
         state_dir: Option<PathBuf>,
@@ -505,7 +507,7 @@ enum Command {
     /// published, the journal shipped, the lease released, P2P quiet),
     /// `resumed`, `network --reachable B --metered B`.
     Lifecycle {
-        target: String,
+        target: WholeFs,
         /// foreground, background, low-power, suspending, resumed, network.
         event: String,
         /// `suspending`: how long until the host suspends the process.
@@ -532,7 +534,7 @@ enum Command {
     },
     /// Inspect one file or directory through the running daemon.
     Inspect {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -554,7 +556,7 @@ enum Command {
     /// Create an ordinary writable subtree from a snapshot.
     Clone {
         /// `myfs:/path@name` or (with `--state-dir`) a literal selector.
-        target: String,
+        target: FsPath,
         /// Plain path, same filesystem as `target` implied (clone
         /// cannot cross filesystems).
         destination: String,
@@ -573,7 +575,7 @@ enum Command {
     },
     /// Check bucket, replica, and cache consistency.
     Fsck {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         s3: Option<String>,
         #[arg(long)]
@@ -599,7 +601,7 @@ enum RepairCommand {
     /// `.constellation-conflict/` copy whose lost chunks read as holes.
     /// Records that only depended on them are rolled back and replayed.
     DropHeld {
-        target: String,
+        target: WholeFs,
         /// The inode `status` lists under `held.inodes` (or, with
         /// `--remote`, under `held.remote`).
         ino: u64,
@@ -624,7 +626,7 @@ enum RepairCommand {
     /// waited out (read_delegation_ttl_ms + the expiry margin).
     #[command(group(clap::ArgGroup::new("what").required(true).multiple(true).args(["epoch", "gen", "node"])))]
     Abandon {
-        target: String,
+        target: WholeFs,
         /// The epoch `status.lease.waiting_for_group` names.
         #[arg(long, conflicts_with_all = ["gen", "node", "force"])]
         epoch: Option<u64>,
@@ -659,7 +661,7 @@ enum RepairCommand {
     /// without a daemon. Refused in every other case: for an older copy of the
     /// directory there is no such repair.
     MountRecord {
-        target: String,
+        target: WholeFs,
         /// You vouch for what the bucket cannot show any more: no newer
         /// directory of this node exists anywhere. If one does, writes only it
         /// holds are lost and it is refused from then on.
@@ -676,7 +678,7 @@ enum RepairCommand {
 enum GcCommand {
     /// Mark, condemn, wait, and sweep eligible objects.
     Run {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         s3: Option<String>,
         #[arg(long)]
@@ -684,7 +686,7 @@ enum GcCommand {
     },
     /// Run the mark phase only and print deletion evidence.
     Verify {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         s3: Option<String>,
         #[arg(long)]
@@ -697,7 +699,7 @@ enum SnapshotCommand {
     /// `myfs:/path@name` — a selector always names a path; `@name` is
     /// required.
     Create {
-        target: String,
+        target: FsPath,
         /// Take it already held, so it is never exposed to pruning
         /// (plan 32 §0.4).
         #[arg(long)]
@@ -721,7 +723,7 @@ enum SnapshotCommand {
     /// and `EXPIRES` when its policy will delete it (`in 6d 23h`, `now`,
     /// `never`; `-` when no policy decides: orphaned or paused).
     Ls {
-        target: Option<String>,
+        target: Option<FsPath>,
         /// Columns, comma separated: name, created, origin, used, written,
         /// refer, kept-by, expires, lsize, id, seq, creator, policy.
         #[arg(short = 'o', value_name = "COLS")]
@@ -756,7 +758,7 @@ enum SnapshotCommand {
     /// filesystem, or (`myfs:/path`) the snapshots of directories at or
     /// under a path. Logical bytes, from the node's accounting index.
     Space {
-        target: Option<String>,
+        target: Option<FsPath>,
         /// Check the index against a full walk of every snapshot first,
         /// print `0 mismatches` or the differences; exit non-zero on a
         /// mismatch. Walks every snapshot: slow on a large filesystem.
@@ -778,7 +780,7 @@ enum SnapshotCommand {
     /// GC (`would reclaim ≈ X in N chunks`).
     Delete {
         #[arg(required = true, num_args = 1..)]
-        targets: Vec<String>,
+        targets: Vec<FsPath>,
         /// List what would be deleted (and refused); delete nothing.
         /// Exits 0 whatever it would refuse.
         #[arg(long)]
@@ -797,7 +799,7 @@ enum SnapshotCommand {
     /// filesystem, so there is nothing to look up in the registry).
     Hold {
         #[arg(required = true, num_args = 1..)]
-        targets: Vec<String>,
+        targets: Vec<FsPath>,
         /// The hold's owner: `user:<name>` or `csi:<id>`.
         #[arg(long = "by")]
         by: Option<String>,
@@ -811,7 +813,7 @@ enum SnapshotCommand {
     /// Takes the same targets as `snapshot hold`.
     Release {
         #[arg(required = true, num_args = 1..)]
-        targets: Vec<String>,
+        targets: Vec<FsPath>,
         /// The owner releasing it; must match the recorded owner.
         #[arg(long = "by")]
         by: Option<String>,
@@ -847,7 +849,7 @@ enum SnapshotSchedCommand {
     /// ERROR.
     Status {
         /// A registered filesystem name (`myfs`); or `--state-dir`.
-        target: Option<String>,
+        target: Option<WholeFs>,
         /// The raw `snapshot.sched.status` report.
         #[arg(long)]
         json: bool,
@@ -859,7 +861,7 @@ enum SnapshotSchedCommand {
     /// non-zero when refused (another node leads, a refusal gate is up)
     /// or when a snapshot was not taken.
     Run {
-        target: Option<String>,
+        target: Option<WholeFs>,
         /// Report what a tick would create; take no lease, create nothing.
         #[arg(long)]
         dry_run: bool,
@@ -881,7 +883,7 @@ enum SnapshotPolicyCommand {
     /// writing one that would expire any. Exit 2 on a parse error.
     Set {
         /// `myfs:/path`: the directory.
-        target: String,
+        target: FsPath,
         /// The policy, e.g. '5m:1d 1h:7d 1d:30d; tz=Europe/Budapest'.
         expr: String,
         /// Do not ask before a change that would expire snapshots.
@@ -896,7 +898,7 @@ enum SnapshotPolicyCommand {
     /// A directory's policy, its state, and its auto snapshots with what
     /// keeps each (or `expire`).
     Show {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -904,7 +906,7 @@ enum SnapshotPolicyCommand {
     /// POLICY, STATE (armed, paused, unparseable, orphaned), AUTO
     /// SNAPSHOTS. `myfs:/path` keeps the roots at or below that directory.
     Ls {
-        target: Option<String>,
+        target: Option<FsPath>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -912,7 +914,7 @@ enum SnapshotPolicyCommand {
     /// kept, orphaned, and never expired automatically — unless
     /// `--expire`.
     Rm {
-        target: String,
+        target: FsPath,
         /// Also delete the policy's non-held auto snapshots, after
         /// confirming their count (held ones are kept).
         #[arg(long)]
@@ -925,13 +927,13 @@ enum SnapshotPolicyCommand {
     },
     /// Stop the policy creating and expiring snapshots; it stays set.
     Pause {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     /// Undo `pause`.
     Resume {
-        target: String,
+        target: FsPath,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -951,7 +953,7 @@ enum SnapshotPolicyCommand {
         /// snapshots, as if it were the directory's policy, and list what
         /// it would expire.
         #[arg(long)]
-        against: Option<String>,
+        against: Option<FsPath>,
         /// The raw `snapshot.policy.check` result.
         #[arg(long)]
         json: bool,
@@ -964,7 +966,7 @@ enum SnapshotPolicyCommand {
 enum QuotaCommand {
     /// Show the current cap and used logical bytes.
     Get {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// A directory (absolute path inside the filesystem) whose own
@@ -974,7 +976,7 @@ enum QuotaCommand {
     },
     /// Set the cap (`10G`, `unlimited`, or `0` to clear).
     Set {
-        target: String,
+        target: WholeFs,
         /// Byte size (`10G`), or `unlimited`/`0` to clear the cap.
         size: String,
         #[arg(long)]
@@ -1012,13 +1014,13 @@ enum PruneCommand {
     Show { path: PathBuf },
     /// List every marked prune root (via the daemon).
     Ls {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     /// Run one prune pass now (via the daemon).
     Run {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Restrict to the marked root governing this path.
@@ -1030,7 +1032,7 @@ enum PruneCommand {
     },
     /// Show the prune counters (via the daemon).
     Status {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -1039,19 +1041,19 @@ enum PruneCommand {
 #[derive(Subcommand)]
 enum CacheCommand {
     Ls {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     Stat {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
     /// Drop clean LRU chunks from the local cache (pinned/dirty kept).
     #[command(visible_alias = "evict")]
     Prune {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Keep at most this many bytes used (e.g. `1G`, `512MiB`).
@@ -1064,7 +1066,7 @@ enum CacheCommand {
 #[derive(Subcommand)]
 enum LogCommand {
     Tail {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 100)]
@@ -1077,7 +1079,7 @@ enum DebugCommand {
     /// `debug snap-refs myfs <id>` — the id is a separate positional
     /// since a snapshot id is never path-shaped.
     SnapRefs {
-        target: String,
+        target: WholeFs,
         id: String,
         #[arg(long)]
         state_dir: Option<PathBuf>,
@@ -1131,7 +1133,7 @@ enum FsCommand {
     },
     /// Change an E2E filesystem's passphrase without re-encrypting data.
     Passwd {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         s3: Option<String>,
     },
@@ -1145,7 +1147,7 @@ enum FsCommand {
     /// TTL after a node's last heartbeat; a node that is suspended or cut off
     /// is not noticed. Takes one lease TTL.
     RestoreGcPointer {
-        target: String,
+        target: WholeFs,
         #[arg(long)]
         s3: Option<String>,
     },
@@ -1162,7 +1164,7 @@ enum FsSetting {
     /// value keeps advertising it in its heartbeat, and a taker honours
     /// the largest advertised.
     EpochSlack {
-        target: String,
+        target: WholeFs,
         slack: u32,
         #[arg(long)]
         s3: Option<String>,
@@ -1173,7 +1175,10 @@ enum FsSetting {
 /// `TARGET [--state-dir DIR]`: load the registry, resolve `target`
 /// against it, then resolve the effective state dir (explicit wins,
 /// else the registry, else an error naming what's missing).
-fn resolve_target(target: &str, state_dir: Option<PathBuf>) -> Result<(target::Target, PathBuf)> {
+fn resolve_target(
+    target: &impl RawTarget,
+    state_dir: Option<PathBuf>,
+) -> Result<(target::Target, PathBuf)> {
     let t = resolve(target)?;
     let dir = target::state_dir(state_dir, &t)?;
     Ok((t, dir))
@@ -1194,8 +1199,8 @@ fn refusal(e: constellation_control::proto::ControlError) -> anyhow::Error {
 }
 
 /// `raw` (`myfs`, `myfs:/data`, `/data`) against the registry.
-fn resolve(raw: &str) -> Result<target::Target> {
-    manager().resolve(raw).map_err(refusal)
+fn resolve(target: &impl RawTarget) -> Result<target::Target> {
+    manager().resolve(target.raw()).map_err(refusal)
 }
 
 fn passphrase(env: &str, prompt: &str) -> Result<Zeroizing<String>> {
@@ -1616,7 +1621,7 @@ fn run() -> Result<()> {
         return cmd_mount(
             threads,
             MountArgs {
-                target,
+                target: target.0,
                 mountpoint,
                 s3,
                 state_dir,
@@ -3563,9 +3568,9 @@ async fn attach_views(
 /// daemon already draining, its views gone (an earlier `umount
 /// --no-wait`, or one stopped waiting), is waited for the same way.
 /// Ctrl-C stops the wait, not the drain.
-async fn cmd_umount(target: String, state_dir: Option<PathBuf>, no_wait: bool) -> Result<()> {
+async fn cmd_umount(target: FsPath, state_dir: Option<PathBuf>, no_wait: bool) -> Result<()> {
     let resolved = resolve(&target)?;
-    umount_resolved(&target, resolved, state_dir, no_wait).await
+    umount_resolved(target.raw(), resolved, state_dir, no_wait).await
 }
 
 /// [`cmd_umount`] of `target`, already resolved against the registry.
@@ -3585,16 +3590,8 @@ async fn umount_resolved(
         .await
     };
     let listing = list().await?;
-    // `NAME:/sub` is that one subtree also where the registry does not know the
-    // name (in an engine pod, say), and so is a literal path. Only a bare name is
-    // every view.
-    let subtree = match &resolved {
-        target::Target::Named { path, .. } => path.clone(),
-        target::Target::Raw(raw) => match target::split_name(raw) {
-            Some((_, path)) => path,
-            None => Some(raw.clone()),
-        },
-    };
+    // Only a bare name is every view.
+    let subtree = target::subtree(&resolved);
     let targets: Vec<api::ViewInfo> = listing
         .views
         .iter()
@@ -4468,26 +4465,30 @@ fn gen_label(gen: u64) -> String {
     }
 }
 
+/// The sticky subtrees a `release` of `target` names; none: all of them.
+fn release_paths(target: &target::Target, dirs: Vec<String>) -> Result<Vec<String>> {
+    match target::subtree(target).filter(|path| path != "/") {
+        Some(_) if !dirs.is_empty() => {
+            bail!("name the subtrees with NAME:/path or with --dirs, not both")
+        }
+        Some(path) => Ok(vec![path]),
+        None => Ok(dirs),
+    }
+}
+
 /// `constellation release` (plan 46 M1.3 step 6). With a target, one node;
 /// without, every registered file system whose node answers on this host (a
 /// file system with no running node is skipped: it holds no grant).
 fn release_command(
     rt: &tokio::runtime::Runtime,
-    target: Option<String>,
+    target: Option<FsPath>,
     state_dir: Option<PathBuf>,
     dirs: Vec<String>,
     wait: bool,
 ) -> Result<()> {
     if let Some(target) = target {
         let (t, dir) = resolve_target(&target, state_dir)?;
-        if !dirs.is_empty() && matches!(&t, target::Target::Named { path: Some(_), .. }) {
-            bail!("name the subtrees with NAME:/path or with --dirs, not both");
-        }
-        let paths = match (&t, dirs.is_empty()) {
-            (_, false) => dirs,
-            (target::Target::Named { path: Some(p), .. }, true) => vec![p.clone()],
-            _ => Vec::new(),
-        };
+        let paths = release_paths(&t, dirs)?;
         return ctl::<cm::StickyRelease>(
             rt,
             &dir,
@@ -4531,7 +4532,7 @@ fn print_ack(ack: api::Ack) -> Result<()> {
 /// every target must name the same filesystem (one daemon resolves them
 /// all together).
 fn snapshot_targets(
-    targets: &[String],
+    targets: &[FsPath],
     state_dir: Option<PathBuf>,
     verb: &str,
 ) -> Result<(PathBuf, Vec<String>)> {
@@ -4542,7 +4543,8 @@ fn snapshot_targets(
         match &dir {
             Some(first) if *first != this => {
                 bail!(
-                    "snapshot {verb}: {raw:?} names another filesystem than the targets before it"
+                    "snapshot {verb}: {:?} names another filesystem than the targets before it",
+                    raw.raw()
                 )
             }
             _ => dir = Some(this),
@@ -4675,9 +4677,9 @@ fn run_snapshot_policy_command(
     }
 }
 
-/// The state dir of a node-wide command's optional target: `myfs` (any
-/// path in it is ignored) or `--state-dir`.
-fn node_state_dir(target: Option<String>, state_dir: Option<PathBuf>) -> Result<PathBuf> {
+/// The state dir of a node-wide command's optional target: `myfs` or
+/// `--state-dir`.
+fn node_state_dir(target: Option<WholeFs>, state_dir: Option<PathBuf>) -> Result<PathBuf> {
     match (target, state_dir) {
         (Some(target), state_dir) => Ok(resolve_target(&target, state_dir)?.1),
         (None, Some(dir)) => Ok(dir),
@@ -4688,7 +4690,7 @@ fn node_state_dir(target: Option<String>, state_dir: Option<PathBuf>) -> Result<
 /// A `snapshot policy` target's state dir and directory path: `myfs`
 /// is the root, `myfs:/path` that directory, and a bare `/path` (with
 /// `--state-dir`) is taken as given.
-fn policy_target(target: &str, state_dir: Option<PathBuf>) -> Result<(PathBuf, String)> {
+fn policy_target(target: &FsPath, state_dir: Option<PathBuf>) -> Result<(PathBuf, String)> {
     let (t, dir) = resolve_target(target, state_dir)?;
     Ok((dir, target::effective_path(&t)))
 }
@@ -5460,6 +5462,182 @@ mod parse_byte_size_tests {
 /// serving another view never deletes it, so the wait never ended even
 /// though the view being unmounted had cleanly detached
 /// (the view's session thread logs "FUSE detached" and moves on).
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// What a command does with `myfs:/sub`.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Takes {
+        /// Acts on that subtree.
+        Subtree,
+        /// Is refused.
+        WholeFs,
+        /// Is refused, and points to this option of its own.
+        WholeFsOr(&'static str),
+    }
+    use Takes::*;
+
+    /// Every command with a TARGET (written `@`).
+    const COMMANDS: &[(&str, Takes)] = &[
+        ("mount @", Subtree),
+        ("umount @", Subtree),
+        ("pin @", Subtree),
+        ("unpin @", Subtree),
+        ("offline @", Subtree),
+        ("online @", Subtree),
+        ("delegate @ --to 1", Subtree),
+        ("undelegate @", Subtree),
+        ("release @", Subtree),
+        ("inspect @", Subtree),
+        ("clone @ /copy", Subtree),
+        ("snapshot create @", Subtree),
+        ("snapshot ls @", Subtree),
+        ("snapshot space @", Subtree),
+        ("snapshot delete @", Subtree),
+        ("snapshot hold @", Subtree),
+        ("snapshot release @", Subtree),
+        ("snapshot policy set @ 1h:1d", Subtree),
+        ("snapshot policy show @", Subtree),
+        ("snapshot policy ls @", Subtree),
+        ("snapshot policy rm @", Subtree),
+        ("snapshot policy pause @", Subtree),
+        ("snapshot policy resume @", Subtree),
+        ("snapshot policy check 1h:1d --against @", Subtree),
+        ("doctor @", WholeFs),
+        ("daemon @ --upgrade", WholeFs),
+        ("status @", WholeFs),
+        ("pins @", WholeFs),
+        ("designations @", WholeFs),
+        ("delegations @", WholeFs),
+        ("reintegrate @", WholeFs),
+        ("leave @", WholeFs),
+        ("write-mode @ back", WholeFs),
+        ("lifecycle @ resumed", WholeFs),
+        ("fsck @", WholeFs),
+        ("repair drop-held @ 5", WholeFs),
+        ("repair abandon @ --epoch 1", WholeFs),
+        ("repair mount-record @ --no-newer-directory", WholeFs),
+        ("gc run @", WholeFs),
+        ("gc verify @", WholeFs),
+        ("snapshot sched status @", WholeFs),
+        ("snapshot sched run @", WholeFs),
+        ("quota get @", WholeFsOr("--subtree")),
+        ("quota set @ 10G", WholeFsOr("--subtree")),
+        ("prune ls @", WholeFs),
+        ("prune run @", WholeFsOr("--path")),
+        ("prune status @", WholeFs),
+        ("cache ls @", WholeFs),
+        ("cache stat @", WholeFs),
+        ("cache prune @", WholeFs),
+        ("log tail @", WholeFs),
+        ("debug snap-refs @ id", WholeFs),
+        ("fs passwd @", WholeFs),
+        ("fs restore-gc-pointer @", WholeFs),
+        ("fs set epoch-slack @ 1", WholeFs),
+    ];
+
+    /// A command for a whole file system refuses a subtree as it is parsed, and
+    /// says what to type: `quota set myfs:/sub 10G` capped the whole file system.
+    #[test]
+    fn a_command_takes_a_subtree_or_refuses_it() {
+        for (command, takes) in COMMANDS {
+            let parse = |target: &str| {
+                let args = command
+                    .split(' ')
+                    .map(|a| if a == "@" { target } else { a });
+                Cli::try_parse_from(std::iter::once("constellation").chain(args)).map(drop)
+            };
+            for whole in ["myfs", "myfs:", "myfs:/", "/"] {
+                parse(whole).unwrap_or_else(|e| panic!("{command} on {whole}: {e}"));
+            }
+            for (target, whole) in [("myfs:/sub", "myfs"), ("/sub", "/")] {
+                let option = match takes {
+                    Subtree => {
+                        parse(target).unwrap_or_else(|e| panic!("{command} on {target}: {e}"));
+                        continue;
+                    }
+                    WholeFs => None,
+                    WholeFsOr(option) => Some(option),
+                };
+                let refused = parse(target).expect_err(command);
+                assert_eq!(refused.exit_code(), 2, "{command}");
+                let said = refused.to_string();
+                let name = command.split(" @").next().unwrap();
+                let directory = match option {
+                    Some(option) => format!("`{whole} {option} /sub`"),
+                    None => "not available for a directory".into(),
+                };
+                for part in [
+                    format!("`constellation {name}` acts on the whole file system"),
+                    "not only on /sub".into(),
+                    format!("give `{whole}`"),
+                    directory,
+                ] {
+                    assert!(said.contains(&part), "{command}: no {part:?} in {said}");
+                }
+            }
+        }
+    }
+
+    /// No command with a TARGET is missing above.
+    #[test]
+    fn every_command_with_a_target_is_in_the_table() {
+        fn walk(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+            for sub in command.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                let targets = ["target", "targets", "against"];
+                if sub
+                    .get_arguments()
+                    .any(|a| targets.contains(&a.get_id().as_str()))
+                {
+                    found.push(path.trim().to_string());
+                }
+                walk(sub, &path, found);
+            }
+        }
+        let mut found = Vec::new();
+        walk(&Cli::command(), "", &mut found);
+        found.sort();
+        let named = |command: &str| {
+            let command = command.split(" @").next().unwrap();
+            command.split(" 1h:1d").next().unwrap().to_string()
+        };
+        let mut listed: Vec<String> = COMMANDS.iter().map(|(c, _)| named(c)).collect();
+        listed.sort();
+        assert_eq!(found, listed);
+    }
+
+    /// `release pool:/sub` of a name the registry does not know released every
+    /// sticky grant of the node.
+    #[test]
+    fn release_names_only_the_subtree_it_was_given() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("registry.toml");
+        let mut reg = registry::Registry::load_locked_at(registry.clone()).unwrap();
+        let known = registry::FsOverrides {
+            s3: Some("file:///nowhere".into()),
+            ..Default::default()
+        };
+        reg.merge_and_save("myfs", known).unwrap();
+        drop(reg);
+        let manager = manager::Manager::at(registry, constellation_platform::native().clone());
+        let paths = |target: &str, dirs: &[&str]| {
+            let dirs = dirs.iter().map(|d| d.to_string()).collect();
+            release_paths(&manager.resolve(target).unwrap(), dirs)
+        };
+        for target in ["myfs:/sub", "pool:/sub", "/sub"] {
+            assert_eq!(paths(target, &[]).unwrap(), ["/sub"], "{target}");
+            paths(target, &["/d"]).expect_err(target);
+        }
+        for target in ["myfs", "pool", "myfs:/", "pool:/", "/"] {
+            assert!(paths(target, &[]).unwrap().is_empty(), "{target}");
+            assert_eq!(paths(target, &["/d"]).unwrap(), ["/d"], "{target}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod umount_tests {
     use super::*;

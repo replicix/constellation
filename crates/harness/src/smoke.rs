@@ -928,7 +928,7 @@ fn smoke(m: &mut Mount, work: &Path) -> Result<()> {
 
     say("node status: the FUSE transport (plan 38 §5)");
     let node = m
-        .cmd(&["status", &backend, "--state-dir"])
+        .cmd(&["status", "/", "--state-dir"])
         .arg(&m.state)
         .output()?;
     ensure!(

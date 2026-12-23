@@ -117,6 +117,19 @@ pub fn effective_path(target: &Target) -> String {
     }
 }
 
+/// The subtree a target names, `None` for a bare name (the whole filesystem).
+/// `NAME:/sub` is that subtree also where the registry does not know the name
+/// (in an engine pod, say), and so is a literal path.
+pub fn subtree(target: &Target) -> Option<String> {
+    match target {
+        Target::Named { path, .. } => path.clone(),
+        Target::Raw(raw) => match split_name(raw) {
+            Some((_, path)) => path,
+            None => Some(raw.clone()),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

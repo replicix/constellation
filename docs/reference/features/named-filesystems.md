@@ -71,9 +71,15 @@ pin /data --state-dir DIR   # unregistered, ad-hoc mount
 Most control commands (`pin`, `unpin`, `offline`, `online`, `inspect`,
 `status`, `leave`, `write-mode`, `quota get`/`quota set`, `cache`,
 `log tail`, `snapshot`, `clone`, `debug snap-refs`) take a name this
-way. `quota` is always whole-filesystem, node-level, like `write-mode`
-— there is no per-subtree cap. `--state-dir`/`--s3` remain explicit
-escape hatches for an ad-hoc, unregistered target.
+way. `--state-dir`/`--s3` remain explicit escape hatches for an ad-hoc,
+unregistered target.
+
+A command that acts on the whole filesystem (`leave`, `status`, `write-mode`,
+`quota`, `gc`, `fsck`, `repair`, …) refuses a subtree (`leave myfs:/data`) before
+it does anything, and says what to type instead. `myfs:/` is the whole
+filesystem. The cap of one directory is `quota set myfs 5G --subtree /data`.
+`release myfs:/data` hands back the sticky grant of `/data` only,
+`release myfs` all of them.
 
 ## `mount` and `umount`
 
