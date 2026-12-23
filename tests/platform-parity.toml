@@ -120,6 +120,12 @@ lanes = ["linux-csi"]
 outcome = "skipped"
 reason = "Its second phase mounts with CONSTELLATION_LOCKS=local. Cross-node flock and fcntl exclusion, contention and release through the driver are k8s-scenario csi-cross-pod-locks: pods on the two workers sharing an RWX PV, whose engine pods mount with cluster locks."
 
+[[expect]]
+scenario = "flock-counters"
+lanes = ["linux-csi"]
+outcome = "skipped"
+reason = "Two local daemons counting in shared files under flock; cross-pod exclusion on the driver's shared volume is k8s-scenario csi-cross-pod-locks."
+
 # Not yet ported (follow-up F6, PROGRESS "Plan 37 close-out"): no lever the
 # driver lacks.
 

@@ -591,6 +591,13 @@ pub const SKIPPED: &[(&str, Skip)] = &[
         "lock-two-processes",
         Skip::Local(&["slows one node's writes with a fault hook (CONSTELLATION_FAULT_VIEW_WRITE_DELAY_US)"]),
     ),
+    (
+        "flock-counters",
+        Skip::Covered(
+            &["counts on two local mounts whose locks it times on one clock"],
+            "csi-cross-pod-locks",
+        ),
+    ),
     ("concurrent-create-no-excl", Skip::Local(&[S3_FAULTS, NODES4])),
     ("nonowner-op-latency", Skip::Local(&[S3_FAULTS, NODES4])),
     ("delegated-op-latency", Skip::Local(&[S3_FAULTS, PLACEMENT, NODES4])),

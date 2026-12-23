@@ -494,6 +494,188 @@ fn flock_cross_node_local() -> Result<()> {
     result
 }
 
+// ------------------------------------------------------------------ flock-counters
+
+/// Counters that two nodes increment under `flock`, each round as short as it
+/// can be, so that the grants move all the time. Nothing disturbs the nodes:
+/// no call fails, every increment is there at the end on both nodes, and no
+/// handover waits for something to expire. Once with files that both nodes
+/// see before the start, once with files that both create at the same time.
+pub fn flock_counters(_seed: u64) -> Result<()> {
+    count_under_flock(true)?;
+    count_under_flock(false)
+}
+
+fn count_under_flock(created_before: bool) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    const NAME: &str = "flock-counters";
+    const FILES: usize = 4;
+    const THREADS: usize = 2;
+    const RUN: Duration = Duration::from_secs(20);
+    // Undisturbed, a handover takes a few round trips. The bound leaves room
+    // for a loaded host, and is less than any time after which something
+    // expires: a node that waited this long waited for an answer that did not
+    // come.
+    const GAP: Duration = Duration::from_millis(2_500);
+    let (_env, _root, mut clients, _) = cluster(NAME, &["a", "b"], &[], 0)?;
+    let result = (|| -> Result<()> {
+        let made_by = if created_before {
+            "one node, before"
+        } else {
+            "both nodes"
+        };
+        eprintln!("    {NAME}: files created by {made_by}");
+        std::fs::create_dir(clients[0].mnt.join("counters"))?;
+        if created_before {
+            for i in 0..FILES {
+                open_rw(&clients[0].mnt.join(format!("counters/c{i}")))?.sync_all()?;
+            }
+        }
+        File::open(clients[0].mnt.join("counters"))?.sync_all()?;
+        let files = if created_before { FILES } else { 0 };
+        eventually(
+            "the directory is seen by both",
+            Duration::from_secs(30),
+            || {
+                let seen = std::fs::read_dir(clients[1].mnt.join("counters"))?.count();
+                anyhow::ensure!(seen == files, "{seen} files");
+                Ok(())
+            },
+        )?;
+        let end = Instant::now() + RUN;
+        // A thread's increments: when it had the lock, the file, and the value
+        // it read.
+        type Done = Vec<(Instant, usize, u64)>;
+        // Those, and the inode of each file.
+        type Counted = (Done, Vec<u64>);
+        let count = |dir: PathBuf, mut next: usize| -> Result<Counted> {
+            let files = (0..FILES)
+                .map(|i| open_rw(&dir.join(format!("c{i}"))))
+                .collect::<Result<Vec<_>>>()?;
+            let mut done = Vec::new();
+            while Instant::now() < end {
+                let i = next % FILES;
+                next = next.wrapping_mul(5).wrapping_add(3);
+                let f = &files[i];
+                flock(f, libc::LOCK_EX).map_err(|e| anyhow::anyhow!("flock c{i}: {e}"))?;
+                let locked = Instant::now();
+                let mut value = [0; 8];
+                let read = f
+                    .read_at(&mut value, 0)
+                    .with_context(|| format!("read c{i}"))?;
+                anyhow::ensure!(read == 0 || read == 8, "c{i}: {read} bytes read");
+                let value = u64::from_le_bytes(value);
+                f.write_all_at(&(value + 1).to_le_bytes(), 0)
+                    .with_context(|| format!("write c{i}"))?;
+                flock(f, libc::LOCK_UN).map_err(|e| anyhow::anyhow!("unlock c{i}: {e}"))?;
+                done.push((locked, i, value));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for (i, f) in files.iter().enumerate() {
+                f.sync_all().with_context(|| format!("fsync c{i}"))?;
+            }
+            let inodes = files
+                .iter()
+                .map(|f| Ok(std::os::unix::fs::MetadataExt::ino(&f.metadata()?)))
+                .collect::<Result<Vec<u64>>>()?;
+            Ok((done, inodes))
+        };
+        // (All threads end before any error is told: one that still has a
+        // file open keeps its mount from going.)
+        let count = &count;
+        let ended: Vec<(String, Result<Counted>)> = std::thread::scope(|s| {
+            let threads: Vec<_> = clients
+                .iter()
+                .enumerate()
+                .flat_map(|(n, c)| (0..THREADS).map(move |t| (n, t, c)))
+                .map(|(n, t, c)| {
+                    let dir = c.mnt.join("counters");
+                    let run = s.spawn(move || count(dir, n * THREADS + t));
+                    (format!("{}, thread {t}", c.name), run)
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|(who, run)| (who, run.join().expect("counting thread")))
+                .collect()
+        });
+        let mut all = Vec::new();
+        let mut opened = std::collections::BTreeSet::new();
+        let mut errors = Vec::new();
+        for (who, run) in ended {
+            match run {
+                Ok((done, inodes)) => {
+                    eprintln!(
+                        "    {NAME}: {who}: {} increments, inodes {inodes:?}",
+                        done.len()
+                    );
+                    opened.insert(inodes);
+                    all.extend(
+                        done.into_iter()
+                            .map(|(at, i, value)| (at, i, value, who.clone())),
+                    );
+                }
+                Err(e) => errors.push(format!("{who}: {e:#}")),
+            }
+        }
+        anyhow::ensure!(errors.is_empty(), "calls failed: {}", errors.join("; "));
+        all.sort();
+        let locked: Vec<Instant> = [end - RUN]
+            .into_iter()
+            .chain(all.iter().map(|(at, ..)| *at))
+            .chain([end])
+            .collect();
+        let gap = locked
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .max()
+            .unwrap_or_default();
+        // Each holder of a lock reads what the one before it wrote.
+        let (mut want, mut last) = ([0; FILES], [0; FILES]);
+        let mut stale = Vec::new();
+        for (at, i, value, who) in &all {
+            if *value != last[*i] {
+                stale.push(format!(
+                    "{:?} after the start {who} read {value} from c{i}, where {} was written last",
+                    *at - (end - RUN),
+                    last[*i]
+                ));
+            }
+            last[*i] = value + 1;
+            want[*i] += 1;
+        }
+        eprintln!(
+            "    {NAME}: counted {want:?}, longest time without a new lock {gap:?}, {} reads behind",
+            stale.len()
+        );
+        for line in stale.iter().take(12) {
+            eprintln!("    {NAME}: {line}");
+        }
+        anyhow::ensure!(opened.len() == 1, "one name, several files: {opened:?}");
+        anyhow::ensure!(stale.is_empty(), "a holder read an old value: {}", stale[0]);
+        for c in &clients {
+            for (i, want) in want.iter().enumerate() {
+                let f = open_rw(&c.mnt.join(format!("counters/c{i}")))?;
+                flock(&f, libc::LOCK_SH).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let mut value = [0; 8];
+                f.read_exact_at(&mut value, 0)?;
+                let got = u64::from_le_bytes(value);
+                anyhow::ensure!(
+                    got == *want,
+                    "{}: c{i} is {got}, but was incremented {want} times",
+                    c.name
+                );
+            }
+        }
+        anyhow::ensure!(gap < GAP, "nobody got a lock for {gap:?}");
+        Ok(())
+    })();
+    for c in clients.iter_mut().rev() {
+        let _ = c.unmount();
+    }
+    result
+}
+
 // ------------------------------------------------------------------ sqlite-two-nodes
 
 /// Concurrent writers on one SQLite database from two nodes (rollback

@@ -3988,6 +3988,7 @@ Harness scenarios (the harness process is the application: it calls
 | Scenario | What it checks |
 |---|---|
 | `flock-cross-node` | an exclusive `flock` on one node refuses (`EWOULDBLOCK`) and blocks the other until the unlock; shared locks coexist; `fcntl` ranges conflict across nodes and `F_GETLK` sees the remote holder; a write under the lock is read by the next holder; then `--locks local` for the record (both nodes hold `LOCK_EX`) |
+| `flock-counters` | two nodes increment four counters under `flock` for 20 s, undisturbed, once in files that both know before and once in files that both create: no call fails, each holder reads what the one before it wrote, the counters equal the increments on both nodes, and there are never 2.5 s without a new lock |
 | `lock-two-processes` | two nodes; each lock holder checks through a descriptor it kept open that the whole file has the last holder's version: two owners on one node ask at the same moment right after a change on the other, with unlocked reads beside them, 100 rounds, shared and exclusive; then, with a 30 s write in flight on that node, its non-blocking lock is refused, its blocking one waits, the other node gets the lock back meanwhile and the waiter then reads that node's change (ADR-116) |
 | `sqlite-two-nodes` (needs `sqlite3`) | concurrent `sqlite3` writers on one database from two nodes; `PRAGMA integrity_check` ok on both, every committed row present |
 | `lock-holder-partitioned` | the lock holder cut from the owner: its write under the lock waits once its grant lapses (plan 43 C7-F F-c), and the waiter is granted only after ttl + margin, while that write still waits and with none of the holder's writes acknowledged after the grant; after the heal the holder's late renewal is refused (the owner granted the file to the waiter) and the write answers `EIO`; the healed node locks again |
@@ -4438,6 +4439,7 @@ Which bounds are latency and which are contracts (load campaign §4):
 | `ack-s3-failover` (`m9.rs`) | `s3_fast_takeovers` counted, one newer holder, a counted quarantine logged and within the configured cap | contract; B's write across it ≤ max(TTL/2, takeover + the logged quarantine + 6.5 s): latency |
 | `delegate-crash`, `delegate-crash-default-ttl` (`m11.rs`) | reclaimed, not before the default TTL | contract; c's write ≤ TTL-based bound: latency |
 | `flock-cross-node` | granted ≥ 1.4 s after the request | contract (exact) |
+| `flock-counters` | < 2.5 s without a new lock | contract: no handover waits for an expiry |
 | `lock-two-processes` | the version read under each lock; A's turn ends before B's 30 s write, B's waiter after it | contract |
 | `lock-holder-partitioned` | granted ≥ TTL/2 after the cut, B's write waiting (none acknowledged) at C's grant, `EIO` after the heal | contract; ≤ TTL + 1 s + 4 s: latency |
 | `lock-holder-killed-contention` | stall ≥ TTL/4 + margin, `expired == 1`, phase 2 no outwait, counter exact, largest gap < 5 × TTL | contract; stall ≤ TTL + margin + 3 s, largest gap < TTL, next waiter < (TTL + margin)/2: latency |

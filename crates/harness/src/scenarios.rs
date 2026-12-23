@@ -1527,6 +1527,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: m14::lock_two_processes,
     },
     Scenario {
+        name: "flock-counters",
+        desc: "two nodes increment four counters under flock for 20 s, in the shortest rounds they can, undisturbed: no call fails, the counters equal the increments on both nodes, and there are never 2.5 s without a new lock (was: a delegate whose row waited for a look at S3 flooded itself with requests for a round, read a release request seconds late and lost the lock grants; and a grant released while its subtree moved to another node was recalled there without an answer, so nobody got the lock for a lock TTL)",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::flock_counters,
+    },
+    Scenario {
         name: "append-setattr-size",
         desc: "the K5 kind lane's busy-writer loss: two nodes (a holds, b its backup, 1 MiB chunks); on b, then on a, one O_APPEND descriptor appends 64 KiB blocks while a second descriptor fsyncs every second and the file is chown'd, chmod'ed, touched and hard-linked every 100 ms (kubelet's fsGroup pass on every republish); every acknowledged block is in the file, in order, on both nodes and on a fresh third node (was: a setattr/link reply carried the committed size, the kernel appended there, the file came up short with every call and close() succeeding)",
         requires: &[],
