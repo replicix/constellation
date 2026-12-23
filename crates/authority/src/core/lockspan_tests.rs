@@ -5699,6 +5699,42 @@ fn an_op_asked_before_is_not_refused_for_its_token() {
     }
 }
 
+/// An op of an earlier process comes back with a tag that no longer covers its
+/// directory, which was delegated to this node since. The root may have run it,
+/// so this node's delegation does not settle it as one that never ran: the root
+/// is asked.
+#[test]
+fn an_op_of_an_earlier_process_is_not_settled_by_the_own_delegation() {
+    let (mut h, dir) = under_a_root_with_a_dir();
+    install_designated_grant(&mut h, dir);
+    h.core.locks_start(h.clk(), &h.meta, &mut Vec::new());
+    let cell = clocked(&h);
+    let grant = |seq| GrantId { node: 2, seq };
+    for (ino, seq) in [(7, 1), (dir, 2)] {
+        h.meta.locks().install_held(ino, held_of(&h, grant(seq)));
+        assert_eq!(lock(&h, &cell, ino, 5, (0, 9)), LocalOutcome::Done);
+    }
+    let tag = LockTag(vec![LockToken::window(grant(1), 1_000_000)]);
+    h.meta.locks().tag_begin(&tag, h.clk());
+    let mut rid = h.rid(1);
+    rid.incarnation -= 1;
+    let out = h.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: setattr(dir),
+        tag,
+    });
+    assert_eq!(h.core.stats.lapsed_submits_settled, 1, "premise: refused");
+    assert!(replies(&out).is_empty(), "{:?}", replies(&out));
+    assert!(
+        sends(&out)
+            .iter()
+            .any(|(to, m)| *to == 2
+                && matches!(m, PeerMsg::MutateRequest { rid: r, .. } if *r == rid)),
+        "the root is not asked: {out:?}"
+    );
+}
+
 /// The outcome of an op asked before cannot be read when it comes back with a
 /// tag that no longer covers its file. It is asked for all the same: it neither
 /// runs here once this node has the lease, nor leaves as an op while S3 stalls.

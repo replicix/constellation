@@ -18987,8 +18987,8 @@ fn an_unanswered_forward_is_asked_again_once_the_delegation_installs() {
     held_forward_then_delegation_installs(None);
 }
 
-/// A harness whose node forwarded a create under `dir` to the root (node 2).
-fn forwarded_op_to_root() -> (Harness, constellation_fs_core::Ino, Rid, OpId) {
+/// Node 3 under the root 2, and a directory that its replica has from the log.
+fn under_a_root_with_a_dir() -> (Harness, constellation_fs_core::Ino) {
     let mut h = Harness::new(3);
     h.core.cfg.delegation = true;
     h.core.cfg.p2p = true;
@@ -19014,6 +19014,12 @@ fn forwarded_op_to_root() -> (Harness, constellation_fs_core::Ino, Rid, OpId) {
         }],
     )
     .unwrap();
+    (h, dir)
+}
+
+/// A harness whose node forwarded a create under `dir` to the root (node 2).
+fn forwarded_op_to_root() -> (Harness, constellation_fs_core::Ino, Rid, OpId) {
+    let (mut h, dir) = under_a_root_with_a_dir();
     let rid = h.rid(1);
     let op = MutateOp::Create {
         parent: dir,
