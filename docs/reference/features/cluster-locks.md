@@ -1229,12 +1229,20 @@ written under it. So the check also happens where the write is recorded
 When a node asks for a grant that conflicts with grants held elsewhere:
 
 1. The owning sequencer recalls the conflicting grants (`LockRecall`).
+   A recall that does not arrive, or whose node has no such grant and
+   can't release it, is sent again after `forward_timeout_ms`, then
+   after twice that, and so on
+   ([ADR-122](../../explanation/DECISIONS.md#adr-122-a-lost-lock-message-is-said-again-by-whoever-knows-that-it-was-lost)).
    A node that does not answer is outwaited: its grant is gone at
    `granted + ttl + margin`.
 2. A recalled node releases the grant (`LockReleased`) once no local
    lock is left under it **and** the file's dirty data has been flushed
    to the log. A grant with local locks under it is released when the
    last one is unlocked.
+   A release that does not arrive is sent again at the same pace. A
+   grant that never came is released at its second recall, and refused
+   if it still comes. A grant refused like that on arrival is
+   released at its first recall.
 3. A blocking request (`F_SETLKW`, `flock` without `LOCK_NB`) is
    parked, first-in first-out per inode. The request is answered
    `Waiting` after a short hold (`recall_hold_ms`, 250 ms). The node

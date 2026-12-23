@@ -2381,6 +2381,10 @@ pub struct Stats {
     /// install), not left to the owner's outwait.
     pub lock_late_replies_released: u64,
     pub lock_recalls_unheld_released: u64,
+    /// Recalls and releases sent again: the one before did not arrive, or
+    /// (a recall) its holder did not have the grant yet.
+    pub lock_recalls_sent_again: u64,
+    pub lock_releases_sent_again: u64,
     pub lock_waiters_parked: u64,
     pub lock_waiting_replies: u64,
     /// Plan 30 §M14: remote waiters dropped after `4 × ttl` of silence
@@ -3774,6 +3778,10 @@ enum Timer {
         constellation_fs_core::Ino,
         constellation_meta::locks::GrantId,
     ),
+    /// The open recall of this grant got nowhere: sent again.
+    LockRecallAgain(constellation_meta::locks::GrantId),
+    /// The release of this grant did not reach this node: sent again.
+    LockReleaseLost(NodeId, constellation_meta::locks::GrantId),
     /// This node's own grant, recalled after its release, is released again
     /// (`on_lock_release_again`).
     LockReleaseAgain(
@@ -3852,6 +3860,8 @@ impl Timer {
             Timer::LockHorizonRetry => TimerKind::LockHorizonRetry,
             Timer::LockReleaseWait(..) => TimerKind::LockReleaseWait,
             Timer::LockReleaseAgain(..) => TimerKind::LockReleaseAgain,
+            Timer::LockRecallAgain(_) => TimerKind::LockRecallAgain,
+            Timer::LockReleaseLost(..) => TimerKind::LockReleaseLost,
             Timer::LockWaiterTick => TimerKind::LockWaiterTick,
             Timer::LockGraceEnd => TimerKind::LockGraceEnd,
             Timer::LockFinal => TimerKind::LockFinal,
@@ -4872,6 +4882,9 @@ impl Core {
                 }
                 self.journal_own_floor(now, replica);
             }
+            Event::LockReleaseLost { to, ino, grant } => {
+                self.on_lock_release_lost(now, to, ino, grant, &mut out)
+            }
             Event::SubscriberGone { node, req } => self.on_subscriber_gone(node, req),
             Event::HolderAlive {
                 from,
@@ -5544,7 +5557,9 @@ impl Core {
             PeerMsg::LockRecall { req, ino, grant } => {
                 self.on_lock_recall(now, from, req, ino, grant, replica, out)
             }
-            PeerMsg::LockRecalled { req } => self.on_lock_recalled_ack(from, req),
+            PeerMsg::LockRecalled { req, again } => {
+                self.on_lock_recalled_ack(now, from, req, again, out)
+            }
             PeerMsg::LockReleased {
                 ino,
                 grant,
@@ -5828,6 +5843,10 @@ impl Core {
             Timer::LockHorizonRetry => self.on_lock_horizon_retry(now, out),
             Timer::LockReleaseWait(ino, grant) => {
                 self.on_lock_flushed(now, ino, grant, true, None, replica, out)
+            }
+            Timer::LockRecallAgain(id) => self.on_lock_recall_again(id, replica, out),
+            Timer::LockReleaseLost(to, grant) => {
+                self.on_lock_release_lost_timer(now, to, grant, replica, out)
             }
             Timer::LockReleaseAgain(ino, grant) => {
                 self.on_lock_release_again(now, ino, grant, replica, out)

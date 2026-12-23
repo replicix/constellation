@@ -1980,7 +1980,12 @@ pub trait PeerService: Send + Sync + 'static {
         _ino: u64,
         _grant: (u64, u64),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
-        Box::pin(async move { Payload::LockRecalled { req_id } })
+        Box::pin(async move {
+            Payload::LockRecalled {
+                req_id,
+                again: false,
+            }
+        })
     }
     /// Plan 30 §M14: a holder renews its grants here. Default: not the
     /// owner of any of them.

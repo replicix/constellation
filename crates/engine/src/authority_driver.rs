@@ -399,6 +399,7 @@ fn event_kind(event: &Event) -> &'static str {
         Event::OwnS3 { .. } => "OwnS3",
         Event::Activity { .. } => "Activity",
         Event::SubscriberGone { .. } => "SubscriberGone",
+        Event::LockReleaseLost { .. } => "LockReleaseLost",
         Event::HolderAlive { .. } => "HolderAlive",
         Event::BackupAlive { .. } => "BackupAlive",
         Event::OwnLag { .. } => "OwnLag",
@@ -1358,7 +1359,7 @@ pub struct Driver {
     /// Plan 30 §M14: peers' lock requests, recalls, renewals and tests
     /// this node is answering.
     lock_request_replies: HashMap<OpId, oneshot::Sender<LockOutcome>>,
-    lock_recall_replies: HashMap<OpId, oneshot::Sender<()>>,
+    lock_recall_replies: HashMap<OpId, oneshot::Sender<bool>>,
     lock_renew_replies: HashMap<OpId, oneshot::Sender<LockRenewResults>>,
     lock_test_replies: HashMap<OpId, oneshot::Sender<LockTestOutcome>>,
     deleg_backup_replies: HashMap<OpId, oneshot::Sender<(u64, bool)>>,
@@ -5730,9 +5731,9 @@ impl Driver {
                     let _ = tx.send(outcome);
                 }
             }
-            PeerMsg::LockRecalled { req } => {
+            PeerMsg::LockRecalled { req, again } => {
                 if let Some(tx) = self.lock_recall_replies.remove(&req) {
-                    let _ = tx.send(());
+                    let _ = tx.send(again);
                 }
             }
             PeerMsg::LockRenewed { req, results } => {
@@ -5784,8 +5785,8 @@ impl Driver {
                     grant: crate::locks::grant_wire(grant),
                 };
                 self.lock_rpc(to, req, payload, |reply, req| match reply {
-                    Payload::LockRecalled { req_id } if req_id == req.0 => {
-                        Some(PeerMsg::LockRecalled { req })
+                    Payload::LockRecalled { req_id, again } if req_id == req.0 => {
+                        Some(PeerMsg::LockRecalled { req, again })
                     }
                     _ => None,
                 });
@@ -5874,7 +5875,8 @@ impl Driver {
                     grant: crate::locks::grant_wire(grant),
                     position: position.to_postcard(),
                 };
-                self.one_way(to, payload);
+                let lost = Event::LockReleaseLost { to, ino, grant };
+                self.one_way_or(to, payload, lost);
             }
             PeerMsg::LockMirror {
                 ver,
@@ -7224,6 +7226,23 @@ impl Driver {
                     let outage = crate::fault::p2p_denied(to) || !peers.connection_alive(to).await;
                     let _ = tx.send(Internal::Event(Event::PeerFailed { req, to, outage }));
                 }
+            }
+        });
+    }
+
+    /// [`Driver::one_way`], but `lost` goes to the core if it did not arrive.
+    fn one_way_or(&self, to: NodeId, payload: Payload, lost: Event) {
+        let tx = self.int_tx.clone();
+        if crate::fault::p2p_denied(to) {
+            let _ = tx.send(Internal::Event(lost));
+            return;
+        }
+        let peers = self.deps.peers.clone();
+        let timeout = Duration::from_millis(self.core.config().forward_timeout_ms);
+        tokio::spawn(async move {
+            let sent = peers.request_to_node_timeout(to, &payload, timeout).await;
+            if !matches!(sent, Ok(Payload::Ok { .. })) {
+                let _ = tx.send(Internal::Event(lost));
             }
         });
     }

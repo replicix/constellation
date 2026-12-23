@@ -863,7 +863,7 @@ pub enum SyncRequest {
         owner: u64,
         ino: Ino,
         grant: constellation_meta::locks::GrantId,
-        reply: tokio::sync::oneshot::Sender<()>,
+        reply: tokio::sync::oneshot::Sender<bool>,
     },
     /// Plan 30 §M14: a holder renews its grants at this node.
     PeerLockRenew {

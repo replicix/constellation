@@ -1297,11 +1297,12 @@ impl constellation_net::PeerService for P2pBridge {
                 })
                 .is_ok();
             // A dropped reply (daemon shutting down) acks nothing: the
-            // owner outwaits the grant.
-            if sent && receive.await.is_ok() {
-                return constellation_net::Payload::LockRecalled { req_id };
+            // owner recalls again, and outwaits the grant.
+            let again = if sent { receive.await.ok() } else { None };
+            constellation_net::Payload::LockRecalled {
+                req_id: again.map_or(0, |_| req_id),
+                again: again.unwrap_or(true),
             }
-            constellation_net::Payload::LockRecalled { req_id: 0 }
         })
     }
 

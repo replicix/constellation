@@ -27825,7 +27825,10 @@ mod locks {
         };
         h.step(Event::Peer {
             from: 3,
-            msg: PeerMsg::LockRecalled { req: *recall },
+            msg: PeerMsg::LockRecalled {
+                req: *recall,
+                again: false,
+            },
         });
         assert_eq!(h.core.lock_unreachable(), 0);
     }
@@ -28615,6 +28618,657 @@ mod locks {
         assert_eq!(releases(&out, 42, given), vec![(1, at_seq(50))]);
     }
 
+    /// What the holder says to a recall: ask again, and its release.
+    fn answer_to_recall(h: &mut Harness, grant: GrantId) -> (bool, Vec<(NodeId, Position)>) {
+        let out = recall_from(h, 1, 42, grant);
+        let again = sends(&out).iter().find_map(|(_, m)| match m {
+            PeerMsg::LockRecalled { again, .. } => Some(*again),
+            _ => None,
+        });
+        (again.expect("no answer"), releases(&out, 42, grant))
+    }
+
+    /// The answer that brings a grant was lost in a broken link, and its
+    /// waiter still waits. Recalled a second time, the grant is given up. The
+    /// answer may only have been late: it is refused, however late.
+    #[test]
+    fn a_grant_that_never_came_is_released_when_it_is_recalled_again() {
+        let late = [10, 500, 5_000 + 1_000, 4 * (5_000 + 1_000)];
+        for late in late {
+            let (mut r, _) = released_grant();
+            r.advance(10);
+            let req = lock_control(&mut r, 60, 42, true);
+            let given = GrantId { node: 1, seq: 9 };
+            assert_eq!(answer_to_recall(&mut r, given), (true, vec![]));
+            r.advance(500);
+            assert_eq!(
+                answer_to_recall(&mut r, given),
+                (false, vec![(1, at_seq(50))])
+            );
+            r.advance(late);
+            r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockReply {
+                    req,
+                    outcome: grant_msg(9),
+                },
+            });
+            assert!(r.meta.locks().held(42).is_none(), "after {late} ms");
+            assert_eq!(
+                answer_to_recall(&mut r, given),
+                (false, vec![(1, at_seq(50))])
+            );
+        }
+    }
+
+    /// The waiter's request was older than that release, and the grant pushed
+    /// for it is refused. Its first recall releases it, whichever of the two
+    /// comes first: released by a second one, after the waiter's next request,
+    /// the grant pushed for that request would be refused as well, without end.
+    #[test]
+    fn a_push_refused_after_an_unheld_release_is_released_with_its_first_recall() {
+        for recall_first in [false, true] {
+            let (mut r, _) = released_grant();
+            r.advance(10);
+            lock_control(&mut r, 60, 42, true);
+            let sent = r.clk().honour;
+            r.advance(50);
+            let lost = GrantId { node: 1, seq: 9 };
+            assert_eq!(answer_to_recall(&mut r, lost), (true, vec![]));
+            r.advance(500);
+            let release = (false, vec![(1, at_seq(50))]);
+            assert_eq!(answer_to_recall(&mut r, lost), release);
+
+            let pushed = GrantId { node: 1, seq: 10 };
+            let clock = r.core.cfg.clock_id;
+            let push = Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockGranted {
+                    ino: 42,
+                    sent,
+                    outcome: grant_msg(10),
+                    clock,
+                },
+            };
+            if recall_first {
+                assert_eq!(answer_to_recall(&mut r, pushed), (true, vec![]));
+                let out = r.step(push);
+                assert_eq!(releases(&out, 42, pushed), release.1);
+            } else {
+                let out = r.step(push);
+                assert!(releases(&out, 42, pushed).is_empty());
+                assert_eq!(answer_to_recall(&mut r, pushed), release);
+            }
+            assert!(r.meta.locks().held(42).is_none());
+            // The waiter asks again, and that answer is its grant.
+            let mut asked = None;
+            run_timers(&mut r, TimerKind::LockRetry, 500, |_, out| {
+                for (_, m) in sends(&out) {
+                    if let PeerMsg::LockRequest { req, .. } = m {
+                        asked = Some(*req);
+                    }
+                }
+            });
+            r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockReply {
+                    req: asked.expect("asked again"),
+                    outcome: grant_msg(11),
+                },
+            });
+            assert!(r.meta.locks().held(42).is_some());
+        }
+    }
+
+    /// Not a refused grant of another minter: its number proves nothing, and
+    /// its owner outwaits it.
+    #[test]
+    fn a_refused_push_of_another_minter_is_never_released() {
+        let (mut r, _) = released_grant();
+        r.advance(10);
+        lock_control(&mut r, 60, 42, true);
+        let sent = r.honour();
+        r.advance(50);
+        for _ in 0..2 {
+            answer_to_recall(&mut r, GrantId { node: 1, seq: 9 });
+            r.advance(500);
+        }
+        let of_3 = GrantId { node: 3, seq: 10 };
+        let mut outcome = grant_msg(10);
+        if let LockOutcome::Granted { id, .. } = &mut outcome {
+            *id = of_3;
+        }
+        let clock = r.core.cfg.clock_id;
+        r.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome,
+                clock,
+            },
+        });
+        assert!(r.meta.locks().held(42).is_none());
+        for _ in 0..3 {
+            let out = recall_from(&mut r, 3, 42, of_3);
+            assert!(releases(&out, 42, of_3).is_empty());
+            r.advance(500);
+        }
+    }
+
+    /// Its recall never takes a grant back that is held after all: the refused
+    /// push's grant came once more, for the waiter's next request, and a
+    /// program has the lock. Released before that, it does not come back.
+    #[test]
+    fn a_refused_grant_that_is_held_later_is_not_released_under_its_lock() {
+        for released_before in [false, true] {
+            let (mut r, _) = released_grant();
+            r.advance(10);
+            lock_control(&mut r, 60, 42, true);
+            let old = r.honour();
+            r.advance(50);
+            let lost = GrantId { node: 1, seq: 9 };
+            for _ in 0..2 {
+                answer_to_recall(&mut r, lost);
+                r.advance(500);
+            }
+            let id = GrantId { node: 1, seq: 10 };
+            let clock = r.core.cfg.clock_id;
+            let push = |r: &mut Harness, sent| {
+                r.step(Event::Peer {
+                    from: 1,
+                    msg: PeerMsg::LockGranted {
+                        ino: 42,
+                        sent,
+                        outcome: grant_msg(10),
+                        clock,
+                    },
+                })
+            };
+            push(&mut r, old);
+            let release = (false, vec![(1, at_seq(50))]);
+            if released_before {
+                assert_eq!(answer_to_recall(&mut r, id), release);
+            }
+            r.advance(100);
+            run_timers(&mut r, TimerKind::LockRetry, 500, |_, _| {});
+            let sent = r.honour();
+            r.advance(1);
+            push(&mut r, sent);
+            if released_before {
+                assert!(r.meta.locks().held(42).is_none());
+                continue;
+            }
+            assert_eq!(r.meta.locks().held(42).map(|h| h.id), Some(id));
+            let lock = LocalLock {
+                owner: 9,
+                pid: 1,
+                pid_start: 0,
+                write: true,
+                start: 0,
+                end: u64::MAX,
+            };
+            r.meta.locks().local_set(42, lock, r.clk());
+            for _ in 0..3 {
+                assert_eq!(answer_to_recall(&mut r, id), (false, vec![]));
+                r.advance(500);
+            }
+            assert!(r.meta.locks().held(42).is_some());
+            // Lapsed under the lock: what ran under it may still be on its way,
+            // and the owner waits that out.
+            assert!(r.meta.locks().drop_held(42, id));
+            for _ in 0..3 {
+                assert_eq!(answer_to_recall(&mut r, id), (true, vec![]));
+                r.advance(500);
+            }
+        }
+    }
+
+    /// Nodes 2 and 4 take turns with a file of node 1, and one answer to node
+    /// 2 and its recall are lost. The link is up again at once: node 2 has the
+    /// lock with the second grant after that at the latest, and soon.
+    #[test]
+    fn one_lost_answer_costs_one_more_round() {
+        for cut in 1..=3 {
+            let mut h = Harness::new(1);
+            h.hold(1, None);
+            let mut r = requester();
+            // To node 2, to node 1 (with the sender).
+            let mut to_2: Vec<PeerMsg> = Vec::new();
+            let mut to_1: Vec<(NodeId, PeerMsg)> = Vec::new();
+            let mut asked_4 = 0u64;
+            let mut ask_4 = |h: &mut Harness| {
+                asked_4 += 1;
+                request(h, 4, 10_000 + asked_4, 42, X, true)
+            };
+            let mut of_4 = None;
+            let (mut grants, mut turns, mut lost_at, mut waits) = (0, 0, None, false);
+            let (mut unused_most, mut recall_lost) = (0, false);
+            let mut lost = None;
+            let mut from_owner: Vec<Action> = Vec::new();
+            for step in 0..2_000u64 {
+                let mut from_2: Vec<Action> = Vec::new();
+                h.advance(5);
+                r.advance(5);
+                for (n, out) in [(&mut h, &mut from_owner), (&mut r, &mut from_2)] {
+                    let (wait, honour) = (n.clk().wait, n.clk().honour);
+                    let due: Vec<TimerId> = n
+                        .core
+                        .timers
+                        .iter()
+                        .filter(|(_, (t, at))| {
+                            format!("{:?}", t.kind()).starts_with("Lock")
+                                && match at {
+                                    TimerAt::Wait(w) => *w <= wait,
+                                    TimerAt::Honour(w) => *w <= honour,
+                                }
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in due {
+                        out.extend(n.step(Event::Timer { id }));
+                    }
+                }
+                for (from, msg) in std::mem::take(&mut to_1) {
+                    let next = matches!((from, &msg), (4, PeerMsg::LockReleased { .. }));
+                    from_owner.extend(h.step(Event::Peer { from, msg }));
+                    if next {
+                        from_owner.extend(ask_4(&mut h));
+                    }
+                }
+                if step == 5 {
+                    from_owner.extend(ask_4(&mut h));
+                }
+                for msg in std::mem::take(&mut to_2) {
+                    from_2.extend(r.step(Event::Peer { from: 1, msg }));
+                }
+                if !waits {
+                    waits = true;
+                    from_2.extend(r.step(Event::Control {
+                        op: OpId(100 + step),
+                        req: Control::Lock {
+                            ino: 42,
+                            mode: X,
+                            blocking: true,
+                            waited_ms: 0,
+                        },
+                    }));
+                }
+                while let Some(a) = from_2.pop() {
+                    match a {
+                        Action::Send { to: 1, msg } => to_1.push((2, msg)),
+                        Action::LockFlush { ino, grant } => {
+                            from_2.extend(flushed(&mut r, ino, grant));
+                        }
+                        Action::ControlDone {
+                            result: Ok(ControlOk::Lock(LockAnswer::Granted { .. })),
+                            ..
+                        } => {
+                            turn(&r, 42);
+                            (grants, turns, waits) = (0, turns + 1, false);
+                            from_2.extend(r.step(Event::Control {
+                                op: OpId(50_000 + step),
+                                req: Control::LockIdle { ino: 42 },
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                for (to, msg) in sends(&std::mem::take(&mut from_owner)) {
+                    let granted = match msg {
+                        PeerMsg::LockGranted { outcome, .. }
+                        | PeerMsg::LockReply { outcome, .. } => match outcome {
+                            LockOutcome::Granted { id, .. } => Some(*id),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let recall = match msg {
+                        PeerMsg::LockRecall { req, grant, .. } => Some((*req, *grant)),
+                        _ => None,
+                    };
+                    if to == 4 {
+                        of_4 = granted.or(of_4);
+                        if let Some((req, grant)) = recall {
+                            to_1.push((4, PeerMsg::LockRecalled { req, again: false }));
+                            if of_4.take() == Some(grant) {
+                                let (ino, position) = (42, at_seq(50));
+                                let done = PeerMsg::LockReleased {
+                                    ino,
+                                    grant,
+                                    position,
+                                };
+                                to_1.push((4, done));
+                            }
+                        }
+                        continue;
+                    }
+                    if granted.is_some() {
+                        grants += 1;
+                        unused_most = unused_most.max(grants - 1);
+                    }
+                    if granted.is_some() && turns == cut && lost_at.is_none() {
+                        (lost_at, lost) = (Some(step), granted);
+                        continue;
+                    }
+                    if let Some((req, _)) = recall.filter(|(_, g)| !recall_lost && lost == Some(*g))
+                    {
+                        let (to, outage) = (2, true);
+                        from_owner.extend(h.step(Event::PeerFailed { req, to, outage }));
+                        recall_lost = true;
+                        continue;
+                    }
+                    to_2.push(msg.clone());
+                }
+                if lost_at.is_some_and(|at| step > at + 5_000 / 5) {
+                    break;
+                }
+            }
+            assert!(recall_lost, "nothing was cut: {turns} turns");
+            assert!(turns > cut + 1, "cut {cut}: {turns} turns");
+            assert!(
+                unused_most <= 2,
+                "cut {cut}: {unused_most} grants never used"
+            );
+        }
+    }
+
+    /// The file's owner changed between the release and the recall. Ids of
+    /// two owners have no order: whatever the new one's number, it proves
+    /// nothing, and the owner outwaits the grant. Nor does a refused id of the
+    /// one owner refuse the other's next grant.
+    #[test]
+    fn ids_of_different_owners_are_never_compared() {
+        for seq in [1, 2, 9] {
+            let (mut r, g) = released_grant();
+            r.advance(10);
+            lock_control(&mut r, 60, 42, true);
+            let of_3 = GrantId { node: 3, seq };
+            // (Nor does a number that this owner gave out before the release.)
+            let old = GrantId {
+                node: 1,
+                seq: g.seq - 1,
+            };
+            for _ in 0..3 {
+                let out = recall_from(&mut r, 3, 42, of_3);
+                assert!(releases(&out, 42, of_3).is_empty(), "{of_3:?}");
+                assert_eq!(answer_to_recall(&mut r, old), (true, vec![]));
+                r.advance(500);
+            }
+            // The record of a grant that came with the move has its minter's id.
+            let moved = GrantId { node: 1, seq: 9 };
+            recall_from(&mut r, 3, 42, moved);
+            let out = recall_from(&mut r, 3, 42, moved);
+            assert_eq!(releases(&out, 42, moved), vec![(3, at_seq(50))]);
+            r.advance(1);
+            let next = GrantId { node: 3, seq: 10 };
+            let held = super::lockspan::held_of(&r, next);
+            let sent = r.clk().honour;
+            r.meta.locks().install_held_sent(42, held, sent);
+            assert_eq!(r.meta.locks().held(42).map(|h| h.id), Some(next));
+        }
+    }
+
+    /// A process that never released a grant of the file can't tell whether
+    /// the one before it used this one. The owner outwaits it.
+    #[test]
+    fn a_restarted_node_never_says_that_a_grant_was_not_used() {
+        let mut r = requester();
+        lock_control(&mut r, 60, 42, true);
+        for _ in 0..3 {
+            let given = GrantId { node: 1, seq: 9 };
+            assert_eq!(answer_to_recall(&mut r, given), (true, vec![]));
+            r.advance(500);
+        }
+    }
+
+    /// A release waits for a change that is still queued. The owner is told to
+    /// ask again, and gets it once the change is through. So it does for a newer
+    /// id that was never held here: its release has the floor of the one before.
+    #[test]
+    fn a_release_that_must_wait_is_asked_for_again() {
+        for unheld in [false, true] {
+            let (mut r, g) = released_grant();
+            let recalled = if unheld {
+                GrantId { node: 1, seq: 3 }
+            } else {
+                g
+            };
+            let release = (false, vec![(1, at_seq(50))]);
+            assert_eq!(answer_to_recall(&mut r, recalled), release);
+            let rid = Rid {
+                node: 2,
+                incarnation: 1,
+                seq: 5,
+            };
+            let tag = token(g, r.honour().0 + 1_000);
+            r.meta
+                .queue_replay(rid, &setattr_mtime(42, 5), &tag)
+                .unwrap();
+            assert_eq!(answer_to_recall(&mut r, recalled), (true, vec![]));
+            let queued = r.meta.pending_replays().unwrap();
+            r.meta.forget_replay(queued[0].queue_seq).unwrap();
+            assert_eq!(answer_to_recall(&mut r, recalled), release);
+        }
+    }
+
+    /// Runs `kind`'s timers until `ms` have passed, 100 ms at a time. `then`
+    /// gets each step's actions. Counts the timers.
+    fn run_timers(
+        h: &mut Harness,
+        kind: TimerKind,
+        ms: u64,
+        mut then: impl FnMut(&mut Harness, Vec<Action>),
+    ) -> usize {
+        let mut fired = 0;
+        for _ in 0..ms / 100 {
+            h.advance(100);
+            let now = h.clk().wait;
+            let due: Vec<TimerId> = h
+                .core
+                .timers
+                .iter()
+                .filter(|(_, (t, at))| {
+                    t.kind() == kind && matches!(at, TimerAt::Wait(w) if *w <= now)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in due {
+                fired += 1;
+                let out = h.step(Event::Timer { id });
+                then(h, out);
+            }
+        }
+        fired
+    }
+
+    /// The owner recalls again what did not arrive, and what its holder does
+    /// not know: not at once, ever more seldom, for as long as the grant has
+    /// left. What the holder has is recalled once.
+    #[test]
+    fn a_recall_that_got_nowhere_is_sent_again() {
+        for case in ["lost", "unknown", "held"] {
+            let files = 1_000u64;
+            let mut h = Harness::new(1);
+            h.hold(1, None);
+            let answer = move |h: &mut Harness, out: Vec<Action>| {
+                for (to, req, ..) in recalls(&out) {
+                    h.step(match case {
+                        "lost" => Event::PeerFailed {
+                            req,
+                            to,
+                            outage: true,
+                        },
+                        _ => Event::Peer {
+                            from: to,
+                            msg: PeerMsg::LockRecalled {
+                                req,
+                                again: case == "unknown",
+                            },
+                        },
+                    });
+                }
+            };
+            for ino in 100..100 + files {
+                granted(&lock_replies(&request(&mut h, 2, ino, ino, X, true))[0].2);
+                let out = request(&mut h, 4, 10_000 + ino, ino, X, true);
+                assert_eq!(recalls(&out).len(), 1);
+                answer(&mut h, out);
+            }
+            let first = h.core.cfg.forward_timeout_ms;
+            let left = (h.core.lock_ttl_ms() + h.core.lock_margin_ms()) as u64;
+            let soon = run_timers(&mut h, TimerKind::LockRecallAgain, first, answer);
+            let later = run_timers(&mut h, TimerKind::LockRecallAgain, left - first, answer);
+            let sent = h.core.stats.lock_recalls_sent_again;
+            if case == "held" {
+                assert_eq!((soon, later, sent), (0, 0, 0));
+                continue;
+            }
+            // (At 1, 3, 7, ... times the first pause.)
+            let most = (left / first + 1).ilog2() as usize;
+            assert_eq!(soon, files as usize, "{case}");
+            assert_eq!(later, files as usize * (most - 1), "{case}");
+            assert_eq!(sent, files * most as u64, "{case}");
+        }
+    }
+
+    /// Nothing is recalled again once the release came.
+    #[test]
+    fn a_released_grant_is_not_recalled_again() {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let (id, _) = granted(&lock_replies(&request(&mut h, 2, 1, 42, X, true))[0].2);
+        let out = request(&mut h, 4, 2, 42, X, true);
+        h.step(Event::PeerFailed {
+            req: recalls(&out)[0].1,
+            to: 2,
+            outage: true,
+        });
+        h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockReleased {
+                ino: 42,
+                grant: id,
+                position: at_seq(50),
+            },
+        });
+        run_timers(&mut h, TimerKind::LockRecallAgain, 10_000, |_, out| {
+            assert!(recalls(&out).is_empty())
+        });
+        assert_eq!(h.core.stats.lock_recalls_sent_again, 0);
+    }
+
+    /// A release that did not arrive is sent again as it was, until its owner
+    /// has outwaited the grant.
+    #[test]
+    fn a_lost_release_is_sent_again() {
+        let (mut r, g) = released_grant();
+        let lost = |r: &mut Harness| {
+            r.step(Event::LockReleaseLost {
+                to: 1,
+                ino: 42,
+                grant: g,
+            });
+        };
+        lost(&mut r);
+        lost(&mut r);
+        let first = r.core.cfg.forward_timeout_ms;
+        let left = (r.core.lock_ttl_ms() + r.core.lock_margin_ms()) as u64;
+        let mut sent = 0;
+        run_timers(&mut r, TimerKind::LockReleaseLost, 3 * left, |r, out| {
+            let again = releases(&out, 42, g);
+            if !again.is_empty() {
+                assert_eq!(again, vec![(1, at_seq(50))]);
+                sent += 1;
+                lost(r);
+            }
+        });
+        assert_eq!(sent, (left / first + 1).ilog2());
+        assert_eq!(r.core.stats.lock_releases_sent_again, u64::from(sent));
+        // Arrived: once is enough.
+        lost(&mut r);
+        let fired = run_timers(&mut r, TimerKind::LockReleaseLost, 3 * left, |_, _| {});
+        assert_eq!(fired, 1);
+    }
+
+    /// The repeated release says what is true when it goes out. A change made
+    /// under the grant was stranded since: nothing goes out until its replay is
+    /// through. What it landed at is in the position.
+    #[test]
+    fn a_lost_release_sent_again_covers_what_was_replayed_since() {
+        let (mut r, g) = released_grant();
+        let lost = |grant| Event::LockReleaseLost {
+            to: 1,
+            ino: 42,
+            grant,
+        };
+        r.step(lost(g));
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 5,
+        };
+        let tag = token(g, r.honour().0 + 1_000);
+        r.meta
+            .queue_replay(rid, &setattr_mtime(42, 5), &tag)
+            .unwrap();
+        let first = r.core.cfg.forward_timeout_ms;
+        let kind = TimerKind::LockReleaseLost;
+        let fired = run_timers(&mut r, kind, 3 * first, |_, out| {
+            assert!(releases(&out, 42, g).is_empty(), "{out:?}");
+        });
+        assert_eq!(fired, 2);
+        let queued = r.meta.pending_replays().unwrap();
+        r.meta.forget_replay(queued[0].queue_seq).unwrap();
+        r.meta.session().note_frontier(&at_seq(60));
+        let mut said = Vec::new();
+        run_timers(&mut r, kind, 4 * first, |_, out| {
+            said.extend(releases(&out, 42, g));
+        });
+        assert_eq!(said, vec![(1, at_seq(60))]);
+
+        // Another grant came and went since: this release is of no use.
+        let (mut r, g) = released_grant();
+        r.step(lost(g));
+        let next = GrantId { node: 1, seq: 9 };
+        r.meta
+            .locks()
+            .install_held(42, super::lockspan::held_of(&r, next));
+        run_timers(&mut r, kind, 4 * first, |_, out| {
+            assert!(releases(&out, 42, g).is_empty(), "{out:?}");
+        });
+        assert!(r.core.lk.lost_releases.is_empty());
+    }
+
+    /// The owner heard a release before, and gave the lock to another node.
+    /// The same release again takes nothing from that one, and what it names
+    /// stays visible to the next.
+    #[test]
+    fn a_release_that_comes_twice_leaves_the_next_grant_alone() {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let (id, _) = granted(&lock_replies(&request(&mut h, 2, 1, 42, X, true))[0].2);
+        request(&mut h, 4, 1, 42, X, true);
+        let release = |h: &mut Harness| {
+            h.step(Event::Peer {
+                from: 2,
+                msg: PeerMsg::LockReleased {
+                    ino: 42,
+                    grant: id,
+                    position: at_seq(50),
+                },
+            })
+        };
+        assert_eq!(served_at(&release(&mut h)), 50);
+        let grants = h.meta.locks().grants_snapshot();
+        assert_eq!(grants.len(), 1);
+        let out = release(&mut h);
+        assert!(sends(&out).is_empty(), "{out:?}");
+        let after = h.meta.locks().grants_snapshot();
+        assert_eq!((after.len(), after[0].id), (1, grants[0].id));
+        assert_eq!(after[0].recalled, grants[0].recalled);
+    }
+
     /// However often a file's lock is released, the others' releases are
     /// remembered. One that had to go is not made up for.
     #[test]
@@ -29116,7 +29770,13 @@ mod locks {
         });
         assert!(matches!(
             sends(&out).as_slice(),
-            [(1, PeerMsg::LockRecalled { req: OpId(77) })]
+            [(
+                1,
+                PeerMsg::LockRecalled {
+                    req: OpId(77),
+                    again: false
+                }
+            )]
         ));
         assert!(r.meta.locks().held(42).unwrap().recalled);
         assert!(r.meta.locks().local_unlock(42, 9, 0, u64::MAX, r.clk()));
@@ -29502,7 +30162,13 @@ mod locks {
         });
         assert!(matches!(
             sends(&out).as_slice(),
-            [(1, PeerMsg::LockRecalled { req: OpId(77) })]
+            [(
+                1,
+                PeerMsg::LockRecalled {
+                    req: OpId(77),
+                    again: false
+                }
+            )]
         ));
         assert_eq!(
             r.meta.locks().held(42).unwrap().id,
@@ -35431,7 +36097,13 @@ mod locks {
         });
         assert!(matches!(
             sends(&out).as_slice(),
-            [(1, PeerMsg::LockRecalled { req: OpId(77) })]
+            [(
+                1,
+                PeerMsg::LockRecalled {
+                    req: OpId(77),
+                    again: false
+                }
+            )]
         ));
         assert!(out
             .iter()

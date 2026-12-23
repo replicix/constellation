@@ -12597,3 +12597,55 @@ comes a little late, and nobody could write in that epoch).
 See: `crates/types/src/lease.rs`, `crates/meta/src/store/backup.rs`
 (`seal_tenure`), `crates/meta/src/store/misc.rs` (`joined_may_carry`),
 `crates/engine/src/epoch.rs` (`my_ack`).
+
+## ADR-122: A lost lock message is said again by whoever knows that it was lost
+
+**Status**: decided on 2026-12-24 (chunk recallrepeat).
+
+**Context**: an owner recalled a lock grant once. When the link broke for a
+fraction of a second, the recall, the answer that brought the grant, or the
+release could be lost, and nobody said it again. The next node got the lock only
+when the owner had outwaited the grant: lock TTL plus margin, up to 19 s for a
+break of 200 to 500 ms.
+
+**Decision**:
+
+- The holder's answer to a recall (`LockRecalled`) says whether the holder can
+  deal with it: it has the grant, or releases it now. If it can't, or the recall
+  did not arrive, the owner recalls again after a request's limit
+  (`forward_timeout_ms`), then after twice that, and so on while the grant
+  lasts. A grant that its holder has is recalled once.
+- A holder that is recalled a second time for a grant that never came releases
+  it, although an operation still waits for the lock. The wait before the second
+  recall only keeps an answer in flight from being thrown away. What makes the
+  release safe is the refusal: under the table's lock, the holder checks that it
+  has no grant and records that the id, lower ids of the same minter and answers
+  to every request sent so far are refused. It is recorded before the release
+  goes out and kept for two lock TTLs and a margin. The operation asks again.
+- The owner may answer a request that is older than such a release with a new
+  grant. The holder refuses that answer too, and says so: the grant is released
+  with its first recall. Left to a second recall, it was released only after the
+  operation's next request, so the answer to that request was refused as well,
+  and so on, with the link up all the while: one file's lock went round like
+  that for 14 s.
+- Only an id that is newer than one *this process* released on the file, from
+  the same minter, is released like that. A restarted node can't tell what the
+  process before it did under a grant, and the ids of two owners have no order.
+- A release goes one way, so only its sender can learn that it was lost. It
+  sends it again at the same pace, until the owner has outwaited the grant. The
+  position is worked out anew each time, and nothing is sent while a change made
+  under the grant waits for its replay. An owner that heard it before takes only
+  the position from it, and recalls a newer grant of that node, if there is one.
+
+**Consequences**: nothing more is sent for a recall that arrives and finds its
+grant. After a break, a grant is recalled again about five times at most with the
+default lock TTL. `lock_recalls_sent_again` and `lock_releases_sent_again` count
+the repeats.
+
+**Open**: still outwaited is the first grant of a file on a node, if its answer
+is lost: there is no earlier release that proves the id new. So is one whose
+owner changed in between, and one lost by a node that restarted.
+
+**Rejected**: recalling again when the link comes back. Only the sender of a
+release may have seen the break, and a request can run out of time over a link
+that never went down.

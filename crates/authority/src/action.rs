@@ -370,6 +370,8 @@ pub enum TimerKind {
     LockReleaseWait,
     /// A grant released here is recalled by this node itself.
     LockReleaseAgain,
+    LockRecallAgain,
+    LockReleaseLost,
     /// M9: the holder's append/heartbeat tick to its backups.
     BackupTick,
     /// M9: a backup's check that its holder is still heard from (silence

@@ -792,6 +792,8 @@ pub enum Payload {
     },
     LockRecalled {
         req_id: u64,
+        /// `PeerMsg::LockRecalled::again`.
+        again: bool,
     },
     /// One way: the holder released `grant`. `position`: what its
     /// clients had seen or been acknowledged (a postcard

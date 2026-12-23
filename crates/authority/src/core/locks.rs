@@ -276,6 +276,20 @@ struct Recalling {
     ino: Ino,
     req: Option<OpId>,
     timer: TimerId,
+    /// How often it was sent again ([`Core::lock_recall_again_later`]).
+    again: u32,
+}
+
+/// A release that did not reach the owner it went to
+/// ([`Core::on_lock_release_lost`]).
+#[derive(Debug)]
+pub(super) struct LostRelease {
+    ino: Ino,
+    /// When the owner has outwaited the grant.
+    until: WaitMs,
+    again: u32,
+    /// Its timer is set.
+    waits: bool,
 }
 
 #[derive(Debug)]
@@ -510,6 +524,8 @@ pub(crate) struct LockState {
     /// release of a refused late answer is owed to them.
     /// (Oldest first, with when, `lock_unheld_keep_ms`.)
     recallers: std::collections::VecDeque<(Ino, GrantId, NodeId, i64)>,
+    /// The releases that got lost on their way, by where they went.
+    pub(super) lost_releases: BTreeMap<(NodeId, GrantId), LostRelease>,
     /// The grants released here lately ([`Core::lock_released_floor`]).
     pub(super) released_at: std::collections::VecDeque<Released>,
     /// ADR-89: requests answered (a copy delivered twice is served twice:
@@ -3639,6 +3655,7 @@ impl Core {
                 ino: g.ino,
                 req,
                 timer,
+                again: 0,
             },
         );
         if let Some(req) = req {
@@ -3669,7 +3686,9 @@ impl Core {
             }
             // This node's own grant (the owner as a lock user): the same
             // path as a peer's recall, in place.
-            None => self.lock_recall_here(now, g.ino, g.id, replica, out),
+            None => {
+                self.lock_recall_here(now, g.ino, g.id, replica, out);
+            }
         }
     }
 
@@ -4302,13 +4321,152 @@ impl Core {
         }
     }
 
-    pub(crate) fn on_lock_recalled_ack(&mut self, from: NodeId, req: OpId) {
+    /// A release did not reach the owner: only this node knows. Sent again at
+    /// the pace of [`Self::lock_recall_again_later`], until the owner has
+    /// outwaited the grant. (It stays true: the id is never installed here
+    /// again. An owner that heard it already takes only the floor from it, and
+    /// recalls a newer grant that this node has.)
+    pub(crate) fn on_lock_release_lost(
+        &mut self,
+        now: Now,
+        to: NodeId,
+        ino: Ino,
+        grant: GrantId,
+        out: &mut Vec<Action>,
+    ) {
+        let until = now
+            .wait
+            .plus((self.lock_ttl_ms() + self.lock_margin_ms()).max(0) as u64);
+        let lost = &mut self.lk.lost_releases;
+        lost.retain(|_, l| now.wait < l.until);
+        let key = (to, grant);
+        if !lost.contains_key(&key) && lost.len() >= RELEASED_AT_KEPT {
+            return;
+        }
+        lost.entry(key).or_insert(LostRelease {
+            ino,
+            until,
+            again: 0,
+            waits: false,
+        });
+        self.lock_release_again_later(now, to, grant, out);
+    }
+
+    fn lock_release_again_later(
+        &mut self,
+        now: Now,
+        to: NodeId,
+        grant: GrantId,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(l) = self.lk.lost_releases.get_mut(&(to, grant)) else {
+            return;
+        };
+        if std::mem::replace(&mut l.waits, true) {
+            return;
+        }
+        let delay = self.cfg.forward_timeout_ms << l.again.min(16);
+        l.again += 1;
+        self.set_timer_wait(now.wait.plus(delay), Timer::LockReleaseLost(to, grant), out);
+    }
+
+    /// The position is worked out anew, as for a recall
+    /// ([`Self::lock_released_floor`]): a change made under the grant may have
+    /// been stranded since, and wait for its replay. While it does, nothing is
+    /// sent. Nor is anything once this node had another grant of the file.
+    pub(crate) fn on_lock_release_lost_timer(
+        &mut self,
+        now: Now,
+        to: NodeId,
+        grant: GrantId,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(l) = self.lk.lost_releases.get_mut(&(to, grant)) else {
+            return;
+        };
+        l.waits = false;
+        let (ino, until) = (l.ino, l.until);
+        // (`grant` itself, or one never installed here since that one.)
+        let last = replica
+            .locks()
+            .released_last(ino)
+            .filter(|r| *r == grant || self.lk.unheld_released.contains(&(ino, grant)));
+        let Some(last) = last.filter(|_| now.wait < until) else {
+            self.lk.lost_releases.remove(&(to, grant));
+            return;
+        };
+        let Some(position) = self.lock_released_floor(ino, last, replica) else {
+            self.lock_release_again_later(now, to, grant, out);
+            return;
+        };
+        self.stats.lock_releases_sent_again += 1;
+        out.push(Action::Send {
+            to,
+            msg: PeerMsg::LockReleased {
+                ino,
+                grant,
+                position,
+            },
+        });
+    }
+
+    /// The open recall of `id` got nowhere: it may not have arrived, or its
+    /// holder has no such grant and does not release it either (the grant's
+    /// answer was lost, or is still on its way). Sent again after a request's
+    /// limit, then after twice that, and so on until the grant is outwaited.
+    fn lock_recall_again_later(&mut self, now: Now, id: GrantId, out: &mut Vec<Action>) {
+        if let Some(r) = self.lk.recalls.get(&id) {
+            let delay = self.cfg.forward_timeout_ms << r.again.min(16);
+            self.set_timer_wait(now.wait.plus(delay), Timer::LockRecallAgain(id), out);
+        }
+    }
+
+    pub(crate) fn on_lock_recall_again(
+        &mut self,
+        id: GrantId,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(g) = replica.locks().get(id) else {
+            return;
+        };
+        let req = self.op_id();
+        let Some(r) = self.lk.recalls.get_mut(&id).filter(|r| r.req.is_none()) else {
+            return;
+        };
+        r.req = Some(req);
+        r.again += 1;
+        self.lk.recall_by_req.insert(req, id);
+        self.stats.lock_recalls_sent_again += 1;
+        out.push(Action::Send {
+            to: g.node,
+            msg: PeerMsg::LockRecall {
+                req,
+                ino: g.ino,
+                grant: id,
+            },
+        });
+    }
+
+    /// `again`: the holder has no such grant and can't release it either.
+    pub(crate) fn on_lock_recalled_ack(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        req: OpId,
+        again: bool,
+        out: &mut Vec<Action>,
+    ) {
         // The recall arrived; the release (or the expiry) follows. The
         // node is reachable from here.
         if let Some(id) = self.lk.recall_by_req.remove(&req) {
             self.lock_peer_heard(from, true);
             if let Some(r) = self.lk.recalls.get_mut(&id) {
                 r.req = None;
+            }
+            if again {
+                self.lock_recall_again_later(now, id, out);
             }
         }
     }
@@ -5730,6 +5888,54 @@ impl Core {
         self.lock_op_outcome(now, op, from, outcome, replica, out);
     }
 
+    /// The answer that carries `id` is refused: `id` is released if its recall
+    /// came first, and with its recall otherwise. Only an id that was never
+    /// installed here, and with nothing held on `ino`
+    /// ([`constellation_meta::locks::LockTables::note_late_unheld`]).
+    #[allow(clippy::too_many_arguments)]
+    fn lock_answer_refused(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        ino: Ino,
+        id: GrantId,
+        ttl_ms: u64,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.lock_unheld_ok(ino, Some(ttl_ms)) {
+            return;
+        }
+        // (Asked first: the note below takes the id.)
+        let Some(position) = self.lock_unheld_floor(ino, replica) else {
+            return;
+        };
+        if replica
+            .locks()
+            .note_late_unheld(ino, id, now.honour, self.lock_unheld_keep_ms())
+        {
+            self.stats.lock_late_replies_released += 1;
+            self.lock_note_unheld_released(ino, id);
+            // To whoever recalled it (a failover may have moved the
+            // owner since the answer's sender minted it).
+            let to = self
+                .lk
+                .recallers
+                .iter()
+                .position(|r| (r.0, r.1) == (ino, id))
+                .and_then(|at| self.lk.recallers.remove(at))
+                .map_or(from, |r| r.2);
+            out.push(Action::Send {
+                to,
+                msg: PeerMsg::LockReleased {
+                    ino,
+                    grant: id,
+                    position,
+                },
+            });
+        }
+    }
+
     /// The reply to a request a push already answered: the owner
     /// re-affirmed the grant under a new id (`lock_try_grant` mints one
     /// per answer). Installed over the id held here — merged, the local
@@ -5784,36 +5990,8 @@ impl Core {
             // recall that comes after is answered the same way, in
             // `on_lock_recall`). Never an install, and never for an id
             // that was installed here.
-            if cur.is_some() || !self.lock_unheld_ok(ino, Some(ttl_ms)) {
-                return;
-            }
-            // (Asked first: the note below takes the id.)
-            let Some(position) = self.lock_unheld_floor(ino, replica) else {
-                return;
-            };
-            if replica
-                .locks()
-                .note_late_unheld(ino, id, now.honour, self.lock_unheld_keep_ms())
-            {
-                self.stats.lock_late_replies_released += 1;
-                self.lock_note_unheld_released(ino, id);
-                // To whoever recalled it (a failover may have moved the
-                // owner since the answer's sender minted it).
-                let to = self
-                    .lk
-                    .recallers
-                    .iter()
-                    .position(|r| (r.0, r.1) == (ino, id))
-                    .and_then(|at| self.lk.recallers.remove(at))
-                    .map_or(from, |r| r.2);
-                out.push(Action::Send {
-                    to,
-                    msg: PeerMsg::LockReleased {
-                        ino,
-                        grant: id,
-                        position,
-                    },
-                });
+            if cur.is_none() {
+                self.lock_answer_refused(now, from, ino, id, ttl_ms, replica, out);
             }
             return;
         }
@@ -6261,6 +6439,19 @@ impl Core {
                         // crossed the release), or a newer one of the same
                         // minter is installed: ask again.
                         self.stats.lock_released_replies += 1;
+                        // (A push may echo a request older than an unheld
+                        // release. Left to its second recall, that grant was
+                        // released after this op's next request, and the push
+                        // for that one was refused too, and so on.)
+                        // (Ids of two minters have no order: only one newer than
+                        // the grant this node released last.)
+                        if replica
+                            .locks()
+                            .released_last(ino)
+                            .is_some_and(|r| r.node == id.node && r.seq < id.seq)
+                        {
+                            self.lock_answer_refused(now, from, ino, id, ttl_ms, replica, out);
+                        }
                         self.lock_retry(now, op, replica, out);
                         return;
                     }
@@ -6460,12 +6651,12 @@ impl Core {
         out: &mut Vec<Action>,
     ) -> bool {
         if let Some(id) = self.lk.recall_by_req.remove(&req) {
-            // The grant's expiry answers an undelivered recall. With no
-            // connection left to the holder, a push would not arrive
-            // either.
+            // (It may have arrived all the same.) With no connection left to
+            // the holder, a push would not arrive either.
             if let Some(r) = self.lk.recalls.get_mut(&id) {
                 r.req = None;
             }
+            self.lock_recall_again_later(now, id, out);
             if outage {
                 self.lock_peer_unreachable(to, "a recall could not be delivered");
             }
@@ -7382,24 +7573,44 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        out.push(Action::Send {
-            to: from,
-            msg: PeerMsg::LockRecalled { req },
-        });
+        // (The acknowledgement goes out first.)
+        let at = out.len();
+        let again = !self.lock_recall_answer(now, from, ino, grant, replica, out);
+        out.insert(
+            at,
+            Action::Send {
+                to: from,
+                msg: PeerMsg::LockRecalled { req, again },
+            },
+        );
+    }
+
+    /// Whether the recall is dealt with: the grant is released, or is held
+    /// here and will be.
+    fn lock_recall_answer(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        ino: Ino,
+        grant: GrantId,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
         // The same recall again (the release was lost, or this recall is a
         // duplicate): a grant released unheld here is released again.
         if replica.locks().held(ino).is_none() && self.lk.unheld_released.contains(&(ino, grant)) {
-            if let Some(position) = self.lock_unheld_floor(ino, replica) {
-                out.push(Action::Send {
-                    to: from,
-                    msg: PeerMsg::LockReleased {
-                        ino,
-                        grant,
-                        position,
-                    },
-                });
-            }
-            return;
+            let Some(position) = self.lock_unheld_floor(ino, replica) else {
+                return false;
+            };
+            out.push(Action::Send {
+                to: from,
+                msg: PeerMsg::LockReleased {
+                    ino,
+                    grant,
+                    position,
+                },
+            });
+            return true;
         }
         // Released here, and recalled by an owner that has the grant's
         // record and not its release: the subtree moved to it meanwhile.
@@ -7412,7 +7623,7 @@ impl Core {
                     position,
                 },
             });
-            return;
+            return true;
         }
         // A late answer carrying this very id was refused here, nothing
         // of it was ever installed: release it at once (`lock_late_reply`).
@@ -7435,7 +7646,7 @@ impl Core {
                             position,
                         },
                     });
-                    return;
+                    return true;
                 }
             }
         }
@@ -7449,7 +7660,9 @@ impl Core {
         // node held and lost (lapsed) is not: what ran under it may still
         // be in flight, and its owner waits that out. With an op waiting,
         // the grant may be its answer, in flight: the reply installs it
-        // recalled, as below. The floor is the released id's: an owner that
+        // recalled, as below. Not when it is recalled once more: the owner
+        // does that when a request's time is up. (An answer that comes even
+        // later is refused, and the op asks again.) The floor is the released id's: an owner that
         // got the record with a move of the subtree may not have its release.
         let released = replica
             .locks()
@@ -7457,7 +7670,8 @@ impl Core {
             .filter(|r| r.node == grant.node && r.seq < grant.seq)
             .and_then(|r| self.lock_released_floor(ino, r, replica));
         if let Some(position) = released {
-            if !self.lk.ops.values().any(|o| o.ino == ino)
+            if (replica.locks().recall_pending(ino, grant)
+                || !self.lk.ops.values().any(|o| o.ino == ino))
                 && self.lock_unheld_ok(ino, None)
                 && replica.locks().release_unheld_now(
                     ino,
@@ -7476,7 +7690,7 @@ impl Core {
                         position,
                     },
                 });
-                return;
+                return true;
             }
         }
         // Whoever recalled an id this node holds nothing of is who a later
@@ -7492,9 +7706,10 @@ impl Core {
             }
             rs.push_back((ino, grant, from, at));
         }
-        self.lock_recall_here(now, ino, grant, replica, out);
+        self.lock_recall_here(now, ino, grant, replica, out)
     }
 
+    /// Whether the recalled grant is held here.
     fn lock_recall_here(
         &mut self,
         now: Now,
@@ -7502,21 +7717,26 @@ impl Core {
         grant: GrantId,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         match replica.locks().recall_held(ino, grant) {
-            Some(false) => self.lock_release_begin(now, ino, replica, out),
+            Some(false) => {
+                self.lock_release_begin(now, ino, replica, out);
+                true
+            }
             Some(true) => {
                 // Local locks under it: released when the last one
                 // leaves (`Control::LockIdle`), renewed until then. An
                 // adopted newer id has no renewal in flight any more
                 // (`LockTables::recall_held`): the tick is armed for it.
                 self.lock_arm_renew_tick(now, replica, out);
+                true
             }
             None => {
                 // Not held (yet): the reply that brings it installs it
                 // recalled (the model's rule; answering "released" here
                 // livelocks two contenders).
                 replica.locks().note_pending_recall(ino, grant);
+                false
             }
         }
     }

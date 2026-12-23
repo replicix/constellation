@@ -186,6 +186,13 @@ pub enum Event {
         stalled: bool,
         peers_reach_s3: Option<bool>,
     },
+    /// A `PeerMsg::LockReleased` did not reach `to`, or its receipt did not
+    /// come back.
+    LockReleaseLost {
+        to: NodeId,
+        ino: Ino,
+        grant: constellation_meta::locks::GrantId,
+    },
     /// M7: the driver dropped a subscriber of this holder's log stream
     /// (its bounded send buffer overflowed, or its connection went away):
     /// stop streaming to it. The subscriber falls back to S3 and
@@ -1391,6 +1398,8 @@ pub enum PeerMsg {
     },
     LockRecalled {
         req: OpId,
+        /// The holder has no such grant and has not released it: ask again.
+        again: bool,
     },
     LockReleased {
         ino: Ino,
@@ -1616,7 +1625,7 @@ impl PeerMsg {
             | PeerMsg::DelegBackupAck { req, .. }
             | PeerMsg::DelegSealed { req, .. }
             | PeerMsg::LockReply { req, .. }
-            | PeerMsg::LockRecalled { req }
+            | PeerMsg::LockRecalled { req, .. }
             | PeerMsg::LockRenewed { req, .. }
             | PeerMsg::LockTestReply { req, .. }
             | PeerMsg::SealedTail { req, .. } => Some(*req),

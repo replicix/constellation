@@ -5069,6 +5069,14 @@ impl LockTables {
         }
     }
 
+    /// Whether `id` was recalled before, and has not come since.
+    pub fn recall_pending(&self, ino: u64, id: GrantId) -> bool {
+        self.lock()
+            .pending_recalls
+            .get(&ino)
+            .is_some_and(|ids| ids.contains(&id))
+    }
+
     /// Install a grant this node was given. The same grant (by id: the
     /// owner re-affirmed it) merges — the mode never weakens under local
     /// locks, the recalled flag stays; an id this node already released
@@ -5530,6 +5538,12 @@ impl LockTables {
             return false;
         }
         Self::release_unheld(&mut g, ino, id, now.0);
+        if let Some(ids) = g.pending_recalls.get_mut(&ino) {
+            ids.retain(|i| *i != id);
+            if ids.is_empty() {
+                g.pending_recalls.remove(&ino);
+            }
+        }
         true
     }
 
