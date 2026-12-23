@@ -2254,7 +2254,11 @@ request: a forward, a settle, an inbox batch, until a roster read or a directory
 flips against the lease's flag the root issues a reconfiguration CAS of the
 same backup set that moves the flag (`singleton_maintain`, in the event that
 flipped it); the answer-alone rule needs the lease to say singleton, the test
-to say singleton, and every closed configuration covered. Nothing is answered
+to say singleton, and every closed configuration covered. The journal position
+of a flip is kept until the lease's configuration changes; a test that turns
+back before any change ends the flip only once every row is answered alone
+again, so never while a listing is out, in doubt or waiting to be sent (a later
+flip then marks its own position). Nothing is answered
 alone from the trigger until the bump lands and the archive carries the
 journal through it, on every path: the core's answers and the FUSE fast path's
 alike (the published `lone_ok` is off while a closed configuration is

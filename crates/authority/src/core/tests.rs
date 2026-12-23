@@ -86855,7 +86855,7 @@ mod await_retry {
 /// transition is a lease `config_version` bump, triggered by the event-time
 /// singleton test (the C8 model's conditions 1 to 5).
 mod m11_step5 {
-    use super::backup_crash::{backup_node, link_2};
+    use super::backup_crash::{backup_node, find_s3, link_2};
     use super::c1_counted::{ack, appends, holder, listed_holder, pos, reconfigure, row};
     use super::*;
     use constellation_meta::RowCommit;
@@ -87147,6 +87147,207 @@ mod m11_step5 {
         let (_, out) = submit(&mut h, 3, "r3");
         assert_eq!(replies(&out).len(), 1, "{out:?}");
         assert_eq!(h.core.stats.reconfig_cas, cas);
+    }
+
+    /// A lone singleton root that node 2 has just joined: the bump that
+    /// takes the flag off is rate-limited, so the listing of node 2 can be
+    /// the first change of the configuration.
+    fn flipped_root() -> Harness {
+        let mut h = Harness::new(1);
+        backup_node(&mut h, vec![1]);
+        h.hold(1, None);
+        assert!(h.core.root_lone());
+        flip(&mut h);
+        h
+    }
+
+    /// Node 2 registers; no lease change goes out.
+    fn flip(h: &mut Harness) {
+        h.advance(400);
+        h.core.ack.last_reconfig_try = h.clk().wait;
+        let out = h.step(roster_ev(vec![1, 2], WaitMs(i64::MAX)));
+        assert!(swap_lease(&out).is_none(), "{out:?}");
+        assert!(!h.core.singleton_now());
+    }
+
+    /// Node 2 is listed as the backup, and holds the journal through its
+    /// tip; the log does not. Returns that tip.
+    fn list_2_holding_all(h: &mut Harness) -> u64 {
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
+        assert!(swap_lease(&out).is_some_and(|l| l.backups == vec![2]));
+        super::land_reconfig(h);
+        node_2_holds_all(h)
+    }
+
+    fn node_2_holds_all(h: &mut Harness) -> u64 {
+        let tip = h.meta.journal_tip().unwrap();
+        let now = h.clk().wait;
+        let peer = h
+            .core
+            .ack
+            .peers
+            .entry(2)
+            .or_insert_with(|| crate::core::backup::BackupPeer {
+                candidacy: 1,
+                alive_at: now,
+                short_since_progress: false,
+                short_since: now,
+                unreachable: false,
+                answered: false,
+                acked: 0,
+                listed_at: None,
+                counted: 0,
+                sent_through: 0,
+                inflight: Default::default(),
+                last_sent: now,
+                last_progress: now,
+                committed: false,
+            });
+        (peer.acked, peer.counted) = (tip, tip);
+        tip
+    }
+
+    /// A row journaled after the flip is under the archive's rule until the
+    /// listing lands, however many events the flip is behind it: the
+    /// listed backup's hold does not release it. (Fails before: every event
+    /// forgot where the flip was.)
+    #[test]
+    fn a_flip_is_remembered_until_the_configuration_changes() {
+        let mut h = flipped_root();
+        let (_, out) = submit(&mut h, 1, "r1");
+        assert!(replies(&out).is_empty(), "{out:?}");
+        activity(&mut h);
+        let tip = list_2_holding_all(&mut h);
+        assert!(h.core.durable_jseq() < tip);
+        assert!(replies(&release(&mut h)).is_empty());
+        ship_through_tip(&mut h);
+        assert_eq!(replies(&release(&mut h)).len(), 1);
+    }
+
+    /// The node is a singleton again with no lease change: the flip is over,
+    /// and the next one marks its own place. Rows after the second flip are
+    /// under the archive's rule; with none, the listing waits for nothing.
+    #[test]
+    fn a_singleton_again_forgets_the_flip() {
+        for row_after_second_flip in [true, false] {
+            let mut h = flipped_root();
+            let (_, out) = submit(&mut h, 1, "r1");
+            assert!(replies(&out).is_empty(), "{out:?}");
+            h.advance(100);
+            h.core.ack.last_reconfig_try = h.clk().wait;
+            h.step(roster_ev(vec![1], WaitMs(i64::MAX)));
+            assert!(h.core.singleton_now());
+            assert_eq!(h.core.ack.flip_tip, None);
+            assert_eq!(replies(&release(&mut h)).len(), 0, "r1 went at the event");
+            let (_, out) = submit(&mut h, 2, "r2");
+            assert_eq!(replies(&out).len(), 1, "{out:?}");
+            flip(&mut h);
+            if row_after_second_flip {
+                let (_, out) = submit(&mut h, 3, "r3");
+                assert!(replies(&out).is_empty(), "{out:?}");
+                activity(&mut h);
+            }
+            let tip = list_2_holding_all(&mut h);
+            assert_eq!(h.core.durable_jseq() < tip, row_after_second_flip);
+        }
+    }
+
+    /// Back to a singleton while the listing is still out: answers then rest
+    /// on the listed set, not on this disk alone, so the rows of the flip
+    /// keep the archive's rule past its landing.
+    #[test]
+    fn a_flip_is_kept_while_a_listing_is_out() {
+        let mut h = flipped_root();
+        let (_, out) = submit(&mut h, 1, "r1");
+        assert!(replies(&out).is_empty(), "{out:?}");
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
+        assert!(swap_lease(&out).is_some_and(|l| l.backups == vec![2]));
+        let out = h.step(roster_ev(vec![1], WaitMs(i64::MAX)));
+        assert!(h.core.singleton_now());
+        assert!(replies(&out).is_empty(), "{out:?}");
+        super::land_reconfig(&mut h);
+        let tip = node_2_holds_all(&mut h);
+        assert!(h.core.durable_jseq() < tip);
+    }
+
+    /// The listing of node 2 is out for a flipped root's parked row, and
+    /// the test turns back. Returns the request and the lease it writes.
+    fn listing_out_then_turned_back(h: &mut Harness) -> (OpId, Lease) {
+        let (_, out) = submit(h, 1, "r1");
+        assert!(replies(&out).is_empty(), "{out:?}");
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
+        let op = find_s3(&out, |r| matches!(r, S3Op::LeaseSwap { .. }));
+        let listed = swap_lease(&out).expect("the listing");
+        let out = h.step(roster_ev(vec![1], WaitMs(i64::MAX)));
+        assert!(h.core.singleton_now());
+        assert!(replies(&out).is_empty(), "{out:?}");
+        (op, listed)
+    }
+
+    /// A lost CAS is read again and the listing sent again: the flip
+    /// outlives the moment between the two.
+    #[test]
+    fn a_flip_is_kept_over_a_lost_listing_cas() {
+        let mut h = flipped_root();
+        let (op, _) = listing_out_then_turned_back(&mut h);
+        let out = h.step(Event::S3 {
+            op,
+            result: S3Result::LeasePut(Err(CasFailure::Conflict)),
+        });
+        let read = find_s3(&out, |r| matches!(r, S3Op::LeaseGet));
+        let cur = h.core.lease.held.clone().expect("held").0;
+        let out = h.step(Event::S3 {
+            op: read,
+            result: S3Result::LeaseGet(Ok(Some((cur, tag())))),
+        });
+        assert!(swap_lease(&out).is_some_and(|l| l.backups == vec![2]));
+        super::land_reconfig(&mut h);
+        let tip = node_2_holds_all(&mut h);
+        assert!(h.core.durable_jseq() < tip);
+    }
+
+    /// A listing that had to wait goes out in the very event that turns the
+    /// test back.
+    #[test]
+    fn a_flip_is_kept_for_a_listing_still_to_be_sent() {
+        let mut h = flipped_root();
+        let (_, out) = submit(&mut h, 1, "r1");
+        assert!(replies(&out).is_empty(), "{out:?}");
+        h.advance(400);
+        h.core.ack.reconfig_wanted = Some(vec![2]);
+        let out = h.step(roster_ev(vec![1], WaitMs(i64::MAX)));
+        assert!(swap_lease(&out).is_some_and(|l| l.backups == vec![2]));
+        super::land_reconfig(&mut h);
+        let tip = node_2_holds_all(&mut h);
+        assert!(h.core.durable_jseq() < tip);
+    }
+
+    /// The lease runs out with the listing out, which is dropped with no
+    /// doubt recorded; a later read may show that it had landed.
+    #[test]
+    fn a_flip_is_kept_when_the_lease_runs_out_with_a_listing_out() {
+        let mut h = flipped_root();
+        h.core.ack.candidate = Some(2);
+        let (_, out) = submit(&mut h, 1, "r1");
+        assert!(replies(&out).is_empty(), "{out:?}");
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
+        let listed = swap_lease(&out).expect("the listing");
+        h.advance(2 * h.core.cfg.ttl_ms);
+        h.step(roster_ev(vec![1], WaitMs(i64::MAX)));
+        assert!(h.core.ack.reconfig.is_none() && h.core.singleton_now());
+        activity(&mut h);
+        h.core.lease.renewed(h.clk(), listed, tag());
+        h.core.sync_cfg_spans(&h.meta);
+        let tip = node_2_holds_all(&mut h);
+        assert!(h.core.durable_jseq() < tip);
     }
 
     /// (2, publish) The fast path answers by the published `lone_ok`: with

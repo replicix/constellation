@@ -629,7 +629,7 @@ pub(crate) struct AckState {
     last_reconfig: WaitMs,
     /// The last reconfiguration attempt (a failed CAS is not retried on
     /// every event).
-    last_reconfig_try: WaitMs,
+    pub(crate) last_reconfig_try: WaitMs,
     /// Send times of outstanding S3 requests, and the send time of the
     /// latest one that succeeded without revealing a deposition.
     /// On the honour clock (plan 43 C7-H1): the holder's stamp bounding
@@ -1898,7 +1898,6 @@ impl Core {
                     }
                     self.stats.cfg_spans_closed += 1;
                 }
-                self.ack.flip_tip = None;
                 self.ack.cfg_seen = Some(c);
             }
             (Some(c), _) => {
@@ -2178,9 +2177,25 @@ impl Core {
         }
     }
 
+    /// A singleton's flip that turned back with no change of configuration
+    /// is over once every row is answered alone again: none of this node's
+    /// own clients' answers is left to protect. (An answer to another node
+    /// stays parked, `park_durable`, and after a later flip may leave on a
+    /// listed backup's copy, as it may with no flip at all; S3 names that
+    /// backup by then.) Asked at one place, after the event's maintenance
+    /// has sent what it had to send: a listing out, in doubt or waiting to
+    /// be sent again keeps the answers from resting on this disk alone
+    /// ([`Self::ack_constraint_sets`]), and so keeps the flip.
+    fn forget_flip_once_lone(&mut self) {
+        if self.held_singleton() && self.durable_jseq() == u64::MAX {
+            self.ack.flip_tip = None;
+        }
+    }
+
     /// The event in which the singleton test turns against a lease that
     /// says singleton ends the singleton configuration in the journal: the
-    /// tip is noted (once) for [`Self::sync_cfg_spans`].
+    /// tip is noted (once) for [`Self::sync_cfg_spans`], and kept until the
+    /// configuration changes or [`Self::forget_flip_once_lone`].
     fn note_singleton_flip(&mut self, replica: &dyn Replica) {
         if self.ack.flip_tip.is_none()
             && !self.lease.lost
@@ -4824,6 +4839,7 @@ impl Core {
         if self.ack.reconfig_wanted.is_some() {
             self.arm_backup_tick(now, out);
         }
+        self.forget_flip_once_lone();
         self.report_durable(replica);
         self.complete_ready(now, replica, out);
     }
