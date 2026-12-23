@@ -211,12 +211,12 @@ impl Roster {
         }
     }
 
-    /// The directory snapshot just installed shows links the read in hand
-    /// cannot speak for ([`Self::link_is_peer`]): each is evidence of a peer
-    /// as a message of its is, until a complete read issued after the link
-    /// came up. A link that goes down, for one late request or because the
-    /// node died, does not take back that the node registered and can claim
-    /// the lease.
+    /// After a directory snapshot or a registry read was installed: the
+    /// links that the read in hand cannot speak for
+    /// ([`Self::link_is_peer`]). Each is evidence of a peer as a message of
+    /// its is, until a complete read issued after the link came up. A link
+    /// that goes down, for one late request or because the node died, does
+    /// not take back that the node registered and can claim the lease.
     pub(crate) fn note_linked(&mut self, me: NodeId, now: WaitMs) {
         let linked: Vec<(NodeId, WaitMs)> = self
             .links
@@ -312,8 +312,7 @@ impl Roster {
 
     /// ADR-51: the nodes a kept fetch asks (other than `me`): the
     /// write-eligible roster, every connected link that is not read-only, and
-    /// every node that asked this one for something since the directory
-    /// showed it.
+    /// every node heard from or linked since the read in hand was issued.
     pub(crate) fn kept_sources(&self, me: NodeId) -> BTreeSet<NodeId> {
         let mut out: BTreeSet<NodeId> = self.write_peers(me).collect();
         out.extend(
@@ -327,8 +326,8 @@ impl Roster {
         out
     }
 
-    /// A node asked this one for something since the directory last showed
-    /// it: a peer, whatever the reads in hand say.
+    /// A node asked this one for something, or was linked, since the read
+    /// in hand was issued: a peer, whatever that read says.
     pub(crate) fn has_heard(&self) -> bool {
         !self.heard.is_empty()
     }
@@ -393,7 +392,7 @@ impl Roster {
     /// and S10-I3): a complete read is installed, no incomplete read is
     /// newer, no lapse of this node's is newer than the installed read, the
     /// read lists nobody but `me` as write-eligible, nobody has messaged
-    /// this node since the directory last showed them, and no link is a
+    /// this node or linked since the read was issued, and no link is a
     /// peer's that the read cannot speak for ([`Self::link_is_peer`]: a
     /// node linked since after the read was issued, or with no known start,
     /// that the read does not list as read-only).

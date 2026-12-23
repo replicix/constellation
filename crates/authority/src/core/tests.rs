@@ -86762,6 +86762,44 @@ mod m11_step5 {
         assert!(lost.is_empty(), "{lost:?}");
     }
 
+    /// The link was shown while the read in hand still listed the node, as
+    /// one that had left and came back: the next read, issued before it
+    /// registered again, does not list it, and then its link goes down.
+    /// (Fails before: nothing had noted the link.)
+    #[test]
+    fn a_link_shown_under_a_read_that_lists_the_node_counts_under_the_next_one() {
+        for read_only in [true, false] {
+            let mut h = Harness::new(1);
+            backup_node(&mut h, vec![1]);
+            let mut listed = roster_ev(vec![1, 2], w(h.now));
+            if let Event::Roster {
+                write_eligible,
+                read_only: ro,
+                ..
+            } = &mut listed
+            {
+                if read_only {
+                    (*write_eligible, *ro) = (vec![1], vec![2]);
+                }
+            }
+            h.step(listed);
+            h.hold(1, None);
+            link_2(&mut h, false, None, 0);
+            let next_issued = w(h.now);
+            h.advance(10);
+            link_2(&mut h, true, Some(5), 0);
+            h.advance(10);
+            h.step(roster_ev(vec![1], next_issued));
+            assert!(!h.core.singleton_now(), "premise: linked ({read_only})");
+            h.advance(10);
+            link_2(&mut h, false, None, 0);
+            assert!(!h.core.singleton_now(), "the link went down ({read_only})");
+            h.advance(10);
+            h.step(roster_ev(vec![1], w(h.now)));
+            assert!(h.core.singleton_now(), "it has left ({read_only})");
+        }
+    }
+
     /// The peer that dies before any read lists it is not waited for. Its
     /// changes wait for the archive, not for the node; once a read shows
     /// that it has left the cluster, node 1 answers alone again.

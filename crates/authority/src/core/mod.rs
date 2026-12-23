@@ -4804,6 +4804,8 @@ impl Core {
                 if !self.roster.install_read(read) {
                     return out;
                 }
+                // A link the last read spoke for and this one does not.
+                self.roster.note_linked(self.cfg.node_id, now.wait);
                 // A lapse handed while this read was out: ask again.
                 self.ask_read_after_lapse(now, &mut out);
                 if foreign {
