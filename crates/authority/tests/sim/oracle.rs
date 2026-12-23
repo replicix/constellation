@@ -8442,6 +8442,71 @@ mod tests {
         );
     }
 
+    /// An op that ran once, before its client heard the `EIO` (tick 10).
+    fn ran_once() -> EioWatch {
+        EioWatch {
+            node: 1,
+            tick: 10,
+            at_ms: 0,
+            held_at_eio: true,
+            ran: None,
+            behind_copy: None,
+            holders: BTreeMap::new(),
+            on: true,
+        }
+    }
+
+    fn rec_create(parent: u64, name: &str, ino: u64) -> LogRecord {
+        LogRecord::Create {
+            parent,
+            name: name.into(),
+            ino,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            time_ns: 0,
+        }
+    }
+
+    fn rec_mkdir(parent: u64, name: &str, ino: u64) -> LogRecord {
+        LogRecord::Mkdir {
+            parent,
+            name: name.into(),
+            ino,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            time_ns: 0,
+        }
+    }
+
+    fn rec_unlink(parent: u64, name: &str) -> LogRecord {
+        LogRecord::Unlink {
+            parent,
+            name: name.into(),
+            time_ns: 0,
+        }
+    }
+
+    fn rec_rename(parent: u64, name: &str, new_parent: u64, new_name: &str) -> LogRecord {
+        LogRecord::Rename {
+            parent,
+            name: name.into(),
+            new_parent,
+            new_name: new_name.into(),
+            time_ns: 0,
+        }
+    }
+
+    fn rec_write(ino: u64) -> LogRecord {
+        LogRecord::SetXattr {
+            ino,
+            name: "x".into(),
+            value: Vec::new(),
+            time_ns: 0,
+        }
+    }
+
     /// The op in doubt (`doubted`) ran before its answer and lands behind a
     /// later op of its node (`later`), after `before`: is it late?
     fn late_behind(
@@ -8485,105 +8550,181 @@ mod tests {
     /// not give.
     #[test]
     fn i4_only_an_op_that_shares_nothing_may_overtake_one_in_doubt() {
-        let once = || EioWatch {
-            node: 1,
-            tick: 10,
-            at_ms: 0,
-            held_at_eio: true,
-            ran: None,
-            behind_copy: None,
-            holders: BTreeMap::new(),
-            on: true,
-        };
-        let create = |parent, name: &str, ino| LogRecord::Create {
-            parent,
-            name: name.into(),
-            ino,
-            mode: 0,
-            uid: 0,
-            gid: 0,
-            time_ns: 0,
-        };
-        let mkdir = |parent, name: &str, ino| LogRecord::Mkdir {
-            parent,
-            name: name.into(),
-            ino,
-            mode: 0,
-            uid: 0,
-            gid: 0,
-            time_ns: 0,
-        };
-        let unlink = |parent, name: &str| LogRecord::Unlink {
-            parent,
-            name: name.into(),
-            time_ns: 0,
-        };
-        let rename = |parent, name: &str, new_parent, new_name: &str| LogRecord::Rename {
-            parent,
-            name: name.into(),
-            new_parent,
-            new_name: new_name.into(),
-            time_ns: 0,
-        };
-        let write = |ino| LogRecord::SetXattr {
-            ino,
-            name: "x".into(),
-            value: Vec::new(),
-            time_ns: 0,
-        };
         // /f 10, /g 11, /d 20, /d/e 21, /d/e/h 22, /k 23 (empty directory).
         let before = [
-            create(1, "f", 10),
-            create(1, "g", 11),
-            mkdir(1, "d", 20),
-            mkdir(20, "e", 21),
-            create(21, "h", 22),
-            mkdir(1, "k", 23),
+            rec_create(1, "f", 10),
+            rec_create(1, "g", 11),
+            rec_mkdir(1, "d", 20),
+            rec_mkdir(20, "e", 21),
+            rec_create(21, "h", 22),
+            rec_mkdir(1, "k", 23),
         ];
         let late = |later: &[LogRecord], doubted: &[LogRecord]| {
-            late_behind(&before, later, doubted, once())
+            late_behind(&before, later, doubted, ran_once())
         };
 
         // Nothing shared: seed 1066's pair (a rename, a write of another file).
-        assert!(!late(&[write(11)], &[rename(1, "f", 1, "f0")]));
-        assert!(!late(&[create(1, "new", 30)], &[rename(1, "f", 1, "f0")]));
-        assert!(!late(&[unlink(21, "h")], &[write(10)]));
+        assert!(!late(&[rec_write(11)], &[rec_rename(1, "f", 1, "f0")]));
+        assert!(!late(
+            &[rec_create(1, "new", 30)],
+            &[rec_rename(1, "f", 1, "f0")]
+        ));
+        assert!(!late(&[rec_unlink(21, "h")], &[rec_write(10)]));
         // The same name, the same inode.
-        assert!(late(&[create(1, "f0", 30)], &[rename(1, "f", 1, "f0")]));
-        assert!(late(&[write(10)], &[rename(1, "f", 1, "f0")]));
-        assert!(late(&[write(11)], &[unlink(1, "g")]));
-        assert!(late(&[unlink(1, "f")], &[create(1, "f", 30)]));
+        assert!(late(
+            &[rec_create(1, "f0", 30)],
+            &[rec_rename(1, "f", 1, "f0")]
+        ));
+        assert!(late(&[rec_write(10)], &[rec_rename(1, "f", 1, "f0")]));
+        assert!(late(&[rec_write(11)], &[rec_unlink(1, "g")]));
+        assert!(late(&[rec_unlink(1, "f")], &[rec_create(1, "f", 30)]));
         // A directory above it, moved or removed.
-        assert!(late(&[rename(1, "d", 1, "d2")], &[write(22)]));
-        assert!(late(&[write(22)], &[rename(1, "d", 1, "d2")]));
-        assert!(late(&[create(21, "n", 30)], &[rename(1, "d", 1, "d2")]));
+        assert!(late(&[rec_rename(1, "d", 1, "d2")], &[rec_write(22)]));
+        assert!(late(&[rec_write(22)], &[rec_rename(1, "d", 1, "d2")]));
+        assert!(late(
+            &[rec_create(21, "n", 30)],
+            &[rec_rename(1, "d", 1, "d2")]
+        ));
         // Ran again, or nobody saw it run before the answer.
-        let pair = (&[write(11)][..], &[rename(1, "f", 1, "f0")][..]);
+        let pair = (&[rec_write(11)][..], &[rec_rename(1, "f", 1, "f0")][..]);
         let ran = EioWatch {
             ran: Some((2, 12, 0)),
-            ..once()
+            ..ran_once()
         };
         assert!(late_behind(&before, pair.0, pair.1, ran));
         let copy = EioWatch {
             behind_copy: Some((2, 12, 0)),
-            ..once()
+            ..ran_once()
         };
         assert!(late_behind(&before, pair.0, pair.1, copy));
         let unseen = EioWatch {
             held_at_eio: false,
-            ..once()
+            ..ran_once()
         };
         assert!(late_behind(&before, pair.0, pair.1, unseen));
         // Keys the log does not give: no record, a record that names no key.
-        assert!(late(&[], &[rename(1, "f", 1, "f0")]));
-        assert!(late(&[write(11)], &[]));
+        assert!(late(&[], &[rec_rename(1, "f", 1, "f0")]));
+        assert!(late(&[rec_write(11)], &[]));
         assert!(late(
             &[LogRecord::SetQuota {
                 max_logical_bytes: None
             }],
-            &[write(10)]
+            &[rec_write(10)]
         ));
-        assert!(late(&[write(11)], &[unlink(1, "unknown")]));
+        assert!(late(&[rec_write(11)], &[rec_unlink(1, "unknown")]));
+    }
+
+    /// The record of a `repair drop-held` between two ops is neither's: the op
+    /// behind it is judged by its own keys (`flex-crash` seed 4130: an unlink
+    /// held until the drop, a create of another file ahead of it). An op that
+    /// shares something is late there as anywhere else.
+    #[test]
+    fn i4_the_record_of_a_drop_held_belongs_to_no_op() {
+        use std::slice::from_ref;
+        let drop = || LogRecord::DropHeld {
+            ino: 12,
+            chunks: Vec::new(),
+            rolled_back: vec![((1, 58), Some(rid(2, 16)))],
+            fills: Vec::new(),
+            queued: Vec::new(),
+        };
+        // /f 10, /g 11, /lost 12, /d 20, /d/h 22.
+        let before = [
+            rec_create(1, "f", 10),
+            rec_create(1, "g", 11),
+            rec_create(1, "lost", 12),
+            rec_mkdir(1, "d", 20),
+            rec_create(20, "h", 22),
+        ];
+        let late = |later: &[LogRecord], doubted: &[LogRecord]| {
+            late_behind(&before, later, doubted, ran_once())
+        };
+        let (new, gone) = (rec_create(1, "new", 30), rec_unlink(1, "f"));
+
+        // Nothing shared, with the drop before the op in doubt, before the
+        // later one, and before both.
+        assert!(!late(from_ref(&new), &[drop(), gone.clone()]));
+        assert!(!late(&[drop(), new.clone()], from_ref(&gone)));
+        assert!(!late(&[drop(), new.clone()], &[drop(), gone.clone()]));
+
+        // Really late: with the drop at any of these places, and without it.
+        let shared = [
+            (
+                "the name",
+                rec_create(1, "f0", 30),
+                rec_rename(1, "f", 1, "f0"),
+            ),
+            (
+                "the name given up",
+                rec_create(1, "f", 30),
+                rec_rename(1, "f", 1, "f0"),
+            ),
+            (
+                "the name used again",
+                rec_unlink(1, "f"),
+                rec_create(1, "f", 31),
+            ),
+            ("the inode", rec_write(10), rec_rename(1, "f", 1, "f0")),
+            ("the inode removed", rec_write(11), rec_unlink(1, "g")),
+            (
+                "a directory moved ahead",
+                rec_rename(1, "d", 1, "d2"),
+                rec_write(22),
+            ),
+            (
+                "a directory moved behind",
+                rec_write(22),
+                rec_rename(1, "d", 1, "d2"),
+            ),
+            (
+                "a file moved across",
+                rec_write(10),
+                rec_rename(1, "f", 20, "f"),
+            ),
+            (
+                "a name in a moved directory",
+                rec_create(20, "n", 30),
+                rec_rename(1, "d", 1, "d2"),
+            ),
+            (
+                "the file that lost data",
+                rec_write(12),
+                rec_unlink(1, "lost"),
+            ),
+        ];
+        for (what, later, doubted) in shared {
+            let (later, doubted) = ([drop(), later], [drop(), doubted]);
+            for (a, b) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                assert!(late(&later[a..], &doubted[b..]), "{what}, drop at {a} {b}");
+            }
+        }
+
+        // The drop gives no op keys: one that ran again, that nobody saw run,
+        // that has no record of its own or one that names no key is late.
+        for w in [
+            EioWatch {
+                ran: Some((2, 12, 0)),
+                ..ran_once()
+            },
+            EioWatch {
+                held_at_eio: false,
+                ..ran_once()
+            },
+        ] {
+            assert!(late_behind(
+                &before,
+                from_ref(&new),
+                &[drop(), gone.clone()],
+                w
+            ));
+        }
+        assert!(late(from_ref(&new), &[drop()]));
+        assert!(late(&[drop()], from_ref(&gone)));
+        assert!(late(from_ref(&new), &[drop(), rec_unlink(1, "unknown")]));
+        // Within an op's records it does not say all the op touches.
+        assert!(late(from_ref(&new), &[gone.clone(), drop(), rec_write(11)]));
+        assert!(late(from_ref(&new), &[gone, drop()]));
+        assert!(late(&[new, drop()], &[rec_unlink(1, "f")]));
     }
 
     /// The sim's same-rid resubmission after an `InDoubt` answer (the I2(b)

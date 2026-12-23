@@ -515,6 +515,10 @@ impl LandedKeys {
                 LogRecord::TailFollows { .. }
                 | LogRecord::InboxAck { .. }
                 | LogRecord::RequesterFloor { .. } => {}
+                // `repair drop-held` writes its record as a transaction of its
+                // own, which completes no op: it is not the next op's. Within
+                // an op's records it would name what that op cannot vouch for.
+                LogRecord::DropHeld { .. } if records == 0 => {}
                 LogRecord::Refused { .. } => (op, records) = (Some(OpKeys::default()), 0),
                 _ => {
                     records += 1;
