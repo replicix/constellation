@@ -1798,13 +1798,13 @@ pub(crate) mod pending_upload_tests {
         }
 
         /// Stall every `put` and `HEAD` of `hash` until [`Self::release`].
-        fn hold(&self, hash: &ChunkHash) {
+        pub(crate) fn hold(&self, hash: &ChunkHash) {
             self.held.send_modify(|held| {
                 held.insert(hash.to_hex());
             });
         }
 
-        fn release(&self, hash: &ChunkHash) {
+        pub(crate) fn release(&self, hash: &ChunkHash) {
             self.held.send_modify(|held| {
                 held.remove(&hash.to_hex());
             });

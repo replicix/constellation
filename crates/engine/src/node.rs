@@ -144,6 +144,29 @@ pub struct Preopened {
     p2p: Option<crate::p2p::BoundP2p>,
 }
 
+#[cfg(test)]
+impl Preopened {
+    /// `backend` as the S3 bucket `url`, so that several engines of one test
+    /// share a store that enforces conditional writes.
+    pub(crate) async fn for_test(url: &str, backend: Arc<dyn object_store::ObjectStore>) -> Self {
+        let caps = ChunkStore::new(backend.clone())
+            .probe_conditional_writes()
+            .await
+            .expect("probe the backend");
+        Self {
+            url: url.to_string(),
+            backend,
+            backend_info: crate::backend::BackendInfo {
+                kind: crate::backend::BackendKind::S3,
+                url: url.to_string(),
+                s3: None,
+            },
+            caps,
+            p2p: None,
+        }
+    }
+}
+
 impl EngineConfig {
     /// `backend` with the daemon's defaults: a 10 GiB cache, `fsync`
     /// local, `cto` bounded, write-through, atime off, the AWS chain.
@@ -775,21 +798,6 @@ impl Engine {
         // holds the store's writer lock, on this clock read there — the
         // one every other lock decision of this node reads.
         meta.locks().set_clock(Arc::new(crate::locks::now));
-        // Plan 25: drop pending_upload rows that belong to another node's
-        // ino prefix (a copied meta.db dropped into an existing state
-        // dir). Same-prefix rows stay for crash recovery. On a fresh
-        // bootstrap this is a no-op after `clear_pending_uploads`.
-        phase(&on_phase, "checking the pending uploads' owner");
-        let purged = meta
-            .purge_foreign_pending_uploads(node_id)
-            .context("purging foreign pending_upload rows")?;
-        if purged > 0 {
-            tracing::info!(
-                purged,
-                node_id,
-                "dropped foreign pending_upload rows inherited from another node"
-            );
-        }
         tracing::info!(node_id, "node identity");
 
         // Mirror the creation-time cap from meta.json into node-local kv.

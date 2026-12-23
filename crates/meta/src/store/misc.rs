@@ -598,27 +598,6 @@ impl Meta {
         Ok(())
     }
 
-    pub fn purge_foreign_pending_uploads(&self, prefix: u64) -> Result<u64, MetaError> {
-        let mut tx = self.db.write_tx();
-        let mut removed = 0u64;
-        let keys: Vec<Vec<u8>> = tx
-            .iter(&self.pending_upload)
-            .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
-            .collect::<Result<_, _>>()?;
-        for k in keys {
-            if k.len() == 40 {
-                let ino = u64::from_be_bytes(k[32..40].try_into().unwrap());
-                if (ino >> crate::store::INO_PREFIX_SHIFT) != prefix {
-                    let hash = ChunkHash(k[..32].try_into().unwrap());
-                    remove_pending_row_tx(&mut tx, self, &hash, ino);
-                    removed += 1;
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(removed)
-    }
-
     // --------------------------------------------------------- xattr_by_name
 
     /// Whether any inode carries the xattr `name` (one probe of the
@@ -1494,8 +1473,8 @@ mod pending_claim_tests {
     }
 
     /// Plan 39b: the by-inode mirror follows every way a row comes and
-    /// goes — claims, cancels, acks, a remote enrolment and its report,
-    /// a foreign purge, a clear.
+    /// goes — claims, cancels, acks, a remote enrolment and its report, a
+    /// clear.
     #[test]
     fn the_by_ino_mirror_follows_every_row() {
         let meta = Meta::open_in_memory().unwrap();
@@ -1528,13 +1507,10 @@ mod pending_claim_tests {
         meta.ack_remote_chunks(&[b]).unwrap();
         assert_mirror(&meta);
         assert!(!meta.upload_pending_for_ino(8).unwrap());
-        meta.purge_foreign_pending_uploads(0).unwrap();
-        assert_mirror(&meta);
-        assert!(!meta.upload_pending_for_ino(foreign).unwrap());
-        assert!(meta.upload_pending_for_ino(6).unwrap());
         meta.clear_pending_uploads().unwrap();
         assert_mirror(&meta);
         assert!(!meta.upload_pending_for_ino(6).unwrap());
+        assert!(!meta.upload_pending_for_ino(foreign).unwrap());
     }
 
     /// A store whose rows predate the mirror gets it built at open, once.

@@ -149,7 +149,7 @@ pub(super) fn open_fsync_close(view: &super::View, caller: &Caller, ino: u64) {
 }
 
 /// [`open_fsync_close`], answering what the `fsync` answered.
-fn try_open_fsync_close(
+pub(super) fn try_open_fsync_close(
     view: &super::View,
     caller: &Caller,
     ino: u64,
