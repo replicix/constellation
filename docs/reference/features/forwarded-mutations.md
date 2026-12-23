@@ -463,7 +463,11 @@ always a prefix of the durable log plus speculation it can take back:
   ended grant included — so a copy of the op elsewhere dedups to it
   instead of landing what the refusal kept out. The copy keeps the op's (or
   the inode's) owner and only the owner's permission bits, in a `0700`
-  directory owned by the directory it is created in. The copy sits
+  directory owned by the directory it is created in. When a file's create
+  is refused and copied, its queued writes are copied to the same directory,
+  under the same name and owner (a copy each). A write of a deleted file
+  whose create is no longer known gives `ino-<n>` in the root's conflict
+  directory, `root`'s and `0600`: only `root` can read it. The copy sits
   beside its file, except for an op that carried a `lock_tag`: that one
   goes under the root of the deepest mounted view above the file, named
   after the file's path below it (`a%2Fb%2Fc@...`), as a refused

@@ -25,7 +25,9 @@ use constellation_authority::{ClientReply, Policy};
 use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::{FileAttr, Ino, InodeKind};
 use constellation_meta::reintegrate::{conflict_dentry_name, CONFLICT_DIR};
-use constellation_meta::{Meta, MetaStore, MutateOp, MutateOutcome, Refusal, Rid};
+use constellation_meta::{
+    Meta, MetaStore, MutateOp, MutateOutcome, Refusal, ReplayDestination, Rid,
+};
 use constellation_types::Code;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -134,13 +136,48 @@ fn uncopied(op: &MutateOp) -> Option<(Ino, &'static str)> {
     }
 }
 
-/// The name, directory and owner a queued create gave `ino`.
+fn destination_of(copy: &ConflictCopy) -> ReplayDestination {
+    ReplayDestination {
+        parent: copy.parent,
+        name: copy.name.clone(),
+        owner: copy.owner,
+    }
+}
+
+/// `op` made a file and is copied as `copy`: the file's queued writes are
+/// copied to the same place, as the same owner's. Only `op` says what they are,
+/// and its entry goes when its copy is done.
+fn leave_place(meta: &Meta, op: &MutateOp, copy: &ConflictCopy) -> anyhow::Result<()> {
+    let (MutateOp::Create { ino: made, .. }
+    | MutateOp::Mknod { ino: made, .. }
+    | MutateOp::Publish { ino: made, .. }) = op
+    else {
+        return Ok(());
+    };
+    // (There under another op: it says itself what its writes are of.)
+    if meta.getattr(*made)?.is_some() {
+        return Ok(());
+    }
+    for q in meta.pending_replays()? {
+        let of_it = matches!(&q.op, MutateOp::SetManifest { ino, .. } if ino == made);
+        if of_it && meta.replay_destination(q.queue_seq)?.is_none() {
+            meta.set_replay_destination(q.queue_seq, &destination_of(copy))?;
+        }
+    }
+    Ok(())
+}
+
+/// The name, directory and owner a create gave `ino` that is queued, or was
+/// set aside (ADR-88).
 fn queued_create(meta: &Meta, ino: Ino) -> anyhow::Result<Option<Created>> {
     let of = ino;
+    let set_aside = meta.replays_set_aside()?.into_iter().map(|(_, op, _)| op);
     Ok(meta
         .pending_replays()?
         .into_iter()
-        .find_map(|q| match q.op {
+        .map(|q| q.op)
+        .chain(set_aside)
+        .find_map(|op| match op {
             MutateOp::Create {
                 ino,
                 parent,
@@ -773,7 +810,11 @@ async fn export(
     // Chosen by the first attempt, before its first step; none kept: chosen
     // now.
     let copy = match meta.replay_destination(queue_seq)? {
-        Some((parent, name)) => {
+        Some(ReplayDestination {
+            parent,
+            name,
+            owner,
+        }) => {
             let parent = if meta.getattr(parent)?.is_some() {
                 parent
             } else {
@@ -782,17 +823,19 @@ async fn export(
             ConflictCopy {
                 parent,
                 name,
+                owner: owner.or(copy.owner),
                 ..copy
             }
         }
         None => {
             let copy = under_view_root(meta, copy, roots)?;
-            if !meta.set_replay_destination(queue_seq, copy.parent, &copy.name)? {
+            if !meta.set_replay_destination(queue_seq, &destination_of(&copy))? {
                 return Ok(false);
             }
             copy
         }
     };
+    leave_place(meta, op, &copy)?;
     // Each step is a system-generated op with its own rid: an entry that
     // already exists (an earlier interrupted attempt, or another node's
     // conflict directory) is inspected like any other.
@@ -2946,6 +2989,166 @@ mod tests {
         assert_eq!(x.copies(), vec![(name.clone(), some(EXPORT))]);
         let a = x.meta.lookup(x.dir(), &name).unwrap().unwrap();
         assert_eq!((a.uid, a.gid, a.mode & 0o7777), (1000, 1001, 0o600));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_inodes_copy_takes_the_place_of_its_create_set_aside() {
+        let mut x = Export::new();
+        let gone: Ino = (5 << 40) | 7;
+        let refusal = Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        let create = MutateOp::Create {
+            parent: x.parent,
+            name: "n".into(),
+            ino: gone,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1001,
+        };
+        let other = Rid { seq: 12, ..x.rid };
+        x.meta
+            .queue_refused_replay(other, &create, refusal.clone())
+            .unwrap();
+        x.meta
+            .set_replay_aside(seq_of(&x.meta, other), refusal)
+            .unwrap();
+        x.op = MutateOp::SetManifest {
+            ino: gone,
+            base_manifest: None,
+            manifest: EXPORT.to_vec(),
+            size: 17,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        assert!(x.run(At::Content, 7).await);
+        let name = conflict_dentry_name("n", 2, 7, x.rid.seq);
+        assert_eq!(x.copies(), vec![(name.clone(), some(EXPORT))]);
+        let a = x.meta.lookup(x.dir(), &name).unwrap().unwrap();
+        assert_eq!((a.uid, a.gid, a.mode & 0o7777), (1000, 1001, 0o600));
+    }
+
+    /// The create and the write of a file are both refused. Copies are made in
+    /// the order of the queue, and an entry leaves it when its copy is there: the
+    /// create's is gone when the content's turn comes. The user finds the content
+    /// under the file's name, as its owner, all the same.
+    #[tokio::test]
+    async fn a_contents_copy_keeps_the_place_of_a_create_that_was_copied_before_it() {
+        let mut x = Export::new();
+        let gone: Ino = (5 << 40) | 7;
+        let refusal = || Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        let write_rid = x.rid;
+        x.meta
+            .forget_replay(seq_of(&x.meta, write_rid))
+            .expect("the harness's own entry");
+        let create = MutateOp::Create {
+            parent: x.parent,
+            name: "n".into(),
+            ino: gone,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1001,
+        };
+        let write = MutateOp::SetManifest {
+            ino: gone,
+            base_manifest: None,
+            manifest: EXPORT.to_vec(),
+            size: 17,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let create_rid = Rid {
+            seq: write_rid.seq + 1,
+            ..write_rid
+        };
+        for (rid, op) in [(create_rid, create), (write_rid, write)] {
+            x.meta.queue_refused_replay(rid, &op, refusal()).unwrap();
+        }
+        for q in x.meta.pending_replays().unwrap() {
+            (x.rid, x.op) = (q.rid, q.op);
+            assert!(x.run(At::Content, 7).await);
+            // (`Core::on_conflict_copy_done`.)
+            x.meta.forget_replay(q.queue_seq).unwrap();
+        }
+        let mut found = Vec::new();
+        for parent in [x.parent, ROOT_INO] {
+            let Some(dir) = x.meta.lookup(parent, CONFLICT_DIR).unwrap() else {
+                continue;
+            };
+            for e in x.meta.readdir(dir.ino).unwrap() {
+                let a = x.meta.getattr(e.ino).unwrap().unwrap();
+                let content = x.meta.manifest(e.ino).unwrap();
+                if content.is_some() {
+                    let owner = (a.uid, a.gid, a.mode & 0o7777);
+                    found.push((parent, e.name, owner, content));
+                }
+            }
+        }
+        let name = conflict_dentry_name("n", 2, 7, write_rid.seq);
+        let want = (x.parent, name, (1000, 1001, 0o600), some(EXPORT));
+        assert_eq!(found, vec![want]);
+    }
+
+    /// Only the queued writes of the file that the create made, only while it is
+    /// not there, and never over a place that is already chosen.
+    #[test]
+    fn a_creates_place_is_left_to_its_own_files_writes_only() {
+        for exists in [false, true] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_node_prefix(2).unwrap();
+            let there = meta.create(ROOT_INO, "n", 0o644, 1000, 1001).unwrap().ino;
+            let ino = if exists { there } else { (5 << 40) | 7 };
+            let create = MutateOp::Create {
+                parent: ROOT_INO,
+                name: "n".into(),
+                ino,
+                mode: 0o644,
+                uid: 1000,
+                gid: 1001,
+            };
+            let write = |ino| MutateOp::SetManifest {
+                ino,
+                base_manifest: None,
+                manifest: EXPORT.to_vec(),
+                size: 17,
+                mtime_ns: None,
+                ctime_ns: None,
+            };
+            let refusal = Refusal {
+                reason: "refused".into(),
+                ts_unix: 7,
+            };
+            let rid = |seq| Rid {
+                seq,
+                ..forward_rid()
+            };
+            let ops = [write(ino), write(ino), write((5 << 40) | 8)];
+            for (seq, op) in (1..).zip(&ops) {
+                meta.queue_refused_replay(rid(seq), op, refusal.clone())
+                    .unwrap();
+            }
+            let place = |seq| {
+                let queue_seq = seq_of(&meta, rid(seq));
+                meta.replay_destination(queue_seq).unwrap()
+            };
+            let chosen = ReplayDestination {
+                parent: ROOT_INO,
+                name: "chosen".into(),
+                owner: None,
+            };
+            meta.set_replay_destination(seq_of(&meta, rid(2)), &chosen)
+                .unwrap();
+            let copy = conflict_copy(&meta, &create).unwrap().unwrap();
+            leave_place(&meta, &create, &copy).unwrap();
+            let left = (!exists).then(|| destination_of(&copy));
+            assert_eq!(place(1), left);
+            assert_eq!(place(2), Some(chosen));
+            assert_eq!(place(3), None);
+        }
     }
 
     /// Nothing but files and symlinks is copied from an inode or a special

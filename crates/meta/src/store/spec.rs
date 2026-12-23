@@ -5143,6 +5143,15 @@ pub(crate) fn strip_retired_tail_of_tx(
     Ok(())
 }
 
+/// Where a refused replay's conflict copy goes, and whose it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayDestination {
+    pub parent: u64,
+    pub name: String,
+    /// The source's `(uid, gid, mode)`; `None`: unknown.
+    pub owner: Option<(u32, u32, u32)>,
+}
+
 /// The `local` key of [`Meta::replay_destination`].
 fn replay_dest_key(queue_seq: u64) -> Vec<u8> {
     format!("replay_dest/{queue_seq}").into_bytes()
@@ -9489,7 +9498,10 @@ impl Meta {
     /// has chosen: a later one must not look elsewhere because the source was
     /// renamed or a view unmounted. Kept with the rid it was chosen for, and
     /// read only for a queued row of that rid.
-    pub fn replay_destination(&self, queue_seq: u64) -> Result<Option<(u64, String)>, MetaError> {
+    pub fn replay_destination(
+        &self,
+        queue_seq: u64,
+    ) -> Result<Option<ReplayDestination>, MetaError> {
         let r = self.db.read_tx();
         let Some(row) = r.get(&self.pending_replay, seq_key(queue_seq))? else {
             return Ok(None);
@@ -9498,16 +9510,15 @@ impl Meta {
         let Some(v) = r.get(&self.local, replay_dest_key(queue_seq))? else {
             return Ok(None);
         };
-        let (rid, parent, name): (Rid, u64, String) = crate::record::from_bytes_exact(&v)?;
-        Ok((rid == row.rid).then_some((parent, name)))
+        let (rid, destination): (Rid, ReplayDestination) = crate::record::from_bytes_exact(&v)?;
+        Ok((rid == row.rid).then_some(destination))
     }
 
     /// `false`, and nothing kept: no row is queued at `queue_seq`.
     pub fn set_replay_destination(
         &self,
         queue_seq: u64,
-        parent: u64,
-        name: &str,
+        destination: &ReplayDestination,
     ) -> Result<bool, MetaError> {
         let mut tx = self.db.write_tx();
         let Some(row) = tx.get(&self.pending_replay, seq_key(queue_seq))? else {
@@ -9517,7 +9528,7 @@ impl Meta {
         tx.insert(
             &self.local,
             replay_dest_key(queue_seq),
-            postcard::to_allocvec(&(row.rid, parent, name))?,
+            postcard::to_allocvec(&(row.rid, destination))?,
         );
         tx.commit()?;
         Ok(true)
@@ -9624,10 +9635,15 @@ mod replay_destination_tests {
         meta.queue_refused_replay(rid(1), &op, refusal.clone())
             .unwrap();
         let seq = meta.pending_replays().unwrap()[0].queue_seq;
-        assert!(!meta.set_replay_destination(seq + 1, 5, "gone").unwrap());
+        let to = |name: &str| ReplayDestination {
+            parent: 5,
+            name: name.into(),
+            owner: Some((1, 2, 0o600)),
+        };
+        assert!(!meta.set_replay_destination(seq + 1, &to("gone")).unwrap());
         let kept = || meta.replay_destination(seq).unwrap();
-        assert!(meta.set_replay_destination(seq, 5, "a/b").unwrap());
-        assert_eq!(kept(), Some((5, "a/b".into())));
+        assert!(meta.set_replay_destination(seq, &to("a/b")).unwrap());
+        assert_eq!(kept(), Some(to("a/b")));
         // The row now holds another refused op.
         let replace = |rid| {
             let mut tx = meta.db.write_tx();
@@ -9637,16 +9653,16 @@ mod replay_destination_tests {
         replace(rid(1));
         assert_eq!(kept(), None);
         // One left behind by a row of another rid is not read.
-        meta.set_replay_destination(seq, 5, "a").unwrap();
+        meta.set_replay_destination(seq, &to("a")).unwrap();
         let mut tx = meta.db.write_tx();
         tx.insert(
             &meta.local,
             replay_dest_key(seq),
-            postcard::to_allocvec(&(rid(9), 5u64, "a")).unwrap(),
+            postcard::to_allocvec(&(rid(9), to("a"))).unwrap(),
         );
         tx.commit().unwrap();
         assert_eq!(kept(), None);
-        meta.set_replay_destination(seq, 5, "a").unwrap();
+        meta.set_replay_destination(seq, &to("a")).unwrap();
         meta.forget_replay(seq).unwrap();
         let r = meta.db.read_tx();
         assert!(r.get(&meta.local, replay_dest_key(seq)).unwrap().is_none());
