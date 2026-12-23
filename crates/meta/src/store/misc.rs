@@ -470,8 +470,18 @@ impl Meta {
             .map_or(0, |v| pending_claims(&v)))
     }
 
+    /// [`MetaStore::journal_len`] in the snapshot `r`.
+    pub(super) fn journal_len_at(&self, r: &impl Readable) -> Result<u64, MetaError> {
+        #[cfg(any(test, feature = "test-util"))]
+        self.take_journal_read_fault()?;
+        super::journal::len(r, &self.journal_ks, &self.local)
+    }
+
     pub fn pending_upload_count(&self) -> Result<u64, MetaError> {
-        let r = self.db.read_tx();
+        self.pending_upload_count_at(&self.db.read_tx())
+    }
+
+    pub(super) fn pending_upload_count_at(&self, r: &impl Readable) -> Result<u64, MetaError> {
         let mut n = 0u64;
         for guard in r.iter(&self.pending_upload) {
             guard.into_inner()?;

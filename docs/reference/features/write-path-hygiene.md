@@ -137,9 +137,8 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `waiting` | operations in a directory this node orders itself that wait until an earlier change is in the log (ADR-101), absent when none does: `ops`, `oldest_ms`, the oldest such change (`row`, `node`, `rid`, `paths`) and `repair`, what to do about it. An operation that waits past its deadline fails with `EIO`, not executed, and the log says why |
 
 **Upgrading from a version before `set_aside`.** Unmount every node cleanly and
-check, before stopping it, that `status` shows no pending replay
-(`speculation.pending_replay`) and nothing outstanding
-(`speculation.outstanding`, `speculation.local`). Stop all nodes before the first new one starts. Then nothing is left to replay and
+check, before stopping it, that `status` says `nothing pending` and shows nothing
+outstanding (`speculation.outstanding`, `speculation.local`). Stop all nodes before the first new one starts. Then nothing is left to replay and
 `set_aside` stays empty. A node that is stopped with work pending may find part
 of it there after the upgrade: the older version did not record whether that
 work had run.

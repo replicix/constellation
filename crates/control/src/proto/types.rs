@@ -739,7 +739,8 @@ pub struct HandoverStatus {
 pub const LEFT_STORE_EMPTY: &str = "constellation: left the cluster; its store holds nothing";
 pub const LEFT_STORE_HOLDS: &str = "constellation: left the cluster; its store still holds ";
 
-/// `node.unshipped`: what exists only in this node's state dir.
+/// `node.unshipped`, and in `node.status`: what is not in S3 yet and exists
+/// in this node's state dir, there alone or as one of the last copies.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnshippedReport {
     /// Journal rows.
@@ -758,6 +759,30 @@ impl UnshippedReport {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// [`StatusReport::pending`]. `None`: the counts could not be read, which is
+/// never "nothing".
+pub fn pending_line(unshipped: Option<&UnshippedReport>) -> String {
+    let Some(held) = unshipped else {
+        return "unknown: what is not in S3 yet could not be read".into();
+    };
+    let kinds = [
+        (held.journal, "journal row(s)"),
+        (held.uploads, "chunk(s) not uploaded"),
+        (held.replays, "operation(s) to run again"),
+        (held.held_for_others, "transaction(s) held for other nodes"),
+        (held.awaiting_log, "operation(s) another node answered"),
+    ];
+    let left: Vec<String> = kinds
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+    if left.is_empty() {
+        return "nothing pending".into();
+    }
+    format!("not in S3 yet: {}", left.join(", "))
 }
 
 impl std::fmt::Display for UnshippedReport {
@@ -802,6 +827,15 @@ pub struct StatusReport {
     #[serde(default)]
     pub leave_waits_for_held: bool,
     pub uptime_s: u64,
+    /// What is not in S3 yet and would be lost with this node's state
+    /// directory, in one line: `nothing pending`, what and how many, or that it
+    /// is unknown. Look at it on every node before one is stopped for good or
+    /// removed, or its state directory deleted.
+    #[serde(default)]
+    pub pending: String,
+    /// The counts behind `pending`. `null`: they could not be read.
+    #[serde(default)]
+    pub unshipped: Option<UnshippedReport>,
     pub spool: SpoolStatus,
     pub cache: CacheStatus,
     /// Write authority for the one metadata stream (`p0`).
@@ -4940,6 +4974,40 @@ pub struct FsUnlockParams {
 mod tests {
     use super::*;
     use crate::proto::{Blob, Encoding};
+
+    /// Any one count is enough for a node not to say `nothing pending`.
+    #[test]
+    fn every_unshipped_count_shows_as_pending() {
+        type Set = fn(&mut UnshippedReport);
+        let kinds: [(Set, &str); 5] = [
+            (|u| u.journal = 7, "7 journal row(s)"),
+            (|u| u.uploads = 7, "7 chunk(s) not uploaded"),
+            (|u| u.replays = 7, "7 operation(s) to run again"),
+            (
+                |u| u.held_for_others = 7,
+                "7 transaction(s) held for other nodes",
+            ),
+            (
+                |u| u.awaiting_log = 7,
+                "7 operation(s) another node answered",
+            ),
+        ];
+        let mut all = UnshippedReport::default();
+        assert_eq!(pending_line(Some(&all)), "nothing pending");
+        for (set, what) in kinds {
+            let mut one = UnshippedReport::default();
+            set(&mut one);
+            set(&mut all);
+            assert_eq!(pending_line(Some(&one)), format!("not in S3 yet: {what}"));
+            assert!(pending_line(Some(&all)).ends_with(what));
+        }
+        assert!(pending_line(None).starts_with("unknown"));
+        // (Counts that a report leaves out were not read.)
+        let mut report = serde_json::to_value(StatusReport::default()).unwrap();
+        report.as_object_mut().unwrap().remove("unshipped");
+        let report: StatusReport = serde_json::from_value(report).unwrap();
+        assert!(pending_line(report.unshipped.as_ref()).starts_with("unknown"));
+    }
 
     fn round_trip<T>(value: &T)
     where

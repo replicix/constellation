@@ -1966,6 +1966,7 @@ fn run() -> Result<()> {
             print_json(&s)?;
             // The human blocks go to stderr: stdout stays the JSON that
             // scripts and the harness parse.
+            eprintln!("{}", api::pending_line(s.unshipped.as_ref()));
             if let Some(line) = render_waiting_for_group(&s.lease) {
                 eprintln!("{line}");
             }

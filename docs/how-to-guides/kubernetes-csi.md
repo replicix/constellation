@@ -415,10 +415,15 @@ kubectl -n constellation-csi exec <engine-pod> -c engine -- \
 ```
 
 Standard output is the `node.status` JSON (pipe it to `jq`); a human
-summary of the snapshot scheduler and accounting goes to standard error.
+summary goes to standard error.
 The command finds the engine's control socket through the state
 directory's `control.path`.
 
+`pending` (also the first line on standard error) says what is not in S3 yet and
+would be lost with the engine's state: `nothing pending`, or what and how many
+(its own changes and chunks, changes that another node answered to its clients,
+copies it holds for other nodes), or `unknown` if that could not be read. The
+numbers are in `unshipped`.
 `spool.journal_backlog` that keeps growing means the engine cannot ship to
 S3 (check `spool.last_ship_error`). `spool.conflicts` above 0 means two
 writers raced without a lease and is worth reporting.
@@ -459,8 +464,7 @@ one counts as failed too: the pod's `restartPolicy: OnFailure` starts the
 container again on the same `emptyDir`, and it ships them. That does not hold
 for a pod that is being deleted: its container is not started again, and its
 `emptyDir` goes with it. Before you delete a controller's engine pod by hand,
-check with the command below that nothing is pending in it, neither its own
-changes nor copies of another node's.
+check that the command below says `nothing pending`.
 
 **Before `helm uninstall` or deleting the namespace:** the controller's engine
 pods are removed by Kubernetes without leaving their pools, and their
@@ -472,10 +476,10 @@ kubectl -n constellation-csi exec <controller-engine-pod> -c engine -- \
     constellation status pool --state-dir /var/lib/constellation/state
 ```
 
-The object store must be reachable, and every engine of the pool must read an
-empty journal and upload backlog (`spool`): an engine may hold copies of another
-node's changes until that node's backlog is 0. The chart has no hook that does
-this for you.
+The object store must be reachable, and every engine of the pool must say
+`nothing pending`. (`spool` is not enough: it does not show the changes that
+another node answered, nor the copies held for other nodes.) The chart has no
+hook that does this for you.
 
 **Upgrading over engines whose leave does not wait** for the copies they hold for
 other nodes: their pool's controller pod is kept, and its event says so. Stop the

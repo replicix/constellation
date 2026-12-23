@@ -5385,7 +5385,7 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Tests only: the injected read failure of the forwarded writes.
-fn fwd_read_fault() -> Result<(), MetaError> {
+pub(super) fn fwd_read_fault() -> Result<(), MetaError> {
     #[cfg(any(test, feature = "test-util"))]
     if FAIL_FWD_READ.with(|c| {
         let n = c.get();
@@ -5448,7 +5448,7 @@ impl Meta {
 
     /// The part of [`Self::forwarded_awaiting_log`] in the live speculation,
     /// from spec seq `from` on.
-    fn forwarded_live(
+    pub(super) fn forwarded_live(
         &self,
         r: &impl Readable,
         from: u64,
@@ -6072,9 +6072,16 @@ impl Meta {
     /// the log ([`Self::kept_streamed`] of every epoch and source): each one's
     /// epoch and last journal seq.
     pub(crate) fn committed_streamed(&self) -> Result<Vec<(u64, u64)>, MetaError> {
+        self.committed_streamed_at(&self.db.read_tx())
+    }
+
+    pub(super) fn committed_streamed_at(
+        &self,
+        r: &impl Readable,
+    ) -> Result<Vec<(u64, u64)>, MetaError> {
         #[cfg(any(test, feature = "test-util"))]
         super::backup::injected_read_fault()?;
-        let live = read_live(&self.db.read_tx(), self)?;
+        let live = read_live(r, self)?;
         let of = |(_, entry)| match entry {
             LiveEntry::Streamed {
                 epoch,

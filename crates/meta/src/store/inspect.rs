@@ -3,10 +3,9 @@
 //! node identities). A directory is removed only when this shows that
 //! nothing is lost with it; every error means "keep it".
 
-use super::spec::{FwdKind, SpecKind};
-use super::Meta;
+use super::spec::{self, FwdKind, SpecKind};
+use super::{read_faults, Meta};
 use crate::error::MetaError;
-use crate::MetaStore as _;
 use fjall::Readable;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -195,22 +194,27 @@ impl Meta {
     /// After a leave of its own nothing is left ([`Self::note_left`]). A node
     /// retired by others may count rows that reached the log since: its store
     /// cannot tell.
+    ///
+    /// All of it from one snapshot: a change goes from one kind to another and
+    /// back (queued, answered by another node, queued again, journaled), so
+    /// between two readings, in any order, it could be in neither.
     pub fn unshipped(&self) -> Result<Unshipped, MetaError> {
-        // (The streams first: a takeover makes these copies part of a tail, and
-        // a tail part of the journal. Counted twice on their way, never not.)
-        let streamed = self.streamed_left(&self.streamed_extent()?)?;
-        let held_for_others = streamed.values().sum::<u64>() + self.held_for_others()?.total();
-        let awaiting_log = self
-            .forwarded_awaiting_log()?
-            .iter()
-            .filter(|(_, kind)| matches!(kind, FwdKind::Shadow | FwdKind::StreamedOwn))
-            .count() as u64;
+        let r = self.db.read_tx();
+        let acked = self.stream_acked_at(&r)?;
+        let streamed = self.committed_streamed_at(&r)?;
+        let streamed = streamed.iter().filter(|(epoch, _)| acked.contains(epoch));
+        spec::fwd_read_fault()?;
+        let mut answered = Vec::new();
+        self.forwarded_live(&r, 0, &mut answered)?;
+        read_faults::check("replay queue")?;
+        let replays = spec::read_pending_replays(&r, self)?;
+        let awaiting = |kind: &FwdKind| matches!(kind, FwdKind::Shadow | FwdKind::StreamedOwn);
         Ok(Unshipped {
-            journal: self.journal_len()?,
-            uploads: self.pending_upload_count()?,
-            replays: self.pending_replays()?.len() as u64,
-            held_for_others,
-            awaiting_log,
+            journal: self.journal_len_at(&r)?,
+            uploads: self.pending_upload_count_at(&r)?,
+            replays: replays.len() as u64,
+            held_for_others: streamed.count() as u64 + self.held_for_others_at(&r)?.total(),
+            awaiting_log: answered.iter().filter(|(_, kind)| awaiting(kind)).count() as u64,
         })
     }
 
@@ -241,13 +245,16 @@ impl Meta {
     /// The rows this node holds for other nodes that the log does not carry
     /// yet, by kind, all from one snapshot.
     pub fn held_for_others(&self) -> Result<HeldForOthers, MetaError> {
+        self.held_for_others_at(&self.db.read_tx())
+    }
+
+    fn held_for_others_at(&self, r: &impl Readable) -> Result<HeldForOthers, MetaError> {
         #[cfg(any(test, feature = "test-util"))]
         super::backup::injected_read_fault()?;
-        let r = self.db.read_tx();
         let mut held = HeldForOthers::default();
         let mut logged = (0, 0);
         // (A tail is trimmed after its segment is applied, not with it.)
-        let applied = super::applied_pos_at(&r, &self.local)?;
+        let applied = super::applied_pos_at(r, &self.local)?;
         let in_log = |epoch, last| applied.is_some_and(|p| p.epoch == epoch && last <= p.jseq);
         for guard in r.iter(&self.backup_tail) {
             let (key, value) = guard.into_inner()?;
@@ -256,10 +263,7 @@ impl Meta {
                 // (Kept until the generation ends, in the log or not.)
                 if logged.0 != gen {
                     let key = super::local::deleg_log_idx_key(gen);
-                    logged = (
-                        gen,
-                        super::kv_number_tx(&r, &self.local, &key)?.unwrap_or(0),
-                    );
+                    logged = (gen, super::kv_number_tx(r, &self.local, &key)?.unwrap_or(0));
                 }
                 if idx > logged.1 {
                     *held.streams.entry(gen).or_default() += 1;
@@ -300,7 +304,12 @@ impl Meta {
     }
 
     fn stream_acked(&self) -> Result<BTreeSet<u64>, MetaError> {
-        let Some(list) = self.kv_get(STREAM_ACKED)? else {
+        self.stream_acked_at(&self.db.read_tx())
+    }
+
+    fn stream_acked_at(&self, r: &impl Readable) -> Result<BTreeSet<u64>, MetaError> {
+        read_faults::check("kv_get")?;
+        let Some(list) = super::kv_get_tx(r, &self.local, STREAM_ACKED)? else {
             return Ok(BTreeSet::new());
         };
         let bad = |_| MetaError::Invalid(format!("{STREAM_ACKED} is not a list of epochs: {list}"));
@@ -386,6 +395,73 @@ mod tests {
         assert_eq!(inspect_store(&db).unwrap(), None);
         std::fs::create_dir(&db).unwrap();
         assert_eq!(inspect_store(&db).unwrap(), None);
+    }
+
+    /// A queued operation that goes on between two of the counts, answered by
+    /// another node or run here, is in one of them. (Fails with a snapshot for
+    /// each: it had been in none when the first were read, and had left the
+    /// queue when that was.)
+    #[test]
+    fn a_replay_that_goes_on_while_they_are_read_is_counted() {
+        for answered in [true, false] {
+            let meta = std::sync::Arc::new(Meta::open_in_memory().unwrap());
+            meta.set_node_prefix(1).unwrap();
+            let rid = crate::Rid {
+                node: 1,
+                incarnation: 1,
+                seq: 1,
+            };
+            let ino = (7 << 40) | 1;
+            let (parent, name) = (ROOT_INO, "f".to_string());
+            let (mode, uid, gid) = (0o644, 0, 0);
+            let op = crate::MutateOp::Create {
+                parent,
+                name: name.clone(),
+                ino,
+                mode,
+                uid,
+                gid,
+            };
+            meta.queue_replay(rid, &op, &Default::default()).unwrap();
+            let queue_seq = meta.pending_replays().unwrap()[0].queue_seq;
+            let queued = Unshipped {
+                replays: 1,
+                ..Default::default()
+            };
+            assert_eq!(meta.unshipped().unwrap(), queued);
+
+            let store = meta.clone();
+            let goes_on = move || {
+                if answered {
+                    let records = [
+                        crate::LogRecord::Create {
+                            parent,
+                            name,
+                            ino,
+                            mode,
+                            uid,
+                            gid,
+                            time_ns: 1,
+                        },
+                        crate::LogRecord::Completed { rid },
+                    ];
+                    let shadow = store.install_shadow(rid, 1, &op, &records);
+                    assert!(shadow.unwrap().installed());
+                } else {
+                    crate::execute_mutate(&store, &op, Some(rid)).unwrap();
+                }
+                store.forget_replay(queue_seq).unwrap();
+            };
+            read_faults::run_before_read_on_this_thread_for_tests(
+                "replay queue",
+                Box::new(goes_on),
+            );
+            assert_eq!(meta.unshipped().unwrap(), queued, "answered: {answered}");
+            assert!(meta.pending_replays().unwrap().is_empty(), "it went on");
+            let after = meta.unshipped().unwrap();
+            assert_eq!(after.awaiting_log > 0, answered, "{after:?}");
+            assert_eq!(after.journal > 0, !answered, "{after:?}");
+        }
     }
 
     /// Copies count only of the lease epochs this node acknowledged rows of,

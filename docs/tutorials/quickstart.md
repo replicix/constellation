@@ -59,7 +59,7 @@ mkdir /mnt/demo/projects && echo hello > /mnt/demo/projects/a.txt
 ## 3. Look at it
 
 ```bash
-constellation status demo              # JSON: mounts, spool backlog, cache, leases, peers
+constellation status demo              # JSON: mounts, what is pending, cache, leases, peers
 constellation status demo | jq .spool  # pick one section
 constellation quota get demo           # logical bytes used / cap
 constellation inspect demo:/projects/a.txt   # one file or directory's inode, size, mode, times

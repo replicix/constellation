@@ -254,6 +254,20 @@ impl EngineControl {
         })
     }
 
+    /// `node.status`: with what [`Self::unshipped`] says. That scans the copies
+    /// held for other nodes, so the samples of the stats stream go without.
+    pub(crate) fn node_status(&self) -> api::StatusReport {
+        let unshipped = self
+            .unshipped()
+            .inspect_err(|error| tracing::warn!(%error, "status: what is pending is unknown"))
+            .ok();
+        api::StatusReport {
+            pending: api::pending_line(unshipped.as_ref()),
+            unshipped,
+            ..self.status()
+        }
+    }
+
     pub(crate) fn status(&self) -> api::StatusReport {
         let (mounts, fuse) = self.mounts_and_fuse();
         let core = self.core.lock().unwrap().clone();
@@ -383,6 +397,8 @@ impl EngineControl {
             // (Of an engine that doesn't say so, a controller pod is kept.)
             leave_waits_for_held: true,
             uptime_s: self.started.elapsed().as_secs(),
+            pending: api::pending_line(None),
+            unshipped: None,
             spool: api::SpoolStatus {
                 journal_backlog: constellation_meta::MetaStore::journal_len(&*self.meta)
                     .unwrap_or(0),

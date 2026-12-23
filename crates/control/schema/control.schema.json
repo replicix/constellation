@@ -10838,6 +10838,11 @@
           "$ref": "#/$defs/P2pStatus",
           "description": "P2P fast path (M3.3). `enabled: false` on daemons without it, or\nwhen `CONSTELLATION_P2P=off`."
         },
+        "pending": {
+          "default": "",
+          "description": "What is not in S3 yet and would be lost with this node's state\ndirectory, in one line: `nothing pending`, what and how many, or that it\nis unknown. Look at it on every node before one is stopped for good or\nremoved, or its state directory deleted.",
+          "type": "string"
+        },
         "pins": {
           "description": "Locally pinned subtrees (phase 4a). Node-local, not replicated.",
           "items": {
@@ -10907,6 +10912,18 @@
         },
         "spool": {
           "$ref": "#/$defs/SpoolStatus"
+        },
+        "unshipped": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnshippedReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The counts behind `pending`. `null`: they could not be read."
         },
         "uptime_s": {
           "format": "uint64",
@@ -11434,7 +11451,7 @@
       "type": "object"
     },
     "UnshippedReport": {
-      "description": "`node.unshipped`: what exists only in this node's state dir.",
+      "description": "`node.unshipped`, and in `node.status`: what is not in S3 yet and exists\nin this node's state dir, there alone or as one of the last copies.",
       "properties": {
         "awaiting_log": {
           "description": "Operations another node answered that the log does not show yet.",

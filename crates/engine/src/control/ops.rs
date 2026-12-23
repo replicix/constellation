@@ -611,6 +611,72 @@ pub(super) mod tests {
         assert_eq!(f.svc.unshipped().unwrap().uploads, before + 1);
     }
 
+    /// Before a node is stopped or removed, people read `node.status`: it shows
+    /// what the journal does not have, too. A read that fails shows as unknown.
+    #[test]
+    fn status_shows_what_another_node_answered_and_the_log_lacks() {
+        use constellation_meta::{LogRecord, MetaStore, MutateOp, Rid};
+        let f = fixture(&[&[]]);
+        // (The rows of the new filesystem are shipped.)
+        let rows = f.svc.meta.take_journal(100).unwrap();
+        f.svc.meta.ack_journal(rows.last().unwrap().0).unwrap();
+        let router = router(&f.svc);
+        let status = || -> api::StatusReport {
+            let asked =
+                dispatch_in_process(&router, &Principal::InProcess, "node.status", json!({}));
+            serde_json::from_value(f.rt.block_on(asked).unwrap()).unwrap()
+        };
+        assert_eq!(status().pending, "nothing pending");
+        let (ino, name) = ((7 << 40) | 1, "f");
+        let rid = Rid {
+            node: status().node_id,
+            incarnation: 1,
+            seq: 1 << 30,
+        };
+        let op = MutateOp::Create {
+            parent: 1,
+            name: name.into(),
+            ino,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let records = [
+            LogRecord::Create {
+                parent: 1,
+                name: name.into(),
+                ino,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::Completed { rid },
+        ];
+        let shadow = f.svc.meta.install_shadow(rid, 1 << 20, &op, &records);
+        assert!(shadow.unwrap().installed());
+        let shown = status();
+        assert_eq!(
+            shown.pending,
+            "not in S3 yet: 1 operation(s) another node answered"
+        );
+        assert_eq!(shown.unshipped.expect("read").awaiting_log, 1);
+        assert_eq!(shown.spool.journal_backlog, 0);
+        // An operation in the replay queue counts, whoever will answer it.
+        let queued = Rid { seq: 1, ..rid };
+        let meta = &f.svc.meta;
+        meta.queue_replay(queued, &op, &Default::default()).unwrap();
+        assert_eq!(
+            status().pending,
+            "not in S3 yet: 1 operation(s) to run again, 1 operation(s) another node answered"
+        );
+        // (A row that cannot be read.)
+        f.svc.meta.kv_set("stream_acked", "x").unwrap();
+        let shown = status();
+        assert_eq!(shown.unshipped, None);
+        assert!(shown.pending.starts_with("unknown"), "{}", shown.pending);
+    }
+
     /// Plan 44: `status` carries the log writer's counters, and
     /// `node.logs.flush`'s barrier waits for the lines logged before it.
     #[test]

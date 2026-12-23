@@ -637,7 +637,7 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
     // ---- node ----
     let engine = svc.engine.clone();
     register_ping(r, move || engine.runtime_stalled(), PING_FAILS_AFTER);
-    unary::<NodeStatus>(r, svc, |s, _, _| Ok(s.status()));
+    unary::<NodeStatus>(r, svc, |s, _, _| Ok(s.node_status()));
     unary::<NodeUnshipped>(r, svc, |s, _, _| s.unshipped());
     unary::<NodeReintegrate>(r, svc, |s, _, _| ack(s.reintegrate()));
     unary::<NodeLeave>(r, svc, |s, _, p| ack(s.leave(p.node_id, p.force)));
