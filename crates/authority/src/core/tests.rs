@@ -44116,7 +44116,7 @@ mod locks {
             g.ended = ended;
             let mut grants = handed(9, f, 4_000).grants;
             assert!(grants[0].settled);
-            r.core.lock_unsettle_inherited_note(
+            let copies = r.core.lock_unsettle_inherited_note(
                 r.clk(),
                 7,
                 Some((1, recall.0)),
@@ -44124,6 +44124,41 @@ mod locks {
                 &r.meta,
             );
             assert_eq!(grants[0].settled, !ended, "ended {ended}");
+            assert_eq!(copies.len(), usize::from(ended), "ended {ended}");
+        }
+    }
+
+    /// The answer to a request that was sent again (the first one was lost)
+    /// is as good as the answer to the first.
+    #[test]
+    fn a_note_made_for_a_request_sent_again_stays_settled() {
+        let (mut r, _, f, first) = recalling_root(5_000);
+        r.core.dl.gens.get_mut(&7).expect("live").inherited = true;
+        let g = &r.core.dl.gens[&7];
+        let (resend, back_off) = (
+            g.recall_resend.expect("a resend timer"),
+            g.recall_backoff_ms,
+        );
+        r.advance(back_off);
+        let out = r.step(Event::Timer { id: resend });
+        let again = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| match m {
+                PeerMsg::ReleaseRequest { req, gen: 7, .. } if to == 3 => Some(*req),
+                _ => None,
+            })
+            .expect("the request is sent again");
+        assert_ne!(again, first);
+        for req in [first, again] {
+            let mut grants = handed(9, f, 4_000).grants;
+            let copies = r.core.lock_unsettle_inherited_note(
+                r.clk(),
+                7,
+                Some((1, req.0)),
+                &mut grants,
+                &r.meta,
+            );
+            assert!(grants[0].settled && copies.is_empty(), "{req:?}");
         }
     }
 
