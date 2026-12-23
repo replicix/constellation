@@ -888,6 +888,13 @@ impl EpochRowEnc {
         })
     }
 
+    /// Whether the epoch may have carried the lease of `holder` at `epoch`, as far as this
+    /// node knows.
+    fn may_carry(&self, holder: u64, epoch: u64) -> bool {
+        let unresolved = !self.heard && self.state != EPOCH_VOID;
+        self.members.contains(&holder) && (unresolved || self.carrier == Some((holder, epoch)))
+    }
+
     fn ended(&self) -> bool {
         [EPOCH_CLOSED, EPOCH_VOID, EPOCH_REFUSED].contains(&self.state.as_str())
     }
@@ -995,6 +1002,32 @@ impl Meta {
         self.sync_epoch_row()
     }
 
+    /// ADR-118: whether this node is in an epoch that may carry the lease of `holder` at
+    /// `epoch`, or about to join one. The gate comes before the epoch's row, so a gate
+    /// without an open row is a join under way: it may.
+    pub(super) fn joined_may_carry(
+        &self,
+        r: &impl Readable,
+        holder: u64,
+        epoch: u64,
+    ) -> Result<bool, MetaError> {
+        if kv_get_tx(r, &self.local, PROMISE_JOINING)?.as_deref() != Some("1") {
+            return Ok(false);
+        }
+        let mut open = false;
+        for guard in r.iter(&self.epochs) {
+            let row = EpochRowEnc::decode(&guard.into_inner()?.1)?;
+            if row.ended() {
+                continue;
+            }
+            open = true;
+            if row.may_carry(holder, epoch) {
+                return Ok(true);
+            }
+        }
+        Ok(!open)
+    }
+
     /// The sync behind an epoch row that was just committed. After a failed
     /// one the row may or may not outlive this process.
     fn sync_epoch_row(&self) -> Result<(), MetaError> {
@@ -1089,10 +1122,7 @@ impl Meta {
         for guard in r.iter(&self.epochs) {
             let (_, v) = guard.into_inner()?;
             let row = EpochRowEnc::decode(&v)?;
-            let unresolved = !row.heard && row.state != EPOCH_VOID;
-            if row.members.contains(&holder)
-                && (unresolved || row.carrier == Some((holder, lease_epoch)))
-            {
+            if row.may_carry(holder, lease_epoch) {
                 let mut members = row.members;
                 members.sort_unstable();
                 out.push(members);

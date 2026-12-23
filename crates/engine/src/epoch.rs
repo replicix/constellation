@@ -22,7 +22,7 @@
 //! waiting for will never come.
 
 use anyhow::Result;
-use constellation_authority::EpochClaimView;
+use constellation_authority::{EpochClaimView, LeaseClaim};
 use constellation_meta::store::{EpochEnd, EpochFate};
 use constellation_meta::{FaultRow, Meta};
 use constellation_net::{
@@ -30,6 +30,7 @@ use constellation_net::{
     EpochClaim, EpochMachine, EpochOpen, EpochOver, EpochPromise, EpochResolved, EpochState,
     EpochVerdict, Payload,
 };
+use constellation_types::LeaseBody;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -135,7 +136,7 @@ struct PromiseQuery {
 }
 
 /// A member's ack: its claim, and the highest lease epoch it knows of.
-type Ack = (u64, Option<EpochClaim>, u64);
+type Ack = constellation_authority::EpochAckClaim;
 
 /// A proposal whose acks this process collects.
 struct Proposal {
@@ -144,6 +145,20 @@ struct Proposal {
     base: BTreeMap<String, u64>,
     /// ADR-98: the epoch this node closed last, for a member still in it.
     last_closed: Option<EpochOver>,
+}
+
+/// A member's [`Payload::EpochAck`] as the resolution takes it.
+fn ack_of(node: u64, claim: Option<EpochClaim>, known: u64, sealed: Vec<(u64, LeaseBody)>) -> Ack {
+    Ack {
+        node,
+        claim: claim.map(|c| LeaseClaim {
+            body: c.body,
+            expires_unix_ms: c.expires_unix_ms,
+            may_carry: c.may_carry,
+        }),
+        known,
+        sealed,
+    }
 }
 
 /// How long a proposer waits after a declined proposal before the next.
@@ -393,21 +408,31 @@ impl EpochManager {
         taken
     }
 
-    /// This node's ack for an epoch of `members`: `(claim, known)`. Read only
+    /// This node's ack for an epoch of `members`. Read only
     /// once the epoch shows as open (`publish`): the driver sends nothing
     /// from then on that moves the lease on, and what it sent before is in the
-    /// claim (`Core::withholds`).
-    fn my_claim(&self, members: &[u64]) -> (Option<EpochClaim>, u64) {
+    /// claim (`Core::withholds`). So with the seals (ADR-118): the join gate is
+    /// closed, and from then on this node seals no tenure that the epoch may
+    /// carry (`Meta::seal_tenure`). `None`: they could not be read.
+    fn my_ack(&self, members: &[u64]) -> Option<Ack> {
+        let sealed = match self.meta.sealed_bodies() {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                tracing::warn!(node = self.node_id, %error, "cannot read what this node sealed: no epoch");
+                return None;
+            }
+        };
         let view = self.claim.lock().unwrap();
-        tracing::debug!(node = self.node_id, ?view, "epoch claim");
-        let claim = view
-            .claim(members)
-            .map(|(epoch, expires_unix_ms, may_carry)| EpochClaim {
-                epoch,
-                expires_unix_ms,
-                may_carry,
-            });
-        (claim, view.known)
+        tracing::debug!(node = self.node_id, ?view, ?sealed, "epoch claim");
+        Some(Ack {
+            node: self.node_id,
+            claim: view.claim(members),
+            known: view.known,
+            sealed: sealed
+                .into_iter()
+                .filter(|(holder, _)| members.contains(holder))
+                .collect(),
+        })
     }
 
     /// Whether this node may take part in an epoch under its own slack:
@@ -586,6 +611,7 @@ impl EpochManager {
                 accepted: false,
                 claim: None,
                 known: 0,
+                sealed: Vec::new(),
                 open: None,
             }
         };
@@ -711,14 +737,34 @@ impl EpochManager {
                 "joined a proposal in place of the open epoch"
             );
         }
-        let (claim, known) = self.my_claim(&members);
+        if !accepted {
+            return Payload::EpochAck {
+                epoch_id,
+                member: self.node_id,
+                accepted,
+                claim: None,
+                known: self.claim.lock().unwrap().known,
+                sealed: Vec::new(),
+                open,
+            };
+        }
+        let Some(ack) = self.my_ack(&members) else {
+            // (Promised: the proposer gives it up, and this node hears so when it asks.)
+            return refuse("what this node sealed cannot be read");
+        };
+        let claim = ack.claim.map(|c| EpochClaim {
+            body: c.body,
+            expires_unix_ms: c.expires_unix_ms,
+            may_carry: c.may_carry,
+        });
         Payload::EpochAck {
             epoch_id,
             member: self.node_id,
             accepted,
-            claim: accepted.then_some(claim).flatten(),
-            known,
-            open: open.filter(|_| !accepted),
+            claim,
+            known: ack.known,
+            sealed: ack.sealed,
+            open: None,
         }
     }
 
@@ -1134,8 +1180,11 @@ impl EpochManager {
             last_closed,
         } = &proposal;
         let base_vec: Vec<(String, u64)> = base.clone().into_iter().collect();
-        let (claim, known) = self.my_claim(members);
-        let mut acks = vec![(self.node_id, claim, known)];
+        let Some(own) = self.my_ack(members) else {
+            self.withdraw_own_proposal(epoch_id, &[], false).await;
+            return Ok(false);
+        };
+        let mut acks = vec![own];
         for id in members.iter().copied().filter(|id| *id != self.node_id) {
             let ask = |closed: Option<EpochOver>| {
                 let payload = Payload::EpochPropose {
@@ -1164,9 +1213,10 @@ impl EpochManager {
                     member,
                     claim,
                     known,
+                    sealed,
                     ..
                 }) if member == id => {
-                    acks.push((member, claim, known));
+                    acks.push(ack_of(member, claim, known, sealed));
                     if !self.machine.lock().unwrap().collects(epoch_id) {
                         // Given up for a smaller one meanwhile: the other
                         // members need not promise it any more.
@@ -1272,17 +1322,7 @@ impl EpochManager {
     /// Every member acked: resolve what the epoch carries and activate it
     /// here. `None`: this node gave the proposal up, or cannot record it.
     fn finish_proposal(&self, p: &Proposal, acks: &[Ack]) -> Option<EpochActivation> {
-        let resolved: Vec<_> = acks
-            .iter()
-            .map(|(node, claim, known)| {
-                (
-                    *node,
-                    claim.map(|c| (c.epoch, c.expires_unix_ms, c.may_carry)),
-                    *known,
-                )
-            })
-            .collect();
-        let (carrier, stale_below) = constellation_authority::resolve_epoch_claims(&resolved);
+        let (carrier, stale_below) = constellation_authority::resolve_epoch_claims(acks);
         let carrier = carrier.map(|c| EpochCarrier {
             node: c.node,
             epoch: c.epoch,
@@ -2184,6 +2224,90 @@ mod tests {
         assert!(sent > 0 && held_back > 0, "{sent} sent, {held_back} not");
     }
 
+    /// ADR-118: this node seals node 1's lease for a claimant while it acks an epoch with
+    /// node 1. In whichever order they meet, a seal that is made is in the ack.
+    #[test]
+    fn a_seal_that_is_made_is_in_the_ack() {
+        let body = LeaseBody {
+            epoch: 4,
+            config_version: 2,
+            holder_wait_ms: 9,
+        };
+        let (mut made, mut refused) = (0, 0);
+        // (Longer on a loaded machine, until both orders were seen.)
+        for i in 0..50_000u32 {
+            if i >= 2_000 && made > 0 && refused > 0 {
+                break;
+            }
+            let (m, meta) = manager(2, 0);
+            let start = std::sync::Barrier::new(2);
+            let (ack, seals) = std::thread::scope(|s| {
+                let ack = s.spawn(|| {
+                    start.wait();
+                    propose(&m, "1-1", 1, None)
+                });
+                start.wait();
+                for _ in 0..i % 2_000 * 8 {
+                    std::hint::spin_loop();
+                }
+                let seals = meta.seal_tenure(1, body, false).unwrap();
+                (ack.join().unwrap(), seals)
+            });
+            let Payload::EpochAck {
+                accepted: true,
+                sealed,
+                ..
+            } = ack
+            else {
+                panic!("{ack:?}");
+            };
+            if seals {
+                made += 1;
+                assert_eq!(sealed, [(1, body)], "made, and not in the ack");
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(made > 0 && refused > 0, "{made} made, {refused} not");
+    }
+
+    /// ADR-118: a node that cannot read what it sealed joins no epoch and proposes none.
+    /// The seals of leases that no member holds are not in its ack.
+    #[test]
+    fn an_ack_names_what_this_node_sealed() {
+        let body = |epoch| LeaseBody {
+            epoch,
+            config_version: 1,
+            holder_wait_ms: 1,
+        };
+        let (m, meta) = manager(2, 0);
+        for holder in [1, 9] {
+            assert!(meta.seal_tenure(holder, body(3), false).unwrap());
+        }
+        let Payload::EpochAck { sealed, .. } = propose(&m, "1-1", 1, None) else {
+            panic!("no ack");
+        };
+        assert_eq!(sealed, [(1, body(3))]);
+        let (m, meta) = manager(2, 0);
+        meta.kv_set("sealed_tenures", "damaged").unwrap();
+        assert!(!accepted(&propose(&m, "1-1", 1, None)));
+        assert!(m.my_ack(&[1, 2, 3]).is_none());
+    }
+
+    /// A member that keeps its own epoch says which one that is, so that a proposer that
+    /// has closed it can name it (ADR-98). That needs nothing of what the member sealed.
+    #[test]
+    fn a_refusal_names_the_open_epoch_when_the_seals_cannot_be_read() {
+        let (m, meta) = manager(2, 0);
+        assert!(accepted(&propose(&m, "1-1", 1, None)));
+        meta.kv_set("sealed_tenures", "damaged").unwrap();
+        let Payload::EpochAck { accepted, open, .. } = propose(&m, "1-2", 1, None) else {
+            panic!("no ack");
+        };
+        assert!(!accepted);
+        assert_eq!(open.expect("the open epoch").epoch_id, "1-1");
+    }
+
     /// A node that acked an epoch, and then another in its place, is in the
     /// later one, and shows an epoch as open all the time, after a restart too:
     /// the driver sends nothing that moves the lease on. The activation of the
@@ -2282,6 +2406,7 @@ mod tests {
                 accepted: false,
                 claim: None,
                 known: 0,
+                sealed: Vec::new(),
                 open: Some(EpochOpen {
                     epoch_id: open.into(),
                     active: true,
@@ -2929,7 +3054,9 @@ mod tests {
         let (two, two_meta) = manager(2, 0);
         assert!(accepted(&propose(&two, &p.epoch_id, 1, None)));
         fail();
-        assert!(one.finish_proposal(&p, &[(1, None, 0)]).is_none());
+        assert!(one
+            .finish_proposal(&p, &[ack_of(1, None, 0, Vec::new())])
+            .is_none());
         assert!(!one.is_active());
         assert!(!one.abandon_own_proposal(&p.epoch_id, false), "no abort");
         assert!(one.fault().is_some() && one.status().fault == one.fault());
@@ -3014,7 +3141,9 @@ mod tests {
         let all = vec![1, 2, 3];
         let p = one.begin_proposal(all, BTreeMap::new()).unwrap().unwrap();
         meta.end_epoch(&p.epoch_id, EpochEnd::Void).unwrap();
-        assert!(one.finish_proposal(&p, &[(1, None, 0)]).is_none());
+        assert!(one
+            .finish_proposal(&p, &[ack_of(1, None, 0, Vec::new())])
+            .is_none());
         assert!(!one.is_active() && !one.writes_ok());
         assert!(one.fault().is_none(), "a refusal writes nothing");
         one.abandon_own_proposal(&p.epoch_id, false);
@@ -3193,6 +3322,7 @@ mod tests {
                         accepted,
                         claim,
                         known,
+                        sealed,
                         ..
                     } = &**ack
                     else {
@@ -3215,16 +3345,15 @@ mod tests {
                         }
                         return;
                     }
-                    acks.insert(from, (from, *claim, *known));
+                    acks.insert(from, ack_of(from, *claim, *known, sealed.clone()));
                     if acks.len() < 2 {
                         return;
                     }
                     let (p, acks) = self.proposals[i].take().expect("collecting");
                     let me = self.at(to);
-                    let (claim, known) = me.my_claim(&p.members);
-                    let all: Vec<Ack> = std::iter::once((to, claim, known))
-                        .chain(acks.values().copied())
-                        .collect();
+                    let own = me.my_ack(&p.members).expect("the store reads");
+                    let all: Vec<Ack> =
+                        std::iter::once(own).chain(acks.values().cloned()).collect();
                     match me.finish_proposal(&p, &all) {
                         Some(a) => {
                             for o in Self::others(to) {

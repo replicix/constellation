@@ -1877,6 +1877,9 @@ What an epoch may carry:
   abort; a member that hears neither asks the others and waits for an answer
   ([ADR-99](DECISIONS.md#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer))
   ([ADR-98](DECISIONS.md#adr-98-an-open-epoch-gives-way-only-to-a-proposal-that-names-it-as-closed)).
+- A member seals nothing that its epoch may carry, and its ack names what it
+  sealed before
+  ([ADR-118](DECISIONS.md#adr-118-an-ack-for-an-epoch-names-the-leases-that-the-member-sealed)).
 - A member that can still reach S3 declines to join. A node whose own S3
   fails first asks every member to probe S3; if any does reach it, the
   outage is its own and it proposes nothing (its closes hand their chunks

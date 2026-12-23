@@ -3464,6 +3464,16 @@ fn a_nudge_is_ignored_under_ack_s3() {
 /// sent a lease CAS (answered as landed). Its poll runs, then an
 /// acquisition.
 fn claim_of(h: &mut Harness, key: Carrier, object: &Lease) -> (bool, BTreeSet<NodeId>, bool) {
+    claim_answered(h, key, object, |_| Ok(tag())).0
+}
+
+/// [`claim_of`] with `answer` for the CAS of a lease, and what the node does then.
+fn claim_answered(
+    h: &mut Harness,
+    key: Carrier,
+    object: &Lease,
+    mut answer: impl FnMut(&Lease) -> Result<replicix_objcas::LeaseTag, CasFailure>,
+) -> ((bool, BTreeSet<NodeId>, bool), Vec<Action>) {
     let (mut closed, mut asked, mut swapped) = (false, BTreeSet::new(), false);
     h.step(roster_ev(vec![1, 2], h.clk().wait));
     h.core
@@ -3501,9 +3511,9 @@ fn claim_of(h: &mut Harness, key: Carrier, object: &Lease) -> (bool, BTreeSet<No
                         S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
                         S3Op::LeaseGet => S3Result::LeaseGet(Ok(Some((object.clone(), tag())))),
                         S3Op::HeartbeatRead => S3Result::Heartbeats(Ok(Vec::new())),
-                        S3Op::LeaseSwap { .. } => {
+                        S3Op::LeaseSwap { lease, .. } => {
                             swapped = true;
-                            S3Result::LeasePut(Ok(tag()))
+                            S3Result::LeasePut(answer(&lease))
                         }
                         _ => continue,
                     };
@@ -3517,14 +3527,14 @@ fn claim_of(h: &mut Harness, key: Carrier, object: &Lease) -> (bool, BTreeSet<No
                 _ => {}
             }
         }
+        out = next;
         if swapped {
             break;
         }
         // (Past the object's end: a taker claims too.)
         h.advance(200);
-        out = next;
     }
-    (closed, asked, swapped)
+    ((closed, asked, swapped), out)
 }
 
 /// A carrier's power loss under its hold: a row a member acknowledged was not
@@ -3679,4 +3689,70 @@ fn a_giver_claims_nothing_after_an_unanswered_renewal() {
     c.node(1).core.cfg.kept_fetch_skipped = false;
     let got = claim_of(c.node(1), key, &object);
     assert_eq!(got, (false, BTreeSet::new(), false));
+}
+
+/// ADR-118: this node promises the epoch `1-1` of `members` and acks it, as
+/// `EpochManager::handle_propose_checked`: the gate, the row, then the claim and the seals.
+fn joins(h: &mut Harness, members: &[NodeId]) -> crate::core::EpochAckClaim {
+    let clk = h.clk();
+    assert!(h.meta.promise_join_begin(clk).unwrap());
+    h.meta
+        .join_epoch("1-1", members, &Default::default(), 1, None)
+        .unwrap();
+    let view = h.core.epoch_claim_view(clk);
+    crate::core::EpochAckClaim {
+        node: h.core.cfg.node_id,
+        claim: view.claim(members),
+        known: view.known,
+        sealed: h.meta.sealed_bodies().unwrap(),
+    }
+}
+
+/// Node 1 with a lease, its ack for an epoch with node 2, and the lease.
+fn an_early_ack() -> (Harness, crate::core::EpochAckClaim, Lease) {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let lease = h.core.lease.held.as_ref().unwrap().0.clone();
+    let ack = joins(&mut h, &[1, 2]);
+    assert!(ack.claim.is_some_and(|c| c.may_carry));
+    (h, ack, lease)
+}
+
+/// Node `h` answers node 3's claim of `lease`: whether it sealed the tenure. `closed_hold`:
+/// node 3 had the hold of the epoch that carries it, and closed it.
+fn seals_for(h: &mut Harness, lease: &Lease, closed_hold: bool) -> bool {
+    let seals = h.core.stats.seal_kept_refused_epoch_open;
+    h.step(Event::Peer {
+        from: 3,
+        msg: PeerMsg::SealTail {
+            req: OpId(70),
+            epoch: lease.epoch,
+            config_version: lease.config_version,
+            from: 0,
+            key: lease.renewal_key(),
+            kept: true,
+            tenure: (lease.holder, lease.epoch),
+            closed_hold,
+        },
+    });
+    let refused = h.core.stats.seal_kept_refused_epoch_open > seals;
+    let sealed = Replica::sealed_tenures(&h.meta).unwrap();
+    let sealed = sealed.contains(&(lease.holder, lease.epoch));
+    assert_ne!(sealed, refused);
+    sealed
+}
+
+/// Node 2 promised an epoch with node 1 and its core has not heard of it: the epoch may
+/// carry node 1's lease, so node 2 seals it only for the owner of the epoch's hold.
+#[test]
+fn a_promise_that_the_core_has_not_heard_of_refuses_a_seal() {
+    let (_, _, lease) = an_early_ack();
+    for promised in [false, true] {
+        let mut h = Harness::new(2);
+        if promised {
+            joins(&mut h, &[1, 2]);
+        }
+        assert_eq!(seals_for(&mut h, &lease, false), !promised);
+        assert!(seals_for(&mut h, &lease, true));
+    }
 }

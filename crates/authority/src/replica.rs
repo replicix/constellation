@@ -23,7 +23,7 @@ use constellation_meta::{
     MetaStore, MutateOp, Position, ReadDelegations, Rid, ShadowInstall, Stranded, StrandedOp,
     TouchSet,
 };
-use constellation_types::Code;
+use constellation_types::{Code, LeaseBody};
 
 /// The `local` key of the epoch hold record (FX-5). A new name: the keys
 /// the earlier format used (`epoch_hold`, `epoch_hold_ended`) are never
@@ -1216,9 +1216,10 @@ pub trait Replica {
     /// ADR-51: the tenures `(holder, lease epoch)` this node sealed for a
     /// claimant's kept fetch (`None`: the store could not be read).
     fn sealed_tenures(&self) -> Option<Vec<(NodeId, Epoch)>>;
-    /// ADR-51: seal the tenures, persisted and synced before it returns
-    /// `true`.
-    fn seal_tenures(&self, tenures: &[(NodeId, Epoch)]) -> bool;
+    /// ADR-51: seal the tenure of `holder` that `body` is of, persisted and synced
+    /// before it returns. `Some(false)`: this node is in an epoch that may carry it, or
+    /// joins one (`Meta::seal_tenure`). `None`: the store failed.
+    fn seal_tenure(&self, holder: NodeId, body: LeaseBody, hold_over: bool) -> Option<bool>;
     /// ADR-57: a pending acknowledged row this node rolled back touches
     /// `ino` (an attribute read of it or a listing of it): no read grant is
     /// made over it, the reader is answered the position and reads through.
@@ -3009,8 +3010,8 @@ impl Replica for Meta {
         Meta::sealed_tenures(self).ok()
     }
 
-    fn seal_tenures(&self, tenures: &[(NodeId, Epoch)]) -> bool {
-        Meta::seal_tenures(self, tenures).is_ok()
+    fn seal_tenure(&self, holder: NodeId, body: LeaseBody, hold_over: bool) -> Option<bool> {
+        Meta::seal_tenure(self, holder, body, hold_over).ok()
     }
 
     fn read_hold_touches_ino(&self, ino: Ino) -> bool {

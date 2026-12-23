@@ -66,6 +66,7 @@ use constellation_store_s3::heartbeat::{
     effective_slack, takeover_check, Evidence, Promise, PromiseConfig, NO_TAKEOVER_DOCS,
     PROMISE_TTL_LEASE_DIVISOR,
 };
+use constellation_types::LeaseBody;
 use replicix_objcas::RenewalKey;
 use replicix_objcas::{AckPolicy, Lease, LeaseTag};
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,8 +110,7 @@ pub struct EpochClaimView {
 }
 
 impl EpochClaimView {
-    /// The claim for an epoch of `members`: `(lease epoch, expires,
-    /// may carry)`.
+    /// The claim for an epoch of `members`.
     ///
     /// A claim in doubt (`in_doubt`) may be carried only by an epoch of
     /// this node alone (chunk epoch-liveness-gap). The other members of
@@ -126,42 +126,63 @@ impl EpochClaimView {
     /// re-claim after S3's return settles which object stands. A CAS
     /// answered in doubt is no such case: the claim covers the object it
     /// may have written (`Core::epoch_closed_claim`).
-    pub fn claim(&self, members: &[NodeId]) -> Option<(Epoch, i64, bool)> {
+    pub fn claim(&self, members: &[NodeId]) -> Option<LeaseClaim> {
         self.held.as_ref().map(|l| {
             let alone = members.iter().all(|m| *m == l.holder);
-            (
-                l.epoch,
-                l.expires_unix_ms,
-                lease_may_carry(l, members, self.reconfig_busy) && (!self.in_doubt || alone),
-            )
+            LeaseClaim {
+                body: LeaseBody {
+                    epoch: l.epoch,
+                    config_version: l.config_version,
+                    holder_wait_ms: l.holder_wait_ms,
+                },
+                expires_unix_ms: l.expires_unix_ms,
+                may_carry: lease_may_carry(l, members, self.reconfig_busy)
+                    && (!self.in_doubt || alone),
+            }
         })
     }
 }
 
-/// One member's ack for [`resolve_epoch_claims`]: `(member, claim as
-/// [`EpochClaimView::claim`] gives it, highest epoch it knows of)`.
-pub type EpochAckClaim = (NodeId, Option<(Epoch, i64, bool)>, Epoch);
+/// The lease that a node claims for an epoch ([`EpochClaimView::claim`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseClaim {
+    /// As S3 confirmed it, never one of a write without an answer.
+    pub body: LeaseBody,
+    /// The latest end that a write of this node may still give the lease.
+    pub expires_unix_ms: i64,
+    /// Whether an epoch of these members may carry it.
+    pub may_carry: bool,
+}
 
-/// Plan 30 §M10's claim resolution over a proposal's acks
-/// (`(member, claim, known)`, the claim as [`EpochClaimView::claim`]
-/// gives it): the epoch carries the claim at the highest lease epoch,
-/// provided no member knows a later epoch and the claim rule lets these
+/// One member's ack for [`resolve_epoch_claims`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpochAckClaim {
+    pub node: NodeId,
+    pub claim: Option<LeaseClaim>,
+    /// The highest lease epoch it knows of.
+    pub known: Epoch,
+    /// ADR-118: whose lease it sealed for a claimant, and the last body it did that for.
+    pub sealed: Vec<(NodeId, LeaseBody)>,
+}
+
+/// Plan 30 §M10's claim resolution over a proposal's acks: the epoch
+/// carries the claim at the highest lease epoch, provided no member knows a later epoch and the claim rule lets these
 /// members carry it; every claim below `max(highest claim, highest
 /// known)` is stale (its member was taken over and has not heard yet).
 /// Returns `(carrier, stale_below)`.
 pub fn resolve_epoch_claims(acks: &[EpochAckClaim]) -> (Option<Carrier>, Epoch) {
-    let known = acks.iter().map(|(_, _, k)| *k).max().unwrap_or(0);
+    let known = acks.iter().map(|a| a.known).max().unwrap_or(0);
     let best = acks
         .iter()
-        .filter_map(|(node, claim, _)| claim.map(|c| (*node, c)))
-        .max_by_key(|(node, (epoch, _, _))| (*epoch, *node));
-    let top = best.map(|(_, (epoch, _, _))| epoch).unwrap_or(0);
+        .filter_map(|a| a.claim.map(|c| (a.node, c)))
+        .max_by_key(|(node, c)| (c.body.epoch, *node));
+    let top = best.map_or(0, |(_, c)| c.body.epoch);
     let stale_below = known.max(top);
-    let carrier = best.and_then(|(node, (epoch, expires_unix_ms, may_carry))| {
-        (epoch >= known && may_carry).then_some(Carrier {
+    let carrier = best.and_then(|(node, c)| {
+        (top >= known && c.may_carry).then_some(Carrier {
             node,
-            epoch,
-            expires_unix_ms,
+            epoch: top,
+            expires_unix_ms: c.expires_unix_ms,
         })
     });
     (carrier, stale_below)

@@ -28,7 +28,7 @@ use super::history::NsOp;
 use super::node::{CoreView, NodeHandle, SimEpoch};
 use super::run::{mutate_op, Cluster};
 use super::store::{Fault, OpKind, Rule, When};
-use constellation_authority::{resolve_epoch_claims, ClientReply, NodeId};
+use constellation_authority::{resolve_epoch_claims, ClientReply, EpochAckClaim, NodeId};
 use constellation_meta::store::{EpochEnd, EpochFate};
 use constellation_meta::MutateOutcome;
 use constellation_net::{
@@ -958,13 +958,10 @@ async fn unfreeze_after_heal(cluster: &Arc<Cluster>, cut: &[NodeId]) {
 fn record_active(node: &NodeHandle, epoch: &SimEpoch) -> SimEpoch {
     let base = node.shared.epoch.lock().unwrap().base;
     node.meta
-        .persist_epoch(
+        .activate_epoch(
             epoch.id.as_deref().expect("an epoch"),
-            &epoch.members,
-            &Default::default(),
-            0,
-            "active",
             epoch.carrier.map(|c| (c.node, c.epoch)),
+            ("epoch_carrier", ""),
         )
         .expect("persist the activation");
     SimEpoch {
@@ -1209,7 +1206,12 @@ fn try_form(
         .map(|n| {
             let mut v = n.view();
             v.claim.reconfig_busy |= busy == Some(n.id);
-            (n.id, v.claim.claim(&members), v.claim.known)
+            EpochAckClaim {
+                node: n.id,
+                claim: v.claim.claim(&members),
+                known: v.claim.known,
+                sealed: n.meta.sealed_bodies().expect("read the seals"),
+            }
         })
         .collect();
     let (carrier, stale_below) = resolve_epoch_claims(&acks);

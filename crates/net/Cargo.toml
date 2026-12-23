@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 constellation-platform.workspace = true
+constellation-types.workspace = true
 blake3.workspace = true
 futures-lite = "2.6.1"
 # `unstable-custom-transports` is what exposes the `PathSelector` API

@@ -12542,3 +12542,58 @@ waits for.
 See: `crates/meta/src/locks.rs` (`local_set_when_ready`, `confirm_ready`),
 `crates/engine/src/locks.rs` (`make_ready`), `crates/engine/src/kernel_inval.rs`
 (`drop_pages_for_lock`) and the tests `grant_ready_tests`.
+
+## ADR-118: An ack for an epoch names the leases that the member sealed
+
+**Status**: decided on 2026-12-23. Amends
+[ADR-22](#adr-22-flexible-quorum-continuation-epochs-with-promises),
+[ADR-51](#adr-51-a-takeover-collects-the-tenures-kept-rows-before-it-serves) and
+[ADR-99](#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer).
+
+**Context**: the proposer asks the members for their acks one after the other,
+which takes up to two seconds each. An ack said which lease the member holds
+and the highest lease epoch it knows of. Two orders gave a lease two holders:
+
+- Node 1 acks with its lease shortly before the lease's end. The lease ends,
+  node 2 takes it, S3 goes away for node 2 as well, and its write, which landed,
+  gets no answer. Node 2 acks: it holds nothing and knows of nothing later. The
+  epoch carries node 1's lease, and node 1 serves in it. S3 is back for node 2
+  first, which finds itself the holder and serves too.
+- Node 2 acks an epoch. Its core has not heard of that yet when a third node
+  asks it to seal node 1's lease. It seals it, and the epoch carries it.
+
+With an epoch slack of 1 or more the first one also needs a promise to run out
+while the acks are collected.
+
+**Decision**:
+
+- A seal is of a tenure as of one body of the lease, the one that the claimant
+  read (`LeaseBody`: lease epoch, configuration version, end on the holder's
+  wait clock). A renewal, a re-claim, a reconfiguration and a fence make it
+  greater. A write that only registers a waiter or a retired node leaves it equal,
+  so equal counts as sealed. The claimant replaces exactly the body it read, so
+  once S3 has a greater one, its claim can't land. A claimant seals the tenure at
+  itself first, so this covers its own claim with no answer too.
+- The ack names the holders among the members whose lease this node sealed, with
+  the last body of each. The holder's claim names the body it has in S3, as
+  confirmed.
+- A node in an epoch that may carry a tenure does not seal it (`EpochOpen`), and
+  the store decides that, in the transaction that writes the seal: the engine
+  joins the epoch outside the core. The join closes the gate, writes the row and
+  then reads the seals, so one of the two sees the other. A closed gate without
+  a row is a join under way and refuses as well. Except for a claimant that had
+  the hold of the epoch and closed it.
+- A node that can't read its seals acks nothing and proposes nothing.
+
+**Consequences**: no request to S3 and no message more.
+
+**Open**: the second order is closed. The first one, and a seal from before the
+ack, need a rule for what the epoch does then.
+
+**Rejected**: a second check where the holder takes the hold (it can't know
+what another node sealed; by its clock alone it would refuse an activation that
+comes a little late, and nobody could write in that epoch).
+
+See: `crates/types/src/lease.rs`, `crates/meta/src/store/backup.rs`
+(`seal_tenure`), `crates/meta/src/store/misc.rs` (`joined_may_carry`),
+`crates/engine/src/epoch.rs` (`my_ack`).

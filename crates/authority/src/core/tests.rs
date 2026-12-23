@@ -2487,14 +2487,13 @@ fn an_epoch_carrying_the_lease_as_before_its_last_renewal_adopts_no_hold_once_re
         assert_eq!(h.core.job(), Some(JobKind::Round), "past its upload");
 
         // The ack: the claim the driver published, then the promise.
-        let (epoch, expires_unix_ms, may_carry) =
-            h.core.epoch_claim_view(h.clk()).claim(&[1, 2]).unwrap();
-        assert!(may_carry);
+        let claim = h.core.epoch_claim_view(h.clk()).claim(&[1, 2]).unwrap();
+        assert!(claim.may_carry);
         let held_at_ack = h.core.lease.held.as_ref().unwrap().0.expires_unix_ms;
         let acked = crate::event::Carrier {
             node: 1,
-            epoch,
-            expires_unix_ms,
+            epoch: claim.body.epoch,
+            expires_unix_ms: claim.expires_unix_ms,
         };
         let Event::Control { op, mut req } = epoch_report(acked, true, false, false, false) else {
             unreachable!()
@@ -2803,6 +2802,20 @@ fn in_epoch(id: &str, mut event: Event) -> Event {
     event
 }
 
+/// A member's ack for an epoch, of a node that sealed nothing.
+fn ack(
+    node: NodeId,
+    claim: Option<crate::core::LeaseClaim>,
+    known: Epoch,
+) -> crate::core::EpochAckClaim {
+    crate::core::EpochAckClaim {
+        node,
+        claim,
+        known,
+        sealed: Vec::new(),
+    }
+}
+
 /// This node acks the epoch `id`: the promise is on disk, then the claim is
 /// read (`EpochManager::handle_propose_checked`).
 fn acks(h: &mut Harness, id: &str) -> crate::event::Carrier {
@@ -2810,16 +2823,13 @@ fn acks(h: &mut Harness, id: &str) -> crate::event::Carrier {
         .join_epoch(id, &[1, 2], &Default::default(), 1, None)
         .unwrap();
     let clk = h.clk();
-    let (epoch, expires_unix_ms, may_carry) = h
-        .core
-        .epoch_claim_view(clk)
-        .claim(&[1, 2])
-        .expect("a claim");
-    assert!(may_carry);
+    let view = h.core.epoch_claim_view(clk);
+    let claim = view.claim(&[1, 2]).expect("a claim");
+    assert!(claim.may_carry);
     crate::event::Carrier {
         node: 1,
-        epoch,
-        expires_unix_ms,
+        epoch: claim.body.epoch,
+        expires_unix_ms: claim.expires_unix_ms,
     }
 }
 
@@ -19969,7 +19979,7 @@ mod m10 {
         let view = h.core.epoch_claim_view(h.clk());
         assert_eq!(view.held.as_ref().map(|l| l.epoch), Some(4));
         assert_eq!(view.known, 7, "the successor of the epoch it sealed");
-        assert_eq!(view.claim(&[1, 2]).map(|c| c.2), Some(true));
+        assert_eq!(view.claim(&[1, 2]).map(|c| c.may_carry), Some(true));
     }
 
     #[test]
@@ -20001,13 +20011,31 @@ mod m10 {
 }
 
 mod claim_resolution {
-    use crate::core::resolve_epoch_claims;
+    use super::ack;
+    use crate::core::{resolve_epoch_claims, LeaseClaim};
+    use constellation_types::LeaseBody;
+
+    fn claim(epoch: u64, expires_unix_ms: i64, may_carry: bool) -> Option<LeaseClaim> {
+        Some(LeaseClaim {
+            body: body(epoch, 3, 30),
+            expires_unix_ms,
+            may_carry,
+        })
+    }
+
+    fn body(epoch: u64, config_version: u64, holder_wait_ms: i64) -> LeaseBody {
+        LeaseBody {
+            epoch,
+            config_version,
+            holder_wait_ms,
+        }
+    }
 
     #[test]
     fn the_highest_claim_wins_unless_a_member_knows_later() {
         // Node 1 claims epoch 1, node 3 epoch 2 (it took over by seal).
         let (carrier, stale) =
-            resolve_epoch_claims(&[(1, Some((1, 10, true)), 1), (3, Some((2, 20, true)), 2)]);
+            resolve_epoch_claims(&[ack(1, claim(1, 10, true), 1), ack(3, claim(2, 20, true), 2)]);
         assert_eq!(
             carrier.map(|c| (c.node, c.epoch, c.expires_unix_ms)),
             Some((3, 2, 20))
@@ -20015,17 +20043,19 @@ mod claim_resolution {
         assert_eq!(stale, 2, "node 1's claim is stale");
         // Node 3 restarted without its lease, but knows epoch 2 exists:
         // node 1's claim is stale and nothing is carried.
-        let (carrier, stale) = resolve_epoch_claims(&[(1, Some((1, 10, true)), 1), (3, None, 2)]);
+        let (carrier, stale) =
+            resolve_epoch_claims(&[ack(1, claim(1, 10, true), 1), ack(3, None, 2)]);
         assert_eq!(carrier, None);
         assert_eq!(stale, 2);
         // The claim rule refuses the top claim: carried by nobody, and it
         // is not stale (its holder keeps its S3 lease).
-        let (carrier, stale) = resolve_epoch_claims(&[(1, Some((4, 10, false)), 4), (2, None, 3)]);
+        let (carrier, stale) =
+            resolve_epoch_claims(&[ack(1, claim(4, 10, false), 4), ack(2, None, 3)]);
         assert_eq!(carrier, None);
         assert_eq!(stale, 4);
         // Nobody claims.
         assert_eq!(
-            resolve_epoch_claims(&[(1, None, 0), (2, None, 0)]),
+            resolve_epoch_claims(&[ack(1, None, 0), ack(2, None, 0)]),
             (None, 0)
         );
     }
@@ -40459,14 +40489,17 @@ mod locks {
         let view = h.core.epoch_claim_view(h.clk());
         assert_eq!(view.held.as_ref(), Some(&object), "{view:?}");
         let claim = view.claim(&[1, 2]).expect("claims the lease");
-        assert_eq!(claim, (object.epoch, object.expires_unix_ms, true));
+        assert_eq!(
+            (claim.body.epoch, claim.expires_unix_ms, claim.may_carry),
+            (object.epoch, object.expires_unix_ms, true)
+        );
         // Bounded by the lease it let go: past its expiry (less the
         // margin) it claims nothing.
         let late = Ms(object.expires_unix_ms - h.core.cfg.expiry_margin_ms as i64);
         assert!(h.core.epoch_claim_view(Now::same(late.0)).held.is_none());
         // S3 is cut again before the re-claim: the epoch carries it.
         let (carrier, stale_below) =
-            crate::core::resolve_epoch_claims(&[(1, Some(claim), view.known), (2, None, 0)]);
+            crate::core::resolve_epoch_claims(&[ack(1, Some(claim), view.known), ack(2, None, 0)]);
         let carrier = carrier.expect("carried");
         assert_eq!(carrier.node, 1);
         let out = h.step(Event::Control {
@@ -40523,8 +40556,8 @@ mod locks {
         let view = h.core.epoch_claim_view(h.clk());
         let claim = view.claim(&[1, 2]);
         let (carrier, stale_below) = crate::core::resolve_epoch_claims(&[
-            (1, claim, view.known),
-            (2, None, object.epoch + 1),
+            ack(1, claim, view.known),
+            ack(2, None, object.epoch + 1),
         ]);
         assert!(carrier.is_none());
         h.step(Event::Control {
@@ -40727,7 +40760,8 @@ mod locks {
         );
         assert!(!view.in_doubt);
         assert_eq!(
-            view.claim(&[1, 2]),
+            view.claim(&[1, 2])
+                .map(|c| (c.body.epoch, c.expires_unix_ms, c.may_carry)),
             Some((next.epoch, next.expires_unix_ms, true))
         );
         // Past the earliest object's margin, nothing is claimed although
@@ -40823,7 +40857,7 @@ mod locks {
         h.core.epoch_tenure_cas_in_doubt(&object, &other);
         let view = h.core.epoch_claim_view(h.clk());
         assert!(view.in_doubt);
-        let claim = |members: &[NodeId]| view.claim(members).map(|c| c.2);
+        let claim = |members: &[NodeId]| view.claim(members).map(|c| c.may_carry);
         assert_eq!(claim(&[1, 2]), Some(false));
         assert_eq!(claim(&[1]), Some(true));
         h.step(epoch_report(true, false, false, &[1, 2], carrier));

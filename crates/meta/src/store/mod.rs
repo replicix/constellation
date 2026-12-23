@@ -1307,6 +1307,10 @@ pub struct Meta {
     /// safety-relevant write — a promise, an epoch join or ack, a seal, a
     /// grant horizon — requests one before it is acted on).
     syncs: AtomicU64,
+    /// The writes of the sealed tenures, counted under the write lock, and the last one
+    /// that a sync is known to cover ([`Meta::seal_tenure`]).
+    seal_writes: AtomicU64,
+    seal_writes_synced: AtomicU64,
     /// Concurrent [`Meta::sync`] calls share journal syncs (finding 14).
     sync_group: sync_group::SyncGroup,
     #[allow(dead_code)]
@@ -2122,6 +2126,9 @@ impl Meta {
             vacuum_baselines: Default::default(),
             usage: UsageTracker::new(0, 0),
             syncs: AtomicU64::new(0),
+            // (What an earlier process wrote last may not be synced.)
+            seal_writes: AtomicU64::new(1),
+            seal_writes_synced: AtomicU64::new(0),
             sync_group: Default::default(),
             path,
             dir,

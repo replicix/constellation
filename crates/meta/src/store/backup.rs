@@ -41,8 +41,10 @@ use super::local::{tx_key, JournalTxHead};
 use super::{kv_get_tx, kv_set_tx, Meta};
 use crate::error::MetaError;
 use crate::record::LogRecord;
+use constellation_types::LeaseBody;
 use fjall::Readable;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 
 const KV_BACKUP_ROLE: &str = "backup_role";
 const KV_BACKUP_SEALED: &str = "backup_sealed";
@@ -761,12 +763,17 @@ impl Meta {
     /// tenure, never on a stream: a successor's own tenure at a later epoch
     /// is not affected (spec §3.5 step 5, amended).
     pub fn sealed_tenures(&self) -> Result<Vec<(u64, u64)>, MetaError> {
+        let sealed = self.sealed_bodies()?;
+        Ok(sealed.iter().map(|(h, body)| (*h, body.epoch)).collect())
+    }
+
+    /// ADR-118: per sealed tenure its holder and the last body of the lease that a
+    /// claimant named with its request.
+    pub fn sealed_bodies(&self) -> Result<Vec<(u64, LeaseBody)>, MetaError> {
         #[cfg(any(test, feature = "test-util"))]
         read_fault::check()?;
         let r = self.db.read_tx();
-        Ok(parse_sealed_tenures(
-            kv_get_tx(&r, &self.local, KV_SEALED_TENURES)?.as_deref(),
-        ))
+        parse_sealed_bodies(kv_get_tx(&r, &self.local, KV_SEALED_TENURES)?.as_deref())
     }
 
     /// ADR-51: whether the tenure `(holder, epoch)` is sealed here.
@@ -774,25 +781,59 @@ impl Meta {
         Ok(self.sealed_tenures()?.contains(&(holder, epoch)))
     }
 
-    /// ADR-51: seal the tenures `(holder, epoch)`: persisted and synced
-    /// before the caller answers the claimant (K4: after the answer, the
+    /// ADR-51: seal the tenure `(holder, body.epoch)` for a claimant that read `body`:
+    /// persisted and synced before the caller answers it (K4: after the answer, the
     /// tenure's hold streams install nothing here).
-    pub fn seal_tenures(&self, tenures: &[(u64, u64)]) -> Result<(), MetaError> {
+    ///
+    /// `false`: not sealed, since this node is in an epoch that may carry the tenure, or
+    /// about to join one (ADR-118). The engine joins outside the core, so this is asked on
+    /// the disk: whoever joins closes the gate first and reads the seals after it, and one
+    /// of the two sees the other. `hold_over`: the claimant had the hold and closed it.
+    ///
+    /// A claimant asks once per page of rows: only the first request syncs.
+    pub fn seal_tenure(
+        &self,
+        holder: u64,
+        body: LeaseBody,
+        hold_over: bool,
+    ) -> Result<bool, MetaError> {
         let mut tx = self.db.write_tx();
-        let mut all =
-            parse_sealed_tenures(kv_get_tx(&tx, &self.local, KV_SEALED_TENURES)?.as_deref());
-        let before = all.len();
-        all.extend_from_slice(tenures);
-        all.sort_unstable();
-        all.dedup();
-        let grows = all.len() > before;
-        if grows {
-            let text: Vec<String> = all.iter().map(|(h, e)| format!("{h}:{e}")).collect();
-            kv_set_tx(&mut tx, &self.local, KV_SEALED_TENURES, &text.join(","));
+        if !hold_over && self.joined_may_carry(&tx, holder, body.epoch)? {
+            return Ok(false);
         }
+        let mut all =
+            parse_sealed_bodies(kv_get_tx(&tx, &self.local, KV_SEALED_TENURES)?.as_deref())?;
+        let sealed = all
+            .iter_mut()
+            .find(|(h, b)| (*h, b.epoch) == (holder, body.epoch));
+        match sealed {
+            Some((_, last)) if *last >= body => {
+                let write = self.seal_writes.load(Ordering::SeqCst);
+                drop(tx);
+                self.sync_seal_write(write)?;
+                return Ok(true);
+            }
+            Some((_, last)) => *last = body,
+            None => all.push((holder, body)),
+        }
+        let write = self.seal_writes.fetch_add(1, Ordering::SeqCst) + 1;
+        kv_set_tx(
+            &mut tx,
+            &self.local,
+            KV_SEALED_TENURES,
+            &format_sealed_bodies(all),
+        );
         tx.commit()?;
-        if grows {
+        self.sync_seal_write(write)?;
+        Ok(true)
+    }
+
+    /// Returns once that write of the sealed tenures, which has committed, is on stable
+    /// storage.
+    fn sync_seal_write(&self, write: u64) -> Result<(), MetaError> {
+        if self.seal_writes_synced.load(Ordering::SeqCst) < write {
             self.sync()?;
+            self.seal_writes_synced.fetch_max(write, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -873,14 +914,36 @@ pub(super) fn raise_seal_tx(
 
 // ------------------------------------------- plan 30 §M11 phase 2b: delegate backups
 
-fn parse_sealed_tenures(text: Option<&str>) -> Vec<(u64, u64)> {
+fn parse_sealed_bodies(text: Option<&str>) -> Result<Vec<(u64, LeaseBody)>, MetaError> {
+    let parse = |entry: &str| {
+        let mut parts = entry.split(':');
+        let holder = parts.next()?.parse().ok()?;
+        let body = LeaseBody {
+            epoch: parts.next()?.parse().ok()?,
+            config_version: parts.next()?.parse().ok()?,
+            holder_wait_ms: parts.next()?.parse().ok()?,
+        };
+        parts.next().is_none().then_some((holder, body))
+    };
     text.unwrap_or("")
         .split(',')
-        .filter_map(|p| {
-            let (e, s) = p.split_once(':')?;
-            Some((e.parse().ok()?, s.parse().ok()?))
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            parse(entry).ok_or_else(|| MetaError::Invalid(format!("sealed tenure {entry:?}")))
         })
         .collect()
+}
+
+fn format_sealed_bodies(mut sealed: Vec<(u64, LeaseBody)>) -> String {
+    sealed.sort_unstable();
+    let entry = |(holder, b): &(u64, LeaseBody)| {
+        format!(
+            "{holder}:{}:{}:{}",
+            b.epoch, b.config_version, b.holder_wait_ms
+        )
+    };
+    let entries: Vec<String> = sealed.iter().map(entry).collect();
+    entries.join(",")
 }
 
 /// The `backup_tail` key space of a delegate's stream: `epoch` slots
@@ -1845,8 +1908,10 @@ mod tests {
 
 #[cfg(test)]
 mod durability_tests {
+    use super::KV_SEALED_TENURES;
     use crate::store::{EpochEnd, EpochFate, Meta};
     use constellation_types::clock::{BootNow, HonourMs, Ms, Now, WaitMs};
+    use constellation_types::LeaseBody;
 
     /// M16: every write whose safety rests on being remembered across a
     /// power loss is synced before the caller acts on it — and a no-op
@@ -2062,6 +2127,82 @@ mod durability_tests {
         assert!(join("1-3", &[1, 2], None).is_err(), "it was barred");
     }
 
+    fn body(epoch: u64, config_version: u64, holder_wait_ms: i64) -> LeaseBody {
+        LeaseBody {
+            epoch,
+            config_version,
+            holder_wait_ms,
+        }
+    }
+
+    /// ADR-118: per tenure the last body that a claimant named stands, whatever the order
+    /// of the requests, also after a restart. An entry that does not parse is an error,
+    /// not "nothing sealed".
+    #[test]
+    fn a_sealed_tenure_keeps_the_last_body() {
+        let meta = Meta::open_in_memory().unwrap();
+        for b in [body(5, 1, 70), body(5, 2, 10), body(5, 1, 90)] {
+            assert!(meta.seal_tenure(2, b, false).unwrap());
+        }
+        assert_eq!(meta.sealed_bodies().unwrap(), vec![(2, body(5, 2, 10))]);
+        for damaged in ["2:5", "2:5:1:1:1", "2:5:1:x"] {
+            meta.kv_set(KV_SEALED_TENURES, damaged).unwrap();
+            assert!(meta.sealed_bodies().is_err(), "{damaged}");
+            assert!(meta.seal_tenure(2, body(6, 1, 1), false).is_err());
+        }
+    }
+
+    /// A claimant asks for the rows it needs in pages, and each request seals. The first
+    /// one in a process syncs, also when the seal is an earlier process's; the others don't.
+    #[test]
+    fn a_repeated_seal_syncs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta");
+        for sealed_before in [false, true] {
+            let meta = Meta::open(&path).unwrap();
+            assert_eq!(!meta.sealed_bodies().unwrap().is_empty(), sealed_before);
+            let syncs = |b| {
+                let before = meta.sync_count();
+                assert!(meta.seal_tenure(2, b, false).unwrap());
+                meta.sync_count() - before
+            };
+            assert_eq!(syncs(body(5, 2, 10)), 1);
+            assert_eq!([syncs(body(5, 2, 10)), syncs(body(5, 1, 90))], [0, 0]);
+        }
+        let meta = Meta::open(&path).unwrap();
+        assert!(meta.seal_tenure(2, body(5, 2, 10), false).unwrap());
+        let before = meta.sync_count();
+        assert!(meta.seal_tenure(2, body(5, 2, 11), false).unwrap());
+        assert_eq!(meta.sync_count(), before + 1, "a later body is written");
+    }
+
+    /// ADR-118: with the join gate closed a tenure is sealed only if no epoch that is open
+    /// here may carry it. Between the gate and the epoch's row that is not known.
+    #[test]
+    fn a_node_that_joins_an_epoch_seals_no_tenure_it_may_carry() {
+        let now = constellation_types::clock::Now::same(1);
+        let seals = |meta: &Meta, holder| meta.seal_tenure(holder, body(5, 1, 1), false).unwrap();
+        let meta = Meta::open_in_memory().unwrap();
+        assert!(meta.promise_join_begin(now).unwrap());
+        assert!(!seals(&meta, 1), "the epoch is not known yet");
+        meta.join_epoch("1-1", &[1, 2], &Default::default(), 1, None)
+            .unwrap();
+        assert!(!seals(&meta, 1), "promised");
+        assert!(seals(&meta, 3), "node 3 is no member");
+        assert!(meta.seal_tenure(1, body(4, 1, 1), true).unwrap());
+        meta.activate_epoch("1-1", Some((1, 5)), ("k", "v"))
+            .unwrap();
+        assert!(!seals(&meta, 1), "carried");
+        assert!(
+            meta.seal_tenure(1, body(3, 1, 1), false).unwrap(),
+            "not carried"
+        );
+        meta.end_epoch("1-1", crate::store::EpochEnd::Closed)
+            .unwrap();
+        meta.promise_join_end().unwrap();
+        assert!(seals(&meta, 1), "the epoch is over");
+    }
+
     /// ADR-51 (K4, keyed on the tenure): a sealed tenure is persisted and
     /// listed; the same holder's next tenure, and another holder's tenure at
     /// the same epoch, are not sealed. Fails on the parent: there is no
@@ -2070,7 +2211,9 @@ mod durability_tests {
     fn a_sealed_tenure_is_listed_and_the_next_tenure_of_the_same_node_is_not() {
         let meta = Meta::open_in_memory().unwrap();
         assert!(meta.sealed_tenures().unwrap().is_empty());
-        meta.seal_tenures(&[(2, 5), (3, 6), (2, 5)]).unwrap();
+        for (holder, epoch) in [(2, 5), (3, 6), (2, 5)] {
+            assert!(meta.seal_tenure(holder, body(epoch, 1, 1), false).unwrap());
+        }
         assert_eq!(meta.sealed_tenures().unwrap(), vec![(2, 5), (3, 6)]);
         assert!(meta.tenure_sealed(2, 5).unwrap());
         assert!(meta.tenure_sealed(3, 6).unwrap());

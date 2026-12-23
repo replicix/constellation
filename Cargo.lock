@@ -1426,6 +1426,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "constellation-platform",
+ "constellation-types",
  "futures-lite",
  "iroh",
  "iroh-gossip",

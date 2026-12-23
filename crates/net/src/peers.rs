@@ -2678,6 +2678,7 @@ async fn handle_stream<S: PeerService>(
                     accepted: true,
                     claim: None,
                     known: 0,
+                    sealed: Vec::new(),
                     open: None,
                 })
             }

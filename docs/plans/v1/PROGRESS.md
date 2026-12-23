@@ -73847,3 +73847,20 @@ that waited on another member
 other members don't hear that nobody holds the epoch: a write there waits out
 its deadline. The simulator cannot force
 this: its store counts tags up, so none ever comes back.
+
+## ADR-118: a member sealed a lease for a claimant after it had joined an epoch (2026-12-23)
+
+The engine joins an epoch, and the core hears of it later. Asked in between, the core
+sealed the lease of another member for a claimant, and the epoch could carry it.
+
+- The store refuses a seal while the join gate is closed and the epoch may carry the
+  tenure, in one transaction with the write. The owner of the epoch's hold that closed
+  it still gets its seal.
+- `sealed_tenures` in the local store has the lease body that the claimant read in each
+  entry. An entry that does not parse is an error; it used to be dropped. That holds for
+  the entries of an older build too: such a state directory is not damaged, but it can't be
+  used any more.
+- A claimant asks in pages: only the first request to seal a body syncs.
+- The ack names the last sealed body of each member's lease, the claim the body that S3
+  confirmed. Nothing uses that yet.
+- Failing before: core `a_promise_that_the_core_has_not_heard_of_refuses_a_seal`.

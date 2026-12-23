@@ -296,7 +296,8 @@ impl Core {
         let key = prev.renewal_key();
         for (ti, t) in k.targets.iter().enumerate() {
             for e in t.epochs() {
-                match self.seal_kept_hold(t.tenure, e, &key, false, replica) {
+                match self.seal_kept_hold(t.tenure, e, (prev.config_version, &key), false, replica)
+                {
                     KeptSeal::Held {
                         txs,
                         through,

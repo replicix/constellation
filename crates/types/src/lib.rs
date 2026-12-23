@@ -20,6 +20,7 @@
 //!   WAIT, plan 43 C7-H1) and the types that keep a stamp and its comparison
 //!   on one of them. Pure; the host's sources live in
 //!   `constellation_platform::clock`.
+//! - [`LeaseBody`] ([`lease`]): which of a lease's bodies one is.
 //!
 //! Neither of the first two formats is compatible with the pre-plan-31 tree (plan 31 §2: no
 //! backward compatibility). Buckets and state directories written before it
@@ -27,7 +28,9 @@
 
 pub mod clock;
 pub mod errno;
+pub mod lease;
 pub mod rdev;
 
 pub use errno::Code;
+pub use lease::LeaseBody;
 pub use rdev::Rdev;

@@ -143,7 +143,9 @@ pub use jobs::{JobKind, BARRIER_FWD_LOST, BARRIER_FWD_UNREADABLE};
 pub use lease::{backup_claim_grace_ms, LeaseState, PendingGate, Plan, ReconfigDoubt};
 pub use locks::LockView;
 pub use mode::AuthorityMode;
-pub use promise::{lease_may_carry, resolve_epoch_claims, EpochClaimView};
+pub use promise::{
+    lease_may_carry, resolve_epoch_claims, EpochAckClaim, EpochClaimView, LeaseClaim,
+};
 pub use readindex::ReadView;
 pub use stream::StreamView;
 

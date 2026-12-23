@@ -28,6 +28,7 @@
 //! dropped, delayed, or rejected message can only cost latency.
 
 use anyhow::{Context, Result};
+use constellation_types::LeaseBody;
 use iroh::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 
@@ -246,6 +247,9 @@ pub enum Payload {
         /// exists.
         claim: Option<EpochClaim>,
         known: u64,
+        /// ADR-118: whose lease this member sealed for a claimant, and the last
+        /// body of it that it did that for.
+        sealed: Vec<(u64, LeaseBody)>,
         /// ADR-98: refused because the member is in this open epoch. The
         /// proposer asks again if it has closed it.
         open: Option<EpochOpen>,
@@ -1228,7 +1232,7 @@ pub enum LockTestOutcomeWire {
 /// Plan 30 §M10: a member's lease claim in an [`Payload::EpochAck`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochClaim {
-    pub epoch: u64,
+    pub body: LeaseBody,
     pub expires_unix_ms: i64,
     pub may_carry: bool,
 }

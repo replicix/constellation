@@ -50,6 +50,7 @@ use crate::event::{PeerMsg, SealRefusal};
 use crate::ids::{Epoch, NodeId, Now, OpId, TimerId, WaitMs};
 use crate::replica::Replica;
 use constellation_meta::{BackupRole, BackupTx, TailAppend};
+use constellation_types::LeaseBody;
 use replicix_objcas::{AckPolicy, InheritedTail, Lease, LeaseTag, RenewalKey};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -476,12 +477,14 @@ impl Core {
     /// streamed copies of the asked epoch; an empty list means "I hold
     /// none". Refused while this node's own open epoch carries the tenure (a
     /// live hold: nothing is sealed), and behind a renewal this node saw
-    /// after the claimant's key (its claim cannot land).
+    /// after the claimant's key (its claim cannot land). `config_version` and
+    /// `key` are of the lease body the claimant read: what is sealed is the
+    /// tenure as of that body (ADR-118).
     pub(super) fn seal_kept_hold(
         &mut self,
         (holder, lease_epoch): (NodeId, Epoch),
         epoch: Epoch,
-        key: &RenewalKey,
+        (config_version, key): (u64, &RenewalKey),
         closed_hold: bool,
         replica: &dyn Replica,
     ) -> KeptSeal {
@@ -533,13 +536,20 @@ impl Core {
         // tenure at `lease_epoch + 1` (the sealed holder's re-claim, or a
         // member's claim) shares the stream keys `(lease_epoch + 1, s)` and
         // must be acknowledged as any other.
-        if !self.bk.sealed_tenures.contains(&(holder, lease_epoch)) {
-            if !replica.seal_tenures(&[(holder, lease_epoch)]) {
+        let body = LeaseBody {
+            epoch: lease_epoch,
+            config_version,
+            holder_wait_ms: key.holder_wait_ms,
+        };
+        match replica.seal_tenure(holder, body, closed_hold) {
+            Some(true) => self.bk.sealed_tenures.insert((holder, lease_epoch)),
+            // (The engine joined an epoch that this core has not heard of.)
+            Some(false) => return KeptSeal::Refused(SealRefusal::EpochOpen),
+            None => {
                 self.bk.seal_unreadable = true;
                 return KeptSeal::Unreadable;
             }
-            self.bk.sealed_tenures.insert((holder, lease_epoch));
-        }
+        };
         let mut by_first: BTreeMap<u64, BackupTx> = BTreeMap::new();
         let mut unreadable = false;
         let mut add = |txs: Vec<BackupTx>| {
@@ -645,7 +655,7 @@ impl Core {
             });
         };
         if kept {
-            match self.seal_kept_hold(tenure, epoch, &key, closed_hold, replica) {
+            match self.seal_kept_hold(tenure, epoch, (config_version, &key), closed_hold, replica) {
                 KeptSeal::Unreadable => {
                     // Not "I hold nothing": no answer (the claimant asks again).
                     self.bk.seal_unreadable = false;
