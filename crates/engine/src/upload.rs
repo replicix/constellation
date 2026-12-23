@@ -219,6 +219,9 @@ pub struct UploadRuntime {
     /// test tells "this `fsync` uploaded nothing" from "it was quick".
     pub(crate) passes: std::sync::atomic::AtomicU64,
     pub(crate) put_attempts: std::sync::atomic::AtomicU64,
+    /// The chunk lists of adopted files that the last pass over all files could
+    /// not read, for `status`.
+    pub(crate) unread_lists: std::sync::Mutex<Vec<UnreadList>>,
 }
 
 /// A chunk this node has found in S3, and the condemned pointer it had read
@@ -502,6 +505,7 @@ impl UploadRuntime {
             last_put_ms: std::sync::atomic::AtomicI64::new(0),
             handoff: HandoffStats::default(),
             passes: Default::default(),
+            unread_lists: Default::default(),
             put_attempts: Default::default(),
             hold: UploadHold::default(),
         }
@@ -822,6 +826,7 @@ impl UploadRuntime {
             last_put_ms: std::sync::atomic::AtomicI64::new(0),
             handoff: HandoffStats::default(),
             passes: Default::default(),
+            unread_lists: Default::default(),
             put_attempts: Default::default(),
             hold: UploadHold::default(),
         }
@@ -853,6 +858,7 @@ impl UploadRuntime {
             last_put_ms: std::sync::atomic::AtomicI64::new(0),
             handoff: HandoffStats::default(),
             passes: Default::default(),
+            unread_lists: Default::default(),
             put_attempts: Default::default(),
             hold: UploadHold::default(),
         }
@@ -977,6 +983,9 @@ pub async fn upload_dirty_chunks(
     if let Some((hash, _)) = report.missing.first() {
         bail!("pending upload chunk {hash} missing from local cache");
     }
+    if let Some(list) = report.unread.first() {
+        bail!("{list}");
+    }
     Ok(())
 }
 
@@ -1011,6 +1020,50 @@ pub(crate) enum DrainShortfall {
         awaiting: u64,
         waited_s: u64,
     },
+    /// The file came from another node, and its chunk list could not be read, so
+    /// nobody here can say which chunks S3 lacks. Permanent if it is damaged.
+    #[error("{0}")]
+    ListUnread(UnreadList),
+}
+
+/// An adopted file whose chunk list could not be read: which of its chunks S3
+/// lacks is not known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnreadList {
+    pub(crate) ino: constellation_fs_core::Ino,
+    pub(crate) blob: replicix_chunkfmt::ChunkHash,
+    /// S3 has the object, and it is damaged: no wait helps. What rests on it
+    /// stays held all the same: a loss is for the operator to accept.
+    pub(crate) damaged: bool,
+    error: String,
+}
+
+/// The chunk lists that a pass wanted and could not read.
+#[derive(Debug, Default)]
+pub(crate) struct UnreadLists {
+    pub(crate) failed: Vec<UnreadList>,
+    /// How many are not up yet: the node that wrote the file still has them to
+    /// upload, and reports them.
+    pub(crate) awaited: u64,
+}
+
+impl std::fmt::Display for UnreadList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { ino, error, .. } = self;
+        let object = constellation_store_s3::layout::chunk_key(&self.blob);
+        if !self.damaged {
+            return write!(
+                f,
+                "the chunk list of inode {ino} ({object}) can't be read: {error}"
+            );
+        }
+        write!(
+            f,
+            "the chunk list of inode {ino} ({object}) is damaged in S3: {error}. The file's \
+             changes wait, and nothing is given up. Keep the state directories of all nodes: one \
+             that had the file may still have the list. There is no repair command for this yet"
+        )
+    }
 }
 
 /// What one upload pass found it cannot upload.
@@ -1022,6 +1075,8 @@ pub(crate) struct UploadReport {
     /// Chunks another node forwarded as pending that are not in S3 yet
     /// (`meta::store::remote`): not lost, only not up yet.
     pub(crate) awaiting: u64,
+    /// Files with chunks that the pass could not name.
+    pub(crate) unread: Vec<UnreadList>,
 }
 
 /// Upload every pending chunk (or one inode's). A chunk missing from the
@@ -1074,6 +1129,23 @@ pub(crate) async fn upload_dirty_chunks_background(
     upload_dirty_chunks_pass(cache, meta, store, compression, upload, None, None, true, 0).await
 }
 
+/// Read the chunk list `blob`, verified: a list that has silently rotted would
+/// enrol garbage hashes (plan 38 §2.3, `DiskCache::get_verified`).
+async fn read_chunk_list(
+    cache: &DiskCache,
+    store: &ChunkStore,
+    blob: &replicix_chunkfmt::ChunkHash,
+) -> Result<Vec<replicix_chunkfmt::ChunkHash>, constellation_store_s3::StoreError> {
+    let bytes = match cache.get_verified(blob) {
+        Ok(Some(bytes)) => bytes,
+        // (S3 has it too, if anybody has.)
+        Ok(None) | Err(_) => store.get_chunk(blob).await?,
+    };
+    let list = constellation_fs_core::manifest::decode_chunk_list(&bytes)
+        .map_err(|error| constellation_store_s3::StoreError::CorruptObject(error.to_string()))?;
+    Ok(list.into_values().collect())
+}
+
 /// Plan 30 §M9 × §M4: enroll the chunk lists of adopted spilled
 /// manifests (`Meta::adopted_spills`) as pending uploads, from the list
 /// blob in the local cache or in S3. A blob that is in neither stays a
@@ -1082,8 +1154,17 @@ pub(crate) async fn upload_dirty_chunks_background(
 /// later pass can read it.
 ///
 /// With a ship gate installed, a list it wants in order to judge a row is
-/// handed to it instead: the gate enrols only the chunks that need it.
-async fn expand_adopted_spills(cache: &DiskCache, meta: &Meta, store: &ChunkStore) -> Result<()> {
+/// handed to it instead: the gate enrols only the chunks that need it. What an
+/// adopted row adds is enrolled all the same.
+///
+/// `only_ino`: the lists of that file, and no base's. Returns the lists that
+/// could not be read.
+pub(crate) async fn expand_adopted_spills(
+    cache: &DiskCache,
+    meta: &Meta,
+    store: &ChunkStore,
+    only_ino: Option<constellation_fs_core::Ino>,
+) -> Result<UnreadLists> {
     use constellation_meta::store::ship_gate::WantList;
     let gate = meta.ship_gate();
     let wanted: std::collections::HashMap<_, _> =
@@ -1091,7 +1172,7 @@ async fn expand_adopted_spills(cache: &DiskCache, meta: &Meta, store: &ChunkStor
     if let Some(gate) = &gate {
         for blob in wanted
             .iter()
-            .filter(|(_, want)| **want == WantList::Base)
+            .filter(|(_, want)| only_ino.is_none() && **want == WantList::Base)
             .map(|(blob, _)| blob)
         {
             match store.get_chunk(blob).await {
@@ -1111,41 +1192,72 @@ async fn expand_adopted_spills(cache: &DiskCache, meta: &Meta, store: &ChunkStor
             }
         }
     }
-    for (ino, blob) in meta.adopted_spills()? {
-        // Verified: the chunk hashes read out of this list become pending
-        // upload rows, and a silently rotted list blob would enroll
-        // garbage hashes (plan 38 §2.3 — see `DiskCache::get_verified`).
-        let bytes = match cache.get_verified(&blob)? {
-            Some(bytes) => bytes,
-            None => match store.get_chunk(&blob).await {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    tracing::debug!(%error, ino, %blob, "adopted chunk list not readable yet");
-                    continue;
-                }
-            },
+    let marked = match only_ino {
+        Some(ino) => meta.adopted_spills_of(ino)?,
+        None => meta.adopted_spills()?,
+    };
+    let mut unread = UnreadLists::default();
+    let mut read = false;
+    for (ino, blob) in marked {
+        // (Its row asks S3 for it now and then, and once S3 has it, it is
+        // another node's no more.)
+        if !cache.contains(&blob) && matches!(meta.remote_chunk(&blob, ino), Ok(Some(_))) {
+            unread.awaited += 1;
+            continue;
+        }
+        let chunks = match read_chunk_list(cache, store, &blob).await {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                tracing::debug!(%error, ino, %blob, "adopted chunk list not readable yet");
+                use constellation_store_s3::StoreError;
+                let damaged = matches!(
+                    error,
+                    StoreError::HashMismatch { .. }
+                        | StoreError::CorruptObject(_)
+                        | StoreError::Compression(_)
+                        | StoreError::UnknownCodec(_)
+                );
+                unread.failed.push(UnreadList {
+                    ino,
+                    blob,
+                    damaged,
+                    error: error.to_string(),
+                });
+                continue;
+            }
         };
-        let chunks: Vec<replicix_chunkfmt::ChunkHash> =
-            match constellation_fs_core::manifest::decode_chunk_list(&bytes) {
-                Ok(list) => list.into_values().collect(),
-                Err(error) => {
-                    tracing::warn!(%error, ino, %blob, "adopted chunk list undecodable; left held");
-                    continue;
+        let want = wanted.get(&blob);
+        let mut enrol = chunks.clone();
+        // (A row found in the log late has all its chunks checked.)
+        if want != Some(&WantList::Enrol) {
+            if let Some(before) = meta.list_before_adopted(ino, &blob)? {
+                // (Not readable: then every chunk is asked for.)
+                if let Ok(before) = read_chunk_list(cache, store, &before).await {
+                    let before: std::collections::HashSet<_> = before.into_iter().collect();
+                    enrol.retain(|hash| !before.contains(hash));
                 }
-            };
+            }
+        }
         tracing::info!(
             ino,
             chunks = chunks.len(),
+            added = enrol.len(),
             "enrolled an adopted manifest's chunk list for its durability check"
         );
-        let judged = matches!(wanted.get(&blob), Some(WantList::Judge | WantList::Base));
-        let enrol: &[_] = if judged { &[] } else { &chunks };
-        crate::store_io::store_call(|| meta.expand_adopted_spill(ino, &blob, enrol)).await?;
+        let judged = matches!(want, Some(WantList::Judge | WantList::Base));
+        crate::store_io::store_call(|| meta.expand_adopted_spill(ino, &blob, &enrol, judged))
+            .await?;
         if let Some(gate) = &gate {
             gate.list_read(&blob, chunks);
         }
+        read = true;
     }
-    Ok(())
+    // (Now, not after the uploads: until then the cache keeps more than it
+    // needs. An `fsync` that has read nothing leaves it to the full pass.)
+    if read || only_ino.is_none() {
+        crate::store_io::store_call(|| meta.hold_listed()).await?;
+    }
+    Ok(unread)
 }
 
 /// How long a pass waits for a chunk another drain claimed to land.
@@ -1190,15 +1302,17 @@ async fn check_in_s3(
         return Ok(());
     };
     let judge_after = std::time::Duration::from_millis(life / 4);
-    // Within the maximum together with what the uploads may have in flight.
-    // A number the user has pinned is for all requests: share its permits.
-    let pinned = upload.controller.is_none();
+    // Within the maximum together with what the uploads may have in flight: what
+    // they leave of it, or, if they may use most of it, their own permits. A
+    // number the user has pinned is for all requests, so its permits too.
+    // `(how many, whether they take permits)`.
     let width = || {
         let target = upload.gate.target();
-        if pinned {
-            target
+        let left = upload.max_concurrency().saturating_sub(target);
+        if upload.controller.is_none() || target > left {
+            (target, true)
         } else {
-            upload.max_concurrency().saturating_sub(target).max(1)
+            (left, false)
         }
     };
     let (total, mut found) = (due.len(), 0);
@@ -1209,13 +1323,17 @@ async fn check_in_s3(
         let since = std::time::Instant::now();
         let mut there = Vec::new();
         while since.elapsed() < judge_after {
-            while asks.len() < width() {
+            loop {
+                let (wide, shared) = width();
+                if asks.len() >= wide {
+                    break;
+                }
                 let Some(hash) = due.pop() else {
                     break;
                 };
                 let under = round;
                 asks.push(async move {
-                    let _permit = if pinned {
+                    let _permit = if shared {
                         Some(upload.permit().await)
                     } else {
                         None
@@ -1224,7 +1342,12 @@ async fn check_in_s3(
                     (hash, asked, under, store.has_chunk(&hash).await)
                 });
             }
-            let Some((hash, asked, under, answer)) = asks.next().await else {
+            // (Not longer than the answers at hand may wait to be judged: an
+            // ask can be behind long uploads.)
+            let left = judge_after.saturating_sub(since.elapsed());
+            let Ok(Some((hash, asked, under, answer))) =
+                tokio::time::timeout(left, asks.next()).await
+            else {
                 break;
             };
             match answer {
@@ -1317,7 +1440,16 @@ async fn upload_dirty_chunks_pass(
         if let Some(gate) = meta.ship_gate() {
             crate::ship_gate::look_at_rounds(&*gate, store).await;
         }
-        expand_adopted_spills(cache, meta, store).await?;
+    }
+    let unread = expand_adopted_spills(cache, meta, store, only_ino).await?;
+    if only_ino.is_none() {
+        let mut before = upload.unread_lists.lock().unwrap();
+        for list in unread.failed.iter().filter(|list| list.damaged) {
+            if !before.contains(list) {
+                tracing::error!("{list}");
+            }
+        }
+        before.clone_from(&unread.failed);
     }
     let mut grouped: std::collections::HashMap<
         replicix_chunkfmt::ChunkHash,
@@ -1651,7 +1783,12 @@ async fn upload_dirty_chunks_pass(
     crate::store_io::store_call(|| {
         meta.note_lost_chunks(&missing_rows, only_ino.is_none(), &|hash| {
             cache.contains(hash)
-        })
+        })?;
+        // (A list among them ends the wait for it.)
+        if only_ino.is_none() || !missing_rows.is_empty() {
+            meta.hold_listed()?;
+        }
+        Ok::<_, constellation_meta::MetaError>(())
     })
     .await?;
     if let Some(error) = first_error {
@@ -1724,7 +1861,12 @@ async fn upload_dirty_chunks_pass(
     }
     Ok(UploadReport {
         missing: missing_rows,
-        awaiting: awaiting.load(std::sync::atomic::Ordering::Relaxed),
+        // (Never none while a list is awaited: S3 may have got it meanwhile, and
+        // nobody has read it.)
+        awaiting: awaiting
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(unread.awaited),
+        unread: unread.failed,
     })
 }
 
@@ -1776,6 +1918,7 @@ pub(crate) mod pending_upload_tests {
         max_in_flight: AtomicUsize,
         puts: AtomicUsize,
         heads: AtomicUsize,
+        gets: AtomicUsize,
         /// The chunks (hex) whose `put`s wait until released
         /// ([`Self::hold`]): a drain's upload stalled at a moment a test
         /// chooses.
@@ -1795,6 +1938,7 @@ pub(crate) mod pending_upload_tests {
                 max_in_flight: AtomicUsize::new(0),
                 puts: AtomicUsize::new(0),
                 heads: AtomicUsize::new(0),
+                gets: AtomicUsize::new(0),
                 held: tokio::sync::watch::Sender::new(Default::default()),
                 parked: AtomicUsize::new(0),
             })
@@ -1845,6 +1989,11 @@ pub(crate) mod pending_upload_tests {
         /// How the object `get`s fail (`HEAD`s are not touched).
         pub(crate) fn set_get_failure(&self, failure: PutFailure) {
             self.fail_gets.store(failure as u8, Ordering::SeqCst);
+        }
+
+        /// How many `get`s were tried, `HEAD`s not included.
+        pub(crate) fn gets(&self) -> usize {
+            self.gets.load(Ordering::SeqCst)
         }
 
         /// How many `put`s were tried, failed ones included.
@@ -1921,7 +2070,10 @@ pub(crate) mod pending_upload_tests {
             if options.head {
                 self.heads.fetch_add(1, Ordering::SeqCst);
                 self.stall(location).await;
-            } else if self.fail_gets.load(Ordering::SeqCst) != PutFailure::None as u8 {
+            } else {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+            }
+            if !options.head && self.fail_gets.load(Ordering::SeqCst) != PutFailure::None as u8 {
                 let (kind, io_kind) =
                     if self.fail_gets.load(Ordering::SeqCst) == PutFailure::Unreachable as u8 {
                         (

@@ -4,6 +4,24 @@
 
 use constellation_meta::Meta;
 
+/// `status.held.unread_lists`.
+pub(crate) fn unread_lists(
+    meta: &Meta,
+    upload: &crate::upload::UploadRuntime,
+) -> Vec<constellation_control::proto::types::UnreadListStatus> {
+    let lists = upload.unread_lists.lock().unwrap().clone().into_iter();
+    lists
+        .map(
+            |list| constellation_control::proto::types::UnreadListStatus {
+                ino: list.ino,
+                path: meta.path_of(list.ino).ok(),
+                damaged: list.damaged,
+                error: list.to_string(),
+            },
+        )
+        .collect()
+}
+
 /// `status.held.waiting`: the `ops` operations that wait for a change that is
 /// not in the log, the oldest such change, and what repairs it.
 pub fn waiting(
@@ -123,6 +141,7 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         .collect();
     constellation_control::proto::types::HeldStatus {
         waiting: None,
+        unread_lists: Vec::new(),
         unconfirmed,
         transactions: summary.transactions,
         records: summary.records,
@@ -156,6 +175,7 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
                     path: meta.path_of(ino).ok(),
                     missing_chunks: held.missing.iter().map(|h| h.to_hex()).collect(),
                     seeds: held.seeds,
+                    written_by: held.writers.iter().copied().collect(),
                 },
             )
             .collect(),

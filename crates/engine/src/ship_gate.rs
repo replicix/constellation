@@ -73,10 +73,12 @@
 
 use crate::s3_proof::{asked_now, is_good, is_young};
 use constellation_authority::CasFailure;
-use constellation_fs_core::cache::{ChunkState, DiskCache, OpenPin};
+use constellation_fs_core::cache::{ChunkState, DiskCache, KeepUnseen, OpenPin};
 use constellation_fs_core::CoreError;
 use constellation_fs_core::Ino;
-use constellation_meta::store::ship_gate::{Holder, Proof, Round, ShipGate, Waiting, WantList};
+use constellation_meta::store::ship_gate::{
+    Holder, Proof, Round, ShipGate, ToHold, Waiting, WantList,
+};
 use constellation_meta::Meta;
 use constellation_store_s3::ChunkStore;
 use constellation_types::clock::HonourMs;
@@ -148,6 +150,9 @@ struct Hold {
     since: HonourMs,
     inos: Vec<Ino>,
     pins: Vec<OpenPin>,
+    unlisted: bool,
+    /// For [`ToHold::unnamed`].
+    _unseen: Option<KeepUnseen>,
 }
 
 #[derive(Default)]
@@ -499,15 +504,30 @@ impl ShipGate for Gate {
         out
     }
 
-    fn hold(&self, holder: Holder, chunks: Vec<(Ino, ChunkHash)>) {
-        let hold = Hold {
+    fn hold(&self, holder: Holder, what: ToHold) {
+        let mut hold = Hold {
             since: asked_now(),
-            inos: chunks.iter().map(|(ino, _)| *ino).collect(),
-            pins: chunks.iter().map(|(_, h)| self.cache.hold(h)).collect(),
+            inos: what.chunks.iter().map(|(ino, _)| *ino).collect(),
+            pins: (what.chunks.iter())
+                .map(|(_, h)| self.cache.hold(h))
+                .collect(),
+            unlisted: what.unlisted,
+            _unseen: what.unnamed.then(|| self.cache.keep_unseen()),
         };
-        let before = self.state.lock().unwrap().held.insert(holder, hold);
+        let mut st = self.state.lock().unwrap();
+        if let Some(before) = st.held.get(&holder) {
+            hold.since = hold.since.min(before.since);
+        }
+        let before = st.held.insert(holder, hold);
+        drop(st);
         // (Outside the lock: a pin's drop takes the cache's.)
         drop(before);
+    }
+
+    fn unlisted(&self) -> Vec<Holder> {
+        let st = self.state.lock().unwrap();
+        let unlisted = st.held.iter().filter(|(_, hold)| hold.unlisted);
+        unlisted.map(|(holder, _)| *holder).collect()
     }
 
     fn release(&self, holders: Vec<Holder>) {

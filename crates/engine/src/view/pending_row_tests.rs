@@ -8,6 +8,7 @@ use constellation_fs_core::types::ROOT_INO;
 use object_store::memory::InMemory;
 use tempfile::TempDir;
 
+mod adopted_copy_tests;
 mod claim_tests;
 mod gc_tests;
 mod ship_gate_tests;

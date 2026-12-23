@@ -4923,12 +4923,14 @@ impl Driver {
                         let _ = reply.send(Err(e));
                         return;
                     }
-                    let uploaded = match upload.run(None).await {
-                        // (A full pass: what it did not find is recorded.)
-                        Ok(()) => meta
+                    let uploaded = match upload.run_report(None).await {
+                        // (A full pass: what it did not find is recorded. A loss
+                        // comes first: no wait brings it back.)
+                        Ok(report) => meta
                             .unrecoverable_chunks()
                             .map_err(|e| format!("cannot read which chunks are lost: {e}"))
-                            .and_then(|lost| crate::leave::refuse_lost_chunks(&lost)),
+                            .and_then(|lost| crate::leave::refuse_lost_chunks(&lost))
+                            .and_then(|()| crate::leave::refuse_unread_lists(&report.unread)),
                         Err(e) => Err(format!("cannot upload dirty chunks before leave: {e:#}")),
                     };
                     match uploaded {
@@ -8027,7 +8029,7 @@ impl Uploader {
             )
             .await;
             self.send_durable_reports_of(Some(&mine)).await;
-            let report = result?;
+            let mut report = result?;
             let lost: Vec<_> = report.missing.iter().filter(|(_, i)| *i == ino).collect();
             if let Some((hash, _)) = lost.first() {
                 return Err(crate::upload::DrainShortfall::Lost {
@@ -8036,6 +8038,9 @@ impl Uploader {
                     count: lost.len(),
                 }
                 .into());
+            }
+            if let Some(list) = report.unread.pop() {
+                return Err(crate::upload::DrainShortfall::ListUnread(list).into());
             }
             if report.awaiting == 0 {
                 return Ok(());
@@ -8660,6 +8665,10 @@ impl ChunkHandoff {
         &self,
         ino: constellation_fs_core::Ino,
     ) -> Option<Vec<replicix_chunkfmt::ChunkHash>> {
+        // (The file has chunks that nobody here can name yet.)
+        if !self.meta.adopted_spills_of(ino).ok()?.is_empty() {
+            return None;
+        }
         let hashes = self.meta.pending_uploads_for_ino(ino).ok()?;
         self.hand_off_hashes(hashes.clone(), &[], ino)
             .await
@@ -12247,6 +12256,317 @@ mod tests {
         );
     }
 
+    /// Nodes 1 and 2, in each other's registry, not connected yet.
+    async fn linked(
+        dir: &std::path::Path,
+        name: &str,
+    ) -> (constellation_net::Peers, constellation_net::Peers) {
+        use constellation_net::{load_or_create, P2p, Peers};
+        let topic = constellation_net::topic_for(Some(&[39u8; 32]), name);
+        let (key_a, _) = load_or_create(&dir.join("a.key")).unwrap();
+        let (key_b, _) = load_or_create(&dir.join("b.key")).unwrap();
+        let pa = P2p::spawn(key_a, topic).await.unwrap();
+        let pb = P2p::spawn(key_b, topic).await.unwrap();
+        let entry = |node: u64, p: &P2p| {
+            let addr = serde_json::to_value(p.addr()).unwrap();
+            (node, p.pubkey_hex(), addr)
+        };
+        let registry = vec![entry(1, &pa), entry(2, &pb)];
+        let (peers_a, peers_b) = (Peers::new(pa, 1), Peers::new(pb, 2));
+        peers_a.refresh_registry(registry.clone());
+        peers_b.refresh_registry(registry);
+        (peers_a, peers_b)
+    }
+
+    /// `node` serves by now: a handoff picks only a connected peer. (The
+    /// request is an empty report, which does nothing.)
+    async fn until_connected(peers: &constellation_net::Peers, node: u64) {
+        let started = std::time::Instant::now();
+        let connected = || {
+            let known = peers.snapshot();
+            known.iter().any(|p| p.node_id == node && p.connected)
+        };
+        while !connected() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "never connected"
+            );
+            let nothing = constellation_net::Payload::ChunksDurable {
+                from: 3 - node,
+                hashes: Vec::new(),
+                proven_under: None,
+            };
+            let asked = peers.request_to_node(node, &nothing);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), asked).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A node that only takes handoffs, and serves what it offers itself.
+    impl constellation_net::PeerService for super::ChunkHandoff {
+        fn segment_published(&self, _part: &str, _seq: u64, _epoch: u64) {}
+        fn lease_requested(
+            &self,
+            _part: String,
+            _requester: u64,
+            _epoch_applied: Option<u64>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = constellation_net::Payload> + Send + '_>,
+        > {
+            Box::pin(async move {
+                constellation_net::Payload::Ping {
+                    node_id: self.node_id,
+                }
+            })
+        }
+        fn chunk_handoff_requested(
+            &self,
+            requester: u64,
+            req_id: u64,
+            hashes: Vec<[u8; 32]>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = constellation_net::Payload> + Send + '_>,
+        > {
+            Box::pin(async move {
+                let hashes = hashes
+                    .into_iter()
+                    .map(replicix_chunkfmt::ChunkHash)
+                    .collect();
+                let uploaded = self.accept(requester, hashes).await;
+                constellation_net::Payload::ChunkHandoffReply { req_id, uploaded }
+            })
+        }
+        fn serve_chunk(
+            &self,
+            hash: [u8; 32],
+            from_hex: String,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            constellation_net::ServedChunk,
+                            constellation_net::ChunkDecline,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                let coop = self.upload.coop.as_ref().unwrap();
+                coop.serve_chunk(hash, &from_hex).await
+            })
+        }
+        fn node_id(&self) -> u64 {
+            self.node_id
+        }
+    }
+
+    /// An `fsync` answered through a peer rests on S3, not on the peer's cache:
+    /// the peer says yes once each chunk is up, the chunk list of a large file
+    /// included. So the writer may be gone, the peer's copies evicted and the
+    /// peer restarted. A peer that cannot write to S3 either says no.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_fsync_answered_through_a_peer_survives_both_nodes() {
+        use super::{ChunkHandoff, Uploader};
+        use crate::upload::pending_upload_tests::FailingStore;
+        use constellation_fs_core::cache::{ChunkState, DiskCache};
+        use constellation_fs_core::{types::ROOT_INO, Manifest};
+        use constellation_meta::{Meta, MetaStore};
+        use constellation_store_s3::ChunkStore;
+        use replicix_chunkfmt::{ChunkHash, CompressionSetting};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (peers_a, peers_b) = linked(dir.path(), "fsync-handoff-kept").await;
+        // Each node's way to S3. Nothing the writer sends arrives.
+        let (none, s3) = (FailingStore::new(), FailingStore::new());
+        none.set_fail_puts(true);
+        s3.set_fail_puts(true);
+        let node = |node_id: u64, peers: &constellation_net::Peers, s3: &Arc<FailingStore>| {
+            let cache = dir.path().join(node_id.to_string());
+            let cache = Arc::new(DiskCache::open(cache, 64 << 20).unwrap());
+            let store = Arc::new(ChunkStore::new(s3.clone()));
+            let mut runtime = crate::upload::UploadRuntime::for_test(false);
+            runtime.coop = Some(crate::coop::Coop::new(
+                cache.clone(),
+                store.clone(),
+                peers.clone(),
+                node_id,
+                1 << 20,
+            ));
+            ChunkHandoff {
+                node_id,
+                meta: Arc::new(Meta::open_in_memory().unwrap()),
+                cache,
+                store,
+                compression: CompressionSetting::RAW,
+                upload: Arc::new(runtime),
+                peers: peers.clone(),
+                view: Arc::new(crate::lease::LeaseView::default()),
+                // (No sync task runs: nobody here waits for the chunks.)
+                sync_tx: tokio::sync::mpsc::unbounded_channel().0,
+            }
+        };
+        let (writer, peer) = (node(1, &peers_a, &none), node(2, &peers_b, &s3));
+
+        let blocks: Vec<Vec<u8>> = (1..=9u8).map(|n| vec![n; 4096]).collect();
+        let named = blocks.iter().map(|b| ChunkHash::of(b)).collect();
+        let (_, list) = Manifest::from_chunks(4096, 9 * 4096, named, 8, ChunkHash::of);
+        let mut written = blocks;
+        written.push(list.expect("a large file has a list"));
+        let ino = writer.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        for data in &written {
+            let hash = ChunkHash::of(data);
+            writer.cache.insert(&hash, data, ChunkState::Dirty).unwrap();
+            writer.meta.add_pending_upload(&hash, ino).unwrap();
+        }
+        let (meta, cache, peer_store) =
+            (writer.meta.clone(), peer.cache.clone(), peer.store.clone());
+        let uploader = Uploader {
+            cache: writer.cache.clone(),
+            meta: writer.meta.clone(),
+            store: writer.store.clone(),
+            compression: CompressionSetting::RAW,
+            upload: writer.upload.clone(),
+            peers: Some(peers_a.clone()),
+            node_id: 1,
+        };
+        let handoff = writer.clone();
+        let serving = {
+            let peers_a = peers_a.clone();
+            tokio::spawn(async move { peers_a.serve(Arc::new(writer)).await })
+        };
+        tokio::spawn(async move { peers_b.serve(Arc::new(peer)).await });
+        until_connected(&peers_a, 2).await;
+
+        super::drain_with_handoff(uploader.clone(), Some(handoff.clone()), ino, true)
+            .await
+            .expect_err("nobody can write to S3");
+        assert!(meta.upload_pending_for_ino(ino).unwrap());
+
+        s3.set_fail_puts(false);
+        // A file from a third node, whose chunks this one can't name yet: that the
+        // peer uploads its list answers nothing.
+        let taken = meta.create(ROOT_INO, "g", 0o644, 0, 0).unwrap().ino;
+        let (manifest, list) =
+            Manifest::from_chunks(4096, 4096, vec![ChunkHash::of(b"lost")], 0, ChunkHash::of);
+        let list = list.unwrap();
+        handoff
+            .cache
+            .insert(&ChunkHash::of(&list), &list, ChunkState::Dirty)
+            .unwrap();
+        let record = constellation_meta::LogRecord::WriteManifest {
+            ino: taken,
+            base_manifest: None,
+            manifest: manifest.encode(),
+            size: 4096,
+            time_ns: 1,
+            mtime_ns: 1,
+        };
+        meta.apply_adopted_records(&[record], None).unwrap();
+        assert!(handoff.hand_off(taken).await.is_none());
+
+        super::drain_with_handoff(uploader, Some(handoff), ino, true)
+            .await
+            .expect("the peer uploads");
+        // The writer is gone, and the peer's cache is empty: evicted, or its
+        // files lost with the power.
+        serving.abort();
+        cache.prune_to(0).unwrap();
+        for data in &written {
+            let hash = ChunkHash::of(data);
+            assert!(!cache.contains(&hash), "S3 has it: the copy may go");
+            assert_eq!(&peer_store.get_chunk(&hash).await.unwrap(), data);
+        }
+    }
+
+    /// A node took over, and one large file's row came without its chunk list.
+    /// An `fsync` of the file here asks for the list first, and says yes only
+    /// once S3 has the chunks. That S3 has the list is not enough.
+    #[tokio::test]
+    async fn an_fsync_reads_the_list_of_an_adopted_file_first() {
+        use super::Uploader;
+        use crate::upload::pending_upload_tests::{FailingStore, PutFailure};
+        use constellation_fs_core::cache::{ChunkState, DiskCache};
+        use constellation_fs_core::{types::ROOT_INO, Manifest};
+        use constellation_meta::{LogRecord, Meta, MetaStore, Rid};
+        use constellation_store_s3::ChunkStore;
+        use object_store::ObjectStoreExt;
+        use replicix_chunkfmt::{ChunkHash, CompressionSetting};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = FailingStore::new();
+        let raw = CompressionSetting::RAW;
+        let uploader = Uploader {
+            cache: Arc::new(DiskCache::open(dir.path(), 64 << 20).unwrap()),
+            meta: Arc::new(Meta::open_in_memory().unwrap()),
+            store: Arc::new(ChunkStore::new(bucket.clone())),
+            compression: raw,
+            upload: Arc::new(crate::upload::UploadRuntime::for_test(false)),
+            peers: None,
+            node_id: 1,
+        };
+        let (cache, meta, store) = (&uploader.cache, &uploader.meta, &uploader.store);
+        let data = vec![7u8; 4096];
+        let hash = ChunkHash::of(&data);
+        cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+        let (manifest, list) = Manifest::from_chunks(4096, 4096, vec![hash], 0, ChunkHash::of);
+        let list = list.unwrap();
+        store
+            .put_chunk(&ChunkHash::of(&list), &list, raw)
+            .await
+            .unwrap();
+        let ino = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        let record = LogRecord::WriteManifest {
+            ino,
+            base_manifest: None,
+            manifest: manifest.encode(),
+            size: 4096,
+            time_ns: 1,
+            mtime_ns: 1,
+        };
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 1,
+        };
+        meta.apply_adopted_records(&[record], Some(rid)).unwrap();
+
+        bucket.set_get_failure(PutFailure::Unreachable);
+        let class = |error| crate::sync::SyncFailure::from_error(&error).class;
+        for _ in 0..2 {
+            let error = uploader.run_fsync(ino).await.expect_err("no list");
+            assert_eq!(class(error), crate::sync::ErrorClass::Transient);
+            assert!(meta.upload_pending_for_ino(ino).unwrap());
+        }
+        bucket.set_get_failure(PutFailure::None);
+        // A damaged object: no wait helps, so the caller is told at once.
+        let key = constellation_store_s3::layout::chunk_key(&ChunkHash::of(&list));
+        let good = store
+            .inner()
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let mut damaged = good.to_vec();
+        *damaged.last_mut().unwrap() ^= 1;
+        store.inner().put(&key, damaged.into()).await.unwrap();
+        let error = uploader.run_fsync(ino).await.expect_err("damaged");
+        assert_eq!(class(error), crate::sync::ErrorClass::Permanent);
+        assert!(meta.upload_pending_for_ino(ino).unwrap());
+        store.inner().put(&key, good.into()).await.unwrap();
+        bucket.set_fail_puts(true);
+        uploader.run_fsync(ino).await.expect_err("no chunk");
+        assert!(meta.upload_pending_for_ino(ino).unwrap());
+        bucket.set_fail_puts(false);
+        uploader.run_fsync(ino).await.unwrap();
+        assert!(store.chunk_durable(&hash).await.unwrap());
+        assert!(!meta.upload_pending_for_ino(ino).unwrap());
+    }
+
     /// Plan 39b: an `fsync`'s drain that succeeds through a peer handoff
     /// (this node's PUTs fail) delivers the durable report its chunk owes
     /// before it returns — the sequencer the `back` close forwarded the
@@ -12258,7 +12578,7 @@ mod tests {
         use constellation_fs_core::cache::{ChunkState, DiskCache};
         use constellation_fs_core::types::ROOT_INO;
         use constellation_meta::{Meta, MetaStore};
-        use constellation_net::{Payload, Peers};
+        use constellation_net::Payload;
         use constellation_store_s3::ChunkStore;
         use replicix_chunkfmt::CompressionSetting;
         use std::sync::{Arc, Mutex};
@@ -12320,57 +12640,13 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let topic = constellation_net::topic_for(Some(&[39u8; 32]), "fsync-handoff-report");
-        let (key_a, _) = constellation_net::load_or_create(&dir.path().join("a.key")).unwrap();
-        let (key_b, _) = constellation_net::load_or_create(&dir.path().join("b.key")).unwrap();
-        let pa = constellation_net::P2p::spawn(key_a, topic).await.unwrap();
-        let pb = constellation_net::P2p::spawn(key_b, topic).await.unwrap();
-        let registry = vec![
-            (
-                1u64,
-                pa.pubkey_hex(),
-                serde_json::to_value(pa.addr()).unwrap(),
-            ),
-            (
-                2u64,
-                pb.pubkey_hex(),
-                serde_json::to_value(pb.addr()).unwrap(),
-            ),
-        ];
-        let peers_a = Peers::new(pa, 1);
-        let peers_b = Peers::new(pb, 2);
-        peers_a.refresh_registry(registry.clone());
-        peers_b.refresh_registry(registry);
+        let (peers_a, peers_b) = linked(dir.path(), "fsync-handoff-report").await;
         let sequencer = Arc::new(Sequencer::default());
         {
-            let (peers_b, sequencer) = (peers_b.clone(), sequencer.clone());
+            let sequencer = sequencer.clone();
             tokio::spawn(async move { peers_b.serve(sequencer).await });
         }
-        // Connected, so the handoff picks node 2 (an empty report: a no-op).
-        let started = std::time::Instant::now();
-        while !peers_a
-            .snapshot()
-            .iter()
-            .any(|p| p.node_id == 2 && p.connected)
-        {
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "never connected"
-            );
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                peers_a.request_to_node(
-                    2,
-                    &Payload::ChunksDurable {
-                        from: 1,
-                        hashes: Vec::new(),
-                        proven_under: None,
-                    },
-                ),
-            )
-            .await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        until_connected(&peers_a, 2).await;
 
         let meta = Arc::new(Meta::open_in_memory().unwrap());
         let ino = meta.create(ROOT_INO, "relation", 0o644, 0, 0).unwrap().ino;

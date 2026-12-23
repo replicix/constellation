@@ -528,12 +528,14 @@ impl Meta {
     /// Another node reports `hashes` durable in S3 (it uploaded them, or
     /// found them there under the condemned-pointer rule): ack every
     /// remote-marked row of them. Rows this node enrolled for its own
-    /// uploads are left to its own pass. Returns the rows acked.
+    /// uploads are left to its own pass, and so is a chunk list that nobody
+    /// here has read: its row stays, and only the mark goes. Returns the rows
+    /// that wait for the other node no more.
     pub fn ack_remote_chunks(
         &self,
         hashes: &[ChunkHash],
     ) -> Result<Vec<(ChunkHash, Ino)>, MetaError> {
-        let mut acked = Vec::new();
+        let mut settled = Vec::new();
         let mut tx = self.db.write_tx();
         for hash in hashes {
             let marks: Vec<Vec<u8>> = tx
@@ -543,26 +545,18 @@ impl Meta {
             for k in marks {
                 if let Some(mark) = remove_mark_tx(&mut tx, self, &k)? {
                     let row = cr_key(&mark.hash, mark.ino);
-                    if tx.get(&self.pending_upload, &row)?.is_some() {
-                        remove_pending_row_tx(&mut tx, self, &mark.hash, mark.ino);
-                        acked.push((mark.hash, mark.ino));
+                    if tx.get(&self.pending_upload, &row)?.is_none() {
+                        continue;
                     }
+                    if !super::held::list_is_unread_tx(&tx, self, mark.ino, &mark.hash)? {
+                        remove_pending_row_tx(&mut tx, self, &mark.hash, mark.ino);
+                    }
+                    settled.push((mark.hash, mark.ino));
                 }
             }
         }
         tx.commit()?;
-        Ok(acked)
-    }
-
-    /// Drop `(hash, ino)`'s remote mark (its row was acked by an upload).
-    pub(crate) fn forget_remote_mark(&self, hash: &ChunkHash, ino: Ino) -> Result<(), MetaError> {
-        if self.local.get(remote_key(hash, ino))?.is_none() {
-            return Ok(());
-        }
-        let mut tx = self.db.write_tx();
-        forget_remote_mark_tx(&mut tx, self, hash, ino)?;
-        tx.commit()?;
-        Ok(())
+        Ok(settled)
     }
 
     /// Every remote mark (with the pending rows: see
@@ -821,7 +815,9 @@ mod tests {
         meta.cancel_pending_upload(&c, 2).unwrap();
         assert_eq!(count(8), 1);
         assert!(pending_from(8).is_empty());
-        meta.forget_remote_mark(&c, 2).unwrap();
+        let mut tx = meta.db.write_tx();
+        forget_remote_mark_tx(&mut tx, &meta, &c, 2).unwrap();
+        tx.commit().unwrap();
         assert_eq!(count(8), 0);
         meta.enroll_remote_chunks(3, &[a], 9).unwrap();
         meta.clear_pending_uploads().unwrap();

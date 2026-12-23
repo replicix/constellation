@@ -62,9 +62,9 @@ opt-in.
 |---|---|---|---|---|---|
 | Single node | `Local` | none | nothing lost | n/a | n/a |
 | Only distant peers | `Local` | the holder waits for the archive for a write in `/` or in another node's subtrees, and answers at local speed in its own sticky subtrees ([Sticky and designated holders](#sticky-and-designated-holders)); one S3 commit for a write another node forwards | nothing lost | nothing answered from the bucket is lost; the holder's own unshipped sticky writes stay on its disk and reach the log when it returns | lease TTL (60 s default); the holder's sticky subtrees refuse other writers until it returns or `repair abandon` |
-| A peer within the RTT budget | `Backup` (automatic) | one round trip to the backup | nothing lost | nothing lost | detection + one CAS (≈ 1.5 s in the harness; 2.3–4.7 s from `kill -9` to a new holder on EC2, with one unexplained 60 s first failover on a fresh filesystem; see [RESULTS.md](../../../bench/remote/RESULTS.md#failover-time)) |
+| A peer within the RTT budget | `Backup` (automatic) | one round trip to the backup | nothing lost | nothing lost, but under `--write-mode back` the file content not uploaded yet stays on the holder's disk | detection + one CAS (≈ 1.5 s in the harness; 2.3–4.7 s from `kill -9` to a new holder on EC2, with one unexplained 60 s first failover on a fresh filesystem; see [RESULTS.md](../../../bench/remote/RESULTS.md#failover-time)) |
 | `fs create --ack-policy s3`, any topology | `S3` | one S3 round trip per group commit | nothing lost | nothing lost | detection + one CAS (needs P2P) |
-| S3 unreachable, a continuation epoch of two or more members | the epoch's hold (a group of the owner and one member) | one LAN round trip more than before plan 46 M1.4 (an answer waits for one member's `StreamAheadAck`); measured 0.25 to 0.44 ms at the median for a serial writer's own ops on four file systems, two nodes (see below) | nothing lost: an answer is given only once a member's store holds the row (another node's write into a sticky or designated subtree is answered on the same group) | nothing lost: the member keeps the rows it acknowledged and the next claimant carries them | as in the epoch: the hold is never deposed except by `leave` (retire); see [Flexible continuation epochs](#flexible-continuation-epochs) |
+| S3 unreachable, a continuation epoch of two or more members | the epoch's hold (a group of the owner and one member) | one LAN round trip more than before plan 46 M1.4 (an answer waits for one member's `StreamAheadAck`); measured 0.25 to 0.44 ms at the median for a serial writer's own ops on four file systems, two nodes (see below) | nothing lost: an answer is given only once a member's store holds the row (another node's write into a sticky or designated subtree is answered on the same group) | no row lost: the member keeps the rows it acknowledged and the next claimant carries them; file content written since the last `fsync` is on the writer's disk alone until it is uploaded, in an epoch and under `--write-mode back` | as in the epoch: the hold is never deposed except by `leave` (retire); see [Flexible continuation epochs](#flexible-continuation-epochs) |
 | S3 unreachable, an epoch of one member | the epoch's hold, final | none for its own node's clients; another node's write waits for the hold's end (`AwaitingArchive`) | nothing lost | nothing lost | as above |
 
 There is no `backup` setting: `Backup` is chosen automatically when a
@@ -122,10 +122,10 @@ survives before its segment is in the bucket:
 | Policy | Survives | Can be lost |
 |---|---|---|
 | `Local` | everything short of losing the bucket for a forwarded op (the holder answers it once its segment is in the bucket, plan 43 C2); a holder process crash for its own clients' writes | the holder's *own* clients' unshipped writes, if the holder machine loses power or its kernel crashes (they are lost together with the clients that wrote them) |
-| `Backup` | any failure of the holder (process, kernel, power), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
+| `Backup` | the rows: any failure of the holder (process, kernel, power), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | file content closed under `--write-mode back` and not uploaded yet, with the disk of the node that wrote it; and writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
 | `S3` | everything short of losing the bucket | nothing |
 | `Final` (a sticky holder, a designee, the root's own stream; `ack=local`) | everything for another node's writes (answered from the bucket or an epoch group); a holder process crash for its own clients' writes | the holder's own clients' unshipped writes, if its machine loses power or its kernel crashes (they were answered from the OS buffers) |
-| `Hold` (a continuation epoch of two or more members) | the owner's failure (a member holds the row) | the owner and the members losing power together (handled by backuploss: the write is reported lost, never wrong) |
+| `Hold` (a continuation epoch of two or more members) | the owner's failure (a member holds the row; not the content of a file it wrote since that file's last `fsync`, see [Known limits](#known-limits)) | the owner and the members losing power together (handled by backuploss: the write is reported lost, never wrong) |
 | `Final` (a continuation epoch of one member) | as `Final` above for its own clients' writes | another node's writes are not answered until the hold ends |
 
 **Commands.** `snapshot create`, `delete`, `hold` and `release`, `clone`,
@@ -1438,6 +1438,9 @@ then abandon the epoch.
 
 Operational rules:
 
+- Use `fsync` for file content that must survive the loss of the node that
+  wrote it: a close in an epoch leaves the content on that node alone, and the
+  `fsync` waits until it is in the bucket, uploaded here or by a peer.
 - `fs set epoch-slack` refuses `f ≥ N` and warns when `f > N − 2`: a
   single crashed holder then blocks TTL failover until it returns or is
   retired with `constellation leave --node-id`, which also fences its
@@ -1758,6 +1761,10 @@ promises cannot gate it. Epochs are kept away from such leases instead:
   [What "on disk" means](#what-on-disk-means)).
 - One backup survives one failure. Two failures inside one backup's
   window fall back to Layer A replay.
+- The group that acknowledges a write holds its row, not the file's content.
+  Content closed under `--write-mode back`, or inside a continuation epoch in
+  either mode, is on the writer's disk alone until it is uploaded, and lost
+  with that disk. An `fsync` waits for the upload.
 - With P2P off: no backups, no fast takeover, no pre-S3 streaming.
 - `syncfs(2)`, `sync -f` and `sync(2)` make nothing durable on a
   constellation mount; only `close()` and `fsync()` do (as described

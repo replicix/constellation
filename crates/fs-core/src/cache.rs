@@ -99,6 +99,10 @@ struct Entry {
     /// writes during a continuation epoch and the reader cannot tell. The
     /// startup scan has no memory of what was proven before the restart.
     s3_proof: Option<HonourMs>,
+    /// These bytes were read from S3 ([`DiskCache::saw_in_s3`]). Less than a
+    /// proof, and enough to say that this is not the only copy
+    /// ([`DiskCache::keep_unseen`]).
+    seen_in_s3: bool,
     /// The entry was `Pinned` when it became `Dirty`: the upload's
     /// demotion makes it `Pinned` again ([`DiskCache::demote_uploaded`]).
     repin: bool,
@@ -664,6 +668,8 @@ struct State {
     /// The chunks named for a file rather than by a guard
     /// ([`DiskCache::keep_named`]).
     kept: HashMap<u64, Vec<ChunkHash>>,
+    /// Living [`KeepUnseen`] guards.
+    keep_unseen: u32,
     used: u64,
     clock: u64,
     digest: DigestLog,
@@ -831,6 +837,7 @@ impl State {
             enrolling: HashMap::new(),
             named: HashMap::new(),
             kept: HashMap::new(),
+            keep_unseen: 0,
             used: 0,
             clock: 0,
             digest: DigestLog::default(),
@@ -1081,6 +1088,16 @@ impl Drop for ChunkHold {
                 st.unname(&self.hash);
             }
         }
+    }
+}
+
+/// See [`DiskCache::keep_unseen`].
+pub struct KeepUnseen(Arc<DiskCache>);
+
+impl Drop for KeepUnseen {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.keep_unseen -= 1;
     }
 }
 
@@ -1340,6 +1357,7 @@ impl DiskCache {
                             // restart that says nothing about the device.
                             sync: Durability::Unsynced,
                             s3_proof: None,
+                            seen_in_s3: false,
                             repin: false,
                             merges: 0,
                             id: self.next_entry_id.fetch_add(1, Ordering::Relaxed),
@@ -1503,6 +1521,23 @@ impl DiskCache {
         OpenPin {
             cache: Arc::clone(self),
             hash: *hash,
+        }
+    }
+
+    /// While the guard lives, no copy is evicted that may be the only one:
+    /// one this process has neither read from S3 nor proven there. For a row
+    /// that needs chunks which cannot be named yet; [`Self::hold`] keeps
+    /// those that can.
+    pub fn keep_unseen(self: &Arc<Self>) -> KeepUnseen {
+        self.state.lock().unwrap().keep_unseen += 1;
+        KeepUnseen(Arc::clone(self))
+    }
+
+    /// The bytes of `hash` came from S3. The caller says so: a commit cannot
+    /// tell a peer's bytes from these.
+    pub fn saw_in_s3(&self, hash: &ChunkHash) {
+        if let Some(entry) = self.state.lock().unwrap().entries.get_mut(hash) {
+            entry.seen_in_s3 = true;
         }
     }
 
@@ -2272,6 +2307,7 @@ impl DiskCache {
                         Durability::Synced
                     },
                     s3_proof: named_proof,
+                    seen_in_s3: false,
                     repin: false,
                     merges: 0,
                     id: created,
@@ -2942,7 +2978,9 @@ impl DiskCache {
     /// (plan 38 §3(c)) is enforced in one place and the cache's `used`
     /// accounting keeps covering every byte that is still on disk. Neither
     /// is one that is being enrolled ([`DiskCache::begin_enrol`]), nor a
-    /// named one without a good proof ([`DiskCache::name_chunk`]).
+    /// named one without a good proof ([`DiskCache::name_chunk`]), nor one
+    /// that may be the only copy while someone keeps those
+    /// ([`DiskCache::keep_unseen`]).
     fn clean_by_recency(&self, st: &State) -> Vec<(ChunkHash, u64, u64)> {
         let memory = self.memory.as_deref();
         let mut clean: Vec<(ChunkHash, u64, u64, bool)> = st
@@ -2953,6 +2991,7 @@ impl DiskCache {
                     && !st.open_pins.contains_key(*h)
                     && !st.enrolling.contains_key(*h)
                     && (!st.named.contains_key(*h) || self.proof_is_good(e.s3_proof))
+                    && (st.keep_unseen == 0 || e.seen_in_s3 || e.s3_proof.is_some())
             })
             .map(|(h, e)| (*h, e.size, e.atime, memory.is_some_and(|m| m.contains(h))))
             .collect();

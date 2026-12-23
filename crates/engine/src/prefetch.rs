@@ -500,6 +500,7 @@ impl Scheduler {
                                 "prefetch cache commit failed"
                             );
                         }
+                        scheduler.cache.saw_in_s3(&hash);
                         Ok::<_, anyhow::Error>(Some((bytes, service_time)))
                     }
                     .await;

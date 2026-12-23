@@ -12339,6 +12339,81 @@ like the old ones.
 See: `crates/engine/src/view/commit_doubt.rs`, its tests
 `commit_doubt_tests`, and `View::finish_flush`.
 
+## ADR-113: The copy a row may still need stays, also when nobody here can name the chunk
+
+**Status**: decided on 2026-12-23 (chunk adoptevict). Extends ADR-94.
+
+**Context**: A row holds the chunks it adds in this node's cache until it is in
+the log (ADR-94), also a row another node forwarded or one adopted from its
+backup. If the writer is gone for good, this copy may be the last one, and this
+node uploads it. But a file of more than eight chunks (32 MiB by default) names
+them through a list, and a row can arrive before its list. Then only the list
+was held, and reading it later changed nothing: the cache could evict the
+chunks before their upload. The rows were held back and `status` named the lost
+chunk, but the data was gone.
+
+**Decision**:
+
+- A forwarded row holds the chunks its sender reported as not in S3 yet. They
+  are pending rows here, so no list is needed.
+- An adopted row comes without such a report. Until its list has been read, no
+  copy is evicted that this process has neither read from S3 nor proven there.
+  Bytes from a peer and files found at a restart are such copies.
+- Once the list is read, at the start of the next upload pass, every chunk that
+  the row adds becomes a pending row, in the transaction that ends the wait. What
+  the version before the row names is left out: its chunks are in S3, or have
+  rows of their own. That is the version this replica held just before the row,
+  whatever the record says, and if its list cannot be read, no chunk is left out.
+  So a restart, or other lists that take long to read, cannot lose them. The row holds its
+  chunks by name then, as that of a small file does, until it is in the log, and
+  everything else may go. A list that is recorded as lost ends the wait too:
+  without it nobody can say what the file's chunks are.
+- Until then the list's own pending row stays, also when S3 has the list. It
+  stands for the chunks nobody here can name, so whoever asks the pending rows
+  whether a file, or this node, has everything in S3 gets a no: an `fsync`, the
+  final flush, `status.pending`. An `fsync` of the file reads the list first, and
+  waits as long as S3 does not answer. A list that its writer still has to
+  upload and will report is awaited, as that file's chunks are.
+- A list whose object in S3 is damaged is not lost: nothing is given up by
+  itself. But no wait helps either, so an `fsync` of the file fails with `EIO` at
+  once, and an unmount and a leave stop at once. They and
+  `status.held.unread_lists` name the file and the object, and say to keep all
+  nodes' state directories. A leave names chunks that are lost before it: for
+  those there is a repair.
+- On a metered network that holds uploads back, the background pass does not
+  read lists either, so the wait lasts until uploads go on or somebody calls
+  `fsync` on the file.
+- `status.held.inodes[].written_by` and the error in the log name the nodes that
+  wrote a lost chunk: one that is only away may still have it.
+
+**What it costs**: S3 is asked once for each chunk that an adopted row adds, as
+before, and up to two lists are read. The requests run in parallel, next to the
+uploads and within the same maximum. A restart with a large clean cache asks nothing
+about it. While a list is unknown, a cache
+full of unseen copies refuses a write as any full cache does: after waiting for
+rows to ship, as long as they do.
+
+**What it rests on**: a chunk that was seen in S3 is still there. GC deletes no
+chunk today (ADR-95). A design that deletes them again must have an adopted
+row's chunks proven anew before their copies go.
+
+**Not covered**: an acknowledgement of a row says nothing about its chunks. A
+backup or an epoch member stores the row and answers; it does not look whether
+it has the chunks, and does not fetch them. So a chunk that never came here, or
+was evicted before its row arrived, is lost with the writer's disk. That concerns
+closes under `--write-mode back` and every close inside a continuation epoch; an
+`fsync` waits for S3 in both.
+
+Nor is there a repair for a damaged list yet. A node that has a good copy and
+uploads it finds an object of that name and takes it for good, and `repair
+drop-held` refuses, because nothing is recorded as lost. Until then an `fsync` of
+the file fails, the node cannot leave, and each unmount of it ends with an error.
+The command that asks every node is to put a good copy back, and only if there is
+none to give the change up.
+
+See: `crates/meta/src/store/ship_gate.rs` (`hold_row`, `hold_listed`),
+`crates/fs-core/src/cache.rs` (`keep_unseen`), the tests `adopted_copy_tests`.
+
 ## ADR-116: A lock is given only over a current copy of the file
 
 **Status**: decided on 2026-12-23 (chunk grantinval).

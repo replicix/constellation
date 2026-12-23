@@ -3128,6 +3128,17 @@ impl Meta {
             // (Another node's rows, journaled as they are: they have their rid.)
             journal::OwnRid::begin(None);
         }
+        let mut before = BTreeMap::new();
+        if adopted {
+            for write in records.iter().flat_map(LogRecord::manifests) {
+                let rec = ns::get_inode_record(&*tx, &self.ns, write.ino)?;
+                let manifest = rec
+                    .and_then(|rec| rec.manifest)
+                    .map(|payload| ns::resolve_payload(&*tx, &self.blobs, &payload))
+                    .transpose()?;
+                before.insert(write.ino, manifest);
+            }
+        }
         let staged = UsageTracker::staging();
         let (skipped, applied) = {
             let cx = ApplyCx {
@@ -3331,6 +3342,7 @@ impl Meta {
                     tx,
                     self,
                     write.ino,
+                    before.get(&write.ino).and_then(Option::as_deref),
                     write.manifest,
                 )?;
             }

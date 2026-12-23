@@ -1335,6 +1335,9 @@ impl Coop {
                 let bytes = data.len() as u64;
                 let write_started = Instant::now();
                 let _ = self.cache.insert(requested, &data, ChunkState::Clean);
+                if src == SourceId::S3 {
+                    self.cache.saw_in_s3(requested);
+                }
                 self.selector
                     .lock()
                     .unwrap()
@@ -1384,6 +1387,7 @@ impl Coop {
                     .cache
                     .commit_spill_read(requested, spill, ChunkState::Clean, read_back)
                     .ok()?;
+                self.cache.saw_in_s3(requested);
                 // No S3 proof, although this is an S3 GET: it did not read
                 // the condemned pointer (`crate::s3_proof`).
                 // Nothing to admit to the memory tier here: a prefetch's
@@ -3624,6 +3628,13 @@ mod tests {
         cache_b.sync_pass();
         assert_eq!(cache_b.is_synced(&peer_h), Some(true));
         assert_eq!(cache_b.is_synced(&s3_h), Some(true));
+        // Yet the peer's may be the only copy, and the other is not.
+        let guard = cache_b.keep_unseen();
+        cache_b.prune_to(0).unwrap();
+        assert!(cache_b.contains(&peer_h) && !cache_b.contains(&s3_h));
+        drop(guard);
+        cache_b.prune_to(0).unwrap();
+        assert!(!cache_b.contains(&peer_h));
     }
 
     #[test]

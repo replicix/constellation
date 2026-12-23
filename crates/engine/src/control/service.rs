@@ -604,6 +604,7 @@ impl EngineControl {
                 status.waiting =
                     held::waiting(&self.meta, stats.deps_cap_open, stats.deps_cap_oldest_ms);
                 status.drop_sessions_deferred = self.engine.drop_sessions_deferred();
+                status.unread_lists = held::unread_lists(&self.meta, &self.upload);
                 status
             },
             session: {

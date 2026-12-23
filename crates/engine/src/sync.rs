@@ -60,6 +60,10 @@ impl SyncFailure {
             match shortfall {
                 crate::upload::DrainShortfall::Lost { .. } => ErrorClass::Permanent,
                 crate::upload::DrainShortfall::AwaitingRemote { .. } => ErrorClass::Transient,
+                crate::upload::DrainShortfall::ListUnread(list) if list.damaged => {
+                    ErrorClass::Permanent
+                }
+                crate::upload::DrainShortfall::ListUnread(_) => ErrorClass::Transient,
             }
         } else if local {
             ErrorClass::Permanent

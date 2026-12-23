@@ -2739,6 +2739,12 @@ pub struct HeldStatus {
     /// of `inodes`: a chunk that neither S3 nor the cache has.
     #[serde(default)]
     pub unconfirmed: Vec<UnconfirmedFileStatus>,
+    /// Large files this node took over from another one and whose chunk lists
+    /// the last upload pass could not read. Until then it cannot say which of their chunks S3
+    /// lacks: their rows wait, an `fsync` of the file waits too, and the cache
+    /// evicts nothing that may be the last copy. The upload pass tries again.
+    #[serde(default)]
+    pub unread_lists: Vec<UnreadListStatus>,
     /// Operations that wait here until an earlier change is in the log
     /// (ADR-101). `None`: none does.
     #[serde(default)]
@@ -2774,6 +2780,18 @@ pub struct UnconfirmedFileStatus {
     pub chunks: u64,
     /// Seconds since the first of them.
     pub age_s: u64,
+}
+
+/// A file whose chunk list this node has not read yet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct UnreadListStatus {
+    pub ino: u64,
+    pub path: Option<String>,
+    /// The list's object in S3 is damaged: waiting does not help, an `fsync` of
+    /// the file fails, and `error` says what to keep.
+    pub damaged: bool,
+    /// The list's object in the bucket, and why the last try to read it failed.
+    pub error: String,
 }
 
 /// One operation kept aside because it may have run before.
@@ -2823,6 +2841,10 @@ pub struct HeldInodeStatus {
     pub missing_chunks: Vec<String>,
     /// Held transactions whose manifest names them.
     pub seeds: u64,
+    /// The nodes that wrote them. One that is away may still have the chunks:
+    /// started again with its state directory, it uploads them.
+    #[serde(default)]
+    pub written_by: Vec<u64>,
 }
 
 /// A seal this node made as a backup: the holder and epoch it sealed, the

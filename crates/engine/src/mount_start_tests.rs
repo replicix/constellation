@@ -432,3 +432,101 @@ fn a_start_settles_a_leave_whose_outcome_was_unknown() {
     assert_eq!(meta.kv_get("left").unwrap().as_deref(), Some("1"));
     assert_eq!(meta.kv_get("leave_unsettled").unwrap(), None);
 }
+
+/// A file that another node created came here in rows nobody sequences any more,
+/// and its chunk list is damaged in S3. A leave and an unmount stop and name it,
+/// also after a restart. Lost chunks are named before it: no wait helps them.
+#[test]
+fn a_leave_and_an_unmount_name_a_damaged_chunk_list() {
+    use constellation_fs_core::{types::ROOT_INO, Manifest};
+    use constellation_meta::{LogRecord, Rid, INO_PREFIX_SHIFT};
+    use replicix_chunkfmt::{ChunkHash, CompressionSetting};
+    let f = Fixture::new();
+    let (size, chunk) = (1024 * 1024, ChunkHash::of(b"on a node that is gone"));
+    let (manifest, list) = Manifest::from_chunks(size as u32, size, vec![chunk], 0, ChunkHash::of);
+    let list = list.unwrap();
+    let blob = ChunkHash::of(&list);
+    let store = ChunkStore::new(f.store());
+    f.rt.block_on(store.put_chunk(&blob, &list, CompressionSetting::RAW))
+        .unwrap();
+    let key = constellation_store_s3::layout::chunk_key(&blob).to_string();
+    let object = f.bucket().join(&key);
+    let mut bytes = std::fs::read(&object).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&object, bytes).unwrap();
+
+    let ino = (77 << INO_PREFIX_SHIFT) | 5;
+    let rows = [
+        LogRecord::Create {
+            parent: ROOT_INO,
+            name: "f".into(),
+            ino,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        },
+        LogRecord::WriteManifest {
+            ino,
+            base_manifest: None,
+            manifest: manifest.encode(),
+            size,
+            time_ns: 1,
+            mtime_ns: 1,
+        },
+    ];
+    let rid = Rid {
+        node: 77,
+        incarnation: 1,
+        seq: 1,
+    };
+    let bound = Duration::from_secs(60);
+    let leave = |engine: &Engine| {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let leave = crate::sync::SyncRequest::Leave {
+            force: false,
+            reply,
+        };
+        assert!(engine.sync_tx().send(leave).is_ok());
+        let answer =
+            f.rt.block_on(async { tokio::time::timeout(bound, answer).await });
+        let refused = answer.expect("the leave hangs").expect("no driver");
+        let record = constellation_store_s3::get_node(f.store(), engine.node_id());
+        assert!(!f.rt.block_on(record).unwrap().unwrap().retired);
+        refused.unwrap_err()
+    };
+    let advice = format!("inode {ino} ({key}) is damaged in S3");
+
+    let rt = runtime();
+    let engine = f.start(&rt, "state").unwrap();
+    assert_ne!(engine.node_id(), 77);
+    engine
+        .meta()
+        .apply_adopted_records(&rows, Some(rid))
+        .unwrap();
+    let refused = leave(&engine);
+    assert!(
+        refused.contains("stays a member") && refused.contains(&advice),
+        "{refused}"
+    );
+    let began = std::time::Instant::now();
+    let refused = engine.shutdown().unwrap_err().to_string();
+    assert!(
+        refused.contains("Keep the state directory") && refused.contains(&advice),
+        "{refused}"
+    );
+    assert!(began.elapsed() < bound, "{:?}", began.elapsed());
+    drop(engine);
+    rt.shutdown_timeout(Duration::from_secs(10));
+    drop(f.closed("state"));
+
+    let rt = runtime();
+    let engine = f.start(&rt, "state").unwrap();
+    assert_eq!(engine.meta().pending_uploads().unwrap(), [(blob, ino)]);
+    let refused = leave(&engine);
+    assert!(refused.contains(&advice), "{refused}");
+    let lost = ChunkHash::of(b"nowhere");
+    engine.meta().add_pending_upload(&lost, ino).unwrap();
+    let refused = leave(&engine);
+    assert!(refused.contains("1 chunks not uploaded"), "{refused}");
+}

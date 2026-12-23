@@ -123,7 +123,7 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `transactions`, `records` | what the last ship round held back |
 | `oldest_seq` | the oldest held journal sequence |
 | `opaque` | a held transaction was journaled without before-images (a write from before this node held the lease), so its keys are unknown and everything after it is held too |
-| `inodes[]` | each inode with unrecoverable chunks: `ino`, `path`, `missing_chunks` (hex), `seeds` |
+| `inodes[]` | each inode with unrecoverable chunks: `ino`, `path`, `missing_chunks` (hex), `seeds`, `written_by` (the nodes that wrote them: one that is away may still have the chunks, so start it again with its state directory and it uploads them) |
 | `drop_sessions_deferred` | open write sessions (or flushes in flight) naming a lost chunk that `repair drop-held` could not discard since start (the file was busy, or a flush had the session detached); their chunks stay held, nothing is lost: run the drop again |
 | `publish_waits_drop` | the metadata publish waits for a `repair drop-held` whose record has not shipped yet: no new commit is made until it does |
 | `log_facts_unknown` | this node started from a commit of an older version, so it does not know every request the log answered before; its commits say so |

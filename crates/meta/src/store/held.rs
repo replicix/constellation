@@ -180,6 +180,12 @@ pub const DROPPED_CODE: constellation_types::Code = constellation_types::Code::I
 /// manifests are deferral seeds (`read_pending`).
 const ADOPTED_SPILL_PREFIX: &[u8] = b"adopted-spill/";
 
+/// How the value of a mark starts that came with an adopted row: nobody has said
+/// which of the list's chunks S3 has. The list blob of the version before the
+/// row follows, if that has one: its chunks are in S3, or have rows of their
+/// own. (Empty: a row that waits for its list only to be judged.)
+const NOT_KNOWN_IN_S3: &[u8] = b"?";
+
 fn adopted_spill_key(ino: Ino, blob: &ChunkHash) -> Vec<u8> {
     let mut k = ADOPTED_SPILL_PREFIX.to_vec();
     k.extend_from_slice(&ino.to_be_bytes());
@@ -187,14 +193,23 @@ fn adopted_spill_key(ino: Ino, blob: &ChunkHash) -> Vec<u8> {
     k
 }
 
+/// The list blob of the spilled manifest `bytes`.
+fn list_of(bytes: &[u8]) -> Option<ChunkHash> {
+    match Manifest::decode(bytes).ok()?.chunks {
+        ChunkInfo::Spilled(blob) => Some(blob),
+        ChunkInfo::Inline(_) => None,
+    }
+}
+
 /// Enroll every chunk `manifest` names for `ino` as a pending upload
 /// (see `Meta::apply_adopted_records`). An undecodable manifest enrolls
 /// nothing it could name; the planner already treats it as naming
-/// anything (`names_any`).
+/// anything (`names_any`). `before`: the file's manifest here just before the row.
 pub(crate) fn enroll_adopted_manifest_tx(
     tx: &mut fjall::SingleWriterWriteTx,
     meta: &Meta,
     ino: Ino,
+    before: Option<&[u8]>,
     manifest: &[u8],
 ) -> Result<(), MetaError> {
     let Ok(m) = Manifest::decode(manifest) else {
@@ -208,10 +223,45 @@ pub(crate) fn enroll_adopted_manifest_tx(
         }
         ChunkInfo::Spilled(blob) => {
             crate::store::misc::add_pending_claim_tx(tx, meta, &blob, ino)?;
-            tx.insert(&meta.local, adopted_spill_key(ino, &blob), Vec::new());
+            // (Another adopted row that names the list came first: what that one
+            // adds is not covered by a later version.)
+            let key = adopted_spill_key(ino, &blob);
+            let mark = tx.get(&meta.local, &key)?;
+            if mark.is_none_or(|mark| mark.is_empty()) {
+                let mut mark = NOT_KNOWN_IN_S3.to_vec();
+                if let Some(before) = before.and_then(list_of).filter(|list| *list != blob) {
+                    mark.extend_from_slice(&before.0);
+                }
+                tx.insert(&meta.local, key, mark);
+            }
         }
     }
     Ok(())
+}
+
+/// Whether an adopted manifest of `ino` waits for its chunk list `blob`, which
+/// may still turn up: it is not recorded as lost. (A list that a forwarder
+/// uploads does not count: that node also said which chunks are pending.)
+pub(crate) fn list_is_awaited_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    ino: Ino,
+    blob: &ChunkHash,
+) -> Result<bool, MetaError> {
+    let has = |key: Vec<u8>| Ok::<_, MetaError>(r.get(&meta.local, key)?.is_some());
+    Ok(has(adopted_spill_key(ino, blob))?
+        && !has(poison_key(blob, ino))?
+        && !has(super::remote::remote_key(blob, ino))?)
+}
+
+/// Whether the chunk list `blob` of `ino` has not been read yet.
+pub(crate) fn list_is_unread_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    ino: Ino,
+    blob: &ChunkHash,
+) -> Result<bool, MetaError> {
+    Ok(r.get(&meta.local, adopted_spill_key(ino, blob))?.is_some())
 }
 
 /// Defer `ino`'s manifests until the chunk list `blob` has been read.
@@ -231,8 +281,26 @@ pub(crate) fn mark_adopted_spill_tx(
 }
 
 fn read_adopted_spills(r: &impl Readable, meta: &Meta) -> Result<Vec<(Ino, ChunkHash)>, MetaError> {
+    read_spills_under(r, meta, ADOPTED_SPILL_PREFIX.to_vec())
+}
+
+fn read_spills_of(
+    r: &impl Readable,
+    meta: &Meta,
+    ino: Ino,
+) -> Result<Vec<(Ino, ChunkHash)>, MetaError> {
+    let mut prefix = ADOPTED_SPILL_PREFIX.to_vec();
+    prefix.extend_from_slice(&ino.to_be_bytes());
+    read_spills_under(r, meta, prefix)
+}
+
+fn read_spills_under(
+    r: &impl Readable,
+    meta: &Meta,
+    prefix: Vec<u8>,
+) -> Result<Vec<(Ino, ChunkHash)>, MetaError> {
     let mut out = Vec::new();
-    for guard in r.prefix(&meta.local, ADOPTED_SPILL_PREFIX) {
+    for guard in r.prefix(&meta.local, prefix) {
         let (k, _) = guard.into_inner()?;
         let rest = &k[ADOPTED_SPILL_PREFIX.len()..];
         if rest.len() != 40 {
@@ -256,23 +324,52 @@ impl Meta {
         read_adopted_spills(&r, self)
     }
 
-    /// Enroll the chunk list of an adopted spilled manifest (`chunks`,
-    /// decoded from its blob) and clear its mark, in one transaction.
+    /// [`Self::adopted_spills`] of one file: until there is none, its pending
+    /// rows do not name all that S3 may lack.
+    pub fn adopted_spills_of(&self, ino: Ino) -> Result<Vec<(Ino, ChunkHash)>, MetaError> {
+        read_spills_of(&self.db.read_tx(), self, ino)
+    }
+
+    /// The chunk list of the version before the adopted row that `blob` came
+    /// with: what it names needs no check on that row's account.
+    pub fn list_before_adopted(
+        &self,
+        ino: Ino,
+        blob: &ChunkHash,
+    ) -> Result<Option<ChunkHash>, MetaError> {
+        let r = self.db.read_tx();
+        let mark = r.get(&self.local, adopted_spill_key(ino, blob))?;
+        let before = mark.and_then(|mark| <[u8; 32]>::try_from(mark.get(1..)?).ok());
+        Ok(before.map(ChunkHash))
+    }
+
+    /// Enroll `chunks` of the list of an adopted spilled manifest
+    /// and clear its mark, in one transaction.
+    /// `judged`: the ship gate enrols what a row needs, so nothing is enrolled
+    /// here, except for an adopted row: its chunks may be on this node only, and
+    /// after a restart nothing but their pending rows says so.
     pub fn expand_adopted_spill(
         &self,
         ino: Ino,
         blob: &ChunkHash,
         chunks: &[ChunkHash],
+        judged: bool,
     ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        if tx.get(&self.local, adopted_spill_key(ino, blob))?.is_none() {
+        let Some(mark) = tx.get(&self.local, adopted_spill_key(ino, blob))? else {
             return Ok(());
-        }
+        };
+        let enrol = !judged || mark.starts_with(NOT_KNOWN_IN_S3);
+        let chunks = if enrol { chunks } else { &[] };
         for hash in chunks {
             crate::store::misc::add_pending_claim_tx(&mut tx, self, hash, ino)?;
         }
         tx.remove(&self.local, adopted_spill_key(ino, blob));
         tx.commit()?;
+        if let Some(gate) = self.ship_gate().filter(|_| !chunks.is_empty()) {
+            // Ask S3 for them before any bytes are sent.
+            gate.held_back(&chunks.iter().map(|hash| (ino, *hash)).collect::<Vec<_>>());
+        }
         Ok(())
     }
 }
@@ -410,6 +507,9 @@ pub struct HeldSummary {
 pub struct HeldInode {
     pub missing: Vec<ChunkHash>,
     pub seeds: u64,
+    /// The nodes whose operations the seeds are: they wrote the chunks, and
+    /// may still have them.
+    pub writers: BTreeSet<u64>,
 }
 
 /// What `repair drop-held` did.
@@ -966,6 +1066,8 @@ struct Plan {
     held_rids: Vec<crate::rid::Rid>,
     /// `HeldSummary::uploaders`.
     uploaders: BTreeMap<crate::rid::Rid, BTreeSet<u64>>,
+    /// `HeldInode::writers`.
+    writers: BTreeMap<Ino, BTreeSet<u64>>,
     /// With `released_by` ([`plan`]): of `held_rids`, those a decided drop's
     /// apply releases (`HeldSummary::drop_released`).
     drop_released: Vec<crate::rid::Rid>,
@@ -1455,6 +1557,7 @@ fn plan(
         held: Vec::new(),
         held_rids: Vec::new(),
         uploaders: BTreeMap::new(),
+        writers: BTreeMap::new(),
         drop_released: Vec::new(),
         deferred: Vec::new(),
         behind_inbox: BTreeMap::new(),
@@ -1516,6 +1619,10 @@ fn plan(
                 out.held_rids.extend(rid);
                 if released {
                     out.drop_released.extend(rid);
+                }
+                for ino in &seeds {
+                    let writers = out.writers.entry(*ino).or_default();
+                    writers.extend(rid.map(|rid| rid.node));
                 }
                 out.held.push((tx, seeds, keys))
             }
@@ -1771,6 +1878,7 @@ fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
                 HeldInode {
                     missing: missing.iter().copied().collect(),
                     seeds: 0,
+                    writers: plan.writers.get(ino).cloned().unwrap_or_default(),
                 },
             )
         })
@@ -1881,9 +1989,12 @@ impl Meta {
         if !fresh.is_empty() {
             tracing::error!(
                 newly_unrecoverable = fresh.len(),
-                "pending upload chunk(s) missing from the local cache: the records that need \
-                 them are held back (see `status`'s `held`; `constellation repair drop-held \
-                 <ino>` discards them into a conflict copy); everything else keeps shipping"
+                written_by_nodes = ?self.writers_of_lost_chunks(),
+                "pending upload chunk(s) are neither in the local cache nor in S3: the records \
+                 that need them are held back (see `status`'s `held`); everything else keeps \
+                 shipping. A node that wrote them and is away may still have them: start it again \
+                 with its state directory, and it uploads them. Only if that is impossible, \
+                 `constellation repair drop-held <ino>` discards them into a conflict copy"
             );
         }
         Ok(())
@@ -1897,6 +2008,14 @@ impl Meta {
         complete: bool,
     ) -> Result<(), MetaError> {
         self.note_lost_chunks(missing, complete, &|_| false)
+    }
+
+    /// The nodes that wrote the lost chunks, for the log.
+    fn writers_of_lost_chunks(&self) -> Result<BTreeSet<u64>, MetaError> {
+        let r = self.db.read_tx();
+        let poisoned = read_poisoned(&r, self)?;
+        let plan = plan(&r, self, &poisoned, &read_pending(&r, self)?, None, None)?;
+        Ok(plan.writers.into_values().flatten().collect())
     }
 
     /// The first journal seq of every unshipped transaction the ship plan
@@ -3083,12 +3202,17 @@ impl Meta {
             .filter(|row| row.in_s && row.rid.is_none())
             .filter_map(|row| row.completed)
             .collect();
+        // The chunk lists that the rows and replays rolled back below name.
+        let mut lists_dropped: BTreeSet<ChunkHash> = BTreeSet::new();
         // Each seed: its queued replay becomes a refused one carrying the
         // manifest with the lost chunks as holes, so the drain makes the
         // conflict copy and never re-executes the seed. (A clone is one
         // transaction: all of it is rolled back, and the copy is of this
         // file only. Its snapshot still has the rest.)
         for (t, _, origin) in &walked.seeds {
+            let named = t.rows.iter().flat_map(|(_, rec)| rec.manifests());
+            let named = named.filter(|named| named.ino == ino);
+            lists_dropped.extend(named.filter_map(|named| list_of(named.manifest)));
             let Some((manifest, size)) = t.rows.iter().rev().find_map(|(_, rec)| {
                 rec.manifests()
                     .find(|named| named.ino == ino)
@@ -3148,6 +3272,8 @@ impl Meta {
         let mut queued_kept = 0;
         // The lost chunks a queued replay this drop leaves alone still names.
         let mut queued_names: BTreeSet<ChunkHash> = BTreeSet::new();
+        // The chunk lists that a replay or a row the drop leaves alone names.
+        let mut lists_needed: BTreeSet<ChunkHash> = BTreeSet::new();
         for queued in spec::read_pending_replays(&tx, self)? {
             if queued.refused.is_some() {
                 continue;
@@ -3180,6 +3306,7 @@ impl Meta {
                     .any(|(key, rid)| *key == queued.queue_seq && *rid == queued.rid)
             {
                 add_named_missing(manifest, &missing, &mut queued_names);
+                lists_needed.extend(list_of(manifest));
                 queued_kept += 1;
                 tracing::warn!(
                     ino,
@@ -3191,6 +3318,7 @@ impl Meta {
                 );
                 continue;
             }
+            lists_dropped.extend(list_of(manifest));
             let op = MutateOp::SetManifest {
                 ino,
                 base_manifest: None,
@@ -3288,6 +3416,7 @@ impl Meta {
             let (k, v) = row.into_inner()?;
             let (_, rec) = journal::decode_row(&k, &v)?;
             for named in rec.manifests().filter(|named| named.ino == ino) {
+                lists_needed.extend(list_of(named.manifest));
                 match self.chunks_named(named.manifest) {
                     Some(chunks) => named_since.extend(chunks),
                     None => named_since.extend(&missing),
@@ -3295,6 +3424,7 @@ impl Meta {
             }
         }
         let mut pending_removed = 0;
+        let mut rows_removed: BTreeSet<ChunkHash> = BTreeSet::new();
         let mut kept_pending: Vec<ChunkHash> = Vec::new();
         let mut kept_for: Vec<crate::rid::Rid> = Vec::new();
         for hash in &missing {
@@ -3322,22 +3452,31 @@ impl Meta {
             if given_up && !named_since.contains(hash) {
                 super::misc::remove_pending_row_tx(&mut tx, self, hash, ino);
                 pending_removed += 1;
+                rows_removed.insert(*hash);
                 // A row another node was to upload (`--remote`): its mark
                 // goes with the row.
                 super::remote::forget_remote_mark_tx(&mut tx, self, hash, ino)?;
             }
             forget_loss_tx(&mut tx, self, hash, ino)?;
         }
-        // An adopted spilled manifest of this inode (plan 30 §M9) is
-        // dropped with it: nothing is left to expand.
-        let mut prefix = ADOPTED_SPILL_PREFIX.to_vec();
-        prefix.extend_from_slice(&ino.to_be_bytes());
-        let spills: Vec<Vec<u8>> = tx
-            .prefix(&self.local, &prefix)
-            .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
-            .collect::<Result<_, _>>()?;
-        for key in spills {
-            tx.remove(&self.local, key);
+        // An adopted row's wait for its chunk list ends here only if the drop took
+        // back what needs the list. Any other mark stays: the row it is for may
+        // be in the log already, with nothing here that names it.
+        let falls_back_to = super::ns::get_inode_record(&tx, &self.ns, ino)?
+            .and_then(|rec| rec.manifest)
+            .map(|manifest| super::ns::resolve_payload(&tx, &self.blobs, &manifest))
+            .transpose()?
+            .and_then(|manifest| list_of(&manifest));
+        for (ino, blob) in read_spills_of(&tx, self, ino)? {
+            // (A lost list whose pending row stays above is still awaited. One with
+            // no row before this apply was uploaded: it can be read again.)
+            let is_kept = missing.contains(&blob)
+                && tx.contains_key(&self.pending_upload, super::misc::cr_key(&blob, ino))?;
+            let is_over = rows_removed.contains(&blob)
+                || !is_kept && lists_dropped.contains(&blob) && falls_back_to != Some(blob);
+            if is_over && !lists_needed.contains(&blob) {
+                tx.remove(&self.local, adopted_spill_key(ino, &blob));
+            }
         }
         let (bytes, files) = staged.raw_delta();
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
@@ -4193,6 +4332,159 @@ mod tests {
         assert!(meta.unrecoverable_chunks().unwrap().is_empty());
         meta.note_unrecoverable_chunks(&[(hash, 7)], true).unwrap();
         assert_eq!(meta.unrecoverable_chunks().unwrap().len(), 1);
+    }
+
+    /// A drop ends the wait for the chunk list of a row that it takes back. Each
+    /// other wait stays, whether or not something here still names the list.
+    #[test]
+    fn a_drop_ends_only_the_waits_for_lists_of_rows_it_took_back() {
+        use super::super::misc;
+        use crate::MetaStore;
+        #[derive(Debug, Clone, Copy)]
+        enum Step {
+            /// A row of another node that names this list.
+            Adopt(&'static str),
+            /// The rows so far reach the log, their lists uploaded. They are checked
+            /// again there (`recheck_records`), and the lists are not at hand.
+            Ship,
+            Decide,
+            /// The upload of this list is through.
+            Upload(&'static str),
+            /// A replay that names this list is queued.
+            Queue(&'static str),
+        }
+        use Step::*;
+        let rid = |seq| crate::rid::Rid {
+            node: 1,
+            incarnation: 1,
+            seq,
+        };
+        // (Steps, whether an op in flight names the lost list, the waits left.)
+        type Case = (&'static [Step], bool, &'static [&'static str]);
+        let cases: [Case; 11] = [
+            (&[Adopt("lost"), Decide], false, &[]),
+            (&[Adopt("lost"), Adopt("other"), Decide], false, &[]),
+            // The row in the log is what the file falls back to, or an older one.
+            (&[Adopt("a"), Ship, Adopt("lost"), Decide], false, &["a"]),
+            (
+                &[Adopt("a"), Adopt("b"), Ship, Adopt("lost"), Decide],
+                false,
+                &["a", "b"],
+            ),
+            (
+                &[Adopt("a"), Ship, Adopt("lost"), Adopt("a"), Decide],
+                false,
+                &["a"],
+            ),
+            // The lost list keeps its pending row, and so its wait.
+            (&[Adopt("lost"), Decide], true, &["lost"]),
+            // Given up, although the row in the log names it too.
+            (&[Adopt("lost"), Ship, Adopt("lost"), Decide], false, &[]),
+            // The lost list turned up. The row in the log still needs it, or none.
+            (
+                &[Adopt("lost"), Ship, Adopt("lost"), Decide, Upload("lost")],
+                false,
+                &["lost"],
+            ),
+            (&[Adopt("lost"), Decide, Upload("lost")], false, &[]),
+            // Lists of dropped rows that came again since the decision. (Nobody
+            // can tell whether they name the lost one, which stays too.)
+            (
+                &[Adopt("lost"), Adopt("a"), Decide, Adopt("a"), Adopt("b")],
+                false,
+                &["a", "b", "lost"],
+            ),
+            (
+                &[Adopt("lost"), Adopt("a"), Decide, Queue("a")],
+                false,
+                &["a", "lost"],
+            ),
+        ];
+        for (steps, in_flight, left) in cases {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_holder_epoch(1);
+            let root = constellation_fs_core::types::ROOT_INO;
+            let ino = meta.create(root, "f", 0o644, 0, 0).unwrap().ino;
+            let list = |name: &str| ChunkHash::of(name.as_bytes());
+            let naming = |name| {
+                Manifest {
+                    layout: replicix_chunkfmt::ChunkLayout::new(4096),
+                    file_len: 40_960,
+                    chunks: ChunkInfo::Spilled(list(name)),
+                }
+                .encode()
+            };
+            let (no, sessions) = (|_| false, LiveSessions::default());
+            let live = |hash: &ChunkHash| match in_flight && *hash == list("lost") {
+                true => vec![rid(8)],
+                false => Vec::new(),
+            };
+            for step in steps {
+                match *step {
+                    Adopt(name) => {
+                        let row = LogRecord::WriteManifest {
+                            ino,
+                            base_manifest: None,
+                            manifest: naming(name),
+                            size: 40_960,
+                            time_ns: 1,
+                            mtime_ns: 1,
+                        };
+                        meta.apply_adopted_records(&[row], None).unwrap();
+                    }
+                    Ship => {
+                        let lists = meta.adopted_spills().unwrap();
+                        let mut tx = meta.db.write_tx();
+                        for (ino, blob) in &lists {
+                            tx.remove(&meta.local, adopted_spill_key(*ino, blob));
+                            misc::remove_pending_row_tx(&mut tx, &meta, blob, *ino);
+                        }
+                        tx.commit().unwrap();
+                        let rows = meta.take_shippable(usize::MAX).unwrap();
+                        let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
+                        let writes = rows.iter().map(|(_, row)| row.manifests().count());
+                        assert_eq!(writes.sum::<usize>(), lists.len());
+                        meta.ack_journal_rows_at(&seqs, 1).unwrap();
+                        let mut tx = meta.db.write_tx();
+                        for (ino, blob) in &lists {
+                            misc::add_pending_claim_tx(&mut tx, &meta, blob, *ino).unwrap();
+                            mark_adopted_spill_tx(&mut tx, &meta, *ino, blob).unwrap();
+                        }
+                        tx.commit().unwrap();
+                    }
+                    Decide => {
+                        meta.note_unrecoverable_chunks(&[(list("lost"), ino)], false)
+                            .unwrap();
+                        let decided = meta
+                            .drop_held_knowing(ino, 1, false, &no, &live, &sessions, true)
+                            .unwrap();
+                        assert!(decided.pending.is_some(), "{decided:?}");
+                    }
+                    Upload(name) => {
+                        let mut tx = meta.db.write_tx();
+                        misc::remove_pending_row_tx(&mut tx, &meta, &list(name), ino);
+                        tx.commit().unwrap();
+                    }
+                    Queue(name) => {
+                        let write = MutateOp::SetManifest {
+                            ino,
+                            base_manifest: None,
+                            manifest: naming(name),
+                            size: 40_960,
+                            mtime_ns: None,
+                            ctime_ns: None,
+                        };
+                        meta.queue_replay(rid(9), &write, &Default::default())
+                            .unwrap();
+                    }
+                }
+            }
+            meta.drop_held_apply(ino, 1, &no, &live, &sessions, true)
+                .unwrap();
+            let found: BTreeSet<_> = meta.adopted_spills().unwrap().into_iter().collect();
+            let wanted: BTreeSet<_> = left.iter().map(|name| (ino, list(name))).collect();
+            assert_eq!(found, wanted, "{steps:?}, in flight: {in_flight}");
+        }
     }
 
     /// The mark of a row that a drop gives up ends with the drop: cancelled, or

@@ -414,6 +414,7 @@ impl View {
                 // No S3 proof: the GET did not read the condemned pointer
                 // (`crate::s3_proof`).
                 let _ = self.cache.commit_spill(hash, spill, ChunkState::Clean);
+                self.cache.saw_in_s3(hash);
                 // Hashed in flight by `get_chunk_to_writer` on their way
                 // into the spill: the first read of this chunk is a
                 // memory hit rather than a whole-file read and a second

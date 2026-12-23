@@ -62,6 +62,14 @@
 //! back out of the journal keeps its hold while replays are queued. Holds
 //! are in memory, and a mount takes them again ([`Meta::enrol_unshipped`]).
 //!
+//! The manifest of a large file names its chunks through a list, and a row of
+//! another node may come without that list. The chunks of the pending rows are
+//! held then: a forwarder says which ones S3 lacks. A row adopted from a backup
+//! comes with no such word. Until the upload pass has read the list, no copy is
+//! evicted that nobody here has seen in S3 ([`ToHold::unnamed`]). Then the row
+//! holds its chunks by name ([`Meta::hold_listed`]). A list recorded as lost
+//! ends the wait too: without it nobody can say what the file's chunks are.
+//!
 //! The chunks of a base are not held: the log names them, and a file may be
 //! far larger than the cache. If another node replaces the file's version
 //! during an outage longer than GC's horizon, a row over the old one can
@@ -153,8 +161,10 @@ pub trait ShipGate: Send + Sync {
     /// The files whose rows wait here, oldest first (`status`).
     fn waiting(&self) -> Vec<Waiting>;
 
-    /// Keep these chunks in the cache for `holder`, in place of what it held.
-    fn hold(&self, holder: Holder, chunks: Vec<(Ino, ChunkHash)>);
+    /// Keep `what` in the cache for `holder`, in place of what it held.
+    fn hold(&self, holder: Holder, what: ToHold);
+    /// Whose hold is [`ToHold::unlisted`].
+    fn unlisted(&self) -> Vec<Holder>;
     /// Holders that have waited for longer than a proof lasts, and those of
     /// their chunks that nothing says S3 has any more. Empty when it was
     /// asked lately.
@@ -187,6 +197,17 @@ pub enum Holder {
     Row(u64),
     /// An own operation another node executes.
     Forward(Rid),
+}
+
+/// What the cache keeps for a [`Holder`].
+#[derive(Debug, Default)]
+pub struct ToHold {
+    pub chunks: Vec<(Ino, ChunkHash)>,
+    /// A chunk list was not at hand: `chunks` lacks what it names.
+    pub unlisted: bool,
+    /// Nothing here says which of those chunks S3 may lack: keep every copy
+    /// that may be the only one.
+    pub unnamed: bool,
 }
 
 /// Rows of one file that wait for the gate.
@@ -293,6 +314,14 @@ fn added(gate: &dyn ShipGate, row: NamedManifest<'_>) -> (HashSet<ChunkHash>, bo
     (chunks, certain)
 }
 
+/// The chunk list of `row`, if it is not at hand.
+fn unlisted(gate: &dyn ShipGate, row: NamedManifest<'_>) -> Option<ChunkHash> {
+    match named(gate, &Manifest::decode(row.manifest).ok()?) {
+        Named::Chunks(_) => None,
+        Named::Unknown(blob) => Some(blob),
+    }
+}
+
 /// What `rows` add, if that is certain, without `pending`.
 fn added_by<'a>(
     gate: &dyn ShipGate,
@@ -368,14 +397,64 @@ impl Meta {
         };
         for seq in seqs {
             if let Some(row) = r.get(&self.journal_ks, journal::seq_key(*seq))? {
-                Self::hold_row(&*gate, *seq, &LogRecord::from_postcard(&row)?);
+                self.hold_row(r, &*gate, *seq, &LogRecord::from_postcard(&row)?)?;
             }
         }
         Ok(())
     }
 
-    fn hold_row(gate: &dyn ShipGate, seq: u64, rec: &LogRecord) {
-        gate.hold(Holder::Row(seq), Self::to_hold(gate, rec.manifests()));
+    /// Hold what the row `seq` adds. If a chunk list is not at hand
+    /// ([`Self::hold_listed`] comes back to it):
+    /// - the pending rows of the file name what a forwarder said S3 lacks;
+    /// - an adopted row comes without such a word. Until the list is read, or
+    ///   recorded as lost and with it the file, any copy may be the last one.
+    fn hold_row(
+        &self,
+        r: &impl Readable,
+        gate: &dyn ShipGate,
+        seq: u64,
+        rec: &LogRecord,
+    ) -> Result<(), MetaError> {
+        let mut what = ToHold::default();
+        for row in rec.manifests() {
+            let (chunks, _) = added(gate, row);
+            what.chunks.extend(chunks.into_iter().map(|h| (row.ino, h)));
+            let Some(blob) = unlisted(gate, row) else {
+                continue;
+            };
+            what.unlisted = true;
+            let pending = misc::pending_for_ino_tx(r, self, row.ino)?;
+            what.chunks
+                .extend(pending.into_iter().map(|h| (row.ino, h)));
+            what.unnamed |= held::list_is_awaited_tx(r, self, row.ino, &blob)?;
+        }
+        gate.hold(Holder::Row(seq), what);
+        Ok(())
+    }
+
+    /// Hold again, now by name, for the rows whose chunk list was not at
+    /// hand when they were held. After the upload pass has read lists or has
+    /// recorded one as lost.
+    pub fn hold_listed(&self) -> Result<(), MetaError> {
+        let Some(gate) = self.ship_gate() else {
+            return Ok(());
+        };
+        let waiting = gate.unlisted();
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        // Under the writer lock, as in `release_shipped`: a row that leaves
+        // the journal meanwhile must not be held again.
+        let tx = self.db.write_tx();
+        for holder in waiting {
+            let Holder::Row(seq) = holder else {
+                continue;
+            };
+            if let Some(row) = tx.get(&self.journal_ks, journal::seq_key(seq))? {
+                self.hold_row(&tx, &*gate, seq, &LogRecord::from_postcard(&row)?)?;
+            }
+        }
+        Ok(())
     }
 
     /// Hold what an own operation adds that another node executes.
@@ -383,21 +462,24 @@ impl Meta {
         let Some(gate) = self.ship_gate() else {
             return;
         };
-        let chunks = Self::to_hold(&*gate, op.manifests());
+        // (The flush that made the op left its list here.)
+        let chunks: Vec<_> = op
+            .manifests()
+            .flat_map(|row| {
+                let ino = row.ino;
+                added(&*gate, row)
+                    .0
+                    .into_iter()
+                    .map(move |hash| (ino, hash))
+            })
+            .collect();
         if !chunks.is_empty() {
-            gate.hold(Holder::Forward(rid), chunks);
+            let what = ToHold {
+                chunks,
+                ..ToHold::default()
+            };
+            gate.hold(Holder::Forward(rid), what);
         }
-    }
-
-    fn to_hold<'a>(
-        gate: &dyn ShipGate,
-        rows: impl Iterator<Item = NamedManifest<'a>>,
-    ) -> Vec<(Ino, ChunkHash)> {
-        rows.flat_map(|row| {
-            let ino = row.ino;
-            added(gate, row).0.into_iter().map(move |hash| (ino, hash))
-        })
-        .collect()
     }
 
     /// What this node can say to the node it sends `rows` to, about the
@@ -825,7 +907,7 @@ impl Meta {
             if rec.manifests().next().is_none() {
                 continue;
             }
-            Self::hold_row(&*gate, seq, &rec);
+            self.hold_row(&r, &*gate, seq, &rec)?;
             // (What the exemptions rest on is judged when the row ships.)
             let at = tx_of(&r, self, seq)?;
             self.judge_tx(&r, &*gate, at, [&rec], true, &mut verdict)?;

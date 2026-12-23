@@ -1119,7 +1119,11 @@ fn a_write_into_a_cache_full_of_held_chunks_waits_for_the_ship() {
     let (old_hash, new_hash) = (ChunkHash::of(&old), ChunkHash::of(&new));
     cache.insert(&old_hash, &old, ChunkState::Clean).unwrap();
     let row = constellation_meta::store::ship_gate::Holder::Row(1);
-    gate.hold(row, vec![(1, old_hash)]);
+    let what = constellation_meta::store::ship_gate::ToHold {
+        chunks: vec![(1, old_hash)],
+        ..Default::default()
+    };
+    gate.hold(row, what);
     let insert = |ms| crate::ship_gate::insert_dirty_within(&cache, &e.meta, &new_hash, &new, ms);
     assert!(matches!(
         insert(1),

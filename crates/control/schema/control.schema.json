@@ -4574,6 +4574,16 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "written_by": {
+          "default": [],
+          "description": "The nodes that wrote them. One that is away may still have the chunks:\nstarted again with its state directory, it uploads them.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -4698,6 +4708,14 @@
           "description": "Files whose rows wait because S3 has not lately confirmed the chunks\nthey name (an outage or a suspend since the upload, or rows of\nanother node): the next upload pass asks again, and uploads what is\ngone. A file that stays here is one S3 cannot be asked about, or one\nof `inodes`: a chunk that neither S3 nor the cache has.",
           "items": {
             "$ref": "#/$defs/UnconfirmedFileStatus"
+          },
+          "type": "array"
+        },
+        "unread_lists": {
+          "default": [],
+          "description": "Large files this node took over from another one and whose chunk lists\nthe last upload pass could not read. Until then it cannot say which of their chunks S3\nlacks: their rows wait, an `fsync` of the file waits too, and the cache\nevicts nothing that may be the last copy. The upload pass tries again.",
+          "items": {
+            "$ref": "#/$defs/UnreadListStatus"
           },
           "type": "array"
         },
@@ -11507,6 +11525,36 @@
           "default": null
         }
       },
+      "type": "object"
+    },
+    "UnreadListStatus": {
+      "description": "A file whose chunk list this node has not read yet.",
+      "properties": {
+        "damaged": {
+          "description": "The list's object in S3 is damaged: waiting does not help, an `fsync` of\nthe file fails, and `error` says what to keep.",
+          "type": "boolean"
+        },
+        "error": {
+          "description": "The list's object in the bucket, and why the last try to read it failed.",
+          "type": "string"
+        },
+        "ino": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ino",
+        "damaged",
+        "error"
+      ],
       "type": "object"
     },
     "UnshippedReport": {

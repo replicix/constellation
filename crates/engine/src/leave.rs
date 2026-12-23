@@ -794,6 +794,20 @@ pub fn refuse_lost_chunks(
     ))
 }
 
+/// The same for files whose chunk lists cannot be read: what else is missing in
+/// S3 is not known.
+pub(crate) fn refuse_unread_lists(lists: &[crate::upload::UnreadList]) -> Result<(), String> {
+    if lists.is_empty() {
+        return Ok(());
+    }
+    let lists: Vec<String> = lists.iter().map(ToString::to_string).collect();
+    Err(format!(
+        "this node still has what would be lost with it, and stays a member; run the leave again \
+         once this is settled: {}",
+        lists.join("; ")
+    ))
+}
+
 /// The end of a self-leave's flush: once `first` (the bulk, with the mounts
 /// writing) is through, shut the gate and [`settle`] the rest. The gate is
 /// left in `shut`, still shut: the caller drops it when the leave is over.

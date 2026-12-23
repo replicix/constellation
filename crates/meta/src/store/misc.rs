@@ -576,13 +576,20 @@ impl Meta {
         Ok(out)
     }
 
+    /// S3 has `hash`: `ino`'s row for it goes. The row of a chunk list that has
+    /// not been read yet stays, whatever S3 has: it stands for the chunks
+    /// nobody here can name, so that no reader of the rows takes the file for
+    /// uploaded. It goes at the first upload pass after the list was read.
     pub fn ack_upload(&self, hash: &ChunkHash, ino: Ino) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        remove_pending_row_tx(&mut tx, self, hash, ino);
-        tx.commit()?;
+        if !super::held::list_is_unread_tx(&tx, self, ino, hash)? {
+            remove_pending_row_tx(&mut tx, self, hash, ino);
+        }
         // The row may have been another node's (`store::remote`): the
         // content is up, so its mark goes too.
-        self.forget_remote_mark(hash, ino)
+        super::remote::forget_remote_mark_tx(&mut tx, self, hash, ino)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Withdraw one claim enrolled by [`Self::add_pending_upload`] (a
