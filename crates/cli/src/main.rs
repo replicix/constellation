@@ -3093,7 +3093,7 @@ fn take_state_dir_lock(
 ) -> Result<LockOutcome> {
     let guard = match held {
         Some(guard) => Some(guard),
-        None => try_lock_state_dir(state_dir)?,
+        None => daemon_lock::try_lock(state_dir)?,
     };
     match guard {
         Some(guard) => {
@@ -3112,19 +3112,6 @@ fn take_state_dir_lock(
     }
 }
 
-/// `daemon.lock` of `state_dir` (created with the dir if need be), if no
-/// other process holds it.
-fn try_lock_state_dir(state_dir: &Path) -> Result<Option<replicix_platform_lite::LockGuard>> {
-    std::fs::create_dir_all(state_dir)
-        .with_context(|| format!("creating {}", state_dir.display()))?;
-    let lock_file = replicix_platform_lite::open_lock_file(&state_dir.join(daemon_lock::LOCK_NAME))
-        .context("opening daemon.lock")?;
-    constellation_platform::native()
-        .file_lock
-        .try_lock(lock_file)
-        .context("locking daemon.lock")
-}
-
 /// `mount`'s hold on its state dir from its registration on: `daemon.lock`,
 /// taken before the registry's lock is released (see `cmd_mount`), so the
 /// name is in use from the row's write until the daemon serves it. `None`
@@ -3141,7 +3128,7 @@ struct HeldStateDir {
 impl HeldStateDir {
     fn take(state_dir: &Path) -> Result<HeldStateDir> {
         let created = (!state_dir.exists()).then(|| state_dir.to_path_buf());
-        let guard = try_lock_state_dir(state_dir)?;
+        let guard = daemon_lock::try_lock(state_dir)?;
         Ok(HeldStateDir { guard, created })
     }
 

@@ -333,6 +333,10 @@ pub fn holder_for_takeover(state_dir: &Path) -> Holder {
 /// `control.path`) and `daemon.pid`. The caller then takes a fresh
 /// `daemon.lock` as usual. `false`: nothing was moved, as that process isn't
 /// seen to hold the lock now.
+///
+/// A dead process passes its lock on to nobody, but it can let go of it
+/// between the check and the move, and a new daemon can take it: see
+/// [`try_lock`].
 pub fn take_over(state_dir: &Path, pid: u32) -> Result<bool> {
     let _mutex = takeover_mutex(state_dir)?;
     if try_take_lock(state_dir).is_some() {
@@ -356,6 +360,61 @@ pub fn take_over(state_dir: &Path, pid: u32) -> Result<bool> {
          daemon.lock and its control socket; its lock file is kept as daemon.lock.wedged-{pid}"
     );
     Ok(true)
+}
+
+/// How often [`try_lock`] opens `daemon.lock` again.
+const LOCK_TRIES: u32 = 10;
+
+/// `state_dir`'s `daemon.lock` (created with the dir if need be), if nobody
+/// holds it.
+///
+/// Between the open and the lock the file can be replaced: a mount that fails
+/// removes the one it made, and the dir if it made that, a takeover moves the
+/// dead daemon's aside. Only the lock on the file that is `daemon.lock` now
+/// counts.
+pub fn try_lock(state_dir: &Path) -> Result<Option<replicix_platform_lite::LockGuard>> {
+    let path = state_dir.join(LOCK_NAME);
+    for _ in 0..LOCK_TRIES {
+        std::fs::create_dir_all(state_dir)
+            .with_context(|| format!("creating {}", state_dir.display()))?;
+        let file = replicix_platform_lite::open_lock_file(&path).context("opening daemon.lock")?;
+        let Some(guard) = native()
+            .file_lock
+            .try_lock(file)
+            .context("locking daemon.lock")?
+        else {
+            return Ok(None);
+        };
+        if locked_in_place(state_dir, &guard)? {
+            return Ok(Some(guard));
+        }
+    }
+    bail!(
+        "{} was replaced {LOCK_TRIES} times while it was being locked: other mounts of this \
+         state dir keep starting and failing; stop them and retry",
+        path.display()
+    )
+}
+
+/// Whether the file `guard` locks is `daemon.lock` and stays it: only its
+/// lock's holder removes it, or a takeover. A takeover that saw the dead
+/// daemon hold the lock made the mutex's file before, so it is waited for.
+fn locked_in_place(state_dir: &Path, guard: &replicix_platform_lite::LockGuard) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let mutex = state_dir.join(TAKEOVER_MUTEX);
+    let waited = if mutex.try_exists().context("reading the takeover mutex")? {
+        takeover_mutex(state_dir).map(drop)
+    } else {
+        Ok(())
+    };
+    let now = match std::fs::metadata(state_dir.join(LOCK_NAME)) {
+        // (The dir can be gone too, and the wait have failed for that.)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        now => now.context("reading daemon.lock")?,
+    };
+    waited?;
+    let locked = guard.file().metadata().context("reading daemon.lock")?;
+    Ok((now.dev(), now.ino()) == (locked.dev(), locked.ino()))
 }
 
 /// The takeover mutex, held for the returned guard's lifetime. Bounded:
@@ -700,7 +759,7 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
         let mut guard = None;
         while t.elapsed() < Duration::from_secs(10) {
             if parent_gone(parent) {
-                guard = try_take_lock(state_dir);
+                guard = try_take_lock_in_place(state_dir);
                 if guard.is_some() {
                     break;
                 }
@@ -758,6 +817,11 @@ fn try_take_lock(state_dir: &Path) -> Option<replicix_platform_lite::LockGuard> 
     native().file_lock.try_lock(file).ok().flatten()
 }
 
+/// [`try_take_lock`], if the locked file is still `daemon.lock`.
+fn try_take_lock_in_place(state_dir: &Path) -> Option<replicix_platform_lite::LockGuard> {
+    try_take_lock(state_dir).filter(|guard| locked_in_place(state_dir, guard).unwrap_or(false))
+}
+
 /// Lazily unmount `s`'s mountpoint if the mount on top there is still the
 /// FUSE connection that was aborted (a dead FUSE mount answers `ENOTCONN`
 /// for good until someone drops it); whatever was mounted there since is
@@ -785,7 +849,7 @@ fn lazy_unmount_connection(s: &StaleMount) -> Option<Result<(), String>> {
 /// (`try_take_lock`), and skipped when that cannot be had: another daemon
 /// holds it and the records are its own. Logged to `reaper.log`.
 fn reap_left_mounts(state_dir: &Path, parent: u32, keep_mounts: &AtomicBool) {
-    let Some(_guard) = try_take_lock(state_dir) else {
+    let Some(_guard) = try_take_lock_in_place(state_dir) else {
         return;
     };
     let now = std::time::SystemTime::now()
@@ -1121,6 +1185,37 @@ mod tests {
         assert!(matches!(found, Holder::Unknown { .. }), "{found:?}");
         assert!(matches!(taken, Ok(false)), "{taken:?}");
         assert!(lock.exists(), "the lock file was moved aside");
+    }
+
+    /// While this process locks `daemon.lock`, a takeover moves it aside, or
+    /// the mount that made it removes it, perhaps with the dir: the lock counts
+    /// on the new file only, or two daemons could hold one each.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_file_replaced_while_it_is_locked_is_locked_again() {
+        type Replace = fn(&Path) -> std::io::Result<()>;
+        let replaced: [Replace; 3] = [
+            |state| std::fs::rename(state.join(LOCK_NAME), state.join("aside")),
+            |state| std::fs::remove_file(state.join(LOCK_NAME)),
+            |state| std::fs::remove_dir_all(state),
+        ];
+        for replace in replaced {
+            let dir = tempfile::tempdir().unwrap();
+            let lock = dir.path().join(LOCK_NAME);
+            let mutex = takeover_mutex(dir.path()).unwrap();
+            let state = dir.path().to_path_buf();
+            let locker = std::thread::spawn(move || try_lock(&state));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !lock_holder_pids(&lock).contains(&std::process::id()) {
+                assert!(Instant::now() < deadline, "never locked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            replace(dir.path()).unwrap();
+            drop(mutex);
+            let guard = locker.join().unwrap().unwrap().expect("nobody holds it");
+            assert!(locked_in_place(dir.path(), &guard).unwrap());
+            assert!(try_lock(dir.path()).unwrap().is_none(), "locked twice");
+        }
     }
 
     /// Wait (up to 10 s) for this process to stop holding the flock on
