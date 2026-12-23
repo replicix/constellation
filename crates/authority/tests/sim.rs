@@ -8540,6 +8540,28 @@ fn what_was_sent_before_a_close_is_in_the_next_claim() {
     moved_on(sim::epochs::OtherProposal::ClosedUncarried);
 }
 
+/// The four sequences above under slow lease reads. They ended before their
+/// first step, as the first claim had not landed when the fault began: their
+/// labels then ran about nothing.
+#[test]
+fn the_unanswered_writes_of_a_holder_are_met_under_slow_lease_reads() {
+    use sim::epochs::OtherProposal;
+    for other in [
+        OtherProposal::Unanswered,
+        OtherProposal::UnansweredGiven,
+        OtherProposal::ReclaimInDoubt,
+        OtherProposal::ClosedUncarried,
+    ] {
+        let met = (0..8).filter(|seed| {
+            let mut config = moved_on_config(2, other);
+            config.lease_reads = SLOW_LEASE_READS;
+            run_seed(*seed, config).unwrap_or_else(|e| panic!("{other:?}, seed {seed}: {e}"));
+            sim::epochs::LET_GO.with(|l| l.get())
+        });
+        assert!(met.count() > 0, "{other:?} was met in no run");
+    }
+}
+
 /// A member that has not heard its epoch's activation loses the holder and
 /// sees it again. It stays promised (`EpochMachine::note_live_members`):
 /// frozen, it would pass for a member of an activated epoch, take the lease

@@ -373,6 +373,13 @@ async fn sent_and_closed(
     let end = || bucket.peek_lease().map_or(0, |l| l.expires_unix_ms);
     let phase =
         |node: &NodeHandle, is: &str| node.view().job_phase.is_some_and(|p| p.starts_with(is));
+    // (Under slow lease reads the first claim lands later than the fault.)
+    for _ in 0..5_000 {
+        if bucket.peek_lease().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let Some(lease) = super::node::read_lease(bucket).await else {
         return note("sent-and-closed: no lease".into());
     };
