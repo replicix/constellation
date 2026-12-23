@@ -91,8 +91,9 @@ pub trait FrontendEvents: Send + Sync + 'static {
     /// page writebacks, which the engine stamps with the lock grant held).
     /// Called from the engine's notifier thread, like [`Self::invalidate`], and
     /// for lock grants (ADR-116) from up to 16 other threads at the same time.
-    /// The default has no page cache to launder: [`Laundered::NotDelivered`],
-    /// the fail-closed answer.
+    /// The default is the fail-closed answer, [`Laundered::NotDelivered`]: no
+    /// cluster lock is given in such a view. A frontend that keeps no pages
+    /// answers [`Laundered::Delivered`].
     fn launder(&self, ino: Ino, purpose: LaunderPurpose) -> Laundered {
         let _ = (ino, purpose);
         Laundered::NotDelivered

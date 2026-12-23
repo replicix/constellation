@@ -72027,6 +72027,77 @@ mod c1_tail_fetch {
         );
     }
 
+    /// ADR-116: the root of epoch 1 granted a delegation that only its group had,
+    /// and died. A lock's floor names it. If the operator gives the group up, the
+    /// log never gets the grant, and the next lock does not wait for it; if the
+    /// claim carries the group's tail, it does.
+    #[test]
+    fn a_lock_after_a_takeover_waits_for_a_delegation_only_if_the_claim_carried_it() {
+        for abandoned in [true, false] {
+            let gen = (1 << constellation_meta::delegation::GEN_EPOCH_SHIFT) | 1;
+            let (h0, ino) = (Harness::new(3), 7);
+            let lease = expired(&h0, vec![2]);
+            let (mut h, out) = claimant(3, &lease);
+            let out = if abandoned {
+                h.step(Event::Control {
+                    op: OpId(800),
+                    req: Control::Abandon {
+                        target: abandon_target_of(1, 0),
+                        force: false,
+                    },
+                })
+            } else {
+                let asked = seal_tails(&out);
+                let (_, req, ..) = *asked.iter().find(|a| a.0 == 2).unwrap();
+                let mut txs = tail_of(1);
+                let mkdir = LogRecord::Mkdir {
+                    parent: ROOT_INO,
+                    name: "d".into(),
+                    ino: 70,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                };
+                let kind = constellation_meta::SubtreeKind::Sticky;
+                let next = txs.last().unwrap().last + 1;
+                let records = vec![mkdir, LogRecord::delegate_one(4, gen, 70, kind)];
+                txs.push(BackupTx {
+                    first: next,
+                    last: next + 1,
+                    records,
+                    origin: (0, 0),
+                });
+                h.step(answer(2, req, 1, txs))
+            };
+            // A release from before names it.
+            let mut floor = constellation_meta::Position::ZERO;
+            assert!(floor.streams.raise(gen, 9));
+            let names = |h: &mut Harness| {
+                h.core.lock_note_floor(ino, &floor);
+                let position = h.core.lock_grant_position(4, ino, &h.meta);
+                position.streams.get(gen).is_some()
+            };
+            let mut out = out;
+            for _ in 0..20 {
+                if h.core.lease.held_epoch() == Some(2) && h.core.lease.gate.is_none() {
+                    break;
+                }
+                assert!(names(&mut h), "left out before the gate was done");
+                let (op, req) = s3_ops(&out)
+                    .into_iter()
+                    .find(|(_, r)| !matches!(r, S3Op::HeartbeatRead))
+                    .map(|(op, r)| (op, r.clone()))
+                    .unwrap_or_else(|| panic!("the takeover stopped: {out:?}"));
+                let result = answer_from_bucket(&req, &lease, &mut None);
+                out = h.step(Event::S3 { op, result });
+            }
+            assert!(h.core.lease.gate.is_none(), "{:?}", h.core.lease.gate);
+            assert_eq!(names(&mut h), !abandoned);
+            assert_eq!(h.core.stats.ttl_claims_without_tail, 0);
+        }
+    }
+
     /// An abandoned claim that loses its CAS is over: the next claim this
     /// node makes, of whatever lease, says nothing of the abandoned group.
     /// Fails on the parent: the abandon's mark outlived the claim it was

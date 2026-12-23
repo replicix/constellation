@@ -398,22 +398,37 @@ fn a_signal_ends_the_wait_for_a_grant_to_become_ready() {
 /// those that began before the request are waited for.
 #[test]
 fn overlapping_reads_do_not_hold_a_lock_back() {
-    let e = env();
-    let inflight = e.inval.inflight();
-    let mut read = inflight.enter(&[FILE]);
-    let reader = e.locked_read(lock_of(1, true, true), true, None);
-    let end = Instant::now() + SOON;
-    let got = loop {
-        // (The next one begins before this one ends.)
-        let next = inflight.enter(&[FILE]);
-        std::thread::sleep(Duration::from_millis(20));
-        drop(std::mem::replace(&mut read, next));
-        if let Ok(got) = reader.try_recv() {
-            break got;
-        }
-        assert!(Instant::now() < end, "the lock never came");
-    };
-    assert_eq!(got, Ok("new"));
+    // (A read is longer than a request may wait on the thread that serves it.)
+    for (pooled, read_ms) in [(false, 20), (true, 200)] {
+        let e = env();
+        let inflight = e.inval.inflight();
+        let mut read = inflight.enter(&[FILE]);
+        let reader = if pooled {
+            let (tx, rx) = mpsc::channel();
+            let kernel = e.kernel.clone();
+            let done = move |taken: Result<(), Code>| {
+                let _ = tx.send(taken.map(|()| kernel.read()));
+            };
+            let (lock, now) = (lock_of(1, true, true), Instant::now());
+            e.locks
+                .lock_nb_deferred(FILE, lock, Duration::ZERO, now, None, done);
+            rx
+        } else {
+            e.locked_read(lock_of(1, true, true), true, None)
+        };
+        let end = Instant::now() + SOON;
+        let got = loop {
+            // (The next one begins before this one ends.)
+            let next = inflight.enter(&[FILE]);
+            std::thread::sleep(Duration::from_millis(read_ms));
+            drop(std::mem::replace(&mut read, next));
+            if let Ok(got) = reader.try_recv() {
+                break got;
+            }
+            assert!(Instant::now() < end, "the lock never came");
+        };
+        assert_eq!(got, Ok("new"));
+    }
 }
 
 /// One invalidation for a grant, none for the later locks under it.
@@ -532,25 +547,91 @@ fn a_non_blocking_request_leaves_the_thread_that_the_kernel_needs() {
     assert_eq!(e.core.grants.load(SeqCst), 1);
 }
 
-/// The frontend cannot let it wait: refused, and the grant goes to the node
-/// that waits for it.
+/// Requests that wait for a stuck kernel do not take all the threads that waiting
+/// requests share: one for another file is served at once. A blocking one has a
+/// thread of its own. They themselves are refused in the end.
 #[test]
-fn a_non_blocking_request_that_cannot_wait_gives_its_grant_back() {
+fn requests_that_wait_for_the_kernel_leave_threads_for_the_others() {
+    use crate::locks::{READYING_THREADS, WAIT_POOL_THREADS};
     let e = env();
     e.kernel.set(Reach::Stuck);
-    e.core.recalled.store(true, SeqCst);
-    let lock = lock_of(1, true, true);
-    let step = e
-        .locks
-        .try_lock_step(FILE, lock, Instant::now(), None, None);
-    assert!(matches!(step, crate::locks::NbStep::Wait(_)), "{step:?}");
-    assert_eq!(e.locks.refused_wait(FILE), Err(Code::Again));
+    let ask = |ino, owner| {
+        let (tx, rx) = mpsc::channel();
+        let done = move |taken| {
+            let _ = tx.send((Instant::now(), taken));
+        };
+        let (lock, now) = (lock_of(owner, false, true), Instant::now());
+        e.locks
+            .lock_nb_deferred(ino, lock, Duration::ZERO, now, None, done);
+        rx
+    };
+    let mut waiting = vec![ask(FILE, 1)];
+    e.wait_for_grant();
+    waiting.extend((2..=2 * WAIT_POOL_THREADS as u64).map(|owner| ask(FILE, owner)));
     let end = Instant::now() + SOON;
-    while e.core.idles.load(SeqCst) == 0 {
-        assert!(Instant::now() < end, "the grant was not given back");
+    while e.locks.waits.readying() < READYING_THREADS {
+        assert!(Instant::now() < end, "the threads are not at work");
         std::thread::sleep(Duration::from_millis(1));
     }
+    std::thread::sleep(Duration::from_millis(100));
+    // This one waits for nothing: its grant is ready.
+    let other = FILE + 1;
+    let grant = HeldGrant {
+        id: GrantId { node: 9, seq: 900 },
+        ..e.meta.locks().held(FILE).unwrap()
+    };
+    let views = e.meta.locks().views_added();
+    e.meta.locks().install_held(other, grant);
+    assert!(e.meta.locks().confirm_ready(other, grant.id, views));
+    let (at, taken) = ask(other, 1).recv_timeout(SOON).unwrap();
+    assert_eq!(taken, Ok(()));
+    let blocking = e
+        .locks
+        .lock_here(other, lock_of(2, false, true), true, None, None);
+    assert_eq!(blocking, Ok(()));
+    let first_end = waiting
+        .iter()
+        .map(|rx| rx.recv_timeout(3 * SOON).unwrap())
+        .inspect(|(_, taken)| assert_eq!(*taken, Err(Code::Again)))
+        .map(|(at, _)| at)
+        .min()
+        .unwrap();
+    assert!(at < first_end, "it waited for one of them to end");
     e.kernel.set(Reach::Yes);
+}
+
+/// Refused, as the frontend cannot let it wait, or as the wait was in vain: the
+/// grant goes to the node that waits for it.
+#[test]
+fn a_refused_non_blocking_request_gives_its_grant_back() {
+    for waited in [false, true] {
+        let e = env();
+        e.kernel.set(Reach::Stuck);
+        e.core.recalled.store(true, SeqCst);
+        let (lock, asked) = (lock_of(1, true, true), Instant::now());
+        let step = e.locks.try_lock_step(FILE, lock, asked, None, None);
+        let crate::locks::NbStep::Wait(first) = step else {
+            panic!("{step:?}");
+        };
+        let refused = if waited {
+            let (tx, rx) = mpsc::channel();
+            let done = move |taken| {
+                let _ = tx.send(taken);
+            };
+            e.locks
+                .lock_nb_deferred(FILE, lock, first, asked, None, done);
+            rx.recv_timeout(SOON).unwrap()
+        } else {
+            e.locks.refused_wait(FILE)
+        };
+        assert_eq!(refused, Err(Code::Again));
+        let end = Instant::now() + SOON;
+        while e.core.idles.load(SeqCst) == 0 {
+            assert!(Instant::now() < end, "the grant was not given back");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        e.kernel.set(Reach::Yes);
+    }
 }
 
 /// Only a node that is away has changes that the lock's last holder may have

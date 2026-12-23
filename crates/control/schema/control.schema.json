@@ -682,8 +682,12 @@
       "type": "object"
     },
     "AwaitedHolder": {
-      "description": "A node that a lock waits for (`LockStatus::awaited_holders`). It is given\nonce that node has uploaded its changes, or was given up with `constellation\nrepair abandon TARGET --node NODE --force`, which loses them.",
+      "description": "A node whose changes a lock waits for (`LockStatus::awaited_holders`). While\nthat node runs they come by themselves; if they don't, look at its connection\nto the store and at this node's. If it is off, start it with its data\ndirectory. Only if it is gone for good: `constellation repair abandon`, which\ngives up for good what it had not uploaded.",
       "properties": {
+        "connected": {
+          "description": "This node has a connection to it now: it runs.",
+          "type": "boolean"
+        },
         "dirs": {
           "description": "The directories it holds.",
           "items": {
@@ -699,6 +703,7 @@
       },
       "required": [
         "node",
+        "connected",
         "dirs"
       ],
       "type": "object"
@@ -5497,7 +5502,7 @@
         },
         "awaited_holders": {
           "default": [],
-          "description": "The nodes that the last of those requests still waits for: only they have\nchanges that the lock's previous holders may have seen, and they hold the\ndirectories also while they are away. Empty once they are back.",
+          "description": "The nodes whose changes the last of those requests still waits for: this\nnode has not got them yet, and the lock's previous holders may have seen\nthem. Only nodes that hold directories also while they are away. Empty once\nthis node has the changes.",
           "items": {
             "$ref": "#/$defs/AwaitedHolder"
           },

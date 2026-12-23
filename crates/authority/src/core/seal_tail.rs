@@ -1261,7 +1261,9 @@ impl Core {
         } else {
             Ok(crate::action::ControlOk::Text(format!(
                 "abandoning the group of epoch {epoch}: the waiting claim goes on without its tail; \
-                 changes only its members had, answered ones too, are lost"
+                 changes only its members had, answered ones too, are lost (those that a node still \
+                 has run again as new changes; until then a program reads without them, under a \
+                 file lock too)"
             )))
         };
         let ok = result.is_ok();

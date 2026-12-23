@@ -2307,9 +2307,10 @@ pub struct LockStatus {
     /// the replica did not reach the grant's position, or the kernel did not
     /// drop the file's pages. Logged at WARN too.
     pub grants_not_ready: u64,
-    /// The nodes that the last of those requests still waits for: only they have
-    /// changes that the lock's previous holders may have seen, and they hold the
-    /// directories also while they are away. Empty once they are back.
+    /// The nodes whose changes the last of those requests still waits for: this
+    /// node has not got them yet, and the lock's previous holders may have seen
+    /// them. Only nodes that hold directories also while they are away. Empty once
+    /// this node has the changes.
     #[serde(default)]
     pub awaited_holders: Vec<AwaitedHolder>,
     /// Plan 43 F-b: non-blocking requests that waited for an owner that
@@ -2538,12 +2539,16 @@ pub struct LockLaneStatus {
     pub wakes: u64,
 }
 
-/// A node that a lock waits for (`LockStatus::awaited_holders`). It is given
-/// once that node has uploaded its changes, or was given up with `constellation
-/// repair abandon TARGET --node NODE --force`, which loses them.
+/// A node whose changes a lock waits for (`LockStatus::awaited_holders`). While
+/// that node runs they come by themselves; if they don't, look at its connection
+/// to the store and at this node's. If it is off, start it with its data
+/// directory. Only if it is gone for good: `constellation repair abandon`, which
+/// gives up for good what it had not uploaded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AwaitedHolder {
     pub node: u64,
+    /// This node has a connection to it now: it runs.
+    pub connected: bool,
     /// The directories it holds.
     pub dirs: Vec<String>,
 }

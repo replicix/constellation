@@ -3074,6 +3074,12 @@ impl Gate {
     }
 }
 
+/// The replica gets to the position of a [`Scripted::GrantWhenOpen`] grant.
+fn reach_the_grants_position(f: &Fenced) {
+    let nothing = constellation_meta::TouchSet::default();
+    f.meta.apply_segment(1, 1, &[], &nothing).unwrap();
+}
+
 /// A stand-in for the core: answers each `SyncRequest::Lock` from
 /// `script`, noting whether the request was `blocking`.
 fn script_core(
@@ -3337,6 +3343,7 @@ fn a_nonblocking_lock_in_a_grace_does_not_hold_the_calling_thread() {
     let started = std::time::Instant::now();
     let rx = f.lock_nb(ino, None);
     assert!(rx.try_recv().is_err(), "no answer yet");
+    reach_the_grants_position(&f);
     gate.open();
     let (result, thread, at) = rx.recv_timeout(ANSWER).expect("answered");
     assert_eq!(result, Ok(()));
@@ -3487,6 +3494,9 @@ fn a_grant_that_lands_after_its_request_ended_is_waited_for_by_the_next() {
     );
     assert_eq!(f.meta.session().observed().seq, 0, "nobody waited yet");
     let rx = f.lock_nb(ino, None);
+    let early = rx.recv_timeout(std::time::Duration::from_millis(300));
+    assert!(early.is_err(), "the replica is behind the grant: {early:?}");
+    reach_the_grants_position(&f);
     let (result, _, _) = rx.recv_timeout(ANSWER).expect("answered");
     assert_eq!(result, Ok(()));
     assert_eq!(

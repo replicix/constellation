@@ -308,6 +308,11 @@ impl EngineControl {
         let coop = self.coop.report();
         let s3_coop = coop.per_source.iter().find(|s| s.id == "s3").cloned();
         let peer_snap = self.peers.snapshot();
+        let connected_to: std::collections::BTreeSet<u64> = peer_snap
+            .iter()
+            .filter(|p| p.connected)
+            .map(|p| p.node_id)
+            .collect();
         let mut peers: Vec<api::PeerStatus> = Vec::with_capacity(1 + peer_snap.len());
         // S3 is always first so operators can compare the durable path
         // against peer lat/BW/hit% in the same table.
@@ -902,7 +907,11 @@ impl EngineControl {
                         .meta
                         .awaited_holders(&t.refused_at())
                         .into_iter()
-                        .map(|(node, dirs)| api::AwaitedHolder { node, dirs })
+                        .map(|(node, dirs)| api::AwaitedHolder {
+                            node,
+                            connected: connected_to.contains(&node),
+                            dirs,
+                        })
                         .collect(),
                     grace_waits: l.grace_waits,
                     grace_wait_ms_total: l.grace_wait_ms_total,

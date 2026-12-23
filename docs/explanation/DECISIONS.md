@@ -12192,7 +12192,9 @@ that began before it on the same file takes longer than 60 s.
 while it is away, and may have changes that nobody else has. If the position of a
 lock names them, the lock is refused until that node is back, or the operator
 gives its changes up (`repair abandon`). The log line and
-`status.locks.awaited_holders` name the node and its directories. This needs more
+`status.locks.awaited_holders` name the node and its directories. They say only
+that its changes have not come here: if this node is merely behind, an abandon
+would throw away what a running node acknowledged. This needs more
 than a laptop that sleeps: it vanished before the changes that it reported with
 its last renewal reached the bucket (they are uploaded within a ship interval),
 and then a holder of the same lock did not answer until its lock lapsed, so that
@@ -12200,15 +12202,34 @@ the next lock waits for whatever any node may have acknowledged. It is that one
 file then. It is every file only if a takeover from the group follows, whose
 floor is for the whole file system, or if it all happened just after a takeover.
 
-The part of the position that is not about the locked file cannot be left out:
-one lock guards other files too (git's `refs` under one turn file), and the
-program would read them as they were before the last holder's changes.
+**Rejected**: to wait only for what concerns the locked file, so that a holder
+that is away blocks fewer locks. One lock often guards other files. If several
+nodes take turns with git under an `flock` on one turn file, the last holder
+changed `refs/heads/master`, and the turn file not at all. Without the rest of
+the position the next holder would read the old `master` under the lock, commit on
+top of it, and lose the other's commit.
 
 **Positions that nobody can reach** any more are not waited for: the root leaves
 out a delegation whose grant never came to the log (its group was given up); a
 position of an older tenure that the log had reached before the takeover's marker
-counts as reached, though the marker announces a tail. A lock whose owner is a
-delegate may still name such a delegation, until the next delegation in the log.
+counts as reached, though the marker announces a tail.
+
+The first rests on two things. A delegate acts only under a grant that is
+committed (plan 46 M1.2 step 8b), in the log or in the root's group. And past the
+takeover's gate the root's replica has every such grant that will ever come: the
+claim read the log to its head and carried the group's tail, or was told to go on
+without it. What an abandon gives up is then missing for the lock's next holder
+too: it may read files without changes that the previous holder had seen, until
+the delegate's rows have run again.
+
+One gap is left. If a delegate owns the lock (the file is in its directory), and
+a release from before the group was given up named such a delegation, the grant
+names it still. A blocking request on that file then fails `ENOLCK` after 60 s, a
+non-blocking one `EAGAIN` after about 3 s, until the log has any later delegation
+(`constellation delegate` of any directory makes one). To close it, every replica
+would have to keep the proof that the group was given up, and know when the tail
+that may come after it has ended: too much for a case that needs an operator's
+`repair abandon` first.
 
 The wait can be a cycle: a request that the kernel's answer depends on may itself
 wait for the lock's owner. It then ends with the bound. It is not recognised

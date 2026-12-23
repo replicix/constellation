@@ -88,7 +88,7 @@ pub use facade::{Done, DynVfs, Probe};
 pub use report::{Outcome, Report, TestReport};
 
 use crate::caps::{Cap, FrontendCaps};
-use crate::events::{FrontendEvents, Invalidation};
+use crate::events::{FrontendEvents, Invalidation, LaunderPurpose, Laundered};
 use crate::types::Ino;
 use crate::vfs::Vfs;
 use std::any::Any;
@@ -466,6 +466,11 @@ impl FrontendEvents for RecordingEvents {
             .lock()
             .unwrap()
             .push((std::thread::current().id(), batch.to_vec()));
+    }
+
+    /// No kernel, so no page of it to drop.
+    fn launder(&self, _: Ino, _: LaunderPurpose) -> Laundered {
+        Laundered::Delivered
     }
 }
 

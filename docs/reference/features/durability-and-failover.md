@@ -1900,7 +1900,9 @@ If those members are gone for
 good, `constellation repair abandon myfs --epoch E` (admin) lets
 the claim go on without the tail. Rows that group acknowledged and no
 other copy holds are lost; the command refuses unless a claim waits for
-exactly that epoch's group.
+exactly that epoch's group. What a node still has of them (a delegate, a member
+that comes back) runs again as new changes. Until then programs read the files
+without it, also under a file lock whose previous holder had seen it.
 
 The same wait exists for a delegation: a root that cannot end the
 generation of a silent delegate without the tail of its recorded backup

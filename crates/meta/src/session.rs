@@ -2772,9 +2772,10 @@ impl crate::store::Meta {
         self.void_ended_among(gens);
     }
 
-    /// The nodes that alone have changes under `floor` which this replica has
-    /// not reached, with the paths of the directories they hold: holders that keep
-    /// their stream while they are away (sticky, designated).
+    /// The nodes with changes under `floor` that this replica has not reached, and
+    /// the paths of the directories they hold: holders that keep their stream while
+    /// they are away (sticky, designated). Whether they are, or whether this
+    /// replica is behind, it does not know.
     pub fn awaited_holders(&self, floor: &Position) -> Vec<(u64, Vec<String>)> {
         let missing = self.session.unreached_deps(floor);
         if missing.is_empty() {

@@ -251,7 +251,7 @@ impl FrontendEvents for DeferredEvents {
 
     /// ADR-92: before the frontend of a new mount exists its kernel holds no
     /// page of any file, so there is nothing to write back or drop. That of a
-    /// resumed mount may have pages, and nobody can tell it to drop them.
+    /// resumed mount may have pages, dirty ones too, and nobody can tell it.
     fn launder(
         &self,
         ino: constellation_vfs::Ino,
@@ -259,9 +259,7 @@ impl FrontendEvents for DeferredEvents {
     ) -> constellation_vfs::Laundered {
         match self.events.get() {
             Some(events) => events.launder(ino, purpose),
-            None if self.resumed && purpose == constellation_vfs::LaunderPurpose::Clear => {
-                constellation_vfs::Laundered::NotDelivered
-            }
+            None if self.resumed => constellation_vfs::Laundered::NotDelivered,
             None => constellation_vfs::Laundered::Delivered,
         }
     }
@@ -3585,8 +3583,12 @@ mod tests {
             .unwrap();
         assert!(views() > before, "no grant stays ready");
         assert_eq!(drop_pages(), Laundered::NotDelivered);
+        // Nor does a release count its dirty pages as written.
+        let release = || events.launder(7, constellation_vfs::LaunderPurpose::Release);
+        assert_eq!(release(), Laundered::NotDelivered);
         events.set(Arc::new(Told));
         assert_eq!(drop_pages(), Laundered::Delivered);
+        assert_eq!(release(), Laundered::Delivered);
     }
 
     /// `Engine::start` on a local backend, two views (the root and a
@@ -4744,8 +4746,8 @@ mod tests {
     }
 
     /// ADR-92: a launder reaches the frontend the deferred events forward
-    /// to (the invalidation thread's sink is this wrapper), and before one
-    /// is set no kernel holds pages.
+    /// to (the invalidation thread's sink is this wrapper). Before one is set, the
+    /// kernel of a new mount holds no pages; that of a resumed one may.
     #[test]
     fn deferred_events_forward_a_launder_to_their_frontend() {
         use constellation_vfs::{Invalidation, LaunderPurpose, Laundered};
@@ -4757,21 +4759,17 @@ mod tests {
                 self.0
             }
         }
-        let events = DeferredEvents::new();
-        assert_eq!(
-            events.launder(7, LaunderPurpose::Release),
-            Laundered::Delivered,
-            "no frontend yet: no kernel holds a page"
-        );
-        assert_eq!(
-            events.launder(7, LaunderPurpose::Clear),
-            Laundered::NotDelivered,
-            "nothing was delivered: a quarantine is not cleared"
-        );
-        events.set(Arc::new(Sink(Laundered::NotDelivered)));
-        assert_eq!(
-            events.launder(7, LaunderPurpose::Clear),
-            Laundered::NotDelivered
-        );
+        for purpose in [LaunderPurpose::Release, LaunderPurpose::Clear] {
+            let (new, resumed) = (DeferredEvents::new(), DeferredEvents::resumed());
+            assert_eq!(new.launder(7, purpose), Laundered::Delivered);
+            assert_eq!(resumed.launder(7, purpose), Laundered::NotDelivered);
+            for (events, answer) in [
+                (new, Laundered::NotDelivered),
+                (resumed, Laundered::Delivered),
+            ] {
+                events.set(Arc::new(Sink(answer)));
+                assert_eq!(events.launder(7, purpose), answer);
+            }
+        }
     }
 }

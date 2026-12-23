@@ -372,6 +372,18 @@ enum Ready {
 /// delegations that have ended since are looked up again.
 const FLOOR_SLICE: Duration = Duration::from_secs(2);
 
+/// Which thread asks for a lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum On {
+    /// One that this request may keep.
+    Own,
+    /// One that serves requests of the frontend: the caller can send this one to
+    /// the [`WaitPool`] instead (`Step::Wait`).
+    Worker,
+    /// One of the [`WaitPool`].
+    Pool,
+}
+
 /// How a [`ClusterLocks::set_inner`] pass ended without an error.
 enum Step {
     /// The lock is taken.
@@ -647,6 +659,8 @@ pub struct WaitPool {
     wake: std::sync::Condvar,
     /// The park threads' own ([`Role::Park`]).
     wake_parks: std::sync::Condvar,
+    /// The threads that wait for a grant to become ready ([`ReadyTurn`]).
+    readying: std::sync::atomic::AtomicUsize,
     next_id: std::sync::atomic::AtomicU64,
     /// Tests: starting a thread fails.
     #[cfg(test)]
@@ -734,7 +748,33 @@ const PARK_POLL: Duration = Duration::from_millis(20);
 /// give up before it asks again regardless.
 pub(crate) const PARK_BOUND_SLACK: Duration = Duration::from_secs(5);
 
+/// Most threads of the pool that wait for a grant to become ready: that holds one
+/// for seconds, and the other waiting requests need their turns meanwhile.
+pub const READYING_THREADS: usize = WAIT_POOL_THREADS / 2;
+
+/// One of the [`READYING_THREADS`], until it drops.
+struct ReadyTurn<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for ReadyTurn<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl WaitPool {
+    /// `None`: they are all at work.
+    fn ready_turn(&self) -> Option<ReadyTurn<'_>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let turn = ReadyTurn(&self.readying);
+        (self.readying.fetch_add(1, Relaxed) < READYING_THREADS).then_some(turn)
+    }
+
+    /// Threads that wait for a grant to become ready now.
+    #[cfg(test)]
+    pub fn readying(&self) -> usize {
+        self.readying.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Threads running now.
     #[cfg(test)]
     pub fn threads(&self) -> usize {
@@ -1203,7 +1243,7 @@ impl ClusterLocks {
         if sleep {
             let mut asked = false;
             let r = self
-                .set_inner(ino, lock, true, false, interrupt, deadline, &mut asked)
+                .set_inner(ino, lock, true, On::Own, interrupt, deadline, &mut asked)
                 .map(|_| ());
             return self.settled(ino, r, asked);
         }
@@ -1213,7 +1253,7 @@ impl ClusterLocks {
         let mut waited = false;
         let mut poll = None;
         let result = loop {
-            match self.nb_step(ino, lock, false, interrupt, deadline) {
+            match self.nb_step(ino, lock, On::Own, interrupt, deadline) {
                 NbStep::Done(r) => break r,
                 NbStep::Wait(d) => {
                     let d = self.next_wait(&mut poll, d);
@@ -1279,18 +1319,18 @@ impl ClusterLocks {
 
     /// One attempt of a non-blocking request for a `lock` already
     /// [`prepared`](Self::prepared) and an `interrupt` already
-    /// [`nonblocking`](Self::nonblocking). `on_worker`: it can wait elsewhere
-    /// ([`Self::set_inner`]).
+    /// [`nonblocking`](Self::nonblocking).
     fn nb_step(
         &self,
         ino: Ino,
         lock: LocalLock,
-        on_worker: bool,
+        on: On,
         interrupt: Interrupt<'_>,
         deadline: Option<std::time::Instant>,
     ) -> NbStep {
-        let mut asked = false;
-        match self.set_inner(ino, lock, false, on_worker, interrupt, deadline, &mut asked) {
+        // (What waits in the pool has asked, before it came there.)
+        let mut asked = on == On::Pool;
+        match self.set_inner(ino, lock, false, on, interrupt, deadline, &mut asked) {
             Ok(Step::Done) => NbStep::Done(Ok(())),
             Ok(Step::Wait(d)) => NbStep::Wait(d),
             Err(e) => NbStep::Done(self.settled(ino, Err(e), asked)),
@@ -1355,7 +1395,13 @@ impl ClusterLocks {
             until: None,
             late,
         };
-        self.nb_step(ino, Self::prepared(lock), true, interrupt, Some(deadline))
+        self.nb_step(
+            ino,
+            Self::prepared(lock),
+            On::Worker,
+            interrupt,
+            Some(deadline),
+        )
     }
 
     /// A non-blocking request the owner cannot grant yet (its first
@@ -1617,7 +1663,7 @@ impl ClusterLocks {
             self.settled(task.ino, Err(Code::Again), true)
         } else {
             constellation_vfs::watch::stage("lock grace (owner)");
-            match self.nb_step(task.ino, task.lock, false, interrupt, None) {
+            match self.nb_step(task.ino, task.lock, On::Pool, interrupt, None) {
                 NbStep::Done(r) => r,
                 NbStep::Wait(d) => {
                     let d = self.next_wait(&mut task.poll, d);
@@ -1797,15 +1843,13 @@ impl ClusterLocks {
         }
     }
 
-    /// `on_worker`: this thread serves requests of the frontend, and the caller
-    /// can send the request to the [`WaitPool`] instead (`Step::Wait`).
     #[allow(clippy::too_many_arguments)]
     fn set_inner(
         &self,
         ino: Ino,
         lock: LocalLock,
         sleep: bool,
-        on_worker: bool,
+        on: On,
         interrupt: Interrupt<'_>,
         mut deadline: Option<std::time::Instant>,
         asked: &mut bool,
@@ -1824,7 +1868,7 @@ impl ClusterLocks {
         // How much longer this request waits for grants to become ready.
         let mut ready_left = if sleep {
             READY_WAIT
-        } else if on_worker {
+        } else if on == On::Worker {
             // Not longer on a thread that may have to answer the writeback of
             // the pages that the kernel is to drop.
             close_wait()
@@ -1842,11 +1886,15 @@ impl ClusterLocks {
             match outcome {
                 LocalOutcome::Done => return Ok(Step::Done),
                 LocalOutcome::Unready { grant, position } => {
+                    let turn = (on == On::Pool).then(|| self.waits.ready_turn());
+                    if matches!(turn, Some(None)) {
+                        return Ok(Step::Wait(PARK_POLL));
+                    }
                     let began = std::time::Instant::now();
                     let until = began + ready_left;
                     match self.make_ready(ino, grant, &position, until, interrupt)? {
                         Ready::Yes | Ready::Gone => {}
-                        Ready::No if on_worker => return Ok(Step::Wait(Duration::ZERO)),
+                        Ready::No if on == On::Worker => return Ok(Step::Wait(Duration::ZERO)),
                         Ready::No => {
                             self.meta.locks().note_not_ready(position);
                             tracing::warn!(
@@ -1987,8 +2035,9 @@ impl ClusterLocks {
         }
     }
 
-    /// A lock waits for changes that only a node which is away has: say which
-    /// one, and what can be done.
+    /// A lock waits for changes of a node that keeps its directories while it is
+    /// away: say which one, and what can be done. Not that it is away: this node
+    /// may be the one that is behind.
     fn warn_of_awaited_holders(&self, ino: Ino, position: &Position) {
         for (holder, dirs) in self.meta.awaited_holders(position) {
             tracing::warn!(
@@ -1996,10 +2045,12 @@ impl ClusterLocks {
                 ino,
                 holder,
                 ?dirs,
-                "the lock waits for changes that only node {holder} has, which holds these \
-                 directories and has not uploaded them. It is given once node {holder} is back. \
-                 If that node is gone for good: `constellation repair abandon TARGET \
-                 --node {holder} --force` on the root gives those changes up"
+                "the lock waits for changes that node {holder} made in these directories: this \
+                 node has not got them yet. If node {holder} runs, wait, or check that both nodes \
+                 reach the object store. If it is off, start it again with its data directory. \
+                 Only if it is gone for good: `constellation repair abandon` ends the wait (see \
+                 its --help), and what node {holder} had not uploaded is lost for good. `status` \
+                 (`locks.awaited_holders`) says whether this node is connected to it"
             );
         }
     }

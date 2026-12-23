@@ -2971,19 +2971,34 @@ impl Core {
 
     /// ADR-116: a floor from before a takeover may name a delegation whose grant
     /// never reached the log: the operator gave up the group that had it
-    /// (`repair abandon`), or the root was alone. No replica can reach that part,
-    /// nor see that it ended until a later delegation is in the table, and no lock
-    /// would be given until then. A root past its gate has every committed row of
-    /// the older epochs: its claim fetched what the log lacked, or waited, or was
-    /// told to go on without it (`backup`, S3 and S4;
-    /// `Stats::ttl_claims_without_tail` stays 0). So the grant is not one of
-    /// them, and what the holder kept of it runs again as new changes, under new
-    /// positions.
+    /// (`repair abandon`). No replica can reach that part, nor see that it ended
+    /// until a later delegation is in the table, and no lock would be given until
+    /// then.
+    ///
+    /// Why a grant that is not in the table past the gate never comes:
+    /// - a delegate acts only under a grant that is committed (plan 46 M1.2
+    ///   step 8b), in the log or in the root's group. If that rule goes, this
+    ///   must go too;
+    /// - the log has nothing of an older epoch that this replica has not. A claim
+    ///   reads the lease, then the log to its head, then swaps the very lease it
+    ///   read. The marker is created right after the replica's last segment, and
+    ///   fences the older epochs there. Without a marker the holder had released
+    ///   the lease, with its journal empty. (A claim of this node's own lease,
+    ///   released or run out, does not read the log: nobody had the lease since,
+    ///   so only this node appended to it. Nor does one of a lease with holder 0,
+    ///   which was never held: nothing writes one, and there is no older epoch.)
+    /// - what only the group had, the claim fetched, or waited for, or was told to
+    ///   go on without (`Stats::ttl_claims_without_tail` stays 0).
+    ///
+    /// What the delegate kept runs again as new changes, under new positions.
+    /// Until then the next holder of the lock reads without them, also what the
+    /// last one has seen: that is what an abandon means.
     fn lock_drop_ungranted(&self, p: &mut Position, replica: &dyn Replica) {
-        let Some(epoch) = self.lease.epoch() else {
+        // (None in a continuation epoch, whose hold no claim preceded.)
+        let Some(epoch) = self.lease.held_epoch() else {
             return;
         };
-        if p.streams.is_empty() || self.lease.held.is_none() || self.lease.gate.is_some() {
+        if p.streams.is_empty() || self.lease.gate.is_some() {
             return;
         }
         let table = replica.delegation_table();
@@ -3040,7 +3055,7 @@ impl Core {
     }
 
     /// Remember that a holder released `ino` at `position`.
-    fn lock_note_floor(&mut self, ino: Ino, position: &Position) {
+    pub(super) fn lock_note_floor(&mut self, ino: Ino, position: &Position) {
         if *position == Position::ZERO {
             return;
         }

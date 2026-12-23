@@ -620,7 +620,9 @@ enum RepairCommand {
     /// sticky/designated stream whose holder is gone (--gen, on the root),
     /// or every such stream of a node (--node, on the root). Rows only that
     /// group or holder held may be lost to the log; a returned holder
-    /// replays its copies by rid (refused ones become conflict copies). The
+    /// replays its copies by rid (refused ones become conflict copies). Until
+    /// then programs read the files without them, also under a file lock whose
+    /// previous holder had seen them. The
     /// log records the decision. A sticky or designated stream is ended
     /// after the read delegations its holder granted are recalled, or
     /// waited out (read_delegation_ttl_ms + the expiry margin).
