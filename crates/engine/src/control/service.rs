@@ -5,14 +5,18 @@
 //! exactly as it did behind the old line-JSON socket — and the router in
 //! [`super`] runs it on a blocking thread.
 
-use super::{fuse_requests_status, normalize_control_path, peer_addr_strings, EngineControl};
+use super::{
+    fuse_requests_status, normalize_control_path, peer_addr_strings, the_view_meant, EngineControl,
+};
 use crate::control_ack::{ControlAck, OutcomeUnknown};
 use crate::{
     backend, doctor, fsck, gc, held, leave, paths, snapshot, snapshot_batch, sync, writeback,
 };
 use constellation_control::proto::types as api;
-use constellation_control::proto::ControlError;
+use constellation_control::proto::{ControlError, ErrorKind};
 use constellation_store_s3::ChunkStore;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Where an operator sees whether a command on a delegation took effect.
@@ -86,7 +90,106 @@ pub(crate) fn snapshot_status(row: constellation_meta::SnapshotRow) -> api::Snap
     }
 }
 
+/// How long a `check` of `view.unmount` is answered after at most: the CSI driver
+/// gives a call 30 s, and learns the files' names only from an answer.
+const LOOK_ANSWER: Duration = Duration::from_secs(20);
+
+/// The views that a `check` looks at now, each on a thread of its own.
+#[derive(Default)]
+pub(crate) struct Looks(Arc<Mutex<BTreeSet<u64>>>);
+
+/// `view`'s entry in [`Looks`].
+struct Look(Arc<Mutex<BTreeSet<u64>>>, u64);
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+impl Looks {
+    /// What `publish` leaves, if it is done within `wait`; `None` if not. It goes
+    /// on then, and until it is done `view` gets no second one.
+    fn look(
+        &self,
+        view: u64,
+        wait: Duration,
+        publish: impl FnOnce() -> Vec<String> + Send + 'static,
+    ) -> Option<Vec<String>> {
+        if !self.0.lock().unwrap().insert(view) {
+            return None;
+        }
+        let look = Look(self.0.clone(), view);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let left = publish();
+            drop(look);
+            let _ = tx.send(left);
+        });
+        rx.recv_timeout(wait).ok()
+    }
+}
+
 impl EngineControl {
+    /// `view.unmount`. The look at what cannot be published comes before the
+    /// mount goes, while its user can still read the files. (Writes made after
+    /// it are not covered: the view's end tries them, and says what it loses.)
+    /// Forced, the unmount waits for no such look; a `check` is the look alone.
+    pub(crate) fn unmount_view(&self, p: &api::ViewUnmountParams) -> Result<String, ControlError> {
+        if p.check || !p.force {
+            let (views, closing) = (self.host.views(), self.host.closing());
+            let there = views.iter().map(|v| (v.id, &*v.mountpoint));
+            // (The mount of a closing one is gone already.)
+            let view = the_view_meant(p, there, &closing).filter(|id| !closing.contains(id));
+            // (A handover takes the views out of here; they go on.)
+            if p.check && self.host.handover_status().upgrading {
+                return Err(ControlError::unavailable("the engine is being upgraded"));
+            }
+            if p.check && view.is_none() {
+                return Err(ControlError::not_found(format!(
+                    "no view mounted at {}",
+                    p.mountpoint.display()
+                )));
+            }
+            // (Who asked gives up on a daemon that is silent for the limit.)
+            let stall = crate::shutdown_stall_limit() / 2;
+            let left = match view {
+                None => Vec::new(),
+                Some(id) if p.check => {
+                    let engine = self.engine.clone();
+                    let publish = move || engine.publish_left(Some(id), stall);
+                    let left = self.looks.look(id, LOOK_ANSWER, publish);
+                    left.ok_or_else(|| {
+                        let view = views.iter().find(|v| v.id == id);
+                        let view = view.and_then(|v| v.view.as_ref());
+                        let files = view.map_or_else(Vec::new, |v| v.unpublished_files());
+                        ControlError::unavailable(format!(
+                            "still trying to publish the writes of {}",
+                            crate::node::some_files(&files)
+                        ))
+                    })?
+                }
+                Some(id) => self.engine.publish_left(Some(id), stall),
+            };
+            if !left.is_empty() {
+                return Err(ControlError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "{} stays mounted: the writes of {} could not be published and would be \
+                         lost. Copy out what you need and rewrite, empty or delete the files, or \
+                         unmount with --force",
+                        p.mountpoint.display(),
+                        crate::node::some_files(&left)
+                    ),
+                ));
+            }
+        }
+        if p.check {
+            return Ok("no writes wait to be published".into());
+        }
+        self.host.unmount(p)
+    }
+
     /// `ino` for a person: its path, if it has one, and its number.
     fn name_of(&self, ino: constellation_fs_core::Ino) -> String {
         match self.meta.path_of(ino) {
@@ -1556,7 +1659,10 @@ impl EngineControl {
                 leave::refuse_open_epoch(&self.epochs).map_err(|e| e.to_string())?;
                 // The views close after the node has left, and can publish
                 // nothing then.
-                let left = tokio::task::block_in_place(|| self.engine.publish_left(None));
+                let left = tokio::task::block_in_place(|| {
+                    self.engine
+                        .publish_left(None, crate::shutdown_stall_limit())
+                });
                 if !left.is_empty() && !force {
                     return Err(format!(
                         "the writes of {} could not be published and would be lost. Rewrite, \
@@ -2426,6 +2532,85 @@ impl EngineControl {
         })
         .map_err(|e| format!("{e:#}"))?;
         serde_json::to_value(&report).map_err(|e| format!("{e:#}"))
+    }
+}
+
+#[cfg(test)]
+mod looks_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// A look that takes too long is not waited for, goes on alone, and makes room
+    /// for the next one when it ends, also by a panic. Other views have their own.
+    #[test]
+    fn a_view_is_looked_at_once_at_a_time() {
+        const NOW: Duration = Duration::ZERO;
+        const SOON: Duration = Duration::from_secs(30);
+        let looks = Looks::default();
+        for panics in [false, true] {
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let slow = move || {
+                let _ = ended.recv();
+                assert!(!panics, "(as the test wants)");
+                vec!["/f".to_string()]
+            };
+            assert_eq!(looks.look(1, NOW, slow), None);
+            assert_eq!(
+                looks.look(1, SOON, || vec!["a second look".to_string()]),
+                None
+            );
+            assert_eq!(looks.look(2, SOON, Vec::new), Some(vec![]));
+            end.send(()).unwrap();
+            let by = Instant::now() + SOON;
+            while !looks.0.lock().unwrap().is_empty() {
+                assert!(Instant::now() < by, "it never made room");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let left = looks.look(1, SOON, || vec!["/g".to_string()]);
+            assert_eq!(left, Some(vec!["/g".to_string()]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod view_meant_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Of two views at one place, whatever the order they are found in: the one
+    /// that was asked for, else the last that is still mounted. One elsewhere
+    /// never.
+    #[test]
+    fn a_view_is_named_by_its_id_or_as_the_one_mounted_there() {
+        let (m, n) = (Path::new("/m"), Path::new("/n"));
+        let view = |id| (id, m);
+        let elsewhere = (9, n);
+        let meant = |id, closing: &[u64], mut views: Vec<(u64, &Path)>| {
+            let mountpoint = "/m".into();
+            let asked = api::ViewUnmountParams {
+                mountpoint,
+                id,
+                ..Default::default()
+            };
+            let closing = closing.iter().copied().collect();
+            let found = the_view_meant(&asked, views.iter().copied(), &closing);
+            views.reverse();
+            assert_eq!(
+                found,
+                the_view_meant(&asked, views.iter().copied(), &closing)
+            );
+            found
+        };
+        let two = || vec![view(1), elsewhere, view(2)];
+        assert_eq!(meant(None, &[], two()), Some(2));
+        assert_eq!(meant(None, &[1], two()), Some(2));
+        assert_eq!(meant(None, &[2], two()), Some(1));
+        // (Whoever asks again wants to know whether it has ended.)
+        assert_eq!(meant(None, &[1, 2], two()), Some(2));
+        assert_eq!(meant(Some(1), &[1], two()), Some(1));
+        assert_eq!(meant(Some(2), &[2], two()), Some(2));
+        assert_eq!(meant(Some(9), &[], two()), None);
+        assert_eq!(meant(None, &[], vec![elsewhere]), None);
     }
 }
 

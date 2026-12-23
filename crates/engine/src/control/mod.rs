@@ -118,6 +118,23 @@ pub struct HostView {
     pub view: Option<Arc<View>>,
 }
 
+/// Which of `views`, by id and mountpoint, is to be unmounted
+/// ([`api::ViewUnmountParams::id`]).
+pub fn the_view_meant<'a>(
+    asked: &api::ViewUnmountParams,
+    views: impl IntoIterator<Item = (u64, &'a std::path::Path)>,
+    closing: &std::collections::BTreeSet<u64>,
+) -> Option<u64> {
+    let mut there = views
+        .into_iter()
+        .filter(|(_, mountpoint)| *mountpoint == asked.mountpoint)
+        .map(|(id, _)| id);
+    match asked.id {
+        Some(asked) => there.find(|id| *id == asked),
+        None => there.max_by_key(|id| (!closing.contains(id), *id)),
+    }
+}
+
 /// What only the host of an engine can do (see the module docs). Every
 /// method may block (a FUSE unmount joins its session thread); the router
 /// calls them on blocking threads.
@@ -184,6 +201,7 @@ pub trait ControlHost: Send + Sync + 'static {
 
 /// The engine's control service. See the module docs.
 pub struct EngineControl {
+    pub(crate) looks: service::Looks,
     pub(crate) engine: Arc<Engine>,
     pub(crate) host: Arc<dyn ControlHost>,
     pub(crate) version: String,
@@ -252,6 +270,7 @@ impl EngineControl {
     ) -> Arc<EngineControl> {
         let e = &engine;
         Arc::new(EngineControl {
+            looks: Default::default(),
             meta: e.meta().clone(),
             cache: e.cache().clone(),
             staging_budget: e.staging_budget().clone(),
@@ -862,7 +881,7 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
 
     // ---- view ----
     unary::<ViewMount>(r, svc, |s, call, p| s.host.mount(&p, call.fd));
-    unary::<ViewUnmount>(r, svc, |s, _, p| s.host.unmount(&p).map(Ack::new));
+    unary::<ViewUnmount>(r, svc, |s, _, p| s.unmount_view(&p).map(Ack::new));
     unary::<ViewList>(r, svc, |s, _, p| {
         let closing = s.host.closing();
         let mut views: Vec<ViewInfo> = s

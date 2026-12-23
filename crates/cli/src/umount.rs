@@ -8,7 +8,8 @@
 //! how long something takes. For a view that is (at the unmount)
 //!
 //! - *mounted*: the kernel or `fusermount` refused the unmount (busy, no
-//!   permission), or the daemon did not get to it;
+//!   permission), the daemon did because writes would be lost (`--force`
+//!   unmounts all the same), or it did not get to it;
 //! - *closing*: its mount is gone, but files on it are open, or its last writes
 //!   are being published ([`api::ViewInfo::closing`]);
 //! - *ended*;
@@ -51,10 +52,11 @@ pub(crate) async fn cmd_umount(
     target: FsPath,
     state_dir: Option<PathBuf>,
     no_wait: bool,
+    force: bool,
 ) -> Result<()> {
     let resolved = resolve(&target)?;
     let patience = constellation_engine::shutdown_stall_limit();
-    umount_resolved(target.raw(), resolved, state_dir, no_wait, patience).await
+    umount_resolved(target.raw(), resolved, state_dir, no_wait, force, patience).await
 }
 
 /// [`cmd_umount`] of `target`, already resolved against the registry. However
@@ -65,10 +67,14 @@ async fn umount_resolved(
     resolved: target::Target,
     state_dir: Option<PathBuf>,
     no_wait: bool,
+    force: bool,
     patience: std::time::Duration,
 ) -> Result<()> {
     let mut lost = std::collections::BTreeMap::new();
-    let ended = umount_views(target, resolved, state_dir, no_wait, patience, &mut lost).await;
+    let ended = umount_views(
+        target, resolved, state_dir, no_wait, force, patience, &mut lost,
+    )
+    .await;
     if lost.is_empty() {
         return ended;
     }
@@ -86,6 +92,7 @@ async fn umount_views(
     resolved: target::Target,
     state_dir: Option<PathBuf>,
     no_wait: bool,
+    force: bool,
     patience: std::time::Duration,
     lost_files: &mut std::collections::BTreeMap<u64, String>,
 ) -> Result<()> {
@@ -142,6 +149,8 @@ async fn umount_views(
             api::ViewUnmountParams {
                 mountpoint: mountpoint.clone(),
                 id: Some(view.id),
+                force,
+                check: false,
             },
             Some(patience.saturating_sub(last_answer.elapsed())),
         )
@@ -162,7 +171,7 @@ async fn umount_views(
                 continue;
             }
             Ok(Err(error)) if control::went_away(&error) => error.to_string(),
-            Ok(Err(error)) if control::is_unmounted_with_loss(&error) => {
+            Ok(Err(error)) if error.is_unmounted_with_loss() => {
                 lost_files.insert(view.id, error.message);
                 continue;
             }
@@ -541,6 +550,7 @@ mod tests {
                     resolve("myfs:/sub"),
                     Some(state_dir.clone()),
                     false,
+                    false,
                     SILENCE * 100,
                 ),
             )
@@ -576,6 +586,7 @@ mod tests {
                 "myfs",
                 resolve("myfs"),
                 Some(state_dir.clone()),
+                false,
                 false,
                 SILENCE * 100,
             ))
@@ -683,6 +694,7 @@ mod tests {
                     target,
                     resolved,
                     Some(state_dir.clone()),
+                    false,
                     false,
                     SILENCE * 60,
                 );
@@ -797,6 +809,10 @@ mod tests {
 
         /// What `umount /` says as it fails.
         fn umount(&self, no_wait: bool) -> Option<String> {
+            self.umount_with(no_wait, false)
+        }
+
+        fn umount_with(&self, no_wait: bool, force: bool) -> Option<String> {
             let resolved = manager::Manager::at(
                 self.root.path().join("registry.toml"),
                 constellation_platform::native().clone(),
@@ -804,7 +820,7 @@ mod tests {
             .resolve("/")
             .unwrap();
             let state_dir = Some(self.root.path().join("state"));
-            let umount = umount_resolved("/", resolved, state_dir, no_wait, SILENCE);
+            let umount = umount_resolved("/", resolved, state_dir, no_wait, force, SILENCE);
             let limit = std::time::Duration::from_secs(90);
             let ended = self
                 .rt
@@ -871,7 +887,7 @@ mod tests {
                 Some(if asked.id == Some(1) && told == Told::Ended {
                     Err(ControlError::not_found("no view mounted"))
                 } else if asked.id == Some(1) && told != Told::Listed {
-                    Err(control::unmounted_with_loss("lost /f"))
+                    Err(ControlError::unmounted_with_loss("lost /f"))
                 } else if told == Told::ThenRefused {
                     Err(ControlError::failed("refused"))
                 } else {
@@ -914,6 +930,44 @@ mod tests {
         let error = StandInDaemon::new(list, unmount).umount(false);
         assert_eq!(error.as_deref(), Some("busy Some(2); busy Some(1)"));
         assert_eq!(*asked.lock().unwrap(), [Some(2), Some(1)]);
+    }
+
+    /// The daemon keeps a view mounted that would lose writes; `umount` says why,
+    /// and that is no reason not to unmount the other. `--force` is passed on.
+    #[test]
+    fn umount_loses_writes_only_if_forced() {
+        for force in [false, true] {
+            let views = std::sync::Arc::new(std::sync::Mutex::new(vec![view(1), view(2)]));
+            let listed = views.clone();
+            let list = move || {
+                Some(Ok(api::ViewListing {
+                    views: listed.lock().unwrap().clone(),
+                    ..Default::default()
+                }))
+            };
+            let mounted = views.clone();
+            let unmount = move |asked: api::ViewUnmountParams| {
+                assert!(!asked.check, "it would unmount nothing");
+                if asked.id == Some(2) && !asked.force {
+                    let kind = constellation_control::ErrorKind::Conflict;
+                    return Some(Err(ControlError::new(kind, "2 would lose /f")));
+                }
+                mounted.lock().unwrap().retain(|v| Some(v.id) != asked.id);
+                Some(match asked.id {
+                    Some(2) => Err(ControlError::unmounted_with_loss("2 lost /f")),
+                    _ => Ok(api::Ack::new("unmounted")),
+                })
+            };
+            let error = StandInDaemon::new(list, unmount).umount_with(false, force);
+            let said = if force {
+                "2 lost /f"
+            } else {
+                "2 would lose /f"
+            };
+            assert_eq!(error.as_deref(), Some(said));
+            let left: Vec<u64> = views.lock().unwrap().iter().map(|v| v.id).collect();
+            assert_eq!(left, if force { vec![] } else { vec![2] });
+        }
     }
 
     /// A daemon that drains for its exit is followed by another one: how the
@@ -1199,7 +1253,14 @@ mod tests {
         .unwrap();
         let umount = || {
             let state_dir = Some(state_dir.clone());
-            let umount = umount_resolved("/", resolved.clone(), state_dir, no_wait, SILENCE * 100);
+            let umount = umount_resolved(
+                "/",
+                resolved.clone(),
+                state_dir,
+                no_wait,
+                false,
+                SILENCE * 100,
+            );
             let limit = std::time::Duration::from_secs(120);
             let ended = rt.block_on(async { tokio::time::timeout(limit, umount).await });
             ended.expect("umount hung")

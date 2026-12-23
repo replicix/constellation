@@ -227,9 +227,199 @@ fn code<T>(r: Result<T, Status>) -> tonic::Code {
 }
 
 fn dev(mounter: &FakeMounter, path: &Path) -> u64 {
-    match mounter.state(path) {
+    match mounter.state(path).unwrap() {
         MountState::Alive { dev, .. } => dev,
         other => panic!("{} is {other:?}", path.display()),
+    }
+}
+
+/// The mount and the view stay while the engine has writes it cannot publish,
+/// or cannot be asked and still serves the mount; a dead mount holds up nothing.
+#[tokio::test]
+async fn an_unstage_that_would_lose_writes_is_refused() {
+    let rig = Rig::new();
+    let control = rig.plant().await;
+    let staging = rig.staging();
+    rig.stage(&staging).await.unwrap();
+    let still_there = || {
+        assert!(rig.mounter.mount_at(&staging).is_some(), "unmounted");
+        assert!(rig.node.state.get(&volume_id()).is_some(), "forgotten");
+    };
+
+    control.set_unpublished(&["/volumes/pvc-a/f (EIO)"]);
+    for _ in 0..2 {
+        let refused = rig.unstage().await.unwrap_err();
+        assert!(
+            refused.message().contains("/volumes/pvc-a/f (EIO)"),
+            "{refused}"
+        );
+        assert_eq!(control.view_mountpoints().len(), 1, "the view ended");
+        still_there();
+    }
+    control.set_unpublished(&[]);
+    rig.engines.forget_unit(&rig.unit()).await.unwrap();
+    assert_eq!(code(rig.unstage().await), tonic::Code::Unavailable);
+    still_there();
+
+    // Gone for good, with what it had: said once.
+    rig.mounter.kill(&staging);
+    assert_eq!(code(rig.unstage().await), tonic::Code::Unknown);
+    assert!(rig.mounter.mount_at(&staging).is_none());
+    rig.unstage().await.unwrap();
+    assert!(rig.node.state.get(&volume_id()).is_none());
+}
+
+/// A mount is given up only when nobody serves it and its engine cannot be
+/// reached: not over the engine's refusal, and not for an error of its root.
+#[tokio::test]
+async fn a_mount_that_may_be_alive_is_not_unstaged() {
+    for dead in [false, true] {
+        let rig = Rig::new();
+        let control = rig.plant().await;
+        let staging = rig.staging();
+        rig.stage(&staging).await.unwrap();
+        let refused = |reason: Result<(), Status>| {
+            let reason = reason.unwrap_err();
+            assert!(rig.mounter.mount_at(&staging).is_some(), "{reason}");
+            reason
+        };
+
+        control.set_unpublished(&["/volumes/pvc-a/f (EIO)"]);
+        if dead {
+            rig.mounter.kill(&staging);
+        } else {
+            rig.mounter.set_failing(&staging, true);
+        }
+        let reason = refused(rig.unstage().await);
+        assert!(reason.message().contains("pvc-a/f (EIO)"), "{reason}");
+        if !dead {
+            rig.engines.set_unreachable(true);
+            refused(rig.unstage().await);
+            rig.engines.forget_unit(&rig.unit()).await.unwrap();
+            rig.engines.set_unreachable(false);
+            refused(rig.unstage().await);
+        }
+    }
+}
+
+/// Lost with the view after all, whether the unstage ends it or it ended before
+/// (its mount was dead): said once, and the retry finds nothing left to do. Of
+/// what another start of the engine served, nobody knows; that is said, too.
+#[tokio::test]
+async fn an_unstage_that_lost_writes_says_so_once() {
+    for (ended, restarted) in [(false, false), (true, false), (true, true)] {
+        let rig = Rig::new();
+        let control = rig.plant().await;
+        let staging = rig.staging();
+        rig.stage(&staging).await.unwrap();
+        if ended {
+            control.set_unpublished(&["/volumes/pvc-a/f (EIO)"]);
+            rig.mounter.kill(&staging);
+            control.end_views();
+        } else {
+            control.lose_after_check("/volumes/pvc-a/f (EIO)");
+        }
+        if restarted {
+            control.restart();
+        }
+        let failed = rig.unstage().await.unwrap_err();
+        if restarted {
+            assert_eq!(failed.code(), tonic::Code::Unknown, "{failed}");
+        } else {
+            assert_eq!(failed.code(), tonic::Code::DataLoss, "{failed}");
+            assert!(failed.message().contains("pvc-a/f (EIO)"), "{failed}");
+        }
+        rig.unstage().await.expect("the retry");
+        assert!(rig.node.state.get(&volume_id()).is_none(), "still staged");
+    }
+}
+
+/// A view that still publishes after the unmount has not ended, and an engine
+/// that is not ready is asked all the same: the volume is unstaged once the
+/// engine has said how the view ended.
+#[tokio::test]
+async fn an_unstage_waits_for_the_views_end() {
+    for lost in [false, true] {
+        let rig = Rig::new();
+        let control = rig.plant().await;
+        rig.stage(&rig.staging()).await.unwrap();
+        control.set_lingering();
+        for unreachable in [false, true] {
+            rig.engines.set_unready(!unreachable);
+            assert_eq!(code(rig.unstage().await), tonic::Code::Unavailable);
+            assert!(rig.node.state.get(&volume_id()).is_some(), "forgotten");
+            // (Unmounted by now.)
+            rig.engines.set_unreachable(!unreachable);
+        }
+        rig.engines.set_unready(true);
+        if lost {
+            control.set_unpublished(&["/volumes/pvc-a/f (EIO)"]);
+        }
+        control.end_views();
+        if lost {
+            assert_eq!(code(rig.unstage().await), tonic::Code::DataLoss);
+        }
+        rig.unstage().await.unwrap();
+        assert!(rig.node.state.get(&volume_id()).is_none(), "still staged");
+    }
+}
+
+/// Another's view at the staging path, whose mount is served: its writes are not
+/// given up for the volume that is to be staged there.
+#[tokio::test]
+async fn a_stage_does_not_force_out_a_view_that_is_served() {
+    let rig = Rig::new();
+    let control = rig.plant().await;
+    let staging = rig.staging();
+    rig.stage(&staging).await.unwrap();
+    control.relabel_views(LABEL_VOLUME_ID, "another");
+    control.set_unpublished(&["/f (EIO)"]);
+    rig.node.state.remove(&volume_id()).unwrap();
+    let refused = rig.stage(&staging).await.unwrap_err();
+    assert!(refused.message().contains("/f (EIO)"), "{refused}");
+    assert_eq!(control.view_mountpoints().len(), 1, "forced out");
+    assert!(rig.mounter.mount_at(&staging).is_some(), "unmounted");
+}
+
+/// A view that is being handed to the next engine is not listed, and has not ended.
+#[tokio::test]
+async fn an_unstage_waits_for_a_handover() {
+    let rig = Rig::new();
+    let control = rig.plant().await;
+    rig.stage(&rig.staging()).await.unwrap();
+    control.hand_over();
+    assert_eq!(code(rig.unstage().await), tonic::Code::Unavailable);
+    assert!(rig.node.state.get(&volume_id()).is_some(), "forgotten");
+}
+
+/// A volume whose mount died is staged again, also if its last view lost writes
+/// or never ended: that is said once, by the stage. One that went with its engine
+/// is no reason to fail.
+#[tokio::test]
+async fn a_restage_says_once_what_the_dead_mount_lost() {
+    for (ended, restarted) in [(false, false), (true, false), (true, true)] {
+        let rig = Rig::new();
+        let control = rig.plant().await;
+        let (staging, target) = (rig.staging(), rig.target(1));
+        rig.stage(&staging).await.unwrap();
+        control.set_unpublished(&["/volumes/pvc-a/f (EIO)"]);
+        rig.mounter.kill(&staging);
+        if ended {
+            control.end_views();
+        }
+        if restarted {
+            control.restart();
+        } else {
+            let failed = rig.publish(&target, Mode::MultiNodeMultiWriter).await;
+            let failed = failed.unwrap_err();
+            assert_eq!(failed.code(), tonic::Code::DataLoss, "{failed}");
+            assert!(failed.message().contains("pvc-a/f (EIO)"), "{failed}");
+        }
+        control.set_unpublished(&[]);
+        let again = rig.publish(&target, Mode::MultiNodeMultiWriter).await;
+        again.expect("the retry");
+        rig.unpublish(&target).await.unwrap();
+        rig.unstage().await.unwrap();
     }
 }
 
@@ -469,7 +659,7 @@ async fn a_dead_staging_mount_is_restaged_on_the_next_publish() {
 
     rig.engines.crash(&rig.unit());
     rig.mounter.kill(&staging);
-    assert_eq!(rig.mounter.state(&target), MountState::Dead);
+    assert_eq!(rig.mounter.state(&target).unwrap(), MountState::Dead);
     assert!(rig
         .health()
         .await
@@ -510,7 +700,7 @@ async fn a_dead_staging_mount_is_restaged_on_the_next_publish() {
     assert_eq!(control.fds_received(), 3);
     assert_eq!(control.unlocks(), 3);
     assert!(matches!(
-        rig.mounter.state(&staging),
+        rig.mounter.state(&staging).unwrap(),
         MountState::Alive { .. }
     ));
 }
@@ -857,7 +1047,7 @@ async fn a_restarted_plugin_cannot_unlock_a_crashed_engine_without_a_secret() {
     assert_eq!(control.unlocks(), 2);
     assert!(!control.is_gated());
     assert!(matches!(
-        rig.mounter.state(&staging),
+        rig.mounter.state(&staging).unwrap(),
         MountState::Alive { .. }
     ));
 }
@@ -1097,6 +1287,13 @@ impl NodeEngines for SlowAnnotations {
     ) -> Result<Option<engines::NodeEngine>, constellation_control::proto::ControlError> {
         self.0.existing(unit).await
     }
+    async fn serving_view(
+        &self,
+        unit: &str,
+        pod: &str,
+    ) -> Result<Option<engines::NodeEngine>, constellation_control::proto::ControlError> {
+        self.0.serving_view(unit, pod).await
+    }
     async fn set_view_count(
         &self,
         unit: &str,
@@ -1167,6 +1364,13 @@ impl NodeEngines for HungAnnotations {
     ) -> Result<Option<engines::NodeEngine>, constellation_control::proto::ControlError> {
         self.0.existing(unit).await
     }
+    async fn serving_view(
+        &self,
+        unit: &str,
+        pod: &str,
+    ) -> Result<Option<engines::NodeEngine>, constellation_control::proto::ControlError> {
+        self.0.serving_view(unit, pod).await
+    }
     async fn set_view_count(
         &self,
         unit: &str,
@@ -1230,6 +1434,8 @@ use constellation_control::proto::types::HandoffPhase;
 async fn a_drifted_engine_pod_hands_its_views_to_a_replacement() {
     let rig = Rig::new();
     let old = rig.plant().await;
+    // (The next engine counts its starts anew.)
+    old.restart();
     let staging = rig.staging();
     rig.stage(&staging).await.unwrap();
     let target = rig.target(1);
@@ -1259,11 +1465,13 @@ async fn a_drifted_engine_pod_hands_its_views_to_a_replacement() {
     assert_eq!(new.view_mountpoints(), [staging.display().to_string()]);
     assert_eq!(dev(&rig.mounter, &staging), mount, "the same mount");
     assert!(matches!(
-        rig.mounter.state(&target),
+        rig.mounter.state(&target).unwrap(),
         MountState::Alive { .. }
     ));
     let record = rig.node.state.get(&volume_id()).unwrap();
     assert_eq!(record.unit, rig.unit());
+    let listed = new.view_list(Default::default()).await.unwrap();
+    assert_eq!(record.view, Some((listed.incarnation, listed.views[0].id)));
     assert_eq!(rig.engines.view_count(&rig.unit()), Some(1));
     assert!(rig.health().await.is_empty());
     // Converged: the next pass has nothing to do, and the volume unstages

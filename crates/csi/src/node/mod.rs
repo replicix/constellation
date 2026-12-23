@@ -86,7 +86,7 @@ use crate::engine_pods::pool_label;
 use constellation_control::proto::types::{
     MountSource, MountViewOpts, ViewListParams, ViewMountParams, ViewStatsParams, ViewUnmountParams,
 };
-use constellation_control::proto::ErrorKind;
+use constellation_control::proto::{ControlError, ErrorKind};
 pub use engines::{
     Drain, Drift, InMemoryNodeEngines, NodeEngine, NodeEngines, Replacement, UnitPod,
 };
@@ -255,16 +255,20 @@ impl NodeService {
     }
 
     /// What is mounted at `path`, bounded by [`PROBE_TIMEOUT`] (a `stat`
-    /// of a FUSE mount waits for its server).
+    /// of a FUSE mount waits for its server). [`Probe::Wedged`] for an error, too.
     async fn probe(&self, path: &Path) -> Probe {
         let mounter = self.mounter.clone();
         let path = path.to_path_buf();
         let look = tokio::task::spawn_blocking(move || mounter.state(&path));
         match tokio::time::timeout(PROBE_TIMEOUT, look).await {
-            Ok(Ok(state)) => Probe::State(state),
+            Ok(Ok(Ok(state))) => Probe::State(state),
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(error = %e, "a mount may be served, but its root fails");
+                Probe::Wedged
+            }
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "the mount probe panicked");
-                Probe::State(MountState::NotMounted)
+                Probe::Wedged
             }
             Err(_) => Probe::Wedged,
         }
@@ -280,6 +284,98 @@ impl NodeService {
             .await
             .map_err(|e| Status::internal(format!("{what}: {e}")))?
             .map_err(|e| Status::internal(format!("{what}: {e}")))
+    }
+
+    /// Before `record`'s staging mount goes: its engine publishes the writes that
+    /// still wait. An error when it cannot, with the files' names, or when it
+    /// cannot be asked: the mount stays, and kubelet's retry tries again. Not for
+    /// a mount nobody serves with its engine out of reach: the writes went with it.
+    async fn nothing_to_lose(
+        &self,
+        engines: &dyn NodeEngines,
+        record: &VolumeRecord,
+    ) -> Result<(), Status> {
+        let answer = match engines.serving_view(&record.unit, &record.pod).await {
+            Ok(Some(engine)) => {
+                let check = ViewUnmountParams {
+                    mountpoint: record.staging_path.clone(),
+                    check: true,
+                    ..Default::default()
+                };
+                engine.client.view_unmount(check).await.map(drop)
+            }
+            _ if !self.probe(&record.staging_path).await.served() => Ok(()),
+            Ok(None) => Err(ControlError::unavailable("there is no such pod")),
+            Err(e) => Err(e),
+        };
+        match answer {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(status(
+                &format!(
+                    "not unmounted: engine pod {} did not confirm that no writes would be lost",
+                    record.pod
+                ),
+                e,
+            )),
+        }
+    }
+
+    /// Unmount the view at `staging`, `view` by its record, and say how it
+    /// ended. An error as long as it goes on: it still tries to publish.
+    async fn end_view(
+        &self,
+        engine: &NodeEngine,
+        staging: &Path,
+        view: Option<(u32, u64)>,
+        force: bool,
+    ) -> Result<Ended, Status> {
+        let unmount = ViewUnmountParams {
+            mountpoint: staging.to_path_buf(),
+            force,
+            ..Default::default()
+        };
+        match engine.client.view_unmount(unmount).await {
+            Ok(_) => {}
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) if e.is_unmounted_with_loss() => return Ok(Ended::Lost(e.message)),
+            Err(e) => return Err(status(&format!("view.unmount on {}", engine.pod), e)),
+        }
+        let mut now = engine
+            .client
+            .view_list(ViewListParams::default())
+            .await
+            .map_err(|e| status(&format!("view.list on {}", engine.pod), e))?;
+        // (A handover takes the views out of the list; they go on.)
+        if now.upgrading {
+            return Err(Status::unavailable(format!(
+                "unmounted, but engine pod {} is being upgraded",
+                engine.pod
+            )));
+        }
+        if now
+            .views
+            .iter()
+            .any(|v| Path::new(&v.mountpoint) == staging)
+        {
+            return Err(Status::unavailable(format!(
+                "unmounted, but engine pod {} still publishes the last writes",
+                engine.pod
+            )));
+        }
+        Ok(match view {
+            Some((incarnation, _)) if incarnation != now.incarnation => Ended::Unknown,
+            Some((_, id)) => now.lost.remove(&id).map_or(Ended::Published, Ended::Lost),
+            None => Ended::Published,
+        })
+    }
+
+    /// How `record`'s view ended is told once: a retry finds no view to ask about.
+    fn said(&self, mut record: VolumeRecord) -> Result<(), Status> {
+        record.view = None;
+        self.state
+            .put(record)
+            .map_err(internal("recording the volume"))
     }
 
     async fn unmount(&self, path: &Path) -> Result<bool, Status> {
@@ -562,30 +658,42 @@ impl NodeService {
             .view_list(ViewListParams::default())
             .await
             .map_err(|e| status(&format!("view.list on {}", engine.pod), e))?;
-        if let Some(view) = views
+        let stale = views
             .views
             .iter()
-            .find(|v| Path::new(&v.mountpoint) == staging)
-        {
+            .find(|v| Path::new(&v.mountpoint) == staging);
+        let served = self.probe(staging).await.served();
+        if let Some(view) = stale {
             let ours = view.labels.get(LABEL_VOLUME_ID).map(String::as_str) == Some(volume_id);
-            if ours && self.probe(staging).await.served() {
+            if ours && served {
                 tracing::info!(volume_id, staging = %staging.display(), pod = %engine.pod,
                     "adopting a view staged before this plugin lost its record");
+                record.view = Some((views.incarnation, view.id));
                 self.record_and_keep(record, &pool, credentials)?;
                 self.record_views(engines, &engine.unit, &engine.pod).await;
                 return Ok(());
             }
-            match engine
-                .client
-                .view_unmount(ViewUnmountParams {
-                    mountpoint: staging.to_path_buf(),
-                    id: None,
-                })
-                .await
-            {
-                Ok(_) => {}
-                Err(e) if e.kind == ErrorKind::NotFound => {}
-                Err(e) => return Err(status("ending a stale view at the staging path", e)),
+        }
+        let old = self.state.get(volume_id);
+        let old = old.filter(|r| r.staging_path == staging);
+        let known = old.as_ref().and_then(|r| r.view);
+        let view = known.or(stale.map(|v| (views.incarnation, v.id)));
+        if view.is_some() {
+            // (Nobody can repair files on a mount that is not served.)
+            match self.end_view(&engine, staging, view, !served).await? {
+                Ended::Published => {}
+                Ended::Lost(lost) => {
+                    if let Some(old) = old {
+                        self.said(old)?;
+                    }
+                    return Err(Status::data_loss(format!(
+                        "the volume's last view at {} is gone: {lost}",
+                        staging.display()
+                    )));
+                }
+                Ended::Unknown => tracing::warn!(volume_id, staging = %staging.display(),
+                    "the volume's last view went with its engine; writes of failed closes, if it \
+                     had any, are lost (that engine's log names their files)"),
             }
         }
 
@@ -640,14 +748,17 @@ impl NodeService {
                 fd,
             )
             .await;
-        if let Err(e) = mounted {
-            // The mount waits for a `FUSE_INIT` nobody will answer; the
-            // descriptor is closed, so it is already aborted.
-            if let Err(u) = self.unmount(staging).await {
-                tracing::warn!(error = %u, "unmounting the failed staging mount");
+        let mounted = match mounted {
+            Ok(view) => view,
+            Err(e) => {
+                // The mount waits for a `FUSE_INIT` nobody will answer; the
+                // descriptor is closed, so it is already aborted.
+                if let Err(u) = self.unmount(staging).await {
+                    tracing::warn!(error = %u, "unmounting the failed staging mount");
+                }
+                return Err(status(&format!("view.mount on {}", engine.pod), e));
             }
-            return Err(status(&format!("view.mount on {}", engine.pod), e));
-        }
+        };
         // The engine took the view; its session must answer the mount.
         if let Probe::State(state @ (MountState::Dead | MountState::NotMounted)) =
             self.probe(staging).await
@@ -659,7 +770,7 @@ impl NodeService {
                 .client
                 .view_unmount(ViewUnmountParams {
                     mountpoint: staging.to_path_buf(),
-                    id: None,
+                    ..Default::default()
                 })
                 .await;
             return Err(Status::internal(format!(
@@ -669,11 +780,21 @@ impl NodeService {
             )));
         }
         // 4. Recorded.
+        record.view = Some((views.incarnation, mounted.id));
         self.record_and_keep(record, &pool, credentials)?;
         self.record_views(engines, &engine.unit, &engine.pod).await;
         tracing::info!(volume_id, staging = %staging.display(), pod = %engine.pod, "staged");
         Ok(())
     }
+}
+
+/// How a view ended ([`NodeService::end_view`]).
+enum Ended {
+    Published,
+    /// It lost writes: which.
+    Lost(String),
+    /// The engine that served it is gone.
+    Unknown,
 }
 
 /// `unit`'s gate in `gates` ([`NodeService::unit_gates`]).
@@ -882,35 +1003,57 @@ impl NodeRpc for NodeService {
                 Some(unit) => Some(self.shared_gate(&unit).await),
                 None => None,
             };
-            // The plugin made the mount; unmounting it also ends the engine's
-            // session on it (the kernel aborts the connection).
-            self.unmount(&staging).await?;
-            let Some(record) = self
+            let record = self
                 .state
                 .get(&req.volume_id)
-                .filter(|r| r.staging_path == staging)
-            else {
+                .filter(|r| r.staging_path == staging);
+            if let (Some(record), Some(engines)) = (&record, &self.engines) {
+                self.nothing_to_lose(engines.as_ref(), record).await?;
+            }
+            // The plugin made the mount; unmounting it also ends the engine's
+            // session on it (the kernel aborts the connection).
+            let unmounted = self.unmount(&staging).await?;
+            let Some(record) = record else {
+                if unmounted {
+                    tracing::warn!(volume_id = %req.volume_id, staging = %staging.display(),
+                        "unstaged a volume that this plugin has no record of: no engine was \
+                         asked whether all its writes are published");
+                }
                 return Ok(Response::new(NodeUnstageVolumeResponse {}));
             };
             if let Some(engines) = &self.engines {
-                // And the view goes from the engine — at once, ended or not.
-                match engines.existing(&record.unit).await {
-                    Ok(Some(engine)) => match engine
-                        .client
-                        .view_unmount(ViewUnmountParams {
-                            mountpoint: staging.clone(),
-                            id: None,
-                        })
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(e) if e.kind == ErrorKind::NotFound => {}
-                        Err(e) => return Err(status(&format!("view.unmount on {}", engine.pod), e)),
-                    },
-                    // A pod that is gone took its views with it.
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!(pod = %record.pod, error = %e,
-                        "the engine pod is unreachable; its view of the unstaged volume goes with it"),
+                // And the view goes from the engine. (Forced: the engine was asked
+                // before, and the mount is gone.)
+                let ended = match engines.serving_view(&record.unit, &record.pod).await {
+                    Ok(Some(engine)) => self.end_view(&engine, &staging, record.view, true).await?,
+                    Ok(None) if record.view.is_some() => Ended::Unknown,
+                    Ok(None) => Ended::Published,
+                    Err(e) => {
+                        return Err(status(
+                            &format!(
+                                "unmounted, but engine pod {} cannot be asked whether all writes \
+                                 are published; if it does not come back, delete it",
+                                record.pod
+                            ),
+                            e,
+                        ))
+                    }
+                };
+                match ended {
+                    Ended::Published => {}
+                    Ended::Lost(lost) => {
+                        self.said(record)?;
+                        return Err(Status::data_loss(format!("unmounted, but {lost}")));
+                    }
+                    Ended::Unknown => {
+                        let pod = record.pod.clone();
+                        self.said(record)?;
+                        return Err(Status::unknown(format!(
+                            "unmounted, but the engine that served the volume (pod {pod}) is gone: \
+                             writes of failed closes, if there were any, are lost, and only its \
+                             log names the files"
+                        )));
+                    }
                 }
                 self.state
                     .remove(&req.volume_id)
@@ -1199,7 +1342,7 @@ impl NodeRpc for NodeService {
                 VolumeHealthErrorType::Degraded,
                 "Unresponsive",
                 format!(
-                    "the staging mount {} did not answer within {PROBE_TIMEOUT:?}",
+                    "the staging mount {} does not answer, or with an error",
                     record.staging_path.display()
                 ),
             )),

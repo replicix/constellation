@@ -122,6 +122,10 @@ pub struct ControlError {
     pub remediation: Option<String>,
 }
 
+/// The key in the details of an unmount that lost writes, which tells it from a
+/// refused one.
+const UNMOUNTED: &str = "unmounted";
+
 impl ControlError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> ControlError {
         ControlError {
@@ -147,6 +151,18 @@ impl ControlError {
 
     pub fn unsupported(message: impl Into<String>) -> ControlError {
         ControlError::new(ErrorKind::Unsupported, message).with_code(Code::NotSupported)
+    }
+
+    /// `view.unmount`'s answer for a view that is gone and lost writes.
+    pub fn unmounted_with_loss(message: impl Into<String>) -> ControlError {
+        ControlError::failed(message).with_details(serde_json::json!({ UNMOUNTED: true }))
+    }
+
+    /// Whether this is [`Self::unmounted_with_loss`]'s, not of a view that stays
+    /// mounted.
+    pub fn is_unmounted_with_loss(&self) -> bool {
+        let details = self.details.as_ref();
+        details.is_some_and(|details| details.0.get(UNMOUNTED).is_some())
     }
 
     pub fn failed(message: impl Into<String>) -> ControlError {

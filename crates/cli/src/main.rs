@@ -221,6 +221,10 @@ enum Command {
         /// for it).
         #[arg(long)]
         no_wait: bool,
+        /// Unmount even if the writes of some files cannot be published:
+        /// they are lost, and named. Without it such a view stays mounted.
+        #[arg(long)]
+        force: bool,
     },
     /// Permanently remove a registered filesystem: leave the cluster (if
     /// ever mounted), detach every view, delete the state dir, and drop
@@ -2559,7 +2563,8 @@ fn run() -> Result<()> {
             target,
             state_dir,
             no_wait,
-        } => rt.block_on(umount::cmd_umount(target, state_dir, no_wait)),
+            force,
+        } => rt.block_on(umount::cmd_umount(target, state_dir, no_wait, force)),
         Command::Export { name, force } => rt.block_on(cmd_export(name, force)),
     }
 }

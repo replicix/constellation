@@ -2866,6 +2866,21 @@ impl NodeEngines for NodeEnginePods {
         }
     }
 
+    async fn serving_view(
+        &self,
+        unit: &str,
+        pod: &str,
+    ) -> Result<Option<NodeEngine>, ControlError> {
+        let pods = self.unit_pods(unit).await?;
+        match pods
+            .iter()
+            .find(|p| p.metadata.name.as_deref() == Some(pod))
+        {
+            Some(pod) => self.dial(pod, unit).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn rotate(&self, unit: &str, secrets: &Secrets) -> Result<bool, ControlError> {
         // The bring-up's lock (one per unit, whatever generation its pod
         // is): a rotation never meets a pod half brought up.

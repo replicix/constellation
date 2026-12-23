@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use constellation_control::proto::ControlError;
 use replicix_csi_common::credentials::{fingerprint, Secrets};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A connection to one engine pod incarnation.
@@ -56,6 +56,11 @@ pub trait NodeEngines: Send + Sync {
     /// The engine pod of `unit` when it is running and ready; `None` when
     /// it is not (gone, or not ready yet). Never creates one.
     async fn existing(&self, unit: &str) -> Result<Option<NodeEngine>, ControlError>;
+
+    /// The engine pod `pod` of `unit`, whatever its state: one that is being
+    /// deleted, or is not ready, still serves its views. `None`: no such pod.
+    async fn serving_view(&self, unit: &str, pod: &str)
+        -> Result<Option<NodeEngine>, ControlError>;
 
     /// Push `secrets` to the running pod of `unit` (a `refreshing` class's
     /// rotation): `false` when there is no such pod, or it needs no
@@ -298,6 +303,8 @@ pub struct InMemoryNodeEngines {
     resume_after: Mutex<Option<std::time::Duration>>,
     /// Adoptions that fail (each failing one).
     fail_adoptions: AtomicU64,
+    unready: AtomicBool,
+    unreachable: AtomicBool,
     /// unit → when its view count last went to 0 (unix seconds).
     idle: Mutex<BTreeMap<String, u64>>,
     /// How the node is being drained.
@@ -337,6 +344,8 @@ impl InMemoryNodeEngines {
             fail_resume: Mutex::default(),
             resume_after: Mutex::default(),
             fail_adoptions: AtomicU64::new(0),
+            unready: AtomicBool::new(false),
+            unreachable: AtomicBool::new(false),
             idle: Mutex::default(),
             drain: Mutex::new(Drain::No),
             aside: Mutex::default(),
@@ -529,6 +538,16 @@ impl InMemoryNodeEngines {
             .map(|e| e.control.clone())
     }
 
+    /// Every pod runs on, but is not ready (or being deleted).
+    pub fn set_unready(&self, unready: bool) {
+        self.unready.store(unready, Ordering::SeqCst);
+    }
+
+    /// Nobody gets through to a pod.
+    pub fn set_unreachable(&self, unreachable: bool) {
+        self.unreachable.store(unreachable, Ordering::SeqCst);
+    }
+
     /// The pod of `unit` dies. Its filesystem does not: the next pod
     /// serves the same tree (a new [`InMemoryControl`] would lose it), so
     /// the tree is carried over and only the views go.
@@ -536,6 +555,7 @@ impl InMemoryNodeEngines {
         let mut engines = self.engines.lock().unwrap();
         if let Some(engine) = engines.get_mut(unit) {
             engine.incarnation = self.next.fetch_add(1, Ordering::SeqCst);
+            engine.control.restart();
             engine.control.drop_views();
             if engine.awaits {
                 // A new process: an empty EphemeralSecretStore.
@@ -593,7 +613,19 @@ impl NodeEngines for InMemoryNodeEngines {
     }
 
     async fn existing(&self, unit: &str) -> Result<Option<NodeEngine>, ControlError> {
-        Ok(self.connect(unit))
+        let ready = !self.unready.load(Ordering::SeqCst);
+        Ok(self.connect(unit).filter(|_| ready))
+    }
+
+    async fn serving_view(
+        &self,
+        unit: &str,
+        pod: &str,
+    ) -> Result<Option<NodeEngine>, ControlError> {
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Err(ControlError::unavailable("the engine pod is unreachable"));
+        }
+        Ok(self.connect(unit).filter(|e| e.pod == pod))
     }
 
     async fn set_view_count(&self, unit: &str, views: usize) -> Result<(), ControlError> {

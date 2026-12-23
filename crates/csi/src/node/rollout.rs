@@ -51,6 +51,7 @@ use constellation_control::proto::types::{
     HandoffParams, HandoffPhase, HandoffState, HandoffTarget,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -292,8 +293,16 @@ impl NodeService {
         };
         {
             let _gate = self.unit_gate(unit).write_owned().await;
+            // (Without the list, an unstage says that it does not know what the
+            // view lost: the record names the engine that is gone.)
+            let served = new.client.view_list(Default::default()).await;
+            let served = served.unwrap_or_default();
             for mut record in self.state.all().into_iter().filter(|r| r.unit == unit) {
                 record.pod = new.pod.clone();
+                let mut views = served.views.iter();
+                if let Some(v) = views.find(|v| Path::new(&v.mountpoint) == record.staging_path) {
+                    record.view = Some((served.incarnation, v.id));
+                }
                 if let Err(e) = self.state.put(record) {
                     tracing::warn!(error = %e, "repointing a staged-volume record");
                 }

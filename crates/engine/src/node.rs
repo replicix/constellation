@@ -2365,7 +2365,7 @@ impl Engine {
     pub fn close_view(&self, view: &View) -> bool {
         let id = view.id();
         // What a failed last close left goes with the view.
-        let lost = self.publish_left(Some(id));
+        let lost = self.publish_left(Some(id), shutdown_stall_limit());
         if !lost.is_empty() {
             tracing::error!(
                 view = id,
@@ -2432,9 +2432,9 @@ impl Engine {
     /// Try once more to publish the writes that failed closes left in the open
     /// view `view`, or in every open view (`None`): what a shutdown, a `leave`
     /// and an unmount ask first. The files that still have unpublished writes,
-    /// each by its path and why. After `CONSTELLATION_SHUTDOWN_STALL_S` without a
-    /// file published, the rest is named untried ([`View::publish_left`]).
-    pub fn publish_left(&self, view: Option<u64>) -> Vec<String> {
+    /// each by its path and why. After `stall` without a file published, the
+    /// rest is named untried ([`View::publish_left`]).
+    pub fn publish_left(&self, view: Option<u64>, stall: Duration) -> Vec<String> {
         let mut open = self.lifecycle.open_views();
         {
             // (An ephemeral clone goes with its view, files and all.)
@@ -2447,7 +2447,7 @@ impl Engine {
         }
         open.iter()
             .filter(|v| view.is_none_or(|id| id == v.id()))
-            .flat_map(|v| v.publish_left(shutdown_stall_limit()))
+            .flat_map(|v| v.publish_left(stall))
             .collect()
     }
 
@@ -2751,7 +2751,7 @@ impl Engine {
         }
         // Staged writes do not outlive the process: before the drain, which
         // ships what this still publishes.
-        let mut lost = self.publish_left(None);
+        let mut lost = self.publish_left(None, shutdown_stall_limit());
         lost.extend(self.unpublished.lock().unwrap().values().flatten().cloned());
         // The store says what is left, whatever the drain answered.
         let drained = self.drain_for_shutdown(withdraw_holds);
@@ -3601,7 +3601,10 @@ mod tests {
         assert!(said.contains(LEFT_STORE_HOLDS), "{said}");
         assert!(!said.contains(LEFT_STORE_EMPTY), "{said}");
     }
+    use crate::control::{ControlHost, HostView};
     use crate::{EngineHost, EngineProfile, FsId, P2pMode, ResourceBudget, ViewQos};
+    use constellation_control::fd::OwnedFd;
+    use constellation_control::proto::{types as api, ControlError};
     use constellation_fs_core::types::ROOT_INO;
     use constellation_vfs::{
         Blocking, Caller, LockOwner, Name, OpCtx, OpKind, OpenFlags, OpenOwner, Vfs, WriteData,
@@ -4295,7 +4298,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (_rt, engine, view) = with_a_file_left(root.path());
         for which in [None, Some(view.id())] {
-            let left = engine.publish_left(which);
+            let left = engine.publish_left(which, shutdown_stall_limit());
             assert!(
                 matches!(&left[..], [f] if f.starts_with("/f (")),
                 "{left:?}"
@@ -4315,6 +4318,122 @@ mod tests {
         let said = said.expect("lost in silence");
         assert!(said.contains("1 file(s): /f ("), "{said}");
         assert_the_shutdown_names_the_file(&engine);
+    }
+
+    /// A host whose one view is mounted at `/mnt`.
+    struct OneView(Arc<Engine>, Arc<View>, Mutex<Going>);
+
+    /// Whether the view of [`OneView`] stays.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Going {
+        No,
+        Closing,
+        HandedOver,
+    }
+
+    impl ControlHost for OneView {
+        fn views(&self) -> Vec<HostView> {
+            vec![HostView {
+                id: self.1.id(),
+                subtree: "/".into(),
+                mountpoint: "/mnt".into(),
+                since: Instant::now(),
+                labels: Default::default(),
+                qos: Default::default(),
+                confine_links: false,
+                fuse: None,
+                view: Some(self.1.clone()),
+            }]
+        }
+        fn closing(&self) -> std::collections::BTreeSet<u64> {
+            let closing = *self.2.lock().unwrap() == Going::Closing;
+            closing.then(|| self.1.id()).into_iter().collect()
+        }
+        fn mount(
+            &self,
+            _: &api::ViewMountParams,
+            _: Option<OwnedFd>,
+        ) -> Result<api::ViewInfo, ControlError> {
+            unreachable!()
+        }
+        fn unmount(&self, _: &api::ViewUnmountParams) -> Result<String, ControlError> {
+            self.0.close_view(&self.1);
+            Ok("unmounted".into())
+        }
+        fn detach_all(&self) {}
+        fn handover_status(&self) -> api::HandoverStatus {
+            api::HandoverStatus {
+                upgrading: *self.2.lock().unwrap() == Going::HandedOver,
+                ..Default::default()
+            }
+        }
+        fn handoff(
+            &self,
+            _: &api::HandoffParams,
+            _: Option<OwnedFd>,
+            _: Option<&constellation_control::authz::ServiceMatch>,
+        ) -> Result<api::HandoffReport, ControlError> {
+            unreachable!()
+        }
+    }
+
+    /// `view.unmount` is refused before anything is unmounted, with the file's
+    /// name, unless it is forced. A check only looks.
+    #[test]
+    fn an_unmount_that_would_lose_writes_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (_rt, engine, view) = with_a_file_left(root.path());
+        let host = OneView(engine.clone(), view.clone(), Mutex::new(Going::No));
+        let host = Arc::new(host);
+        let control = crate::control::EngineControl::new(
+            engine.clone(),
+            host.clone(),
+            crate::log_buffer::LogBuffer::default(),
+            view.prefetch_stats(),
+            "test",
+        );
+        let unmount = |check, force| {
+            control.unmount_view(&api::ViewUnmountParams {
+                mountpoint: "/mnt".into(),
+                id: None,
+                check,
+                force,
+            })
+        };
+        for (check, force) in [(false, false), (true, false), (true, true)] {
+            let refused = unmount(check, force).unwrap_err();
+            assert_eq!(refused.details, None, "taken for unmounted, but lost");
+            let said = refused.to_string();
+            assert!(
+                said.contains("/mnt stays mounted") && said.contains("1 file(s): /f ("),
+                "{said}"
+            );
+            assert_eq!(engine.views().len(), 1, "unmounted all the same");
+        }
+        // A check does not answer for a view that is not (or no longer) there.
+        let not_there = |mountpoint: &str| {
+            let checked = control.unmount_view(&api::ViewUnmountParams {
+                mountpoint: mountpoint.into(),
+                check: true,
+                ..Default::default()
+            });
+            checked.unwrap_err().kind
+        };
+        use constellation_control::proto::ErrorKind;
+        assert_eq!(not_there("/elsewhere"), ErrorKind::NotFound);
+        for (going, answer) in [
+            (Going::Closing, ErrorKind::NotFound),
+            (Going::HandedOver, ErrorKind::Unavailable),
+            (Going::No, ErrorKind::Conflict),
+        ] {
+            *host.2.lock().unwrap() = going;
+            assert_eq!(not_there("/mnt"), answer);
+        }
+        let unmounted = unmount(false, true).expect("a forced unmount");
+        assert!(engine.views().is_empty(), "still mounted");
+        // Nothing is left: a check says so, and still only looks.
+        let looked = unmount(true, false).expect("nothing to lose");
+        assert_ne!(looked, unmounted, "a check unmounts");
     }
 
     /// What a closed view has lost is past: no `leave` is refused for it.
@@ -4350,7 +4469,10 @@ mod tests {
             .get_mut(&id)
             .unwrap()
             .ephemeral_clone = clone;
-        assert_eq!(engine.publish_left(None), Vec::<String>::new());
+        assert_eq!(
+            engine.publish_left(None, shutdown_stall_limit()),
+            Vec::<String>::new()
+        );
         let control = control(&engine, &view);
         control
             .leave(None, false)

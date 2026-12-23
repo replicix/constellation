@@ -1761,7 +1761,7 @@ pub(crate) mod tests {
         assert!(closing().is_empty());
         let the_view = constellation_control::proto::types::ViewUnmountParams {
             mountpoint: mnt.clone(),
-            id: None,
+            ..Default::default()
         };
         let started = Instant::now();
         let answer = constellation_engine::control::ControlHost::unmount(&host, &the_view)
@@ -1980,6 +1980,7 @@ pub(crate) mod tests {
             let asked = constellation_control::proto::types::ViewUnmountParams {
                 mountpoint: mnt.clone(),
                 id: Some(id.as_u64()),
+                ..Default::default()
             };
             constellation_engine::control::ControlHost::unmount(&host, &asked)
         };
@@ -2061,12 +2062,13 @@ pub(crate) mod tests {
         let the_view = constellation_control::proto::types::ViewUnmountParams {
             mountpoint: sub.clone(),
             id: Some(id.as_u64()),
+            ..Default::default()
         };
         let lost = constellation_engine::control::ControlHost::unmount(&host, &the_view)
             .expect_err("an unmount that lost writes");
         assert!(lost.message.contains("1 file(s): /f ("), "{lost}");
         assert!(lost.message.contains("are lost"), "{lost}");
-        assert!(crate::control::is_unmounted_with_loss(&lost), "{lost:?}");
+        assert!(lost.is_unmounted_with_loss(), "{lost:?}");
         assert!(!node.mounts.lock().unwrap().contains_key(&id), "mounted");
         assert_eq!(std::fs::read_dir(&mnt).unwrap().count(), 1, "not served");
         // Who waited for its end learns it from the listing.

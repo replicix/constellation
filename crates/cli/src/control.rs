@@ -26,7 +26,7 @@ use constellation_control::proto::types::{
 use constellation_control::proto::{ControlError, ErrorKind};
 use constellation_control::transport::locate_socket;
 use constellation_control::{Client, ClientOptions, Policy, Router};
-use constellation_engine::control::{ControlHost, EngineControl, HostView};
+use constellation_engine::control::{the_view_meant, ControlHost, EngineControl, HostView};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -359,11 +359,8 @@ impl ControlHost for DaemonHost {
     fn unmount(&self, view: &api::ViewUnmountParams) -> Result<String, ControlError> {
         let node = self.node()?;
         let mountpoint = &view.mountpoint;
-        let views: Vec<(MountId, PathBuf)> = node
-            .mounts()
-            .into_iter()
-            .map(|m| (m.id, m.mountpoint))
-            .collect();
+        let views = node.mounts();
+        let views = views.iter().map(|m| (m.id.as_u64(), &*m.mountpoint));
         // A handover takes the views out of here, and they go on elsewhere: one
         // that is not here any more has not ended for sure. (It is under way
         // before it takes the first, and until this process exits.)
@@ -371,11 +368,12 @@ impl ControlHost for DaemonHost {
             let moving = node.handover.in_progress();
             moving.then(|| ControlError::failed(crate::node_runtime::UPGRADING))
         };
-        let id = the_view_meant(view, &views, &node.closing()).ok_or_else(|| {
+        let id = the_view_meant(view, views, &node.closing()).ok_or_else(|| {
             let none =
                 || ControlError::not_found(format!("no view mounted at {}", mountpoint.display()));
             moved().unwrap_or_else(none)
         })?;
+        let id = MountId(id);
         // `detach_view` unmounts and then waits for the session's thread
         // to have torn the view down, which can take a while (draining
         // in-flight requests): the router runs this on a blocking thread,
@@ -386,7 +384,7 @@ impl ControlHost for DaemonHost {
         let ended = node.detach_view(id, Some(VIEW_UNMOUNT_WAIT));
         if let Some(lost) = node.engine().lost_with_views().remove(&id.as_u64()) {
             let said = format!("unmounted {}, but {lost}", mountpoint.display());
-            return Err(unmounted_with_loss(said));
+            return Err(ControlError::unmounted_with_loss(said));
         }
         let ended = match (node.mounts().iter().any(|m| m.id == id), moved()) {
             (true, _) => {
@@ -572,36 +570,6 @@ pub fn went_away(e: &ControlError) -> bool {
     matches!(e.kind, ErrorKind::Unavailable | ErrorKind::Cancelled)
 }
 
-/// The key in the error's details that tells it from a refused unmount.
-const UNMOUNTED: &str = "unmounted";
-
-/// `view.unmount`'s answer for a view that is gone and lost writes.
-pub fn unmounted_with_loss(message: impl Into<String>) -> ControlError {
-    ControlError::failed(message).with_details(serde_json::json!({ UNMOUNTED: true }))
-}
-
-/// Which of `views` is to be unmounted ([`api::ViewUnmountParams::id`]).
-fn the_view_meant(
-    asked: &api::ViewUnmountParams,
-    views: &[(MountId, PathBuf)],
-    closing: &std::collections::BTreeSet<u64>,
-) -> Option<MountId> {
-    let mut there = views
-        .iter()
-        .filter(|(_, mountpoint)| *mountpoint == asked.mountpoint)
-        .map(|(id, _)| *id);
-    match asked.id {
-        Some(asked) => there.find(|id| id.as_u64() == asked),
-        None => there.max_by_key(|id| (!closing.contains(&id.as_u64()), id.as_u64())),
-    }
-}
-
-/// Whether `e` is [`unmounted_with_loss`]'s, not a view that stays mounted.
-pub fn is_unmounted_with_loss(e: &ControlError) -> bool {
-    let details = e.details.as_ref();
-    details.is_some_and(|details| details.0.get(UNMOUNTED).is_some())
-}
-
 /// Is the daemon of `state_dir` alive *and answering*? A bare `connect`
 /// succeeding proves only that a listener exists (a wedged process keeps
 /// its listener); a `node.ping` answered within `within` proves the
@@ -755,34 +723,6 @@ mod tests {
             constellation_engine::control::ControlHost::exits_when_empty(&host),
             "a daemon whose node is gone was reported as one that keeps serving"
         );
-    }
-
-    /// Of two views at one place, whatever the order they are found in: the one
-    /// that was asked for, else the last that is still mounted. One elsewhere
-    /// never.
-    #[test]
-    fn a_view_is_named_by_its_id_or_as_the_one_mounted_there() {
-        let view = |id| (MountId(id), PathBuf::from("/m"));
-        let elsewhere = (MountId(9), PathBuf::from("/n"));
-        let meant = |id, closing: &[u64], mut views: Vec<(MountId, PathBuf)>| {
-            let mountpoint = "/m".into();
-            let asked = api::ViewUnmountParams { mountpoint, id };
-            let closing = closing.iter().copied().collect();
-            let found = the_view_meant(&asked, &views, &closing);
-            views.reverse();
-            assert_eq!(found, the_view_meant(&asked, &views, &closing));
-            found.map(MountId::as_u64)
-        };
-        let two = || vec![view(1), elsewhere.clone(), view(2)];
-        assert_eq!(meant(None, &[], two()), Some(2));
-        assert_eq!(meant(None, &[1], two()), Some(2));
-        assert_eq!(meant(None, &[2], two()), Some(1));
-        // (Whoever asks again wants to know whether it has ended.)
-        assert_eq!(meant(None, &[1, 2], two()), Some(2));
-        assert_eq!(meant(Some(1), &[1], two()), Some(1));
-        assert_eq!(meant(Some(2), &[2], two()), Some(2));
-        assert_eq!(meant(Some(9), &[], two()), None);
-        assert_eq!(meant(None, &[], vec![elsewhere.clone()]), None);
     }
 
     fn unix(uid: u32) -> Principal {

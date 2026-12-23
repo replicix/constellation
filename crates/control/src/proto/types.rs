@@ -3997,6 +3997,15 @@ pub struct ViewUnmountParams {
     /// the last one mounted that is not closing, else the last one.
     #[serde(default)]
     pub id: Option<u64>,
+    /// Unmount also when writes would be lost: the files whose writes the node
+    /// cannot publish. Without it such a view stays mounted, and the call is
+    /// refused with their names (`Conflict`).
+    #[serde(default)]
+    pub force: bool,
+    /// Only look whether an unmount would be refused for that; nothing is
+    /// unmounted. The writes that can be published are.
+    #[serde(default)]
+    pub check: bool,
 }
 
 /// `view.list`: with `labels`, only views carrying every listed label.

@@ -84,6 +84,12 @@ struct State {
     tree: BTreeMap<String, DirEntry>,
     snapshots: Vec<FrozenSnapshot>,
     views: BTreeMap<u64, Mounted>,
+    unpublished: Vec<String>,
+    lost: BTreeMap<u64, String>,
+    lingering: bool,
+    upgrading: bool,
+    written_late: Option<String>,
+    incarnation: u32,
 }
 
 /// An in-memory, in-process [`ControlClient`]: exercises the real control
@@ -229,6 +235,12 @@ impl InMemoryControl {
                 tree,
                 snapshots: Vec::new(),
                 views: BTreeMap::new(),
+                unpublished: Vec::new(),
+                lost: BTreeMap::new(),
+                lingering: false,
+                upgrading: false,
+                written_late: None,
+                incarnation: 1,
             }),
             registry,
             next_view_id: AtomicU64::new(1),
@@ -802,6 +814,54 @@ impl InMemoryControl {
         for p in InMemoryControl::subtree_of(&state.tree, &path) {
             state.tree.remove(&p);
         }
+    }
+
+    /// The files whose writes the engine cannot publish: `view.unmount` is
+    /// refused; forced, it unmounts and fails with them.
+    pub fn set_unpublished(&self, files: &[&str]) {
+        self.state.lock().unwrap().unpublished = files.iter().map(|f| f.to_string()).collect();
+    }
+
+    /// A check finds nothing, but the unmount after it cannot publish `file`.
+    pub fn lose_after_check(&self, file: &str) {
+        self.state.lock().unwrap().written_late = Some(file.to_string());
+    }
+
+    /// From now on an unmounted view goes on until [`Self::end_views`]: it still
+    /// tries to publish.
+    pub fn set_lingering(&self) {
+        self.state.lock().unwrap().lingering = true;
+    }
+
+    /// Every view ends by itself, as when its mount goes, and loses what
+    /// [`Self::set_unpublished`] named; the engine's list has it.
+    pub fn end_views(&self) {
+        let mut state = self.state.lock().unwrap();
+        let said = state.unpublished.join(", ");
+        for (id, _) in std::mem::take(&mut state.views) {
+            if !said.is_empty() {
+                state.lost.insert(id, said.clone());
+            }
+        }
+    }
+
+    /// Every view was mounted with `label` as `value`.
+    pub fn relabel_views(&self, label: &str, value: &str) {
+        for view in self.state.lock().unwrap().views.values_mut() {
+            view.labels.insert(label.to_string(), value.to_string());
+        }
+    }
+
+    /// The engine hands its views to the next one, and is not through with it.
+    pub fn hand_over(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.upgrading = true;
+        state.views.clear();
+    }
+
+    /// The engine starts anew: its views' ids count from another start.
+    pub fn restart(&self) {
+        self.state.lock().unwrap().incarnation += 1;
     }
 
     /// The mountpoints of the views mounted now.
@@ -1644,6 +1704,9 @@ impl ControlClient for InMemoryControl {
             .collect();
         Ok(ViewListing {
             views,
+            lost: state.lost.clone(),
+            incarnation: state.incarnation,
+            upgrading: state.upgrading,
             ..Default::default()
         })
     }
@@ -1663,7 +1726,22 @@ impl ControlClient for InMemoryControl {
                 "no view mounted at {mountpoint}"
             )));
         };
+        let left = state.unpublished.join(", ");
+        if (params.check || !params.force) && !left.is_empty() {
+            return Err(ControlError::new(ErrorKind::Conflict, left));
+        }
+        if params.check {
+            let late = state.written_late.take();
+            state.unpublished.extend(late);
+            return Ok(Ack::new("nothing to lose"));
+        }
+        if state.lingering {
+            return Ok(Ack::new("detached, still in use"));
+        }
         state.views.remove(&id);
+        if !left.is_empty() {
+            return Err(ControlError::unmounted_with_loss(left));
+        }
         Ok(Ack::new("unmounted"))
     }
 
@@ -2469,7 +2547,7 @@ mod tests {
         let miss = c
             .view_unmount(ViewUnmountParams {
                 mountpoint: "/volumes/pv1".into(),
-                id: None,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -2477,7 +2555,7 @@ mod tests {
 
         c.view_unmount(ViewUnmountParams {
             mountpoint: view.mountpoint.clone().into(),
-            id: None,
+            ..Default::default()
         })
         .await
         .unwrap();

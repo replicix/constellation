@@ -100,7 +100,7 @@ async fn main() -> Result<()> {
         .call_bounded::<cm::ViewUnmount>(
             ViewUnmountParams {
                 mountpoint: PathBuf::from(&view.mountpoint),
-                id: None,
+                ..Default::default()
             },
             std::time::Duration::from_secs(10),
         )

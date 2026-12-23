@@ -11927,6 +11927,16 @@
     "ViewUnmountParams": {
       "description": "`view.unmount`: identified by where it was mounted, not by subtree (the\nsame subtree may be mounted at two places).",
       "properties": {
+        "check": {
+          "default": false,
+          "description": "Only look whether an unmount would be refused for that; nothing is\nunmounted. The writes that can be published are.",
+          "type": "boolean"
+        },
+        "force": {
+          "default": false,
+          "description": "Unmount also when writes would be lost: the files whose writes the node\ncannot publish. Without it such a view stays mounted, and the call is\nrefused with their names (`Conflict`).",
+          "type": "boolean"
+        },
         "id": {
           "default": null,
           "description": "Which of the views there: one that is still in use after its unmount\n([`ViewInfo::closing`]) can have been followed by another. Without it,\nthe last one mounted that is not closing, else the last one.",

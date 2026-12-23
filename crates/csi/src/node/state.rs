@@ -51,6 +51,9 @@ pub struct VolumeRecord {
     pub context: BTreeMap<String, String>,
     /// Where it is bind-mounted now.
     pub published: BTreeSet<PathBuf>,
+    /// Its engine's incarnation and the id of its view there: under these the
+    /// engine lists what the view lost. `None` once that has been said.
+    pub view: Option<(u32, u64)>,
 }
 
 impl VolumeRecord {
@@ -66,6 +69,7 @@ impl VolumeRecord {
             xattrs: BTreeMap::new(),
             context: BTreeMap::new(),
             published: BTreeSet::new(),
+            view: None,
         }
     }
 }

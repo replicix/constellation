@@ -85,7 +85,7 @@ filesystem. The cap of one directory is `quota set myfs 5G --subtree /data`.
 
 ```
 constellation mount TARGET [MOUNTPOINT] [--s3 URL] [--state-dir DIR] [--foreground]
-constellation umount TARGET [--no-wait]
+constellation umount TARGET [--no-wait] [--force]
 ```
 
 `TARGET` is a registered name (`myfs`), a name with a subtree/snapshot
@@ -167,6 +167,16 @@ still not there, the unmount is not clean, with the same advice.
 
 Operations that wait to be run again are waited for in the same way: after a
 takeover, or the conflict copy that `repair drop-held` leaves to be made.
+
+A `close()` that failed leaves the file's writes on the node, not published.
+`umount` tries them again before it unmounts. A view with writes that still
+cannot be published stays mounted, and `umount` names the files and exits
+non-zero: copy out what you need and rewrite, empty or delete the files, or
+unmount with **`--force`**, which loses these writes and says which. (Other views
+of the target are unmounted.) A plain `umount` or `fusermount` and a signal cannot
+be refused: the writes are tried once more, and the daemon's log names the files
+whose writes are lost. The CSI driver asks first, too, and does not unstage a
+volume that would lose writes.
 
 - **Ctrl-C** stops the waiting, not the drain: the daemon drains on in
   the background and exits when it is done (`umount` says so and exits

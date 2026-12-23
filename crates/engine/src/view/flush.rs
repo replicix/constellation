@@ -1324,6 +1324,15 @@ impl View {
         left
     }
 
+    /// The files with unpublished writes, by their paths.
+    pub(crate) fn unpublished_files(&self) -> Vec<String> {
+        let files = self.writes.pending_inos();
+        files
+            .iter()
+            .map(|i| self.path_below_view_root(*i))
+            .collect()
+    }
+
     /// The last close of `ino` left its writes unpublished: said by its path.
     /// They stay for the next `syncfs`, close or unmount.
     pub(super) fn note_left_unpublished(&self, ino: Ino) {

@@ -63,8 +63,9 @@ pub trait Mounter: Send + Sync {
     /// what kubelet has stopped using.
     fn unmount(&self, target: &Path) -> io::Result<bool>;
     /// What is mounted at `path`. May block on a wedged FUSE server: call
-    /// it with a bound ([`super::NodeService`] does).
-    fn state(&self, path: &Path) -> MountState;
+    /// it with a bound ([`super::NodeService`] does). An error says nothing
+    /// about who serves the mount: it may be alive.
+    fn state(&self, path: &Path) -> io::Result<MountState>;
 }
 
 /// The real [`Mounter`] (module docs).
@@ -135,6 +136,12 @@ fn unescape_mountinfo(field: &str) -> String {
 fn cstring(path: &Path) -> io::Result<std::ffi::CString> {
     std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path contains a NUL byte"))
+}
+
+/// The kernel's answer for a FUSE mount whose connection is closed or aborted.
+/// Any other error may come from a server that is there.
+fn nobody_serves(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOTCONN | libc::ECONNABORTED))
 }
 
 impl Mounter for LinuxMounter {
@@ -215,25 +222,18 @@ impl Mounter for LinuxMounter {
         }
     }
 
-    fn state(&self, path: &Path) -> MountState {
-        let read_only = match Self::mount_entry(path) {
-            Ok(Some(read_only)) => read_only,
-            Ok(None) => return MountState::NotMounted,
-            Err(e) => {
-                tracing::warn!(error = %e, "reading the mount table");
-                return MountState::NotMounted;
-            }
-        };
+    fn state(&self, path: &Path) -> io::Result<MountState> {
         use std::os::unix::fs::MetadataExt;
+        let Some(read_only) = Self::mount_entry(path)? else {
+            return Ok(MountState::NotMounted);
+        };
         match std::fs::metadata(path) {
-            Ok(md) => MountState::Alive {
+            Ok(md) => Ok(MountState::Alive {
                 dev: md.dev(),
                 read_only,
-            },
-            Err(e) => {
-                tracing::info!(path = %path.display(), error = %e, "a dead mount");
-                MountState::Dead
-            }
+            }),
+            Err(e) if nobody_serves(&e) => Ok(MountState::Dead),
+            Err(e) => Err(e),
         }
     }
 }
@@ -243,6 +243,8 @@ impl Mounter for LinuxMounter {
 pub struct FakeMount {
     pub dev: u64,
     pub dead: bool,
+    /// Served, but its root answers `EIO`.
+    pub failing: bool,
     pub read_only: bool,
     /// A bind's source; `None` for a FUSE mount.
     pub source: Option<PathBuf>,
@@ -268,6 +270,12 @@ impl FakeMounter {
         for m in mounts.values_mut().filter(|m| m.dev == dev) {
             m.dead = true;
         }
+    }
+
+    /// The root of the mount at `path` answers `EIO`, or no longer does.
+    pub fn set_failing(&self, path: &Path, failing: bool) {
+        let mut mounts = self.mounts.lock().unwrap();
+        mounts.get_mut(&normalized(path)).unwrap().failing = failing;
     }
 
     /// What is mounted at `path`, if anything.
@@ -302,6 +310,7 @@ impl Mounter for FakeMounter {
             FakeMount {
                 dev,
                 dead: false,
+                failing: false,
                 read_only: false,
                 source: None,
             },
@@ -323,6 +332,7 @@ impl Mounter for FakeMounter {
             FakeMount {
                 dev: src.dev,
                 dead: src.dead,
+                failing: src.failing,
                 read_only,
                 source: Some(normalized(source)),
             },
@@ -339,21 +349,31 @@ impl Mounter for FakeMounter {
             .is_some())
     }
 
-    fn state(&self, path: &Path) -> MountState {
-        match self.mounts.lock().unwrap().get(&normalized(path)) {
+    fn state(&self, path: &Path) -> io::Result<MountState> {
+        Ok(match self.mounts.lock().unwrap().get(&normalized(path)) {
             None => MountState::NotMounted,
             Some(m) if m.dead => MountState::Dead,
+            Some(m) if m.failing => return Err(io::Error::from_raw_os_error(libc::EIO)),
             Some(m) => MountState::Alive {
                 dev: m.dev,
                 read_only: m.read_only,
             },
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_closed_connection_is_a_dead_mount() {
+        let dead = |errno| nobody_serves(&io::Error::from_raw_os_error(errno));
+        assert!(dead(libc::ENOTCONN) && dead(libc::ECONNABORTED));
+        for alive in [libc::EIO, libc::ETIMEDOUT, libc::EACCES, libc::ENOENT] {
+            assert!(!dead(alive), "{alive}");
+        }
+    }
 
     #[test]
     fn mountinfo_escapes_are_undone() {
@@ -371,10 +391,13 @@ mod tests {
             .is_some());
         let dir = tempfile::tempdir().unwrap();
         assert!(LinuxMounter::mount_entry(dir.path()).unwrap().is_none());
-        assert_eq!(LinuxMounter.state(dir.path()), MountState::NotMounted);
+        assert_eq!(
+            LinuxMounter.state(dir.path()).unwrap(),
+            MountState::NotMounted
+        );
         assert!(!LinuxMounter.unmount(dir.path()).unwrap());
         assert!(matches!(
-            LinuxMounter.state(Path::new("/proc")),
+            LinuxMounter.state(Path::new("/proc")).unwrap(),
             MountState::Alive { .. }
         ));
     }
@@ -394,15 +417,15 @@ mod tests {
         m.bind_mount(&staging, &target, true).unwrap();
         assert!(target.is_dir());
         let (MountState::Alive { dev: a, .. }, MountState::Alive { dev: b, .. }) =
-            (m.state(&staging), m.state(&target))
+            (m.state(&staging).unwrap(), m.state(&target).unwrap())
         else {
             panic!("both alive");
         };
         assert_eq!(a, b);
         m.kill(&staging);
-        assert_eq!(m.state(&target), MountState::Dead);
+        assert_eq!(m.state(&target).unwrap(), MountState::Dead);
         assert!(m.unmount(&target).unwrap());
         assert!(!m.unmount(&target).unwrap());
-        assert_eq!(m.state(&target), MountState::NotMounted);
+        assert_eq!(m.state(&target).unwrap(), MountState::NotMounted);
     }
 }
