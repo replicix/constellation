@@ -457,6 +457,8 @@ pub trait Replica {
         &self,
     ) -> Result<std::sync::Arc<constellation_meta::QueueSnapshot>, MetaError>;
     fn forget_replay(&self, queue_seq: u64) -> Result<(), MetaError>;
+    /// The entry was accepted: `false` if it stays ([`Meta::forget_accepted_replay`]).
+    fn forget_accepted_replay(&self, queue_seq: u64) -> Result<bool, MetaError>;
     fn mark_replay_refused(&self, queue_seq: u64, reason: String) -> Result<(), MetaError>;
     /// ADR-88: keep a queued replay aside (`Meta::set_replay_aside`).
     fn set_replay_aside(&self, queue_seq: u64, reason: String) -> Result<(), MetaError>;
@@ -1783,6 +1785,10 @@ impl Replica for Meta {
 
     fn forget_replay(&self, queue_seq: u64) -> Result<(), MetaError> {
         Meta::forget_replay(self, queue_seq)
+    }
+
+    fn forget_accepted_replay(&self, queue_seq: u64) -> Result<bool, MetaError> {
+        Meta::forget_accepted_replay(self, queue_seq)
     }
 
     fn mark_replay_unacked(&self, queue_seq: u64) -> Result<(), MetaError> {

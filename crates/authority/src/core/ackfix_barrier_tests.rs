@@ -906,6 +906,11 @@ fn u8l_a_replay_refusal_the_replay_forgets_is_done() {
         let outcome = if queued.rid == removed.rid {
             MutateOutcome::Errno(Code::NotFound)
         } else {
+            // (Its shadow is installed with the answer.)
+            let shadow = h
+                .meta
+                .install_shadow(created.rid, 2, &created.op, &created.records);
+            assert!(shadow.unwrap().installed());
             MutateOutcome::Accepted {
                 epoch: 1,
                 records: created.records.clone(),

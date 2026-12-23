@@ -356,7 +356,11 @@ fn of_the_gate(stored: Stored) -> Stored {
         "spec_floor",
     ];
     let mut out = Stored::new();
-    let mut queued = 0u64;
+    let queue: Vec<Vec<u8>> = (stored.keys())
+        .filter(|(ks, _)| *ks == "pending_replay")
+        .map(|(_, key)| key.clone())
+        .collect();
+    let nth = |key: &[u8]| queue.iter().position(|k| k == key).expect("queued");
     for ((ks, key), v) in stored {
         let note = |n: &&[u8]| ks == "local" && key.starts_with(n);
         let numbers = NOTES.map(str::as_bytes);
@@ -364,8 +368,9 @@ fn of_the_gate(stored: Stored) -> Stored {
             continue;
         }
         if ks == "pending_replay" {
-            queued += 1;
-            out.insert((ks, queued.to_be_bytes().to_vec()), v);
+            out.insert((ks, nth(&key).to_be_bytes().to_vec()), v);
+        } else if ks == "local" && key.starts_with(b"queue_place/") {
+            out.insert((ks, key), nth(&v).to_be_bytes().to_vec());
         } else {
             out.insert((ks, key), v);
         }

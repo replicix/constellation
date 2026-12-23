@@ -3964,6 +3964,10 @@ fn walk_drop(
         let origin = spec::row_keys_and_origin(tx, meta, spec_seq)?
             .map(|row| row.origin)
             .unwrap_or(spec_seq);
+        let origin = match rid.or_else(|| spec::completed_rid(&records)) {
+            Some(rid) => spec::place_if_taken_back(tx, meta, rid, origin)?,
+            None => origin,
+        };
         if is_seed {
             out.seeds.push((t, spec_seq, origin));
         } else {

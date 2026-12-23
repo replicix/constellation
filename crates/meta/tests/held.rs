@@ -2948,3 +2948,65 @@ fn a_cancelled_drop_takes_its_release_back() {
         meta.held_summary()
     );
 }
+
+fn write_whole(ino: Ino, text: &[u8]) -> MutateOp {
+    MutateOp::SetManifest {
+        ino,
+        base_manifest: None,
+        manifest: manifest_naming(ChunkHash::of(text), text.len() as u64),
+        size: text.len() as u64,
+        mtime_ns: None,
+        ctime_ns: None,
+    }
+}
+
+fn queued_rids(meta: &Meta) -> Vec<constellation_meta::Rid> {
+    let queue = meta.pending_replays().unwrap();
+    let runs = queue.iter().filter(|q| q.refused.is_none());
+    runs.map(|q| q.rid).collect()
+}
+
+/// The row of the first write is taken back before its entry is forgotten: a crash
+/// came in between, or a node of a group waits for its peers. The entry keeps its place,
+/// also if the row is taken back again after it, and a late word that the change was
+/// accepted does not remove it.
+#[test]
+fn a_write_taken_back_while_it_is_queued_is_queued_once() {
+    let (meta, broken) = node_one_with_a_seed();
+    let ops = [b"first ", b"second"].map(|text| write_whole(broken, text));
+    let (first, later) = (rid_of(1, 1), rid_of(1, 2));
+    for (rid, op) in [first, later].iter().zip(&ops) {
+        meta.queue_replay(*rid, op, &Default::default()).unwrap();
+    }
+    let ours = |meta: &Meta| {
+        let mut queued = queued_rids(meta);
+        queued.retain(|rid| [first, later].contains(rid));
+        queued
+    };
+    let run_all = |meta: &Meta| {
+        for q in meta.pending_replays().unwrap() {
+            if q.refused.is_none() && meta.completed_outcome(q.rid).unwrap().is_none() {
+                exec_as(meta, constellation_meta::RowCommit::LONE, q.rid, &q.op);
+            }
+            assert!(meta.forget_accepted_replay(q.queue_seq).unwrap());
+        }
+    };
+    exec_as(&meta, constellation_meta::RowCommit::LONE, first, &ops[0]);
+    for epoch in [2, 4] {
+        meta.strand_deposed(epoch).unwrap();
+        assert_eq!(ours(&meta), [first, later], "{epoch}");
+        for q in meta.pending_replays().unwrap() {
+            let ours = [first, later].contains(&q.rid);
+            assert!(!ours || !meta.forget_accepted_replay(q.queue_seq).unwrap());
+        }
+        assert_eq!(ours(&meta), [first, later], "{epoch}");
+        meta.set_holder_epoch(epoch + 1);
+        run_all(&meta);
+    }
+    let last = Some(manifest_naming(ChunkHash::of(b"second"), 6));
+    assert_eq!(
+        meta.manifest(broken).unwrap(),
+        last,
+        "the newer write is lost"
+    );
+}

@@ -11783,6 +11783,18 @@ restart, and until then this node's later ops that waited for it ended with
 `EIO`. A change that the log says is not run again (`Unvouched`) counts as
 refused.
 
+**A change is queued once.** A replay can have run while its entry is still in the
+queue: its client asked for it, or the process died between the run and the
+forgetting. If its row is then taken back, the entry keeps its place and stands for
+the last run (`enqueue_replay_as_tx`; `local` has the place of each rid). Before, the
+change was queued a second time, at the end. A truncation between the two entries took
+the second for a later commit of the file, which would carry the final size, and did
+nothing: an acknowledged truncation was lost without an error. An entry whose change
+was accepted is forgotten only if the log or a row of this node has the change
+(`Meta::forget_accepted_replay`). Running a replay and forgetting its entry are two
+transactions on purpose: the entry has to outlive a row that can end without being
+queued, such as one under a delegation that ends.
+
 **Known defect**: on a node that works alone, changes made after the one that
 `repair drop-held` dropped can end up in the wrong order. A replay that ran there
 leaves the queue at once; if the drop takes its row back, it is queued again

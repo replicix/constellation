@@ -106,7 +106,8 @@ fn refusal_is_satisfied(op: &MutateOp, code: Code) -> bool {
 
 /// Whether `op` is a size-only `setattr` (the FUSE truncate path) with a
 /// manifest commit for the same inode queued after it: the commit carries
-/// the final size, so the truncate is folded into it.
+/// the final size, so the truncate is folded into it. (Not a commit that is
+/// queued ahead of it too: another node's copy of it may stand behind.)
 fn folded_into_later_manifest(op: &StrandedOp, queue: &[StrandedOp]) -> bool {
     let MutateOp::Setattr {
         ino,
@@ -120,6 +121,11 @@ fn folded_into_later_manifest(op: &StrandedOp, queue: &[StrandedOp]) -> bool {
     else {
         return false;
     };
+    let ahead = |rid: Rid| {
+        (queue.iter())
+            .take_while(|e| e.queue_seq < op.queue_seq)
+            .any(|e| e.rid == rid)
+    };
     op.refused.is_none()
         && queue.iter().any(|later| {
             later.queue_seq > op.queue_seq
@@ -127,6 +133,7 @@ fn folded_into_later_manifest(op: &StrandedOp, queue: &[StrandedOp]) -> bool {
                 // close refused for its lock grant) replaces nothing.
                 && later.refused.is_none()
                 && matches!(&later.op, MutateOp::SetManifest { ino: m, .. } if m == ino)
+                && !ahead(later.rid)
         })
 }
 
@@ -346,7 +353,9 @@ impl Core {
                 }
                 match outcome {
                     MutateOutcome::Accepted { .. } => {
-                        let _ = replica.forget_replay(head.queue_seq);
+                        if !matches!(replica.forget_accepted_replay(head.queue_seq), Ok(true)) {
+                            absorb_keys(&mut behind, &entry_keys(original, replica));
+                        }
                     }
                     // Plan 43 C2 (§5.3 item 5): the rid was settled — its
                     // requester asked for its outcome and the sequencer in
@@ -1549,7 +1558,14 @@ impl Core {
             Some(MutateOutcome::Accepted { .. }) => {
                 tracing::info!(node = self.cfg.node_id, ?rid, "stranded op replayed by rid");
                 self.stats.stranded_replayed += 1;
-                let _ = replica.forget_replay(queue_seq);
+                if matches!(replica.forget_accepted_replay(queue_seq), Ok(false)) {
+                    tracing::info!(
+                        node = self.cfg.node_id,
+                        ?rid,
+                        "its row was taken back since: it is asked for again"
+                    );
+                    self.stats.replays_taken_back += 1;
+                }
                 self.replay.stuck_since = None;
                 return;
             }
@@ -1837,7 +1853,9 @@ impl Core {
             }
             match outcome {
                 MutateOutcome::Accepted { .. } => {
-                    replica.forget_replay(queued.queue_seq)?;
+                    if !replica.forget_accepted_replay(queued.queue_seq)? {
+                        held.hold();
+                    }
                 }
                 // Settled (see `on_drain_tick`): nothing of it may run.
                 MutateOutcome::Abandoned => {

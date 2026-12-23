@@ -1175,6 +1175,8 @@ pub struct Stats {
     /// deposition and resubmitted through the core): a handful per
     /// episode, never running on for the client deadline.
     pub replays_waiting_on_client: u64,
+    /// Accepted replays that stay queued, as their row was taken back since.
+    pub replays_taken_back: u64,
     /// Delegate transactions a root did not append because their `deps`
     /// named a newer root tenure (it was deposed without knowing yet).
     pub deleg_append_newer_tenure: u64,

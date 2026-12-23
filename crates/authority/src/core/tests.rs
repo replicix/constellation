@@ -117170,7 +117170,7 @@ mod root_own_sticky {
             let expected: &[Rid] = if lone {
                 &[later, first]
             } else {
-                &[first, later, first]
+                &[first, later]
             };
             assert_eq!(queued(&h), expected, "{lone}: premise");
             if !lone {
@@ -121636,6 +121636,187 @@ mod root_own_sticky {
             2 * n,
             "epoch 2, again"
         );
+    }
+
+    /// The peer is gone, and the bump that records it landed: the root answers on
+    /// its own disk alone.
+    fn now_lone(h: &mut Harness) {
+        h.step(Event::Peers {
+            registry_complete: true,
+            links: Vec::new(),
+            lapses: 0,
+        });
+        h.core.roster.make_singleton_for_test(1);
+        let lease = &mut h.core.lease.held.as_mut().unwrap().0;
+        lease.singleton = true;
+        lease.ack_policy = replicix_objcas::AckPolicy::Local;
+        lease.backups.clear();
+        // (Nobody renews it here.)
+        for until in [
+            &mut lease.expires_unix_ms,
+            &mut lease.holder_expires_ms,
+            &mut lease.holder_wait_ms,
+        ] {
+            *until += 1_000_000;
+        }
+        h.core.ack.peers.clear();
+        h.core.ack.candidate = None;
+        // (The bump that records it landed.)
+        h.core.ack.reconfig = None;
+        h.core.ack.reconfig_wanted = None;
+        h.core.ack.cfg_seen = None;
+        h.core.ack.spans.clear();
+        h.core.sync_cfg_spans(&h.meta);
+    }
+
+    /// `take_back` on a lone root: a drop of the damaged files, or the lease goes to
+    /// another node and comes back, at once or after a tick of the drain (`ticks`).
+    fn take_back(h: &mut Harness, files: &[Ino], drop: bool, ticks: bool) {
+        if drop {
+            let missing = |file: &&Ino| h.meta.held_summary().inodes.contains_key(*file);
+            for file in files.iter().filter(missing) {
+                h.meta.drop_held(*file, 1234).unwrap();
+            }
+        } else {
+            let mut out = Vec::new();
+            lose_the_lease(h, &[], &mut out);
+            if ticks {
+                tick_without_a_holder(h, &mut out);
+            }
+            regain_the_lease(h, &mut out);
+        }
+    }
+
+    /// The drain ticks. Who asks for the holder waits for the lease: there is none.
+    fn tick_without_a_holder(h: &mut Harness, out: &mut Vec<Action>) {
+        h.core.on_drain_tick(h.clk(), &h.meta, out);
+        let asks: Vec<Rid> = (h.core.clients.iter())
+            .filter(|(_, c)| c.phase == client::Phase::LearnHolder)
+            .map(|(rid, _)| *rid)
+            .collect();
+        for rid in asks {
+            h.core.lease_path(h.clk(), rid, &h.meta, out);
+        }
+    }
+
+    /// The lone root is deposed: every row that has not shipped is taken back. The
+    /// clients of `unanswered` heard nothing of their ops.
+    fn lose_the_lease(h: &mut Harness, unanswered: &[Rid], out: &mut Vec<Action>) {
+        let epoch = h.meta.holder_epoch();
+        h.core.deposed(h.clk(), epoch + 1, 2, epoch, &h.meta, out);
+        tick_without_a_holder(h, out);
+        h.core.replay.unacked.extend(unanswered);
+        h.meta.strand_below_epoch(epoch + 1).unwrap();
+        h.core.lease.clear_lost();
+        h.meta.persist_lost(false).unwrap();
+        h.core.mark_unacked_replays(&h.meta);
+        h.core.lease.held = None;
+    }
+
+    fn regain_the_lease(h: &mut Harness, out: &mut Vec<Action>) {
+        h.hold(h.meta.holder_epoch() + 2, None);
+        h.core.delegation_sync(h.clk(), &h.meta, out);
+        now_lone(h);
+        // (The acquisition's end wakes the ops that waited for it at once.)
+        h.core.on_acquire_finished(h.clk(), true, &h.meta, out);
+    }
+
+    fn queued_rids(h: &Harness) -> Vec<Rid> {
+        (h.meta.pending_replays().unwrap().iter())
+            .map(|q| q.rid)
+            .collect()
+    }
+
+    /// The rids that completed in this node's journal, in its order.
+    fn journaled(h: &Harness) -> Vec<Rid> {
+        (Replica::journal_txs_from(&h.meta, 0, usize::MAX).iter())
+            .flat_map(|tx| &tx.records)
+            .filter_map(|r| match r {
+                LogRecord::Completed { rid } => Some(*rid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A lone root's manifest commit in doubt is in the queue, as if a lost lease had taken
+    /// its row back, ahead of a later truncation of the file. No replay ran yet.
+    fn a_commit_queued_ahead_of_a_truncation() -> (Harness, Ino, [Rid; 2], MutateOp) {
+        let (mut h, _dirs) = root_with_peer(Some(500));
+        ship_all(&mut h);
+        now_lone(&mut h);
+        let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        ship_all(&mut h);
+        let (first, later) = (h.rid(9), h.rid(8));
+        let commit = commit_of(file, None, b"abc");
+        for (rid, op) in [(first, &commit), (later, &truncate_to(file, 5))] {
+            h.meta.queue_replay(rid, op, &Default::default()).unwrap();
+        }
+        assert_eq!(queued_rids(&h), [first, later], "premise");
+        assert_eq!(journaled(&h), [], "premise");
+        (h, file, [first, later], commit)
+    }
+
+    /// A queued commit runs, and its row is taken back before the drain has looked at the
+    /// commit's queue entry. However often the lease goes, the commit is queued once and
+    /// keeps its place, and it and the truncation behind it run once each.
+    #[test]
+    fn a_commit_that_ran_while_it_was_queued_goes_back_to_its_place() {
+        use RunsBefore::{Asked, CrashedReplay, Not};
+        for (runs, ticks) in [Asked, CrashedReplay, Not]
+            .into_iter()
+            .flat_map(|runs| [(runs, false), (runs, true)])
+        {
+            let name = format!("{runs:?}, ticks {ticks}");
+            let (mut h, file, [first, later], commit) = a_commit_queued_ahead_of_a_truncation();
+            match runs {
+                Asked => assert_accepted_once(&submit_in_doubt(&mut h, first, &commit)),
+                CrashedReplay => run_as_lone(&h.meta, first, &commit),
+                Not => {}
+            }
+            if runs != Asked {
+                let epoch = h.meta.holder_epoch();
+                let mut out = Vec::new();
+                h.core = Core::new(h.core.cfg.clone());
+                h.core.start(h.clk(), &h.meta, &mut out);
+                if runs == Not {
+                    h.hold(epoch + 1, None);
+                } else {
+                    h.hold(epoch, None);
+                }
+                h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+                now_lone(&mut h);
+            }
+            if runs != Not {
+                assert_eq!(journaled(&h), [first], "{name}: premise");
+            }
+            assert_eq!(queued_rids(&h), [first, later], "{name}: premise");
+            for round in 0..3 {
+                take_back(&mut h, &[], false, ticks);
+                for _ in 0..4 {
+                    drain_for(&mut h, 1);
+                    some_ticks(&mut h);
+                }
+                assert_eq!(queued_rids(&h), [], "{name}, round {round}");
+                assert_eq!(journaled(&h), [first, later], "{name}, round {round}");
+                assert_eq!(size_of(&h, file), 5, "{name}, round {round}");
+            }
+        }
+    }
+
+    /// How a queued commit comes to run before the drain looks at its entry.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum RunsBefore {
+        /// Its writer asks for it.
+        Asked,
+        /// Its replay ran, and the process died before it forgot the entry.
+        CrashedReplay,
+        /// It does not: the process restarted.
+        Not,
+    }
+
+    fn run_as_lone(meta: &constellation_meta::Meta, rid: Rid, op: &MutateOp) {
+        let _class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+        constellation_meta::execute_mutate(meta, op, Some(rid)).unwrap();
     }
 }
 

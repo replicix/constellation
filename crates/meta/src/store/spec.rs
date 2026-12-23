@@ -684,6 +684,13 @@ struct QueuedReplay {
 }
 
 impl QueuedReplay {
+    /// Whether its rid has this place in the queue ([`place_in_queue`]): not a refused
+    /// one, a placeholder, or a copy from another node's stream. Those may stand
+    /// beside the entry that runs.
+    fn has_a_place(&self) -> bool {
+        self.refused.is_none() && self.await_retry.is_none() && self.source.is_none()
+    }
+
     /// The rule of `KV_UNDECIDED_REPLAY_COUNT`.
     fn is_undecided_own_change(&self) -> bool {
         undecided_own_change(
@@ -756,7 +763,7 @@ pub(crate) fn queue_abandoned_tx(
         return Ok(false);
     }
     let key = next_spec_seq_tx(tx, &meta.local)?;
-    enqueue_replay_as_tx(
+    let key = enqueue_replay_as_tx(
         tx,
         meta,
         key,
@@ -2133,7 +2140,7 @@ fn enqueue_replay_tx(
     op: MutateOp,
     tag: LockTag,
     before: &Before,
-) -> Result<(), MetaError> {
+) -> Result<u64, MetaError> {
     enqueue_replay_as_tx(
         tx,
         meta,
@@ -2159,7 +2166,7 @@ fn enqueue_acked_replay_tx(
     op: MutateOp,
     tag: LockTag,
     before: &Before,
-) -> Result<(), MetaError> {
+) -> Result<u64, MetaError> {
     enqueue_replay_as_tx(
         tx,
         meta,
@@ -2187,7 +2194,7 @@ fn enqueue_replay_gen_tx(
     tag: LockTag,
     gen: u64,
     before: &Before,
-) -> Result<(), MetaError> {
+) -> Result<u64, MetaError> {
     enqueue_replay_as_tx(
         tx,
         meta,
@@ -2215,6 +2222,12 @@ fn put_queued_tx(
     if old.is_none() {
         counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, 1)?;
     }
+    if let Some(old) = old.as_ref().filter(|old| old.has_a_place()) {
+        tx.remove(&meta.local, queue_place_key(old.rid));
+    }
+    if row.has_a_place() {
+        tx.insert(&meta.local, queue_place_key(row.rid), seq_key(key));
+    }
     let was = old.is_some_and(|old| old.is_undecided_own_change());
     match (was, row.is_undecided_own_change()) {
         (false, true) => {
@@ -2241,10 +2254,45 @@ fn remove_queued_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, key: u64) -> Resu
     if old.is_undecided_own_change() {
         counter_add_tx(tx, &meta.local, KV_UNDECIDED_REPLAY_COUNT, -1)?;
     }
+    if old.has_a_place() {
+        tx.remove(&meta.local, queue_place_key(old.rid));
+    }
     tx.remove(&meta.pending_replay, seq_key(key));
     tx.remove(&meta.local, replay_dest_key(key));
     counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
     counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, -1)
+}
+
+/// The outstanding row of `rid` that another node ran: its shadow, or the
+/// streamed transaction this node took over as its own ([`adopt_streamed_tx`]).
+fn answered_elsewhere_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    rid: Rid,
+) -> Result<Option<u64>, MetaError> {
+    for (seq, entry) in live_non_local(r, meta)? {
+        match entry {
+            LiveEntry::Shadow { rid: of, .. } if of == rid => return Ok(Some(seq)),
+            LiveEntry::Streamed { .. } => {
+                let Some(v) = r.get(&meta.spec, seq_key(seq))? else {
+                    continue;
+                };
+                let row: SpecRow = crate::record::from_bytes_exact(&v)?;
+                if matches!(row.kind, SpecKind::Streamed { own: Some((of, ..)), .. } if of == rid) {
+                    return Ok(Some(seq));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the log or a row of this node has the change of `rid`.
+fn has_change(r: &impl Readable, meta: &Meta, rid: Rid) -> Result<bool, MetaError> {
+    Ok(r.contains_key(&meta.completed, rid.to_key())?
+        || super::inbox::outcome_row_tx(r, meta, rid)?.is_some()
+        || answered_elsewhere_tx(r, meta, rid)?.is_some())
 }
 
 fn queued_at(r: &impl Readable, meta: &Meta, key: u64) -> Result<Option<QueuedReplay>, MetaError> {
@@ -2278,6 +2326,11 @@ fn mark_queued_class_tx(
 /// manifest it cut from them ([`StrandedOp::conditional_truncate`]).
 /// `foreign`: the node whose stream carried another node's entry (see
 /// `QueuedReplay::source`); `deps`: see `QueuedReplay::deps`.
+///
+/// Returns the key it is queued under. A change of this node's own is queued once: if
+/// it is in the queue already (it ran, and its row is taken back before the entry was
+/// forgotten), the entry keeps its place and stands for the last run. What its client
+/// may have been told, and what it was ordered after, stays.
 #[allow(clippy::too_many_arguments)]
 fn enqueue_replay_as_tx(
     tx: &mut SingleWriterWriteTx,
@@ -2291,9 +2344,9 @@ fn enqueue_replay_as_tx(
     deps: Streams,
     before: &Before,
     acked: bool,
-) -> Result<(), MetaError> {
+) -> Result<u64, MetaError> {
     let truncate_base = truncate_pre_manifest(tx, meta, &op, before)?;
-    let row = QueuedReplay {
+    let mut row = QueuedReplay {
         rid,
         op,
         refused: None,
@@ -2308,8 +2361,64 @@ fn enqueue_replay_as_tx(
         dropped: false,
         acked,
     };
+    let place = place_in_queue(&*tx, meta, rid)?;
+    let Some((place, old)) = place.filter(|_| row.has_a_place()) else {
+        put_queued_tx(tx, meta, key, &row)?;
+        return Ok(key);
+    };
+    if row.truncate_base.is_none() && before.is_empty() {
+        row.truncate_base = old.truncate_base;
+    }
+    if let Some(deps) = old.deps.join(&row.deps) {
+        row.deps = deps;
+    }
+    if old.class.gated() {
+        row.class = old.class;
+    }
+    row.acked |= old.acked;
+    if key < place {
+        remove_queued_tx(tx, meta, place)?;
+    }
+    let key = key.min(place);
     put_queued_tx(tx, meta, key, &row)?;
-    Ok(())
+    Ok(key)
+}
+
+/// The `local` key under which the place of `rid`'s entry is kept.
+fn queue_place_key(rid: Rid) -> Vec<u8> {
+    let mut key = b"queue_place/".to_vec();
+    key.extend(rid.to_key());
+    key
+}
+
+/// The entry of `rid` that stands for a change of this node's own that may still run,
+/// and its place. There is one at most ([`enqueue_replay_as_tx`]).
+fn place_in_queue(
+    r: &impl Readable,
+    meta: &Meta,
+    rid: Rid,
+) -> Result<Option<(u64, QueuedReplay)>, MetaError> {
+    let Some(place) = r.get(&meta.local, queue_place_key(rid))? else {
+        return Ok(None);
+    };
+    let place = decode_seq(&place)?;
+    let Some(entry) = queued_at(r, meta, place)? else {
+        return Err(MetaError::Invalid(format!(
+            "the replay queue has no entry of {rid:?} at its place {place}"
+        )));
+    };
+    Ok(Some((place, entry)))
+}
+
+/// Where a row of `rid` with this `origin` goes if it is taken back now.
+pub(crate) fn place_if_taken_back(
+    r: &impl Readable,
+    meta: &Meta,
+    rid: Rid,
+    origin: u64,
+) -> Result<u64, MetaError> {
+    let place = place_in_queue(r, meta, rid)?;
+    Ok(place.map_or(origin, |(place, _)| place.min(origin)))
 }
 
 /// The inode of a size-only `setattr` — the FUSE truncate path
@@ -2791,7 +2900,7 @@ fn strand_local_tx(
             "a root's append of a delegate's row is queued for replay"
         );
         let rid = rid_to_run_again(row.rid, &records, first)?;
-        enqueue_replay_as_tx(
+        let key = enqueue_replay_as_tx(
             tx,
             meta,
             key,
@@ -3177,7 +3286,7 @@ fn redo_row_tx(
                 if quiet {
                     out.superseded += 1;
                 } else {
-                    enqueue_replay_gen_tx(
+                    let key = enqueue_replay_gen_tx(
                         tx,
                         meta,
                         row.origin,
@@ -3188,7 +3297,7 @@ fn redo_row_tx(
                         &row.before,
                     )?;
                     if gated {
-                        mark_queued_class_tx(tx, meta, row.origin, RowCommit::ROOT_GROUP)?;
+                        mark_queued_class_tx(tx, meta, key, RowCommit::ROOT_GROUP)?;
                     }
                     out.shadows += 1;
                     out.committed_rolled_back += usize::from(gated);
@@ -3235,9 +3344,10 @@ fn redo_row_tx(
                 // node's own op (adopted by `install_shadow`) replays as
                 // a shadow's would.
                 if let Some((rid, op, tag)) = own {
-                    enqueue_acked_replay_tx(tx, meta, row.origin, rid, op, tag, &row.before)?;
+                    let key =
+                        enqueue_acked_replay_tx(tx, meta, row.origin, rid, op, tag, &row.before)?;
                     if gated {
-                        mark_queued_class_tx(tx, meta, row.origin, RowCommit::ROOT_GROUP)?;
+                        mark_queued_class_tx(tx, meta, key, RowCommit::ROOT_GROUP)?;
                     }
                     out.shadows += 1;
                 } else {
@@ -3249,7 +3359,7 @@ fn redo_row_tx(
                         let op = MutateOp::Records {
                             records: row.records.clone(),
                         };
-                        enqueue_replay_as_tx(
+                        let key = enqueue_replay_as_tx(
                             tx,
                             meta,
                             row.origin,
@@ -3263,7 +3373,7 @@ fn redo_row_tx(
                             false,
                         )?;
                         if gated {
-                            mark_queued_class_tx(tx, meta, row.origin, RowCommit::ROOT_GROUP)?;
+                            mark_queued_class_tx(tx, meta, key, RowCommit::ROOT_GROUP)?;
                         }
                     }
                     out.hints += 1;
@@ -5364,6 +5474,14 @@ pub(crate) fn read_pending_replays(
         count_undecided(&queue),
         "the count of the undecided replays is not the queue's"
     );
+    #[cfg(any(debug_assertions, test, feature = "test-util"))]
+    {
+        let mut seen = HashSet::new();
+        let twice = (queue.iter())
+            .filter(|e| e.refused.is_none() && !e.is_await_retry() && e.source.is_none())
+            .find(|e| !seen.insert(e.rid));
+        assert!(twice.is_none(), "a change is queued twice: {twice:?}");
+    }
     Ok(queue)
 }
 
@@ -9827,12 +9945,28 @@ impl Meta {
     /// Drop `queue_seq` from the replay queue once it is resolved:
     /// accepted, found already completed, or refused and materialized.
     pub fn forget_replay(&self, queue_seq: u64) -> Result<(), MetaError> {
+        self.forget_entry(queue_seq, false).map(|_| ())
+    }
+
+    /// [`Self::forget_replay`] for an entry whose change was accepted. It stays, and
+    /// this returns `false`, if nothing here has the change: its row was taken back
+    /// after the answer was given, and the entry is all there is of it.
+    pub fn forget_accepted_replay(&self, queue_seq: u64) -> Result<bool, MetaError> {
+        self.forget_entry(queue_seq, true)
+    }
+
+    fn forget_entry(&self, queue_seq: u64, accepted: bool) -> Result<bool, MetaError> {
         let mut tx = self.db.write_tx();
+        if let Some(entry) = queued_at(&tx, self, queue_seq)?.filter(|_| accepted) {
+            if entry.has_a_place() && !has_change(&tx, self, entry.rid)? {
+                return Ok(false);
+            }
+        }
         remove_queued_tx(&mut tx, self, queue_seq)?;
         tx.commit()?;
         // Plan 30 §M6: a read waiting on this replay's keys may go.
         self.session.notify();
-        Ok(())
+        Ok(true)
     }
 }
 
