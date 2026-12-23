@@ -2823,18 +2823,51 @@ mod tests {
         let listed = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
         assert!(listed.contains("constellation-preopened-test"));
         let err = std::fs::metadata(dir.path().join("f")).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN), "{err}");
+        // (`ECONNABORTED`: asked just before the descriptor's last close, which
+        // answers what is queued.)
+        let gone = [Some(libc::ENOTCONN), Some(libc::ECONNABORTED)];
+        assert!(gone.contains(&err.raw_os_error()), "{err}");
         // Ending an ended session is a no-op; the maker's unmount works.
         control.unmount().expect("a second end");
         unmount_path(dir.path(), false).expect("the maker unmounts");
+    }
+
+    /// The daemon starts `fusermount3` and other helpers while it serves its
+    /// views: none of them gets a descriptor of a FUSE connection, which would
+    /// keep it open after the daemon has given it up.
+    #[test]
+    fn a_child_gets_no_descriptor_of_a_session() {
+        let vfs = MockVfs::reference(caps());
+        let Some(m) = mount_mock(&vfs) else { return };
+        // (Its workers have their own by now.)
+        std::fs::write(m.dir.path().join("f"), b"served").unwrap();
+        let fuse = Path::new("/dev/fuse");
+        let own = std::fs::read_dir("/proc/self/fd").unwrap();
+        let own = own.filter(|fd| {
+            let fd = std::fs::read_link(fd.as_ref().unwrap().path());
+            fd.is_ok_and(|to| to == fuse)
+        });
+        assert!(own.count() > 0, "the session has no descriptor");
+        let list = ["-c", "ls -l /proc/self/fd/"];
+        let out = std::process::Command::new("sh")
+            .args(list)
+            .output()
+            .unwrap();
+        let fds = String::from_utf8(out.stdout).unwrap();
+        assert!(fds.contains(" 0 -> "), "{fds}");
+        assert!(!fds.contains("/dev/fuse"), "{fds}");
+        end(m.control, m.thread);
     }
 
     #[test]
     fn detach_waits_for_an_op_in_flight() {
         let vfs = MockVfs::reference(caps());
         let Some(m) = mount_mock(&vfs) else { return };
-        vfs.on_statfs(Script::With(Arc::new(|_| {
+        let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let serves = served.clone();
+        vfs.on_statfs(Script::With(Arc::new(move |_| {
             std::thread::sleep(Duration::from_millis(800));
+            serves.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(statfs())
         })));
         let path = m.dir.path().to_path_buf();
@@ -2844,9 +2877,10 @@ mod tests {
         let handoff = m.control.detach(|| ()).expect("detach");
         let waited = started.elapsed();
         assert!(
-            slow.is_finished(),
-            "the detach returned before the op in flight was answered"
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            "the detach returned before the op in flight was served"
         );
+        // (Nobody serves the mount now: it was answered before.)
         assert_eq!(slow.join().unwrap().expect("the op in flight"), 1000);
         assert!(waited >= Duration::from_millis(400), "{waited:?}");
         assert_eq!(m.thread.join().unwrap().unwrap(), SessionExit::Detached);
@@ -3385,7 +3419,15 @@ mod tests {
         assert_eq!(refused.code, Code::Busy);
         let (rc, errno) = waiter.join().unwrap();
         assert_eq!(rc, 0, "granted after the grace (errno {errno:?})");
-        assert_eq!(control.deferred_replies(), 0);
+        // (The reply is counted until just after it was sent.)
+        let answered = std::time::Instant::now();
+        while control.deferred_replies() > 0 {
+            assert!(
+                answered.elapsed() < Duration::from_secs(5),
+                "the reply stays counted"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         end(control, thread);
         drop(dir);
     }

@@ -1655,6 +1655,9 @@ garbage line without the separator
         let table = LinuxMounts.list().unwrap();
         let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
         LinuxMounts.unmount(&place, UnmountMode::Lazy).unwrap();
+        // SAFETY: F_GETFD on an fd we own.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags & libc::FD_CLOEXEC != 0);
         drop(fd);
         let made = table.iter().find(|m| m.mountpoint == place).unwrap();
         assert_eq!(made.source, r"a,b\c");
