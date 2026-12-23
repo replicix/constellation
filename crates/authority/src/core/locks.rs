@@ -206,6 +206,10 @@ const RELEASE_WAIT_POLL_MS: i64 = 250;
 /// its own request), two in a row are not.
 const UNUSED_GRANTS_UNREACHABLE: u32 = 2;
 
+/// How many `LockState::released_at` entries are kept, one per file. One that
+/// goes only leaves its grant to the owner's outwait.
+pub(super) const RELEASED_AT_KEPT: usize = 1024;
+
 /// How many `LockState::done_reqs` entries are kept.
 const DONE_REQS_KEPT: usize = 64;
 
@@ -389,6 +393,17 @@ pub(crate) struct DeferredSubmit {
     pub(crate) rests_on: Option<constellation_meta::JournalPos>,
 }
 
+/// The last grant this node released on a file.
+#[derive(Debug)]
+pub(super) struct Released {
+    ino: Ino,
+    /// The id released, and the ids the grant had before: a queued change may
+    /// name any of them.
+    lineage: Vec<GrantId>,
+    /// The floor the release named.
+    pub(super) floor: Position,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct LockState {
     /// ADR-86: own tagged ops waiting for a rotation's answer.
@@ -492,6 +507,8 @@ pub(crate) struct LockState {
     /// release of a refused late answer is owed to them.
     /// (Oldest first, with when, `lock_unheld_keep_ms`.)
     recallers: std::collections::VecDeque<(Ino, GrantId, NodeId, i64)>,
+    /// The grants released here lately ([`Core::lock_released_floor`]).
+    pub(super) released_at: std::collections::VecDeque<Released>,
     /// ADR-89: requests answered (a copy delivered twice is served twice:
     /// its later answer is installed late too), kept apart from `done_reqs`
     /// so that a busy node's answers do not evict the given-up requests.
@@ -3640,6 +3657,12 @@ impl Core {
                     grant: g.id,
                 },
             }),
+            // Released here already, and its record came back with a move of
+            // the subtree: released again, in a step of its own (the caller
+            // may still be about to park the waiter that this serves).
+            None if self.lock_released_floor(g.ino, g.id, replica).is_some() => {
+                self.set_timer_wait(now.wait.plus(1), Timer::LockReleaseAgain(g.ino, g.id), out);
+            }
             // This node's own grant (the owner as a lock user): the same
             // path as a peer's recall, in place.
             None => self.lock_recall_here(now, g.ino, g.id, replica, out),
@@ -7353,12 +7376,32 @@ impl Core {
         // The same recall again (the release was lost, or this recall is a
         // duplicate): a grant released unheld here is released again.
         if replica.locks().held(ino).is_none() && self.lk.unheld_released.contains(&(ino, grant)) {
+            // (With the floor of the grant held before it, if there was one.)
+            let position = match replica.locks().released_last(ino) {
+                Some(last) => self.lock_released_floor(ino, last, replica),
+                None => Some(Position::ZERO),
+            };
+            if let Some(position) = position {
+                out.push(Action::Send {
+                    to: from,
+                    msg: PeerMsg::LockReleased {
+                        ino,
+                        grant,
+                        position,
+                    },
+                });
+            }
+            return;
+        }
+        // Released here, and recalled by an owner that has the grant's
+        // record and not its release: the subtree moved to it meanwhile.
+        if let Some(position) = self.lock_released_floor(ino, grant, replica) {
             out.push(Action::Send {
                 to: from,
                 msg: PeerMsg::LockReleased {
                     ino,
                     grant,
-                    position: Position::ZERO,
+                    position,
                 },
             });
             return;
@@ -7393,32 +7436,35 @@ impl Core {
         // node held and lost (lapsed) is not: what ran under it may still
         // be in flight, and its owner waits that out. With an op waiting,
         // the grant may be its answer, in flight: the reply installs it
-        // recalled, as below.
-        if replica.locks().held(ino).is_none()
-            && replica
-                .locks()
-                .released_last(ino)
-                .is_some_and(|r| r.node == grant.node && r.seq < grant.seq)
-            && !self.lk.ops.values().any(|o| o.ino == ino)
-            && self.lock_unheld_ok(ino, None)
-            && replica.locks().release_unheld_now(
-                ino,
-                grant,
-                now.honour,
-                self.lock_unheld_keep_ms(),
-            )
-        {
-            self.stats.lock_recalls_unheld_released += 1;
-            self.lock_note_unheld_released(ino, grant);
-            out.push(Action::Send {
-                to: from,
-                msg: PeerMsg::LockReleased {
+        // recalled, as below. The floor is the released id's: an owner that
+        // got the record with a move of the subtree may not have its release.
+        let released = replica
+            .locks()
+            .released_last(ino)
+            .filter(|r| r.node == grant.node && r.seq < grant.seq)
+            .and_then(|r| self.lock_released_floor(ino, r, replica));
+        if let Some(position) = released {
+            if !self.lk.ops.values().any(|o| o.ino == ino)
+                && self.lock_unheld_ok(ino, None)
+                && replica.locks().release_unheld_now(
                     ino,
                     grant,
-                    position: Position::ZERO,
-                },
-            });
-            return;
+                    now.honour,
+                    self.lock_unheld_keep_ms(),
+                )
+            {
+                self.stats.lock_recalls_unheld_released += 1;
+                self.lock_note_unheld_released(ino, grant);
+                out.push(Action::Send {
+                    to: from,
+                    msg: PeerMsg::LockReleased {
+                        ino,
+                        grant,
+                        position,
+                    },
+                });
+                return;
+            }
         }
         // Whoever recalled an id this node holds nothing of is who a later
         // release (of a late answer carrying it) is owed to: the answer's
@@ -7459,6 +7505,79 @@ impl Core {
                 // livelocks two contenders).
                 replica.locks().note_pending_recall(ino, grant);
             }
+        }
+    }
+
+    /// The floor to release `grant` with once more, if this node released it
+    /// and has held none on `ino` since. A release goes to who owns the inode
+    /// then; when the subtree moves at that time, the record may move with it
+    /// and the release not, and the new owner recalls a grant that is gone.
+    ///
+    /// An id released here is never installed again (`install_held_sent`), so
+    /// the answer stays true. It covers what the first release did, and what
+    /// this node was acknowledged since: a change made under the grant may
+    /// have been replayed under a new position. `None` while one still waits
+    /// for that, and without a memory of the release (this process did not see
+    /// it, or [`RELEASED_AT_KEPT`] other files had one since): the owner
+    /// outwaits the grant.
+    fn lock_released_floor(
+        &mut self,
+        ino: Ino,
+        grant: GrantId,
+        replica: &dyn Replica,
+    ) -> Option<Position> {
+        if replica.locks().released_last(ino) != Some(grant) {
+            return None;
+        }
+        let released = self
+            .lk
+            .released_at
+            .iter()
+            .find(|r| r.ino == ino && r.lineage[0] == grant)?;
+        let (floor, lineage) = (released.floor.clone(), released.lineage.clone());
+        self.lk.replay_cache = None;
+        let unresolved =
+            self.replay_unresolved(&lineage, replica) || self.replay_unresolved_ino(ino, replica);
+        self.lk.replay_cache = None;
+        if unresolved {
+            return None;
+        }
+        Some(constellation_meta::locks::floor_join_by(
+            &floor,
+            &self.lock_release_floor(replica),
+            &|g| replica.shipped_idx(g),
+        ))
+    }
+
+    /// `ino`'s grant with the ids `lineage` (the latest first) was released at
+    /// `floor` ([`Self::lock_released_floor`]).
+    pub(super) fn lock_note_released(&mut self, ino: Ino, lineage: Vec<GrantId>, floor: &Position) {
+        let kept = &mut self.lk.released_at;
+        // (A file in use has its last one near the end.)
+        if let Some(before) = kept.iter().rposition(|r| r.ino == ino) {
+            kept.remove(before);
+        } else if kept.len() >= RELEASED_AT_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(Released {
+            ino,
+            lineage,
+            floor: floor.clone(),
+        });
+    }
+
+    /// This node's own grant, recalled after its release ([`Self::lock_recall`]).
+    pub(crate) fn on_lock_release_again(
+        &mut self,
+        now: Now,
+        ino: Ino,
+        grant: GrantId,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if let Some(position) = self.lock_released_floor(ino, grant, replica) {
+            let me = self.cfg.node_id;
+            self.on_lock_released(now, me, ino, grant, position, replica, out);
         }
     }
 
@@ -7588,12 +7707,12 @@ impl Core {
         }
     }
 
-    /// F1: one of this node's own stranded ops tagged with `grant` is
-    /// still queued for its replay, unresolved, its token's window over (a
-    /// release waited for that): it may be executing at its new sequencer
-    /// already, as an op in doubt may. An unreadable queue counts as one.
-    pub(super) fn replay_unresolved(&mut self, grant: GrantId, replica: &dyn Replica) -> bool {
-        let ids = replica.locks().lineage(grant);
+    /// F1: one of this node's own stranded ops tagged with an id of a grant
+    /// (`ids`, its [`LockTables::lineage`]) is still queued for its replay,
+    /// unresolved, its token's window over (a release waited for that): it may
+    /// be executing at its new sequencer already, as an op in doubt may. An
+    /// unreadable queue counts as one.
+    pub(super) fn replay_unresolved(&mut self, ids: &[GrantId], replica: &dyn Replica) -> bool {
         self.queued_replays(replica).is_none_or(|queued| {
             queued
                 .iter()
@@ -7918,8 +8037,10 @@ impl Core {
         // every executor settles its tagged writes for (its own record,
         // when this node is the owner: `lock_own_outwait_barrier`).
         Self::lock_resolve_doubts(grant, replica);
+        // (Only a held grant's ids are known.)
+        let lineage = replica.locks().lineage(grant);
         let doubted = replica.locks().was_doubted(grant)
-            || self.replay_unresolved(grant, replica)
+            || self.replay_unresolved(&lineage, replica)
             || self.replay_unresolved_ino(ino, replica);
         // What the failed flush left dirty is tainted with the end (never
         // published after the next holder's writes).
@@ -7957,6 +8078,7 @@ impl Core {
         }
         self.stats.lock_released += 1;
         let position = self.lock_release_floor(replica);
+        self.lock_note_released(ino, lineage, &position);
         match self.lock_route(now, ino, replica) {
             Route::Me { .. } => {
                 let me = self.cfg.node_id;

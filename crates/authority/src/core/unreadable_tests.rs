@@ -240,7 +240,7 @@ fn an_unreadable_replay_queue_keeps_a_lock_held() {
     .is_some());
     h.core.forget_replay_cache_for_test();
     assert!(with_fault("replay queue", || {
-        h.core.replay_unresolved(grant, &h.meta)
+        h.core.replay_unresolved(&[grant], &h.meta)
     }));
 }
 

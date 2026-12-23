@@ -3755,6 +3755,12 @@ enum Timer {
         constellation_fs_core::Ino,
         constellation_meta::locks::GrantId,
     ),
+    /// This node's own grant, recalled after its release, is released again
+    /// (`on_lock_release_again`).
+    LockReleaseAgain(
+        constellation_fs_core::Ino,
+        constellation_meta::locks::GrantId,
+    ),
     DelegStream,
     /// Path B: an install that waits for an ended generation's end is
     /// tried again (`Core::on_deleg_install_retry`).
@@ -3826,6 +3832,7 @@ impl Timer {
             Timer::LockRenewTick => TimerKind::LockRenewTick,
             Timer::LockHorizonRetry => TimerKind::LockHorizonRetry,
             Timer::LockReleaseWait(..) => TimerKind::LockReleaseWait,
+            Timer::LockReleaseAgain(..) => TimerKind::LockReleaseAgain,
             Timer::LockWaiterTick => TimerKind::LockWaiterTick,
             Timer::LockGraceEnd => TimerKind::LockGraceEnd,
             Timer::LockFinal => TimerKind::LockFinal,
@@ -5796,6 +5803,9 @@ impl Core {
             Timer::LockHorizonRetry => self.on_lock_horizon_retry(now, out),
             Timer::LockReleaseWait(ino, grant) => {
                 self.on_lock_flushed(now, ino, grant, true, None, replica, out)
+            }
+            Timer::LockReleaseAgain(ino, grant) => {
+                self.on_lock_release_again(now, ino, grant, replica, out)
             }
             Timer::LockWaiterTick => self.on_lock_waiter_tick(now, replica, out),
             Timer::LockGraceEnd => self.on_lock_grace_end(now, replica, out),

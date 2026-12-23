@@ -27723,6 +27723,387 @@ mod locks {
         assert!(r.meta.locks().held(42).is_some_and(|h| h.recalled));
     }
 
+    /// What `ino`'s owner is told in `out` of `grant`'s release: `(to, floor)`.
+    fn releases(out: &[Action], ino: Ino, grant: GrantId) -> Vec<(NodeId, Position)> {
+        sends(out)
+            .into_iter()
+            .filter_map(|(to, m)| match m {
+                PeerMsg::LockReleased {
+                    ino: i,
+                    grant: g,
+                    position,
+                } if (*i, *g) == (ino, grant) => Some((to, position.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn recall_from(h: &mut Harness, from: NodeId, ino: Ino, grant: GrantId) -> Vec<Action> {
+        h.step(Event::Peer {
+            from,
+            msg: PeerMsg::LockRecall {
+                req: OpId(900),
+                ino,
+                grant,
+            },
+        })
+    }
+
+    /// The program's lock under the grant held on `ino`, taken and let go.
+    fn turn(h: &Harness, ino: Ino) {
+        let lock = LocalLock {
+            owner: 9,
+            pid: 1,
+            pid_start: 0,
+            write: true,
+            start: 0,
+            end: u64::MAX,
+        };
+        h.meta.locks().local_set(ino, lock, h.clk());
+        assert!(h.meta.locks().local_unlock(ino, 9, 0, u64::MAX, h.clk()));
+    }
+
+    fn flushed(h: &mut Harness, ino: Ino, grant: GrantId) -> Vec<Action> {
+        h.step(Event::LockFlushed {
+            ino,
+            grant,
+            ok: true,
+            kernel: crate::event::KernelState::Clean,
+        })
+    }
+
+    fn at_seq(seq: u64) -> Position {
+        Position {
+            seq,
+            pending: None,
+            streams: Default::default(),
+        }
+    }
+
+    /// Node 2 used grant 2 of node 1 on inode 42 and released it, all it did
+    /// under it acknowledged at log position 50.
+    fn released_grant() -> (Harness, GrantId) {
+        let mut r = requester();
+        let g = GrantId { node: 1, seq: 2 };
+        let req = lock_control(&mut r, 50, 42, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(2),
+            },
+        });
+        turn(&r, 42);
+        r.meta.session().note_frontier(&at_seq(50));
+        recall_from(&mut r, 1, 42, g);
+        let out = flushed(&mut r, 42, g);
+        assert_eq!(releases(&out, 42, g), vec![(1, at_seq(50))]);
+        (r, g)
+    }
+
+    /// A subtree moves to node 3 while node 2 releases a grant in it: the
+    /// release reaches node 1, the record node 3. Node 3's recall names the id
+    /// node 2 released, and is answered with the release, again if it comes
+    /// again. It took the answer for one still on its way before, and node 3
+    /// outwaited the grant: a lock TTL in which nobody got the lock.
+    ///
+    /// The floor covers what the first one did and what was acknowledged
+    /// here since: a change of then may have a new position by now.
+    #[test]
+    fn a_recall_of_the_very_grant_released_is_answered_with_its_release() {
+        let (mut r, g) = released_grant();
+        r.advance(10);
+        for _ in 0..2 {
+            let out = recall_from(&mut r, 3, 42, g);
+            assert_eq!(releases(&out, 42, g), vec![(3, at_seq(50))]);
+        }
+        r.meta.session().note_frontier(&at_seq(60));
+        let out = recall_from(&mut r, 3, 42, g);
+        assert_eq!(releases(&out, 42, g), vec![(3, at_seq(60))]);
+        // No answer that comes late brings the grant back.
+        let sent = r.honour();
+        let req = lock_control(&mut r, 52, 42, true);
+        r.advance(1);
+        for msg in [
+            PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(2),
+            },
+            PeerMsg::LockGranted {
+                clock: 1,
+                ino: 42,
+                sent,
+                outcome: grant_msg(2),
+            },
+            PeerMsg::LockRenewed {
+                req: OpId(4711),
+                results: vec![(
+                    42,
+                    g,
+                    LockRenewResult::Ok {
+                        ttl_ms: 5_000,
+                        recalled: false,
+                        id: g,
+                        mode: X,
+                    },
+                )],
+            },
+        ] {
+            r.step(Event::Peer { from: 1, msg });
+            assert!(r.meta.locks().held(42).is_none());
+        }
+    }
+
+    /// The release a root names includes its journal, which raises no
+    /// frontier. Asked again after the lease went, it still names it.
+    #[test]
+    fn a_repeated_release_names_what_the_first_one_did() {
+        let (mut r, g) = released_grant();
+        let own = Position {
+            seq: 50,
+            pending: Some(constellation_meta::JournalPos { epoch: 1, jseq: 7 }),
+            streams: Default::default(),
+        };
+        r.core.lk.released_at[0].floor = own.clone();
+        r.meta.session().note_frontier(&at_seq(60));
+        let out = recall_from(&mut r, 3, 42, g);
+        let released = releases(&out, 42, g);
+        assert_eq!(released.len(), 1, "{out:?}");
+        let (to, floor) = &released[0];
+        assert_eq!((*to, floor.seq, floor.pending), (3, 60, own.pending));
+    }
+
+    /// With a program under the inode's next grant, a recall of the released
+    /// one says nothing of a release.
+    #[test]
+    fn a_recall_of_a_released_grant_says_nothing_while_the_next_is_held() {
+        let (mut r, g) = released_grant();
+        r.advance(10);
+        let req = lock_control(&mut r, 52, 42, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(3),
+            },
+        });
+        let lock = LocalLock {
+            owner: 9,
+            pid: 1,
+            pid_start: 0,
+            write: true,
+            start: 0,
+            end: u64::MAX,
+        };
+        r.meta.locks().local_set(42, lock, r.clk());
+        for from in [1, 3] {
+            let out = recall_from(&mut r, from, 42, g);
+            assert!(
+                !sends(&out)
+                    .iter()
+                    .any(|(_, m)| matches!(m, PeerMsg::LockReleased { .. })),
+                "{out:?}"
+            );
+        }
+        assert!(r.meta.locks().held(42).is_some());
+    }
+
+    /// Where the release can't be vouched for, the recall gets no release and
+    /// the owner outwaits the grant: a change of this node waits for its
+    /// replay, or this process did not see the release.
+    #[test]
+    fn a_release_that_is_not_certain_is_not_repeated() {
+        let no_release = |r: &mut Harness, g, why: &str| {
+            let out = recall_from(r, 3, 42, g);
+            assert!(releases(&out, 42, g).is_empty(), "{why}: {out:?}");
+        };
+        let (mut r, g) = released_grant();
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 5,
+        };
+        let tag = token(g, r.honour().0 + 1_000);
+        r.meta
+            .queue_replay(rid, &setattr_mtime(42, 5), &tag)
+            .unwrap();
+        no_release(&mut r, g, "a replay is queued");
+        let queued = r.meta.pending_replays().unwrap();
+        r.meta.forget_replay(queued[0].queue_seq).unwrap();
+        assert_eq!(releases(&recall_from(&mut r, 3, 42, g), 42, g).len(), 1);
+
+        let (r, g) = released_grant();
+        let cfg = r.core.cfg.clone();
+        let mut restarted = requester();
+        restarted.core = Core::new(cfg);
+        no_release(&mut restarted, g, "restarted");
+    }
+
+    /// The log position node 4's request 1 is granted at.
+    fn served_at(out: &[Action]) -> u64 {
+        match lock_replies(out).as_slice() {
+            [(4, OpId(1), LockOutcome::Granted { position, .. })] => position.seq,
+            other => panic!("not served: {other:?} in {out:?}"),
+        }
+    }
+
+    /// A change of another file may name the grant by an id it had before: it
+    /// was sent, the grant went on under a newer id and was released, and the
+    /// change was stranded. While it waits for its replay, no release says that
+    /// all is done.
+    #[test]
+    fn a_queued_change_under_an_older_id_holds_a_repeated_release() {
+        let mut r = requester();
+        let (g1, g2) = (GrantId { node: 1, seq: 2 }, GrantId { node: 1, seq: 3 });
+        let req = lock_control(&mut r, 50, 42, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(2),
+            },
+        });
+        turn(&r, 42);
+        // The recall names the grant's newer id: the held one takes it over.
+        recall_from(&mut r, 1, 42, g2);
+        assert_eq!(r.meta.locks().lineage(g2), vec![g2, g1]);
+        assert_eq!(releases(&flushed(&mut r, 42, g2), 42, g2).len(), 1);
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 5,
+        };
+        let tag = token(g1, r.honour().0 + 1_000);
+        r.meta
+            .queue_replay(rid, &setattr_mtime(43, 5), &tag)
+            .unwrap();
+        for seq in [3, 4] {
+            let id = GrantId { node: 1, seq };
+            let out = recall_from(&mut r, 3, 42, id);
+            assert!(releases(&out, 42, id).is_empty(), "{id:?}: {out:?}");
+        }
+        let queued = r.meta.pending_replays().unwrap();
+        r.meta.forget_replay(queued[0].queue_seq).unwrap();
+        assert_eq!(releases(&recall_from(&mut r, 3, 42, g2), 42, g2).len(), 1);
+    }
+
+    /// The owner gave the grant a newer id while its release was on the way,
+    /// and the record moved: the new owner recalls an id that was never here,
+    /// and has not heard of the release. The answer names what was done under
+    /// the grant before, each time; without a memory of it there is none.
+    #[test]
+    fn a_release_of_a_newer_id_names_what_was_done_before() {
+        let (mut r, _) = released_grant();
+        let newer = GrantId { node: 1, seq: 3 };
+        r.advance(10);
+        for _ in 0..2 {
+            let out = recall_from(&mut r, 3, 42, newer);
+            assert_eq!(releases(&out, 42, newer), vec![(3, at_seq(50))]);
+        }
+
+        let (mut r, _) = released_grant();
+        r.core.lk.released_at.clear();
+        let out = recall_from(&mut r, 3, 42, newer);
+        assert!(releases(&out, 42, newer).is_empty(), "{out:?}");
+    }
+
+    /// A program waits for the lock of a file whose grant was released long ago
+    /// and is killed. The grant it is given all the same is recalled later: it
+    /// is released at once, as nothing ran under it.
+    #[test]
+    fn a_grant_for_a_killed_waiter_is_released_long_after_the_one_before() {
+        let (mut r, _) = released_grant();
+        r.advance(10 * (r.core.lock_ttl_ms() + r.core.lock_margin_ms()) as u64);
+        lock_control(&mut r, 60, 42, true);
+        r.core.test_forget_lock_op(OpId(60));
+        r.advance(10);
+        let given = GrantId { node: 1, seq: 9 };
+        let out = recall_from(&mut r, 1, 42, given);
+        assert_eq!(releases(&out, 42, given), vec![(1, at_seq(50))]);
+    }
+
+    /// However often a file's lock is released, the others' releases are
+    /// remembered. One that had to go is not made up for.
+    #[test]
+    fn a_busy_file_does_not_push_out_the_releases_of_others() {
+        let kept = crate::core::locks::RELEASED_AT_KEPT as u64;
+        let (mut r, g) = released_grant();
+        let release = |r: &mut Harness, ino, seq| {
+            let id = GrantId { node: 9, seq };
+            r.core.lock_note_released(ino, vec![id], &at_seq(50));
+        };
+        for seq in 0..kept {
+            release(&mut r, 43, seq);
+        }
+        for ino in 1_000..1_000 + kept - 2 {
+            release(&mut r, ino, 1);
+        }
+        assert_eq!(releases(&recall_from(&mut r, 3, 42, g), 42, g).len(), 1);
+        release(&mut r, 44, 1);
+        assert!(releases(&recall_from(&mut r, 3, 42, g), 42, g).is_empty());
+        assert_eq!(r.core.lk.released_at.len() as u64, kept);
+    }
+
+    /// Node 3 becomes the delegate of a subtree in which it holds a grant,
+    /// recalled by the root: its release ends the grant before or after the
+    /// move brings the record. Either way the next one to ask gets the lock.
+    #[test]
+    fn a_grant_released_while_its_record_moves_here_does_not_block_the_next() {
+        for move_first in [true, false] {
+            let (mut h, _, f, renewal, round) = sticky_delegate_in_flight();
+            let g = GrantId { node: 1, seq: 9 };
+            h.meta
+                .locks()
+                .install_held(f, super::lockspan::held_of(&h, g));
+            turn(&h, f);
+            h.meta.session().note_frontier(&at_seq(50));
+            recall_from(&mut h, 1, f, g);
+            let wire = handoff_wire(&h, 3, 9, f);
+            let moved = renewed_answer(1, renewal, round, 20_000, vec![wire]);
+            if move_first {
+                h.step(moved);
+                flushed(&mut h, f, g);
+            } else {
+                flushed(&mut h, f, g);
+                h.step(moved);
+            }
+            assert!(h.meta.locks().held(f).is_none());
+            h.advance(5);
+            let mut out = request(&mut h, 4, 1, f, X, true);
+            if let [again] = timers(&out, TimerKind::LockReleaseAgain).as_slice() {
+                assert!(!move_first);
+                h.advance(1);
+                out = h.step(Event::Timer { id: *again });
+            }
+            assert!(served_at(&out) >= 50, "move first {move_first}");
+        }
+    }
+
+    /// The holder is a third node: the delegate recalls the moved grant from
+    /// it, and serves the next with the floor its answer names.
+    #[test]
+    fn a_moved_grant_released_by_a_third_node_is_recalled_and_served() {
+        let (mut h, _, f, renewal, round) = sticky_delegate_in_flight();
+        let wire = handoff_wire(&h, 5, 9, f);
+        h.step(renewed_answer(1, renewal, round, 20_000, vec![wire]));
+        h.advance(5);
+        let out = request(&mut h, 4, 1, f, X, true);
+        let g = GrantId { node: 1, seq: 9 };
+        let recalled = recalls(&out);
+        assert_eq!(recalled.len(), 1, "{out:?}");
+        assert_eq!((recalled[0].0, recalled[0].2, recalled[0].3), (5, f, g));
+        h.advance(5);
+        let out = h.step(Event::Peer {
+            from: 5,
+            msg: PeerMsg::LockReleased {
+                ino: f,
+                grant: g,
+                position: at_seq(50),
+            },
+        });
+        assert!(served_at(&out) >= 50);
+    }
+
     /// The recall of the newer id overtook its push: released at once,
     /// it is tombstoned, so the late push — which a push installs for
     /// any later op on the inode — is refused for the next op, which asks

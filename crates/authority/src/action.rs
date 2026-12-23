@@ -368,6 +368,8 @@ pub enum TimerKind {
     /// M14 phase 2: a recalled grant's release waits for the mutations
     /// tagged with it.
     LockReleaseWait,
+    /// A grant released here is recalled by this node itself.
+    LockReleaseAgain,
     /// M9: the holder's append/heartbeat tick to its backups.
     BackupTick,
     /// M9: a backup's check that its holder is still heard from (silence
