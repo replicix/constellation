@@ -730,3 +730,79 @@ fn a_second_umount_waits_for_a_drain_in_progress() {
         "the second umount did not report the drain: {stderr}"
     );
 }
+
+/// Every file below `dir` that has `chunk`'s name.
+fn copies_of(dir: &Path, chunk: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(copies_of(&path, chunk));
+        } else if entry.file_name().to_string_lossy().contains(chunk) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The last close of a file failed: a chunk that it needs is gone, from the
+/// backend too. `umount` would lose the write: it is refused, names the file and
+/// leaves the mount as it was. Forced, it unmounts and says what is lost.
+#[test]
+fn umount_is_refused_while_a_failed_close_left_a_file() {
+    if !fuse_available() {
+        eprintln!("skipping: needs /dev/fuse and fusermount3");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let [s3, state, mnt, hold] = ["s3", "state", "mnt", "hold-drain"].map(|name| dir.join(name));
+    std::fs::create_dir_all(&s3).unwrap();
+    std::fs::create_dir_all(&mnt).unwrap();
+    let _cleanup = Cleanup {
+        hold: hold.clone(),
+        mounts: vec![mnt.clone()],
+    };
+    let mount = ["mount", "myfs", p(&mnt), "--state-dir", p(&state)];
+    let create = ["fs", "create", "myfs", "--s3", p(&s3)];
+    ok(&run(dir, &hold, &create), "fs create");
+    ok(&run(dir, &hold, &mount), "mount");
+    let data = content(7);
+    std::fs::write(mnt.join("f"), &data).unwrap();
+    ok(&run(dir, &hold, &["umount", "myfs"]), "first umount");
+
+    let chunk = replicix_chunkfmt::ChunkHash::of(&data).to_hex();
+    let copies = [copies_of(&s3, &chunk), copies_of(&state, &chunk)].concat();
+    assert!(!copies.is_empty(), "no copy of the chunk");
+    for copy in copies {
+        std::fs::remove_file(copy).unwrap();
+    }
+
+    ok(&run(dir, &hold, &mount), "second mount");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(mnt.join("f"))
+        .unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&file, b"new", 0).unwrap();
+    file.sync_all()
+        .expect_err("the rest of the chunk cannot be read");
+    drop(file);
+
+    let refused = run(dir, &hold, &["umount", "myfs"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "the write is lost: {stderr}");
+    assert!(
+        stderr.contains("stays mounted") && stderr.contains("/f ("),
+        "umount did not say what is not saved: {stderr}"
+    );
+    assert!(mounted(&mnt), "unmounted all the same");
+    std::fs::write(mnt.join("g"), b"still served").unwrap();
+
+    let forced = run(dir, &hold, &["umount", "myfs", "--force"]);
+    let stderr = String::from_utf8_lossy(&forced.stderr);
+    assert!(
+        stderr.contains("/f ("),
+        "it did not say what is lost: {stderr}"
+    );
+    assert!(!mounted(&mnt), "a forced umount left the mount: {stderr}");
+}
