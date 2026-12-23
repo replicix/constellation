@@ -1041,6 +1041,9 @@ pub struct SimConfig {
     /// How long a lock client waits for its turn write's answer before it
     /// leaves it in doubt (`None`: 3 s, 30 s under `strict_lock_turns`).
     pub lock_write_wait_ms: Option<u64>,
+    /// A lock client asks again, under the same rid and token, for a turn write
+    /// that ended in doubt.
+    pub lock_ask_again: bool,
     /// Where the holder's off-core heartbeat runs ([`HolderBeats`]).
     pub holder_beats: HolderBeats,
     /// Plan 43 C7-F F-a (review F3): nodes whose clients only read (the
@@ -1707,6 +1710,7 @@ impl Default for SimConfig {
             settle_tagged_writes: true,
             settle_tagged_writes_at_release: true,
             lock_write_wait_ms: None,
+            lock_ask_again: false,
             holder_beats: HolderBeats::Off,
             reader_nodes: Vec::new(),
             client_plan: Vec::new(),
@@ -7561,6 +7565,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         lock_lane_ignores_freshness: cfg.lock_lane_ignores_freshness,
         swallow_lock_idle: cfg.swallow_lock_idle,
         lose_candidate_acks: cfg.lose_candidate_acks,
+        lock_ask_again: cfg.lock_ask_again,
         keeps_backups: cfg.keeps_backups,
         skip_fence_recheck: cfg.skip_fence_recheck,
         lock_turn_delay_ms: cfg.lock_turn_delay_ms,
@@ -7662,6 +7667,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         .and_then(|v| v.parse::<u64>().ok())
         .or(cfg.lock_write_wait_ms);
     cluster.locks.set_write_wait_ms(write_wait);
+    cluster.locks.set_ask_again(cfg.lock_ask_again);
     for ((a, b), ms) in &cfg.rtts {
         bus.set_rtt(*a, *b, *ms);
     }

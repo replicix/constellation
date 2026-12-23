@@ -135,6 +135,8 @@ pub struct LockCounters {
     pub late_unacked_turns: u64,
     /// Turn writes the executor refused for a lapsed grant (`LockLapsed`).
     pub token_refused: u64,
+    /// Turn writes asked for again (`SimConfig::lock_ask_again`).
+    pub asked_again: u64,
     /// Fairness: acquisitions made while a client on *another* node had
     /// been waiting for the same lock for more than [`LOCK_FAIR_MS`]
     /// longer (it asked first, by a whole grant window and more, and was
@@ -262,6 +264,8 @@ struct GhostInner {
     strict_turns: bool,
     /// See `SimConfig::lock_write_wait_ms`.
     write_wait_ms: Option<u64>,
+    /// See `SimConfig::lock_ask_again`.
+    ask_again: bool,
     /// F1: every critical section, `(ino, node, thread, mode, from, until)`
     /// (`None`: still open), and per turn write the lock it was written
     /// under `(lock ino, node)`: what a held write's landing is checked
@@ -345,6 +349,11 @@ impl LockGhost {
     /// See `SimConfig::lock_write_wait_ms`.
     pub fn set_write_wait_ms(&self, ms: Option<u64>) {
         self.with(|g| g.write_wait_ms = ms);
+    }
+
+    /// See `SimConfig::lock_ask_again`.
+    pub fn set_ask_again(&self, on: bool) {
+        self.with(|g| g.ask_again = on);
     }
 
     /// F1: the turn write `rid` (turn `turn` into `data`) is issued under
@@ -1582,19 +1591,16 @@ pub async fn client_lock(
                 // may land after another node's grant (the fence's
                 // flush-start limit: the turn check exempts it as
                 // unacknowledged), so it leaves then.
-                let mut rx = h.submit_tagged(
-                    rid,
-                    constellation_meta::MutateOp::Setattr {
-                        ino: data,
-                        mode: None,
-                        uid: None,
-                        gid: None,
-                        size: None,
-                        atime_ns: None,
-                        mtime_ns: Some(turn),
-                    },
-                    tag.clone(),
-                );
+                let op = constellation_meta::MutateOp::Setattr {
+                    ino: data,
+                    mode: None,
+                    uid: None,
+                    gid: None,
+                    size: None,
+                    atime_ns: None,
+                    mtime_ns: Some(turn),
+                };
+                let mut rx = h.submit_tagged(rid, op.clone(), tag.clone());
                 let t_write = clock.elapsed_ms();
                 let under = h.meta.locks().honoured(ino, h.clock.now()).map(|g| g.id);
                 let mut lapsed_once = false;
@@ -1661,6 +1667,33 @@ pub async fn client_lock(
                         h.meta.locks().pin_in_doubt(&tag, Some(rid));
                     }
                     h.meta.locks().tag_end(&tag, !settled, h.clock.now());
+                }
+                if ghost.with(|g| g.ask_again)
+                    && matches!(
+                        reply,
+                        Some(Ok(constellation_authority::action::ClientReply::InDoubt))
+                    )
+                {
+                    if let Some(h) = same(&cluster, node, inc) {
+                        h.meta.locks().tag_begin(&tag, h.clock.now());
+                        let again = h.submit_tagged(rid, op, tag.clone()).await;
+                        ghost.count(|c| c.asked_again += 1);
+                        if matches!(
+                            again,
+                            Ok(constellation_authority::action::ClientReply::Outcome(
+                                constellation_meta::MutateOutcome::Accepted { .. }
+                            ))
+                        ) {
+                            ghost.turn_accepted(turn);
+                        }
+                        let decided = matches!(
+                            again,
+                            Ok(constellation_authority::action::ClientReply::Outcome(_))
+                        );
+                        if let Some(h) = same(&cluster, node, inc) {
+                            h.meta.locks().tag_end(&tag, !decided, h.clock.now());
+                        }
+                    }
                 }
                 // Acknowledged while the grant it was written under is
                 // still honoured (not another thread's later one): the

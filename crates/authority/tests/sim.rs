@@ -656,6 +656,7 @@ fn replay_seed() {
         Ok("locks-stall-step") => locks_stall_step_config(),
         Ok("locks-core-stall") => locks_core_stall_config(),
         Ok("locks-core-stall-after-lapse") => locks_core_stall_after_lapse_config(),
+        Ok("locks-asked-again") => locks_asked_again_config(),
         Ok("locks-core-stall-root") => locks_core_stall_root_config(),
         Ok("locks-core-stall-unlaned") => locks_core_stall_unlaned_config(),
         Ok("locks-core-stall-single") => locks_core_stall_single_config(),
@@ -10304,6 +10305,7 @@ fn base_config(label: &str) -> SimConfig {
         "locks-stall-step" => locks_stall_step_config(),
         "locks-core-stall" => locks_core_stall_config(),
         "locks-core-stall-after-lapse" => locks_core_stall_after_lapse_config(),
+        "locks-asked-again" => locks_asked_again_config(),
         "locks-core-stall-root" => locks_core_stall_root_config(),
         "locks-core-stall-unlaned" => locks_core_stall_unlaned_config(),
         "locks-core-stall-single" => locks_core_stall_single_config(),
@@ -18276,6 +18278,59 @@ fn locks_core_stall_after_lapse_config() -> SimConfig {
     }
 }
 
+/// Nodes 2 and 3 are cut off from everybody, S3 included, for longer than an
+/// op's deadline and its settle. A turn write that ends in doubt is
+/// asked for again under the same rid with its token, whose grant has lapsed
+/// (ADR-91): it is settled, not refused as one that never ran.
+fn locks_asked_again_config() -> SimConfig {
+    let mut faults = Vec::new();
+    for (at_ms, node) in [(700, 2), (1_500, 3)] {
+        let for_ms = 20_000;
+        for kind in [
+            FaultKind::IsolateReader { node, for_ms },
+            FaultKind::CutS3 { node, for_ms },
+        ] {
+            faults.push(ScheduledFault { at_ms, kind });
+        }
+    }
+    SimConfig {
+        ops_per_client: 40,
+        lock_files: 6,
+        lock_ratio: 1.0,
+        lock_ios: (1, 3),
+        lock_io_ms: (5, 40),
+        lock_writes: true,
+        lock_write_wait_ms: Some(60_000),
+        lock_ask_again: true,
+        faults,
+        ..locks_config()
+    }
+}
+
+/// Non-vacuity of `locks-asked-again`: writes are asked for again with a token
+/// that no longer covers them, and no check fails.
+#[test]
+fn locks_asked_again_settles_writes_whose_token_lapsed() {
+    let (mut asked_again, mut settled) = (0, 0);
+    for seed in 0..20 {
+        let report = run_seed(seed, locks_asked_again_config()).unwrap_or_else(|e| {
+            panic!(
+                "locks-asked-again seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=locks-asked-again"
+            )
+        });
+        asked_again += report.locks.asked_again;
+        settled += (report.stats.values())
+            .map(|s| s.lapsed_submits_settled)
+            .sum::<u64>();
+    }
+    eprintln!("locks-asked-again: asked again {asked_again}, settled for the token {settled}");
+    assert!(
+        settled > 0,
+        "of {asked_again} asked again, none was refused by the guard"
+    );
+}
+
 /// The lease holder's core stuck for 2 s (every grant's owner): its own
 /// clients' grants are renewed by its lane (L3); the grants its peers hold
 /// of it are not (answering them is plan 41 L5: they lapse after the
@@ -19805,6 +19860,7 @@ impl M14Totals {
         c.stale_turn_reads += l.stale_turn_reads;
         c.late_unacked_turns += l.late_unacked_turns;
         c.token_refused += l.token_refused;
+        c.asked_again += l.asked_again;
         c.overtaken += l.overtaken;
         c.parked_ios += l.parked_ios;
         c.resumed_ios += l.resumed_ios;

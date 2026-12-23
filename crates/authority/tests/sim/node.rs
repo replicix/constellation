@@ -647,6 +647,8 @@ pub struct NodeEnv {
     pub swallow_lock_idle: bool,
     /// See `SimConfig::lose_candidate_acks`.
     pub lose_candidate_acks: bool,
+    /// See `SimConfig::lock_ask_again`.
+    pub lock_ask_again: bool,
     /// See `SimConfig::keeps_backups`.
     pub keeps_backups: bool,
     /// See `SimConfig::skip_fence_recheck`.
@@ -1300,6 +1302,7 @@ impl NodeHandle {
             forwards: HashMap::new(),
             pending_peer_fwd: HashMap::new(),
             lose_candidate_acks: env.lose_candidate_acks,
+            lock_ask_again: env.lock_ask_again,
             keeps_backups: env.keeps_backups,
             backup_gap_since: None,
             lose_pending: None,
@@ -1743,6 +1746,7 @@ struct Driver {
     /// answers the forward with anything but `Accepted`.
     pending_peer_fwd: HashMap<Rid, (NodeId, u64)>,
     lose_candidate_acks: bool,
+    lock_ask_again: bool,
     keeps_backups: bool,
     /// Since when this core has been `Core::backup_wanted_unlisted`.
     backup_gap_since: Option<constellation_authority::WaitMs>,
@@ -5193,6 +5197,7 @@ impl Driver {
             e.whole |= whole;
             e.dirs.extend(dirs);
         }
+        let mut reported = Vec::new();
         for action in actions {
             match action {
                 Action::Reply { rid, reply, source } => {
@@ -5247,6 +5252,14 @@ impl Driver {
                         ClientReply::Outcome(outcome) => {
                             self.note_answer(rid, outcome, Some(source), None, 0)
                         }
+                    }
+                    // As the engine does for a caller that will not ask for the
+                    // op again (`OwnRid`): the rid is reported (below).
+                    let own =
+                        (rid.node, rid.incarnation) == (self.id, self.core.config().incarnation);
+                    let asks_again = self.lock_ask_again && matches!(reply, ClientReply::InDoubt);
+                    if own && !asks_again {
+                        reported.push(rid.seq);
                     }
                     if let Some(tx) = self.shared.replies.lock().unwrap().remove(&rid) {
                         let _ = tx.send(reply);
@@ -5634,6 +5647,14 @@ impl Driver {
                     }
                 }
             }
+        }
+        if !reported.is_empty() {
+            let event = Event::Activity {
+                last_write: constellation_authority::WaitMs(0),
+                acked_seqs: reported,
+            };
+            let more = self.core_handle(self.step_now, event);
+            self.dispatch(more);
         }
         if let Some(rid) = lost_rid {
             *self.shared.lose_fired.lock().unwrap() = Some(LoseFire {
