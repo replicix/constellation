@@ -25744,6 +25744,157 @@ mod locks {
         assert_eq!(handed[0].until_ms, live.until.0, "restamped: {handed:?}");
     }
 
+    /// The root recalled a grant, delegated its subtree, and got the grant back
+    /// when the delegation ended at once: its delegate had none to hand back. The
+    /// next to ask has it recalled again. Its holder may have released it at the
+    /// delegate, and says so then. (Before, the root took it for recalled, and
+    /// waited for its record's end.)
+    #[test]
+    fn a_grant_that_comes_back_from_a_delegation_is_recalled_again() {
+        let mut h = Harness::new(1);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.hold(1, None);
+        let (dir, f) = delegated_file(&h.meta);
+        let log = |h: &Harness, seq: u64, record: LogRecord| {
+            crate::replica::Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], &[record])
+                .unwrap();
+        };
+        let ended = |gen| LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen,
+            through: 0,
+        };
+        log(&h, 2, ended(7));
+        let recalled = |out: &[Action], g| {
+            let to: Vec<NodeId> = recalls(out)
+                .into_iter()
+                .filter(|(_, _, i, id)| (*i, *id) == (f, g))
+                .map(|(to, ..)| to)
+                .collect();
+            to == [2]
+        };
+
+        // Node 2 gets it from the queue.
+        let out = request(&mut h, 5, 1, f, X, true);
+        let (first, _) = granted(&lock_replies(&out)[0].2);
+        request(&mut h, 2, 1, f, X, true);
+        h.advance(5);
+        h.step(Event::Peer {
+            from: 5,
+            msg: PeerMsg::LockReleased {
+                ino: f,
+                grant: first,
+                position: at_seq(40),
+            },
+        });
+        let held = h.meta.locks().grants_snapshot();
+        assert_eq!((held.len(), held[0].node), (1, 2), "{held:?}");
+        let g = held[0].id;
+        assert!(h.core.lock_is_unproven(g));
+        h.advance(5);
+        let out = request(&mut h, 4, 2, f, X, true);
+        assert!(recalled(&out, g), "{out:?}");
+
+        let placed = constellation_meta::SubtreeKind::Placed;
+        log(&h, 3, LogRecord::delegate_one(3, 8, dir, placed));
+        let (now, mut out) = (h.clk(), Vec::new());
+        h.core.lock_on_delegated(8, &h.meta);
+        h.core.lock_reserve_all(now, &h.meta, &mut out);
+        assert_eq!(h.meta.locks().grants_len(), 0, "moved");
+        log(&h, 4, ended(8));
+        h.core.lock_on_generation_ended(now, 8, false, &h.meta);
+        assert!(h.meta.locks().get(g).is_some(), "came back");
+
+        h.advance(5);
+        let out = request(&mut h, 4, 3, f, X, true);
+        assert!(recalled(&out, g), "{out:?}");
+        assert!(
+            !h.core.lock_is_unproven(g),
+            "its use was the delegate's to see"
+        );
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockReleased {
+                ino: f,
+                grant: g,
+                position: at_seq(50),
+            },
+        });
+        assert!(
+            lock_replies(&out)
+                .iter()
+                .any(|(to, _, o)| *to == 4 && matches!(o, LockOutcome::Granted { .. })),
+            "{out:?}"
+        );
+    }
+
+    /// The same at the delegate: it recalled a moved grant, its generation ended,
+    /// and the next one brings the grant again.
+    #[test]
+    fn a_grant_that_comes_again_with_a_delegation_is_recalled_again() {
+        let (mut h, _, f, renewal, round) = sticky_delegate_in_flight();
+        let g = GrantId { node: 1, seq: 9 };
+        let wire = handoff_wire(&h, 5, 9, f);
+        h.step(renewed_answer(1, renewal, round, 20_000, vec![wire]));
+        h.advance(5);
+        for req in [1, 2] {
+            let out = request(&mut h, 4, req, f, X, true);
+            let recalled = recalls(&out);
+            assert_eq!(recalled.len(), 1, "request {req}: {out:?}");
+            assert_eq!((recalled[0].0, recalled[0].3), (5, g));
+            // It leaves this table, and comes back as it was.
+            let taken = h.core.lock_take_generation(7, &h.meta);
+            assert_eq!(taken.len(), 1);
+            h.meta.locks().install(taken[0]);
+            h.advance(5);
+        }
+    }
+
+    /// Recalled twice, a grant is released once: when the program's lock under
+    /// it is gone, and not again while that release is under way.
+    #[test]
+    fn a_second_recall_of_a_held_grant_changes_nothing() {
+        let mut r = requester();
+        let g = GrantId { node: 1, seq: 2 };
+        let req = lock_control(&mut r, 50, 42, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(2),
+            },
+        });
+        let lock = LocalLock {
+            owner: 9,
+            pid: 1,
+            pid_start: 0,
+            write: true,
+            start: 0,
+            end: u64::MAX,
+        };
+        r.meta.locks().local_set(42, lock, r.clk());
+        let flushes = |out: &[Action]| {
+            out.iter()
+                .filter(|a| matches!(a, Action::LockFlush { ino: 42, .. }))
+                .count()
+        };
+        for _ in 0..2 {
+            let out = recall_from(&mut r, 1, 42, g);
+            assert_eq!((flushes(&out), releases(&out, 42, g).len()), (0, 0));
+        }
+        assert!(r.meta.locks().local_unlock(42, 9, 0, u64::MAX, r.clk()));
+        let out = r.step(Event::Control {
+            op: OpId(51),
+            req: Control::LockIdle { ino: 42 },
+        });
+        assert_eq!(flushes(&out), 1);
+        let out = recall_from(&mut r, 1, 42, g);
+        assert_eq!((flushes(&out), releases(&out, 42, g).len()), (0, 0));
+        assert_eq!(releases(&flushed(&mut r, 42, g), 42, g).len(), 1);
+        assert!(r.meta.locks().held(42).is_none());
+    }
+
     /// Sim `locks-unlinked-delegated-partition` seed 7455: the root
     /// recalled a generation whose delegate was paused, outwaited it and
     /// ended it. The delegate woke past its window, found the recall

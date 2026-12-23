@@ -415,7 +415,8 @@ pub(crate) struct LockState {
     /// of the queue (the call itself queues and resolves no replay).
     replay_cache: Option<std::sync::Arc<Vec<StrandedOp>>>,
     /// ADR-86: grants rotated while recalled, whose recall is to be sent
-    /// for the new id, and the old ids' recall timers to cancel.
+    /// for the new id, and the recall timers to cancel: the old ids', and
+    /// those of records that moved away.
     rotated_recalls: Vec<GrantId>,
     rotation_cancel_timers: Vec<TimerId>,
     /// ADR-86: the rotations-out set last handed to the lock table was not
@@ -8220,6 +8221,26 @@ impl Core {
 
     // ------------------------------------------------------------ delegation moves
 
+    /// The records of the grants `left` are out of this table: moved with their
+    /// subtree, or dropped. (A root puts those of its own stream back at once;
+    /// one more recall does no harm.) What is noted here beside a record goes
+    /// with it: the same id may come back, when the delegation ends, and is then
+    /// recalled anew. Taken for recalled still, it was not, and its holder may
+    /// have released it at the delegate meanwhile: nobody got the lock until the
+    /// record had run out.
+    fn lock_records_left(&mut self, left: &[Grant]) {
+        for g in left {
+            // (Nor does its holder's silence here say that it is unreachable.)
+            self.lk.unproven.remove(&g.id);
+            if let Some(r) = self.lk.recalls.remove(&g.id) {
+                self.lk.rotation_cancel_timers.push(r.timer);
+                if let Some(req) = r.req {
+                    self.lk.recall_by_req.remove(&req);
+                }
+            }
+        }
+    }
+
     /// Root: a delegation was granted; its subtree's grants go with it
     /// (handed over with the delegate's first renewal).
     pub(crate) fn lock_on_delegated(&mut self, gen: u64, replica: &dyn Replica) {
@@ -8264,6 +8285,7 @@ impl Core {
             }
         }
         let moved = taken.taken;
+        self.lock_records_left(&moved);
         // Tripwire (expected 0, the sim fails a seed that counts one): a
         // record taken from an inode this node's own stream already
         // serves leaves a serving table in a step that ends with
@@ -8482,6 +8504,7 @@ impl Core {
         let gone = replica
             .locks()
             .take_where_of_gen(gen, |ino| inos.contains(&ino));
+        self.lock_records_left(&gone);
         if !gone.is_empty() {
             tracing::debug!(
                 node = self.cfg.node_id,
@@ -8873,6 +8896,7 @@ impl Core {
             let taken = replica
                 .locks()
                 .take_where_outside(|ino| dirs.iter().any(|dir| replica.is_under(ino, *dir)));
+            self.lock_records_left(&taken);
             // Plan 46 M1.2 step 10: the stream lives on, and the root may
             // grant it a released subtree again with these very grants: that
             // handoff is a move of its own, not a re-send of the one that
@@ -9573,6 +9597,7 @@ impl Core {
                 constellation_meta::delegation::Ownership::Delegated(d) if d.gen == gen
             )
         }));
+        self.lock_records_left(&taken);
         if !taken.is_empty() {
             tracing::debug!(
                 node = self.cfg.node_id,
