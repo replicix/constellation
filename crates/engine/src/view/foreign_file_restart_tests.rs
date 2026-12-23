@@ -180,12 +180,14 @@ fn writer_is_back(chunks: usize) -> Nodes {
     let owed = writer.meta().pending_uploads().unwrap();
     assert!(hashes.iter().all(|hash| owed.contains(&(*hash, ino))));
 
-    let image = at("writer-after");
-    copy_tree(&state, &image);
     writer.stop_for_local_handoff().expect("the stop");
     drop(writer_view);
     drop(writer);
     writer_rt.shutdown_timeout(Duration::from_secs(5));
+    // (Only now: a live store replaces files while they are copied. The stop
+    // ships and uploads nothing.)
+    let image = at("writer-after");
+    copy_tree(&state, &image);
     let writer_rt = runtime();
     let writer = start(&writer_rt, &bucket, image, back, &at("s2"));
     Nodes {
