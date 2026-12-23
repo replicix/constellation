@@ -2341,7 +2341,7 @@ mod tests {
 
     /// ADR-116: a frontend that panics does not keep the file's next lock.
     #[test]
-    fn a_locks_launder_that_panicked_is_over() {
+    fn a_locks_launder_that_panics_is_over() {
         struct Panics(AtomicBool);
         impl FrontendEvents for Panics {
             fn invalidate(&self, _batch: &[Invalidation]) {}
