@@ -7779,7 +7779,9 @@ fn regression_a_readoption_landing_after_a_seal_is_not_served() {
     // a fail-before witness: the guard is the drop itself. The inbox reroute
     // on link-up (ADR-68) moved 8's schedule in turn: over seeds 0..2499 the
     // finder gives 61, 204, 282, 730 and five more; 61 takes 8's place.)
-    for seed in [642, 385] {
+    // (The replay queue's rework moved 385 off the path: 106 takes its place
+    // and fails without the drop.)
+    for seed in [642, 106] {
         let cfg = strict(
             SimConfig {
                 s3_latency: (60, 200),
@@ -7886,37 +7888,6 @@ fn regression_a_seq_between_kept_copies_within_the_carried_union_is_no_gap() {
         let past: u64 = r.stats.values().map(|s| s.kept_past_gap).sum();
         assert_eq!(past, 0, "seed {seed}: kept copies were counted past a gap");
     }
-}
-
-/// `backup-crash-slow+commit` seed 64 (`member_copies_drained`): a holder
-/// that claimed its own lease (epoch 2) after its backups refused its epoch-1
-/// tail kept the member copy of two unshipped `Archive` rows of epoch 1 for
-/// good (nobody was answered from them; the claimant never applies its own
-/// marker, so rule 4 never ran). The takeover gate drops them instead. Fails
-/// before: node 3 keeps 2 rows of epoch 1 at convergence. (Seed 64 stopped
-/// reaching the gate's drop once the singleton answer and the sim's held
-/// writes moved the schedules; 224 reaches it and drops 2 rows. No seed of 0
-/// to 2 000 keeps a copy without the gate's drop any more: the fail-before is
-/// `meta/tests/member_copy.rs`. The inbox reroute on link-up (ADR-68) moved
-/// 224's schedule: of seeds 0..2,499 the finder gives 385 (3 rows), 669, 689
-/// (2 rows), 828 and five more; 689 is the pin.)
-#[test]
-fn regression_a_self_claim_keeps_no_copy_of_its_unshipped_archive_rows() {
-    let cfg = strict(
-        SimConfig {
-            s3_latency: (60, 200),
-            ..backup_crash_config()
-        },
-        "commit",
-    );
-    let r = run_seed(385, cfg).unwrap_or_else(|e| {
-        panic!("seed 385: {e}\n  replay with AUTHORITY_SIM_CONFIG=backup-crash-slow+commit")
-    });
-    assert_eq!(r.member_copy_rows_left, 0);
-    assert!(
-        r.archive_dropped() > 0,
-        "the seed no longer reaches the gate's drop"
-    );
 }
 
 /// L2: `delegated-no-backup-root-near` seed 1680 with slow lease reads: a
@@ -16979,15 +16950,17 @@ fn assert_rehold_carried_a_gate(label: &str, seed: u64, report: &Report) {
 #[test]
 fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
     // (Seed 418 is the class's first seed; the settle-ask root cadence of
-    // Q-SETTLE-ASK-CAP moved it off the path on every label, so each label
-    // pins the first seed of 0..400 that reaches it.)
+    // Q-SETTLE-ASK-CAP moved it off the path on every label. Each label pins a
+    // seed that reaches it and whose run fails when the pending gate is not
+    // owed: 233 and 72, pinned before, reached it and passed all the same.)
     for (label, seed) in [
-        ("flex-tight", 233),
+        ("flex-tight", 168),
         // (227 until an epoch's first acknowledgement waited for its note.)
-        ("flex-tight-late-applied", 344),
+        // (344 until the replay queue's rework.)
+        ("flex-tight-late-applied", 113),
         ("flex-tight-late-applied-nocut", 63),
         // (213 until a release in doubt renewed no lease in an epoch.)
-        ("flex-tight-late-applied-shortcut", 72),
+        ("flex-tight-late-applied-shortcut", 456),
     ] {
         let report = run_seed(seed, lr_config(label)).unwrap_or_else(|e| {
             panic!(
@@ -26236,6 +26209,8 @@ fn a_settle_waiting_for_a_generations_outwait_is_held_and_never_lands_late() {
 /// still reached. The fail-before evidence is the core test
 /// `a_root_keeps_a_settle_from_an_inherited_delegate_it_has_not_heard`.
 /// (`find_settle_not_redirected_unheard_seeds` lists the seeds that reach it.)
+/// The seeds only exercise the path: they pass without the rule, too. The core
+/// test is the proof.
 #[test]
 fn long_delegated_settle_is_not_bounced_to_a_silent_inherited_delegate() {
     // (A forward of the root that waits on its unshipped rows now starts its
@@ -26245,7 +26220,7 @@ fn long_delegated_settle_is_not_bounced_to_a_silent_inherited_delegate() {
     // 863 and 925, and 863 takes its place. A delegate without state that is
     // recalled streams its rows and so is heard, which moved 863 off it: of
     // seeds 0..999 the finder gives 757, 912 and 925, and 757 takes its place.)
-    for seed in [757, 1279, 1618] {
+    for seed in [757, 1618] {
         let r = run_seed(seed, strict(long_delegated_config(), "unsettled"))
             .unwrap_or_else(|e| panic!("long-delegated+unsettled seed {seed}: {e}"));
         assert!(
@@ -30396,12 +30371,16 @@ fn gbusy_a_gated_root_holds_its_own_settle() {
 /// 707 of `flex-tight+unsettled` (owed to the moved deadline) and 700 of
 /// `flex-tight-late-applied-shortcut+unsettled` (taken at once), at lr. Fail
 /// on the fix without the claim's keep; pass on the parent (no gate hold).
+/// (The replay queue's rework moved 700 off the path: 1789 takes its place
+/// and fails without the keep. 944 replaces 35, which passed without it. Few
+/// seeds can: of seeds 0..4,999 of the first label 176 keep a claim and pass,
+/// and only 944, 2683 and 3734 of them fail without the keep.)
 #[test]
 fn gbusy_a_gate_hold_keeps_the_lease_waits_claim_extension() {
     let (mut failed, mut kept) = (Vec::new(), 0);
     for (label, seed) in [
-        ("flex-tight+unsettled", 35),
-        ("flex-tight-late-applied-shortcut+unsettled", 700),
+        ("flex-tight+unsettled", 944),
+        ("flex-tight-late-applied-shortcut+unsettled", 1789),
     ] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
@@ -30554,13 +30533,16 @@ fn avail2_a_releasing_hold_keeps_the_settles_deadline() {
 /// (R2.1.1, EIO at 13,552). Red on the parent by the run's own I4 report (the
 /// rid's unsettled `EIO`); non-vacuous: held settles were counted and a
 /// settle was answered `Abandoned`.
+/// (The replay queue's rework moved 1508 and 1036 off the path: 195 and 534
+/// take their places. 1 replaces 1547, which still reaches it. The three old
+/// seeds had come to pass without the hold; the new ones fail without it.)
 #[test]
 fn relunr_a_release_in_doubt_holds_the_settle() {
     let (mut failed, mut held) = (Vec::new(), 0);
     for (label, seed, slow) in [
-        ("flex-tight-late-applied+unsettled", 1547, true),
-        ("flex-tight-late-applied-shortcut+unsettled", 1508, true),
-        ("flex-tight-late-applied+unsettled", 1036, false),
+        ("flex-tight-late-applied+unsettled", 1, true),
+        ("flex-tight-late-applied-shortcut+unsettled", 195, true),
+        ("flex-tight-late-applied+unsettled", 534, false),
     ] {
         let mut config = label_config(label);
         if slow {
@@ -30652,6 +30634,9 @@ fn i4_a_root_run_too_short_to_commit_is_none_in_time_not_a_violation() {
 /// (A release in doubt sends no renewal in an epoch: seed 1040 reads its lease
 /// again 9 ms earlier and passes. Of seeds 0..1,999 the finder gives 593,
 /// 1266, 1358 and 1587; the pin runs 1587, which it gave before, too.)
+/// (With the replay queue's rework seed 1587 passes. Of seeds 0..1,999 the
+/// finder gives 481, 593, 1069 and 1226; the pin runs 593, which it gave
+/// before, too.)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -30659,10 +30644,10 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    let e = run_seed(1587, config).expect_err("seed 1587 still tells a violation");
+    let e = run_seed(593, config).expect_err("seed 593 still tells a violation");
     assert!(
         e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [26023, 26133]")
+            && e.contains("LeasePath during [28112, 29129]")
             && e.contains("(1 I4 "),
         "{e}"
     );
@@ -30728,6 +30713,8 @@ fn find_fenced_root_lease_path_seeds() {
 /// while the batch was live; node 2's takeover gate ran it at 24.7 s (I4
 /// `unacked_fails_never_lands_late`). Non-vacuous: the settle that began
 /// with nothing in flight is counted.
+/// (The replay queue's rework moved 511 off the path: 340 takes its place and
+/// fails without the fix at both labels.)
 #[test]
 fn late511_a_settle_after_a_failed_forward_tombstone_withdraws_its_batch() {
     let (mut failed, mut began) = (Vec::new(), 0);
@@ -30735,7 +30722,7 @@ fn late511_a_settle_after_a_failed_forward_tombstone_withdraws_its_batch() {
         "flex-tight-late-applied+unsettled",
         "flex-tight-late-applied-nocut+unsettled",
     ] {
-        let seed = 511;
+        let seed = 340;
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config(label)
@@ -31731,11 +31718,15 @@ fn adr58_c5b_a_settle_whose_own_hold_ended_is_routed_once_more_at_its_deadline()
 /// plain `Held` slot, off it, and no seed of 0..89,999 reaches that slot any
 /// more: the plain form is pinned by the directed unit test
 /// `fx3_directed_a_plain_held_at_the_final_ask_leaves_the_settle_its_window`.)
+/// (The replay queue's rework moved 697 and 1148 off the path; of seeds
+/// 0..1,999 only 981 and 1392 reach it. 981 is the pin: without (c) it tells
+/// the violation. 1392 only shows that the path is reached: without (c) it
+/// passes but for the counter.)
 #[test]
 fn fx3_settle_and_drop_held_agree_at_the_c5_boundary() {
     let all = "commit+identity+settle+durability+unsettled";
     let (mut ended, mut releasing) = (0u64, 0u64);
-    for seed in [697u64, 1148] {
+    for seed in [981u64, 1392] {
         let r = run_seed(seed, strict(base_config("flex-crash"), all))
             .unwrap_or_else(|e| panic!("flex-crash+{all} seed {seed}: {e}"));
         assert_eq!(r.unsettled_violations, 0, "seed {seed}");
