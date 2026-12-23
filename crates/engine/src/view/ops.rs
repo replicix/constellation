@@ -2008,6 +2008,7 @@ impl Vfs for View {
                 }
             });
             self.drop_damaged_if_closed(ino);
+            self.note_left_unpublished(ino);
         }
         // Orphan reap on last close (unlink-while-open, DESIGN.md §3),
         // with the write session a flush kept for the descriptors

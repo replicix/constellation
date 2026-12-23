@@ -114,10 +114,15 @@ the same argument shape for both commands; `umount` just never takes a
 
 Each view is detached from the kernel and torn down before `umount`
 moves on. A view still in use — files open on it, a shell's working
-directory in it — leaves the mount table at once (an unprivileged
-unmount is lazy) but keeps serving those until the last is closed;
+directory in it — leaves the mount table at once (the unmount is
+lazy, for root as for any other user) but keeps serving those until the last is closed;
 `umount` says so and waits for it, since only then can the daemon
-drain. When that was the daemon's last view, the daemon runs its
+drain. That wait has no time limit as long as the daemon answers; once a minute
+`umount` says what it waits for. If the daemon does not answer for
+`CONSTELLATION_SHUTDOWN_STALL_S`, or lists a view as served and not as closing,
+`umount` fails and names the views that may still be mounted.
+
+When that was the daemon's last view, the daemon runs its
 clean-unmount drain — every pending write-back upload into the backend,
 the journal shipped, then a final metadata commit published and its
 leases released — and exits. By default `umount` waits for that too,
@@ -138,8 +143,8 @@ from it. When `umount` returns successfully, what the mount wrote is in
 the backend (under `--write-mode back` as well) and the daemon process
 is gone: a
 crash or `kill -9` of anything afterwards loses none of it, and a
-`mount` right after starts a new daemon at once. There is no time
-limit: the drain ends by itself once it stops making progress
+`mount` right after starts a new daemon at once. The drain has no time
+limit: it ends by itself once it stops making progress
 (`CONSTELLATION_SHUTDOWN_STALL_S`, S3 unreachable), and `umount` then
 fails, quoting what the daemon left behind (it stays in the state dir
 and ships at the next mount). It fails the same way if the daemon dies
@@ -166,7 +171,8 @@ takeover, or the conflict copy that `repair drop-held` leaves to be made.
 - **Ctrl-C** stops the waiting, not the drain: the daemon drains on in
   the background and exits when it is done (`umount` says so and exits
   non-zero).
-- **`--no-wait`** returns once the views are detached and leaves the
+- **`--no-wait`** returns once the daemon has detached the views (it fails if
+  the daemon does not confirm that and still serves them) and leaves the
   drain to the daemon (`constellation status NAME` shows how far it
   got). Nothing is lost by not waiting — what has not shipped is on the
   node's disk and ships at the next mount — but it is not in the backend

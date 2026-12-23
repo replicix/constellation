@@ -579,6 +579,7 @@ impl NodeService {
                 .client
                 .view_unmount(ViewUnmountParams {
                     mountpoint: staging.to_path_buf(),
+                    id: None,
                 })
                 .await
             {
@@ -658,6 +659,7 @@ impl NodeService {
                 .client
                 .view_unmount(ViewUnmountParams {
                     mountpoint: staging.to_path_buf(),
+                    id: None,
                 })
                 .await;
             return Err(Status::internal(format!(
@@ -897,6 +899,7 @@ impl NodeRpc for NodeService {
                         .client
                         .view_unmount(ViewUnmountParams {
                             mountpoint: staging.clone(),
+                            id: None,
                         })
                         .await
                     {

@@ -733,6 +733,13 @@ fn probe_write_once(
     let path = mnt.join("f");
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
+        // The only file that the daemon opens on a mount of its own. Do not add
+        // another: a helper it starts meanwhile holds a copy of the file, and
+        // one of the mount's `/dev/fuse`, until its exec closes both, and that
+        // close waits for this process's answer. If the session has ended by
+        // then, nobody answers, and the copy keeps the connection from being
+        // aborted: the exec never ends. (Here the session ends only once the
+        // last copy of the file is closed: it is unmounted, not detached.)
         let f = std::fs::OpenOptions::new().write(true).open(path)?;
         f.write_all_at(&vec![1u8; crate::workarounds::page_size() as usize], 0)
     });

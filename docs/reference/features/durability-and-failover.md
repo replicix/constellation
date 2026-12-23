@@ -1073,11 +1073,15 @@ These are older, per-mount knobs that combine with the policies above:
   truncate alone promises nothing after a crash, as on a local file system.
 - A truncate that returns an error can have taken effect: the file then has the
   new size, as after any request whose answer was lost.
-- A `close()` that fails keeps the file's writes on the node, not published; the
-  next `syncfs()` or close of the file tries them again. If a chunk they build on
-  can never be read again, deleting the file, emptying it through a descriptor
-  (`: > file`) or writing the damaged chunk whole ends it. A `truncate()` by its
-  path is refused with `EIO`, and cuts nothing.
+- A `close()` that fails keeps the file's writes on the node, not published. The
+  next `syncfs()` or close of the file, and the unmount, try them again. The log
+  names the file. If they still cannot be published at the unmount (a chunk they
+  build on cannot be read), they are lost: `umount` fails and names the first few
+  files, the log names all. (Of a view still in use, `umount --no-wait` cannot
+  say it.) `leave` is refused as long as a mounted file system
+  has such files, unless it is forced. Deleting the file, emptying it through a
+  descriptor (`: > file`) or writing its damaged chunk whole ends it. A
+  `truncate()` by its path is refused with `EIO`, and cuts nothing.
 - **While it waits** (plan 39), `fsync()` behaves like an NFS `hard`
   mount in every mode: see [fsync during an S3 outage](#fsync-during-an-s3-outage).
 - `--write-mode through` (default): `close()` waits for the file's chunk

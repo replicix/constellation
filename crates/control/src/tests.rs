@@ -1396,6 +1396,7 @@ async fn a_handler_that_panics_before_returning_its_future_fails_the_call() {
             Duration::from_secs(5),
             client.call::<ViewUnmount>(ViewUnmountParams {
                 mountpoint: "/m".into(),
+                id: None,
             }),
         )
         .await

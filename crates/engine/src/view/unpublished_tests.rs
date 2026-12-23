@@ -41,6 +41,10 @@ fn left() -> Left {
     Left { s, fs, ino, chunk }
 }
 
+fn publish_left(fs: &View) -> Vec<String> {
+    fs.publish_left(Duration::from_secs(60))
+}
+
 fn old() -> Vec<u8> {
     pattern(2 * CHUNK, 3)
 }
@@ -90,19 +94,23 @@ impl Left {
 
     fn assert_nothing_left(&self) {
         assert!(!self.fs.writes.has_session(self.ino), "still there");
+        assert_eq!(publish_left(&self.fs), Vec::<String>::new());
         assert_eq!(Files::new(&self.fs).sync_view(), Ok(()));
     }
 }
 
-/// As long as the chunk stays away nothing says it is done. Once it is back, the
-/// next `syncfs` publishes the writes.
+/// As long as the chunk stays away nothing says it is done, and the file is
+/// named. Once it is back, the next `syncfs` publishes the writes.
 #[test]
-fn what_a_failed_last_close_left_is_published_later() {
+fn what_a_failed_last_close_left_is_named_and_published_later() {
     let left = left();
     let files = Files::new(&left.fs);
     for _ in 0..2 {
+        assert_eq!(publish_left(&left.fs), [format!("/f ({})", Code::Io)]);
         assert_eq!(files.sync_view(), Err(Code::Io));
     }
+    let late = left.fs.publish_left(Duration::ZERO);
+    assert_eq!(late, [format!("/f ({})", Code::TimedOut)]);
     left.chunk_is_back();
     left.assert_published();
 }
@@ -220,4 +228,34 @@ fn a_manifest_that_cannot_be_read_does_not_lose_the_session() {
     fs.flush_inode(ino, false).unwrap();
     assert!(!fs.writes.has_session(ino));
     assert_eq!(read_all(&fs, ino), b"written");
+}
+
+/// What one file meets says nothing about the others: they are published.
+#[test]
+fn a_file_that_cannot_be_published_does_not_cost_the_others() {
+    let left = left();
+    let mut others = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let ino = left.s.meta.create(ROOT_INO, name, 0o644, 0, 0).unwrap().ino;
+        left.fs.do_write(ino, 0, name.as_bytes()).unwrap();
+        others.push((ino, name));
+    }
+    assert_eq!(publish_left(&left.fs), [format!("/f ({})", Code::Io)]);
+    for (ino, name) in others {
+        assert!(!left.fs.writes.has_session(ino), "{name}");
+        assert_eq!(read_all(&left.fs, ino), name.as_bytes());
+    }
+}
+
+/// Deleted by another node: there is no name to publish it under. (Without the
+/// chunk the sequencer is not asked, and it is named.)
+#[test]
+fn a_file_that_is_gone_is_not_named() {
+    let left = left();
+    left.s.meta.unlink(ROOT_INO, "f").unwrap();
+    left.s.meta.reap_orphan(left.ino).unwrap();
+    assert!(left.fs.writes.has_session(left.ino), "setup");
+    assert_eq!(publish_left(&left.fs).len(), 1);
+    left.chunk_is_back();
+    assert_eq!(publish_left(&left.fs), Vec::<String>::new());
 }

@@ -3987,11 +3987,16 @@ pub struct ViewMountParams {
     pub confine_links: bool,
 }
 
-/// `view.unmount`: identified by where it is mounted, not by subtree (the
+/// `view.unmount`: identified by where it was mounted, not by subtree (the
 /// same subtree may be mounted at two places).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ViewUnmountParams {
     pub mountpoint: PathBuf,
+    /// Which of the views there: one that is still in use after its unmount
+    /// ([`ViewInfo::closing`]) can have been followed by another. Without it,
+    /// the last one mounted that is not closing, else the last one.
+    #[serde(default)]
+    pub id: Option<u64>,
 }
 
 /// `view.list`: with `labels`, only views carrying every listed label.
@@ -4012,6 +4017,9 @@ pub struct ViewInfo {
     pub labels: BTreeMap<String, String>,
     pub qos: ViewQos,
     pub confine_links: bool,
+    /// Unmounted, but not ended yet: in use, or publishing its last writes.
+    #[serde(default)]
+    pub closing: bool,
 }
 
 /// `view.stats`: name the view by id or by mountpoint (exactly one).
@@ -4491,6 +4499,19 @@ pub struct ViewListing {
     /// serve`). A `umount` waits for the exit only when this is set.
     #[serde(default)]
     pub exits_when_empty: bool,
+    /// By view id, what views that have ended lost as they closed: writes that
+    /// could not be published. A `umount` that waited for its view's end learns
+    /// it here.
+    #[serde(default)]
+    pub lost: BTreeMap<u64, String>,
+    /// Another at each start of the daemon, an in-place upgrade included: a
+    /// view id of one start says nothing about the views of the next.
+    #[serde(default)]
+    pub incarnation: u32,
+    /// A handover is under way: it takes views out of the listing that have not
+    /// ended and go on in the next daemon.
+    #[serde(default)]
+    pub upgrading: bool,
 }
 
 /// `node.ops` (plan 31 §6.10): the operation watchdog's registry.

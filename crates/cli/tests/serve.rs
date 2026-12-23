@@ -739,6 +739,7 @@ fn a_preopened_view_is_unmounted_by_its_name_without_hanging() {
     rt.block_on(client.call_bounded::<ViewUnmount>(
         ViewUnmountParams {
             mountpoint: staging.clone(),
+            id: None,
         },
         Duration::from_secs(30),
     ))
@@ -1117,6 +1118,7 @@ fn a_preopened_view_is_handed_to_a_second_serve_without_an_error() {
     rt.block_on(client.call_bounded::<ViewUnmount>(
         ViewUnmountParams {
             mountpoint: staging.clone(),
+            id: None,
         },
         Duration::from_secs(30),
     ))
@@ -1236,6 +1238,7 @@ fn an_unlocked_engines_standby_gets_its_credentials_over_the_handoff() {
     rt.block_on(client.call_bounded::<ViewUnmount>(
         ViewUnmountParams {
             mountpoint: staging.clone(),
+            id: None,
         },
         Duration::from_secs(30),
     ))
@@ -1615,6 +1618,7 @@ fn a_signal_between_seal_and_commit_loses_no_session() {
     rt.block_on(client.call_bounded::<ViewUnmount>(
         ViewUnmountParams {
             mountpoint: staging.clone(),
+            id: None,
         },
         Duration::from_secs(30),
     ))
@@ -1815,6 +1819,7 @@ fn a_busy_write_back_writer_crosses_a_handoff() {
     rt.block_on(client.call_bounded::<ViewUnmount>(
         ViewUnmountParams {
             mountpoint: staging.clone(),
+            id: None,
         },
         Duration::from_secs(30),
     ))

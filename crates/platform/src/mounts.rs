@@ -23,6 +23,9 @@ pub struct MountEntry {
     /// The mounted superblock's device number, when the host reports one
     /// (Linux mountinfo's `major:minor`).
     pub device: Option<Rdev>,
+    /// Which mount this is, when the host numbers them (Linux mountinfo's
+    /// mount id): the same superblock can be mounted at two places.
+    pub id: Option<u64>,
 }
 
 impl MountEntry {
@@ -73,6 +76,28 @@ pub trait MountTable: Send + Sync {
     /// (through the setuid `fusermount3`, as the pre-plan-31 code did);
     /// [`UnmountMode::Force`] needs privilege.
     fn unmount(&self, path: &Path, mode: UnmountMode) -> io::Result<()>;
+
+    /// Unmount `path` without a helper, as `linux::fuse_mount` may have made it
+    /// (`umount2`).
+    fn unmount_unaided(&self, path: &Path, lazy: bool) -> io::Result<()> {
+        let mode = match lazy {
+            true => UnmountMode::Lazy,
+            false => UnmountMode::Normal,
+        };
+        self.unmount(path, mode)
+    }
+
+    /// An id of the mount at `path` that no later mount gets ([`MountEntry::id`]
+    /// is reused at once), where the host has one to give and to look up. Asks
+    /// the mounted filesystem nothing.
+    fn unique_id(&self, _path: &Path) -> Option<u64> {
+        None
+    }
+
+    /// Whether the mount with this [`Self::unique_id`] is still there.
+    fn exists(&self, _unique_id: u64) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     /// How many requests FUSE connection `connection` has sent that the
     /// daemon has not answered yet.
@@ -144,6 +169,7 @@ mod tests {
             fstype: fstype.into(),
             source: "s".into(),
             device: Some(Rdev::new(major, minor)),
+            id: None,
         };
         assert_eq!(entry("fuse", 0, 48).fuse_connection(), Some(48));
         assert_eq!(entry("fuse.sshfs", 0, 49).fuse_connection(), Some(49));

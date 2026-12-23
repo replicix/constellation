@@ -260,6 +260,11 @@ impl ControlHost for DaemonHost {
             .collect()
     }
 
+    fn closing(&self) -> std::collections::BTreeSet<u64> {
+        let node = self.node.upgrade();
+        node.map(|node| node.closing()).unwrap_or_default()
+    }
+
     fn fuse_counters(&self) -> api::FuseStatus {
         api::FuseStatus {
             mounts: Vec::new(),
@@ -347,19 +352,30 @@ impl ControlHost for DaemonHost {
             labels: view.view.labels().clone(),
             qos: p.qos.clone(),
             confine_links: view.confine_links,
+            closing: false,
         })
     }
 
-    fn unmount(&self, mountpoint: &Path) -> Result<String, ControlError> {
+    fn unmount(&self, view: &api::ViewUnmountParams) -> Result<String, ControlError> {
         let node = self.node()?;
-        let id: MountId = node
+        let mountpoint = &view.mountpoint;
+        let views: Vec<(MountId, PathBuf)> = node
             .mounts()
             .into_iter()
-            .find(|m| m.mountpoint == mountpoint)
-            .map(|m| m.id)
-            .ok_or_else(|| {
-                ControlError::not_found(format!("no view mounted at {}", mountpoint.display()))
-            })?;
+            .map(|m| (m.id, m.mountpoint))
+            .collect();
+        // A handover takes the views out of here, and they go on elsewhere: one
+        // that is not here any more has not ended for sure. (It is under way
+        // before it takes the first, and until this process exits.)
+        let moved = || {
+            let moving = node.handover.in_progress();
+            moving.then(|| ControlError::failed(crate::node_runtime::UPGRADING))
+        };
+        let id = the_view_meant(view, &views, &node.closing()).ok_or_else(|| {
+            let none =
+                || ControlError::not_found(format!("no view mounted at {}", mountpoint.display()));
+            moved().unwrap_or_else(none)
+        })?;
         // `detach_view` unmounts and then waits for the session's thread
         // to have torn the view down, which can take a while (draining
         // in-flight requests): the router runs this on a blocking thread,
@@ -367,28 +383,38 @@ impl ControlHost for DaemonHost {
         // drain when this was its last view: the caller watches that
         // (`constellation umount` reports its progress until the daemon
         // has exited).
-        Ok(
-            match node
-                .detach_view(id, Some(VIEW_UNMOUNT_WAIT))
-                .map_err(failed)?
-            {
-                Some(true) => format!(
-                    "unmounted {}; that was the daemon's last view: it drains and exits",
-                    mountpoint.display()
-                ),
-                Some(false) if node.is_persistent() && node.mounts().is_empty() => format!(
-                    "unmounted {}; the daemon keeps running without views",
-                    mountpoint.display()
-                ),
-                Some(false) => format!("unmounted {}", mountpoint.display()),
-                // Still listed: a caller that needs it gone waits for that.
-                None => format!(
-                    "detached {}, still in use (files open on it or a working directory in \
+        let ended = node.detach_view(id, Some(VIEW_UNMOUNT_WAIT));
+        if let Some(lost) = node.engine().lost_with_views().remove(&id.as_u64()) {
+            let said = format!("unmounted {}, but {lost}", mountpoint.display());
+            return Err(unmounted_with_loss(said));
+        }
+        let ended = match (node.mounts().iter().any(|m| m.id == id), moved()) {
+            (true, _) => {
+                ended.map_err(failed)?;
+                // (Also if its session ended for a handover, since abandoned.)
+                None
+            }
+            (false, Some(moved)) => return Err(moved),
+            // (An error: it ended since it was looked up above.)
+            (false, None) => Some(ended.is_ok_and(|closing| closing == Some(true))),
+        };
+        Ok(match ended {
+            Some(true) => format!(
+                "unmounted {}; that was the daemon's last view: it drains and exits",
+                mountpoint.display()
+            ),
+            Some(false) if node.is_persistent() && node.mounts().is_empty() => format!(
+                "unmounted {}; the daemon keeps running without views",
+                mountpoint.display()
+            ),
+            Some(false) => format!("unmounted {}", mountpoint.display()),
+            // Still listed: a caller that needs it gone waits for that.
+            None => format!(
+                "detached {}, still in use (files open on it or a working directory in \
                      it): the view ends when they are closed",
-                    mountpoint.display()
-                ),
-            },
-        )
+                mountpoint.display()
+            ),
+        })
     }
 
     /// A node already gone (its last view ended, its drain over, the
@@ -546,6 +572,36 @@ pub fn went_away(e: &ControlError) -> bool {
     matches!(e.kind, ErrorKind::Unavailable | ErrorKind::Cancelled)
 }
 
+/// The key in the error's details that tells it from a refused unmount.
+const UNMOUNTED: &str = "unmounted";
+
+/// `view.unmount`'s answer for a view that is gone and lost writes.
+pub fn unmounted_with_loss(message: impl Into<String>) -> ControlError {
+    ControlError::failed(message).with_details(serde_json::json!({ UNMOUNTED: true }))
+}
+
+/// Which of `views` is to be unmounted ([`api::ViewUnmountParams::id`]).
+fn the_view_meant(
+    asked: &api::ViewUnmountParams,
+    views: &[(MountId, PathBuf)],
+    closing: &std::collections::BTreeSet<u64>,
+) -> Option<MountId> {
+    let mut there = views
+        .iter()
+        .filter(|(_, mountpoint)| *mountpoint == asked.mountpoint)
+        .map(|(id, _)| *id);
+    match asked.id {
+        Some(asked) => there.find(|id| id.as_u64() == asked),
+        None => there.max_by_key(|id| (!closing.contains(&id.as_u64()), id.as_u64())),
+    }
+}
+
+/// Whether `e` is [`unmounted_with_loss`]'s, not a view that stays mounted.
+pub fn is_unmounted_with_loss(e: &ControlError) -> bool {
+    let details = e.details.as_ref();
+    details.is_some_and(|details| details.0.get(UNMOUNTED).is_some())
+}
+
 /// Is the daemon of `state_dir` alive *and answering*? A bare `connect`
 /// succeeding proves only that a listener exists (a wedged process keeps
 /// its listener); a `node.ping` answered within `within` proves the
@@ -699,6 +755,34 @@ mod tests {
             constellation_engine::control::ControlHost::exits_when_empty(&host),
             "a daemon whose node is gone was reported as one that keeps serving"
         );
+    }
+
+    /// Of two views at one place, whatever the order they are found in: the one
+    /// that was asked for, else the last that is still mounted. One elsewhere
+    /// never.
+    #[test]
+    fn a_view_is_named_by_its_id_or_as_the_one_mounted_there() {
+        let view = |id| (MountId(id), PathBuf::from("/m"));
+        let elsewhere = (MountId(9), PathBuf::from("/n"));
+        let meant = |id, closing: &[u64], mut views: Vec<(MountId, PathBuf)>| {
+            let mountpoint = "/m".into();
+            let asked = api::ViewUnmountParams { mountpoint, id };
+            let closing = closing.iter().copied().collect();
+            let found = the_view_meant(&asked, &views, &closing);
+            views.reverse();
+            assert_eq!(found, the_view_meant(&asked, &views, &closing));
+            found.map(MountId::as_u64)
+        };
+        let two = || vec![view(1), elsewhere.clone(), view(2)];
+        assert_eq!(meant(None, &[], two()), Some(2));
+        assert_eq!(meant(None, &[1], two()), Some(2));
+        assert_eq!(meant(None, &[2], two()), Some(1));
+        // (Whoever asks again wants to know whether it has ended.)
+        assert_eq!(meant(None, &[1, 2], two()), Some(2));
+        assert_eq!(meant(Some(1), &[1], two()), Some(1));
+        assert_eq!(meant(Some(2), &[2], two()), Some(2));
+        assert_eq!(meant(Some(9), &[], two()), None);
+        assert_eq!(meant(None, &[], vec![elsewhere.clone()]), None);
     }
 
     fn unix(uid: u32) -> Principal {

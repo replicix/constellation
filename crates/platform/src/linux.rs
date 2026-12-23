@@ -10,8 +10,9 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -563,52 +564,47 @@ impl Process for LinuxProcess {
 
 struct LinuxMounts;
 
-/// `\040`-style escapes in a mountinfo path.
-fn unescape_mountinfo(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// Without the `\040`-style escapes of a mountinfo field.
+fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 4 <= bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 4], 8) {
-                out.push(v);
-                i += 4;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// The mounts in a `/proc/<pid>/mountinfo`.
-pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        // `36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue`
-        let Some((pre, post)) = line.split_once(" - ") else {
-            continue;
+    while i < field.len() {
+        let octal = match field[i] {
+            b'\\' => field.get(i + 1..i + 4).and_then(|octal| {
+                let octal = std::str::from_utf8(octal).ok()?;
+                u8::from_str_radix(octal, 8).ok()
+            }),
+            _ => None,
         };
-        let pre: Vec<&str> = pre.split(' ').collect();
-        let post: Vec<&str> = post.split(' ').collect();
-        if pre.len() < 5 || post.len() < 2 {
-            continue;
-        }
-        let Some((major, minor)) = pre[2]
-            .split_once(':')
-            .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
-        else {
-            continue;
-        };
-        out.push(MountEntry {
-            mountpoint: PathBuf::from(unescape_mountinfo(pre[4])),
-            fstype: post[0].to_string(),
-            source: unescape_mountinfo(post[1]),
-            device: Some(Rdev::new(major, minor)),
-        });
+        out.push(octal.unwrap_or(field[i]));
+        i += if octal.is_some() { 4 } else { 1 };
     }
     out
+}
+
+/// The mounts in a `/proc/<pid>/mountinfo`: bytes, as a path can be any.
+pub fn parse_mountinfo(text: &[u8]) -> Vec<MountEntry> {
+    text.split(|b| *b == b'\n')
+        .filter_map(parse_mount)
+        .collect()
+}
+
+/// `36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue`
+fn parse_mount(line: &[u8]) -> Option<MountEntry> {
+    let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
+    // (After the six fixed fields come optional ones, up to the separator.)
+    let separator = fields.iter().skip(6).position(|f| *f == b"-")? + 6;
+    let (fstype, source) = (fields.get(separator + 1)?, fields.get(separator + 2)?);
+    let device = std::str::from_utf8(fields[2]).ok()?;
+    let (major, minor) = device.split_once(':')?;
+    let text = |field: &[u8]| String::from_utf8_lossy(field).into_owned();
+    Some(MountEntry {
+        mountpoint: std::ffi::OsString::from_vec(unescape_mountinfo(fields[4])).into(),
+        fstype: text(fstype),
+        source: text(&unescape_mountinfo(source)),
+        device: Some(Rdev::new(major.parse().ok()?, minor.parse().ok()?)),
+        id: text(fields[0]).parse().ok(),
+    })
 }
 
 fn fusectl(connection: u32, file: &str) -> PathBuf {
@@ -626,9 +622,71 @@ fn umount2(path: &Path, flags: libc::c_int) -> io::Result<()> {
 
 impl MountTable for LinuxMounts {
     fn list(&self) -> io::Result<Vec<MountEntry>> {
-        Ok(parse_mountinfo(&std::fs::read_to_string(
-            "/proc/self/mountinfo",
-        )?))
+        Ok(parse_mountinfo(&std::fs::read("/proc/self/mountinfo")?))
+    }
+
+    fn unique_id(&self, path: &Path) -> Option<u64> {
+        /// `STATX_MNT_ID_UNIQUE` (Linux 6.8).
+        const MNT_ID_UNIQUE: libc::c_uint = 0x4000;
+        let path = cstring(path).ok()?;
+        // SAFETY: an all-zero `statx` is a valid value.
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        let flags = libc::AT_STATX_DONT_SYNC | libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
+        // SAFETY: a valid path, and a `statx` for the call to fill.
+        let rc = unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                flags,
+                MNT_ID_UNIQUE,
+                &raw mut stat,
+            )
+        };
+        let id = (rc == 0 && stat.stx_mask & MNT_ID_UNIQUE != 0).then_some(stat.stx_mnt_id)?;
+        // (`statmount` is as old, but a container may forbid it.)
+        self.exists(id).is_ok_and(|exists| exists).then_some(id)
+    }
+
+    fn exists(&self, unique_id: u64) -> io::Result<bool> {
+        /// `statmount(2)`, one number on every architecture we build for.
+        const STATMOUNT: libc::c_long = 457;
+        /// `struct mnt_id_req`, its first version.
+        #[repr(C)]
+        struct Request {
+            size: u32,
+            spare: u32,
+            unique_id: u64,
+            wanted: u64,
+        }
+        let request = Request {
+            size: std::mem::size_of::<Request>() as u32,
+            spare: 0,
+            unique_id,
+            wanted: 0,
+        };
+        // (Larger than the fixed part of the answer, which is all we ask for.)
+        let mut answer = [0u64; 128];
+        // SAFETY: `request` has the size it says, `answer` the size passed.
+        let rc = unsafe {
+            libc::syscall(
+                STATMOUNT,
+                &raw const request,
+                answer.as_mut_ptr(),
+                std::mem::size_of_val(&answer),
+                0,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        match io::Error::last_os_error() {
+            e if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            e => Err(e),
+        }
+    }
+
+    fn unmount_unaided(&self, path: &Path, lazy: bool) -> io::Result<()> {
+        fuse_unmount(path, lazy)
     }
 
     fn unmount(&self, path: &Path, mode: UnmountMode) -> io::Result<()> {
@@ -638,18 +696,19 @@ impl MountTable for LinuxMounts {
             UnmountMode::Force => return umount2(path, libc::MNT_FORCE),
         };
         // `fusermount3` (setuid) is how an unprivileged user unmounts
-        // their own FUSE mount; fall back to `fusermount` for older
-        // systems.
-        let mut last = None;
-        for bin in ["fusermount3", "fusermount"] {
-            match std::process::Command::new(bin)
-                .args(args)
-                .arg(path)
-                .status()
-            {
-                Ok(s) if s.success() => return Ok(()),
-                Ok(s) => last = Some(format!("{bin} {}: {s}", args.join(" "))),
-                Err(e) => last = Some(format!("{bin}: {e}")),
+        // their own FUSE mount.
+        let mut last: Option<String> = None;
+        for bin in fusermounts() {
+            let named = bin.display();
+            match Command::new(&bin).args(args).arg(path).output() {
+                Ok(done) if done.status.success() => return Ok(()),
+                Ok(done) => {
+                    let why = String::from_utf8_lossy(&done.stderr);
+                    let (args, status) = (args.join(" "), done.status);
+                    last = Some(format!("{named} {args}: {status}: {}", why.trim()));
+                    break;
+                }
+                Err(e) => last = last.or(Some(format!("{named}: {e}"))),
             }
         }
         // Root without either helper installed can still do it directly.
@@ -681,7 +740,158 @@ impl MountTable for LinuxMounts {
     }
 }
 
-// ------------------------------------------------------ privileged mount
+/// Where the setuid helper may be: what `FUSERMOUNT_PATH` names, else
+/// `fusermount3`, or `fusermount` on older systems, off the `PATH` too. The
+/// first that runs is the one.
+fn fusermounts() -> Vec<PathBuf> {
+    if let Some(path) = std::env::var_os("FUSERMOUNT_PATH") {
+        return vec![path.into()];
+    }
+    let places = ["", "/sbin/", "/bin/"].into_iter();
+    let names = |place| ["fusermount3", "fusermount"].map(|name| format!("{place}{name}").into());
+    places.flat_map(names).collect()
+}
+
+// ------------------------------------------------------ the FUSE mount
+
+/// A mount made by [`fuse_mount`].
+pub struct FuseMount {
+    /// What serves it.
+    pub fd: OwnedFd,
+    /// Made with `mount(2)` ([`fuse_mount_fd`]), so it is unmounted with
+    /// `umount2` ([`MountTable::unmount_unaided`]); else through `fusermount3`.
+    pub unaided: bool,
+}
+
+/// Mount a FUSE filesystem at `target`: with `mount(2)` where this process may,
+/// else through `fusermount3`.
+pub fn fuse_mount(target: &Path, opts: &MountOpts) -> io::Result<FuseMount> {
+    let made = |unaided| move |fd| FuseMount { fd, unaided };
+    match fuse_mount_fd(target, opts) {
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && crate::unix::effective_ids().0 != 0 =>
+        {
+            fusermount_fd(target, opts).map(made(false))
+        }
+        mounted => mounted.map(made(true)),
+    }
+}
+
+/// [`fuse_mount_fd`] by `fusermount3`: it mounts for this process's user
+/// (`user_id`, `group_id` are not asked for), always `nosuid,nodev`, and sends
+/// the descriptor over the socket that `_FUSE_COMMFD` names.
+fn fusermount_fd(target: &Path, opts: &MountOpts) -> io::Result<OwnedFd> {
+    let escaped = |s: &str| s.replace('\\', "\\\\").replace(',', "\\,");
+    let mut options = vec![format!("fsname={}", escaped(&opts.fsname))];
+    if let Some(subtype) = &opts.subtype {
+        options.push(format!("subtype={}", escaped(subtype)));
+    }
+    if let Some(max_read) = opts.max_read {
+        options.push(format!("max_read={max_read}"));
+    }
+    for (asked, option) in [
+        (opts.allow_other, "allow_other"),
+        (opts.default_permissions, "default_permissions"),
+        (opts.read_only, "ro"),
+    ] {
+        if asked {
+            options.push(option.to_string());
+        }
+    }
+    let options = options.join(",");
+    let mut missing = None;
+    for bin in fusermounts() {
+        let (ours, theirs) = UnixStream::pair()?;
+        // As its stdin the socket needs no hook between `fork` and `exec`, so
+        // the helper is spawned without a fork, which would write-protect
+        // every page of a large daemon.
+        let child = Command::new(&bin)
+            .args(["-o", &options, "--"])
+            .arg(target)
+            .env("_FUSE_COMMFD", "0")
+            .stdin(OwnedFd::from(theirs))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        let child = match child {
+            Ok(child) => child,
+            Err(e) => {
+                let why = || io::Error::new(e.kind(), format!("{}: {e}", bin.display()));
+                missing.get_or_insert_with(why);
+                continue;
+            }
+        };
+        // (The helper holds the other end alone: it ends without a message if
+        // it fails.)
+        let sent = receive_fd(&ours);
+        let done = child.wait_with_output()?;
+        return match sent? {
+            Some(fd) => Ok(fd),
+            None => {
+                let why = String::from_utf8_lossy(&done.stderr);
+                let kind = match why.contains("user_allow_other") {
+                    true => io::ErrorKind::PermissionDenied,
+                    false => io::ErrorKind::Other,
+                };
+                let (bin, target) = (bin.display(), target.display());
+                let why = format!(
+                    "mounting FUSE at {target}: {bin}: {}: {}",
+                    done.status,
+                    why.trim()
+                );
+                Err(io::Error::new(kind, why))
+            }
+        };
+    }
+    Err(missing.unwrap_or_else(|| io::Error::other("no fusermount3")))
+}
+
+/// The descriptor of the next message on `sock`; `None` at its end.
+fn receive_fd(sock: &UnixStream) -> io::Result<Option<OwnedFd>> {
+    let mut byte = 0u8;
+    let mut iov = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    // (Aligned as a `cmsghdr` has to be, and ample for one descriptor.)
+    let mut control = [0u64; 8];
+    // SAFETY: an all-zero `msghdr` is a valid empty one.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &raw mut iov;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = std::mem::size_of_val(&control) as _;
+    loop {
+        // SAFETY: every pointer in `message` is valid for the call.
+        let n =
+            unsafe { libc::recvmsg(sock.as_raw_fd(), &raw mut message, libc::MSG_CMSG_CLOEXEC) };
+        match n {
+            0 => return Ok(None),
+            n if n > 0 => break,
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    // SAFETY: the kernel filled `control`; the header, if there is one, lies
+    // within it, and with this level and type its data is a descriptor that is
+    // ours from here on.
+    unsafe {
+        let header = libc::CMSG_FIRSTHDR(&message);
+        if header.is_null()
+            || (*header).cmsg_level != libc::SOL_SOCKET
+            || (*header).cmsg_type != libc::SCM_RIGHTS
+        {
+            return Err(io::Error::other("fusermount sent no descriptor"));
+        }
+        let fd = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<RawFd>());
+        Ok(Some(OwnedFd::from_raw_fd(fd)))
+    }
+}
 
 /// Mount a FUSE filesystem at `target` with `mount(2)` directly and return
 /// the `/dev/fuse` descriptor that serves it — no `fusermount3`, so it
@@ -791,6 +1001,52 @@ mod tests {
         assert_eq!(parse_start_time("no parenthesis"), None);
     }
 
+    /// A path in any encoding is one more mount, and no line hides the others.
+    #[test]
+    fn a_mountinfo_of_any_bytes_is_read() {
+        let mut text = b"36 35 0:9 / /caf\\351 rw - ext4 \xff rw\n\xff\n1 2 3\n".to_vec();
+        text.extend(b"37 35 0:x / /x rw - ext4 x rw\n");
+        text.extend(b"38 35 0:10 / /\xff\\04 rw shared:1 - fuse fs rw\n");
+        let table = parse_mountinfo(&text);
+        let paths: Vec<&[u8]> = table
+            .iter()
+            .map(|m| m.mountpoint.as_os_str().as_bytes())
+            .collect();
+        assert_eq!(paths, [&b"/caf\xe9"[..], b"/\xff\\04"]);
+        assert_eq!(table[1].id, Some(38));
+    }
+
+    /// An unaided mount goes the way it came, also without `fusermount3`; its
+    /// unique id is one mount's, while the kernel reuses id and device.
+    #[test]
+    fn a_unique_id_is_one_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().canonicalize().unwrap();
+        let mount = || match fuse_mount(&place, &MountOpts::new("x")) {
+            Ok(mount) => Some(mount),
+            Err(e) => {
+                eprintln!("skipping: no FUSE mount here ({e})");
+                None
+            }
+        };
+        let mut before = Vec::new();
+        for _ in 0..3 {
+            let Some(mount) = mount() else { return };
+            let id = LinuxMounts.unique_id(&place);
+            match mount.unaided {
+                true => LinuxMounts.unmount_unaided(&place, true).unwrap(),
+                false => LinuxMounts.unmount(&place, UnmountMode::Lazy).unwrap(),
+            }
+            let Some(id) = id else {
+                eprintln!("skipping: a kernel before 6.8");
+                return;
+            };
+            assert!(!LinuxMounts.exists(id).unwrap(), "exists after its unmount");
+            assert!(!before.contains(&id), "{id} again");
+            before.push(id);
+        }
+    }
+
     #[test]
     fn mountinfo_lines_yield_the_device_type_source_and_unescaped_mountpoint() {
         let text = "\
@@ -799,7 +1055,7 @@ mod tests {
 1208 30 0:49 / /tmp/with\\040space rw - fuse my\\011fs rw
 garbage line without the separator
 ";
-        let got = parse_mountinfo(text);
+        let got = parse_mountinfo(text.as_bytes());
         assert_eq!(
             got,
             vec![
@@ -808,18 +1064,21 @@ garbage line without the separator
                     fstype: "ext3".into(),
                     source: "/dev/root".into(),
                     device: Some(Rdev::new(98, 0)),
+                    id: Some(36),
                 },
                 MountEntry {
                     mountpoint: PathBuf::from("/mnt/cbench/mnt6/c6daws"),
                     fstype: "fuse".into(),
                     source: "c6daws".into(),
                     device: Some(Rdev::new(0, 48)),
+                    id: Some(1207),
                 },
                 MountEntry {
                     mountpoint: PathBuf::from("/tmp/with space"),
                     fstype: "fuse".into(),
                     source: "my\tfs".into(),
                     device: Some(Rdev::new(0, 49)),
+                    id: Some(1208),
                 },
             ]
         );
@@ -1374,6 +1633,34 @@ garbage line without the separator
         let host = host_services();
         assert!(host.dirs.config_dir().is_ok() || std::env::var_os("HOME").is_none());
         assert!(!host.process.hostname().unwrap().is_empty());
+    }
+
+    /// What [`fusermount_fd`] asks for arrives, a name with the options' own
+    /// separator in it too; a refusal says why.
+    #[test]
+    fn fusermount_mounts_with_the_options_asked_for() {
+        let missing = fusermount_fd(Path::new("/nonexistent/m"), &MountOpts::new("x"));
+        let missing = missing.expect_err("mounted at a place that does not exist");
+        if missing.kind() == io::ErrorKind::NotFound || !Path::new("/dev/fuse").exists() {
+            eprintln!("skipping: needs /dev/fuse and fusermount3 ({missing})");
+            return;
+        }
+        assert!(missing.to_string().contains("nonexistent"), "{missing}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().canonicalize().unwrap();
+        let mut opts = MountOpts::new(r"a,b\c");
+        opts.read_only = true;
+        let fd = fusermount_fd(&place, &opts).expect("mount");
+        let table = LinuxMounts.list().unwrap();
+        let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        LinuxMounts.unmount(&place, UnmountMode::Lazy).unwrap();
+        drop(fd);
+        let made = table.iter().find(|m| m.mountpoint == place).unwrap();
+        assert_eq!(made.source, r"a,b\c");
+        let line = format!(" {} ro,", place.display());
+        assert!(text.contains(&line), "{text}");
+        assert!(text.contains("default_permissions"), "{text}");
     }
 
     /// The privileged direct mount, end to end: needs root and

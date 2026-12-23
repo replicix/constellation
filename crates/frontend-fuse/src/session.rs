@@ -4,10 +4,11 @@
 //!
 //! # Where a session's connection comes from: [`MountSource`]
 //!
-//! - `Path`: this process mounts. As root on Linux it calls `mount(2)`
-//!   itself (`constellation_platform::linux::fuse_mount_fd`, the same
-//!   primitive a CSI node plugin uses) and handshakes on the descriptor —
-//!   no `fusermount3`; otherwise fuser mounts (through `fusermount3`).
+//! - `Path`: this process mounts. On Linux it does so itself
+//!   (`constellation_platform::linux::fuse_mount`: `mount(2)` as root, else
+//!   through `fusermount3`) and handshakes on the descriptor; fuser never
+//!   knows of the mount, as it would unmount whatever is at the mountpoint
+//!   when the session ends ([`OwnMount`]). Elsewhere fuser mounts.
 //! - `PreopenedFd`: somebody else called `mount(2)` and hands over the
 //!   descriptor with `FUSE_INIT` still pending; the session handshakes on
 //!   it.
@@ -62,12 +63,14 @@
 use crate::adapter::{Deferred, FuseFs, KernelTuning, ReaddirPlus};
 use crate::dentries::KernelEntries;
 use crate::notify::{FuseNotifySink, NotifyGate};
+use crate::own_mount::{Mount, MountOwner, OwnMount, Unmounting};
 use crate::passthrough::{
     reason, PassthroughHandoff, PassthroughPolicy, PassthroughState, PassthroughWish,
     PASSTHROUGH_ENV,
 };
 use crate::refs::RefsHandoff;
 use crate::stats::{Handshake, LockWaitCounter, RingHealthStats, SessionStats, ZeroCopyCounter};
+use constellation_platform::MountEntry;
 use constellation_types::Code;
 use constellation_vfs::{Blocking, Caller, FrontendCaps, Observer, OpCtx, OpKind, Vfs};
 use fuser::{NegotiatedInit, Transport};
@@ -732,13 +735,8 @@ pub struct FuseHandoff {
     pub fuse_fd: OwnedFd,
     /// What its `FUSE_INIT` agreed.
     pub init: NegotiatedInit,
-    /// Where it is mounted, when known (for unmounting it later).
-    pub mountpoint: Option<PathBuf>,
-    /// Somebody else made the mount (a [`MountSource::PreopenedFd`]
-    /// session, and every session resumed from one): `mountpoint` is only
-    /// its name, possibly in another mount namespace, and ending the
-    /// session closes the connection instead of unmounting by path.
-    pub foreign: bool,
+    /// Whose mount it is.
+    pub owner: MountOwner,
     /// Plan 38 Z3b: which inodes the kernel holds open in which mode, and
     /// the backing ids — still registered — of those in passthrough mode
     /// ([`PassthroughHandoff`]).
@@ -868,14 +866,10 @@ struct Shared {
     /// `None` for a session that was never armed, which is every session
     /// whose `transport` is not `DevFuse`.
     detacher: Mutex<Option<fuser::SessionDetacher>>,
-    /// fuser's unmounter while fuser owns the mount (`Path`, not root);
-    /// after a detach, or for a mount made here or elsewhere, the mount is
-    /// unmounted by path.
+    /// fuser's unmounter while fuser owns the mount (never on Linux).
     fuser_unmounter: Mutex<Option<fuser::SessionUnmounter>>,
-    mountpoint: Mutex<Option<PathBuf>>,
-    /// Somebody else made the mount ([`FuseHandoff::foreign`]): never
-    /// unmounted by path from here.
-    foreign: bool,
+    owner: MountOwner,
+    unmounting: Arc<Unmounting>,
     /// [`SessionControl::unmount`] asked a session it cannot unmount to
     /// end: the next detach the session thread sees closes the
     /// connection instead of handing it out or resuming it.
@@ -909,6 +903,8 @@ pub struct FuseSession<V: Vfs> {
     vfs: Arc<V>,
     config: fuser::Config,
     shared: Arc<Shared>,
+    /// Last: unmounted once the connection is closed.
+    mount: Mount,
 }
 
 /// Mount `view` at `mountpoint` ([`mount_source`] with
@@ -1014,12 +1010,6 @@ fn fresh_connection(fd: &OwnedFd, wait: Duration) -> std::io::Result<()> {
     }
 }
 
-/// Whether this process may call `mount(2)` itself.
-fn privileged() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0
-}
-
 /// Mount `view` from `source` (see the module doc): the requested ACL,
 /// `n_threads` workers each with its own `/dev/fuse` descriptor on Linux
 /// (`clone_fd`), and the `FUSE_INIT` negotiation `caps` and
@@ -1074,8 +1064,7 @@ pub fn mount_source<V: Vfs>(
                 lock_waits,
                 view,
                 config,
-                None,
-                true,
+                Mount::new(MountOwner::Other),
                 None,
                 None,
             )
@@ -1183,16 +1172,17 @@ fn mount_path<V: Vfs>(
     let gate_slot = fs.gate_slot();
     let passthrough = fs.passthrough().clone();
     let zero_copy_reads = fs.zero_copy_reads().clone();
-    if privileged() {
-        let fd = mount_fd(mountpoint, kernel)?;
-        let session = match fuser::Session::from_fd(fs, fd, config.acl, config.clone()) {
-            Ok(session) => session,
-            Err(error) => {
-                // The mount exists; a failed handshake must not leave it.
-                let _ = unmount_path(mountpoint, true);
-                return Err(error);
-            }
-        };
+    // (Once it is mounted, resolving it would ask our own filesystem, which
+    // nobody serves yet.)
+    let mountpoint = &mountpoint.canonicalize()?;
+    if cfg!(target_os = "linux") {
+        let mounts = &constellation_platform::native().mounts;
+        // (Without a readable table no mount can be found again.)
+        mounts.list()?;
+        let (fd, unaided) = mount_fd(mountpoint, kernel)?;
+        let own = OwnMount::made(&**mounts, mountpoint, unaided)?;
+        let mount = Mount::new(MountOwner::Us(own));
+        let session = fuser::Session::from_fd(fs, fd, config.acl, config.clone())?;
         return FuseSession::new(
             session,
             deferred,
@@ -1208,8 +1198,7 @@ fn mount_path<V: Vfs>(
             lock_waits.clone(),
             view.clone(),
             config,
-            Some(mountpoint.to_path_buf()),
-            false,
+            mount,
             None,
             None,
         );
@@ -1228,6 +1217,7 @@ fn mount_path<V: Vfs>(
     }
     let mut session = fuser::Session::new(fs, mountpoint, &config)?;
     let unmounter = session.unmount_callable();
+    let own = OwnMount::made(&*constellation_platform::native().mounts, mountpoint, false)?;
     FuseSession::new(
         session,
         deferred,
@@ -1243,39 +1233,28 @@ fn mount_path<V: Vfs>(
         lock_waits.clone(),
         view.clone(),
         config,
-        Some(mountpoint.to_path_buf()),
-        false,
+        Mount::new(MountOwner::Us(own)),
         Some(unmounter),
         None,
     )
 }
 
+/// What serves the new mount, and whether it was made without a helper.
 #[cfg(target_os = "linux")]
 fn mount_fd(
     mountpoint: &Path,
     opts: &constellation_platform::MountOpts,
-) -> std::io::Result<OwnedFd> {
-    constellation_platform::linux::fuse_mount_fd(mountpoint, opts)
+) -> std::io::Result<(OwnedFd, bool)> {
+    let mount = constellation_platform::linux::fuse_mount(mountpoint, opts)?;
+    Ok((mount.fd, mount.unaided))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn mount_fd(_: &Path, _: &constellation_platform::MountOpts) -> std::io::Result<OwnedFd> {
+fn mount_fd(_: &Path, _: &constellation_platform::MountOpts) -> std::io::Result<(OwnedFd, bool)> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "a direct FUSE mount is Linux-only",
     ))
-}
-
-/// Unmount the FUSE mount at `path` without fuser (a mount made here, by
-/// another process, or handed over): `umount2` as root, else
-/// `fusermount3 -u`.
-fn unmount_path(path: &Path, lazy: bool) -> std::io::Result<()> {
-    let mode = if lazy {
-        constellation_platform::UnmountMode::Lazy
-    } else {
-        constellation_platform::UnmountMode::Normal
-    };
-    constellation_platform::native().mounts.unmount(path, mode)
 }
 
 impl<V: Vfs> FuseSession<V> {
@@ -1298,8 +1277,7 @@ impl<V: Vfs> FuseSession<V> {
         lock_waits: LockWaitCounter,
         vfs: Arc<V>,
         config: fuser::Config,
-        mountpoint: Option<PathBuf>,
-        foreign: bool,
+        mount: Mount,
         fuser_unmounter: Option<fuser::SessionUnmounter>,
         reuse_gate: Option<Arc<NotifyGate>>,
     ) -> std::io::Result<Self> {
@@ -1397,8 +1375,8 @@ impl<V: Vfs> FuseSession<V> {
                 stats,
                 detacher: Mutex::new(detacher),
                 fuser_unmounter: Mutex::new(fuser_unmounter),
-                mountpoint: Mutex::new(mountpoint),
-                foreign,
+                owner: mount.owner.clone(),
+                unmounting: mount.unmounting.clone(),
                 ending: std::sync::atomic::AtomicBool::new(false),
                 gate,
                 entries,
@@ -1408,6 +1386,7 @@ impl<V: Vfs> FuseSession<V> {
                 pending: Mutex::new(Pending::default()),
                 detaching: Mutex::new(()),
             }),
+            mount,
         })
     }
 
@@ -1500,8 +1479,7 @@ impl<V: Vfs> FuseSession<V> {
             lock_waits,
             view,
             config,
-            handoff.mountpoint,
-            handoff.foreign,
+            Mount::new(handoff.owner),
             None,
             sink.map(|sink| sink.gate().clone()),
         )?;
@@ -1553,20 +1531,9 @@ impl<V: Vfs> FuseSession<V> {
         }
     }
 
-    /// A handle that unmounts this session from any thread (the daemon's
-    /// `remove_mount`, a signal).
-    pub fn unmounter(&mut self) -> FuseUnmounter {
-        FuseUnmounter(self.control())
-    }
-
     /// This mount's kernel cache, for the engine's invalidations.
     pub fn notifier(&self) -> FuseNotifySink {
         FuseNotifySink::gated(self.shared.gate.clone())
-    }
-
-    /// Where it is mounted, when known.
-    pub fn set_mountpoint(&mut self, mountpoint: PathBuf) {
-        *self.shared.mountpoint.lock().unwrap() = Some(mountpoint);
     }
 
     /// Serve requests until the mount ends or is detached; blocks the
@@ -1575,6 +1542,9 @@ impl<V: Vfs> FuseSession<V> {
     pub fn run(self) -> std::io::Result<SessionExit> {
         let shared = self.shared.clone();
         let exit = self.serve();
+        if !matches!(exit, Ok(SessionExit::Detached)) {
+            shared.unmounting.ended();
+        }
         // Whatever ended the loop, no later detach may wait for it, and
         // one waiting now is answered.
         let mut pending = shared.pending.lock().unwrap();
@@ -1594,15 +1564,19 @@ impl<V: Vfs> FuseSession<V> {
             vfs,
             config,
             shared,
+            mut mount,
         } = self;
         loop {
-            let detached = match session.run_detachable()? {
+            let detached = match session.run_detachable() {
+                Ok(fuser::SessionEnd::Detached(detached)) => detached,
                 // A detach racing the unmount is answered by `run`.
-                fuser::SessionEnd::Ended => return Ok(SessionExit::Unmounted),
-                fuser::SessionEnd::Detached(detached) => detached,
+                ended => {
+                    // (At once: the session's own end can take a while.)
+                    shared.unmounting.ended();
+                    return ended.map(|_| SessionExit::Unmounted);
+                }
             };
-            // fuser has given the mount up; from here it is unmounted by
-            // path whatever happens.
+            // (Where fuser mounted, it has given the mount up.)
             shared.fuser_unmounter.lock().unwrap().take();
             let (reply, drain) = {
                 let mut pending = shared.pending.lock().unwrap();
@@ -1660,6 +1634,7 @@ impl<V: Vfs> FuseSession<V> {
             });
             match (verdict, reply) {
                 (Ok(()), Some(reply)) => {
+                    mount.hand_over();
                     let _ = reply.send(Ok((detached.fd, detached.init)));
                     return Ok(SessionExit::Detached);
                 }
@@ -1725,8 +1700,7 @@ fn end_detached<V: Vfs>(
     let fuser::DetachedSession { filesystem, fd, .. } = detached;
     drop(fd);
     drop(filesystem);
-    let mountpoint = shared.mountpoint.lock().unwrap().clone();
-    tracing::info!(?mountpoint, "FUSE session ended; its connection is closed");
+    tracing::info!(mount = ?shared.owner, "FUSE session ended; its connection is closed");
     SessionExit::Unmounted
 }
 
@@ -1792,17 +1766,38 @@ impl SessionControl {
         if let Some(unmounter) = self.shared.fuser_unmounter.lock().unwrap().as_mut() {
             return unmounter.unmount();
         }
-        let path = self.shared.mountpoint.lock().unwrap().clone();
-        match path {
-            Some(path) if !self.shared.foreign => unmount_path(&path, false),
-            _ => self.end(),
-        }
+        let MountOwner::Us(own) = &self.shared.owner else {
+            return self.end();
+        };
+        // On Linux, root or not, a mount in use is detached: the session ends
+        // when the last file on it is closed.
+        let lazy = cfg!(target_os = "linux");
+        let mounts = &*constellation_platform::native().mounts;
+        self.shared.unmounting.unmount(own, mounts, lazy)
     }
 
-    /// Whether somebody else made this session's mount
-    /// ([`FuseHandoff::foreign`]), so it is ended rather than unmounted.
-    pub fn is_foreign(&self) -> bool {
-        self.shared.foreign
+    /// Whose mount it is.
+    pub fn owner(&self) -> &MountOwner {
+        &self.shared.owner
+    }
+
+    /// Whether its mount is gone, by `table`, just read from `mounts`, while
+    /// the view goes on: files on it are open, or, the session ended, its last
+    /// writes are being published. (One that somebody else made cannot be
+    /// looked up from here: it is closing once it was asked to end.)
+    pub fn is_closing(
+        &self,
+        mounts: &dyn constellation_platform::MountTable,
+        table: &[MountEntry],
+    ) -> bool {
+        let shared = &self.shared;
+        match &shared.owner {
+            MountOwner::Us(own) => !shared.unmounting.is_mounted(own, mounts, table),
+            MountOwner::Other => {
+                shared.unmounting.has_ended()
+                    || shared.ending.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
     }
 
     /// End the session without unmounting: stop reading (the detach's
@@ -1821,11 +1816,10 @@ impl SessionControl {
         if self.shared.pending.lock().unwrap().ended {
             return Ok(());
         }
-        self.shared
-            .ending
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         match self.shared.detacher.lock().unwrap().as_ref() {
             Some(detacher) => {
+                let ending = &self.shared.ending;
+                ending.store(true, std::sync::atomic::Ordering::SeqCst);
                 detacher.detach();
                 Ok(())
             }
@@ -1933,13 +1927,11 @@ impl SessionControl {
             ))
         });
         let (fuse_fd, init) = answer?;
-        let mountpoint = self.shared.mountpoint.lock().unwrap().clone();
         Ok(SessionHandoff {
             fuse: FuseHandoff {
                 fuse_fd,
                 init,
-                mountpoint,
-                foreign: self.shared.foreign,
+                owner: self.shared.owner.clone(),
                 // Taken once every worker stopped: nothing changes it now,
                 // and its backing ids stay registered for the next server.
                 passthrough: self.shared.passthrough.export(),
@@ -1948,15 +1940,6 @@ impl SessionControl {
             },
             view: export(),
         })
-    }
-}
-
-/// Ends a [`FuseSession`] from another thread.
-pub struct FuseUnmounter(SessionControl);
-
-impl FuseUnmounter {
-    pub fn unmount(&mut self) -> std::io::Result<()> {
-        self.0.unmount()
     }
 }
 
@@ -2576,6 +2559,14 @@ mod tests {
         crate::caps(false)
     }
 
+    fn unmount_path(path: &Path, lazy: bool) -> std::io::Result<()> {
+        let mode = match lazy {
+            true => constellation_platform::UnmountMode::Lazy,
+            false => constellation_platform::UnmountMode::Normal,
+        };
+        constellation_platform::native().mounts.unmount(path, mode)
+    }
+
     /// A test's mountpoint. Dropped — a failed assertion's unwinding
     /// included — it is lazily unmounted before the directory is removed:
     /// a test that fails with a detached, unserved connection then fails,
@@ -2797,7 +2788,7 @@ mod tests {
         let mut kernel = constellation_platform::MountOpts::new("constellation-preopened-test");
         kernel.allow_other = true;
         let fd = match mount_fd(dir.path(), &kernel) {
-            Ok(fd) => fd,
+            Ok((fd, _)) => fd,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 eprintln!("skipping: mount(2) refused here ({e})");
                 return;
@@ -2812,7 +2803,7 @@ mod tests {
         )
         .expect("serving the preopened descriptor");
         let (control, thread) = serve(session);
-        assert!(control.is_foreign());
+        assert_eq!(control.owner(), &MountOwner::Other);
         std::fs::write(dir.path().join("f"), b"served").unwrap();
         assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"served");
 
@@ -3611,6 +3602,100 @@ mod tests {
         end(control, thread);
     }
 
+    /// The type, source and options of what is mounted at `place`, as
+    /// `/proc/self/mountinfo` has them.
+    fn mounted_as(place: &Path) -> Option<String> {
+        let place = place.canonicalize().unwrap();
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let mut there = table
+            .lines()
+            .filter(|line| line.split(' ').nth(4) == place.to_str());
+        let line = there.next_back()?;
+        // (Not the number of its peer group, which comes in between.)
+        let (_, filesystem) = line.split_once(" - ")?;
+        Some(format!("{} {filesystem}", line.split(' ').nth(5)?))
+    }
+
+    /// Our own mount is the one fuser made, option by option, and is refused
+    /// where fuser's was, for the same reason.
+    #[test]
+    fn a_mount_has_the_options_that_fusers_had() {
+        struct Nothing;
+        impl fuser::Filesystem for Nothing {}
+        if !Path::new("/dev/fuse").exists() {
+            eprintln!("skipping: needs /dev/fuse");
+            return;
+        }
+        cache_share();
+        for bits in 0..8 {
+            let mut opts = options();
+            opts.fs_name = "an-ordinary-name".into();
+            opts.allow_other = bits & 1 != 0;
+            opts.read_only = bits & 2 != 0;
+            let mut kernel = constellation_platform::MountOpts::new(&opts.fs_name);
+            kernel.allow_other = opts.allow_other;
+            kernel.read_only = opts.read_only;
+            kernel.default_permissions = bits & 4 != 0;
+
+            let mut config = opts.config(opts.plan(&caps(), false), &LockWaitCounter::default());
+            config.mount_options = vec![fuser::MountOption::FSName(opts.fs_name.clone())];
+            if kernel.default_permissions {
+                let option = fuser::MountOption::DefaultPermissions;
+                config.mount_options.push(option);
+            }
+            if kernel.read_only {
+                config.mount_options.push(fuser::MountOption::RO);
+            }
+            let dir = MountDir::new();
+            let fusers = fuser::Session::new(Nothing, dir.path(), &config);
+            let fusers = fusers.map(|_session| mounted_as(dir.path()).expect("fuser mounted"));
+            assert_eq!(mounted_as(dir.path()), None);
+
+            let source = MountSource::Path(dir.path().to_path_buf(), kernel);
+            let vfs = Arc::new(MockVfs::reference(caps()));
+            let ours = mount_source(vfs, source, &opts, caps());
+            let ours = ours.map(|_session| mounted_as(dir.path()).expect("not mounted"));
+            match (fusers, ours) {
+                (Ok(fusers), Ok(ours)) => assert_eq!(ours, fusers, "options {bits:03b}"),
+                (Err(fusers), Err(ours)) => {
+                    assert_eq!(ours.kind(), fusers.kind(), "{ours} / {fusers}");
+                    let why = fusers.to_string();
+                    assert!(ours.to_string().contains(why.trim()), "{ours} / {fusers}");
+                }
+                (fusers, ours) => panic!("options {bits:03b}: {ours:?}, fuser's {fusers:?}"),
+            }
+        }
+    }
+
+    /// A session that never serves, or whose thread panics, takes its mount
+    /// with it.
+    #[test]
+    fn a_session_that_never_serves_leaves_no_mount_behind() {
+        if !Path::new("/dev/fuse").exists() {
+            eprintln!("skipping: needs /dev/fuse");
+            return;
+        }
+        cache_share();
+        let dir = MountDir::new();
+        let mut opts = options();
+        opts.allow_other = false;
+        let made = || {
+            let vfs = Arc::new(MockVfs::reference(caps()));
+            let session = mount(vfs, dir.path(), &opts, caps()).expect("mount");
+            assert!(mounted_as(dir.path()).is_some());
+            session
+        };
+        drop(made());
+        assert_eq!(mounted_as(dir.path()), None, "after a drop");
+        let session = made();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _session = session;
+            panic!("as the test wants");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(mounted_as(dir.path()), None, "after a panic");
+    }
+
     /// Plan 38 §3(e): whatever a handoff claims, `resume` refuses to serve
     /// a connection that is not `/dev/fuse`.
     #[test]
@@ -3641,15 +3726,11 @@ mod tests {
         // Claim the ring on an ordinary connection: `resume` must refuse
         // it rather than serve a transport it cannot have registered.
         fuse.init.transport = Transport::Uring;
-        let mountpoint = fuse.mountpoint.clone();
         let err = match FuseSession::resume(fuse, Arc::new(vfs.clone()), &opts, caps(), None) {
             Err(err) => err,
             Ok(_) => panic!("a ring handoff is not resumable"),
         };
         assert!(err.to_string().contains("uring"), "{err}");
-        // Nothing serves the mount now; take it out of the mount table.
-        if let Some(path) = mountpoint {
-            let _ = unmount_path(&path, true);
-        }
+        // (Nothing serves the mount now; `MountDir` takes it away.)
     }
 }

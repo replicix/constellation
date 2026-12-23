@@ -636,7 +636,7 @@ fn transfer(
                     fuse_threads: t.info.fuse_threads,
                     fuse_fd: -1,
                     init: h.fuse.init,
-                    foreign: h.fuse.foreign,
+                    owner: h.fuse.owner.clone(),
                     passthrough: h.fuse.passthrough.clone(),
                     refs: h.fuse.refs.clone(),
                     view: view.clone(),

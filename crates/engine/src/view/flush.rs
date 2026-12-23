@@ -1293,6 +1293,51 @@ impl View {
         SessionFate::Failed
     }
 
+    /// Try once more to publish every write session, before the view or the
+    /// node goes. Each file that still has unpublished writes, by its path and
+    /// why, except a deleted file (once the sequencer has said so). Through the
+    /// lock fence, as `sync_view`: writes made under a grant that has ended are
+    /// discarded, and their file is named too. Every file is tried, whatever the
+    /// one before met, until none could be published for `stall`.
+    pub(crate) fn publish_left(&self, stall: Duration) -> Vec<String> {
+        let mut left = Vec::new();
+        let mut progress = Instant::now();
+        for ino in self.writes.pending_inos() {
+            let published = if progress.elapsed() >= stall {
+                Err(Code::TimedOut)
+            } else {
+                self.lock_publish_gate(
+                    ino,
+                    constellation_vfs::Fh(0),
+                    &mut super::lock_gate::Waiter::cancel(None),
+                )
+                .and_then(|_| self.publish_inode(ino, false))
+            };
+            match published {
+                Ok(_) => progress = Instant::now(),
+                Err(Code::Stale) if self.unlinked(ino) => progress = Instant::now(),
+                Err(error) => {
+                    left.push(format!("{} ({error})", self.path_below_view_root(ino)));
+                }
+            }
+        }
+        left
+    }
+
+    /// The last close of `ino` left its writes unpublished: said by its path.
+    /// They stay for the next `syncfs`, close or unmount.
+    pub(super) fn note_left_unpublished(&self, ino: Ino) {
+        let left = matches!(self.writes.lock(ino).get(&ino), Some(ws) if !ws.changed_nothing());
+        if left && !self.unlinked(ino) {
+            tracing::error!(
+                ino,
+                path = %self.path_below_view_root(ino),
+                "the last close of a file could not publish its writes; this node keeps them and \
+                 tries again at a syncfs, the file's next close and the unmount"
+            );
+        }
+    }
+
     /// Drop `ino`'s unpublished write session: its staged bytes, and the
     /// pending-upload claims of the chunks it sealed. `true` if there was
     /// one. For content that must never be published (a lapsed lock

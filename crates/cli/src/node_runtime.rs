@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::log_buffer;
+use constellation_frontend_fuse::MountOwner;
 
 /// Detach a stale FUSE mount left behind by a previous daemon that exited
 /// without unmounting (crash, `kill`, or an orphaned view). Such a
@@ -100,9 +101,11 @@ fn clear_stale_mount(host: &HostServices, mountpoint: &std::path::Path) {
     // A lazy unmount (`fusermount3 -uz` on Linux, falling back to
     // `fusermount` for older systems) is the portable way to drop a dead
     // FUSE mount from userspace.
+    // (Which takes no symbolic link for its mountpoint.)
+    let place = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.into());
     if let Err(error) = host
         .mounts
-        .unmount(mountpoint, constellation_platform::UnmountMode::Lazy)
+        .unmount(&place, constellation_platform::UnmountMode::Lazy)
     {
         tracing::warn!(
             ?mountpoint,
@@ -350,7 +353,7 @@ pub struct ViewConfig {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MountId(u64);
+pub struct MountId(pub(crate) u64);
 
 impl MountId {
     pub fn as_u64(self) -> u64 {
@@ -442,7 +445,6 @@ pub(crate) struct MountHandle {
     /// for the connection's life), its ring queue depth and the fallback
     /// it took — reported per mount by `node.status.fuse`.
     pub(crate) fuse: Arc<constellation_frontend_fuse::SessionStats>,
-    unmounter: Mutex<constellation_frontend_fuse::FuseUnmounter>,
     /// Set by the session thread once it is done with the view.
     ended: Arc<ViewEnd>,
     /// Plan 31 C4b: what a handover needs of the view and its session.
@@ -881,7 +883,7 @@ impl NodeRuntime {
         mount_options.allow_other = allow_other;
         mount_options.read_only = frozen_view;
         // An explicit session, so `remove_mount`/signals can unmount from
-        // inside this process (its `FuseUnmounter`); without it, an
+        // inside this process (its `SessionControl`); without it, an
         // external kill leaves a dead mountpoint that needs `fusermount3
         // -u`.
         let source = match preopened {
@@ -956,7 +958,7 @@ impl NodeRuntime {
     /// module doc for the thread's teardown).
     pub(crate) fn serve_session(
         self: &Arc<Self>,
-        mut session: constellation_frontend_fuse::FuseSession<View>,
+        session: constellation_frontend_fuse::FuseSession<View>,
         fs: Arc<View>,
         info: SessionInfo,
     ) -> MountId {
@@ -972,7 +974,6 @@ impl NodeRuntime {
             qos,
             confine_links,
         } = info;
-        let unmounter = session.unmounter();
         let control = session.control();
         // Plan 38 §2.4/§5: what the ladder actually negotiated for this
         // connection, logged once here and reported per mount by
@@ -997,9 +998,14 @@ impl NodeRuntime {
         }
         let id = MountId(fs.id());
         // So that a takeover after a kill can abort this mount's
-        // connection if it is left wedged (`daemon_lock::abort_stale_mounts`).
+        // connection if it is left wedged (`daemon_lock::abort_stale_mounts`,
+        // which looks for the path in the mount table).
+        let place = match session.control().owner() {
+            MountOwner::Us(own) => own.mountpoint().to_path_buf(),
+            MountOwner::Other => mountpoint.clone(),
+        };
         if let Err(e) =
-            crate::daemon_lock::record_mount(self.engine.state_dir(), id.0, &mountpoint, &fs_name)
+            crate::daemon_lock::record_mount(self.engine.state_dir(), id.0, &place, &fs_name)
         {
             tracing::warn!(error = %e, "recording the mount in the state dir failed");
         }
@@ -1011,7 +1017,6 @@ impl NodeRuntime {
                 mountpoint,
                 since: Instant::now(),
                 fuse,
-                unmounter: Mutex::new(unmounter),
                 ended: ended.clone(),
                 fs_name,
                 allow_other,
@@ -1189,14 +1194,14 @@ impl NodeRuntime {
         }
     }
 
-    /// Unmount exactly this view (via its `FuseUnmounter`) and wait until
+    /// Unmount exactly this view (via its `SessionControl`) and wait until
     /// its session has ended and its thread has torn it down (the view
     /// closed, its entry gone from [`Self::mounts`]), for at most `within`
     /// (`None`: no bound). Siblings are untouched. Returns whether that was
     /// the node's last view, the node now shutting down: draining in the
     /// background, its session thread running [`Self::shutdown`]
     /// ([`Self::wait_stopped`] waits for it); `None` when the view has not
-    /// ended within `within`. An unprivileged unmount detaches the mount
+    /// ended within `within`. On Linux an unmount detaches the mount
     /// lazily: a view with files open on it, or a working directory in it,
     /// leaves the namespace at once but ends only when the last of them is
     /// closed (it stays listed until then).
@@ -1225,16 +1230,22 @@ impl NodeRuntime {
         if self.handover.in_progress() {
             bail!("{UPGRADING}");
         }
-        let (ended, mountpoint, unmount_result) = {
+        let (ended, control, mountpoint) = {
             let mounts = self.mounts.lock().unwrap();
             let handle = mounts
                 .get(&id)
                 .with_context(|| format!("no such mount: {id:?}"))?;
-            let result = handle.unmounter.lock().unwrap().unmount();
-            (handle.ended.clone(), handle.mountpoint.clone(), result)
+            let mountpoint = handle.mountpoint.clone();
+            (handle.ended.clone(), handle.control.clone(), mountpoint)
         };
-        if let Err(e) = unmount_result {
-            let still_mounted = self.host.mounts.is_mountpoint(&mountpoint).unwrap_or(true);
+        if let Err(e) = control.unmount() {
+            let mounts = &*self.host.mounts;
+            let still_mounted = match control.owner() {
+                MountOwner::Us(_) => mounts
+                    .list()
+                    .map_or(true, |table| !control.is_closing(mounts, &table)),
+                MountOwner::Other => mounts.is_mountpoint(&mountpoint).unwrap_or(true),
+            };
             if still_mounted && ended.wait(Some(UNMOUNT_FAILED_GRACE)).is_none() {
                 bail!(
                     "unmounting {} failed: {e}; the view stays mounted",
@@ -1310,8 +1321,30 @@ impl NodeRuntime {
         self.persistent
     }
 
+    /// The views whose mount is gone while they are still in use
+    /// ([`constellation_frontend_fuse::SessionControl::is_closing`]). If the
+    /// mount table cannot be read, none is said to be.
+    pub(crate) fn closing(&self) -> std::collections::BTreeSet<u64> {
+        // (Read under the lock: a view added after it would seem closing.)
+        let mounts = self.mounts.lock().unwrap();
+        let table = match self.host.mounts.list() {
+            Ok(table) => table,
+            Err(error) => {
+                tracing::warn!(%error, "reading the mount table failed");
+                return Default::default();
+            }
+        };
+        let closing = mounts
+            .iter()
+            .filter(|(_, handle)| handle.control.is_closing(&*self.host.mounts, &table));
+        closing.map(|(id, _)| id.as_u64()).collect()
+    }
+
+    /// The newest first: it may be mounted over an older one.
     fn mount_ids(&self) -> Vec<MountId> {
-        self.mounts.lock().unwrap().keys().copied().collect()
+        let mut ids: Vec<MountId> = self.mounts.lock().unwrap().keys().copied().collect();
+        ids.sort_by_key(|id| std::cmp::Reverse(id.as_u64()));
+        ids
     }
 
     /// Clean shutdown: the engine's drain (`Engine::shutdown`), then
@@ -1680,7 +1713,7 @@ pub(crate) mod tests {
     }
 
     /// A view with a file open on it: `view.unmount` detaches it from the
-    /// namespace (lazily, as every unprivileged unmount does) and answers
+    /// namespace (lazily, as every unmount on Linux does) and answers
     /// within its bound that the view is still in use — it neither hangs
     /// until the file is closed nor says the view is gone. The view stays
     /// listed and serves the open file; once that is closed the view ends,
@@ -1721,14 +1754,24 @@ pub(crate) mod tests {
         let host = crate::control::DaemonHost {
             node: Arc::downgrade(&node),
         };
+        let closing = || {
+            let closing = constellation_engine::control::ControlHost::closing(&host);
+            closing.into_iter().collect::<Vec<_>>()
+        };
+        assert!(closing().is_empty());
+        let the_view = constellation_control::proto::types::ViewUnmountParams {
+            mountpoint: mnt.clone(),
+            id: None,
+        };
         let started = Instant::now();
-        let answer = constellation_engine::control::ControlHost::unmount(&host, &mnt)
+        let answer = constellation_engine::control::ControlHost::unmount(&host, &the_view)
             .expect("view.unmount of a view in use");
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "view.unmount waited for the file to be closed"
         );
         assert!(answer.contains("still in use"), "{answer}");
+        assert_eq!(closing(), [id.as_u64()]);
         assert!(node.mounts.lock().unwrap().contains_key(&id));
         let mut data = Vec::new();
         std::io::Read::read_to_end(&mut open, &mut data).unwrap();
@@ -1745,6 +1788,309 @@ pub(crate) mod tests {
         );
         node.wait_stopped();
         waiter.join().unwrap();
+    }
+
+    /// Another program's FUSE mount (which nobody serves).
+    #[cfg(target_os = "linux")]
+    struct ForeignMount(PathBuf, #[expect(dead_code)] std::os::fd::OwnedFd);
+
+    #[cfg(target_os = "linux")]
+    impl ForeignMount {
+        fn at(place: PathBuf) -> ForeignMount {
+            let opts = constellation_platform::MountOpts::new("foreign");
+            let mount = constellation_platform::linux::fuse_mount(&place, &opts).expect("mount");
+            ForeignMount(place, mount.fd)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ForeignMount {
+        fn drop(&mut self) {
+            let lazy = constellation_platform::UnmountMode::Lazy;
+            let _ = constellation_platform::native()
+                .mounts
+                .unmount(&self.0, lazy);
+        }
+    }
+
+    /// A view's end unmounts the view's own mount and no other: one made
+    /// through a symbolic link, one that was moved or detached from outside
+    /// with another file system at its place since, and one whose connection
+    /// broke.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_view_ends_with_its_own_mount_and_no_other() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let store = ChunkStore::new(
+                rt.block_on(crate::backend::open_backend(&backend))
+                    .expect("open backend"),
+            );
+            rt.block_on(store.create_fs(&FsMeta::new(1024 * 1024, "raw")))
+                .expect("create_fs");
+        }
+        let mounts = &constellation_platform::native().mounts;
+        // What is mounted at `place`, bottom to top.
+        let at = |place: &std::path::Path| -> Vec<String> {
+            let there = mounts.list().unwrap().into_iter();
+            let there = there.filter(|m| m.mountpoint == place);
+            there.map(|m| m.source).collect()
+        };
+        let dir = |name: &str| {
+            let dir = root.path().canonicalize().unwrap().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let node = start_node(rt.handle(), &backend, root.path().join("state"));
+        // (Keeps the node up.)
+        let keeper = node.add_mount(view("/", dir("keeper"))).expect("mount");
+        std::fs::write(dir("keeper").join("f"), b"data").unwrap();
+        let long = Some(Duration::from_secs(30));
+
+        let real = dir("real");
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let id = node.add_mount(view("/", link)).expect("mount");
+        assert_eq!(at(&real).len(), 1);
+        assert!(node.closing().is_empty(), "a mounted view is not closing");
+        assert_eq!(node.detach_view(id, long).unwrap(), Some(false));
+        assert!(at(&real).is_empty(), "the view stays mounted");
+
+        let id = node.add_mount(view("/", dir("a/mnt"))).expect("mount");
+        std::fs::rename(dir("a"), root.path().join("b")).unwrap();
+        let other = ForeignMount::at(dir("a/mnt"));
+        assert!(node.closing().is_empty(), "a moved view is not closing");
+        assert_eq!(node.mount_ids(), [id, keeper], "the newest first");
+        assert_eq!(node.detach_view(id, long).unwrap(), Some(false));
+        let moved = root.path().canonicalize().unwrap().join("b/mnt");
+        assert!(at(&moved).is_empty(), "the moved view stays mounted");
+        assert_eq!(at(&other.0), ["foreign"]);
+
+        let place = dir("outside");
+        let id = node.add_mount(view("/", place.clone())).expect("mount");
+        let open = std::fs::File::open(place.join("f")).unwrap();
+        let lazy = constellation_platform::UnmountMode::Lazy;
+        mounts.unmount(&place, lazy).expect("unmount from outside");
+        let other = ForeignMount::at(place);
+        assert_eq!(
+            node.closing().into_iter().collect::<Vec<_>>(),
+            [id.as_u64()]
+        );
+        let short = Some(Duration::from_millis(300));
+        assert_eq!(node.detach_view(id, short).unwrap(), None);
+        assert_eq!(at(&other.0), ["foreign"], "while the view is in use");
+        assert_eq!(node.mount_ids(), [id, keeper], "the newest first");
+        drop(open);
+        let ended = || !node.mounts.lock().unwrap().contains_key(&id);
+        assert!(eventually(Duration::from_secs(30), ended), "still served");
+        assert_eq!(at(&other.0), ["foreign"], "once the view has ended");
+
+        // Its session has ended, its last writes are being published (held up
+        // by the gate here), and the kernel gives its numbers to another mount.
+        let place = dir("publishing");
+        let id = node.add_mount(view("/", place.clone())).expect("mount");
+        let numbers = || {
+            let table = mounts.list().unwrap();
+            let there = table.iter().find(|m| m.mountpoint == place).unwrap();
+            (there.id, there.device)
+        };
+        let ours = numbers();
+        let publishing = node.gate.lock().unwrap();
+        mounts.unmount(&place, lazy).expect("unmount from outside");
+        let records = node
+            .engine()
+            .state_dir()
+            .join(crate::daemon_lock::MOUNTS_DIR);
+        let ended = || !records.join(id.as_u64().to_string()).exists();
+        assert!(eventually(Duration::from_secs(30), ended), "still served");
+        let other = ForeignMount::at(place.clone());
+        eprintln!("numbers reused: {}", numbers() == ours);
+        for _ in ["umount", "umount again, or a signal"] {
+            let closing: Vec<_> = node.closing().into_iter().collect();
+            assert_eq!(closing, [id.as_u64()]);
+            assert_eq!(node.detach_view(id, short).unwrap(), None);
+            assert_eq!(at(&other.0), ["foreign"], "while the view publishes");
+        }
+        drop(publishing);
+        let ended = || !node.mounts.lock().unwrap().contains_key(&id);
+        assert!(eventually(Duration::from_secs(30), ended), "still listed");
+        assert_eq!(at(&other.0), ["foreign"], "once the view has ended");
+
+        let place = dir("broken");
+        let id = node.add_mount(view("/", place.clone())).expect("mount");
+        let table = mounts.list().unwrap();
+        let own = table.iter().find(|m| m.mountpoint == place).unwrap();
+        mounts.abort_fuse(own.device.unwrap().minor).expect("abort");
+        let ended = || !node.mounts.lock().unwrap().contains_key(&id);
+        assert!(eventually(Duration::from_secs(30), ended), "still served");
+        assert!(at(&place).is_empty(), "a dead mount is left behind");
+
+        // A dead mount is cleared through a symbolic link, too. (Made by
+        // somebody else, who does not clear it.)
+        let place = dir("stale");
+        let opts = constellation_platform::MountOpts::new("stale");
+        let mount = constellation_platform::linux::fuse_mount(&place, &opts).expect("mount");
+        let id = node.add_mount_fd(view("/", place.clone()), mount.fd, Some(place.clone()));
+        let ended = node.detach_view(id.expect("serve"), long).unwrap();
+        assert_eq!((ended, at(&place).len()), (Some(false), 1));
+        let link = root.path().join("stale-link");
+        std::os::unix::fs::symlink(&place, &link).unwrap();
+        clear_stale_mount(&node.host, &link);
+        assert!(at(&place).is_empty(), "a stale mount is not cleared");
+
+        node.remove_mount(keeper).unwrap();
+    }
+
+    /// A view that a handover took away has not ended: `view.unmount` says that
+    /// the daemon is being upgraded, whether it looks for the view after that or
+    /// was waiting for its end.
+    #[test]
+    fn a_view_that_was_handed_over_is_not_unmounted() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let store = ChunkStore::new(
+                rt.block_on(crate::backend::open_backend(&backend))
+                    .expect("open backend"),
+            );
+            rt.block_on(store.create_fs(&FsMeta::new(1024 * 1024, "raw")))
+                .expect("create_fs");
+        }
+        let (mnt, keeper) = (root.path().join("mnt"), root.path().join("keeper"));
+        std::fs::create_dir_all(&mnt).unwrap();
+        std::fs::create_dir_all(&keeper).unwrap();
+        let node = start_node(rt.handle(), &backend, root.path().join("state"));
+        let keeper = node.add_mount(view("/", keeper)).expect("mount");
+        let id = node.add_mount(view("/", mnt.clone())).expect("mount");
+        let host = crate::control::DaemonHost {
+            node: Arc::downgrade(&node),
+        };
+        let unmount = || {
+            let asked = constellation_control::proto::types::ViewUnmountParams {
+                mountpoint: mnt.clone(),
+                id: Some(id.as_u64()),
+            };
+            constellation_engine::control::ControlHost::unmount(&host, &asked)
+        };
+        std::fs::write(mnt.join("f"), b"data").unwrap();
+        let open = std::fs::File::open(mnt.join("f")).unwrap();
+        let lazy = constellation_platform::UnmountMode::Lazy;
+        let mounts = &constellation_platform::native().mounts;
+        mounts.unmount(&mnt.canonicalize().unwrap(), lazy).unwrap();
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(unmount);
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(node.handover.begin());
+            drop(open);
+            let error = waits.join().unwrap().expect_err("it moved");
+            assert_eq!(error.message, UPGRADING);
+        });
+        assert_eq!(unmount().expect_err("it moved").message, UPGRADING);
+        node.handover.finish(None);
+        let error = unmount().expect_err("it has ended");
+        assert_eq!(error.kind, constellation_control::ErrorKind::NotFound);
+        node.remove_mount(keeper).unwrap();
+    }
+
+    /// A view that loses writes as it is unmounted, while another one keeps the
+    /// daemon serving: `view.unmount` fails and names the file.
+    #[test]
+    fn unmounting_one_view_names_the_files_it_loses() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let store = ChunkStore::new(
+                rt.block_on(crate::backend::open_backend(&backend))
+                    .expect("open backend"),
+            );
+            rt.block_on(store.create_fs(&FsMeta::new(1024 * 1024, "raw")))
+                .expect("create_fs");
+        }
+        let (mnt, sub) = (root.path().join("mnt"), root.path().join("sub"));
+        std::fs::create_dir_all(&mnt).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let node = start_node(rt.handle(), &backend, root.path().join("state"));
+        let whole = node.add_mount(view("/", mnt.clone())).expect("mount /");
+        std::fs::create_dir(mnt.join("sub")).unwrap();
+        std::fs::write(mnt.join("sub/f"), vec![1; 5000]).unwrap();
+        let id = node
+            .add_mount(view("/sub", sub.clone()))
+            .expect("mount /sub");
+
+        // The file's one chunk, uploaded and then lost everywhere.
+        let meta = node.engine().meta().clone();
+        let uploaded = || meta.pending_upload_count().unwrap() == 0;
+        assert!(eventually(Duration::from_secs(30), uploaded), "no upload");
+        let ino = std::os::unix::fs::MetadataExt::ino(&mnt.join("sub/f").metadata().unwrap());
+        let manifest = constellation_meta::MetaStore::manifest(&*meta, ino);
+        let manifest = manifest.unwrap().expect("a manifest");
+        let manifest = constellation_fs_core::manifest::Manifest::decode(&manifest).unwrap();
+        let constellation_fs_core::manifest::ChunkInfo::Inline(chunks) = &manifest.chunks else {
+            panic!("a spilled manifest");
+        };
+        let hash = chunks[&0];
+        node.engine().cache().remove(&hash).unwrap();
+        lose_object(&root.path().join("backend"), &hash.to_hex().to_string());
+        let mut file = std::fs::File::options()
+            .write(true)
+            .open(sub.join("f"))
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"new").unwrap();
+        file.sync_all().expect_err("published without its base");
+        drop(file);
+
+        let host = crate::control::DaemonHost {
+            node: Arc::downgrade(&node),
+        };
+        let the_view = constellation_control::proto::types::ViewUnmountParams {
+            mountpoint: sub.clone(),
+            id: Some(id.as_u64()),
+        };
+        let lost = constellation_engine::control::ControlHost::unmount(&host, &the_view)
+            .expect_err("an unmount that lost writes");
+        assert!(lost.message.contains("1 file(s): /f ("), "{lost}");
+        assert!(lost.message.contains("are lost"), "{lost}");
+        assert!(crate::control::is_unmounted_with_loss(&lost), "{lost:?}");
+        assert!(!node.mounts.lock().unwrap().contains_key(&id), "mounted");
+        assert_eq!(std::fs::read_dir(&mnt).unwrap().count(), 1, "not served");
+        // Who waited for its end learns it from the listing.
+        let state_dir = node.engine().state_dir();
+        let listing = rt
+            .block_on(crate::control::call::<
+                constellation_control::methods::ViewList,
+            >(state_dir, Default::default()))
+            .unwrap();
+        assert!(listing.lost[&id.as_u64()].contains("/f ("), "{listing:?}");
+        node.remove_mount(whole).expect("remove /");
+        assert!(node.engine().shutdown_error().is_some(), "a clean shutdown");
+    }
+
+    /// Remove every file under `dir` whose path names `hash`.
+    fn lose_object(dir: &std::path::Path, hash: &str) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                lose_object(&path, hash);
+            } else if path.to_string_lossy().replace('/', "").contains(hash) {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
     }
 
     /// A signal unmounts every view at once: a view still in use (a file

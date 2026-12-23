@@ -281,6 +281,7 @@ impl MountTable for MacMounts {
                 fstype: c_field(&s.f_fstypename),
                 source: c_field(&s.f_mntfromname),
                 device: None,
+                id: None,
             })
             .collect())
     }

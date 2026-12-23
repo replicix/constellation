@@ -85,14 +85,16 @@ impl ControlHost for FixtureHost {
             labels: hv.labels,
             qos: hv.qos,
             confine_links: hv.confine_links,
+            closing: false,
         })
     }
 
-    fn unmount(&self, mountpoint: &Path) -> Result<String, ControlError> {
+    fn unmount(&self, view: &api::ViewUnmountParams) -> Result<String, ControlError> {
+        let mountpoint = &view.mountpoint;
         let mut views = self.views.lock().unwrap();
         let at = views
             .iter()
-            .position(|v| v.mountpoint == mountpoint)
+            .position(|v| v.mountpoint == *mountpoint)
             .ok_or_else(|| {
                 ControlError::not_found(format!("no view mounted at {}", mountpoint.display()))
             })?;

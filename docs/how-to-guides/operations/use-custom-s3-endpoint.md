@@ -78,6 +78,9 @@ the same name. Mounting a name that was never registered fails with
 
 `doctor` must report working conditional puts; multi-node leases need
 them. Unmount with `constellation umount demo` (or `fusermount3 -u /mnt/constellation`).
+If the mountpoint answers `Transport endpoint is not connected` afterwards, its
+connection was aborted: clear it with `fusermount3 -uz /mnt/constellation`
+(as root: `umount -l`).
 
 ## Example: floci on another host
 

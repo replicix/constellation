@@ -63,7 +63,7 @@ mod parity_tests;
 #[cfg(test)]
 mod ping_tests;
 #[cfg(test)]
-mod snapsched_tests;
+pub(crate) mod snapsched_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
@@ -125,6 +125,12 @@ pub trait ControlHost: Send + Sync + 'static {
     /// The views the host serves.
     fn views(&self) -> Vec<HostView>;
 
+    /// Of the views, those unmounted that have not ended yet
+    /// ([`api::ViewInfo::closing`]).
+    fn closing(&self) -> std::collections::BTreeSet<u64> {
+        Default::default()
+    }
+
     /// `view.mount`: `fd` is the request's descriptor for
     /// `MountSource::PreopenedFd` (the router has checked it is there).
     fn mount(
@@ -134,7 +140,7 @@ pub trait ControlHost: Send + Sync + 'static {
     ) -> Result<ViewInfo, ControlError>;
 
     /// `view.unmount`: the summary line the CLI prints.
-    fn unmount(&self, mountpoint: &Path) -> Result<String, ControlError>;
+    fn unmount(&self, view: &api::ViewUnmountParams) -> Result<String, ControlError>;
 
     /// Whether the host shuts down once its last view is gone
     /// ([`api::ViewListing::exits_when_empty`]).
@@ -856,10 +862,9 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
 
     // ---- view ----
     unary::<ViewMount>(r, svc, |s, call, p| s.host.mount(&p, call.fd));
-    unary::<ViewUnmount>(r, svc, |s, _, p| {
-        s.host.unmount(&p.mountpoint).map(Ack::new)
-    });
+    unary::<ViewUnmount>(r, svc, |s, _, p| s.host.unmount(&p).map(Ack::new));
     unary::<ViewList>(r, svc, |s, _, p| {
+        let closing = s.host.closing();
         let mut views: Vec<ViewInfo> = s
             .host
             .views()
@@ -873,12 +878,18 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
                 labels: v.labels,
                 qos: v.qos,
                 confine_links: v.confine_links,
+                closing: closing.contains(&v.id),
             })
             .collect();
         views.sort_by_key(|v| v.id);
         Ok(ViewListing {
             views,
             exits_when_empty: s.host.exits_when_empty(),
+            // (After the views: one that is not listed has said what it lost.)
+            lost: s.engine.lost_with_views(),
+            incarnation: s.engine.incarnation(),
+            // (After the views, too: it is under way before it takes the first.)
+            upgrading: s.host.handover_status().upgrading,
         })
     });
     unary::<ViewStats>(r, svc, |s, c, p| {

@@ -1554,6 +1554,16 @@ impl EngineControl {
             }
             None => {
                 leave::refuse_open_epoch(&self.epochs).map_err(|e| e.to_string())?;
+                // The views close after the node has left, and can publish
+                // nothing then.
+                let left = tokio::task::block_in_place(|| self.engine.publish_left(None));
+                if !left.is_empty() && !force {
+                    return Err(format!(
+                        "the writes of {} could not be published and would be lost. Rewrite, \
+                         empty or delete the files, or leave with --force",
+                        crate::node::some_files(&left)
+                    ));
+                }
                 let (reply, receive) = tokio::sync::oneshot::channel();
                 self.sync_tx
                     .send(sync::SyncRequest::Leave { force, reply })

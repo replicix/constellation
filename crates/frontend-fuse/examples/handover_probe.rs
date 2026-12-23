@@ -61,7 +61,7 @@
 
 use constellation_frontend_fuse::{
     caps, mount_source, FuseHandoff, FuseSession, HandoverCapable, KernelTuning, MountOptions,
-    MountSource, SessionControl, SessionExit, TransportConfig,
+    MountOwner, MountSource, SessionControl, SessionExit, TransportConfig,
 };
 use constellation_types::Code;
 use constellation_vfs::{
@@ -800,8 +800,8 @@ fn serve_main(args: &Args) -> Result<(), Fail> {
                 let handoff = FuseHandoff {
                     fuse_fd: fd,
                     init: carried,
-                    mountpoint: msg["mountpoint"].as_str().map(PathBuf::from),
-                    foreign: false,
+                    // (The other process unmounts it.)
+                    owner: MountOwner::Other,
                     // The probe serves a mock with no backing files, and its
                     // detach hands no lookup counts on.
                     passthrough: Default::default(),
@@ -1491,7 +1491,6 @@ fn phase_chain(
             json!({
                 "cmd": "resume",
                 "init": detached["init"],
-                "mountpoint": mnt.to_string_lossy(),
             }),
             Some(fd.as_raw_fd()),
         )?;

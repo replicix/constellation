@@ -159,7 +159,8 @@ use std::time::Duration;
 ///
 /// Changes in place since the rule: plan 40 R2 (`MountHandoff::refs`, the
 /// kernel's lookup counts) and R3b (`HandleTableSnapshot::listing`, the
-/// open directory streams and the listing hints they pin). The first
+/// open directory streams and the listing hints they pin), and
+/// `MountHandoff::owner` (which mount is the view's own; it replaced `foreign`). The first
 /// `daemon --upgrade` across each is a remount.
 pub const HANDOVER_VERSION: u32 = 6;
 
@@ -398,10 +399,10 @@ pub struct MountHandoff {
     pub(crate) fuse_threads: usize,
     pub(crate) fuse_fd: RawFd,
     pub(crate) init: NegotiatedInit,
-    /// Somebody else made the mount (`view.mount{PreopenedFd}`): the next
-    /// image ends the session rather than unmounting `mountpoint`, which
-    /// is only its name (`FuseHandoff::foreign`).
-    pub(crate) foreign: bool,
+    /// Which mount it is (by now another one can be at `mountpoint`), or that
+    /// somebody else made it (`view.mount{PreopenedFd}`): the next image then
+    /// ends the session, and `mountpoint` is only its name.
+    pub(crate) owner: constellation_frontend_fuse::MountOwner,
     /// Plan 38 Z3b: the session's passthrough table, its backing ids
     /// still registered (`FuseHandoff::passthrough`).
     pub(crate) passthrough: constellation_frontend_fuse::PassthroughHandoff,
@@ -1401,7 +1402,7 @@ fn hand_over(node: Arc<NodeRuntime>, binary: PathBuf, detached: Vec<Detached>) {
             allow_other: t.info.allow_other,
             read_only: t.info.read_only,
             fuse_threads: t.info.fuse_threads,
-            foreign: handoff.fuse.foreign,
+            owner: handoff.fuse.owner,
             fuse_fd: handoff.fuse.fuse_fd.into_raw_fd(),
             init: handoff.fuse.init,
             passthrough: handoff.fuse.passthrough,
@@ -1634,8 +1635,7 @@ pub(crate) fn resume_mount(node: &Arc<NodeRuntime>, m: MountHandoff) -> Result<M
         FuseHandoff {
             fuse_fd,
             init: m.init,
-            mountpoint: Some(m.mountpoint.clone()),
-            foreign: m.foreign,
+            owner: m.owner,
             passthrough: m.passthrough.clone(),
             refs: m.refs,
         },
@@ -1869,7 +1869,7 @@ mod tests {
                 max_stack_depth: 0,
                 transport: constellation_frontend_fuse::Transport::DevFuse,
             },
-            foreign: false,
+            owner: constellation_frontend_fuse::MountOwner::Other,
             passthrough: Default::default(),
             refs,
             view: ViewHandoff {

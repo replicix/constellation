@@ -21,6 +21,7 @@ mod dentries;
 mod fault;
 pub mod kernel_fixes;
 mod notify;
+mod own_mount;
 pub mod pagecache;
 pub mod passthrough;
 pub mod plus_stats;
@@ -38,6 +39,7 @@ pub use constellation_vfs::FrontendCaps;
 pub use dentries::KernelEntries;
 pub use fuser::{NegotiatedInit, Transport};
 pub use notify::FuseNotifySink;
+pub use own_mount::{MountOwner, OwnMount};
 pub use pagecache::{KeepCache, PageCacheCounts, PageCacheTable};
 pub use passthrough::{
     has_cap_sys_admin, InodeHandoff, PassthroughHandoff, PassthroughPolicy, PassthroughState,
@@ -47,10 +49,10 @@ pub use plus_stats::{NameOnly, PlusCounters, PlusCounts};
 pub use refs::{KernelRefs, RefsHandoff};
 pub use reply::reply_code;
 pub use session::{
-    mount, mount_source, DetachError, FuseHandoff, FuseSession, FuseUnmounter, HandoverCapable,
-    MountOptions, MountSource, SessionControl, SessionExit, SessionHandoff, TransportConfig,
-    TransportPolicy, UringZeroCopy, CLUSTER_LOCKS_URING_QUEUE_DEPTH, DEFAULT_URING_QUEUE_DEPTH,
-    READDIRPLUS_ENV, TRANSPORT_ENV, URING_QUEUE_DEPTH_ENV, URING_ZERO_COPY_ENV,
+    mount, mount_source, DetachError, FuseHandoff, FuseSession, HandoverCapable, MountOptions,
+    MountSource, SessionControl, SessionExit, SessionHandoff, TransportConfig, TransportPolicy,
+    UringZeroCopy, CLUSTER_LOCKS_URING_QUEUE_DEPTH, DEFAULT_URING_QUEUE_DEPTH, READDIRPLUS_ENV,
+    TRANSPORT_ENV, URING_QUEUE_DEPTH_ENV, URING_ZERO_COPY_ENV,
 };
 pub use stats::{
     FallbackReason, LockWaitCounter, RingHealthStats, SessionStats, TransportFallback,

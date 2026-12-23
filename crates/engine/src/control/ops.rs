@@ -167,7 +167,10 @@ pub(super) mod tests {
         fn mount(&self, _: &ViewMountParams, _: Option<OwnedFd>) -> Result<ViewInfo, ControlError> {
             Err(ControlError::unsupported("the fixture mounts nothing"))
         }
-        fn unmount(&self, _: &Path) -> Result<String, ControlError> {
+        fn unmount(
+            &self,
+            _: &constellation_control::proto::types::ViewUnmountParams,
+        ) -> Result<String, ControlError> {
             Err(ControlError::unsupported("the fixture mounts nothing"))
         }
         fn detach_all(&self) {}

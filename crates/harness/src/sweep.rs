@@ -317,6 +317,7 @@ mod tests {
             fstype: ty.into(),
             source: "x".into(),
             device: None,
+            id: None,
         };
         let list = [
             m("/tmp/harness-a-1/c0/mnt", "fuse"),

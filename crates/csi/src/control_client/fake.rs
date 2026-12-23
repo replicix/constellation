@@ -1600,6 +1600,7 @@ impl ControlClient for InMemoryControl {
             labels: params.labels,
             qos: params.qos,
             confine_links: params.confine_links,
+            closing: false,
         })
     }
 
@@ -1643,7 +1644,7 @@ impl ControlClient for InMemoryControl {
             .collect();
         Ok(ViewListing {
             views,
-            exits_when_empty: false,
+            ..Default::default()
         })
     }
 
@@ -2468,6 +2469,7 @@ mod tests {
         let miss = c
             .view_unmount(ViewUnmountParams {
                 mountpoint: "/volumes/pv1".into(),
+                id: None,
             })
             .await
             .unwrap_err();
@@ -2475,6 +2477,7 @@ mod tests {
 
         c.view_unmount(ViewUnmountParams {
             mountpoint: view.mountpoint.clone().into(),
+            id: None,
         })
         .await
         .unwrap();

@@ -33,7 +33,10 @@ impl ControlHost for NoViews {
     fn mount(&self, _: &ViewMountParams, _: Option<OwnedFd>) -> Result<ViewInfo, ControlError> {
         Err(ControlError::unsupported("no views here"))
     }
-    fn unmount(&self, _: &Path) -> Result<String, ControlError> {
+    fn unmount(
+        &self,
+        _: &constellation_control::proto::types::ViewUnmountParams,
+    ) -> Result<String, ControlError> {
         Err(ControlError::unsupported("no views here"))
     }
     fn detach_all(&self) {}

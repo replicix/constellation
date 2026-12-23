@@ -449,6 +449,9 @@ pub struct Engine {
     drop_sessions_deferred: AtomicU64,
     /// Why the shutdown could not ship everything, when it could not.
     shutdown_error: Mutex<Option<String>>,
+    /// By view, the files whose writes it could not publish when it closed
+    /// ([`Self::close_view`]): lost, so the shutdown is not a clean one.
+    unpublished: Mutex<BTreeMap<u64, Vec<String>>>,
     /// Plan 31 C8: the host's lifecycle events, applied.
     lifecycle: Arc<crate::lifecycle::Lifecycle>,
 }
@@ -2086,6 +2089,7 @@ impl Engine {
             shutdown_started: AtomicBool::new(false),
             drop_sessions_deferred: AtomicU64::new(0),
             shutdown_error: Mutex::new(None),
+            unpublished: Mutex::default(),
         })
     }
 
@@ -2360,6 +2364,16 @@ impl Engine {
     /// closed. Returns whether it was the last open view. Idempotent.
     pub fn close_view(&self, view: &View) -> bool {
         let id = view.id();
+        // What a failed last close left goes with the view.
+        let lost = self.publish_left(Some(id));
+        if !lost.is_empty() {
+            tracing::error!(
+                view = id,
+                files = %lost.join(", "),
+                "the writes of these files could not be published and are lost with their view"
+            );
+            self.unpublished.lock().unwrap().insert(id, lost);
+        }
         // No `release` will arrive for whatever this frontend had open,
         // so the passthrough handles' pins go now rather than whenever
         // the last `Arc<View>` happens to die (plan 38 §3(c)).
@@ -2413,6 +2427,43 @@ impl Engine {
                 tracing::warn!(error = %e, path, "removing ephemeral clone failed");
             }
         }
+    }
+
+    /// Try once more to publish the writes that failed closes left in the open
+    /// view `view`, or in every open view (`None`): what a shutdown, a `leave`
+    /// and an unmount ask first. The files that still have unpublished writes,
+    /// each by its path and why. After `CONSTELLATION_SHUTDOWN_STALL_S` without a
+    /// file published, the rest is named untried ([`View::publish_left`]).
+    pub fn publish_left(&self, view: Option<u64>) -> Vec<String> {
+        let mut open = self.lifecycle.open_views();
+        {
+            // (An ephemeral clone goes with its view, files and all.)
+            let views = self.views.lock().unwrap();
+            open.retain(|v| {
+                views
+                    .get(&v.id())
+                    .is_none_or(|o| o.ephemeral_clone.is_none())
+            });
+        }
+        open.iter()
+            .filter(|v| view.is_none_or(|id| id == v.id()))
+            .flat_map(|v| v.publish_left(shutdown_stall_limit()))
+            .collect()
+    }
+
+    /// Another at each start of the engine ([`Self::views`]' ids are not).
+    pub fn incarnation(&self) -> u32 {
+        self.incarnation
+    }
+
+    /// What was lost with the closed views, by view.
+    pub fn lost_with_views(&self) -> BTreeMap<u64, String> {
+        let said = |files: &Vec<String>| {
+            let files = some_files(files);
+            format!("the writes of {files} could not be published and are lost")
+        };
+        let unpublished = self.unpublished.lock().unwrap();
+        unpublished.iter().map(|(v, f)| (*v, said(f))).collect()
     }
 
     /// The open views.
@@ -2698,6 +2749,10 @@ impl Engine {
         if self.shutdown_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        // Staged writes do not outlive the process: before the drain, which
+        // ships what this still publishes.
+        let mut lost = self.publish_left(None);
+        lost.extend(self.unpublished.lock().unwrap().values().flatten().cloned());
         // The store says what is left, whatever the drain answered.
         let drained = self.drain_for_shutdown(withdraw_holds);
         let result = match (drained, self.left_unshipped(withdraw_holds)) {
@@ -2724,10 +2779,26 @@ impl Engine {
                     self.state_dir.display()
                 );
                 tracing::error!("{message}");
-                *self.shutdown_error.lock().unwrap() = Some(message.clone());
                 Err(anyhow::anyhow!(message))
             }
         };
+        let result = if lost.is_empty() {
+            result
+        } else {
+            let files = lost.join(", ");
+            let lost = format!(
+                "the writes of {} could not be published and are lost with this process",
+                some_files(&lost)
+            );
+            tracing::error!(%files, "{lost}");
+            Err(match result {
+                Ok(()) => anyhow::anyhow!(lost),
+                Err(error) => anyhow::anyhow!("{lost}. Also, {error:#}"),
+            })
+        };
+        if let Err(error) = &result {
+            *self.shutdown_error.lock().unwrap() = Some(format!("{error:#}"));
+        }
         // The final exit (not a handover: its successor opens this very
         // state dir, and the handover's window is not the place for a
         // flush): flush the replica's memtables so the next mount replays
@@ -3187,8 +3258,9 @@ async fn wait_for_log<F: std::future::Future<Output = ()>>(
 
 /// How long an unmount's drain may go without shrinking the journal or
 /// the pending uploads before the process gives up and exits (non-zero,
-/// everything left on disk for the next mount).
-fn shutdown_stall_limit() -> Duration {
+/// everything left on disk for the next mount). `umount` gives up on a daemon
+/// that does not answer for as long.
+pub fn shutdown_stall_limit() -> Duration {
     Duration::from_secs(
         std::env::var("CONSTELLATION_SHUTDOWN_STALL_S")
             .ok()
@@ -3472,6 +3544,17 @@ async fn adopt_root_once(
     }
 }
 
+/// How many `files` there are, and the first ones (the log names all).
+pub(crate) fn some_files(files: &[String]) -> String {
+    const NAMED: usize = 5;
+    let mut said = format!("{} file(s): ", files.len());
+    said.push_str(&files[..files.len().min(NAMED)].join(", "));
+    if files.len() > NAMED {
+        said.push_str(", ...");
+    }
+    said
+}
+
 /// Remove the live subtree at `path` (an ephemeral clone).
 fn remove_live_subtree(meta: &Meta, path: &str) -> Result<()> {
     let ino = meta
@@ -3520,7 +3603,9 @@ mod tests {
     }
     use crate::{EngineHost, EngineProfile, FsId, P2pMode, ResourceBudget, ViewQos};
     use constellation_fs_core::types::ROOT_INO;
-    use constellation_vfs::{Blocking, Caller, Name, OpCtx, OpKind, OpenFlags, OpenOwner, Vfs};
+    use constellation_vfs::{
+        Blocking, Caller, LockOwner, Name, OpCtx, OpKind, OpenFlags, OpenOwner, Vfs, WriteData,
+    };
 
     fn create_fs(rt: &tokio::runtime::Runtime, backend: &str) {
         let store = ChunkStore::new(
@@ -4115,6 +4200,192 @@ mod tests {
                 && said.contains("Keep the state directory"),
             "{said}"
         );
+    }
+
+    /// An engine whose view `/` has a file `/f` that a failed last close left:
+    /// a chunk it needs is gone for good.
+    fn with_a_file_left(
+        root: &std::path::Path,
+    ) -> (tokio::runtime::Runtime, Arc<Engine>, Arc<View>) {
+        let backend = format!("file://{}/backend", root.display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let engine = Arc::new(
+            Engine::start(
+                config(&rt, &backend, root.join("state")),
+                HostServices::native(),
+                offline(),
+            )
+            .expect("Engine::start"),
+        );
+        let caps = FrontendCaps::linux_fuse(engine.locks_cluster());
+        let view = engine
+            .open_view(ViewSpec::new("/"), caps, DeferredEvents::new())
+            .unwrap();
+        let caller = Caller::root();
+        let cx = |kind| OpCtx::new(kind, &caller);
+        let flags = OpenFlags::WRITE;
+        let (file, opened) = Blocking::run(|r| {
+            let (cx, name) = (cx(OpKind::Create), Name::new("f"));
+            view.create(&cx, ROOT_INO, name, 0o644, flags, OpenOwner::NONE, r)
+        })
+        .unwrap();
+        let (ino, fh) = (file.attr.ino, opened.fh);
+        let write = |data: &[u8]| {
+            let (cx, data) = (cx(OpKind::Write), WriteData::Borrowed(data));
+            Blocking::run(|r| view.write(&cx, ino, fh, 0, data, flags, r)).unwrap();
+            Blocking::run(|r| view.flush(&cx, ino, fh, LockOwner(0), r))
+        };
+        write(&[1; 5000]).unwrap();
+        let manifest = constellation_meta::MetaStore::manifest(&*engine.meta, ino)
+            .unwrap()
+            .unwrap();
+        let manifest = constellation_fs_core::manifest::Manifest::decode(&manifest).unwrap();
+        let constellation_fs_core::manifest::ChunkInfo::Inline(chunks) = &manifest.chunks else {
+            panic!("a spilled manifest");
+        };
+        // Uploaded, then lost: from the cache and from the store.
+        rt.block_on(crate::upload::upload_dirty_chunks(
+            &engine.cache,
+            &engine.meta,
+            &engine.store,
+            engine.compression,
+            &engine.upload,
+            None,
+            None,
+        ))
+        .unwrap();
+        let hash = chunks[&0];
+        engine.cache.remove(&hash).unwrap();
+        lose_object(&root.join("backend"), &hash.to_hex().to_string());
+
+        write(b"new").expect_err("published without its base");
+        Blocking::run(|r| view.release(&cx(OpKind::Release), ino, fh, flags, None, r))
+            .expect_err("the last close");
+        (rt, engine, view)
+    }
+
+    fn control(engine: &Arc<Engine>, view: &View) -> Arc<crate::control::EngineControl> {
+        crate::control::EngineControl::new(
+            engine.clone(),
+            Arc::new(crate::control::snapsched_tests::NoViews),
+            crate::log_buffer::LogBuffer::default(),
+            view.prefetch_stats(),
+            "test",
+        )
+    }
+
+    /// The shutdown is no clean one, and says what is lost.
+    fn assert_the_shutdown_names_the_file(engine: &Engine) {
+        let failed = engine.shutdown().expect_err("a clean unmount");
+        let said = engine.shutdown_error().expect("no reason kept");
+        assert_eq!(said, format!("{failed:#}"));
+        assert!(said.contains("the writes of 1 file(s): /f ("), "{said}");
+        assert!(said.contains("are lost with this process"), "{said}");
+    }
+
+    /// A `leave` is refused with the file's name unless forced, and the shutdown
+    /// of the node that has left names it.
+    #[test]
+    fn a_leave_and_an_unmount_name_the_files_whose_writes_are_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let (_rt, engine, view) = with_a_file_left(root.path());
+        for which in [None, Some(view.id())] {
+            let left = engine.publish_left(which);
+            assert!(
+                matches!(&left[..], [f] if f.starts_with("/f (")),
+                "{left:?}"
+            );
+        }
+        let control = control(&engine, &view);
+        let refused = control.leave(None, false).unwrap_err();
+        assert!(refused.contains("1 file(s): /f ("), "{refused}");
+        assert_eq!(
+            engine.lost_with_views().get(&view.id()),
+            None,
+            "not lost yet"
+        );
+        control.leave(None, true).expect("a forced leave");
+        assert!(engine.close_view(&view));
+        let said = engine.lost_with_views().remove(&view.id());
+        let said = said.expect("lost in silence");
+        assert!(said.contains("1 file(s): /f ("), "{said}");
+        assert_the_shutdown_names_the_file(&engine);
+    }
+
+    /// What a closed view has lost is past: no `leave` is refused for it.
+    #[test]
+    fn a_loss_of_a_closed_view_does_not_refuse_a_leave() {
+        let root = tempfile::tempdir().unwrap();
+        let (_rt, engine, view) = with_a_file_left(root.path());
+        let caps = FrontendCaps::linux_fuse(false);
+        let other = engine
+            .open_view(ViewSpec::new("/"), caps, DeferredEvents::new())
+            .unwrap();
+        assert!(!engine.close_view(&view));
+        assert_eq!(engine.lost_with_views().get(&other.id()), None);
+        let control = control(&engine, &other);
+        control
+            .leave(None, false)
+            .expect("a leave with nothing left");
+        assert!(engine.close_view(&other));
+        assert_the_shutdown_names_the_file(&engine);
+    }
+
+    /// An ephemeral clone is removed with its view: nothing of it is lost.
+    #[test]
+    fn a_file_left_in_an_ephemeral_clone_refuses_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (_rt, engine, view) = with_a_file_left(root.path());
+        let clone = Some("/clone".to_string());
+        let id = view.id();
+        engine
+            .views
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .ephemeral_clone = clone;
+        assert_eq!(engine.publish_left(None), Vec::<String>::new());
+        let control = control(&engine, &view);
+        control
+            .leave(None, false)
+            .expect("a leave with nothing left");
+        assert!(engine.close_view(&view));
+        assert_eq!(engine.lost_with_views().get(&id), None);
+        engine.shutdown().expect("a clean shutdown");
+    }
+
+    #[test]
+    fn the_first_few_files_are_named_and_all_counted() {
+        let files: Vec<String> = (0..7).map(|n| format!("/f{n}")).collect();
+        assert_eq!(some_files(&files[..2]), "2 file(s): /f0, /f1");
+        assert_eq!(
+            some_files(&files),
+            "7 file(s): /f0, /f1, /f2, /f3, /f4, ..."
+        );
+    }
+
+    /// Remove every file under `dir` whose path names `hash`.
+    fn lose_object(dir: &std::path::Path, hash: &str) {
+        fn walk(dir: &std::path::Path, hash: &str, lost: &mut u32) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, hash, lost);
+                } else if path.to_string_lossy().replace('/', "").contains(hash) {
+                    std::fs::remove_file(&path).unwrap();
+                    *lost += 1;
+                }
+            }
+        }
+        let mut lost = 0;
+        walk(dir, hash, &mut lost);
+        assert!(lost > 0, "setup: the chunk is not in the store");
     }
 
     /// Plan 40 §4.9: a view whose frontend is gone (the kernel aborted the

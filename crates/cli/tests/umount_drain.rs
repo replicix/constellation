@@ -478,6 +478,186 @@ fn umount_waits_for_a_view_still_in_use() {
     assert!(!mounted(&mnt));
 }
 
+/// A program goes on writing to its file after `umount`, or after the daemon's
+/// SIGTERM, as root too: neither ends before the program has closed the file, and
+/// all that it wrote is in the backend then.
+#[test]
+fn what_is_written_after_the_unmount_is_in_the_backend() {
+    use std::io::Write;
+    if !fuse_available() {
+        eprintln!("skipping: needs /dev/fuse and fusermount3");
+        return;
+    }
+    for by_signal in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (s3, state, mnt) = (dir.join("s3"), dir.join("state"), dir.join("mnt"));
+        let (fresh_mnt, hold) = (dir.join("fresh-mnt"), dir.join("hold-drain"));
+        for dir in [&s3, &mnt, &fresh_mnt] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _cleanup = Cleanup {
+            hold: hold.clone(),
+            mounts: vec![mnt.clone(), fresh_mnt.clone()],
+        };
+        let create = ["fs", "create", "myfs", "--s3", p(&s3)];
+        ok(&run(dir, &hold, &create), "fs create");
+        let mount = ["mount", "myfs", p(&mnt), "--state-dir", p(&state)];
+        ok(&run(dir, &hold, &mount), "mount");
+        let pid = std::fs::read_to_string(state.join("daemon.pid")).unwrap();
+        let daemon: u32 = pid.trim().parse().unwrap();
+
+        let mut file = std::fs::File::create(mnt.join("f")).unwrap();
+        file.write_all(&content(0)).unwrap();
+        let mut umount = (!by_signal).then(|| command(dir, &hold, &["umount", "myfs"]));
+        if by_signal {
+            // SAFETY: signals the daemon this test started.
+            assert_eq!(0, unsafe { libc::kill(daemon as i32, libc::SIGTERM) });
+        }
+        wait_until("the unmount", Duration::from_secs(60), || !mounted(&mnt));
+        file.write_all(&content(1)).unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        if let Some(umount) = &mut umount {
+            let ended = umount.try_wait().unwrap();
+            assert!(ended.is_none(), "umount returned: {ended:?}");
+        }
+        assert!(alive(daemon), "by signal: {by_signal}: the daemon has gone");
+        file.write_all(&content(2)).unwrap();
+        drop(file);
+        if let Some(umount) = umount {
+            let out = finish(umount, "umount", Duration::from_secs(120));
+            ok(&out, "umount");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("still in use"), "{said}");
+            assert!(!alive(daemon), "umount returned before the drain ended");
+        }
+        let exits = Duration::from_secs(120);
+        wait_until("the daemon's exit", exits, || !alive(daemon));
+
+        // A node with nothing but the backend reads it all.
+        let fresh = dir.join("fresh-state");
+        let (fresh_mnt_arg, fresh) = (p(&fresh_mnt), p(&fresh));
+        let mount = ["mount", "/", fresh_mnt_arg, "--s3", p(&s3)];
+        let mount = [&mount[..], &["--state-dir", fresh]].concat();
+        ok(&run(dir, &hold, &mount), "fresh mount");
+        let got = std::fs::read(fresh_mnt.join("f")).unwrap();
+        let wrote = [content(0), content(1), content(2)].concat();
+        assert!(got == wrote, "by signal: {by_signal}: {} bytes", got.len());
+        let umount = ["umount", "/", "--state-dir", fresh];
+        ok(&run(dir, &hold, &umount), "umount of the fresh mount");
+    }
+}
+
+/// A view that is still in use after `umount --no-wait`, and the next one at the
+/// same place, a symbolic link: the next `umount --no-wait` unmounts that one.
+#[test]
+fn umount_unmounts_the_view_mounted_after_one_still_in_use() {
+    if !fuse_available() {
+        eprintln!("skipping: needs /dev/fuse and fusermount3");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().canonicalize().unwrap();
+    let (s3, state, mnt) = (dir.join("s3"), dir.join("state"), dir.join("mnt"));
+    let (link, hold) = (dir.join("link"), dir.join("hold-drain"));
+    for dir in [&s3, &mnt] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&mnt, &link).unwrap();
+    let _cleanup = Cleanup {
+        hold: hold.clone(),
+        mounts: vec![mnt.clone(), mnt.clone()],
+    };
+    let create: &[&str] = &["fs", "create", "myfs", "--s3", p(&s3)];
+    let mount: &[&str] = &["mount", "myfs", p(&link), "--state-dir", p(&state)];
+    let no_wait: &[&str] = &["umount", "myfs", "--no-wait"];
+    ok(&run(dir, &hold, create), "fs create");
+    ok(&run(dir, &hold, mount), "mount");
+    write_files(&mnt);
+    let open = std::fs::File::open(mnt.join("d/f0")).unwrap();
+    ok(&run(dir, &hold, no_wait), "umount --no-wait");
+    assert!(!mounted(&mnt), "the first view stays mounted");
+    ok(&run(dir, &hold, mount), "mount after umount --no-wait");
+    assert!(mounted(&mnt));
+    ok(&run(dir, &hold, no_wait), "the second umount --no-wait");
+    assert!(!mounted(&mnt), "the second view stays mounted");
+    let umount = command(dir, &hold, &["umount", "myfs"]);
+    std::thread::sleep(Duration::from_secs(2));
+    drop(open);
+    ok(
+        &finish(umount, "umount", Duration::from_secs(120)),
+        "umount",
+    );
+}
+
+/// `fusermount` refuses the unmount: `umount` says why and fails, `--no-wait` or
+/// not and however often it is asked, and the view is served as before; once
+/// `fusermount` works again, the next `umount` does it.
+#[test]
+fn umount_says_why_a_view_stays_mounted() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: `geteuid` only reads this process's effective uid.
+    if !fuse_available() || unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: needs /dev/fuse and fusermount3, and not to be root");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (s3, state, mnt) = (dir.join("s3"), dir.join("state"), dir.join("mnt"));
+    let (tools, refuse) = (dir.join("tools"), dir.join("refuse"));
+    let hold = dir.join("hold-drain");
+    for dir in [&s3, &mnt, &tools] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let _cleanup = Cleanup {
+        hold: hold.clone(),
+        mounts: vec![mnt.clone()],
+    };
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in -u*) if [ -e '{}' ]; then echo 'not today' >&2; exit 1; fi;; \
+         esac\nPATH=/usr/bin:/bin exec fusermount3 \"$@\"\n",
+        refuse.display()
+    );
+    for tool in ["fusermount3", "fusermount"] {
+        std::fs::write(tools.join(tool), &script).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(tools.join(tool), mode).unwrap();
+    }
+    let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+    let fusermount = tools.join("fusermount3");
+    let env = [("PATH", path.as_str()), ("FUSERMOUNT_PATH", p(&fusermount))];
+    let run_env = |args: &[&str]| {
+        let child = command_env(dir, &hold, args, &env);
+        finish(child, &format!("{args:?}"), Duration::from_secs(180))
+    };
+    ok(
+        &run_env(&["fs", "create", "myfs", "--s3", p(&s3)]),
+        "fs create",
+    );
+    ok(
+        &run_env(&["mount", "myfs", p(&mnt), "--state-dir", p(&state)]),
+        "mount",
+    );
+    write_files(&mnt);
+
+    std::fs::write(&refuse, "").unwrap();
+    let no_wait: &[&str] = &["umount", "myfs", "--no-wait"];
+    for args in [no_wait, &["umount", "myfs"], no_wait] {
+        let out = run_env(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} succeeded: {stderr}");
+        assert!(
+            stderr.contains("not today") && stderr.contains("stays mounted"),
+            "{args:?}: {stderr}"
+        );
+        assert!(mounted(&mnt), "{args:?}");
+        check_files(&mnt, "after a refused unmount");
+    }
+    std::fs::remove_file(&refuse).unwrap();
+    ok(&run_env(&["umount", "myfs"]), "umount");
+    assert!(!mounted(&mnt));
+}
+
 /// `umount --no-wait` leaves the drain to the daemon; a second `umount`
 /// meanwhile waits for it (and reports its outcome) rather than saying
 /// nothing is mounted.

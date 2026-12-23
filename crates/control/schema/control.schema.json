@@ -11634,6 +11634,11 @@
     "ViewInfo": {
       "description": "One mounted view with its labels (`view.list` rows). The old\n`MountInfo` plus the §9.10 additions.",
       "properties": {
+        "closing": {
+          "default": false,
+          "description": "Unmounted, but not ended yet: in use, or publishing its last writes.",
+          "type": "boolean"
+        },
         "confine_links": {
           "type": "boolean"
         },
@@ -11693,6 +11698,29 @@
         "exits_when_empty": {
           "default": false,
           "description": "The daemon shuts down (drains and exits) once its last view is\ngone; `false` for one that keeps serving with none (`constellation\nserve`). A `umount` waits for the exit only when this is set.",
+          "type": "boolean"
+        },
+        "incarnation": {
+          "default": 0,
+          "description": "Another at each start of the daemon, an in-place upgrade included: a\nview id of one start says nothing about the views of the next.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lost": {
+          "additionalProperties": false,
+          "default": {},
+          "description": "By view id, what views that have ended lost as they closed: writes that\ncould not be published. A `umount` that waited for its view's end learns\nit here.",
+          "patternProperties": {
+            "^\\d+$": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "upgrading": {
+          "default": false,
+          "description": "A handover is under way: it takes views out of the listing that have not\nended and go on in the next daemon.",
           "type": "boolean"
         },
         "views": {
@@ -11897,8 +11925,18 @@
       "type": "object"
     },
     "ViewUnmountParams": {
-      "description": "`view.unmount`: identified by where it is mounted, not by subtree (the\nsame subtree may be mounted at two places).",
+      "description": "`view.unmount`: identified by where it was mounted, not by subtree (the\nsame subtree may be mounted at two places).",
       "properties": {
+        "id": {
+          "default": null,
+          "description": "Which of the views there: one that is still in use after its unmount\n([`ViewInfo::closing`]) can have been followed by another. Without it,\nthe last one mounted that is not closing, else the last one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "mountpoint": {
           "type": "string"
         }

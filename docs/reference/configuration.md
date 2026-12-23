@@ -400,6 +400,9 @@ What changes for applications:
   changed with it (version 3), so an upgrade from or to a binary without
   passthrough is refused by `daemon --upgrade`'s ABI check; unmount and
   remount instead.
+- The first `daemon --upgrade` to a binary that identifies a view's own
+  mount (it unmounts nothing else) doesn't happen: the old binary goes on
+  serving the views. Unmount and remount instead.
 
 ### Per-filesystem settings
 
@@ -1221,7 +1224,7 @@ operator has cleared.
 |---|---:|---|---|
 | `CONSTELLATION_REGISTRY` | `$XDG_CONFIG_HOME/constellation/registry.toml` | path | local named-filesystem registry file (see [named filesystems](features/named-filesystems.md)) |
 | `CONSTELLATION_NO_DAEMONIZE` | unset | presence (any value, even empty) | force `--foreground` behavior for every `mount` (CI/harness convenience) |
-| `CONSTELLATION_SHUTDOWN_STALL_S` | `120` | seconds, positive | an unmount's drain that makes no progress (the journal and pending uploads stop shrinking, and the final metadata publish reads, writes and locates no tree nodes) for this long gives up and exits non-zero, leaving everything on disk for the next mount; a waiting `umount` then fails with what was left |
+| `CONSTELLATION_SHUTDOWN_STALL_S` | `120` | seconds, positive | an unmount's drain that makes no progress (the journal and pending uploads stop shrinking, and the final metadata publish reads, writes and locates no tree nodes) for this long gives up and exits non-zero, leaving everything on disk for the next mount; a waiting `umount` then fails with what was left; `umount` also fails when the daemon does not answer for this long before the views have ended |
 | `CONSTELLATION_ATTACH_TIMEOUT_MS` | `120000` | milliseconds, positive | how long a `mount` that found `daemon.lock` held keeps trying to attach to a daemon that does not answer; also how long a `mount` waiting for a draining daemon's exit tolerates that daemon not answering (the wait itself has no wall-clock bound: it lasts as long as the drain makes progress) |
 
 ### Logging

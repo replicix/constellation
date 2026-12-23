@@ -94,8 +94,8 @@ pub mod writeback;
 
 pub use host::{EngineHost, FsId, ResourceBudget};
 pub use node::{
-    default_state_dir, DeferredEvents, Engine, EngineConfig, PassphraseSource, PhaseHook,
-    Preopened, ViewInfo, LOCAL_HANDOFF_BACKUP_HOLD,
+    default_state_dir, shutdown_stall_limit, DeferredEvents, Engine, EngineConfig,
+    PassphraseSource, PhaseHook, Preopened, ViewInfo, LOCAL_HANDOFF_BACKUP_HOLD,
 };
 pub use profile::{
     BackgroundMode, EngineProfile, FuseTransportMode, LeaseMode, P2pMode, UploadMode,
