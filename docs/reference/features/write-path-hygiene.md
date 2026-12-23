@@ -201,8 +201,9 @@ gone. So stop the programs that work with the file, run the command, and start
 them again. An operation that had reached the node's core before the drop, and
 waited there, is refused with `EIO` if it may rest on the dropped change.
 
-On a node that works alone, changes made after the dropped one can end up in the
-wrong order. Check the files that were changed after it.
+Known defect: a write to one of these files while the command is at work can be
+lost without an error. An older change of that file, which the drop runs again, then
+lands on top of it.
 
 The dropped op's outcome is journaled as a refusal (`Refused`, `EIO`)
 and ships with the log: a node that still holds the write as

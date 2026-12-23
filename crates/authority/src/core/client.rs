@@ -1612,7 +1612,7 @@ impl Core {
             self.client_deadline(now, rid, false, replica, out);
             return;
         }
-        if self.gated(rid) {
+        if self.gated(rid, replica) {
             self.clients.get_mut(&rid).expect("present").phase = Phase::Gated;
             return;
         }
@@ -1662,24 +1662,38 @@ impl Core {
     /// a replay waited behind an op that waited for the log to carry its
     /// acceptance by the dead holder — which never came: both waited for
     /// the client deadline (40 s), and the op was answered in doubt
-    /// (`fuse-inval-storm` on uring: an unlink behind its own rename).
-    fn gated(&self, rid: Rid) -> bool {
+    /// (`fuse-inval-storm` on uring: an unlink behind its own rename). Two
+    /// replays go in the order of the queue: the later one may have been
+    /// submitted first, and waits for the other (`replay_waits_its_turn`).
+    fn gated(&self, rid: Rid, replica: &dyn Replica) -> bool {
         let Some(me) = self.clients.get(&rid) else {
             return false;
         };
         let replay = |c: &ClientOp| matches!(c.origin, Origin::Replay { .. });
+        // (The queue's order is that of the list. Unreadable: not gated here; such a
+        // replay does not run, `replay_waits_its_turn`.)
+        let ahead_in_queue = |other: Rid| {
+            replica.queue_snapshot().is_ok_and(|queue| {
+                let first = queue
+                    .entries
+                    .iter()
+                    .find(|q| q.rid == other || q.rid == rid);
+                first.is_some_and(|q| q.rid == other)
+            })
+        };
         self.clients.iter().any(|(other, c)| {
             *other != rid
-                && match (replay(c), replay(me)) {
-                    (true, false) => true,
-                    (false, true) => false,
-                    _ => c.order < me.order,
-                }
                 && !matches!(
                     c.phase,
                     Phase::InboxQueued { .. } | Phase::InboxWaiting { .. }
                 )
                 && c.keys.overlaps(&me.keys)
+                && match (replay(c), replay(me)) {
+                    (true, true) => ahead_in_queue(*other),
+                    (true, false) => true,
+                    (false, true) => false,
+                    (false, false) => c.order < me.order,
+                }
         })
     }
 
@@ -1704,7 +1718,7 @@ impl Core {
             let Some(c) = self.clients.get_mut(&rid) else {
                 continue;
             };
-            if c.phase != Phase::Gated || self.gated(rid) {
+            if c.phase != Phase::Gated || self.gated(rid, replica) {
                 continue;
             }
             // ADR-86 (model test): an own tagged op held at the gate behind
@@ -1940,17 +1954,25 @@ impl Core {
         c.timer = Some(timer);
     }
 
-    /// ADR-69: whether this op of this node is held for its `deps`
-    /// overflow (and so must not leave it): the guard of every path that
-    /// sends, routes or runs a client op, in case it was not through
-    /// `hold_for_lost_deps` first. Not a replay or a settle.
-    pub(super) fn held_for_overflow(
+    /// Whether this op of this node must not leave it now: the guard of every
+    /// path that sends, routes or runs one, in case it was not through
+    /// `hold_for_lost_deps` first. A client op is held for its `deps`
+    /// overflow (ADR-69), a replay for the ones ahead of it. Not a settle.
+    pub(super) fn held_back(
         &mut self,
         now: Now,
         rid: Rid,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> bool {
+        let replay = (self.clients.get(&rid))
+            .is_some_and(|c| matches!(c.origin, Origin::Replay { .. }) && !c.settle);
+        if replay && self.replay_waits_its_turn(now, rid, replica) {
+            self.arm_hold_tick(now, rid, out);
+            // (Its `deps` are taken afresh each time it is looked at again.)
+            self.clients.get_mut(&rid).expect("present").deps_held = true;
+            return true;
+        }
         let overflowing = self.clients.get(&rid).is_some_and(|c| {
             c.wide.is_some() && !c.settle && !matches!(c.origin, Origin::Replay { .. })
         });
@@ -1983,8 +2005,8 @@ impl Core {
     /// the client deadline: `load-probe-takeover` under
     /// `pause:lock-lapse+500:10000@b`, 32 of 40 cells); then, if its
     /// `deps` were lost, they are taken afresh — ordering after wherever the replays
-    /// landed — and it proceeds. `true`: held. A replay itself is never
-    /// held (the queue is what the others wait for); its own lost `deps`
+    /// landed — and it proceeds. `true`: held. A replay itself is never held
+    /// here (for those ahead of it: `held_back`); its own lost `deps`
     /// are refreshed, and so are the recorded rows (`StrandedOp::deps`) of
     /// a generation the log has ended (see `live_rows`).
     ///
@@ -2293,7 +2315,7 @@ impl Core {
     /// `queue_seq` `own` (none: it has none) waits for `entry` when the
     /// drain replays it first and it is this node's own, not refused, not
     /// held while its generation lives, and not a live client op itself.
-    fn is_unsettled_replay_ahead(
+    pub(super) fn is_unsettled_replay_ahead(
         &self,
         entry: &constellation_meta::StrandedOp,
         own: Option<u64>,
@@ -2305,7 +2327,8 @@ impl Core {
             // retry, not a replay of this node's.)
             && !entry.is_await_retry()
             && !entry.foreign
-            && !self.clients.contains_key(&entry.rid)
+            && !(self.clients.get(&entry.rid))
+                .is_some_and(|c| !matches!(c.origin, Origin::Replay { .. }))
             && (entry.gen == 0 || !table.has_gen(entry.gen))
     }
 
@@ -2395,7 +2418,7 @@ impl Core {
         // went to a conflict copy, a replay was dropped). An id with no known
         // lineage here stays as it is.
         self.map_tag_ids(rid, replica);
-        if self.held_for_overflow(now, rid, replica, out) {
+        if self.held_back(now, rid, replica, out) {
             return;
         }
         // ADR-44: this node is the root in a shippable takeover gate; the
@@ -2854,7 +2877,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         // (Withdrawing from the inbox, `holder == 0`, sends nothing.)
-        if holder != 0 && self.held_for_overflow(now, rid, replica, out) {
+        if holder != 0 && self.held_back(now, rid, replica, out) {
             return;
         }
         self.map_tag_ids(rid, replica);
@@ -5128,7 +5151,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        if self.held_for_overflow(now, rid, replica, out) {
+        if self.held_back(now, rid, replica, out) {
             return;
         }
         let Some(c) = self.clients.get_mut(&rid) else {
@@ -5956,7 +5979,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> MutateOutcome {
-        if self.held_for_overflow(now, rid, replica, out) {
+        if self.held_back(now, rid, replica, out) {
             return MutateOutcome::held(0);
         }
         let Some((op, policy, deps, tag, settle, fence)) = self.clients.get(&rid).map(|c| {
@@ -7063,7 +7086,7 @@ impl Core {
             if let Some(t) = c.timer.take() {
                 self.cancel_timer(t, out);
             }
-            if self.gated(rid) {
+            if self.gated(rid, replica) {
                 self.clients.get_mut(&rid).expect("present").phase = Phase::Gated;
                 continue;
             }

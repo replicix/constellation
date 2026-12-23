@@ -117112,11 +117112,41 @@ mod root_own_sticky {
         }
     }
 
+    /// The peer is gone, and the bump that records it landed: the root answers on
+    /// its own disk alone.
+    fn now_lone(h: &mut Harness) {
+        h.step(Event::Peers {
+            registry_complete: true,
+            links: Vec::new(),
+            lapses: 0,
+        });
+        h.core.roster.make_singleton_for_test(1);
+        let lease = &mut h.core.lease.held.as_mut().unwrap().0;
+        lease.singleton = true;
+        lease.ack_policy = replicix_objcas::AckPolicy::Local;
+        lease.backups.clear();
+        // (Nobody renews it here.)
+        for until in [
+            &mut lease.expires_unix_ms,
+            &mut lease.holder_expires_ms,
+            &mut lease.holder_wait_ms,
+        ] {
+            *until += 1_000_000;
+        }
+        h.core.ack.peers.clear();
+        h.core.ack.candidate = None;
+        // (The bump that records it landed.)
+        h.core.ack.reconfig = None;
+        h.core.ack.reconfig_wanted = None;
+        h.core.ack.cfg_seen = None;
+        h.core.ack.spans.clear();
+        h.core.sync_cfg_spans(&h.meta);
+    }
+
     /// A replay ran as a root row, the next one waits in the own stream for that
     /// row, and `drop-held` takes the row back. Until the row is committed its entry
-    /// keeps its place, and the replays run in their old order. A lone node answers
-    /// at once and forgets the entry: the op is queued again behind the later one.
-    /// That one then does not wait for it, or neither would run.
+    /// keeps its place. A lone node answers at once and forgets the entry; the op is
+    /// queued again where it was. The replays run in their old order either way.
     #[test]
     fn a_replay_taken_back_after_it_ran_does_not_stop_the_one_behind_it() {
         for lone in [false, true] {
@@ -117125,24 +117155,7 @@ mod root_own_sticky {
             archive_and_step(&mut h);
             ship_all(&mut h);
             if lone {
-                h.step(Event::Peers {
-                    registry_complete: true,
-                    links: Vec::new(),
-                    lapses: 0,
-                });
-                h.core.roster.make_singleton_for_test(1);
-                let lease = &mut h.core.lease.held.as_mut().unwrap().0;
-                lease.singleton = true;
-                lease.ack_policy = replicix_objcas::AckPolicy::Local;
-                lease.backups.clear();
-                h.core.ack.peers.clear();
-                h.core.ack.candidate = None;
-                // (The bump that records it landed.)
-                h.core.ack.reconfig = None;
-                h.core.ack.reconfig_wanted = None;
-                h.core.ack.cfg_seen = None;
-                h.core.ack.spans.clear();
-                h.core.sync_cfg_spans(&h.meta);
+                now_lone(&mut h);
             }
             assert_eq!(h.core.root_lone(), lone, "premise");
             let file = a_write_to_drop(&mut h);
@@ -117167,12 +117180,7 @@ mod root_own_sticky {
             assert!(own_grant_of(&h, dirs[0]).is_some(), "{lone}: premise");
             assert_eq!(runs(&h), (1, 0), "{lone}: premise");
             h.meta.drop_held(file, 1234).unwrap();
-            let expected: &[Rid] = if lone {
-                &[later, first]
-            } else {
-                &[first, later]
-            };
-            assert_eq!(queued(&h), expected, "{lone}: premise");
+            assert_eq!(queued(&h), [first, later], "{lone}: premise");
             if !lone {
                 ship_all(&mut h);
                 let at = Some(constellation_meta::JournalPos {
@@ -117200,9 +117208,491 @@ mod root_own_sticky {
                         }),
                 );
             }
-            assert_eq!(order, expected[..2], "{lone}: not once each");
+            assert_eq!(order, [first, later], "{lone}: not once each");
             assert!(queued(&h).is_empty(), "{lone}");
         }
+    }
+
+    /// The size of a file, or the value of a directory: what the last op on it set.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Target {
+        File(Ino),
+        /// Under the root's own stream.
+        Dir(Ino),
+    }
+
+    /// `take_back` on a lone root: a drop of the damaged files, or the lease goes to
+    /// another node and comes back, at once or after a tick of the drain (`ticks`).
+    fn take_back(h: &mut Harness, files: &[Ino], drop: bool, ticks: bool) {
+        if drop {
+            let missing = |file: &&Ino| h.meta.held_summary().inodes.contains_key(*file);
+            for file in files.iter().filter(missing) {
+                h.meta.drop_held(*file, 1234).unwrap();
+            }
+        } else {
+            let mut out = Vec::new();
+            lose_the_lease(h, &[], &mut out);
+            if ticks {
+                tick_without_a_holder(h, &mut out);
+            }
+            regain_the_lease(h, &mut out);
+        }
+    }
+
+    /// The drain ticks. Who asks for the holder waits for the lease: there is none.
+    fn tick_without_a_holder(h: &mut Harness, out: &mut Vec<Action>) {
+        h.core.on_drain_tick(h.clk(), &h.meta, out);
+        let asks: Vec<Rid> = (h.core.clients.iter())
+            .filter(|(_, c)| c.phase == client::Phase::LearnHolder)
+            .map(|(rid, _)| *rid)
+            .collect();
+        for rid in asks {
+            h.core.lease_path(h.clk(), rid, &h.meta, out);
+        }
+    }
+
+    /// The lone root is deposed: every row that has not shipped is taken back. The
+    /// clients of `unanswered` heard nothing of their ops.
+    fn lose_the_lease(h: &mut Harness, unanswered: &[Rid], out: &mut Vec<Action>) {
+        let epoch = h.meta.holder_epoch();
+        h.core.deposed(h.clk(), epoch + 1, 2, epoch, &h.meta, out);
+        tick_without_a_holder(h, out);
+        h.core.replay.unacked.extend(unanswered);
+        h.meta.strand_below_epoch(epoch + 1).unwrap();
+        h.core.lease.clear_lost();
+        h.meta.persist_lost(false).unwrap();
+        h.core.mark_unacked_replays(&h.meta);
+        h.core.lease.held = None;
+    }
+
+    fn regain_the_lease(h: &mut Harness, out: &mut Vec<Action>) {
+        h.hold(h.meta.holder_epoch() + 2, None);
+        h.core.delegation_sync(h.clk(), &h.meta, out);
+        now_lone(h);
+        // (The acquisition's end wakes the ops that waited for it at once.)
+        h.core.on_acquire_finished(h.clk(), true, &h.meta, out);
+    }
+
+    /// A replay waits for the lease that this node has just lost. The loss takes
+    /// back an acknowledged write, of the same file or not, that stands ahead: that one
+    /// was never a replay, or it was one and ran. The lease comes back, and wakes the
+    /// waiting one first. It runs second.
+    #[test]
+    fn a_replay_that_waits_for_the_lease_does_not_run_ahead_of_one_taken_back() {
+        for case in 0..8 {
+            let [replayed, ticks, same_file] = [1, 2, 4].map(|bit| case & bit != 0);
+            let (mut h, _dirs) = root_with_peer(Some(500));
+            ship_all(&mut h);
+            now_lone(&mut h);
+            let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+            let other = h.meta.create(ROOT_INO, "g", 0o644, 0, 0).unwrap().ino;
+            let last_file = if same_file { file } else { other };
+            ship_all(&mut h);
+            let (first, later) = (h.rid(9), h.rid(8));
+            let write = truncate_to(file, 3);
+            if replayed {
+                h.meta
+                    .queue_replay(first, &write, &Default::default())
+                    .unwrap();
+                drain_for(&mut h, 1);
+            } else {
+                let _class =
+                    constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+                constellation_meta::execute_mutate(&h.meta, &write, Some(first)).unwrap();
+            }
+            assert_eq!(size_of(&h, file), 3, "premise: ran");
+            assert_eq!(h.meta.pending_replays().unwrap(), [], "premise");
+            h.meta
+                .queue_replay(later, &truncate_to(last_file, 5), &Default::default())
+                .unwrap();
+            take_back(&mut h, &[], false, ticks);
+            for _ in 0..4 {
+                drain_for(&mut h, 1);
+                some_ticks(&mut h);
+            }
+            assert_eq!(
+                h.meta.pending_replays().unwrap(),
+                [],
+                "{replayed} {ticks} {same_file}"
+            );
+            let ran: Vec<Rid> = (Replica::journal_txs_from(&h.meta, 0, usize::MAX).iter())
+                .flat_map(|tx| &tx.records)
+                .filter_map(|r| match r {
+                    LogRecord::Completed { rid } => Some(*rid),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ran, [first, later], "{replayed} {ticks} {same_file}");
+            assert_eq!(
+                size_of(&h, last_file),
+                5,
+                "{replayed} {ticks} {same_file}: the newer write is lost"
+            );
+        }
+    }
+
+    /// Two replays of the same value, of which the first went to node 2, the delegate
+    /// that owns it or the root. Node 2 answered it, and it left the queue.
+    fn a_replay_answered_by_node_2(delegate: bool) -> (Harness, Ino, [Rid; 2]) {
+        let mut h = Harness::new(1);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.cfg.forwarding = true;
+        let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+        let made = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "w1".into(),
+            ino: dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let grant = LogRecord::delegate_one(2, 7, dir, constellation_meta::SubtreeKind::Placed);
+        Replica::apply_segment(&h.meta, 1, 1, 0, &[], &[], &[made, grant]).unwrap();
+        h.step(roster_ev(vec![1, 2], WaitMs(i64::MAX)));
+        link_to_2(&mut h, Some(1));
+        h.core.lease.cached_holder = Some(2);
+        let (first, later) = (h.rid(9), h.rid(8));
+        for (rid, value) in [(first, "one"), (later, "two")] {
+            let op = value_of(dir, value);
+            h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        }
+        let out = drain_for(&mut h, 1);
+        let (to, req) = asked(&out, first).expect("premise: a node is asked");
+        assert_eq!(to, 2, "premise");
+        let set = LogRecord::SetXattr {
+            ino: dir,
+            name: "user.v".into(),
+            value: b"one".to_vec(),
+            time_ns: 5,
+        };
+        let mut position = constellation_meta::Position::ZERO;
+        position.seq = 1;
+        h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateReply {
+                req,
+                outcome: MutateOutcome::Accepted {
+                    epoch: 1,
+                    records: vec![set, LogRecord::Completed { rid: first }],
+                },
+                base: Some(1),
+                position,
+                gen: if delegate { 7 } else { 0 },
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed: false,
+                non_stealable: false,
+                stamp: None,
+            },
+        });
+        assert_eq!(value_at(&h, dir).as_deref(), Some(&b"one"[..]), "premise");
+        (h, dir, [first, later])
+    }
+
+    fn asked(out: &[Action], of: Rid) -> Option<(NodeId, OpId)> {
+        sends(out).into_iter().find_map(|(to, m)| match m {
+            PeerMsg::MutateRequest { req, rid, .. } if *rid == of => Some((to, *req)),
+            _ => None,
+        })
+    }
+
+    /// Two replays of the same value go to another node, the delegate that owns it or
+    /// the root. It answers the first, which leaves the queue, and dies before the log
+    /// has the row. Its end takes that change back, while the second waits in the
+    /// queue, or is with the dead node. The first runs again, then the second.
+    fn runs_again_in_its_old_place(second_is_sent: bool, delegate: bool) {
+        let (mut h, dir, [first, later]) = a_replay_answered_by_node_2(delegate);
+        let mut out = Vec::new();
+        if second_is_sent {
+            out.extend(drain_for(&mut h, 1));
+        }
+        assert_eq!(asked(&out, later).is_some(), second_is_sent, "premise");
+        let queued = |h: &Harness| -> Vec<Rid> {
+            (h.meta.pending_replays().unwrap().iter())
+                .map(|q| q.rid)
+                .collect()
+        };
+        assert_eq!(queued(&h), [later], "premise");
+        if delegate {
+            let end = LogRecord::DelegateNodeEnded {
+                node: 2,
+                gen: 7,
+                through: 0,
+            };
+            Replica::apply_segment(&h.meta, 2, 1, 0, &[], &[], &[end]).unwrap();
+        } else {
+            Replica::apply_segment(&h.meta, 2, 2, 0, &[], &[], &[]).unwrap();
+        }
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        assert_eq!(value_at(&h, dir), None, "premise: taken back");
+        let again = queued(&h);
+        h.hold(3, None);
+        for _ in 0..60 {
+            drain_for(&mut h, 1);
+            some_ticks(&mut h);
+            ship_all(&mut h);
+        }
+        assert_eq!(
+            value_at(&h, dir).as_deref(),
+            Some(&b"two"[..]),
+            "the newer write is lost"
+        );
+        assert_eq!((again, queued(&h)), (vec![first, later], vec![]));
+    }
+
+    #[test]
+    fn a_replay_that_a_dead_root_answered_runs_again_in_its_old_place() {
+        runs_again_in_its_old_place(false, false);
+    }
+
+    #[test]
+    fn a_replay_that_a_dead_root_answered_runs_again_before_one_that_was_sent() {
+        runs_again_in_its_old_place(true, false);
+    }
+
+    #[test]
+    fn a_replay_that_a_dead_delegate_answered_runs_again_in_its_old_place() {
+        runs_again_in_its_old_place(false, true);
+    }
+
+    #[test]
+    fn a_replay_that_a_dead_delegate_answered_runs_again_before_one_that_was_sent() {
+        runs_again_in_its_old_place(true, true);
+    }
+
+    /// The later one waits for the answer who holds the lease. By then the log of a new
+    /// root has taken the first one back. The answer does not send the later one.
+    #[test]
+    fn a_replay_that_asked_for_the_holder_waits_for_one_taken_back() {
+        let (mut h, dir, [first, later]) = a_replay_answered_by_node_2(false);
+        h.core.lease.cached_holder = None;
+        let out = drain_for(&mut h, 1);
+        let read = h.core.clients[&later].learn_read.expect("premise");
+        assert_eq!(asked(&out, later), None, "premise");
+        Replica::apply_segment(&h.meta, 2, 2, 0, &[], &[], &[]).unwrap();
+        assert_eq!(value_at(&h, dir), None, "premise: taken back");
+        let lease = lease_of(2, 2, i64::MAX / 4);
+        let mut out = Vec::new();
+        h.core.on_holder_learned(
+            h.clk(),
+            later,
+            read,
+            S3Result::LeaseGet(Ok(Some((lease, tag())))),
+            &h.meta,
+            &mut out,
+        );
+        assert_eq!(asked(&out, later), None, "sent ahead of the first");
+        let out = drain_for(&mut h, 1);
+        assert_eq!(asked(&out, first).map(|(to, _)| to), Some(2));
+    }
+
+    /// The same if the holder cannot be reached, and the later one would go to it
+    /// through the inbox: also when it was queued there before.
+    #[test]
+    fn a_replay_for_the_inbox_waits_for_one_taken_back() {
+        for queued_before in [false, true] {
+            let (mut h, _, [_, later]) = a_replay_answered_by_node_2(false);
+            h.core.cfg.inbox = true;
+            h.core.lease.cached_holder = None;
+            drain_for(&mut h, 1);
+            let read = h.core.clients[&later].learn_read.expect("premise");
+            let take_back =
+                |h: &Harness| Replica::apply_segment(&h.meta, 2, 2, 0, &[], &[], &[]).unwrap();
+            if !queued_before {
+                take_back(&h);
+            }
+            let lease = lease_of(3, 2, i64::MAX / 4);
+            let mut out = Vec::new();
+            let learned = S3Result::LeaseGet(Ok(Some((lease, tag()))));
+            let now = h.clk();
+            h.core
+                .on_holder_learned(now, later, read, learned, &h.meta, &mut out);
+            let listed = (s3_ops(&out).into_iter())
+                .find(|(_, req)| matches!(req, S3Op::InboxLastN { .. }))
+                .map(|(op, _)| op);
+            assert_eq!(listed.is_some(), queued_before);
+            if let Some(op) = listed {
+                take_back(&h);
+                let result = S3Result::InboxLastN(Ok(None));
+                out = h.step(Event::S3 { op, result });
+            }
+            let ops = s3_ops(&out);
+            let sent = ops
+                .iter()
+                .any(|(_, req)| matches!(req, S3Op::InboxPut { .. }));
+            assert!(!sent, "sent ahead of the first");
+        }
+    }
+
+    /// The drain passes over an entry whose client may not have heard an answer: its
+    /// rid is settled, it does not run. A replay ahead of which it stands waits for
+    /// it on a shared key only.
+    #[test]
+    fn a_replay_waits_for_one_that_the_drain_passes_over_only_on_its_keys() {
+        let (mut h, _dirs) = root_with_peer(Some(500));
+        let [file, other] = ["f", "g"].map(|name| {
+            let made = h.meta.create(ROOT_INO, name, 0o644, 0, 0);
+            made.unwrap().ino
+        });
+        let (first, same, elsewhere) = (h.rid(7), h.rid(8), h.rid(9));
+        for (rid, ino) in [(first, file), (same, file), (elsewhere, other)] {
+            let op = truncate_to(ino, 3);
+            h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        }
+        let waits = |h: &Harness| {
+            [first, same, elsewhere].map(|r| h.core.replay_waits_its_turn(h.clk(), r, &h.meta))
+        };
+        assert_eq!(waits(&h), [false, true, true]);
+        h.core.replay.unacked.insert(first);
+        assert_eq!(waits(&h), [false, true, false]);
+    }
+
+    /// Replays of a lone root, on damaged files, on whole ones and in its own
+    /// stream, some of them refused. At random moments a drop or a lost lease takes
+    /// back those that ran, the process restarts, or the journal ships. Whatever
+    /// happens, the ops on one file end in the order in which they were
+    /// acknowledged, so the last one's effect stays, and nothing waits until its
+    /// deadline.
+    #[test]
+    fn replays_end_in_the_order_they_were_acknowledged() {
+        let (mut stepped_back, mut taken_back, mut refusals) = (0, 0, 0);
+        for seed in 1..=150u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % n
+            };
+            let (mut h, dirs) = root_with_peer(Some(500));
+            root_dominates(&mut h, dirs[0]);
+            archive_and_step(&mut h);
+            ship_all(&mut h);
+            now_lone(&mut h);
+            let damaged = a_write_to_drop(&mut h);
+            let whole = h.meta.create(ROOT_INO, "whole", 0o644, 0, 0).unwrap().ino;
+            let targets = [
+                Target::File(damaged),
+                Target::File(whole),
+                Target::Dir(dirs[0]),
+            ];
+            let mut last: BTreeMap<Target, (u64, Vec<Rid>)> = BTreeMap::new();
+            for n in 1..=3 + below(6) {
+                // (Not in the order of the rids: that is the order in which the ops
+                // that wait for the lease are woken.)
+                let rid = h.rid(200 - n);
+                let op = if below(6) == 0 {
+                    // (Refused: there is no such name.)
+                    refusals += 1;
+                    MutateOp::Unlink {
+                        parent: ROOT_INO,
+                        name: format!("none{n}"),
+                    }
+                } else {
+                    let target = targets[below(3) as usize];
+                    let of = last.entry(target).or_default();
+                    of.0 = n;
+                    of.1.push(rid);
+                    match target {
+                        Target::File(file) => truncate_to(file, n),
+                        Target::Dir(dir) => value_of(dir, &n.to_string()),
+                    }
+                };
+                h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+            }
+            let undecided = |h: &Harness| {
+                let queue = h.meta.pending_replays().unwrap();
+                queue.iter().filter(|q| q.refused.is_none()).count()
+            };
+            // The last time each op ran.
+            let mut ran: Vec<Rid> = Vec::new();
+            let mut there: BTreeSet<Rid> = BTreeSet::new();
+            let mut look = |h: &Harness| {
+                let txs = Replica::journal_txs_from(&h.meta, 0, usize::MAX);
+                let mut now: Vec<_> = txs.iter().collect();
+                now.sort_by_key(|tx| tx.first);
+                let done = |r: &LogRecord| match r {
+                    LogRecord::Completed { rid } => Some(*rid),
+                    _ => None,
+                };
+                let now: Vec<Rid> = now
+                    .iter()
+                    .flat_map(|tx| tx.records.iter().filter_map(done))
+                    .collect();
+                for rid in &now {
+                    if !there.contains(rid) {
+                        ran.retain(|r| r != rid);
+                        ran.push(*rid);
+                    }
+                }
+                there = now.into_iter().collect();
+                ran.clone()
+            };
+            for _ in 0..8 {
+                match below(6) {
+                    0 => {
+                        let before = undecided(&h);
+                        take_back(&mut h, &[damaged], below(2) == 0, below(2) == 0);
+                        taken_back += u64::from(undecided(&h) > before);
+                    }
+                    1 => {
+                        let epoch = h.meta.holder_epoch();
+                        let mut out = Vec::new();
+                        stepped_back += h.core.stats.replays_stepped_back;
+                        h.core = Core::new(h.core.cfg.clone());
+                        h.core.start(h.clk(), &h.meta, &mut out);
+                        h.hold(epoch + 1, None);
+                        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+                        now_lone(&mut h);
+                    }
+                    2 => {
+                        ship_all(&mut h);
+                    }
+                    _ => {
+                        drain_for(&mut h, 1);
+                        some_ticks(&mut h);
+                    }
+                }
+                look(&h);
+            }
+            take_back(&mut h, &[damaged], true, false);
+            let since = h.now;
+            while undecided(&h) > 0 {
+                drain_for(&mut h, 1);
+                some_ticks(&mut h);
+                look(&h);
+                ship_all(&mut h);
+                look(&h);
+                let waited = h.now.since(since);
+                assert!(
+                    waited < 8_000,
+                    "seed {seed}: {:?}",
+                    h.meta.pending_replays()
+                );
+            }
+            stepped_back += h.core.stats.replays_stepped_back;
+            let order = look(&h);
+            for (target, (n, rids)) in &last {
+                let of_it = |rid: &&Rid| rids.contains(rid);
+                let order: Vec<Rid> = order.iter().filter(of_it).copied().collect();
+                assert_eq!(order, *rids, "seed {seed} {target:?}");
+                match target {
+                    Target::File(file) => assert_eq!(size_of(&h, *file), *n, "seed {seed}"),
+                    Target::Dir(dir) => {
+                        let value = value_at(&h, *dir);
+                        assert_eq!(value, Some(n.to_string().into_bytes()), "seed {seed}");
+                    }
+                }
+            }
+        }
+        let reached = (taken_back, stepped_back, refusals);
+        assert!(
+            taken_back > 20 && stepped_back > 20 && refusals > 20,
+            "{reached:?}"
+        );
     }
 
     /// A peer's answered change is held behind a lost chunk so long that its rid is
@@ -121638,89 +122128,6 @@ mod root_own_sticky {
         );
     }
 
-    /// The peer is gone, and the bump that records it landed: the root answers on
-    /// its own disk alone.
-    fn now_lone(h: &mut Harness) {
-        h.step(Event::Peers {
-            registry_complete: true,
-            links: Vec::new(),
-            lapses: 0,
-        });
-        h.core.roster.make_singleton_for_test(1);
-        let lease = &mut h.core.lease.held.as_mut().unwrap().0;
-        lease.singleton = true;
-        lease.ack_policy = replicix_objcas::AckPolicy::Local;
-        lease.backups.clear();
-        // (Nobody renews it here.)
-        for until in [
-            &mut lease.expires_unix_ms,
-            &mut lease.holder_expires_ms,
-            &mut lease.holder_wait_ms,
-        ] {
-            *until += 1_000_000;
-        }
-        h.core.ack.peers.clear();
-        h.core.ack.candidate = None;
-        // (The bump that records it landed.)
-        h.core.ack.reconfig = None;
-        h.core.ack.reconfig_wanted = None;
-        h.core.ack.cfg_seen = None;
-        h.core.ack.spans.clear();
-        h.core.sync_cfg_spans(&h.meta);
-    }
-
-    /// `take_back` on a lone root: a drop of the damaged files, or the lease goes to
-    /// another node and comes back, at once or after a tick of the drain (`ticks`).
-    fn take_back(h: &mut Harness, files: &[Ino], drop: bool, ticks: bool) {
-        if drop {
-            let missing = |file: &&Ino| h.meta.held_summary().inodes.contains_key(*file);
-            for file in files.iter().filter(missing) {
-                h.meta.drop_held(*file, 1234).unwrap();
-            }
-        } else {
-            let mut out = Vec::new();
-            lose_the_lease(h, &[], &mut out);
-            if ticks {
-                tick_without_a_holder(h, &mut out);
-            }
-            regain_the_lease(h, &mut out);
-        }
-    }
-
-    /// The drain ticks. Who asks for the holder waits for the lease: there is none.
-    fn tick_without_a_holder(h: &mut Harness, out: &mut Vec<Action>) {
-        h.core.on_drain_tick(h.clk(), &h.meta, out);
-        let asks: Vec<Rid> = (h.core.clients.iter())
-            .filter(|(_, c)| c.phase == client::Phase::LearnHolder)
-            .map(|(rid, _)| *rid)
-            .collect();
-        for rid in asks {
-            h.core.lease_path(h.clk(), rid, &h.meta, out);
-        }
-    }
-
-    /// The lone root is deposed: every row that has not shipped is taken back. The
-    /// clients of `unanswered` heard nothing of their ops.
-    fn lose_the_lease(h: &mut Harness, unanswered: &[Rid], out: &mut Vec<Action>) {
-        let epoch = h.meta.holder_epoch();
-        h.core.deposed(h.clk(), epoch + 1, 2, epoch, &h.meta, out);
-        tick_without_a_holder(h, out);
-        h.core.replay.unacked.extend(unanswered);
-        h.meta.strand_below_epoch(epoch + 1).unwrap();
-        h.core.lease.clear_lost();
-        h.meta.persist_lost(false).unwrap();
-        h.core.mark_unacked_replays(&h.meta);
-        h.core.lease.held = None;
-    }
-
-    fn regain_the_lease(h: &mut Harness, out: &mut Vec<Action>) {
-        h.hold(h.meta.holder_epoch() + 2, None);
-        h.core.delegation_sync(h.clk(), &h.meta, out);
-        now_lone(h);
-        // (The acquisition's end wakes the ops that waited for it at once.)
-        h.core.on_acquire_finished(h.clk(), true, &h.meta, out);
-    }
-
     fn queued_rids(h: &Harness) -> Vec<Rid> {
         (h.meta.pending_replays().unwrap().iter())
             .map(|q| q.rid)
@@ -121754,6 +122161,17 @@ mod root_own_sticky {
         assert_eq!(queued_rids(&h), [first, later], "premise");
         assert_eq!(journaled(&h), [], "premise");
         (h, file, [first, later], commit)
+    }
+
+    /// How a queued commit comes to run before the drain looks at its entry.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum RunsBefore {
+        /// Its writer asks for it.
+        Asked,
+        /// Its replay ran, and the process died before it forgot the entry.
+        CrashedReplay,
+        /// It does not: the process restarted.
+        Not,
     }
 
     /// A queued commit runs, and its row is taken back before the drain has looked at the
@@ -121801,17 +122219,6 @@ mod root_own_sticky {
                 assert_eq!(size_of(&h, file), 5, "{name}, round {round}");
             }
         }
-    }
-
-    /// How a queued commit comes to run before the drain looks at its entry.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum RunsBefore {
-        /// Its writer asks for it.
-        Asked,
-        /// Its replay ran, and the process died before it forgot the entry.
-        CrashedReplay,
-        /// It does not: the process restarted.
-        Not,
     }
 
     fn run_as_lone(meta: &constellation_meta::Meta, rid: Rid, op: &MutateOp) {
@@ -125039,10 +125446,11 @@ mod readopt_after_deposition {
         r.meta.set_holder_epoch(0);
         r.core.lease.clear_lost();
         r.core.lease.cached_holder = Some(2);
-        let mut out = Vec::new();
         let queued = r.meta.pending_replays().unwrap();
         assert_eq!(queued.len(), names.len(), "setup");
+        let (mut ops, mut last) = (Vec::new(), None);
         for q in queued {
+            let mut out = Vec::new();
             let origin = crate::core::client::Origin::Replay {
                 queue_seq: q.queue_seq,
                 deps: constellation_meta::Streams::NONE,
@@ -125052,11 +125460,16 @@ mod readopt_after_deposition {
             r.core
                 .submit(now, rid, q.op, policy, tag, None, origin, &r.meta, &mut out);
             r.core.inbox_enqueue(now, rid, 1, &r.meta, &mut out);
+            let (_, puts) = super::land_inbox_puts(&mut r, out);
+            assert_eq!(puts.len(), 1, "setup");
+            last = puts.into_iter().next();
+            ops.extend(last.iter().flat_map(|b| b.ops.clone()));
+            // (The next one waits for as long as this one is queued.)
+            r.meta.forget_replay(q.queue_seq).unwrap();
         }
-        let (_, mut puts) = super::land_inbox_puts(&mut r, out);
-        // (One batch, as a requester that has them all queued sends.)
-        let mut batch = puts.remove(0);
-        batch.ops.extend(puts.into_iter().flat_map(|b| b.ops));
+        // (One batch, as if a requester had sent them all in one.)
+        let mut batch = last.expect("setup");
+        batch.ops = ops;
         assert_eq!(batch.ops.len(), names.len(), "setup");
         batch
     }

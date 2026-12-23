@@ -536,7 +536,8 @@ impl Meta {
     /// rests on the state without it.
     ///
     /// `replay`: the op is that entry of the replay queue. It does not wait for
-    /// itself, nor for a change queued behind it: those run after it.
+    /// itself, nor for a change queued behind it: those run after it. It runs even
+    /// if a change is `Lost`, so first it waits for the others.
     /// (One load while no strand took any.)
     ///
     /// # Errors
@@ -570,6 +571,7 @@ impl Meta {
             return Ok(StreamPremise::Holds);
         };
         let mut premise = StreamPremise::Holds;
+        let mut lost = false;
         let mut back = Vec::new();
         for (first, row) in rows.range_mut(..=at.jseq) {
             if row.refused_at.is_none() {
@@ -587,11 +589,17 @@ impl Meta {
                 }
             }
             if row.refused_at.is_some_and(|refused| at.jseq < refused) {
-                return Ok(StreamPremise::Lost);
+                if replay.is_none() {
+                    return Ok(StreamPremise::Lost);
+                }
+                lost = true;
             }
         }
         for first in back {
             rows.remove(&first);
+        }
+        if lost && premise == StreamPremise::Holds {
+            premise = StreamPremise::Lost;
         }
         Ok(premise)
     }

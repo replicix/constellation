@@ -5325,7 +5325,7 @@ impl Core {
     ) -> bool {
         // ADR-69: an op of this node held for its `deps` overflow is not
         // run here (the guard of every path that runs a client op).
-        if from == 0 && self.held_for_overflow(now, rid, replica, out) {
+        if from == 0 && self.held_back(now, rid, replica, out) {
             return true;
         }
         let keys = super::holder::keys_of_op_in(op, replica);

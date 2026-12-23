@@ -31,6 +31,9 @@ struct CopyRetry {
 pub(crate) struct ReplayState {
     /// The queued op currently in flight through the forward path.
     pub in_flight: Option<u64>,
+    /// The entries whose outcome the last drain tick could not read: it passed them
+    /// over.
+    unreadable: std::collections::BTreeSet<Rid>,
     /// When the head of the queue last stopped making progress.
     pub stuck_since: Option<WaitMs>,
     /// Refused replays whose conflict copy failed at least once.
@@ -254,9 +257,10 @@ impl Core {
         // entry held behind one. The queue runs in order, but only on a
         // shared key: an entry on other keys commutes with them.
         let mut behind = constellation_meta::TouchSet::default();
-        // An entry whose outcome could not be read in this tick.
-        let mut unreadable = None;
-        for head in &queued {
+        self.replay.unreadable.clear();
+        let in_flight_at =
+            (self.replay.in_flight).and_then(|seq| queued.iter().position(|q| q.queue_seq == seq));
+        for (at, head) in queued.iter().enumerate() {
             if self.drop_retired_origin(head, replica) {
                 continue;
             }
@@ -308,7 +312,10 @@ impl Core {
                 }
                 continue;
             }
-            if self.replay.in_flight.is_some() {
+            // (One ahead of the replay in flight, which waits for it:
+            // `replay_waits_its_turn`.)
+            let overtakes = in_flight_at.is_some_and(|other| at < other);
+            if self.replay.in_flight.is_some() && !overtakes {
                 return;
             }
             // Not settled by this delegate's own uncommitted row of the rid
@@ -333,7 +340,7 @@ impl Core {
                     tracing::warn!(node = self.cfg.node_id, rid = ?head.rid, %error, "a queued op's outcome could not be read: it waits");
                     self.stats.unreadable_held += 1;
                     absorb_keys(&mut behind, &entry_keys(original, replica));
-                    unreadable = Some(head.rid);
+                    self.replay.unreadable.insert(head.rid);
                     continue;
                 }
             };
@@ -528,6 +535,7 @@ impl Core {
                     return;
                 }
             };
+            self.stats.replays_stepped_back += u64::from(overtakes);
             self.replay.in_flight = Some(head.queue_seq);
             self.submit(
                 now,
@@ -545,9 +553,56 @@ impl Core {
             );
             return;
         }
+        let unreadable = self.replay.unreadable.last().copied();
         if let Some(rid) = unreadable.filter(|_| !self.epoch_refuses_writes()) {
             self.replay_stuck_fallback(now, rid, replica, out);
         }
+    }
+
+    /// Whether the replay of `rid` has to wait for an entry ahead of it in the queue:
+    /// a drop or a deposition took that one's row back while `rid` waited, not run
+    /// (`drain_tick` then submits that one). It waits for each of this node's own,
+    /// but, as in the drain, for one that the drain passes over only on a shared key.
+    ///
+    /// Every wait goes to an entry nearer to the head of the queue (the order of the
+    /// list, as `drain_tick` walks it), so no two replays wait for each other.
+    pub(super) fn replay_waits_its_turn(&self, now: Now, rid: Rid, replica: &dyn Replica) -> bool {
+        let Ok(snap) = replica.queue_snapshot() else {
+            return true;
+        };
+        let queue = &snap.entries;
+        let Some(own) = queue.iter().find(|q| q.rid == rid) else {
+            return false;
+        };
+        let table = replica.delegation_table();
+        let mut behind = constellation_meta::TouchSet::default();
+        for ahead in queue {
+            if ahead.rid == rid {
+                break;
+            }
+            if ahead.refused.is_some() {
+                continue;
+            }
+            let outcome = replica.completed_outcome(ahead.rid);
+            if matches!(outcome, Ok(Some(_))) {
+                continue;
+            }
+            let keys = match &ahead.await_retry {
+                Some(placeholder) => placeholder.keys.clone(),
+                None => entry_keys(ahead, replica),
+            };
+            let passed_over = outcome.is_err()
+                || self.replay.unreadable.contains(&ahead.rid)
+                || behind.overlaps(&keys)
+                || self.replay.unacked.contains(&ahead.rid)
+                || self.replay.unvouched.contains_key(&ahead.queue_seq)
+                || self.replay_unmarked_held(ahead, now);
+            if !passed_over && self.is_unsettled_replay_ahead(ahead, None, &table) {
+                return true;
+            }
+            absorb_keys(&mut behind, &keys);
+        }
+        behind.overlaps(&entry_keys(own, replica))
     }
 
     /// The drain could not move for `replay_lease_fallback_ms` and this node

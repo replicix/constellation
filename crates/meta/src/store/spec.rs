@@ -339,7 +339,8 @@ pub(super) struct SpecRow {
     before: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// `(bytes, files)` this row moved the usage counters by.
     usage: (i64, i64),
-    /// The `spec_seq` this row was first recorded under. Survives the
+    /// The `spec_seq` this row was first recorded under, or the place in the
+    /// replay queue of the entry it ran from ([`hand_on_place_tx`]). Survives the
     /// renumbering a segment inserted before `Local` rows causes, and keys
     /// the row's replay if it strands.
     origin: u64,
@@ -2263,6 +2264,39 @@ fn remove_queued_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, key: u64) -> Resu
     counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, -1)
 }
 
+/// The entry of `rid` at `key` leaves the queue. The row that has its effect here,
+/// if the log does not have it yet, takes over the place: stranded later, it is
+/// queued there again, ahead of the entries that were behind it.
+///
+/// `false`: there is no such row, nor is it in the log.
+fn hand_on_place_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    rid: Rid,
+    key: u64,
+) -> Result<bool, MetaError> {
+    let own = match super::inbox::outcome_row_tx(&*tx, meta, rid)? {
+        Some((first, ..)) => {
+            local::get_journal_tx_head(&*tx, meta, first)?.and_then(|head| head.spec_seq)
+        }
+        // (The log has its outcome.)
+        None if tx.contains_key(&meta.completed, rid.to_key())? => None,
+        None => match answered_elsewhere_tx(&*tx, meta, rid)? {
+            Some(seq) => Some(seq),
+            None => return Ok(false),
+        },
+    };
+    let Some(seq) = own else {
+        return Ok(true);
+    };
+    if let Some(v) = tx.get(&meta.spec, seq_key(seq))? {
+        let mut row: SpecRow = crate::record::from_bytes_exact(&v)?;
+        row.origin = row.origin.min(key);
+        put_row(tx, &meta.spec, seq, &row)?;
+    }
+    Ok(true)
+}
+
 /// The outstanding row of `rid` that another node ran: its shadow, or the
 /// streamed transaction this node took over as its own ([`adopt_streamed_tx`]).
 fn answered_elsewhere_tx(
@@ -2286,13 +2320,6 @@ fn answered_elsewhere_tx(
         }
     }
     Ok(None)
-}
-
-/// Whether the log or a row of this node has the change of `rid`.
-fn has_change(r: &impl Readable, meta: &Meta, rid: Rid) -> Result<bool, MetaError> {
-    Ok(r.contains_key(&meta.completed, rid.to_key())?
-        || super::inbox::outcome_row_tx(r, meta, rid)?.is_some()
-        || answered_elsewhere_tx(r, meta, rid)?.is_some())
 }
 
 fn queued_at(r: &impl Readable, meta: &Meta, key: u64) -> Result<Option<QueuedReplay>, MetaError> {
@@ -9957,8 +9984,9 @@ impl Meta {
 
     fn forget_entry(&self, queue_seq: u64, accepted: bool) -> Result<bool, MetaError> {
         let mut tx = self.db.write_tx();
-        if let Some(entry) = queued_at(&tx, self, queue_seq)?.filter(|_| accepted) {
-            if entry.has_a_place() && !has_change(&tx, self, entry.rid)? {
+        if let Some(entry) = queued_at(&tx, self, queue_seq)? {
+            let is_here = hand_on_place_tx(&mut tx, self, entry.rid, queue_seq)?;
+            if accepted && !is_here && entry.has_a_place() {
                 return Ok(false);
             }
         }

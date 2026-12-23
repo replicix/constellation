@@ -11795,10 +11795,29 @@ was accepted is forgotten only if the log or a row of this node has the change
 transactions on purpose: the entry has to outlive a row that can end without being
 queued, such as one under a delegation that ends.
 
-**Known defect**: on a node that works alone, changes made after the one that
-`repair drop-held` dropped can end up in the wrong order. A replay that ran there
-leaves the queue at once; if the drop takes its row back, it is queued again
-behind the later ones.
+**A replay whose row is taken back** goes to its old place in the queue. A replay
+leaves the queue when it ran: at once on a node that works alone, and at the answer
+if another node ran it. The row can still be taken back: by a drop, a lost lease, or
+the end of the node or delegate that answered. That row takes over the entry's place
+(`Meta::forget_replay`), so the replay is queued again ahead of the changes that were
+behind it. Before, it was queued last: of two writes of the same bytes the older one
+ran last, and the newer one, acknowledged, was lost without an error.
+
+A later replay can be under way then, waiting for the lease or for a change it
+needs. It is not given up: the drain submits the one ahead of it, and the later
+one waits for that (`Core::replay_waits_its_turn`), whatever wakes it: every path
+that runs or sends a replay asks this first. It waits only for entries nearer to the
+head of the queue, so two replays never wait for each other, and the one under way
+changes only towards the head. As in the drain, an entry that cannot run now (its
+requester has to ask again, say) holds only those on its keys. A client that joined
+the later replay hears its outcome as before.
+
+A later replay that was already sent is not called back. If it stays without an
+answer, it waits as above before it is sent again.
+
+A replay runs even if a change before it was refused (it was acknowledged). First
+it waits for the others that are queued ahead of it: one refused change no longer
+lets it run before those (`Meta::stranded_causes`).
 
 **Known limit**: a position is one node's, not one program's. An op submitted after
 the refusal runs, also if its program read the change before. The log then holds

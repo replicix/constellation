@@ -903,7 +903,10 @@ fn exec_as(
 /// A node 1 holder with `broken` created (ships), its manifest naming a
 /// lost chunk (the seed), and the chunk marked unrecoverable.
 fn node_one_with_a_seed() -> (Meta, Ino) {
-    let meta = Meta::open_in_memory().unwrap();
+    with_a_seed(Meta::open_in_memory().unwrap())
+}
+
+fn with_a_seed(meta: Meta) -> (Meta, Ino) {
     meta.set_node_prefix(1).unwrap();
     meta.set_holder_epoch(1);
     let lost = ChunkHash::of(b"bytes that are gone");
@@ -1004,6 +1007,219 @@ fn drop_held_marks_remote_rows_await_retry() {
     // The independent row was never held.
     assert!(!queue.iter().any(|q| q.rid == rid_of(7, 2)), "{queue:?}");
     assert_eq!(queue.len(), 4, "{queue:?}");
+}
+
+/// Run the first `n` entries of the queue that are not refused as a node alone
+/// does: it answers at once, and the entry goes.
+fn run_replays(meta: &Meta, n: usize) {
+    let queue = meta.pending_replays().unwrap();
+    for q in queue.iter().filter(|q| q.refused.is_none()).take(n) {
+        exec_as(meta, constellation_meta::RowCommit::LONE, q.rid, &q.op);
+        meta.forget_replay(q.queue_seq).unwrap();
+    }
+}
+
+fn queued_rids(meta: &Meta) -> Vec<constellation_meta::Rid> {
+    let queue = meta.pending_replays().unwrap();
+    let runs = queue.iter().filter(|q| q.refused.is_none());
+    runs.map(|q| q.rid).collect()
+}
+
+fn write_whole(ino: Ino, text: &[u8]) -> MutateOp {
+    MutateOp::SetManifest {
+        ino,
+        base_manifest: None,
+        manifest: manifest_naming(ChunkHash::of(text), text.len() as u64),
+        size: text.len() as u64,
+        mtime_ns: None,
+        ctime_ns: None,
+    }
+}
+
+/// `ops` are queued, the first `ran` of them run, and `take_back` takes those rows
+/// out of the journal. They are queued again where they were: in their old order,
+/// ahead of the ones that did not run. Then all run. With a restart before the
+/// rows are taken back, too.
+fn runs_in_the_old_order(ops: &[MutateOp], take_back: &dyn Fn(&Meta, Ino)) {
+    let rids: Vec<_> = (1..=ops.len() as u64).map(|seq| rid_of(1, seq)).collect();
+    for ran in 1..=ops.len() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("m.db");
+            let (mut meta, broken) = with_a_seed(Meta::open(&path).unwrap());
+            for (rid, op) in rids.iter().zip(ops) {
+                meta.queue_replay(*rid, op, &Default::default()).unwrap();
+            }
+            run_replays(&meta, ran);
+            assert_eq!(queued_rids(&meta), rids[ran..], "premise");
+            if restart {
+                drop(meta);
+                meta = Meta::open(&path).unwrap();
+                meta.set_holder_epoch(1);
+            }
+            take_back(&meta, broken);
+            let mut queued = queued_rids(&meta);
+            queued.retain(|rid| rids.contains(rid));
+            assert_eq!(queued, rids, "{ran} ran, restart {restart}");
+            run_replays(&meta, usize::MAX);
+            assert_eq!(meta.getattr(broken).unwrap().unwrap().size, 6);
+            assert_eq!(meta.child_ino(ROOT_INO, "new~").unwrap(), None);
+        }
+    }
+}
+
+/// Two acknowledged writes of the same bytes wait in the queue. The first runs, its
+/// row is taken back, then all run: the file has what the second wrote.
+fn the_later_write_stays(take_back: &dyn Fn(&Meta, Ino)) {
+    let (meta, broken) = node_one_with_a_seed();
+    for (seq, text) in [(1, b"first "), (2, b"second")] {
+        let op = write_whole(broken, text);
+        meta.queue_replay(rid_of(1, seq), &op, &Default::default())
+            .unwrap();
+    }
+    run_replays(&meta, 1);
+    let content = || meta.manifest(broken).unwrap();
+    let written = |text: &[u8]| Some(manifest_naming(ChunkHash::of(text), 6));
+    assert_eq!(content(), written(b"first "), "premise");
+    take_back(&meta, broken);
+    assert_ne!(content(), written(b"first "), "premise: taken back");
+    run_replays(&meta, usize::MAX);
+    assert_eq!(content(), written(b"second"), "the newer write is lost");
+}
+
+#[test]
+fn the_later_write_stays_after_a_drop() {
+    the_later_write_stays(&|meta, broken| {
+        meta.drop_held(broken, 1234).unwrap();
+    });
+}
+
+#[test]
+fn the_later_write_stays_after_a_deposition() {
+    the_later_write_stays(&|meta, _| {
+        meta.strand_deposed(2).unwrap();
+    });
+}
+
+/// The row of the first write is taken back before its entry is forgotten: a crash
+/// came in between, or a node of a group waits for its peers. The entry keeps its place,
+/// also if the row is taken back again after it, and a late word that the change was
+/// accepted does not remove it.
+#[test]
+fn a_write_taken_back_while_it_is_queued_is_queued_once() {
+    let (meta, broken) = node_one_with_a_seed();
+    let ops = [b"first ", b"second"].map(|text| write_whole(broken, text));
+    let (first, later) = (rid_of(1, 1), rid_of(1, 2));
+    for (rid, op) in [first, later].iter().zip(&ops) {
+        meta.queue_replay(*rid, op, &Default::default()).unwrap();
+    }
+    let ours = |meta: &Meta| {
+        let mut queued = queued_rids(meta);
+        queued.retain(|rid| [first, later].contains(rid));
+        queued
+    };
+    let run_all = |meta: &Meta| {
+        for q in meta.pending_replays().unwrap() {
+            if q.refused.is_none() && meta.completed_outcome(q.rid).unwrap().is_none() {
+                exec_as(meta, constellation_meta::RowCommit::LONE, q.rid, &q.op);
+            }
+            assert!(meta.forget_accepted_replay(q.queue_seq).unwrap());
+        }
+    };
+    exec_as(&meta, constellation_meta::RowCommit::LONE, first, &ops[0]);
+    for epoch in [2, 4] {
+        meta.strand_deposed(epoch).unwrap();
+        assert_eq!(ours(&meta), [first, later], "{epoch}");
+        for q in meta.pending_replays().unwrap() {
+            let ours = [first, later].contains(&q.rid);
+            assert!(!ours || !meta.forget_accepted_replay(q.queue_seq).unwrap());
+        }
+        assert_eq!(ours(&meta), [first, later], "{epoch}");
+        meta.set_holder_epoch(epoch + 1);
+        run_all(&meta);
+    }
+    let last = Some(manifest_naming(ChunkHash::of(b"second"), 6));
+    assert_eq!(
+        meta.manifest(broken).unwrap(),
+        last,
+        "the newer write is lost"
+    );
+}
+
+/// The holder runs the first write, and this node gets the row from the holder's
+/// stream before the answer. A new holder's segment without it takes it back: it goes
+/// ahead of the write that was queued behind it.
+#[test]
+fn a_write_that_came_back_in_the_holders_stream_keeps_its_place() {
+    let (meta, broken) = with_a_seed(Meta::open_in_memory().unwrap());
+    let (first, later) = (rid_of(1, 1), rid_of(1, 2));
+    let write = truncate(broken, 3);
+    for (rid, op) in [(first, &write), (later, &truncate(broken, 2))] {
+        meta.queue_replay(rid, op, &Default::default()).unwrap();
+    }
+    meta.set_holder_epoch(0);
+    let rows = [
+        LogRecord::SetXattr {
+            ino: ROOT_INO,
+            name: "user.v".into(),
+            value: b"one".to_vec(),
+            time_ns: 1,
+        },
+        LogRecord::Completed { rid: first },
+    ];
+    meta.install_streamed(3, 2, 1, 2, &rows).unwrap();
+    let answer = meta.install_shadow(first, 3, &write, &rows).unwrap();
+    assert!(answer.installed(), "premise");
+    let entry = meta.pending_replays().unwrap()[0].queue_seq;
+    meta.forget_replay(entry).unwrap();
+    meta.strand_below_epoch(4).unwrap();
+    let mut queued = queued_rids(&meta);
+    queued.retain(|rid| [first, later].contains(rid));
+    assert_eq!(queued, [first, later]);
+}
+
+/// Writes of the same bytes that a drop takes back.
+#[test]
+fn a_change_that_a_drop_takes_back_keeps_its_place_in_the_queue() {
+    let (_, broken) = node_one_with_a_seed();
+    let ops = [
+        truncate(broken, 3),
+        write_whole(broken, b"first"),
+        truncate(broken, 2),
+        write_whole(broken, b"second"),
+    ];
+    runs_in_the_old_order(&ops, &|meta, broken| {
+        meta.drop_held(broken, 1234).unwrap();
+    });
+}
+
+/// The same without a drop: a node alone loses the lease while it runs the queue.
+/// That takes back every row, also a file that is made and then renamed.
+#[test]
+fn a_change_that_a_deposition_takes_back_keeps_its_place_in_the_queue() {
+    let (_, broken) = node_one_with_a_seed();
+    let ops = [
+        MutateOp::Create {
+            parent: ROOT_INO,
+            name: "new~".into(),
+            ino: broken + 100,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        },
+        write_whole(broken, b"first"),
+        MutateOp::Rename {
+            parent: ROOT_INO,
+            name: "new~".into(),
+            new_parent: ROOT_INO,
+            new_name: "new".into(),
+            noreplace: false,
+        },
+        write_whole(broken, b"second"),
+    ];
+    runs_in_the_old_order(&ops, &|meta, _| {
+        meta.strand_deposed(2).unwrap();
+    });
 }
 
 /// ADR-59: a drop rolls back only what needs the lost content. A chmod of
@@ -2946,67 +3162,5 @@ fn a_cancelled_drop_takes_its_release_back() {
         vec![(true, false); 5],
         "{:?}",
         meta.held_summary()
-    );
-}
-
-fn write_whole(ino: Ino, text: &[u8]) -> MutateOp {
-    MutateOp::SetManifest {
-        ino,
-        base_manifest: None,
-        manifest: manifest_naming(ChunkHash::of(text), text.len() as u64),
-        size: text.len() as u64,
-        mtime_ns: None,
-        ctime_ns: None,
-    }
-}
-
-fn queued_rids(meta: &Meta) -> Vec<constellation_meta::Rid> {
-    let queue = meta.pending_replays().unwrap();
-    let runs = queue.iter().filter(|q| q.refused.is_none());
-    runs.map(|q| q.rid).collect()
-}
-
-/// The row of the first write is taken back before its entry is forgotten: a crash
-/// came in between, or a node of a group waits for its peers. The entry keeps its place,
-/// also if the row is taken back again after it, and a late word that the change was
-/// accepted does not remove it.
-#[test]
-fn a_write_taken_back_while_it_is_queued_is_queued_once() {
-    let (meta, broken) = node_one_with_a_seed();
-    let ops = [b"first ", b"second"].map(|text| write_whole(broken, text));
-    let (first, later) = (rid_of(1, 1), rid_of(1, 2));
-    for (rid, op) in [first, later].iter().zip(&ops) {
-        meta.queue_replay(*rid, op, &Default::default()).unwrap();
-    }
-    let ours = |meta: &Meta| {
-        let mut queued = queued_rids(meta);
-        queued.retain(|rid| [first, later].contains(rid));
-        queued
-    };
-    let run_all = |meta: &Meta| {
-        for q in meta.pending_replays().unwrap() {
-            if q.refused.is_none() && meta.completed_outcome(q.rid).unwrap().is_none() {
-                exec_as(meta, constellation_meta::RowCommit::LONE, q.rid, &q.op);
-            }
-            assert!(meta.forget_accepted_replay(q.queue_seq).unwrap());
-        }
-    };
-    exec_as(&meta, constellation_meta::RowCommit::LONE, first, &ops[0]);
-    for epoch in [2, 4] {
-        meta.strand_deposed(epoch).unwrap();
-        assert_eq!(ours(&meta), [first, later], "{epoch}");
-        for q in meta.pending_replays().unwrap() {
-            let ours = [first, later].contains(&q.rid);
-            assert!(!ours || !meta.forget_accepted_replay(q.queue_seq).unwrap());
-        }
-        assert_eq!(ours(&meta), [first, later], "{epoch}");
-        meta.set_holder_epoch(epoch + 1);
-        run_all(&meta);
-    }
-    let last = Some(manifest_naming(ChunkHash::of(b"second"), 6));
-    assert_eq!(
-        meta.manifest(broken).unwrap(),
-        last,
-        "the newer write is lost"
     );
 }
