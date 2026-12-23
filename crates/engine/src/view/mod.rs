@@ -442,6 +442,8 @@ pub struct View {
     truncates: Truncates,
     /// Open handle counts per inode, for orphan reaping on last close.
     opens: Mutex<HashMap<Ino, u32>>,
+    /// Inodes that an op of this view is giving a name ([`View::making`]).
+    making: Mutex<Vec<Ino>>,
     /// Open files whose writes were discarded after the disk had lost bytes
     /// of them ([`View::discard_lock_writes`]): every `fsync` and close
     /// answers `EIO` until the last close. Changed under `opens`' lock.
@@ -636,6 +638,7 @@ impl View {
             opens: Mutex::new(HashMap::new()),
             lost_writes: Mutex::default(),
             dead: Mutex::new(DeadInodes::default()),
+            making: Mutex::default(),
             unlinked_refs: Mutex::new(HashMap::new()),
             lock_handles: Default::default(),
             single_worker: Default::default(),
@@ -1395,7 +1398,12 @@ impl View {
 /// The open-orphan hold writer's view of this filesystem (`crate::holds`).
 impl crate::holds::OpenHandles for View {
     fn open_inos(&self) -> Vec<Ino> {
-        let mut inos: Vec<Ino> = self.opens.lock().unwrap().keys().copied().collect();
+        // (`making` first: a create moves its inode from there to `opens`, and
+        // one that is seen in neither is reaped.)
+        let mut inos = self.making.lock().unwrap().clone();
+        #[cfg(test)]
+        create::run_hook(&create::BETWEEN_READS);
+        inos.extend(self.opens.lock().unwrap().keys());
         inos.extend(self.unlinked_refs.lock().unwrap().keys());
         inos
     }

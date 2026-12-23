@@ -1,6 +1,26 @@
 //! `create(2)` as POSIX has it, on a cluster (`View::create_or_open`).
 
 use super::*;
+use constellation_meta::MutateOp;
+
+#[cfg(test)]
+type Hook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, after the next op that makes an inode or a link has executed and
+    /// before the attributes are read ([`View::make`]).
+    pub(super) static AFTER_MAKE: Hook = const { Hook::new(None) };
+    /// Runs once, while the hold writer reads which inodes this view has open.
+    pub(super) static BETWEEN_READS: Hook = const { Hook::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn run_hook(hook: &'static std::thread::LocalKey<Hook>) {
+    if let Some(hook) = hook.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+}
 
 /// How many times a non-`O_EXCL` create retries when the name it lost
 /// to is gone again before it could be opened (a create/unlink storm);
@@ -29,7 +49,120 @@ pub(super) fn may_open(caller: &Caller, attr: &FileAttr, flags: OpenFlags) -> bo
 /// subdirectories the bit (POSIX `open`/`mkdir`; Linux `inode_init_owner`).
 const S_ISGID: u32 = 0o2000;
 
+/// The attributes `op` gives the inode it makes, and `None` for an op that
+/// makes none.
+fn attr_of_new(op: &MutateOp) -> Option<FileAttr> {
+    let new = |ino, kind, size, mode, uid, gid| {
+        let now = constellation_meta::hlc::now_ns();
+        FileAttr {
+            kind,
+            size,
+            nlink: if kind == InodeKind::Dir { 2 } else { 1 },
+            ..FileAttr::new_dir(ino, mode, uid, gid, now)
+        }
+    };
+    match *op {
+        MutateOp::Create {
+            ino,
+            mode,
+            uid,
+            gid,
+            ..
+        } => Some(new(ino, InodeKind::File, 0, mode, uid, gid)),
+        MutateOp::Mkdir {
+            ino,
+            mode,
+            uid,
+            gid,
+            ..
+        } => Some(new(ino, InodeKind::Dir, 0, mode, uid, gid)),
+        MutateOp::Mknod {
+            ino,
+            kind,
+            mode,
+            uid,
+            gid,
+            rdev,
+            ..
+        } => Some(FileAttr {
+            rdev,
+            ..new(ino, InodeKind::from_u8(kind)?, 0, mode, uid, gid)
+        }),
+        MutateOp::Symlink {
+            ino,
+            ref target,
+            uid,
+            gid,
+            ..
+        } => {
+            let size = target.len() as u64;
+            Some(new(ino, InodeKind::Symlink, size, 0o777, uid, gid))
+        }
+        _ => None,
+    }
+}
+
+/// While this lives, the inode's record is not reaped, as if it was open
+/// ([`View::making`]).
+pub(super) struct Making<'a> {
+    view: &'a View,
+    ino: Ino,
+    /// This replica has the record.
+    pub(super) recorded: bool,
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        let mut making = self.view.making.lock().unwrap();
+        if let Some(at) = making.iter().position(|ino| *ino == self.ino) {
+            making.swap_remove(at);
+        }
+    }
+}
+
 impl View {
+    /// Keep `ino`, which an op is about to give a name, until that op is
+    /// answered. Another node can remove the name as soon as it is there, and
+    /// the hold writer reaps an unlinked inode that no view has open
+    /// (`holds::Holds`): the op, though it succeeded, then found nothing to
+    /// answer with.
+    pub(super) fn making(&self, ino: Ino) -> Making<'_> {
+        self.making.lock().unwrap().push(ino);
+        Making {
+            view: self,
+            ino,
+            recorded: true,
+        }
+    }
+
+    /// Execute `op`, which makes an inode: its attributes, `nlink` 0 if its name
+    /// is gone again. The record stays as long as the [`Making`].
+    pub(super) fn make(&self, parent: Ino, op: MutateOp) -> Result<(FileAttr, Making<'_>), Code> {
+        let new = attr_of_new(&op).ok_or(Code::Invalid)?;
+        let mut making = self.making(new.ino);
+        self.mutate_op(parent, op)?;
+        #[cfg(test)]
+        run_hook(&AFTER_MAKE);
+        // (No record at all: this replica was rebuilt since, without the
+        // name. The op succeeded all the same; what is written to the file is
+        // the sequencer's to judge, see `release`.)
+        let attr = self.meta.getattr(new.ino).map_err(|e| e.code())?;
+        making.recorded = attr.is_some();
+        Ok((attr.unwrap_or(new), making))
+    }
+
+    /// The answer to an op that made `attr`'s inode, or gave it another name;
+    /// `recorded`: as this replica has it ([`Making::recorded`]).
+    pub(super) fn made(&self, attr: &FileAttr, recorded: bool) -> Entry {
+        let mut entry = self.entry_out(attr);
+        if attr.nlink == 0 || !recorded {
+            // The name is gone again, or not known here: nothing for the kernel
+            // to cache. (The hold writer reaps the inode once it is not open.)
+            entry.attr.ttl = std::time::Duration::ZERO;
+        }
+        entry
+    }
+
     /// The owner `(uid, gid)` and mode of a new entry `caller` makes in
     /// `parent` from the requested `mode`, as Linux's `inode_init_owner`
     /// gives them: in a set-group-ID directory the entry takes the
@@ -67,7 +200,7 @@ impl View {
 
     /// `create(2)` as POSIX has it: create `name` in `parent`, or — when
     /// the name exists and `flags` lacks `O_EXCL` — open what is there.
-    /// `Ok((attr, created))`.
+    /// `Ok((attr, made))`, `made` being `None` for a file that was there.
     ///
     /// The kernel sends `create` only after its own lookup found no
     /// entry, but on a cluster that lookup can be stale: another node's
@@ -94,7 +227,7 @@ impl View {
     /// - a name gone again (unlinked meanwhile) is created afresh.
     ///
     /// With `O_EXCL` the `EEXIST` stands.
-    pub(crate) fn create_or_open(
+    pub(super) fn create_or_open(
         &self,
         parent: Ino,
         name: &str,
@@ -102,7 +235,7 @@ impl View {
         flags: OpenFlags,
         caller: &Caller,
         w: &mut super::lock_gate::Waiter<'_>,
-    ) -> Result<(FileAttr, bool), Code> {
+    ) -> Result<(FileAttr, Option<Making<'_>>), Code> {
         let excl = flags.contains(OpenFlags::EXCL);
         let scratch = self.meta.in_scratch(parent).map_err(|e| e.code())?;
         let (uid, gid, mode) = self.new_owner(caller, parent, mode, false);
@@ -113,11 +246,12 @@ impl View {
             let created = if scratch {
                 self.meta
                     .scratch_create(parent, name, ino, mode, uid, gid)
+                    .map(|attr| (attr, self.making(ino)))
                     .map_err(|e| e.code())
             } else {
-                self.mutate_op(
+                self.make(
                     parent,
-                    constellation_meta::MutateOp::Create {
+                    MutateOp::Create {
                         parent,
                         name: name.to_string(),
                         ino,
@@ -126,15 +260,9 @@ impl View {
                         gid,
                     },
                 )
-                .and_then(|()| {
-                    self.meta
-                        .getattr(ino)
-                        .map_err(|e| e.code())?
-                        .ok_or(Code::Io)
-                })
             };
             match created {
-                Ok(attr) => return Ok((attr, true)),
+                Ok((attr, making)) => return Ok((attr, Some(making))),
                 Err(Code::Exists) if !excl => {
                     if let Some(attr) =
                         self.open_existing(parent, name, flags, caller, scratch, w)?
@@ -146,7 +274,7 @@ impl View {
                             attempt,
                             "create found its name existing; opened the file there"
                         );
-                        return Ok((attr, false));
+                        return Ok((attr, None));
                     }
                     if attempt >= CREATE_OR_OPEN_ATTEMPTS {
                         return Err(Code::Exists);
@@ -285,7 +413,7 @@ mod tests {
             let (attr, created) = fs
                 .create_or_open(ROOT_INO, &name, 0o100644, flags, &me(), &mut no_wait())
                 .unwrap();
-            assert!(created);
+            assert!(created.is_some());
             assert_eq!(attr.kind, InodeKind::File);
             assert_eq!(
                 fs.meta.lookup(ROOT_INO, &name).unwrap().unwrap().ino,
@@ -303,7 +431,7 @@ mod tests {
             let (attr, created) = fs
                 .create_or_open(ROOT_INO, "db", 0o100644, flags, &me(), &mut no_wait())
                 .unwrap();
-            assert!(!created, "flags {flags:?}");
+            assert!(created.is_none(), "flags {flags:?}");
             assert_eq!(attr.ino, won.ino);
         }
         assert_eq!(
@@ -315,6 +443,7 @@ mod tests {
                 &me(),
                 &mut no_wait()
             )
+            .map(drop)
             .unwrap_err(),
             Code::Exists
         );
@@ -338,7 +467,7 @@ mod tests {
                 &mut no_wait(),
             )
             .unwrap();
-        assert!(!created);
+        assert!(created.is_none());
         assert_eq!(attr.ino, won.ino);
         assert_eq!(attr.size, 0);
         assert_eq!(meta.getattr(won.ino).unwrap().unwrap().size, 0);
@@ -370,6 +499,7 @@ mod tests {
         .unwrap();
         let open = |name: &str| {
             fs.create_or_open(ROOT_INO, name, 0o100644, RDWR, &me(), &mut no_wait())
+                .map(drop)
                 .unwrap_err()
         };
         assert_eq!(open("d"), Code::IsDir);
@@ -386,7 +516,7 @@ mod tests {
         meta.create(ROOT_INO, "other-r", 0o644, 2000, 2000).unwrap();
         let open = |name: &str, flags: OpenFlags, who: &Caller| {
             fs.create_or_open(ROOT_INO, name, 0o100644, flags, who, &mut no_wait())
-                .map(|(_, created)| created)
+                .map(|(_, created)| created.is_some())
         };
         assert_eq!(open("mine", RDWR, &me()), Ok(false));
         let stranger = Caller::new(3000, 3000, None);

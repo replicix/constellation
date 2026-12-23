@@ -753,12 +753,8 @@ impl Vfs for View {
                 rdev,
             }
         };
-        match self.mutate_op(parent, op) {
-            Ok(()) => match self.meta.getattr(ino) {
-                Ok(Some(attr)) => r.done(Ok(self.entry_out(&attr))),
-                Ok(None) => r.done(err(Code::Io)),
-                Err(e) => r.done(err(e.code())),
-            },
+        match self.make(parent, op) {
+            Ok((attr, making)) => r.done(Ok(self.made(&attr, making.recorded))),
             Err(e) => r.done(err(e)),
         }
     }
@@ -805,12 +801,8 @@ impl Vfs for View {
             uid,
             gid,
         };
-        match self.mutate_op(parent, op) {
-            Ok(()) => match self.meta.getattr(ino) {
-                Ok(Some(attr)) => r.done(Ok(self.entry_out(&attr))),
-                Ok(None) => r.done(err(Code::Io)),
-                Err(e) => r.done(err(e.code())),
-            },
+        match self.make(parent, op) {
+            Ok((attr, making)) => r.done(Ok(self.made(&attr, making.recorded))),
             Err(e) => r.done(err(e)),
         }
     }
@@ -850,12 +842,8 @@ impl Vfs for View {
             uid,
             gid,
         };
-        match self.mutate_op(parent, op) {
-            Ok(()) => match self.meta.getattr(ino) {
-                Ok(Some(attr)) => r.done(Ok(self.entry_out(&attr))),
-                Ok(None) => r.done(err(Code::Io)),
-                Err(e) => r.done(err(e.code())),
-            },
+        match self.make(parent, op) {
+            Ok((attr, making)) => r.done(Ok(self.made(&attr, making.recorded))),
             Err(e) => r.done(err(e)),
         }
     }
@@ -893,10 +881,14 @@ impl Vfs for View {
             parent: new_parent,
             name: name.into_owned(),
         };
-        match self.mutate_op(new_parent, op) {
+        let _making = self.making(ino);
+        let linked = self.mutate_op(new_parent, op);
+        #[cfg(test)]
+        super::create::run_hook(&super::create::AFTER_MAKE);
+        match linked {
             // The linked inode may have a session open (`current_attr`).
             Ok(()) => match self.current_attr(ino) {
-                Ok(Some(attr)) => r.done(Ok(self.entry_out(&attr))),
+                Ok(Some(attr)) => r.done(Ok(self.made(&attr, true))),
                 Ok(None) => r.done(self.ino_err(ino, Code::NotFound)),
                 Err(code) => r.done(self.ino_err(ino, code)),
             },
@@ -1458,7 +1450,8 @@ impl Vfs for View {
             tracing::warn!(parent, name = %name, ?took, ok = result.is_ok(), "slow FUSE create");
         }
         match result {
-            Ok((attr, created)) => {
+            Ok((attr, made)) => {
+                // (Before `made` goes: the record has a holder throughout.)
                 *self.opens.lock().unwrap().entry(attr.ino).or_insert(0) += 1;
                 self.note_writer_open(attr.ino, flags);
                 let mut opened = Opened::new(self.open_handle(attr.ino, flags));
@@ -1466,11 +1459,16 @@ impl Vfs for View {
                 // pages a kernel may keep; a new one has none (no stamp:
                 // its next open records one, and the create's path stays
                 // one record read short).
-                if !created {
+                if made.is_none() {
                     let stamp = self.meta.content_stamp(attr.ino).ok().flatten();
                     opened.cache = self.open_stamp(attr.ino, stamp);
                 }
-                r.done(Ok((self.entry_out(&attr), opened)))
+                let recorded = made.as_ref().is_none_or(|making| making.recorded);
+                let entry = self.made(&attr, recorded);
+                // (Before the answer: the close that follows it would take the
+                // file for one that is open elsewhere, and leave its record.)
+                drop(made);
+                r.done(Ok((entry, opened)))
             }
             Err(e) => r.done(err(e)),
         }

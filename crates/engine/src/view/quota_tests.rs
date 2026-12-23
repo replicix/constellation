@@ -280,6 +280,195 @@ fn another_views_last_close_leaves_a_referenced_orphan() {
     );
 }
 
+/// Another node removes a new name before the op that made it is answered, and
+/// the hold writer reaps what no view has open: the op succeeded all the same
+/// (`EIO` before). A created file is open, and works as any unlinked file; what
+/// was made goes once nothing holds it.
+#[test]
+fn a_new_name_that_is_removed_at_once_was_made() {
+    use constellation_vfs::{Blocking, Durability, Entry, Name, OpCtx, OpKind, OpenOwner, Vfs};
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    meta.set_node_prefix(1).unwrap();
+    let old = meta.create(ROOT_INO, "old", 0o644, 0, 0).unwrap();
+    let views = two_forgetting_views(&meta, std::time::Duration::from_secs(60));
+    let (a, name) = (&views.a, Name::new("new"));
+    let reap = |holds: &crate::holds::Holds| {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(holds.refresh_once()).unwrap();
+    };
+    let removed_at_once = |names: &'static [&'static str], dir: bool| {
+        let (meta, holds) = (meta.clone(), views.holds.clone());
+        super::create::AFTER_MAKE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                for name in names {
+                    match dir {
+                        true => meta.rmdir(ROOT_INO, name).unwrap(),
+                        false => meta.unlink(ROOT_INO, name).unwrap(),
+                    }
+                }
+                // (`Runtime::block_on` within the test's own runtime panics.)
+                std::thread::spawn(move || reap(&holds)).join().unwrap();
+            }));
+        });
+    };
+    let caller = constellation_vfs::Caller::new(0, 0, None);
+    let cx = |kind| OpCtx::new(kind, &caller);
+    let gone = |made: &Entry, kind, size| {
+        let attr = &made.attr;
+        let as_made = (attr.nlink, attr.kind, attr.size, attr.ttl);
+        assert_eq!(as_made, (0, kind, size, std::time::Duration::ZERO));
+        reap(&views.holds);
+        assert!(meta.getattr(attr.ino).unwrap().is_none(), "{kind:?} left");
+    };
+
+    use constellation_vfs::FileKind;
+    removed_at_once(&["new"], true);
+    let made = Blocking::run(|r| a.mkdir(&cx(OpKind::Mkdir), ROOT_INO, name, 0o755, r));
+    gone(&made.unwrap(), FileKind::Dir, 0);
+    removed_at_once(&["new"], false);
+    let made = Blocking::run(|r| a.symlink(&cx(OpKind::Symlink), ROOT_INO, name, b"to", r));
+    gone(&made.unwrap(), FileKind::Symlink, 2);
+    for (mode, kind) in [(0o100644, FileKind::File), (0o010644, FileKind::Fifo)] {
+        removed_at_once(&["new"], false);
+        let dev = Default::default();
+        let made = Blocking::run(|r| a.mknod(&cx(OpKind::Mknod), ROOT_INO, name, mode, dev, r));
+        gone(&made.unwrap(), kind, 0);
+    }
+    removed_at_once(&["new", "old"], false);
+    let made = Blocking::run(|r| a.link(&cx(OpKind::Link), old.ino, ROOT_INO, name, r));
+    gone(&made.unwrap(), FileKind::File, 0);
+
+    removed_at_once(&["new"], false);
+    let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::EXCL;
+    let none = OpenOwner::NONE;
+    let made =
+        Blocking::run(|r| a.create(&cx(OpKind::Create), ROOT_INO, name, 0o644, flags, none, r));
+    let (made, opened) = made.unwrap();
+    let (ino, fh) = (made.attr.ino, opened.fh);
+    assert_eq!(made.attr.nlink, 0);
+    reap(&views.holds);
+    let data = constellation_vfs::WriteData::Borrowed(b"data");
+    let written = Blocking::run(|r| a.write(&cx(OpKind::Write), ino, fh, 0, data, flags, r));
+    assert_eq!(written.unwrap(), 4);
+    Blocking::run(|r| a.fsync(&cx(OpKind::Fsync), ino, fh, Durability::Configured, r)).unwrap();
+    reap(&views.holds);
+    let read = Blocking::run(|r| a.read(&cx(OpKind::Read), ino, fh, 0, 10, r)).unwrap();
+    assert_eq!(&*read.contiguous().unwrap(), b"data");
+    let attr = Blocking::run(|r| a.getattr(&cx(OpKind::Getattr), ino, Some(fh), r)).unwrap();
+    assert_eq!((attr.nlink, attr.size), (0, 4));
+    Blocking::run(|r| a.release(&cx(OpKind::Release), ino, fh, flags, None, r)).unwrap();
+    assert!(meta.getattr(ino).unwrap().is_none(), "left after the close");
+    assert!(meta.orphans().unwrap().is_empty());
+    use crate::holds::OpenHandles;
+    assert!(a.open_inos().is_empty(), "a leaked open record");
+}
+
+/// The replica lost the record of what an op made (a rebuild without the name)
+/// before the op was answered: it answers with the attributes it gave.
+#[test]
+fn a_new_name_without_a_record_answers_as_made() {
+    use constellation_vfs::{Attr, Blocking, Name, OpCtx, OpKind, OpenOwner, Vfs};
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    meta.set_node_prefix(1).unwrap();
+    let (fs, _tmpdir) = test_fs(meta.clone());
+    let caller = constellation_vfs::Caller::new(7, 8, None);
+    let cx = |kind| OpCtx::new(kind, &caller);
+    let fields = |a: Attr| (a.kind, a.size, a.mode, a.nlink, a.uid, a.gid, a.rdev);
+    let check = |make: &dyn Fn(&Name) -> Attr, dir: bool| {
+        let kept = make(Name::new("kept"));
+        let meta = meta.clone();
+        let forget = move |name: &str| {
+            match dir {
+                true => meta.rmdir(ROOT_INO, name).unwrap(),
+                false => meta.unlink(ROOT_INO, name).unwrap(),
+            }
+            for ino in meta.orphans().unwrap() {
+                meta.reap_orphan(ino).unwrap();
+            }
+        };
+        let gone = forget.clone();
+        super::create::AFTER_MAKE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || gone("new")));
+        });
+        let new = make(Name::new("new"));
+        assert!(new.ttl.is_zero() && !kept.ttl.is_zero(), "cached");
+        assert_eq!(fields(new), fields(kept));
+        forget("kept");
+    };
+    let mkdir = |name: &Name| {
+        let made = Blocking::run(|r| fs.mkdir(&cx(OpKind::Mkdir), ROOT_INO, name, 0o750, r));
+        made.unwrap().attr
+    };
+    check(&mkdir, true);
+    let symlink = |name: &Name| {
+        let cx = cx(OpKind::Symlink);
+        let made = Blocking::run(|r| fs.symlink(&cx, ROOT_INO, name, b"target", r));
+        made.unwrap().attr
+    };
+    check(&symlink, false);
+    let mknod = |name: &Name| {
+        let (cx, mode) = (cx(OpKind::Mknod), 0o020640);
+        let rdev = constellation_types::Rdev { major: 3, minor: 4 };
+        Blocking::run(|r| fs.mknod(&cx, ROOT_INO, name, mode, rdev, r))
+            .unwrap()
+            .attr
+    };
+    check(&mknod, false);
+    let create = |name: &Name| {
+        let (flags, owner) = (OpenFlags::WRITE, OpenOwner::NONE);
+        let cx = cx(OpKind::Create);
+        let made = Blocking::run(|r| fs.create(&cx, ROOT_INO, name, 0o4640, flags, owner, r));
+        made.unwrap().0.attr
+    };
+    check(&create, false);
+}
+
+/// A create hands its new inode over from `making` to `opens`: whoever asks
+/// meanwhile what is open sees it, and it is `opens` alone that holds it once the
+/// answer is out, for the close that follows.
+#[test]
+fn a_new_file_is_open_throughout_its_create() {
+    use crate::holds::OpenHandles;
+    use constellation_vfs::{FnResponder, Name, OpCtx, OpKind, OpenOwner, Vfs};
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    meta.set_node_prefix(1).unwrap();
+    let (fs, _tmpdir) = test_fs(meta);
+    let fs = Arc::new(fs);
+    // The create's thread is through while the answer to `open_inos` is made up.
+    let ino = 7;
+    std::mem::forget(fs.making(ino));
+    let creating = fs.clone();
+    super::create::BETWEEN_READS.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            creating.opens.lock().unwrap().insert(ino, 1);
+            creating.making.lock().unwrap().clear();
+        }));
+    });
+    assert!(fs.open_inos().contains(&ino));
+
+    let caller = constellation_vfs::Caller::new(7, 8, None);
+    let cx = OpCtx::new(OpKind::Create, &caller);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let creating = fs.clone();
+    let answer = FnResponder::new(move |made: Result<(constellation_vfs::Entry, _), _>| {
+        let ino = made.unwrap().0.attr.ino;
+        let open = creating.opens.lock().unwrap().contains_key(&ino);
+        tx.send((open, creating.making.lock().unwrap().len()))
+            .unwrap();
+    });
+    let flags = OpenFlags::WRITE;
+    fs.create(
+        &cx,
+        ROOT_INO,
+        Name::new("f"),
+        0o644,
+        flags,
+        OpenOwner::NONE,
+        answer,
+    );
+    assert_eq!(rx.recv().unwrap(), (true, 0), "(open, making)");
+}
+
 /// A reference without a handle is claimed in the hold within
 /// `claim_after` of its unlink on a node where nothing else runs a pass
 /// (no applied segments to nudge it), not at the next regular refresh:
