@@ -2,6 +2,7 @@
 //! on, and the chunks only an open session or a scratch file names
 //! ([`crate::chunk_claims`]).
 
+use super::super::flush::pause;
 use super::gc_tests::{
     gc_config, scratch_file, ship, time_passes, unlink, watched_production, watched_writer, writer,
     Peer, DAY,
@@ -302,6 +303,121 @@ fn a_renewal_goes_on_past_a_chunk_that_fails() {
         }
         assert_eq!(e.cache.watch_counts(), (0, 1));
     }
+}
+
+/// The watch looks just before a sealed chunk goes into the cache: S3 has not
+/// got it either, and nothing is lost.
+#[test]
+fn a_chunk_on_its_way_into_the_cache_is_not_lost() {
+    let e = writer();
+    let data = chunk(b'W');
+    let hash = ChunkHash::of(&data);
+    let looked = Arc::new(std::sync::Mutex::new(None));
+    let (cache, store, seen) = (e.cache.clone(), e.store.clone(), looked.clone());
+    let rt = e.rt.handle().clone();
+    pause::BEFORE_CACHED.set(Some(Box::new(move || {
+        let mut watch = Watch::default();
+        rt.block_on(watch.renew(&cache, &store, CompressionSetting::RAW))
+            .unwrap();
+        *seen.lock().unwrap() = Some((cache.contains(&hash), cache.watch_counts()));
+    })));
+    let ino = seal_in(&e, "open", &data);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Dirty));
+    assert_eq!(e.cache.get_verified(&hash).unwrap().unwrap()[..], data[..]);
+    assert_eq!(claims(&e, ino), 1);
+    let named = |e: &Env| e.cache.named_chunks().iter().any(|n| n.hash == hash);
+    assert!(named(&e));
+    assert_eq!(*looked.lock().unwrap(), Some((false, (0, 0))));
+}
+
+/// A seal that fails keeps no hold of the chunk: neither the name nor the
+/// enrolment stands in the way of its eviction.
+#[test]
+fn a_failed_seal_leaves_the_chunk_evictable() {
+    let e = writer();
+    let (_, data) = uploaded_file(&e, "f", 1);
+    ship(&e);
+    let hash = ChunkHash::of(&data);
+    let f = e.meta.create(ROOT_INO, "open", 0o644, 0, 0).unwrap();
+    const ROWS: &str = "upload_pending_for_hash";
+    constellation_meta::fail_reads_on_this_thread_for_tests(ROWS, 0, 1);
+    let first = e.fs.do_write(f.ino, 0, &data);
+    let sealed = first.and_then(|_| e.fs.do_write(f.ino, u64::from(CHUNK), b"x"));
+    assert!(sealed.is_err());
+    assert_eq!(constellation_meta::armed_read_faults_for_tests(ROWS), 0);
+    assert!(e.cache.named_chunks().is_empty());
+    assert!(e.cache.dirty_mark(&hash).is_some(), "still being enrolled");
+    e.cache.prune_to(0).unwrap();
+    assert_eq!(e.cache.state_of(&hash), None);
+}
+
+/// Between a chunk's way into the cache and its name, its row goes and the
+/// cache wants the room: the enrolment keeps the copy, `Dirty`, in a session
+/// and in a scratch file.
+#[test]
+fn a_chunk_not_named_yet_stays_in_the_cache() {
+    let settle_and_evict = |e: &Env, hash: ChunkHash| {
+        let (cache, meta) = (e.cache.clone(), e.meta.clone());
+        pause::BEFORE_NAMED.set(Some(Box::new(move || {
+            let inos = meta.pending_inos_for_hash(&hash).unwrap();
+            assert_eq!(inos.len(), 1, "cached, and its row is there");
+            meta.ack_upload(&hash, inos[0]).unwrap();
+            crate::chunk_claims::demote_if_settled(&cache, &meta, &hash).unwrap();
+            cache.prune_to(0).unwrap();
+            assert_eq!(cache.state_of(&hash), Some(ChunkState::Dirty));
+        })));
+    };
+    let kept = |e: &Env, hash: ChunkHash| {
+        assert!(pause::BEFORE_NAMED.take().is_none(), "the hook ran");
+        assert!(e.cache.named_chunks().iter().any(|n| n.hash == hash));
+        e.cache.prune_to(0).unwrap();
+        assert!(e.cache.contains(&hash), "named, and without a proof");
+    };
+    let e = writer();
+    let (sealed, tail) = (chunk(b'S'), b"less than a chunk");
+    let hash = ChunkHash::of(&sealed);
+    settle_and_evict(&e, hash);
+    seal_in(&e, "open", &sealed);
+    kept(&e, hash);
+
+    let hash = ChunkHash::of(tail);
+    settle_and_evict(&e, hash);
+    scratch_file(&e, "tmp", tail);
+    kept(&e, hash);
+}
+
+/// A chunk that is gone from both places is reported while a session needs it,
+/// and not if the session let go of it while S3 was asked.
+#[test]
+fn a_chunk_gone_from_both_places_is_lost_only_while_it_is_needed() {
+    let (e, bucket) = watched_writer();
+    let data = chunk(b'G');
+    let hash = ChunkHash::of(&data);
+    let ino = seal_in(&e, "open", &data);
+    e.upload_round();
+    e.cache.prune_to(0).unwrap();
+    assert!(!e.cache.contains(&hash), "setup");
+    time_passes(&e, DAY);
+    renew(&e, &mut Watch::default());
+    assert_eq!(
+        e.cache.watch_counts(),
+        (0, 0),
+        "no proof left, but S3 has it"
+    );
+    e.rt.block_on(e.store.inner().delete(&key(&hash))).unwrap();
+    renew(&e, &mut Watch::default());
+    assert_eq!(e.cache.watch_counts(), (1, 0));
+
+    let (cache, store) = (e.cache.clone(), e.store.clone());
+    let (go, watching) = bucket.stopped("HEAD", move |rt| {
+        let mut watch = Watch::default();
+        rt.block_on(watch.renew(&cache, &store, CompressionSetting::RAW))
+    });
+    e.fs.truncate(ino, 0).unwrap();
+    assert!(e.cache.named_chunks().is_empty(), "setup");
+    go.send(()).unwrap();
+    watching.join().unwrap().unwrap();
+    assert_eq!(e.cache.watch_counts(), (0, 0));
 }
 
 /// Without the pointer nothing says that a chunk is unlisted.

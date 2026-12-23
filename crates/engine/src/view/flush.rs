@@ -229,6 +229,26 @@ pub(crate) enum SessionFate {
     Busy,
 }
 
+/// What a test does between two steps of a write, once, on its thread.
+#[cfg(test)]
+pub(super) mod pause {
+    use std::cell::Cell;
+    type Hook = Cell<Option<Box<dyn FnOnce()>>>;
+
+    thread_local! {
+        /// Before a sealed chunk goes into the cache.
+        pub static BEFORE_CACHED: Hook = const { Cell::new(None) };
+        /// Before a chunk is named.
+        pub static BEFORE_NAMED: Hook = const { Cell::new(None) };
+    }
+
+    pub(super) fn at(step: &'static std::thread::LocalKey<Hook>) {
+        if let Some(hook) = step.take() {
+            hook()
+        }
+    }
+}
+
 impl View {
     pub(super) fn load_manifest(&self, ino: Ino) -> Result<Manifest, Code> {
         match self.meta.manifest(ino) {
@@ -777,12 +797,14 @@ impl View {
                 sealed_any = true;
                 continue;
             }
-            let name = self.name_chunk(&hash);
+            // It keeps the copy until the name does.
+            let enrol = Enrol::begin(&self.cache, &self.meta, &hash);
             let known_durable = self
                 .chunk_known_durable(&hash)
                 .map_err(|error| error.code())?;
             if !known_durable {
-                let _enrol = Enrol::begin(&self.cache, &self.meta, &hash);
+                #[cfg(test)]
+                pause::at(&pause::BEFORE_CACHED);
                 crate::ship_gate::insert_dirty(&self.cache, &self.meta, &hash, &data)
                     .map_err(|_| Code::NoSpace)?;
                 self.meta
@@ -790,6 +812,10 @@ impl View {
                     .map_err(|error| error.code())?;
                 ws.enrolled.insert(idx);
             }
+            // Only now: the watch takes a named chunk that is in neither place
+            // for a lost one.
+            let name = self.name_chunk(&hash);
+            drop(enrol);
             ws.staging.release_chunk(idx);
             ws.staged_base.remove(&idx);
             ws.set_sealed_base(idx, used);
@@ -846,6 +872,8 @@ impl View {
     /// Hold `hash`, which only this node's own state names, until the guard
     /// goes ([`crate::chunk_claims`]).
     pub(super) fn name_chunk(&self, hash: &ChunkHash) -> ChunkHold {
+        #[cfg(test)]
+        pause::at(&pause::BEFORE_NAMED);
         let hold = self.cache.name_chunk(hash);
         if self.cache.begin_watch() {
             self.rt.spawn(crate::chunk_claims::watch_named(

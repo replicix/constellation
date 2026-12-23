@@ -1582,6 +1582,12 @@ impl DiskCache {
             .collect()
     }
 
+    /// Something names `hash`, and there is no copy of it here.
+    pub fn lacks_named(&self, hash: &ChunkHash) -> bool {
+        let st = self.state.lock().unwrap();
+        st.named.contains_key(hash) && !st.entries.contains_key(hash)
+    }
+
     /// How to tell whether a proof is still good; the first caller wins.
     /// Without it no named chunk is evictable.
     pub fn set_proof_judge(&self, judge: impl Fn(HonourMs) -> bool + Send + Sync + 'static) {

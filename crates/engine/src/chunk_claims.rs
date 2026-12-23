@@ -24,7 +24,8 @@
 //! Still open: a node that cannot reach S3 for a whole grace period while a
 //! round elsewhere lists and deletes a chunk it has already evicted. That
 //! needs a chunk older than the horizon, and an outage or a suspend that
-//! covers the round's wait but not its sweep.
+//! covers the round's wait but not its sweep. To be closed before
+//! [`crate::gc::deletes_enabled`] lets a round delete chunks.
 
 use constellation_fs_core::cache::{ChunkHold, ChunkState, DiskCache, NamedStatus};
 use constellation_meta::{Meta, MetaError};
@@ -220,6 +221,7 @@ impl Watch {
 }
 
 enum Renewal {
+    /// Nothing to do: S3 has it, or nothing needs it from there any more.
     Found,
     Uploaded,
     /// In neither the cache nor S3.
@@ -262,6 +264,8 @@ async fn prove_again(
                 .await?;
         }
         None if store.chunk_durable_or_saved(&hash, compression).await? => {}
+        // Its file went, or was written again, while this asked.
+        None if !cache.lacks_named(&hash) => return Ok(Renewal::Found),
         None => {
             tracing::error!(%hash, "a chunk of an unpublished file is in neither the cache nor S3");
             return Ok(Renewal::Lost);
