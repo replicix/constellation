@@ -4205,6 +4205,25 @@ fn a_settle_cut_off_from_the_roots_designee_asks_the_root_again_in_the_sim() {
     }
 }
 
+/// Seeds 3933 and 4381 of `flex-tight+unsettled` under slow lease reads
+/// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`): a claimant reads a tail its
+/// predecessor re-shipped already. An inbox acknowledgement of another
+/// transaction stood right behind the last re-shipped row and was taken for a
+/// part of it, so the row was not recognised in the log.
+#[test]
+fn the_last_row_of_a_re_ship_is_recognised_before_an_inbox_ack_in_the_sim() {
+    for seed in [3933, 4381] {
+        let config = strict(
+            SimConfig {
+                lease_reads: SLOW_LEASE_READS,
+                ..base_config("flex-tight")
+            },
+            "unsettled",
+        );
+        run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
 /// W3c, seeds 340, 610 and 1532 of `delegated-epoch` under slow lease reads
 /// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`): the root, cut from S3, held
 /// its lease through a continuation epoch; at its close a slow read of an

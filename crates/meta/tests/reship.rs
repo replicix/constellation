@@ -335,9 +335,13 @@ fn inbox_ack() -> LogRecord {
     }
 }
 
-/// A re-ship of identity `jseq` carrying `body`.
+/// A re-ship of identity `jseq` carrying `body`, one journal seq per record.
 fn reshipped(jseq: u64, body: Vec<LogRecord>) -> Vec<LogRecord> {
-    let mut r = vec![tail_of(jseq)];
+    let mut r = vec![LogRecord::TailOf {
+        epoch: EPOCH_PREV,
+        jseq,
+        last: jseq + body.len() as u64 - 1,
+    }];
     r.extend(body);
     r
 }
@@ -382,6 +386,10 @@ fn only_a_reship_of_the_rows_identity_and_whole_transaction_carries_it() {
         create(ROOT_INO, "y", ino(8)),
         LogRecord::Completed { rid: rid(3, 1) },
     ]);
+    let mut then_ack = reshipped(1, row(7));
+    then_ack.push(inbox_ack());
+    let mut own_then_ack = reshipped(1, ack_row(7));
+    own_then_ack.push(inbox_ack());
     let mut two = reshipped(1, row(7));
     two.extend(reshipped(
         3,
@@ -436,6 +444,18 @@ fn only_a_reship_of_the_rows_identity_and_whole_transaction_carries_it() {
             row(7),
             IN_LOG,
         ),
+        (
+            "the re-ship followed by the acknowledgement of a transaction that wrote nothing",
+            vec![then_ack],
+            row(7),
+            IN_LOG,
+        ),
+        (
+            "the same behind a row with an acknowledgement of its own",
+            vec![own_then_ack],
+            ack_row(7),
+            IN_LOG,
+        ),
         ("two re-ships in one segment", vec![two], row(7), IN_LOG),
         (
             "two re-ships of the identity with different records: poisoned",
@@ -450,6 +470,47 @@ fn only_a_reship_of_the_rows_identity_and_whole_transaction_carries_it() {
         let report = reship_stored(&meta);
         assert_eq!(judged(&report), verdict, "{what}: {report:?}");
     }
+}
+
+/// What a re-ship the gate does not recognise costs: a count, no row. A row whose
+/// rid has an outcome is not journaled either way, before or past `through`, and
+/// one whose rid has none is, whatever the log's re-ships look like.
+#[test]
+fn a_re_ship_that_is_not_recognised_moves_a_count_and_no_row() {
+    let other = reshipped(1, row(8));
+    let recognised: &[&[LogRecord]] = &[&reshipped(1, row(7))];
+    // (Two re-ships of the identity that differ: neither is recognised.)
+    let missed: &[&[LogRecord]] = &[&reshipped(1, row(7)), &other];
+    for (segments, verdict, done_past) in [(recognised, IN_LOG, 0), (missed, DONE, 1)] {
+        let meta = reshipped_and_read_again(segments, row(7));
+        let journal = meta.journal_len().unwrap();
+        assert_eq!(judged(&reship_stored(&meta)), verdict);
+        assert_eq!(meta.journal_len().unwrap(), journal);
+
+        let meta = reshipped_and_read_again(segments, row(7));
+        let report = reship_stored_through(&meta, 0);
+        assert_eq!(report.tail_beyond_gap, 1, "{report:?}");
+        assert_eq!(report.tail_beyond_gap_done, done_past, "{report:?}");
+        assert_eq!(report.tail_beyond_gap_in_log, 1 - done_past, "{report:?}");
+        assert!(report.beyond_gap_live.is_empty(), "{report:?}");
+        assert!(report.beyond_gap_replayed.is_empty(), "{report:?}");
+        assert_eq!(txs_in_journal(&meta), 0);
+    }
+
+    // The log carried another row's re-ship and an acknowledgement behind it.
+    let next = vec![
+        create(ROOT_INO, "y", ino(8)),
+        LogRecord::Completed { rid: rid(2, 2) },
+    ];
+    let mut segment = reshipped(3, next);
+    segment.push(inbox_ack());
+    let meta = reshipped_and_read_again(&[&segment], row(7));
+    assert_eq!(judged(&reship_stored(&meta)), (0, 0, 1));
+    assert_eq!(txs_in_journal(&meta), 1);
+    let meta = reshipped_and_read_again(&[&segment], row(7));
+    let report = reship_stored_through(&meta, 0);
+    assert_eq!(report.beyond_gap_live.len(), 1, "{report:?}");
+    assert_eq!(txs_in_journal(&meta), 0);
 }
 
 /// A chain (A to B to C): B's tail holds A's row as B re-shipped it, its

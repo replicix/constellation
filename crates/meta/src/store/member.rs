@@ -404,7 +404,12 @@ pub(crate) fn note_log_tail_tx(
                     changed = true;
                 }
                 changed |= kv_raise(tx, meta, &extent_key(*epoch, *jseq), *last)?;
-                changed |= note_reship_tx(tx, meta, (*epoch, *jseq), &records[i + 1..])?;
+                // (Its own records, one per seq: an `InboxAck` past them is of
+                // another transaction, one that wrote nothing.)
+                let body = &records[i + 1..];
+                let extent = usize::try_from(last.saturating_sub(*jseq)).unwrap_or(usize::MAX);
+                let body = &body[..body.len().min(extent.saturating_add(1))];
+                changed |= note_reship_tx(tx, meta, (*epoch, *jseq), body)?;
             }
             LogRecord::TailFollowsThrough {
                 prev_epoch,
