@@ -53,8 +53,18 @@ impl Fixture {
     }
 
     fn start(&self, rt: &tokio::runtime::Runtime, dir: &str) -> anyhow::Result<Engine> {
+        self.start_as(rt, dir, false)
+    }
+
+    fn start_as(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        dir: &str,
+        read_only_member: bool,
+    ) -> anyhow::Result<Engine> {
         Engine::start(
             EngineConfig {
+                read_only_member,
                 state_dir: Some(self.dir(dir)),
                 cache_size: 64 * 1024 * 1024,
                 runtime: Some(rt.handle().clone()),
@@ -105,8 +115,12 @@ impl Fixture {
     /// The refusal of a start on `dir`, which must leave every object of the
     /// bucket as it was.
     fn refused(&self, dir: &str) -> String {
+        self.refused_as(dir, false)
+    }
+
+    fn refused_as(&self, dir: &str, read_only_member: bool) -> String {
         let before = files(&self.bucket());
-        let err = match self.start(&self.rt, dir) {
+        let err = match self.start_as(&self.rt, dir, read_only_member) {
             Ok(_) => panic!("{dir} started"),
             Err(e) => format!("{e:#}"),
         };
@@ -130,6 +144,72 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     out
+}
+
+/// The first mount of `dir` ended after the registry had its mode and before
+/// the directory did (a crash, or the answer to the write was lost).
+/// Returns the node id.
+fn interrupted_first_mount(f: &Fixture, dir: &str, read_only: bool) -> u64 {
+    let claim = constellation_store_s3::claim_node_id(f.store());
+    let id = f.rt.block_on(claim).unwrap();
+    let publish = constellation_store_s3::publish_ro(f.store(), id, read_only);
+    f.rt.block_on(publish).unwrap();
+    std::fs::create_dir_all(f.dir(dir)).unwrap();
+    let meta = Meta::open(f.dir(dir).join("meta.db")).unwrap();
+    meta.kv_set("node_id", &id.to_string()).unwrap();
+    id
+}
+
+/// The other nodes take a read-only member for no peer: a root that answers
+/// alone would go on doing so beside a writer registered as one. (Fails
+/// before: each started in the other mode, and the registry kept the first.)
+#[test]
+fn an_interrupted_first_mount_is_not_finished_in_the_other_mode() {
+    for read_only in [true, false] {
+        let f = Fixture::new();
+        interrupted_first_mount(&f, "a", read_only);
+        let err = f.refused_as("a", !read_only);
+        assert!(err.contains("fixed on first mount"), "{read_only}: {err}");
+    }
+}
+
+#[test]
+fn an_interrupted_first_mount_is_finished_in_its_own_mode() {
+    for read_only in [true, false] {
+        let f = Fixture::new();
+        let id = interrupted_first_mount(&f, "a", read_only);
+        let rt = runtime();
+        let engine = f.start_as(&rt, "a", read_only).unwrap();
+        engine.shutdown().unwrap();
+        drop(engine);
+        rt.shutdown_timeout(Duration::from_secs(10));
+        let recorded = f.closed("a").kv_get("read_only_member").unwrap();
+        assert_eq!(recorded.as_deref(), Some(if read_only { "1" } else { "0" }));
+        let info = constellation_store_s3::get_node(f.store(), id);
+        assert_eq!(f.rt.block_on(info).unwrap().unwrap().ro, read_only);
+    }
+}
+
+/// Work in a directory whose id is registered as read-only is shipped by no
+/// mount: it is refused in either mode, and says that the directory must be
+/// kept. (Fails before: it started as a writer.)
+#[test]
+fn a_read_only_id_with_unshipped_work_is_refused_and_kept() {
+    use constellation_meta::MetaStore;
+    let f = Fixture::new();
+    let id = interrupted_first_mount(&f, "a", true);
+    let meta = f.closed("a");
+    meta.set_node_prefix(id).unwrap();
+    meta.create(constellation_fs_core::types::ROOT_INO, "f", 0o644, 0, 0)
+        .unwrap();
+    let work = meta.unshipped_work().unwrap();
+    assert!(work.is_some(), "premise");
+    drop(meta);
+    for read_only in [false, true] {
+        let err = f.refused_as("a", read_only);
+        assert!(err.contains("do not delete it"), "{read_only}: {err}");
+    }
+    assert_eq!(f.closed("a").unshipped_work().unwrap(), work);
 }
 
 fn copy_dir(from: &Path, to: &Path) {

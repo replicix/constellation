@@ -726,7 +726,7 @@ impl Engine {
         }
         // A remount whose registry record was retired (or deleted) under us
         // must not silently reclaim that id.
-        match rt.block_on(constellation_store_s3::get_node(
+        let registered_read_only = match rt.block_on(constellation_store_s3::get_node(
             store.inner().clone(),
             node_id,
         ))? {
@@ -748,9 +748,43 @@ impl Engine {
                     ),
                 ))
             }
-            Some(_) => {}
+            Some(info) => info.ro,
+        };
+        // The mode is recorded here after the registry has it. A first mount
+        // that ended in between is finished in the registry's mode only:
+        // whoever has read an id as read-only takes it for no peer, whatever
+        // it sends, so it must never become a writer.
+        let recorded = meta.kv_get("read_only_member")?;
+        let mode = match recorded.as_deref() {
+            Some(mode) => mode == "1",
+            None if first_mount => read_only_member,
+            None => registered_read_only,
+        };
+        if recorded.is_none() && mode {
+            // A read-only member ships nothing, and has nothing to ship.
+            let work = meta
+                .unshipped_work()
+                .context("looking for unshipped work")?;
+            if let Some(work) = work {
+                bail!(
+                    "node {node_id} is registered as a read-only member, but this state \
+                     directory holds {work}, which no mount of it would ship: keep the \
+                     directory, do not delete it, and mount with a fresh --state-dir"
+                );
+            }
         }
-        if first_mount {
+        if read_only_member != mode {
+            let (is, how) = if mode {
+                ("a read-only member", "with")
+            } else {
+                ("a writable node", "without")
+            };
+            bail!(
+                "--read-only-member is fixed on first mount for this state directory, and this \
+                 is {is}: mount it {how} --read-only-member, or use a fresh, empty --state-dir"
+            );
+        }
+        if recorded.is_none() {
             rt.block_on(constellation_store_s3::publish_ro(
                 store.inner().clone(),
                 node_id,
@@ -758,10 +792,6 @@ impl Engine {
             ))
             .context("publishing read-only membership")?;
             meta.kv_set("read_only_member", if read_only_member { "1" } else { "0" })?;
-        } else if read_only_member
-            != matches!(meta.kv_get("read_only_member")?.as_deref(), Some("1"))
-        {
-            bail!("--read-only-member is fixed on first mount for this state directory");
         }
         meta.set_node_prefix(node_id)?;
         // Plan 30 §M2: this node's incarnation is set before serving any
