@@ -1146,6 +1146,14 @@ impl Core {
         self.evict_in_doubt();
     }
 
+    /// ADR-47: whether what became of the own rid `rid` before is lost: with an
+    /// earlier process, or with an eviction.
+    fn history_lost(&self, rid: Rid) -> bool {
+        rid.node == self.cfg.node_id
+            && (rid.incarnation < self.cfg.incarnation
+                || self.in_doubt_evicted_max.is_some_and(|m| rid <= m))
+    }
+
     /// Keeps `in_doubt_rids` within `MAX_IN_DOUBT_RIDS`: the lowest rid goes,
     /// with what was remembered of it. An own rid evicted raises the
     /// watermark (ADR-47): every own rid at or below it is submitted with an
@@ -1266,32 +1274,43 @@ impl Core {
         // held here on every inode it mutates under a lock of its owners
         // (R2, the guard): refused otherwise, as lapsed, nothing sent. (The
         // same predicate as `end_lock_hold`, which unregisters it.)
+        // One that was asked before may have run: `LockLapsed` says that nothing
+        // did, and the engine would issue the op again under a new rid. It is
+        // settled below: told what became of it, and never run from here.
+        let mut only_settle = false;
         let keys = conflict_keys(&op, replica);
         if Self::holds_lock_op(origin, rid, self.cfg.node_id, &tag) {
             let mutates: Vec<Ino> = keys.inos.iter().copied().collect();
-            if replica
-                .locks()
-                .register_op(rid, mutates.clone(), &mutates, &tag)
-                .is_err()
-            {
+            let asked_before = self.in_doubt_rids.contains(&rid) || self.history_lost(rid);
+            let locks = replica.locks();
+            let guarded = if asked_before {
+                locks.register_asked_op(rid, mutates.clone(), &mutates, &tag)
+            } else {
+                locks.register_op(rid, mutates.clone(), &mutates, &tag)
+            };
+            if guarded.is_err() {
                 tracing::debug!(
                     node = self.cfg.node_id,
                     ?rid,
+                    asked_before,
                     "ADR-91: refused an own op whose tag lacks the file token of a held grant \
-                     it writes under (LockLapsed, nothing sent)"
+                     it writes under (LockLapsed, nothing sent; settled if it was asked before)"
                 );
-                // Refused with nothing registered by this call; one held
-                // for a rotation (`lock_release_deferred`) was registered at
-                // its first submit and ends here, as at any finish.
-                if replica.locks().has_op(rid) {
-                    self.end_tagged_hold(now, rid, false, replica);
+                only_settle = asked_before;
+                if !asked_before {
+                    // Refused with nothing registered by this call; one held
+                    // for a rotation (`lock_release_deferred`) was registered at
+                    // its first submit and ends here, as at any finish.
+                    if replica.locks().has_op(rid) {
+                        self.end_tagged_hold(now, rid, false, replica);
+                    }
+                    out.push(Action::Reply {
+                        rid,
+                        reply: ClientReply::Outcome(MutateOutcome::LockLapsed),
+                        source: AnswerSource::None,
+                    });
+                    return;
                 }
-                out.push(Action::Reply {
-                    rid,
-                    reply: ClientReply::Outcome(MutateOutcome::LockLapsed),
-                    source: AnswerSource::None,
-                });
-                return;
             }
         } else if origin == Origin::Client && rid.node == self.cfg.node_id {
             let mutates: Vec<Ino> = keys.inos.iter().copied().collect();
@@ -1304,6 +1323,7 @@ impl Core {
         // grant must end before the rotation goes out.
         if origin == Origin::Client
             && !settle
+            && !only_settle
             && tag.0.iter().any(|t| {
                 replica.locks().rotation_pending(t.grant) || replica.locks().doubt_gated(t.grant)
             })
@@ -1332,6 +1352,8 @@ impl Core {
             // (A placeholder's settle runs for one settle window; unanswered,
             // it ends in doubt and the drain settles again.)
             self.dl_t().settle_window
+        } else if only_settle {
+            self.dl_t().client_deadline
         } else if Self::settles(origin, policy) {
             self.dl_t().client_deadline - self.dl_t().settle_window
         } else {
@@ -1379,7 +1401,7 @@ impl Core {
         // `send_forward` sends to a designee is marked from then on, as any.
         let resubmitted =
             !matches!(origin, Origin::Replay { .. }) && self.in_doubt_rids.remove(&rid);
-        let in_doubt = matches!(origin, Origin::Replay { .. }) || resubmitted;
+        let in_doubt = matches!(origin, Origin::Replay { .. }) || resubmitted || only_settle;
         // An entry, even with no keys left, says the rid was in an inbox.
         let in_doubt_batch = self.in_doubt_batches.remove(&rid);
         let was_in_inbox = in_doubt_batch.is_some();
@@ -1393,10 +1415,7 @@ impl Core {
             // (A fast-path in-doubt resubmission, `Event::SubmitInDoubt`,
             // put `TOUCHED_UNKNOWN` there itself.)
             self.in_doubt_touched.remove(&rid).unwrap_or(0)
-        } else if rid.node == self.cfg.node_id
-            && (rid.incarnation < self.cfg.incarnation
-                || self.in_doubt_evicted_max.is_some_and(|m| rid <= m))
-        {
+        } else if self.history_lost(rid) {
             TOUCHED_UNKNOWN
         } else {
             0
@@ -1466,7 +1485,7 @@ impl Core {
                 deps,
                 also_client: false,
                 deps_held: false,
-                wide: if settle { None } else { wide },
+                wide: if settle || only_settle { None } else { wide },
                 wide_counted: false,
                 submitted: now.wait,
                 history: Vec::new(),
@@ -1507,18 +1526,24 @@ impl Core {
         // names each grant under its current id here from the start; the
         // sends and probes do it again (`map_tag_ids`).
         self.map_tag_ids(rid, replica);
-        if settle {
+        if settle || only_settle {
             // Plan 46 M0.2 (R5): settled from the start; nothing of the
             // op's own is ever routed.
             // It gets the same window and cap as a settle that began at a
             // deadline, so the outwait hold applies to it too (I4).
-            let window = self.dl_t().settle_window;
-            let cap = WaitMs(self.dl_t().settle_cap(now.wait.0, now.wait.0));
+            let until = now.wait.plus(tries_for);
+            let cap = WaitMs(self.dl_t().settle_cap(now.wait.0, until.0));
             if let Some(c) = self.clients.get_mut(&rid) {
                 c.settle = true;
-                c.settle_until = now.wait.plus(window);
+                c.settle_until = until;
                 c.settle_cap = cap;
                 c.settle_began = now.wait;
+            }
+            if only_settle {
+                self.stats.lapsed_submits_settled += 1;
+                if self.begin_lapsed_settle(now, rid, replica, out) {
+                    return;
+                }
             }
             self.settle_route(now, rid, replica, out);
             return;
@@ -7531,24 +7556,8 @@ impl Core {
                 return;
             }
         };
-        if let Some(outcome) = settled {
-            // ADR-88 (DF2): a class the store cannot record is no `EIO` for
-            // an op whose row stands; until the doubt wait (phase 3) the op
-            // goes on to its in-doubt end below, as on main.
-            match self.completed_source(replica, rid) {
-                Ok(source) => {
-                    self.stats.forward_indoubt_resolved += 1;
-                    tracing::debug!(
-                        node = self.cfg.node_id,
-                        ?rid,
-                        "deadline: the log answered the op; not in doubt"
-                    );
-                    self.park_settled_acceptance(now, rid, &outcome, replica, out);
-                    self.finish_as(now, rid, outcome, source, replica, out);
-                    return;
-                }
-                Err(_) => self.stats.held_unrecorded += 1,
-            }
+        if settled.is_some_and(|outcome| self.tell_settled(now, rid, outcome, replica, out)) {
+            return;
         }
         let c = self.clients.get(&rid).expect("present");
         if second || !Self::settles(c.origin, c.policy) {
@@ -9744,6 +9753,65 @@ impl Core {
             return self.ack_need_at(first);
         }
         self.ack_need(position)
+    }
+
+    /// Tell the program the `outcome` that [`Self::settled_outcome`] found.
+    ///
+    /// ADR-88 (DF2): `false` if the store cannot record its class: that is no
+    /// `EIO` for an op whose row stands. Until the doubt wait (phase 3) the op
+    /// goes on as if nothing had been found.
+    fn tell_settled(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        outcome: MutateOutcome,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let Ok(source) = self.completed_source(replica, rid) else {
+            self.stats.held_unrecorded += 1;
+            return false;
+        };
+        self.stats.forward_indoubt_resolved += 1;
+        tracing::debug!(
+            node = self.cfg.node_id,
+            ?rid,
+            "the log answered the op; not in doubt"
+        );
+        self.park_settled_acceptance(now, rid, &outcome, replica, out);
+        self.finish_as(now, rid, outcome, source, replica, out);
+        true
+    }
+
+    /// ADR-91: `rid`, asked before, came back with a tag that no longer covers
+    /// what it writes. `true` if its outcome is known here and told. Else the
+    /// sequencer is asked (one that cannot be read is no "nothing ran").
+    fn begin_lapsed_settle(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        match self.settled_outcome(rid, replica) {
+            Ok(Some(outcome)) => {
+                if self.tell_settled(now, rid, outcome, replica, out) {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(node = self.cfg.node_id, ?rid, %error, "the rid's outcome could not be read: its sequencer is asked");
+            }
+        }
+        if self
+            .clients
+            .get(&rid)
+            .is_some_and(|c| !c.inbox_keys.is_empty())
+        {
+            self.settle_withdraw_first(now, rid, out);
+        }
+        false
     }
 
     /// Plan 41 P41-01: an acceptance `settled_outcome` found at a lease

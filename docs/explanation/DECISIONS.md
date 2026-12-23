@@ -10528,7 +10528,14 @@ live grant, judged exactly at its owner, after the next holder's writes
   op was tagged for (each token carries the set it was minted for, a local
   field, never on the wire); owners it cannot know count as any lock on the
   inode (fail closed). A holder's untagged own op is not refused: the engine
-  always tags it (`current_tag_for`), the core cannot tell. A reissue names only the captured lineage: once
+  always tags it (`current_tag_for`), the core cannot tell. An op that was
+  asked before under its rid is not refused here (amended 2026-12-23): it may
+  have run, and the engine issues a refused op again under a new rid, over
+  whatever was written since. It is settled instead: the program is told the
+  recorded outcome, or `EIO` at the deadline, and it does not run again
+  (`Stats::lapsed_submits_settled`). An earlier copy of it may still land, so it
+  is registered all the same (`register_asked_op`): its files' grants are not
+  released while it is asked for. A reissue names only the captured lineage: once
   the file's held grant is another lineage (it lapsed and the file was
   locked again), the reissue is refused. Every receiver checks every token;
   a tag holds at most (minters) + (inodes mutated under a lock), 1 to 3 for

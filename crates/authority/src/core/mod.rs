@@ -2916,6 +2916,9 @@ pub struct Stats {
     /// forward, because a cluster-lock grant they were issued under had
     /// ended. Nothing was journaled.
     pub lock_lapsed_refusals: u64,
+    /// Own ops whose tag no longer covered what they write (ADR-91's guard)
+    /// and that were asked before: settled instead of refused.
+    pub lapsed_submits_settled: u64,
     pub unacked_replays_refused: u64,
     /// Plan 43 C2a: definitive answers this node gave as a sequencer, by
     /// the rule they waited for (`ACK_COUNTERS`: group, final, singleton,

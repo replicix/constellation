@@ -4016,12 +4016,47 @@ impl LockTables {
         tag: &LockTag,
     ) -> Result<(), OwnerFenced> {
         let mut g = self.lock();
-        if !tag.is_empty() && !self.no_file_token_guard.load(Ordering::Relaxed) {
-            if let Err(e) = g.file_token_guard(mutates, tag) {
-                g.stats.file_token_refusals += 1;
-                return Err(e);
-            }
+        self.guard_op(&mut g, mutates, tag)?;
+        self.add_op(&mut g, rid, gate, mutates, tag);
+        Ok(())
+    }
+
+    /// [`Self::register_op`] for an op that was asked before under `rid`: an
+    /// earlier copy of it may still land, so it is registered in any case, and
+    /// the grants of its files are not released while the core has it. `Err`:
+    /// the guard refuses the tag. The caller asks what became of the op and
+    /// does not run it.
+    pub fn register_asked_op(
+        &self,
+        rid: crate::rid::Rid,
+        gate: Vec<u64>,
+        mutates: &[u64],
+        tag: &LockTag,
+    ) -> Result<(), OwnerFenced> {
+        let mut g = self.lock();
+        let guarded = self.guard_op(&mut g, mutates, tag);
+        self.add_op(&mut g, rid, gate, mutates, tag);
+        guarded
+    }
+
+    /// The guard of [`Self::register_op`].
+    fn guard_op(&self, g: &mut Inner, mutates: &[u64], tag: &LockTag) -> Result<(), OwnerFenced> {
+        if tag.is_empty() || self.no_file_token_guard.load(Ordering::Relaxed) {
+            return Ok(());
         }
+        g.file_token_guard(mutates, tag)
+            .inspect_err(|_| g.stats.file_token_refusals += 1)
+    }
+
+    /// The registration of [`Self::register_op`].
+    fn add_op(
+        &self,
+        g: &mut Inner,
+        rid: crate::rid::Rid,
+        gate: Vec<u64>,
+        mutates: &[u64],
+        tag: &LockTag,
+    ) {
         // The whole files the op's process works on: every inode its lock
         // owners hold a lock on (those the tag's grants were minted for) and
         // each token grant's own inode, beside the op's own.
@@ -4086,7 +4121,6 @@ impl LockTables {
         }
         self.core_ops_n
             .store(g.core_ops.len() + g.core_op_mut.len(), Ordering::Relaxed);
-        Ok(())
     }
 
     /// ADR-91 R1(c): the core has this node's own client op `rid`, untagged

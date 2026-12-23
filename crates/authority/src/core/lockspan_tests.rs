@@ -5414,3 +5414,397 @@ fn xf_any_release(out: &[Action]) -> bool {
         .iter()
         .any(|(_, m)| matches!(m, PeerMsg::LockReleased { ino: 8, .. }))
 }
+
+/// Carry the messages between node 2 and node 1 (from `out` on), firing what is
+/// due, until node 2's program is answered for `rid`: the answer. The log
+/// brings `rows` to node 2 after a while.
+fn xf_until_told(x: &mut Xf, rid: Rid, mut out: Vec<Action>, rows: &[LogRecord]) -> ClientReply {
+    for round in 0..20_000 {
+        if let Some((_, reply)) = replies(&out).into_iter().find(|(r, _)| *r == rid) {
+            return reply.clone();
+        }
+        let mut next = Vec::new();
+        sync(&x.hcell, &x.holder);
+        for (to, msg) in sends(&out) {
+            if to != 1 {
+                continue;
+            }
+            let msg = msg.clone();
+            let answers = x.holder.step_archived(Event::Peer { from: 2, msg });
+            for (to, msg) in sends(&answers) {
+                if to == 2 {
+                    let msg = msg.clone();
+                    next.extend(x.r.step(Event::Peer { from: 1, msg }));
+                }
+            }
+        }
+        x.holder.advance(10);
+        next.extend(xf_run(x, 10));
+        if round == 10 && !rows.is_empty() {
+            let seq = Replica::applied_seq(&x.r.meta).unwrap() + 1;
+            next.extend(apply_foreign_segment(&mut x.r, 1, seq, rows));
+            let now = x.r.clk();
+            x.r.core.answer_awaiting_log(now, &x.r.meta, &mut next);
+        }
+        out = next;
+    }
+    panic!("{rid:?} was never answered");
+}
+
+/// `op` of a program of node 2 runs at node 1 and its answer is lost; then
+/// `newer` runs at node 1. File 8 was locked anew at node 2 meanwhile, so the
+/// tag lacks its grant when node 2 asks again for the same rid (ADR-91's
+/// guard). Told `LockLapsed` ("nothing ran"), the engine issues the op again
+/// under a new rid, as here. Returns what the program is told.
+fn xf_asked_again(x: &mut Xf, before: &[MutateOp], op: MutateOp, newer: MutateOp) -> ClientReply {
+    let author = Meta::open_in_memory().unwrap();
+    for op in before {
+        constellation_meta::execute_mutate(&author, op, None).unwrap();
+    }
+    let rows = Replica::take_journal(&author, usize::MAX).unwrap();
+    let rows: Vec<LogRecord> = rows.into_iter().map(|(_, r)| r).collect();
+    for m in [&x.holder.meta, &x.r.meta] {
+        let next = Replica::applied_seq(m).unwrap() + 1;
+        Replica::apply_segment(m, next, 1, 0, &[], &[], &rows).unwrap();
+    }
+    let submit = |x: &mut Xf, rid, tag: &LockTag| {
+        x.r.meta.locks().tag_begin(tag, x.r.clk());
+        sync(&x.cell, &x.r);
+        x.r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: op.clone(),
+            tag: tag.clone(),
+        })
+    };
+    let tag = xf_fixed_tag(x, 5, &[8]);
+    let rid = x.r.rid(1);
+    let sent = submit(x, rid, &tag);
+    let fwd = sends(&sent)
+        .into_iter()
+        .find(|(to, m)| *to == 1 && matches!(m, PeerMsg::MutateRequest { .. }))
+        .map(|(_, m)| m.clone())
+        .expect("sent to node 1");
+    let (first, _) = xf_judge(x, &fwd);
+    let MutateOutcome::Accepted { records, .. } = first else {
+        panic!("{first:?}");
+    };
+    let mut doubted = Vec::new();
+    let now = x.r.clk();
+    x.r.core.finish_in_doubt(now, rid, &x.r.meta, &mut doubted);
+    constellation_meta::execute_mutate(&x.holder.meta, &newer, None).unwrap();
+    let until = hm(x.r.now.plus(1_000));
+    let old = LockTag(vec![LockToken::minted(x.gx, until, x.r.clk(), 2)]);
+    // (With what the doubt sent: the rotation of the grants.)
+    let mut out: Vec<Action> = doubted
+        .into_iter()
+        .filter(|a| matches!(a, Action::Send { .. }))
+        .collect();
+    out.extend(submit(x, rid, &old));
+    let deferred = x.r.core.stats.lock_rotation_deferred_ops;
+    assert_eq!(deferred, 0, "the question waits for a rotation");
+    let told = xf_until_told(x, rid, out, &records);
+    if matches!(told, ClientReply::Outcome(MutateOutcome::LockLapsed)) {
+        let again = x.r.rid(2);
+        let out = submit(x, again, &tag);
+        xf_until_told(x, again, out, &[]);
+    }
+    told
+}
+
+fn xf_file(name: &str, ino: u64) -> MutateOp {
+    MutateOp::Create {
+        parent: ROOT_INO,
+        name: name.into(),
+        ino,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    }
+}
+
+fn xf_attr(size: Option<u64>, mtime_ns: Option<i64>) -> MutateOp {
+    MutateOp::Setattr {
+        ino: 8,
+        mode: None,
+        uid: None,
+        gid: None,
+        size,
+        atime_ns: None,
+        mtime_ns,
+    }
+}
+
+/// ADR-91: a write that ran, asked again under a tag that lacks its file's
+/// grant, does not run once more over what was written since: node 1 says that
+/// it took effect.
+#[test]
+fn a_write_asked_again_does_not_replace_a_newer_one() {
+    let mut x = xf_setup(5, false);
+    let ops = (xf_attr(None, Some(1)), xf_attr(None, Some(2)));
+    let told = xf_asked_again(&mut x, &[xf_file("f", 8)], ops.0, ops.1);
+    let (attr, _) = x.holder.meta.getattr_stamped(8).unwrap().unwrap();
+    assert_eq!(attr.mtime_ns, 2, "the newer write is gone");
+    assert!(
+        matches!(told, ClientReply::Outcome(MutateOutcome::Accepted { .. })),
+        "{told:?}"
+    );
+}
+
+/// The same for a truncation: it does not cut what was written since.
+#[test]
+fn a_truncation_asked_again_does_not_cut_a_newer_write() {
+    let mut x = xf_setup(5, false);
+    let ops = (xf_attr(Some(0), None), xf_attr(Some(10), None));
+    let told = xf_asked_again(&mut x, &[xf_file("f", 8)], ops.0, ops.1);
+    let (attr, _) = x.holder.meta.getattr_stamped(8).unwrap().unwrap();
+    assert_eq!(attr.size, 10, "the newer content is gone");
+    assert!(
+        matches!(told, ClientReply::Outcome(MutateOutcome::Accepted { .. })),
+        "{told:?}"
+    );
+}
+
+/// The same for a rename: a file created since under the old name does not take
+/// the place of the renamed one.
+#[test]
+fn a_rename_asked_again_does_not_replace_its_target() {
+    use constellation_meta::MetaStore;
+    let mut x = xf_setup(5, false);
+    let rename = MutateOp::Rename {
+        parent: ROOT_INO,
+        name: "f".into(),
+        new_parent: ROOT_INO,
+        new_name: "g".into(),
+        noreplace: false,
+    };
+    let told = xf_asked_again(&mut x, &[xf_file("f", 8)], rename, xf_file("f", 9));
+    let at = |name| {
+        let attr = x.holder.meta.lookup(ROOT_INO, name).unwrap();
+        attr.map(|a| a.ino)
+    };
+    assert_eq!((at("f"), at("g")), (Some(9), Some(8)));
+    assert!(
+        matches!(told, ClientReply::Outcome(MutateOutcome::Accepted { .. })),
+        "{told:?}"
+    );
+}
+
+/// Node 2, whose owner 5 locks files 7 and 8, and a tag of that owner which
+/// names only file 7's grant: the guard refuses it for file 8.
+fn xf_lapsed() -> (Harness, Cell, LockTag) {
+    let (_holder, mut r) = pair();
+    r.core.locks_start(r.clk(), &r.meta, &mut Vec::new());
+    let cell = clocked(&r);
+    let grant = |seq| GrantId { node: 1, seq };
+    for (ino, seq) in [(7, 1), (8, 2)] {
+        r.meta.locks().install_held(ino, held_of(&r, grant(seq)));
+        assert_eq!(lock(&r, &cell, ino, 5, (0, 9)), LocalOutcome::Done);
+    }
+    let tag = LockTag(vec![LockToken::window(grant(1), 1_000_000)]);
+    r.meta.locks().tag_begin(&tag, r.clk());
+    (r, cell, tag)
+}
+
+/// ADR-91's guard at the submission: refused at once is only an op that nobody
+/// asked before. Otherwise its outcome is told if it is known here, and the op
+/// is in doubt at its deadline if nobody answers. It is never run from here.
+#[test]
+fn an_op_asked_before_is_not_refused_for_its_token() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Before {
+        Never,
+        /// Its outcome is in the log.
+        InTheLog,
+        /// Nobody says what became of it.
+        InDoubt,
+        /// The same, and a batch with it is in an inbox.
+        InAnInbox,
+        /// Under an earlier process of this node.
+        EarlierProcess,
+    }
+    for before in [
+        Before::Never,
+        Before::InTheLog,
+        Before::InDoubt,
+        Before::InAnInbox,
+        Before::EarlierProcess,
+    ] {
+        let (mut r, cell, tag) = xf_lapsed();
+        let mut rid = r.rid(1);
+        match before {
+            Before::Never => {}
+            Before::InTheLog => {
+                r.core.note_in_doubt(rid);
+                let next = Replica::applied_seq(&r.meta).unwrap() + 1;
+                let row = [LogRecord::Completed { rid }];
+                Replica::apply_segment(&r.meta, next, 1, 0, &[], &[], &row).unwrap();
+            }
+            Before::InDoubt => r.core.note_in_doubt(rid),
+            Before::InAnInbox => {
+                r.core.note_in_doubt(rid);
+                let key = constellation_store_s3::inbox::InboxKey {
+                    epoch: 1,
+                    node: 2,
+                    n: 1,
+                };
+                r.core.in_doubt_batches.insert(rid, vec![key]);
+            }
+            Before::EarlierProcess => rid.incarnation -= 1,
+        }
+        let mut out = r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: setattr(8),
+            tag,
+        });
+        let mut waited = 0;
+        while replies(&out).is_empty() {
+            let c = r.core.clients.get(&rid).expect("the op goes on");
+            assert!(c.settle, "{before:?}: it may run");
+            let withdraws = c.withdraw.is_some();
+            assert!(
+                waited > 0 || withdraws == (before == Before::InAnInbox),
+                "{before:?}: withdraws its batch: {withdraws}"
+            );
+            assert!(waited < 1_000_000, "{before:?}: never answered");
+            r.advance(100);
+            sync(&cell, &r);
+            waited += 100;
+            out = fire_all(&mut r);
+        }
+        let answers = replies(&out);
+        let [(answered, reply)] = answers.as_slice() else {
+            panic!("{before:?}: {out:?}");
+        };
+        assert_eq!(*answered, rid);
+        let ok = match before {
+            Before::Never => {
+                waited == 0 && matches!(reply, ClientReply::Outcome(MutateOutcome::LockLapsed))
+            }
+            Before::InTheLog => {
+                waited == 0 && matches!(reply, ClientReply::Outcome(MutateOutcome::Accepted { .. }))
+            }
+            Before::InDoubt | Before::EarlierProcess => {
+                waited >= r.core.dl_t().client_deadline && matches!(reply, ClientReply::InDoubt)
+            }
+            // (No tombstone can be written here: that ends a settle earlier.)
+            Before::InAnInbox => waited > 0 && matches!(reply, ClientReply::InDoubt),
+        };
+        assert!(ok, "{before:?}: {reply:?} after {waited} ms");
+        assert_eq!(
+            r.core.stats.lapsed_submits_settled,
+            u64::from(before != Before::Never)
+        );
+    }
+}
+
+/// The outcome of an op asked before cannot be read when it comes back with a
+/// tag that no longer covers its file. It is asked for all the same: it neither
+/// runs here once this node has the lease, nor leaves as an op while S3 stalls.
+#[test]
+fn an_op_asked_before_never_runs_when_its_outcome_cannot_be_read() {
+    use constellation_meta::{armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests};
+    const ROW: &str = "completed_outcome";
+    for s3_stalls in [false, true] {
+        let (mut r, cell, tag) = xf_lapsed();
+        constellation_meta::execute_mutate(&r.meta, &xf_file("f", 8), None).unwrap();
+        r.archive_lands();
+        let rid = r.rid(1);
+        r.core.note_in_doubt(rid);
+        fail_reads_on_this_thread_for_tests(ROW, 0, 1_000);
+        let mut out = r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: xf_attr(None, Some(1)),
+            tag,
+        });
+        assert!(armed_read_faults_for_tests(ROW) < 1_000, "no read failed");
+        fail_reads_on_this_thread_for_tests(ROW, 0, 0);
+        if s3_stalls {
+            out.extend(r.step(Event::OwnS3 {
+                stalled: true,
+                peers_reach_s3: Some(true),
+            }));
+        } else {
+            r.hold(2, None);
+            let now = r.clk();
+            r.core.lease_path(now, rid, &r.meta, &mut out);
+            r.core.on_acquire_finished(now, true, &r.meta, &mut out);
+        }
+        for _ in 0..200 {
+            r.advance(100);
+            sync(&cell, &r);
+            out.extend(fire_all(&mut r));
+            out.extend(r.archive_lands());
+        }
+        let sent: Vec<bool> = sends(&out)
+            .into_iter()
+            .filter_map(|(_, m)| match m {
+                PeerMsg::MutateRequest { rid: x, settle, .. } if *x == rid => Some(*settle),
+                _ => None,
+            })
+            .collect();
+        assert!(sent.iter().all(|settle| *settle), "sent as an op: {sent:?}");
+        assert!(!s3_stalls || !sent.is_empty(), "nobody was asked");
+        let (attr, _) = r.meta.getattr_stamped(8).unwrap().unwrap();
+        assert_ne!(attr.mtime_ns, 1, "it ran (S3 stalls: {s3_stalls})");
+        let told = replies(&out).into_iter().find(|(x, _)| *x == rid);
+        assert!(
+            s3_stalls
+                || matches!(
+                    told,
+                    Some((_, ClientReply::Outcome(MutateOutcome::Abandoned)))
+                ),
+            "{told:?}"
+        );
+    }
+}
+
+/// An op of an earlier process of this node is asked for (its tag lacks file 8's
+/// grant), and the caller gives up. A copy of it, sent before, may still land:
+/// file 8's grant is not released until node 1 has answered. (Nothing else holds
+/// it: ADR-86's gates are those of a doubt that this process noted.)
+#[test]
+fn a_lapsed_op_asked_for_holds_its_files_release() {
+    let mut x = xf_setup(5, false);
+    let window = 200;
+    let until = hm(x.r.now.plus(window));
+    let tag = LockTag(vec![LockToken::minted(x.gx, until, x.r.clk(), 2)]);
+    let mut rid = x.r.rid(1);
+    rid.incarnation -= 1;
+    let counted = x.r.meta.locks().ino_begin(&[8]);
+    x.r.meta.locks().tag_begin(&tag, x.r.clk());
+    sync(&x.cell, &x.r);
+    let out = x.r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: setattr(8),
+        tag: tag.clone(),
+    });
+    let ask = sends(&out)
+        .into_iter()
+        .find_map(|(to, m)| (to == 1).then(|| m.clone()))
+        .expect("node 1 is asked");
+    let mut copy = ask.clone();
+    let PeerMsg::MutateRequest { settle, req, .. } = &mut copy else {
+        panic!("{ask:?}");
+    };
+    assert!(*settle, "sent as an op");
+    (*settle, *req) = (false, OpId(1));
+    let locks = x.r.meta.locks();
+    locks.tag_end(&tag, false, x.r.clk());
+    locks.ino_end(&counted, true, Some(rid), Some(until.0), x.r.clk());
+
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none(), "released at once");
+    let all = xf_run(&mut x, 2 * window);
+    assert!(x.r.core.clients.contains_key(&rid), "the asking ended");
+    let released = xf_released(&all, x.gy).is_some();
+    let (outcome, passed) = xf_judge(&mut x, &copy);
+    assert!(passed, "the copy did not land: {outcome:?}");
+    assert!(!released, "released, and the copy landed after it");
+    let mut all = xf_answer(&mut x, &ask);
+    all.extend(xf_run(&mut x, 1_000));
+    assert!(xf_released(&all, x.gy).is_some(), "not released: {all:?}");
+}
