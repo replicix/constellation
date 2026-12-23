@@ -8366,6 +8366,13 @@ impl Meta {
             Some(args) if reappends_own => self.own_delegate_rows_tx(&tx, args.own_gens)?,
             _ => Vec::new(),
         };
+        // Without a tail nothing goes back: of a stream with a hole (a rebuild took
+        // the next row for the log) all rows replay by rid, and a
+        // claim must not release the generation behind them.
+        let holed_gens = match strand {
+            Some(args) if tails.is_empty() => self.holed_own_gens_tx(&tx, args.own_gens)?,
+            _ => Vec::new(),
+        };
         // W6: the replays the strand queues, found by the queue before and
         // after it (only with an own ungated row past `through` to judge).
         let queued_before: HashSet<Rid> = if own_ungated_past.is_empty() {
@@ -8736,6 +8743,9 @@ impl Meta {
                 &mut own_journaled,
             )?;
         }
+        for gen in &holed_gens {
+            local::mark_deleg_claim_replayed_tx(&mut tx, &self.local, *gen);
+        }
         if !part.work && tails.is_empty() && member == Default::default() && !facts_noted {
             // Nothing to strand and no tail: nothing to commit.
             return Ok(report);
@@ -8864,6 +8874,28 @@ impl Meta {
             });
         }
         Ok(out)
+    }
+
+    /// Those of `gens` that gave out an index the log lacks and whose next row
+    /// for the log is not in the journal.
+    fn holed_own_gens_tx(
+        &self,
+        tx: &SingleWriterWriteTx,
+        gens: &[u64],
+    ) -> Result<Vec<u64>, MetaError> {
+        let number = |key: String| -> Result<u64, MetaError> {
+            Ok(crate::store::kv_number_tx(tx, &self.local, &key)?.unwrap_or(0))
+        };
+        let mut holed = Vec::new();
+        for gen in gens {
+            let next = number(local::deleg_log_idx_key(*gen))? + 1;
+            if number(local::deleg_idx_key(*gen))? >= next
+                && local::journal_origins_at(tx, self, *gen, next)?.is_empty()
+            {
+                holed.push(*gen);
+            }
+        }
+        Ok(holed)
     }
 
     /// Plan 43 C3 item 3 (§5.4: a delegate that takes the root over): this

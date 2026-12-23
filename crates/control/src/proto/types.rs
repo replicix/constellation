@@ -267,6 +267,11 @@ pub struct StickyStreamStatus {
     pub age_ms: u64,
     /// This node holds it.
     pub mine: bool,
+    /// This node holds it, and a rebuild of its replica took this row before it
+    /// was in the log. The stream is ending: the root takes nothing after the
+    /// row, and what this node answered after it runs again after the end.
+    #[serde(default)]
+    pub lost_row: Option<u64>,
 }
 
 /// Plan 46 M1.3 step 17: the last non-stealable subtrees to leave their

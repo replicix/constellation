@@ -11259,6 +11259,16 @@
           "description": "`sticky` or `designated`.",
           "type": "string"
         },
+        "lost_row": {
+          "default": null,
+          "description": "This node holds it, and a rebuild of its replica took this row before it\nwas in the log. The stream is ending: the root takes nothing after the\nrow, and what this node answered after it runs again after the end.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "mine": {
           "description": "This node holds it.",
           "type": "boolean"

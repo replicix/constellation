@@ -2595,6 +2595,7 @@ fn sticky_status(
                 kind: s.kind.to_string(),
                 age_ms: s.age_ms,
                 mine: s.mine,
+                lost_row: s.lost_row,
             })
             .collect(),
         ended: constellation_authority::StickyEnd::ALL
@@ -2641,6 +2642,7 @@ mod sticky_status_tests {
                 kind: "sticky",
                 age_ms: 12_000,
                 mine: false,
+                lost_row: Some(3),
             }],
             last_sticky_end: Some(("command".to_string(), 6, vec![4], 3_000)),
             ..DelegView::default()
@@ -2656,6 +2658,7 @@ mod sticky_status_tests {
         );
         assert_eq!(s.paths, ["/d5", "/d6"]);
         assert!(!s.mine);
+        assert_eq!(s.lost_row, Some(3));
         let names: Vec<&str> = st.ended.iter().map(|(n, _)| n.as_str()).collect();
         let want: Vec<&str> = StickyEnd::ALL.iter().map(|e| e.name()).collect();
         assert_eq!(names, want);

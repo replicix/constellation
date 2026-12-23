@@ -2131,6 +2131,28 @@ impl Core {
         Ok(gens.into_iter().collect())
     }
 
+    /// Those of `gens` that gave out an index the log lacks and whose next row
+    /// for the log is not in the journal: a rebuild of the replica took it.
+    pub(super) fn gens_with_a_hole(
+        gens: &[u64],
+        replica: &dyn Replica,
+    ) -> Result<Vec<u64>, constellation_meta::MetaError> {
+        let mut holed = Vec::new();
+        for gen in gens {
+            // (Before the rows: an index comes with its row.)
+            let given_out = replica.delegate_idx(*gen);
+            let next = replica.try_log_stream_idx(*gen)? + 1;
+            if given_out < next {
+                continue;
+            }
+            let rows = replica.stream_rows_from(*gen, next)?;
+            if rows.first().is_none_or(|(idx, _)| *idx != next) {
+                holed.push(*gen);
+            }
+        }
+        Ok(holed)
+    }
+
     /// The re-ship of a takeover failed (`Meta::reship_at_takeover`):
     /// nothing changed, the gate stays closed and retries every round.
     ///
@@ -2241,14 +2263,20 @@ impl Core {
             // Without a tail the strand still takes this node's own rows of
             // a generation the table does not list (plan 46 M0.4 MUST-1,
             // `Meta::strand_for_takeover_carrying`): they replay by rid.
-            let own_gens: Vec<u64> = if gate.backup_tail_epoch.is_some() {
-                match self.own_journaled_gens(replica) {
-                    Ok(gens) => gens,
-                    Err(error) => return GateStep::Failed(error),
-                }
-            } else {
-                Vec::new()
+            // And those of a stream that lost a row in a rebuild: above the
+            // hole they would skip an index of the stream in the log.
+            let mut own_gens = match self.own_journaled_gens(replica) {
+                Ok(gens) => gens,
+                Err(error) => return GateStep::Failed(error),
             };
+            if gate.backup_tail_epoch.is_none() {
+                match Self::gens_with_a_hole(&own_gens, replica) {
+                    Ok(holed) => own_gens = holed,
+                    Err(error) => {
+                        return GateStep::Failed(format!("reading the own streams' rows: {error}"))
+                    }
+                }
+            }
             // The delegate rows the tail re-applies (its contiguous prefix,
             // `apply_backup_tail`): a committed shadow of one of them here
             // would apply twice; one of a row the tail does not carry stays

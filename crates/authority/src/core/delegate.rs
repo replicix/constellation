@@ -1331,9 +1331,24 @@ pub(crate) struct DelegateState {
     /// generation ended without (`Replica::deps_lost`): never streamed, the
     /// generation stopped before it (`deleg_stream`).
     pub lost_from: Option<u64>,
+    /// A rebuild of the replica took row `lost_from` out of the journal before it
+    /// reached the log ([`Core::deleg_find_row_lost`]): the root takes no row
+    /// above it, so the stream is over and is released below it.
+    pub row_lost: bool,
 }
 
 impl DelegateState {
+    /// The row a rebuild took, for `status`.
+    fn lost_row(&self) -> Option<u64> {
+        self.lost_from.filter(|_| self.row_lost)
+    }
+
+    /// Nothing executes under the stream here again: this node's takeover gate
+    /// ended it, or a rebuild took a row of it.
+    fn over_for_good(&self, replica: &dyn Replica) -> bool {
+        self.row_lost || replica.deleg_ended_at_gate_known(self.gen)
+    }
+
     /// Released whole with a row that a root acknowledged: a subtree the table
     /// still lists for the stream is a grow the release did not see.
     fn released_by_row(&self) -> bool {
@@ -2219,6 +2234,8 @@ pub struct StickyStreamView {
     pub age_ms: u64,
     /// This node holds it.
     pub mine: bool,
+    /// This node holds it and lost this row of it ([`DelegateState::row_lost`]).
+    pub lost_row: Option<u64>,
 }
 
 /// Path B: an install of a generation that waits for an ended
@@ -2400,19 +2417,29 @@ impl Core {
                 },
                 age_ms: self.clk.wait.since(g.granted).max(0) as u64,
                 mine: g.node == me,
+                lost_row: self.dl.mine.get(gen).and_then(DelegateState::lost_row),
             });
         }
         for (gen, d) in &self.dl.mine {
-            if !d.non_stealable || d.dirs.is_empty() || view.sticky.iter().any(|s| s.gen == *gen) {
+            if !d.non_stealable || view.sticky.iter().any(|s| s.gen == *gen) {
+                continue;
+            }
+            // (A stream that lost a row is shown until its end is in the log.)
+            let lost_row = d.lost_row();
+            let released = d.release.iter().flat_map(|r| &r.note.dirs);
+            let released = released.filter(|_| lost_row.is_some());
+            let dirs: BTreeSet<Ino> = d.dirs.iter().chain(released).copied().collect();
+            if dirs.is_empty() {
                 continue;
             }
             view.sticky.push(StickyStreamView {
                 node: me,
                 gen: *gen,
-                dirs: d.dirs.iter().copied().collect(),
+                dirs: dirs.into_iter().collect(),
                 kind: if d.designated { "designated" } else { "sticky" },
                 age_ms: self.clk.honour.since(d.installed).max(0) as u64,
                 mine: true,
+                lost_row,
             });
         }
         view.leave_waits_on = self.dl.leave_waits_on.clone();
@@ -4265,6 +4292,7 @@ impl Core {
                     synced_through: 0,
                     sync_inflight: None,
                     lost_from: None,
+                    row_lost: false,
                 },
             );
             if !own_cut.is_empty() {
@@ -9462,12 +9490,59 @@ impl Core {
         );
     }
 
+    /// Whether the next row of `gen` that the root needs is gone: given out here,
+    /// neither acknowledged nor in the log, and not in the journal. A rebuild of
+    /// the replica took it and queued its operation to run again
+    /// (`Meta::replace_ns_from_rebuilt`). Its index cannot be given to another
+    /// row: the root or a backup may have the first one. So the stream stops, and
+    /// is released below the hole ([`Self::deleg_release_over`]).
+    fn deleg_find_row_lost(&mut self, gen: u64, replica: &dyn Replica) {
+        let Some(d) = self.dl.mine.get(&gen) else {
+            return;
+        };
+        // (A decided drop has its own rule: its record stands for the rows it
+        // names.)
+        if d.over_for_good(replica) || replica.stream_drop_pending(gen) {
+            return;
+        }
+        // (An index that cannot be read says nothing: asked again at the next
+        // look.)
+        let Ok(in_log) = replica.try_log_stream_idx(gen) else {
+            return;
+        };
+        let next = d.streamed_through.max(in_log) + 1;
+        // The index before the row: the fast path journals both in one
+        // transaction off this thread, so a row given out by now is found.
+        if next > replica.delegate_idx(gen) {
+            return;
+        }
+        // The log's index last: a row that left the journal for the log is in it.
+        if replica.delegate_tx_pending(gen, next) != Some(false)
+            || !replica.try_log_stream_idx(gen).is_ok_and(|now| now < next)
+        {
+            return;
+        }
+        let d = self.dl.mine.get_mut(&gen).expect("present");
+        d.lost_from = Some(d.lost_from.map_or(next, |l| l.min(next)));
+        d.row_lost = true;
+        d.stopped = true;
+        self.stats.deleg_rows_lost_stopped += 1;
+        tracing::warn!(
+            node = self.cfg.node_id,
+            gen = %constellation_meta::delegation::GenLabel::of(gen),
+            idx = next,
+            "a rebuild took a row that was not in the log yet: the stream is released \
+             below it, and what follows runs again"
+        );
+    }
+
     /// The first row of `gen` not yet streamed whose dependency was lost
     /// with another generation: a recall answers before it. A row read for
     /// a batch had its lost dependency seen then (`deleg_note_lost_in`);
     /// only the rows no batch has read yet (a batch in flight, past the
     /// window) are read from the journal.
-    fn deleg_find_lost(&mut self, gen: u64, replica: &dyn Replica) -> Option<u64> {
+    pub(super) fn deleg_find_lost(&mut self, gen: u64, replica: &dyn Replica) -> Option<u64> {
+        self.deleg_find_row_lost(gen, replica);
         let d = self.dl.mine.get(&gen)?;
         if let Some(l) = d.lost_from {
             return Some(l);
@@ -9728,9 +9803,9 @@ impl Core {
                                     && !r.held
                                     && now.wait.since(r.left_at) >= (tick * 4) as i64
                             })
+                            && d.over_for_good(replica)
                     })
                     .map(|(g, _)| *g)
-                    .filter(|g| replica.deleg_ended_at_gate_known(*g))
                     .collect()
             };
         for gen in resend {
@@ -9787,6 +9862,9 @@ impl Core {
             // batch: this one goes for them, empty if nothing follows them.
             let shipped_unappended = root == self.cfg.node_id
                 && self.own_rows_in_log_through(gen, from - 1, replica) >= from;
+            if txs.first().is_some_and(|t| t.idx > from) {
+                self.deleg_find_row_lost(gen, replica);
+            }
             self.deleg_note_lost_in(gen, &txs, replica);
             if let Some(l) = self.dl.mine.get(&gen).and_then(|d| d.lost_from) {
                 txs.retain(|t| t.idx < l);
@@ -10417,6 +10495,7 @@ impl Core {
                          (`constellation repair abandon --gen {gen}` ends it at the root's cursor; rows only the group holds are lost)"
                     );
                 }
+                self.answer_waiting_controls(gen, out);
                 if granting && !self.dl.epoch_active {
                     // The core grants again (and so may the answerer).
                     self.dw.reopen(gen);
@@ -12373,7 +12452,7 @@ impl Core {
         if let Some(lost) = self.deleg_find_lost(gen, replica) {
             cut = cut.min(lost - 1);
         }
-        let rebooted = self.dl.mine.get(&gen).is_some_and(|d| d.rebooted);
+        let rebooted = (self.dl.mine.get(&gen)).is_some_and(|d| d.rebooted || d.row_lost);
         let rowless = cut < idx || self.dl.mine.get(&gen).is_some_and(|d| d.stopped);
         tracing::debug!(
             node = me,
@@ -13037,7 +13116,7 @@ impl Core {
         if let Some(l) = lost {
             cut = cut.min(l - 1);
         }
-        let rebooted = self.dl.mine.get(&gen).is_some_and(|d| d.rebooted);
+        let rebooted = (self.dl.mine.get(&gen)).is_some_and(|d| d.rebooted || d.row_lost);
         let seal = capped || rebooted;
         // The rest of the stream goes with it (a rowless release is whole):
         // its locks too.
@@ -15183,10 +15262,11 @@ impl Core {
                     node = self.me(),
                     gen = %constellation_meta::delegation::GenLabel::of(gen),
                     "a delegate released its stream below rows its recorded backup may hold: the generation is not ended without the backup's tail \
-                     (`constellation repair abandon-group --gen {gen}` ends it at the root's cursor; rows only the group holds are lost)"
+                     (`constellation repair abandon --gen {gen}` ends it at the root's cursor; rows only the group holds are lost)"
                 );
             }
         }
+        self.answer_waiting_controls(gen, out);
         // The waiver of the wait for the stream is a window after the
         // group's answer: the timer is at that time when an answer is in hand.
         let mut again = now.wait.plus(window);
@@ -15938,6 +16018,7 @@ impl Core {
                          (`constellation repair abandon --gen {gen}` ends it at the root's cursor; rows only the group holds are lost)"
                     );
                 }
+                self.answer_waiting_controls(gen, out);
                 self.dw.close(gen);
                 self.dw
                     .set_until_closed(gen, now.wait.plus(self.release_seal_window()));
@@ -17083,6 +17164,7 @@ impl Core {
                  (`constellation repair abandon --gen {gen}` ends it at the root's cursor; rows only it held are lost)"
             );
         }
+        self.answer_waiting_controls(gen, out);
         self.dw.close(gen);
         self.dw
             .set_until_closed(gen, now.wait.plus(self.release_seal_window()));
@@ -18889,6 +18971,41 @@ impl Core {
             .controls
             .push(op);
         self.start_recall_for(now, gen, RecallCause::Undelegate, out);
+        self.answer_waiting_controls(gen, out);
+    }
+
+    /// The commands that wait for the end of `gen` are told why it does not come,
+    /// once the generation waits for its recorded backup or a previous root. It
+    /// ends as soon as that node answers, whether a command waits or not.
+    fn answer_waiting_controls(&mut self, gen: u64, out: &mut Vec<Action>) {
+        let Some(g) = self.dl.gens.get_mut(&gen) else {
+            return;
+        };
+        if !g.waiting_for_group || g.ended {
+            return;
+        }
+        let list = |nodes: Vec<NodeId>| {
+            let nodes: Vec<String> = nodes.iter().map(|n| n.to_string()).collect();
+            nodes.join(", ")
+        };
+        let waits_for = if g.prev_blocked {
+            let nodes = list(g.prev_roots.iter().copied().collect());
+            format!("a previous root (node {nodes})")
+        } else {
+            let nodes = list(g.group.strict().to_vec());
+            format!("its recorded backup (node {nodes})")
+        };
+        for op in std::mem::take(&mut g.controls) {
+            out.push(Action::ControlDone {
+                op,
+                result: Err(format!(
+                    "generation {gen} cannot end yet: {waits_for} may hold changes that this \
+                     node lacks, and has not answered. It ends by itself once the node answers. \
+                     If it never comes back: `constellation repair abandon --gen {gen}`, which \
+                     loses the changes only it holds"
+                )),
+            });
+        }
     }
 
     // ------------------------------------------- Leave ends grants first
@@ -19626,7 +19743,7 @@ impl Core {
     /// Level-triggered on the durable mark (every event): a restart installs
     /// the stream stopped again, and a command that ran out of time is made
     /// again.
-    pub(crate) fn deleg_release_gate_stopped(&mut self, now: Now, replica: &dyn Replica) {
+    pub(crate) fn deleg_release_over(&mut self, now: Now, replica: &dyn Replica) {
         if self.lease.held.is_some() || self.lease.epoch_held() {
             return;
         }
@@ -19642,7 +19759,7 @@ impl Core {
                     .get(gen)
                     .is_some_and(|asked| d.dirs.iter().all(|x| asked.contains(x)))
             });
-            if !whole_queued && replica.deleg_ended_at_gate_known(*gen) {
+            if !whole_queued && d.over_for_good(replica) {
                 parts.insert(*gen, d.dirs.iter().copied().collect());
             }
         }
@@ -19671,7 +19788,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        self.deleg_release_gate_stopped(now, replica);
+        self.deleg_release_over(now, replica);
         if self.dl.sticky_cmds.is_empty() {
             return;
         }
@@ -19805,12 +19922,7 @@ impl Core {
                             if t.node == me && t.gen == gen && still.contains(&t.dir)
                     )
             });
-        let (inflight, stopped, refused, streamed) = (
-            d.inflight.is_some(),
-            d.stopped,
-            d.refused,
-            d.streamed_through,
-        );
+        let (inflight, refused, streamed) = (d.inflight.is_some(), d.refused, d.streamed_through);
         let (non_stealable, all_held) = (
             d.non_stealable,
             still.len() == d.dirs.len() && d.grown.is_empty(),
@@ -19822,6 +19934,11 @@ impl Core {
         // release of some subtrees. It waits.
         let cap = self.holder_append_cap(gen, replica);
         let lost = self.deleg_find_lost(gen, replica);
+        // (Read again: a row found lost just now stops the stream.)
+        let Some(d) = self.dl.mine.get(&gen) else {
+            return false;
+        };
+        let (over, row_lost, stopped) = (d.over_for_good(replica), d.row_lost, d.stopped);
         let Some(root) = root else {
             self.deleg_learn_root(now, out);
             return false;
@@ -19830,7 +19947,7 @@ impl Core {
         // the cut its rows reach, whole (`release_subtrees` is rowless for a
         // stopped stream): the holder's own release, the only end a
         // non-stealable generation has when this node lost the lease before
-        // its gate opened (`Core::deleg_release_gate_stopped`).
+        // its gate opened (`Core::deleg_release_over`).
         let holder = self.holder_root();
         let gate_whole = stopped
             && non_stealable
@@ -19838,13 +19955,16 @@ impl Core {
             && !self.lease.held.is_some()
             && !self.lease.epoch_held()
             && holder.is_some_and(|h| h != me)
-            && replica.deleg_ended_at_gate_known(gen);
+            && over;
         let root = if gate_whole {
             holder.unwrap_or(root)
         } else {
             root
         };
-        if (stopped && !gate_whole) || idx > cap || lost.is_some() {
+        // (A row that a rebuild took is no reason: the end below it is the only one
+        // the stream can have.)
+        let below_hole = row_lost && gate_whole;
+        if !below_hole && ((stopped && !gate_whole) || idx > cap || lost.is_some()) {
             tracing::debug!(
                 node = me,
                 gen = %constellation_meta::delegation::GenLabel::of(gen),
@@ -19859,7 +19979,7 @@ impl Core {
         // (The engine's fast path reports what it still has in flight; its
         // subtrees left its view when the command was made.)
         let fast = !self.fast_path_clear(made_at, gen, &still);
-        let drained = !busy && !inflight && !refused && !fast && streamed >= idx;
+        let drained = below_hole || (!busy && !inflight && !refused && !fast && streamed >= idx);
         if !drained {
             tracing::debug!(
                 node = me,

@@ -1597,6 +1597,9 @@ pub struct Stats {
     /// Delegate: generations stopped before a row whose dependency was
     /// lost with another generation (`DelegateState::lost_from`).
     pub deleg_lost_deps_stopped: u64,
+    /// Streams of this node stopped because a rebuild of the replica took a row
+    /// that the log lacked (`DelegateState::row_lost`).
+    pub deleg_rows_lost_stopped: u64,
     /// Root: delegate rows not appended, a dependency lost with its
     /// generation.
     pub deleg_append_deps_lost: u64,

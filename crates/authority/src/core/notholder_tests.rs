@@ -230,7 +230,7 @@ fn a_stopped_stream_is_not_released_while_this_node_holds_the_lease() {
     h.hold(2, None);
     // (Called directly: the next event would be the claim's own release of
     // the stream, a different path.)
-    h.core.deleg_release_gate_stopped(h.clk(), &h.meta);
+    h.core.deleg_release_over(h.clk(), &h.meta);
     assert!(
         h.core.dl.sticky_cmds.is_empty(),
         "a release was queued under this node's own lease"
@@ -323,7 +323,7 @@ fn a_partial_command_does_not_stand_for_the_whole_release() {
         idle: 0,
         why: StickyEnd::Command,
     });
-    h.core.deleg_release_gate_stopped(h.clk(), &h.meta);
+    h.core.deleg_release_over(h.clk(), &h.meta);
     assert_eq!(
         h.core.dl.sticky_cmds.len(),
         2,

@@ -6552,6 +6552,16 @@ ahead of rows it covers.
   release row ships: the end of the wait journals the end, and the state stays
   while the row is in the journal and not in the log (ADR-55, restart and
   claim; `Core::release_row_unshipped`). The bound itself is unchanged.
+- **A stream with a hole** (a rebuild of the holder's replica took a row that
+  the log lacks, and queued its operation to run again) has no other end than one
+  below the hole: the root takes no row above it, and its index cannot be given
+  out again, for the root or a backup may have the first row. The holder ends it
+  itself (`Core::deleg_find_row_lost`), without a row and with the group's seal,
+  as at a capped cut: a recorded backup that has the row gives it. What it
+  answered above the end runs again by rid. A holder that claims the lease puts none of
+  the rows above the hole into the log (`Core::gens_with_a_hole`): the gate
+  strands them with or without a predecessor's tail, and the claim has no
+  release row.
 - **The idle release** lives in the core (`Core::idle_release_progress`), not
   an engine module: the engine has no idle state the core lacks. A held sticky
   subtree whose holder's own ops have not touched it for

@@ -1243,6 +1243,18 @@ it by rid (its own retry; nothing is replayed by a server).
   the stamp the previous process wrote, which carries the span it was written
   with, so lowering `CONSTELLATION_READ_DELEGATION_TTL_MS` across a restart
   does not shorten it.
+- **A rebuild of the holder's replica takes a row that the log lacks** (the
+  replica is rebuilt when the log was pruned past it, or after a deposition
+  whose rows cannot be rolled back): the row's operation is queued to run again,
+  but the stream has a hole, and the root takes no row above it. The holder
+  notices the missing row, also at its start, stops the stream and releases it
+  below the hole (`deleg_rows_lost_stopped`). The root ends it once a recorded
+  backup, which may have the row, has answered its seal. Then every operation the
+  holder had answered above the end runs again, in order. Until the end is in
+  the log, `status` on the holder names the directories and the row
+  (`status.delegation.sticky.streams[].lost_row`), and on the root
+  `waiting_for_group` names the wait for a backup. `undelegate` answers with
+  that reason instead of waiting for it.
 - **Delegate crashes, with a recorded backup**: the root has the backup seal,
   drains what it holds, and continues (`delegate-crash-backup`). The
   generation is **not ended before** a member of the latest recorded group

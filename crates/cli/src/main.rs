@@ -4396,14 +4396,21 @@ fn render_sticky(sticky: &api::StickyStatus) -> Vec<String> {
         .streams
         .iter()
         .map(|s| {
-            format!(
+            let line = format!(
                 "{} node {} gen {} age {}s: {}",
                 s.kind,
                 s.node,
                 gen_label(s.gen),
                 s.age_ms / 1000,
                 s.paths.join(", ")
-            )
+            );
+            match s.lost_row {
+                Some(row) => format!(
+                    "{line} (row {row} was lost in a rebuild of this node's replica: the \
+                     stream is ending, and what this node answered in it since runs again)"
+                ),
+                None => line,
+            }
         })
         .collect();
     if let Some(e) = &sticky.last_end {
@@ -5396,6 +5403,7 @@ mod parse_byte_size_tests {
             kind: "sticky".into(),
             age_ms: 12_500,
             mine: false,
+            lost_row: None,
         });
         st.last_end = Some(api::StickyEndStatus {
             reason: "command".into(),
@@ -5406,7 +5414,9 @@ mod parse_byte_size_tests {
         let lines = render_sticky(&st);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains("node 2"), "{}", lines[0]);
-        assert!(lines[0].contains("age 12s: /a, /b"), "{}", lines[0]);
+        assert!(lines[0].ends_with("age 12s: /a, /b"), "{}", lines[0]);
+        st.streams[0].lost_row = Some(4);
+        assert!(render_sticky(&st)[0].contains("/a, /b (row 4 was lost"));
         assert!(lines[1].contains("command"), "{}", lines[1]);
     }
 

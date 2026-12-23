@@ -70552,7 +70552,9 @@ mod deleg_windows_tests {
             })
             .unwrap_or_else(|| panic!("no seal: {out:?}"));
         // The window passes unanswered, twice: the seal is asked again, the
-        // generation is not ended.
+        // generation is not ended. A command that waits for the end hears why.
+        let gs = h.core.dl.gens.get_mut(&7).expect("live");
+        gs.controls.push(OpId(900));
         for round in 0..2 {
             h.advance((h.core.cfg.forward_timeout_ms * 2).max(h.core.cfg.backup_takeover_ms) + 10);
             let mut out = Vec::new();
@@ -70570,6 +70572,11 @@ mod deleg_windows_tests {
                     .any(|(to, m)| *to == 4 && matches!(m, PeerMsg::DelegSeal { .. })),
                 "round {round}: not asked again: {out:?}"
             );
+            let told = out.iter().any(|a| {
+                matches!(a, Action::ControlDone { op: OpId(900), result: Err(e) }
+                    if e.contains("backup (node 4)"))
+            });
+            assert_eq!(told, round == 0, "round {round}: {out:?}");
         }
         assert_eq!(h.core.stats.deleg_seal_waits, 2);
         // Status says so (`delegation.gens[].waiting_for_group`).
@@ -102701,6 +102708,621 @@ mod step5_sticky_release {
         assert_eq!(end, Some(1), "{out:?}");
     }
 
+    /// What the root journaled, in order.
+    fn journal_of(r: &Harness) -> Vec<(u64, LogRecord)> {
+        let batches = r.meta.take_journal_grouped(usize::MAX).unwrap();
+        batches.into_iter().flat_map(|(_, batch)| batch).collect()
+    }
+
+    /// Root 1 ships what it journaled as `segment`, and the holder reads it. The
+    /// records in it.
+    fn holder_reads_the_log(
+        h: &mut Harness,
+        r: &Harness,
+        segment: u64,
+        out: &mut Vec<Action>,
+    ) -> Vec<LogRecord> {
+        let (seqs, records): (Vec<u64>, Vec<LogRecord>) = journal_of(r).into_iter().unzip();
+        let origins = r.meta.journal_origins(&seqs).unwrap();
+        let through = *seqs.last().expect("nothing to ship");
+        let bytes = crate::segment::encode(1, 2, through, &seqs, &origins, &records).unwrap();
+        constellation_meta::MetaStore::ack_journal(&r.meta, through).unwrap();
+        // (The fixtures apply what comes before it to the store alone.)
+        h.core.ship.next_seq = segment;
+        let now = h.clk();
+        h.core
+            .apply_incoming(now, segment, &bytes, &h.meta, out)
+            .unwrap();
+        records
+    }
+
+    /// The holder and root 1 exchange messages, and their timers run, for a second.
+    /// What the holder asked its driver for.
+    fn talk(h: &mut Harness, r: &mut Harness, mut from_holder: Vec<Action>) -> Vec<Action> {
+        let due = |x: &Harness| -> Vec<TimerId> {
+            let now = x.clk().wait;
+            let timers = x.core.timers.iter();
+            timers
+                .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now))
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        for (x, peer) in [(&mut *h, 1), (&mut *r, 3)] {
+            x.step(Event::Peers {
+                registry_complete: true,
+                links: vec![crate::event::PeerLink {
+                    node: peer,
+                    connected: true,
+                    last_seen: None,
+                    rtt_ms: None,
+                    since: None,
+                }],
+                lapses: 0,
+            });
+        }
+        let mut all = Vec::new();
+        for _ in 0..10 {
+            // (A designee's rows leave once they are on its disk.)
+            let synced: Vec<(u64, u64)> = from_holder
+                .iter()
+                .filter_map(|a| match a {
+                    Action::SyncDelegStream { gen, through } => Some((*gen, *through)),
+                    _ => None,
+                })
+                .collect();
+            let mut from_root = Vec::new();
+            for (_, m) in sends(&from_holder).iter().filter(|(to, _)| *to == 1) {
+                let msg = (*m).clone();
+                from_root.extend(r.step(Event::Peer { from: 3, msg }));
+            }
+            all.append(&mut from_holder);
+            for (gen, through) in synced {
+                let (now, mut out) = (h.clk(), Vec::new());
+                h.core
+                    .on_deleg_stream_synced(now, gen, through, true, &h.meta, &mut out);
+                from_holder.extend(out);
+            }
+            // (S3 names root 1 to whoever asks for the holder.)
+            let asked: Vec<OpId> = s3_ops(&all)
+                .iter()
+                .filter(|(op, req)| matches!(req, S3Op::LeaseGet) && h.core.s3.contains_key(op))
+                .map(|(op, _)| *op)
+                .collect();
+            for op in asked {
+                let lease = Lease {
+                    ttl_ms: 30_000,
+                    ..lease_of(1, 2, h.now.0 + 30_000)
+                };
+                let result = S3Result::LeaseGet(Ok(Some((lease, tag()))));
+                from_holder.extend(h.step(Event::S3 { op, result }));
+            }
+            h.advance(100);
+            r.advance(100);
+            r.hold(2, None);
+            for id in due(r) {
+                from_root.extend(r.step(Event::Timer { id }));
+            }
+            for (_, m) in sends(&from_root).iter().filter(|(to, _)| *to == 3) {
+                let msg = (*m).clone();
+                from_holder.extend(h.step(Event::Peer { from: 1, msg }));
+            }
+            for id in due(h) {
+                from_holder.extend(h.step(Event::Timer { id }));
+            }
+        }
+        all
+    }
+
+    /// A sticky stream whose holder's replica was rebuilt from the log while row 1,
+    /// an answered create, was in its journal only. With `later` another op is
+    /// answered after that, above the hole. With `backup`, node 4 is the stream's
+    /// recorded backup. The last returned is row 1.
+    fn holder_rebuilt_with_an_unsent_row(
+        restarts: bool,
+        later: bool,
+        backup: bool,
+    ) -> (
+        Harness,
+        constellation_fs_core::Ino,
+        Vec<LogRecord>,
+        Vec<Action>,
+        constellation_meta::DelegateTx,
+    ) {
+        let mut h = Harness::new(3);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let (a, mut log) = sticky_grant_in_the_log(&h);
+        if backup {
+            let group = LogRecord::DelegateNodeGroup {
+                node: 3,
+                gen: 7,
+                version: 1,
+                backups: vec![4],
+            };
+            Replica::apply_segment(&h.meta, 2, 1, 0, &[], &[], std::slice::from_ref(&group))
+                .unwrap();
+            log.push(group);
+        }
+        let mut sent = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut sent);
+        if backup {
+            let d = h.core.dl.mine.get_mut(&7).unwrap();
+            d.backup = Some(4);
+            d.group_requested = None;
+        }
+        let mut first = create_in(&mut h, a, 1);
+        if backup {
+            // (Its backup has the row, and the answer goes out.)
+            let d = h.core.dl.mine.get_mut(&7).unwrap();
+            d.backup_acked = 1;
+            d.acked_max = 1;
+            first.extend(poke(&mut h));
+        }
+        assert!(answered_ok(&h, &first, 1), "premise: {first:?}");
+        // (What this process still sends is lost: the root hears nothing of row 1.)
+        for x in &first {
+            if let Action::SyncDelegStream { gen, through } = x {
+                let (now, mut out) = (h.clk(), Vec::new());
+                h.core
+                    .on_deleg_stream_synced(now, *gen, *through, false, &h.meta, &mut out);
+                sent.extend(out);
+            }
+        }
+        let row = h
+            .meta
+            .delegate_txs_from(7, 1, usize::MAX)
+            .unwrap()
+            .remove(0);
+        let side = constellation_meta::Meta::open_in_memory().unwrap();
+        Replica::apply_segment(&side, 1 + u64::from(backup), 1, 0, &[], &[], &log).unwrap();
+        h.meta
+            .replace_ns_from_rebuilt(&side, &Default::default())
+            .unwrap();
+        let queued = h.meta.pending_replays().unwrap();
+        assert!(
+            matches!(&queued[..], [q] if q.rid == h.rid(1)),
+            "premise: {queued:?}"
+        );
+        if restarts {
+            sent.clear();
+            h.core = Core::new(h.core.cfg.clone());
+            h.core.start(h.clk(), &h.meta, &mut sent);
+            h.core.lease.cached_holder = Some(1);
+            h.core.delegation_sync(h.clk(), &h.meta, &mut sent);
+        }
+        if later {
+            sent.extend(create_in(&mut h, a, 3));
+        }
+        (h, a, log, sent, row)
+    }
+
+    /// The root ships, the holder reads it and both go on, until the holder has
+    /// nothing left to run or to answer. What the holder asked its driver for, and
+    /// what the root shipped.
+    fn settle(h: &mut Harness, r: &mut Harness) -> (Vec<Action>, Vec<LogRecord>) {
+        let (mut all, mut log, mut segment) = (Vec::new(), Vec::new(), 3);
+        for _ in 0..20 {
+            if !journal_of(r).is_empty() {
+                log.extend(holder_reads_the_log(h, r, segment, &mut all));
+                segment += 1;
+            }
+            all.extend(talk(h, r, Vec::new()));
+            let left = h.meta.pending_replays().unwrap();
+            if left.is_empty() && h.core.clients().next().is_none() && journal_of(r).is_empty() {
+                return (all, log);
+            }
+        }
+        let left = h.meta.pending_replays().unwrap();
+        let clients: Vec<_> = h.core.clients().collect();
+        panic!("still to run again: {left:?}, to answer: {clients:?}");
+    }
+
+    /// How often `log` creates `name`.
+    fn times_made(log: &[LogRecord], name: &str) -> usize {
+        let made = |x: &&LogRecord| match x {
+            LogRecord::Create { name: n, .. } | LogRecord::Mkdir { name: n, .. } => n == name,
+            _ => false,
+        };
+        log.iter().filter(made).count()
+    }
+
+    /// A rebuild of the holder's replica takes an answered row that the root has
+    /// not got. The root takes no row above the hole, so the holder ends the stream
+    /// itself, below it, with no recall and after a restart too, and the answered
+    /// op is done, once; so is one that a client asks for meanwhile. Fails before:
+    /// the stream never ended, and nothing the holder answered reached the root.
+    #[test]
+    fn a_holder_ends_a_stream_that_lost_a_row_in_a_rebuild() {
+        for (restarts, later) in [(false, false), (false, true), (true, false), (true, true)] {
+            let why = format!("restarts {restarts} later {later}");
+            let (mut h, a, log, sent, _) =
+                holder_rebuilt_with_an_unsent_row(restarts, later, false);
+            let mut r = root_from_log(1, &log);
+            let mut all = talk(&mut h, &mut r, sent);
+            let g = r.core.dl.gens.get(&7);
+            assert!(g.is_none_or(|g| g.ended), "{why}: the stream did not end");
+            assert_eq!(h.core.stats.deleg_rows_lost_stopped, 1, "{why}");
+            assert_ne!(h.meta.unshipped().unwrap(), Default::default(), "{why}");
+            let (more, log) = settle(&mut h, &mut r);
+            all.extend(more);
+            assert_eq!(times_made(&log, "f1"), 1, "{why}");
+            assert_eq!(times_made(&log, "f3"), usize::from(later), "{why}");
+            assert_eq!(answered_ok(&h, &all, 3), later, "{why}");
+            assert!(r.meta.lookup(a, "f1").unwrap().is_some(), "{why}");
+        }
+    }
+
+    /// A holder that hangs already: one without the end above had run the queued op
+    /// again in the stream, and answered more above the hole, a directory `d` and a
+    /// file in it among it. With the subtree, `d`, the file and the log.
+    #[allow(clippy::type_complexity)]
+    fn holder_that_answered_above_a_hole() -> (
+        Harness,
+        constellation_fs_core::Ino,
+        constellation_fs_core::Ino,
+        constellation_fs_core::Ino,
+        Vec<LogRecord>,
+    ) {
+        let (h, a, log, _, _) = holder_rebuilt_with_an_unsent_row(false, false, false);
+        let queued = h.meta.pending_replays().unwrap().remove(0);
+        let ino = |dir| h.meta.allocate_ino(dir).unwrap();
+        let (d, f3, f5) = (ino(a), ino(a), ino(a));
+        let create = |parent, name: &str, ino| MutateOp::Create {
+            parent,
+            name: name.into(),
+            ino,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let mkdir = MutateOp::Mkdir {
+            parent: a,
+            name: "d".into(),
+            ino: d,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        let ops = [
+            (1, queued.op.clone()),
+            (3, create(a, "f3", f3)),
+            (4, mkdir),
+            (5, create(d, "in-d", f5)),
+        ];
+        for (seq, op) in &ops {
+            let _off = constellation_meta::AppendGuardScope::off();
+            let tag = constellation_meta::locks::LockTag::NONE;
+            h.meta
+                .delegate_execute(op, Some(h.rid(*seq)), 7, Position::ZERO, &tag, Now::same(0))
+                .unwrap();
+        }
+        h.meta.forget_replay(queued.queue_seq).unwrap();
+        let rows = h.meta.delegate_rows_for_audit(7).unwrap();
+        let at: Vec<u64> = rows.iter().map(|(idx, ..)| *idx).collect();
+        assert_eq!(at, [2, 3, 4, 5], "premise");
+        (h, a, d, f5, log)
+    }
+
+    /// It ends the stream at its start, and all it answered is done once, in order.
+    #[test]
+    fn a_holder_that_starts_with_a_hole_in_its_stream_ends_it() {
+        let (mut h, a, d, f5, log) = holder_that_answered_above_a_hole();
+        let mut r = root_from_log(1, &log);
+        let mut sent = Vec::new();
+        h.core = Core::new(h.core.cfg.clone());
+        h.core.start(h.clk(), &h.meta, &mut sent);
+        h.core.lease.cached_holder = Some(1);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut sent);
+        let mut all = talk(&mut h, &mut r, sent);
+        assert!(r.core.dl.gens.get(&7).is_none_or(|g| g.ended));
+        let f3_there = r.meta.lookup(a, "f3").unwrap();
+        assert!(f3_there.is_none(), "no row above the hole is taken");
+        let (more, log) = settle(&mut h, &mut r);
+        all.extend(more);
+        for name in ["f1", "f3", "d", "in-d"] {
+            assert_eq!(times_made(&log, name), 1, "{name}");
+        }
+        assert_eq!(r.meta.lookup(d, "in-d").unwrap().unwrap().ino, f5);
+        let copy = |x: &Action| matches!(x, Action::ConflictCopy { .. });
+        assert!(!all.iter().any(copy), "nothing was refused");
+    }
+
+    /// The holder `h` starts and takes the lease with no predecessor's tail.
+    fn takes_the_lease(h: &mut Harness) {
+        h.core = Core::new(h.core.cfg.clone());
+        h.core.start(h.clk(), &h.meta, &mut Vec::new());
+        h.hold(
+            2,
+            Some(PendingGate {
+                epoch: 2,
+                takeover: true,
+                marker_shipped: true,
+                drained: false,
+                fast_prev: false,
+                backup_tail_epoch: None,
+                shippable: true,
+                fence_only: false,
+            }),
+        );
+        let now = h.clk();
+        h.core.complete_gate(now, &h.meta, &mut Vec::new());
+    }
+
+    /// Ten seconds as the root. What it did, and what it journaled in all.
+    fn goes_on_as_the_root(h: &mut Harness) -> (Vec<Action>, Vec<LogRecord>) {
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            h.advance(100);
+            h.hold(2, None);
+            let now = h.clk().wait;
+            let timers = h.core.timers.iter();
+            let due: Vec<TimerId> = timers
+                .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in due {
+                out.extend(h.step(Event::Timer { id }));
+            }
+            out.extend(poke(h));
+        }
+        let (seqs, records): (Vec<u64>, Vec<LogRecord>) = journal_of(h).into_iter().unzip();
+        let origins = h.meta.journal_origins(&seqs).unwrap();
+        assert!(origins.iter().all(|(gen, _)| *gen != 7), "{origins:?}");
+        let ends: Vec<u64> = records
+            .iter()
+            .filter_map(|x| match x {
+                LogRecord::DelegateNodeEnded {
+                    gen: 7, through, ..
+                } => Some(*through),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [0], "{records:?}");
+        assert!(h.meta.pending_replays().unwrap().is_empty());
+        (out, records)
+    }
+
+    /// It claims the lease itself, with no predecessor's tail to apply: no row above
+    /// the hole goes into the log, and what it answered is done as the root's own.
+    /// Fails before: the rows shipped under their indices, above the hole.
+    #[test]
+    fn a_holder_with_a_hole_in_its_stream_that_claims_ships_no_row_above_it() {
+        let (mut h, a, d, f5, _) = holder_that_answered_above_a_hole();
+        takes_the_lease(&mut h);
+        let (_, records) = goes_on_as_the_root(&mut h);
+        for name in ["f1", "f3", "d", "in-d"] {
+            assert_eq!(times_made(&records, name), 1, "{name}: {records:?}");
+        }
+        assert!(h.meta.lookup(a, "f1").unwrap().is_some());
+        assert_eq!(h.meta.lookup(d, "in-d").unwrap().unwrap().ino, f5);
+    }
+
+    /// The same with nothing above the lost row: the end does not count it in, and
+    /// another node's change that saw the lost row is not run as if the log had it.
+    #[test]
+    fn a_holder_that_claims_without_its_last_row_ends_the_stream_before_it() {
+        let (mut h, a, ..) = holder_rebuilt_with_an_unsent_row(false, false, false);
+        takes_the_lease(&mut h);
+        let mut deps = Position::ZERO;
+        assert!(deps.streams.raise(7, 1));
+        let rename = |req, deps| Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(req),
+                rid: Rid {
+                    node: 2,
+                    incarnation: 1,
+                    seq: 1,
+                },
+                op: MutateOp::Rename {
+                    parent: a,
+                    name: "f1".into(),
+                    new_parent: a,
+                    new_name: "g1".into(),
+                    noreplace: false,
+                },
+                acked_through: 0,
+                deps,
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 0,
+                touched_gen: 0,
+                inbox_ever: false,
+                echo: None,
+                df: Default::default(),
+            },
+        };
+        let reply = |out: &[Action], asked| {
+            sends(out).into_iter().find_map(|(_, m)| match m {
+                PeerMsg::MutateReply { req, outcome, .. } if *req == OpId(asked) => {
+                    Some(outcome.clone())
+                }
+                _ => None,
+            })
+        };
+        let out = h.step(rename(4, deps));
+        assert_eq!(reply(&out, 4), Some(MutateOutcome::Busy), "the gate");
+        let (_, records) = goes_on_as_the_root(&mut h);
+        assert_eq!(times_made(&records, "f1"), 1, "{records:?}");
+        // It saw a row that is not in the log and never will be: told so, it asks
+        // again without it, and meets the file made as the root's own.
+        assert!(Replica::deps_lost(&h.meta, &deps));
+        let out = h.step(rename(5, deps));
+        assert!(
+            matches!(reply(&out, 5), Some(MutateOutcome::Held { .. })),
+            "{out:?}"
+        );
+        assert!(h.meta.lookup(a, "g1").unwrap().is_none(), "{out:?}");
+        let out = h.step(rename(6, Position::ZERO));
+        assert!(h.meta.lookup(a, "g1").unwrap().is_some(), "{out:?}");
+    }
+
+    /// A row that the fast path writes on its own thread while the core looks for
+    /// a lost one is not lost.
+    #[test]
+    fn a_row_written_while_the_holder_looks_for_a_hole_is_not_lost() {
+        let mut h = Harness::new(3);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let (a, _) = sticky_grant_in_the_log(&h);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut Vec::new());
+        let op = MutateOp::Create {
+            parent: a,
+            name: "f1".into(),
+            ino: h.meta.allocate_ino(a).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let rid = h.rid(1);
+        let Harness { mut core, meta, .. } = h;
+        let meta = std::sync::Arc::new(meta);
+        let writer = meta.clone();
+        constellation_meta::run_before_read_on_this_thread_for_tests(
+            "delegate_idx",
+            Box::new(move || {
+                let _off = constellation_meta::AppendGuardScope::off();
+                let tag = constellation_meta::locks::LockTag::NONE;
+                writer
+                    .delegate_execute(&op, Some(rid), 7, Position::ZERO, &tag, Now::same(0))
+                    .unwrap();
+            }),
+        );
+        assert_eq!(core.deleg_find_lost(7, &*meta), None);
+        assert_eq!(meta.delegate_idx(7).unwrap(), 1, "premise: it was written");
+        let d = &core.dl.mine[&7];
+        assert!(!d.row_lost && !d.stopped);
+    }
+
+    /// A row that a segment carries while the core looks for a lost one is not
+    /// lost, nor is any row when the log's index cannot be read, at either look.
+    #[test]
+    fn a_row_that_ships_meanwhile_or_an_unread_log_index_is_no_hole() {
+        let unread =
+            || constellation_meta::fail_log_stream_idx_reads_on_this_thread_for_tests(7, 1);
+        for (ships_meanwhile, first_fails, second_fails) in [
+            (false, true, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            let mut h = Harness::new(3);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            h.core.lease.cached_holder = Some(1);
+            let (a, _) = sticky_grant_in_the_log(&h);
+            h.core.delegation_sync(h.clk(), &h.meta, &mut Vec::new());
+            create_in(&mut h, a, 1);
+            let row = h
+                .meta
+                .delegate_txs_from(7, 1, usize::MAX)
+                .unwrap()
+                .remove(0);
+            let Harness { mut core, meta, .. } = h;
+            core.dl.mine.get_mut(&7).unwrap().streamed_through = 0;
+            let meta = std::sync::Arc::new(meta);
+            let to = meta.clone();
+            let ships = move || {
+                Replica::apply_segment(&*to, 2, 1, 0, &[], &[(7, 1)], &row.records).unwrap();
+            };
+            if ships_meanwhile {
+                constellation_meta::run_before_read_on_this_thread_for_tests(
+                    "delegate_idx",
+                    Box::new(move || {
+                        ships();
+                        if second_fails {
+                            unread();
+                        }
+                    }),
+                );
+            } else {
+                ships();
+            }
+            if first_fails {
+                unread();
+                assert!(Core::gens_with_a_hole(&[7], &*meta).is_err());
+                unread();
+            }
+            core.deleg_find_lost(7, &*meta);
+            assert!(
+                !core.dl.mine[&7].row_lost,
+                "{ships_meanwhile} {second_fails}"
+            );
+            assert_eq!(meta.log_stream_idx(7).unwrap(), 1, "premise");
+            assert!(!meta.delegate_tx_pending(7, 1).unwrap(), "premise");
+            assert!(Core::gens_with_a_hole(&[7], &*meta).unwrap().is_empty());
+        }
+    }
+
+    /// `undelegate` during it has its answer, and the wait for a backup that does
+    /// not answer shows in `status`. The backup's rows then land, each once: the
+    /// lost row in its place, and the op that ran a second time above it. A backup
+    /// that has nothing but rows above the hole ends the wait too, and none of them
+    /// is taken: the op runs again.
+    #[test]
+    fn a_stream_with_a_hole_waits_for_its_backup_and_takes_its_rows() {
+        for has_the_row in [true, false] {
+            let (mut h, a, log, sent, lost) = holder_rebuilt_with_an_unsent_row(false, false, true);
+            let first = h.meta.pending_replays().unwrap().remove(0);
+            let MutateOp::Create { ino, .. } = first.op else {
+                panic!("{first:?}");
+            };
+            let mut r = root_from_log(1, &log);
+            talk(&mut h, &mut r, sent);
+            talk(&mut h, &mut r, Vec::new());
+            let g = &r.core.dl.gens[&7];
+            assert!(!g.ended, "the backup may have the row");
+            // (Shown once the backup let a window pass.)
+            let named = |r: &Harness| r.core.deleg_view().gens.iter().any(|g| g.2 == 7 && g.7);
+            for _ in 0..30 {
+                if !named(&r) {
+                    talk(&mut h, &mut r, Vec::new());
+                }
+            }
+            assert!(named(&r), "status names the wait");
+            let shown = h.core.deleg_view().sticky;
+            assert!(
+                matches!(&shown[..], [s] if s.lost_row == Some(1) && s.dirs == [a] && s.mine),
+                "{shown:?}"
+            );
+            let out = r.step(Event::Control {
+                op: OpId(900),
+                req: Control::Undelegate { dir: a },
+            });
+            assert!(
+                matches!(answer(&out, 900), Some(Err(e)) if e.contains("abandon")),
+                "{out:?}"
+            );
+            let (&req, _) = r.core.dl.gens[&7].seal_reqs.iter().next().expect("asked");
+            let again = constellation_meta::DelegateTx {
+                idx: 2,
+                ..lost.clone()
+            };
+            r.step(Event::Peer {
+                from: 4,
+                msg: PeerMsg::DelegSealed {
+                    req,
+                    gen: 7,
+                    sealed: true,
+                    txs: if has_the_row {
+                        vec![lost, again]
+                    } else {
+                        vec![again]
+                    },
+                    prev_roots: Vec::new(),
+                },
+            });
+            assert!(r.core.dl.gens.get(&7).is_none_or(|g| g.ended));
+            let there = r.meta.lookup(a, "f1").unwrap().map(|f| f.ino);
+            assert_eq!(there, has_the_row.then_some(ino));
+            let (_, log) = settle(&mut h, &mut r);
+            assert_eq!(times_made(&log, "f1"), 1);
+            assert_eq!(r.meta.lookup(a, "f1").unwrap().unwrap().ino, ino);
+        }
+    }
+
     /// The same for a root that asks for a handover, naming no recall: the
     /// holder has no state to wait on and answers with the end and the rows.
     #[test]
@@ -105423,8 +106045,9 @@ mod step5_sticky_release {
                 let before = Replica::delegate_idx(&h.meta, 7);
                 h.core.dl.mine.get_mut(&7).unwrap().stopped = true;
                 if read_fails {
-                    // (The first read is the one before the fence.)
-                    constellation_meta::fail_reads_on_this_thread_for_tests("delegate_idx", 1, 1);
+                    // (The first two reads: the look for a lost row, and the one
+                    // before the fence.)
+                    constellation_meta::fail_reads_on_this_thread_for_tests("delegate_idx", 2, 1);
                 } else {
                     h.meta.fail_released_whole_syncs_for_tests(1);
                 }
@@ -109789,8 +110412,18 @@ mod step14_release_seal {
         let out = rowless_release(&mut h, 0);
         let req = seal_reqs(&out, 4)[0];
         let timer = timers(&out, TimerKind::DelegReleaseSeal)[0];
-        // The group holds nothing; the end waits for the previous root.
-        h.step(sealed(req, Vec::new()));
+        // The group holds nothing; the end waits for the previous root, and a
+        // command that waits for the end hears so.
+        let gs = h.core.dl.gens.get_mut(&7).unwrap();
+        gs.controls.push(OpId(900));
+        let out = h.step(sealed(req, Vec::new()));
+        assert!(
+            out.iter().any(|a| {
+                matches!(a, Action::ControlDone { op: OpId(900), result: Err(e) }
+                    if e.contains("previous root (node 2)"))
+            }),
+            "{out:?}"
+        );
         assert!(h.core.dl.gens[&7].prev_blocked);
         assert!(!h.core.dl.gens[&7].ended);
         // The retry fires while blocked: it keeps itself armed.
