@@ -1518,6 +1518,9 @@ struct Inner {
     ready: BTreeMap<u64, GrantId>,
     /// ADR-116: how often a view was added ([`LockTables::view_added`]).
     views: u64,
+    /// ADR-116: the position that the last refused lock request waited for in
+    /// vain, for `status`.
+    refused_at: Position,
     /// Node side (phase 2): told when a grant's last tagged mutation in
     /// flight ended, so a release that waits for it goes on at once
     /// ([`LockTables::set_release_wake`]).
@@ -7177,6 +7180,19 @@ impl LockTables {
     /// downgrade of a range that the owner holds goes on.)
     pub fn local_set_when_ready(&self, ino: u64, lock: LocalLock, now: Now) -> LocalOutcome {
         self.local_set_in(ino, lock, now, true)
+    }
+
+    /// A lock request was refused: this replica did not reach `position`, or the
+    /// kernel did not drop the file's pages.
+    pub fn note_not_ready(&self, position: Position) {
+        let mut g = self.lock();
+        g.stats.grants_not_ready += 1;
+        g.refused_at = position;
+    }
+
+    /// The position of the last [`Self::note_not_ready`].
+    pub fn refused_at(&self) -> Position {
+        self.lock().refused_at
     }
 
     /// How often a view was added: read before the kernels are told to drop a

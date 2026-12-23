@@ -434,7 +434,7 @@ quarter of the lease TTL and logs an error.
 | Command | Meaning |
 |---|---|
 | `constellation delegate TARGET --to NODE [--sticky]` | delegate a directory's subtree to node `NODE` (`--sticky`: a grant the TTL and the placement never take back). The node running it must hold the lease. See [Delegations](features/delegations.md) |
-| `constellation undelegate TARGET` | recall the delegation on a directory (refused for a designation: use `constellation online`) |
+| `constellation undelegate TARGET` | recall the delegation on a directory (refused for a designation: use `constellation online`). If its holder does not answer, the changes that only the holder has are given up |
 | `constellation delegations TARGET` | list the live delegation table |
 | `constellation release [FS] [--dirs PATH ...] [--wait]` | hand this node's sticky grants back to the root (plan 46; without `FS`, on every registered file system with a running node here). `--wait` returns once the root has the release, and exits non-zero if that does not happen in time. See [Delegations](features/delegations.md) |
 | `constellation reintegrate TARGET` | run a deposed holder's recovery now: roll back the stranded journal and replay it by rid (it also runs on its own) |

@@ -2307,6 +2307,11 @@ pub struct LockStatus {
     /// the replica did not reach the grant's position, or the kernel did not
     /// drop the file's pages. Logged at WARN too.
     pub grants_not_ready: u64,
+    /// The nodes that the last of those requests still waits for: only they have
+    /// changes that the lock's previous holders may have seen, and they hold the
+    /// directories also while they are away. Empty once they are back.
+    #[serde(default)]
+    pub awaited_holders: Vec<AwaitedHolder>,
     /// Plan 43 F-b: non-blocking requests that waited for an owner that
     /// could not grant yet (a grace after a takeover or a restart, the
     /// tenure's floor, a barrier, a delegate's short authority) instead of
@@ -2531,6 +2536,16 @@ pub struct LockLaneStatus {
     pub owner_busy: u64,
     #[serde(default)]
     pub wakes: u64,
+}
+
+/// A node that a lock waits for (`LockStatus::awaited_holders`). It is given
+/// once that node has uploaded its changes, or was given up with `constellation
+/// repair abandon TARGET --node NODE --force`, which loses them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AwaitedHolder {
+    pub node: u64,
+    /// The directories it holds.
+    pub dirs: Vec<String>,
 }
 
 /// One lock owner fenced on this node (`LockStatus::fenced_owners`).

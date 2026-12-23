@@ -1848,7 +1848,7 @@ impl ClusterLocks {
                         Ready::Yes | Ready::Gone => {}
                         Ready::No if on_worker => return Ok(Step::Wait(Duration::ZERO)),
                         Ready::No => {
-                            self.meta.locks().with_stats(|s| s.grants_not_ready += 1);
+                            self.meta.locks().note_not_ready(position);
                             tracing::warn!(
                                 target: "constellation::locks",
                                 ino,
@@ -1858,6 +1858,7 @@ impl ClusterLocks {
                                 "a lock is refused: the cluster lock is held here, but this \
                                  node could not make its copy of the file current in time"
                             );
+                            self.warn_of_awaited_holders(ino, &position);
                             return Err(if sleep { Code::NoLock } else { Code::Again });
                         }
                     }
@@ -1983,6 +1984,23 @@ impl ClusterLocks {
                     }
                 }
             }
+        }
+    }
+
+    /// A lock waits for changes that only a node which is away has: say which
+    /// one, and what can be done.
+    fn warn_of_awaited_holders(&self, ino: Ino, position: &Position) {
+        for (holder, dirs) in self.meta.awaited_holders(position) {
+            tracing::warn!(
+                target: "constellation::locks",
+                ino,
+                holder,
+                ?dirs,
+                "the lock waits for changes that only node {holder} has, which holds these \
+                 directories and has not uploaded them. It is given once node {holder} is back. \
+                 If that node is gone for good: `constellation repair abandon TARGET \
+                 --node {holder} --force` on the root gives those changes up"
+            );
         }
     }
 

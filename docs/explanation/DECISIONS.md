@@ -12188,6 +12188,28 @@ the owner grants anew what it could have renewed.) A second process of the node 
 fail where it was given over old data: if the replica is behind, or a request
 that began before it on the same file takes longer than 60 s.
 
+**A holder that is away.** A sticky or designated holder keeps its delegation
+while it is away, and may have changes that nobody else has. If the position of a
+lock names them, the lock is refused until that node is back, or the operator
+gives its changes up (`repair abandon`). The log line and
+`status.locks.awaited_holders` name the node and its directories. This needs more
+than a laptop that sleeps: it vanished before the changes that it reported with
+its last renewal reached the bucket (they are uploaded within a ship interval),
+and then a holder of the same lock did not answer until its lock lapsed, so that
+the next lock waits for whatever any node may have acknowledged. It is that one
+file then. It is every file only if a takeover from the group follows, whose
+floor is for the whole file system, or if it all happened just after a takeover.
+
+The part of the position that is not about the locked file cannot be left out:
+one lock guards other files too (git's `refs` under one turn file), and the
+program would read them as they were before the last holder's changes.
+
+**Positions that nobody can reach** any more are not waited for: the root leaves
+out a delegation whose grant never came to the log (its group was given up); a
+position of an older tenure that the log had reached before the takeover's marker
+counts as reached, though the marker announces a tail. A lock whose owner is a
+delegate may still name such a delegation, until the next delegation in the log.
+
 The wait can be a cycle: a request that the kernel's answer depends on may itself
 wait for the lock's owner. It then ends with the bound. It is not recognised
 earlier, as the daemon does not know whom a request in the kernel waits for.

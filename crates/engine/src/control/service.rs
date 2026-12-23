@@ -898,6 +898,12 @@ impl EngineControl {
                     grant_wait_ms_total: l.grant_wait_ms_total,
                     grants_degraded: l.grants_degraded,
                     grants_not_ready: l.grants_not_ready,
+                    awaited_holders: self
+                        .meta
+                        .awaited_holders(&t.refused_at())
+                        .into_iter()
+                        .map(|(node, dirs)| api::AwaitedHolder { node, dirs })
+                        .collect(),
                     grace_waits: l.grace_waits,
                     grace_wait_ms_total: l.grace_wait_ms_total,
                     grace_wait_gave_up: l.grace_wait_gave_up,

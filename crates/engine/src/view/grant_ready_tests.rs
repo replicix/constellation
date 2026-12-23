@@ -552,3 +552,43 @@ fn a_non_blocking_request_that_cannot_wait_gives_its_grant_back() {
     }
     e.kernel.set(Reach::Yes);
 }
+
+/// Only a node that is away has changes that the lock's last holder may have
+/// seen: the lock is refused, and `status` names the node and its directory until
+/// it is back.
+#[test]
+fn the_node_that_a_refused_lock_waits_for_is_named() {
+    use constellation_meta::{LogRecord, SubtreeKind};
+    let e = env();
+    let dir = 77;
+    let mkdir = |name: &str, ino| LogRecord::Mkdir {
+        parent: ROOT_INO,
+        name: name.into(),
+        ino,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        time_ns: 1,
+    };
+    let records = [
+        mkdir("laptop", dir),
+        LogRecord::delegate_one(4, 5, dir, SubtreeKind::Designated),
+        // (Another holder, that no lock waits for.)
+        mkdir("other", dir + 1),
+        LogRecord::delegate_one(6, 7, dir + 1, SubtreeKind::Sticky),
+    ];
+    e.meta
+        .apply_segment(1, 1, &records, &TouchSet::default())
+        .unwrap();
+    let mut position = Position::ZERO;
+    assert!(position.streams.raise(5, 3));
+    *e.core.position.lock().unwrap() = position;
+    let refused = e.locked_read(lock_of(1, true, true), false, None);
+    assert_eq!(refused.recv_timeout(SOON).unwrap(), Err(Code::Again));
+    let awaited = || e.meta.awaited_holders(&e.meta.locks().refused_at());
+    assert_eq!(awaited(), [(4, vec!["/laptop".to_string()])]);
+    e.meta.session().note_stream(5, 3);
+    assert_eq!(awaited(), []);
+    let reader = e.locked_read(lock_of(1, true, true), false, None);
+    assert_eq!(reader.recv_timeout(SOON).unwrap(), Ok("new"));
+}

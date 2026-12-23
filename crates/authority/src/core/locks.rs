@@ -2939,7 +2939,12 @@ impl Core {
     /// tenure's journal: its replica holds that already, and the session
     /// counts only shipped journal as reached, so its reads would wait
     /// for the next ship.
-    fn lock_grant_position(&self, to: NodeId, ino: Ino, replica: &dyn Replica) -> Position {
+    pub(super) fn lock_grant_position(
+        &self,
+        to: NodeId,
+        ino: Ino,
+        replica: &dyn Replica,
+    ) -> Position {
         let own = self.lock_position(ino, replica);
         let mut p = match self.lk.floors.get(&ino) {
             Some(floor) => {
@@ -2954,6 +2959,7 @@ impl Core {
                 });
             }
         }
+        self.lock_drop_ungranted(&mut p, replica);
         if to == self.cfg.node_id && self.lease.held.is_some() {
             let epoch = self.lease.epoch().unwrap_or(0);
             if p.pending.is_some_and(|j| j.epoch == epoch) {
@@ -2961,6 +2967,33 @@ impl Core {
             }
         }
         p
+    }
+
+    /// ADR-116: a floor from before a takeover may name a delegation whose grant
+    /// never reached the log: the operator gave up the group that had it
+    /// (`repair abandon`), or the root was alone. No replica can reach that part,
+    /// nor see that it ended until a later delegation is in the table, and no lock
+    /// would be given until then. A root past its gate has every committed row of
+    /// the older epochs: its claim fetched what the log lacked, or waited, or was
+    /// told to go on without it (`backup`, S3 and S4;
+    /// `Stats::ttl_claims_without_tail` stays 0). So the grant is not one of
+    /// them, and what the holder kept of it runs again as new changes, under new
+    /// positions.
+    fn lock_drop_ungranted(&self, p: &mut Position, replica: &dyn Replica) {
+        let Some(epoch) = self.lease.epoch() else {
+            return;
+        };
+        if p.streams.is_empty() || self.lease.held.is_none() || self.lease.gate.is_some() {
+            return;
+        }
+        let table = replica.delegation_table();
+        for (gen, _) in p.streams.iter().collect::<Vec<_>>() {
+            let minted = constellation_meta::delegation::gen_epoch(gen);
+            // (0: the old numbers, whose epoch is not known.)
+            if minted != 0 && minted < epoch && gen > table.max_gen() && !table.has_gen(gen) {
+                p.streams.lower(gen, 0);
+            }
+        }
     }
 
     /// Everything this node's clients were acknowledged, as a sequencer

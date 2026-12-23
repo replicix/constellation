@@ -1693,7 +1693,13 @@ floor:
 reach the floor, `grants_degraded` the waits longer than the session budget
 (the request goes on waiting), and `grants_not_ready` the requests refused
 because this node could not make its copy of the file current in time, logged at
-WARN with the floor and the applied position. Under a fault-free run
+WARN with the floor and the applied position. `awaited_holders` names the nodes
+that the last refused request still waits for, with the directories they hold: a
+sticky or designated holder that went away with changes which are not in the
+bucket. The lock is given once that node is back. If it is gone for good,
+`constellation repair abandon TARGET --node N --force` ends the wait, and
+`undelegate` does for a sticky directory: **both give up the changes that only
+that node has**. Under a fault-free run
 `grants_degraded` stays 0 (EC2 campaign 8: 0 on AWS, 1 in 30 minutes on OVH),
 and `grants_not_ready` too.
 

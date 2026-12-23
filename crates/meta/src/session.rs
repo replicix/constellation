@@ -932,14 +932,27 @@ impl Inner {
         }
     }
 
+    /// Whether the rows through `p` may still come in the tail that a takeover's
+    /// marker announced ([`Self::owed`]). Not those that the log had before the
+    /// marker: a tail that was wholly in the log is announced too, and nothing
+    /// comes after such a marker until somebody writes.
+    fn owes(&self, p: JournalPos) -> bool {
+        self.owed
+            .is_some_and(|marker| p.epoch < marker.epoch && self.applied <= Some(marker))
+            && self
+                .closed
+                .get(&p.epoch)
+                .is_none_or(|(through, _)| *through < p.jseq)
+            // (The marker is the first segment after a restart.)
+            && !self
+                .seeded
+                .is_some_and(|had| had.epoch == p.epoch && had.jseq >= p.jseq)
+    }
+
     /// `applied_position().dominates(target)` with the void rule: a
     /// dependency on an ended generation counts as satisfied.
     fn reaches(&self, target: &Position) -> bool {
-        let owed = match (self.owed, target.pending) {
-            (Some(marker), Some(p)) => p.epoch < marker.epoch && self.applied <= Some(marker),
-            _ => false,
-        };
-        !owed
+        !target.pending.is_some_and(|p| self.owes(p))
             && self.applied_seq >= target.seq
             && self.applied.max(self.seeded).max(self.streamed) >= target.pending
             && target.streams.iter().all(|(g, i)| {
@@ -965,10 +978,7 @@ impl Inner {
         if self.excused.is_empty() {
             return false;
         }
-        let owed = self
-            .owed
-            .is_some_and(|marker| p.epoch < marker.epoch && self.applied <= Some(marker));
-        if owed
+        if self.owes(p)
             || !self.reaches(&Position {
                 pending: None,
                 ..target
@@ -2762,6 +2772,28 @@ impl crate::store::Meta {
         self.void_ended_among(gens);
     }
 
+    /// The nodes that alone have changes under `floor` which this replica has
+    /// not reached, with the paths of the directories they hold: holders that keep
+    /// their stream while they are away (sticky, designated).
+    pub fn awaited_holders(&self, floor: &Position) -> Vec<(u64, Vec<String>)> {
+        let missing = self.session.unreached_deps(floor);
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let path = |dir: u64| self.path_of(dir).unwrap_or_else(|_| format!("inode {dir}"));
+        self.delegation_table()
+            .streams()
+            .filter(|s| missing.contains(&s.gen))
+            .filter(|s| s.subtrees.iter().any(|(_, kind)| kind.non_stealable()))
+            .map(|s| {
+                (
+                    s.node,
+                    s.subtrees.iter().map(|(dir, _)| path(*dir)).collect(),
+                )
+            })
+            .collect()
+    }
+
     fn void_ended_among(&self, gens: Vec<u64>) {
         if gens.is_empty() {
             return;
@@ -3598,6 +3630,35 @@ mod tests {
     /// reach the observation; the successor's next segment does. A TTL
     /// takeover's marker (no announcement) still ends the wait, as M6
     /// wants: that tenure's unshipped work is not coming back.
+    #[test]
+    fn an_announced_tail_that_the_log_had_already_is_not_waited_for() {
+        let s = SessionState::default();
+        let at = |jseq| Position {
+            seq: 18,
+            pending: jp(1, jseq),
+            streams: Default::default(),
+        };
+        s.advance(18, jp(1, 53));
+        s.owe(JournalPos { epoch: 2, jseq: 4 });
+        s.advance(19, jp(2, 4));
+        assert!(
+            s.reaches(&at(53)),
+            "it waits for the next change of anybody"
+        );
+        assert!(!s.reaches(&at(54)), "the tail may have this one");
+        s.raise_observed(at(53));
+        assert!(s.reaches_observed());
+        s.advance(20, jp(2, 5));
+        assert!(s.reaches(&at(54)));
+        // The marker is the first segment after a restart.
+        let s = SessionState::default();
+        s.seed_applied(18, jp(1, 53));
+        s.owe(JournalPos { epoch: 2, jseq: 4 });
+        s.advance(19, jp(2, 4));
+        assert!(s.reaches(&at(53)));
+        assert!(!s.reaches(&at(54)));
+    }
+
     #[test]
     fn an_announced_tail_keeps_older_observations_waiting_past_the_marker() {
         let s = SessionState::default();

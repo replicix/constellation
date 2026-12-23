@@ -29373,6 +29373,62 @@ mod locks {
         });
     }
 
+    /// ADR-116: the operator gave up a group (`repair abandon`) that alone had
+    /// the grant of a delegation, and a release from before names that
+    /// delegation. The log never gets it, so no replica could ever be there: the
+    /// next lock doesn't wait for it. For every other delegation it does.
+    #[test]
+    fn a_lock_does_not_wait_for_a_delegation_that_the_log_never_got() {
+        use constellation_meta::delegation::GEN_EPOCH_SHIFT;
+        let number = |epoch: u64| (epoch << GEN_EPOCH_SHIFT) | 1;
+        let (mut h, ino) = holder_with_file();
+        h.hold(5, None);
+        let mut released = a_release();
+        for epoch in 1..=5 {
+            assert!(released.streams.raise(number(epoch), 9));
+        }
+        grant_and_release(&mut h, ino, released);
+        let named = |h: &Harness| -> Vec<u64> {
+            let position = h.core.lock_grant_position(3, ino, &h.meta);
+            position.streams.iter().map(|(gen, _)| gen).collect()
+        };
+        // (Nobody knows the tenure of 5, a number of the old kind.)
+        assert_eq!(named(&h), [5, number(5)]);
+        // The log has one of them, ended since, and with that every older number
+        // counts as seen: each replica finds out by itself.
+        let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+        h.meta
+            .apply_records(&[
+                LogRecord::Mkdir {
+                    parent: ROOT_INO,
+                    name: "d".into(),
+                    ino: dir,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                },
+                LogRecord::delegate_one(4, number(2), dir, constellation_meta::SubtreeKind::Sticky),
+            ])
+            .unwrap();
+        assert_eq!(named(&h), [5, number(1), number(2), number(5)]);
+        let position = h.core.lock_grant_position(3, ino, &h.meta);
+        assert!(position.pending >= released.pending, "{position:?}");
+        // Before the end of the gate they may still come.
+        h.core.lease.gate = Some(PendingGate {
+            epoch: 5,
+            takeover: true,
+            marker_shipped: true,
+            drained: false,
+            fast_prev: false,
+            backup_tail_epoch: None,
+            shippable: false,
+            fence_only: false,
+        });
+        let position = h.core.lock_grant_position(3, ino, &h.meta);
+        assert!(position.dominates(&released), "{position:?}");
+    }
+
     /// Owner changes keep lock-to-unlock coherence: a fast successor
     /// installs the predecessor's mirrored floor under the whole
     /// namespace, so its first grant covers a release it never saw.
