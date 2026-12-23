@@ -122,7 +122,7 @@ pub(super) struct WriteState {
     /// ADR-91 (M2 option A): the grant held here on the file when this
     /// session's data was written under one — taken by any write while a
     /// grant on the file is held and the session has none yet
-    /// ([`View::stamp_write`]), so bytes written before the grant came share
+    /// ([`View::stage_under`]), so bytes written before the grant came share
     /// its fate. It stays with the session through a failed flush (put back,
     /// published by a later one) and goes only with the session, published
     /// or discarded. The flush names its lineage's current id as a file
@@ -744,6 +744,7 @@ impl View {
         }
         // (What a refused first write left holds nothing.)
         self.drop_writes(ino);
+        self.stage_under(ino, None)?;
         self.quota_check(ino, size)?;
         Ok(Some(self.truncates.begin(ino)))
     }

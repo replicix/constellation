@@ -533,6 +533,7 @@ impl View {
         ino: Ino,
         manifest: &Manifest,
     ) -> Result<&'a mut WriteState, Code> {
+        let under = self.stage_under(ino, writes.get(&ino))?;
         if let std::collections::hash_map::Entry::Vacant(e) = writes.entry(ino) {
             debug_assert!(
                 !self.truncates.running(ino),
@@ -587,26 +588,35 @@ impl View {
             });
         }
         let ws = writes.get_mut(&ino).unwrap();
-        self.stamp_write(ino, ws);
+        ws.under = under;
         Ok(ws)
     }
 
-    /// ADR-91 (M2 option A, N1): stamp `ws` with the grant held here on
-    /// `ino` — at any write while one is held and the session has none yet,
-    /// not only at its first write (what an unlocked write left before the
+    /// ADR-91 (M2 option A, N1): the grant `ino`'s session is stamped with: the
+    /// one held here, at any write while one is held and the session has none
+    /// yet, not only at its first write (what an unlocked write left before the
     /// grant came is published, or discarded, with what was written under
     /// it). Every write, truncate and allocation takes its session through
     /// [`Self::write_state`], after its fence (`lock_discard_tainted_for_write`).
+    /// `EIO` when a grant ended since that fence (the op waited for the file's
+    /// operation lock, or was throttled): staged without a stamp, the bytes would
+    /// be committed by a publication that is past its own fence.
     /// Two relaxed loads while this node holds no grant, lock or taint.
-    fn stamp_write(&self, ino: Ino, ws: &mut WriteState) {
-        if ws.under.is_some() {
-            return;
+    pub(super) fn stage_under(
+        &self,
+        ino: Ino,
+        ws: Option<&WriteState>,
+    ) -> Result<Option<constellation_meta::locks::GrantId>, Code> {
+        if let Some(under) = ws.and_then(|ws| ws.under) {
+            return Ok(Some(under));
         }
         let locks = self.meta.locks();
         if locks.nothing_to_discard() {
-            return;
+            return Ok(None);
         }
-        ws.under = locks.held(ino).map(|h| h.id);
+        locks
+            .stage_under(ino, crate::locks::now())
+            .map_err(|_| Code::Io)
     }
 
     /// ADR-91 (M2 option A): the file token a publication of `ws` carries —

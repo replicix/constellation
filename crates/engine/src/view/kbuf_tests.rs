@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 const GF: GrantId = GrantId { node: 9, seq: 1 };
 const GG: GrantId = GrantId { node: 9, seq: 2 };
+const GH: GrantId = GrantId { node: 9, seq: 3 };
 const PAGE: u64 = 4096;
 const HOLDER: u64 = 5;
 
@@ -387,10 +388,14 @@ impl Env {
 
     /// `id` held here on the file, recalled (a release is under way).
     fn hold(&self, id: GrantId, ms: u64) {
+        self.hold_on(self.file, id, ms)
+    }
+
+    fn hold_on(&self, file: Ino, id: GrantId, ms: u64) {
         let now = crate::locks::now().honour;
         let until = now.plus(ms);
         self.locks().install_held(
-            self.file,
+            file,
             HeldGrant {
                 id,
                 mode: LockMode::Exclusive,
@@ -728,6 +733,206 @@ fn k9_a_lapse_between_the_check_and_the_staging_discards_the_writeback() {
     e.publish();
     assert_eq!(e.content(0, 4), vec![0u8; 4], "nothing was committed");
     assert_eq!(e.locks().stats().kq_race_discards, 1);
+}
+
+/// K31: the grant ends between the check and the staging, and a publication that
+/// waits for the file's operation lock has it as soon as the bytes are staged: they
+/// carry no grant any more, and would be committed as if none had been needed.
+#[test]
+fn k31_a_publication_right_after_a_late_writeback_does_not_commit_it() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.turn();
+    e.settle();
+    e.kernel.store(e.file, 0, b"race");
+    let told = e.locks().error_seq(e.file);
+    let (meta, file) = (e.meta.clone(), e.file);
+    *e.fs.writeback_window.lock().unwrap() = Some(Box::new(move || {
+        assert!(meta.locks().drop_held(file, GF));
+    }));
+    let fs = Arc::downgrade(&e.fs);
+    *e.fs.writeback_staged.lock().unwrap() = Some(Box::new(move || {
+        let _ = fs.upgrade().unwrap().flush_inode(file, true);
+    }));
+    let answers = e.kernel.flusher(e.file);
+    *e.fs.writeback_window.lock().unwrap() = None;
+    *e.fs.writeback_staged.lock().unwrap() = None;
+    assert_eq!(answers[0].1, Err(Code::Io));
+    assert_ne!(
+        e.locks().error_seq(e.file),
+        told,
+        "`fsync` and `close` tell"
+    );
+    assert_eq!(
+        e.meta.getattr(e.file).unwrap().unwrap().size,
+        0,
+        "nothing was committed"
+    );
+}
+
+/// K32: a write, truncate, allocation or copy is past its fence and waits for the
+/// file's operation lock while the grant ends, and so does another program's `fsync`
+/// past its own fence. The change is refused: staged without a grant, that `fsync`
+/// would commit it over what the next holder wrote.
+#[test]
+fn k32_a_change_that_outlives_its_grant_before_it_is_staged_is_refused() {
+    use constellation_vfs::{CopyFlags, Durability, FallocateMode, Fh, OpenOwner, SetAttr};
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Write,
+        Truncate,
+        Allocate,
+        Copy,
+    }
+    for change in [
+        Change::Write,
+        Change::Truncate,
+        Change::Allocate,
+        Change::Copy,
+    ] {
+        let e = env();
+        let from = e.meta.create(ROOT_INO, "from", 0o644, 0, 0).unwrap().ino;
+        e.fs.do_write(from, 0, b"copy").unwrap();
+        e.fs.flush_inode(from, true).unwrap();
+        e.hold(GF, 60_000);
+        e.turn();
+        e.settle();
+        let written = || e.locks().held(e.file).expect("held").written;
+        assert!(!written());
+        let open = |ino, flags| {
+            let caller = Caller::new(0, 0, Some(777));
+            let cx = OpCtx::new(OpKind::Open, &caller);
+            let opened = Blocking::run(|r| e.fs.open(&cx, ino, flags, OpenOwner::NONE, r));
+            opened.expect("open").fh
+        };
+        let (source, fh) = (
+            open(from, OpenFlags::READ),
+            open(e.file, OpenFlags::READ | OpenFlags::WRITE),
+        );
+        let op = e.fs.inode_ops.lock(e.file);
+        let (fs, file) = (e.fs.clone(), e.file);
+        let changed = std::thread::spawn(move || {
+            let caller = Caller::new(0, 0, Some(777));
+            let cx = |kind| OpCtx::new(kind, &caller);
+            let len = 4;
+            match change {
+                Change::Write => Blocking::run(|r| {
+                    let data = WriteData::Shared(bytes::Bytes::from_static(b"late"));
+                    fs.write(&cx(OpKind::Write), file, fh, 0, data, OpenFlags::WRITE, r)
+                })
+                .map(drop),
+                Change::Truncate => Blocking::run(|r| {
+                    let set = SetAttr {
+                        size: Some(len),
+                        ..SetAttr::default()
+                    };
+                    fs.setattr(&cx(OpKind::Setattr), file, Some(fh), &set, r)
+                })
+                .map(drop),
+                Change::Allocate => Blocking::run(|r| {
+                    let mode = FallocateMode::empty();
+                    fs.fallocate(&cx(OpKind::Fallocate), file, fh, 0, len, mode, r)
+                }),
+                Change::Copy => Blocking::run(|r| {
+                    let (cx, none) = (cx(OpKind::CopyFileRange), CopyFlags::default());
+                    fs.copy_file_range(&cx, from, source, 0, file, fh, 0, len, none, r)
+                })
+                .map(drop),
+            }
+            .map_err(|error| error.code())
+        });
+        wait_for("the change to be past its fence", written);
+        let fs = e.fs.clone();
+        let synced = std::thread::spawn(move || {
+            let caller = Caller::new(0, 0, Some(778));
+            let cx = OpCtx::new(OpKind::Fsync, &caller);
+            Blocking::run(|r| fs.fsync(&cx, file, Fh(4), Durability::Configured, r))
+                .map_err(|error| error.code())
+        });
+        // (It shows nowhere that it waits for the lock: too early, it finds the
+        // grant ended, which proves less.)
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(e.locks().drop_held(e.file, GF));
+        drop(op);
+        assert_eq!(changed.join().unwrap(), Err(Code::Io), "{change:?}");
+        let _ = synced.join().unwrap();
+        assert_eq!(e.fs.flush_inode(e.file, true), Ok(()), "{change:?}");
+        let size = e.meta.getattr(e.file).unwrap().unwrap().size;
+        assert_eq!(size, 0, "{change:?} was committed");
+    }
+}
+
+/// K33: the other side of K32. What a program without a lock writes is staged and
+/// committed, whatever grants came and went on the file before the write began, and
+/// also when the file's grant is released, or another file's is lost, between the
+/// write's fence and its staging.
+#[test]
+fn k33_a_write_without_a_lock_is_not_refused_for_a_grant_that_ended() {
+    use constellation_vfs::{Durability, Fh};
+    #[derive(Clone, Copy, Debug)]
+    enum Before {
+        NoGrant,
+        Released,
+        Lost,
+        LostAndTakenAgain,
+        ReleasedWhileItWaits,
+        AnotherFilesLostWhileItWaits,
+    }
+    use Before::*;
+    for before in [
+        NoGrant,
+        Released,
+        Lost,
+        LostAndTakenAgain,
+        ReleasedWhileItWaits,
+        AnotherFilesLostWhileItWaits,
+    ] {
+        let e = env();
+        if !matches!(before, NoGrant) {
+            e.hold(GF, 60_000);
+            e.turn();
+            e.settle();
+        }
+        let release = || {
+            assert_eq!(e.locks().end_release_laundered(e.file, GF), EndHeld::Ended);
+        };
+        match before {
+            NoGrant | ReleasedWhileItWaits | AnotherFilesLostWhileItWaits => {}
+            Released => release(),
+            Lost => assert!(e.locks().drop_held(e.file, GF)),
+            LostAndTakenAgain => {
+                assert!(e.locks().drop_held(e.file, GF));
+                e.hold(GG, 60_000);
+            }
+        }
+        let other = e.meta.create(ROOT_INO, "other", 0o644, 0, 0).unwrap().ino;
+        e.hold_on(other, GH, 60_000);
+        let op = e.fs.inode_ops.lock(e.file);
+        let (fs, file) = (e.fs.clone(), e.file);
+        let written = std::thread::spawn(move || {
+            let caller = Caller::new(0, 0, Some(777));
+            let cx = OpCtx::new(OpKind::Write, &caller);
+            let data = WriteData::Shared(bytes::Bytes::from_static(b"unlocked"));
+            Blocking::run(|r| fs.write(&cx, file, Fh(2), 0, data, OpenFlags::WRITE, r))
+                .map_err(|error| error.code())
+        });
+        wait_for("the write", || e.fs.inflight.count(file) == 1);
+        // (It shows nowhere else that it is past its fence and waits.)
+        std::thread::sleep(Duration::from_millis(100));
+        match before {
+            ReleasedWhileItWaits => release(),
+            AnotherFilesLostWhileItWaits => assert!(e.locks().drop_held(other, GH)),
+            _ => {}
+        }
+        drop(op);
+        assert_eq!(written.join().unwrap(), Ok(8), "{before:?}");
+        let caller = Caller::new(0, 0, Some(777));
+        let cx = OpCtx::new(OpKind::Fsync, &caller);
+        let synced = Blocking::run(|r| e.fs.fsync(&cx, file, Fh(2), Durability::Configured, r));
+        assert!(synced.is_ok(), "{before:?}: {synced:?}");
+        let size = e.meta.getattr(file).unwrap().unwrap().size;
+        assert_eq!(size, 8, "{before:?}");
+    }
 }
 
 /// K11: the view's staging limit is below the mapping's two dirty pages, and

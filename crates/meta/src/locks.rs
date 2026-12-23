@@ -858,6 +858,11 @@ pub enum Fence {
     Fenced,
 }
 
+/// A grant ended between a write's fence and its staging
+/// ([`LockTables::stage_under`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct GrantEnded;
+
 /// What [`LockTables::take_discard`] answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Discard {
@@ -6382,6 +6387,21 @@ impl LockTables {
     /// caller reads no clock for it.
     pub fn nothing_to_discard(&self) -> bool {
         self.local_inos.load(Ordering::Relaxed) == 0 && self.tracked.load(Ordering::Relaxed) == 0
+    }
+
+    /// The grant that bytes staged for `ino` now are written under, if any. `Err`:
+    /// one ended after the write passed its fence ([`Self::take_discard`] left
+    /// neither a taint nor a fenced lock then), and they must not be staged.
+    pub fn stage_under(&self, ino: u64, now: Now) -> Result<Option<GrantId>, GrantEnded> {
+        if self.nothing_to_discard() {
+            return Ok(None);
+        }
+        let g = self.lock();
+        let held = g.held.get(&ino).map(|h| h.id);
+        if g.taint.contains(&ino) || (held.is_none() && g.fenced_at(ino, now.honour)) {
+            return Err(GrantEnded);
+        }
+        Ok(held)
     }
 
     /// Whether no local lock exists on this node (one relaxed load: the
@@ -13403,6 +13423,30 @@ mod kq_tests {
         assert_eq!(t.take_discard(7, Now::same(2), false), Discard::Publish);
         assert!(t.kq_has(7), "only a delivered invalidation clears it");
         assert!(!t.nothing_to_discard(), "a quarantine keeps the slow path");
+    }
+
+    #[test]
+    fn bytes_are_staged_under_the_grant_held_or_not_at_all_once_it_ended() {
+        let now = Now::same(1);
+        let t = LockTables::default();
+        assert_eq!(t.stage_under(7, now), Ok(None));
+        let t = table(i64::MAX);
+        assert_eq!(t.stage_under(7, now), Ok(Some(ID)));
+        assert_eq!(t.stage_under(8, now), Ok(None));
+        assert!(t.drop_held(7, ID));
+        assert_eq!(t.stage_under(7, now), Err(GrantEnded));
+        assert!(matches!(
+            t.take_discard(7, now, true),
+            Discard::Discard { .. }
+        ));
+        assert_eq!(t.stage_under(7, now), Ok(None), "a write that comes now");
+        // Another op took the taint, but the lock is still there.
+        let t = table(i64::MAX);
+        assert_eq!(t.local_set(7, lk(1), now), LocalOutcome::Done);
+        assert_eq!(t.stage_under(7, now), Ok(Some(ID)));
+        assert!(t.drop_held(7, ID));
+        t.take_discard(7, now, false);
+        assert_eq!(t.stage_under(7, now), Err(GrantEnded));
     }
 
     #[test]

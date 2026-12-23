@@ -168,6 +168,7 @@ impl View {
         // Plan 30 §M14: a truncation is a write (fenced under a lapsed
         // lock grant).
         self.lock_fenced(ino, w)?;
+        self.lock_discard_tainted_for_write(ino, w)?;
         let op = self.lock_for_change(ino, None, w)?;
         let Some(truncating) = self.begin_truncate(ino, size)? else {
             return self.truncate(ino, size);

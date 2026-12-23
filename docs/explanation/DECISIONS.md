@@ -10595,6 +10595,12 @@ live grant, judged exactly at its owner, after the next holder's writes
   carries. So a write session is stamped with the grant held here on F by
   any write while one is held and none is stamped yet
   (`WriteState.under`; unlocked bytes written before it share its fate).
+  A grant can also end after a change passed its fence and before its bytes are
+  staged: it waited for F's operation lock, or was throttled. They would carry no
+  stamp, and a publication past its own check would commit them. So the stamp is
+  taken where they are staged, and a change that finds a taint there, or a local
+  lock that no grant covers, fails with `EIO` and stages nothing
+  (`LockTables::stage_under`).
   The publication itself (`flush_inode`, the one path of every close,
   release, `fsync`, `O_SYNC` write, `syncfs`, release flush and rename out
   of scratch) names the current id of the stamp's lineage as a file token,
@@ -10652,7 +10658,7 @@ memory instead of possibly landing. Counters: `file_token_refusals`,
 See: `crates/meta/src/locks.rs` (`register_op`, `ino_begin`, `ino_end`,
 `release_held_by_ino`, `file_tokens`, `due_renewals`),
 `crates/engine/src/locks.rs` (`current_tag_for`, `reissue_look`,
-`flush_scope`), `crates/engine/src/view/flush.rs` (`stamp_write`,
+`flush_scope`), `crates/engine/src/view/flush.rs` (`stage_under`,
 `flush_stamp`, `publish_inode`),
 `crates/authority/src/core/locks.rs` (`on_lock_flushed`,
 `replay_unmarked_held`).
@@ -10748,7 +10754,8 @@ process holding no local lock on F: ADR-91's accepted non-holder case.
   (`OpCtx::page_writeback`, from `FUSE_WRITE_CACHE`) under `--locks cluster`
   is refused with `EIO` while the inode is quarantined, before it stages
   anything ((a): the other staged `write(2)` data of F survives), and again if
-  F's quarantine was set or cleared meanwhile ((b): F's staged writes are
+  F's quarantine was set or cleared meanwhile ((b), looked at before F's operation
+  lock is free, or a publication waiting for it would commit them: F's staged writes are
   discarded with it; judged by F's own last change, `kq_ino_seq` (a record of at most `ENDED_KEPT` files; the oldest go and
   raise a floor every file reads at least, so an evicted file never reads as
   unchanged), never by another inode's: a set-then-clear of F needs a `Clear` invalidation begun

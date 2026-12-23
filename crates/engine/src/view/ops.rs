@@ -1639,15 +1639,23 @@ impl Vfs for View {
         }
         let done = self
             .lock_for_change(ino, cx.deadline, &mut waiter!(cx, r))
-            .and_then(|_op| self.do_write(ino, off, data.as_slice()));
-        // ADR-92 (b): the quarantine changed while the bytes were staged.
-        // Staged data merges per file, so the file's other staged writes go
-        // with them (counted); a quarantine set after this point taints the
-        // staged bytes itself.
-        if let (Ok(_), Some(l), Some(s0)) = (&done, &writeback_locks, kq_seq0) {
-            if let Err(code) = self.writeback_quarantine_after(l, ino, s0) {
-                r.done(self.ino_err(ino, code));
-                return;
+            .and_then(|_op| {
+                let n = self.do_write(ino, off, data.as_slice());
+                // ADR-92 (b): the quarantine changed while the bytes were staged.
+                // Looked at before the operation lock is free: staged after the
+                // grant's end they carry none, and a publication that waits for
+                // the lock would commit them. Staged data merges per file, so the
+                // file's other staged writes go with them (counted); a quarantine
+                // set after this point taints the staged bytes itself.
+                if let (Some(l), Some(s0)) = (&writeback_locks, kq_seq0) {
+                    self.writeback_quarantine_after(l, ino, s0)?;
+                }
+                n
+            });
+        #[cfg(test)]
+        if cx.page_writeback {
+            if let Some(hook) = self.writeback_staged.lock().unwrap().as_ref() {
+                hook();
             }
         }
         let n = match done {

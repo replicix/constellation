@@ -483,6 +483,9 @@ pub struct View {
     /// (ADR-92 (a)) and before it stages, to open the window (b) closes.
     #[cfg(test)]
     pub(super) writeback_window: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Tests: run by a page writeback once the file's operation lock is free again.
+    #[cfg(test)]
+    pub(super) writeback_staged: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Whether the frontend serving this view can consume
     /// [`constellation_vfs::Opened::backing`] — `caps.passthrough` at open,
     /// then whatever the frontend's own negotiation with its kernel said
@@ -638,6 +641,8 @@ impl View {
             pre_handover_writers: Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(test)]
             writeback_window: Mutex::new(None),
+            #[cfg(test)]
+            writeback_staged: Mutex::new(None),
             passthrough_on: std::sync::atomic::AtomicBool::new(deps.caps.passthrough),
             zero_copy: Mutex::new(HashMap::new()),
             zero_copy_on: std::sync::atomic::AtomicBool::new(deps.caps.zero_copy),

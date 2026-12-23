@@ -761,7 +761,8 @@ impl View {
     /// set or cleared since (a) discards the file's staged writes with it and
     /// refuses. (A clear after a set needs a `Clear` invalidation begun after
     /// the set; it is held back while this writeback is in flight on the
-    /// file, so such a pair inside the window cannot both fit unseen.)
+    /// file, so such a pair inside the window cannot both fit unseen.) The caller
+    /// holds the file's operation lock.
     pub(super) fn writeback_quarantine_after(
         &self,
         l: &Arc<crate::locks::ClusterLocks>,
@@ -776,7 +777,7 @@ impl View {
         }
         // (Whether anything was staged does not matter: the writeback itself
         // was refused.)
-        let _staged = self.discard_lock_writes(ino);
+        let _staged = self.discard_staged(ino);
         let holder = locks.held(ino).is_some();
         locks.with_stats(|s| {
             s.writeback_refused += 1;
@@ -794,6 +795,10 @@ impl View {
         // After any flush of the file in flight: what it publishes was its
         // to publish, as when the flush held the shard throughout.
         let _op = self.inode_ops.lock(ino);
+        self.discard_staged(ino)
+    }
+
+    fn discard_staged(&self, ino: Ino) -> bool {
         if self.writes.is_damaged(ino) {
             self.note_lost_writes(ino);
         }
