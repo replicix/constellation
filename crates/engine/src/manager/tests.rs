@@ -565,6 +565,30 @@ fn passwd_rewraps_only_the_keyring_it_checked() {
     );
 }
 
+/// The passphrase is changed, and `meta.json` can't be read back: that is no
+/// failure, and the user is told to keep both. Fails before: a plain error,
+/// with the old passphrase dead.
+#[test]
+fn passwd_that_cannot_be_read_back_is_not_a_failure() {
+    use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
+    let f = Fixture::new();
+    let pin = PinTarget::named("fs", "mem://fs");
+    let made = in_memory_e2e(&f, "one", &pin);
+    let meta = f.rt.block_on(made.load_fs()).unwrap();
+    let faulty = FaultyStore::new();
+    let store = ChunkStore::new(faulty.clone());
+    f.rt.block_on(store.create_fs(&meta)).unwrap();
+    faulty.clear();
+    // (Read before the change, by the change, and after it.)
+    faulty.script(OpKind::Get, "meta.json", Calls::From(3), Fault::Status(403));
+    let warning = f.passwd_in(&store, &pin, "one", "two").unwrap().warning;
+    faulty.clear();
+    let warning = warning.expect("not said");
+    assert!(warning.contains("keep both"), "{warning}");
+    let now = f.rt.block_on(store.load_fs()).unwrap();
+    assert!(now.unlock("two").is_ok() && now.unlock("one").is_err());
+}
+
 #[test]
 fn doctor_reports_each_step() {
     let f = Fixture::new();

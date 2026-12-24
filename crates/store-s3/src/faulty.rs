@@ -199,7 +199,7 @@ pub fn s3_error(path: &str, status: u16, mode: &PutMode) -> object_store::Error 
     }
 }
 
-/// A 401 (`Unauthenticated`) or 403 (`PermissionDenied`) of a read.
+/// A 401 (`Unauthenticated`) or 403 (`PermissionDenied`).
 fn refused(
     location: &Path,
     status: u16,
@@ -344,10 +344,17 @@ impl ObjectStore for FaultyStore {
                 opts.mode = PutMode::Overwrite;
                 self.inner.put_opts(location, payload, opts).await
             }
+            Some(Fault::Status(status @ (401 | 403))) => {
+                Err(refused(location, status, Box::new(HttpStatus(status))))
+            }
             Some(Fault::Status(status) | Fault::Bodiless(status)) => {
                 Err(s3_error(location.as_ref(), status, &mode))
             }
             Some(Fault::Timeout) => Err(timeout_error()),
+            Some(Fault::AppliedThen(status @ (401 | 403))) => {
+                self.inner.put_opts(location, payload, opts).await?;
+                Err(refused(location, status, Box::new(HttpStatus(status))))
+            }
             Some(Fault::AppliedThen(status)) => {
                 self.inner.put_opts(location, payload, opts).await?;
                 Err(s3_error(location.as_ref(), status, &mode))

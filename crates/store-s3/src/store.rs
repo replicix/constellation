@@ -8,7 +8,7 @@ use crate::layout;
 use constellation_fs_core::cache::SpillFile;
 use constellation_fs_core::DEFAULT_CHUNK_SIZE;
 use futures::StreamExt;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersion};
 use replicix_chunkfmt::codec::CompressionSetting;
 use replicix_chunkfmt::e2e::{decrypt_object, encrypt_object, KeyringBlock};
 use replicix_chunkfmt::format;
@@ -559,6 +559,10 @@ impl ChunkStore {
     /// that one, and the update is conditional on the object read, so the
     /// block rewrapped is the block checked — one swapped in between is
     /// [`StoreError::CasConflict`], and nothing is written.
+    ///
+    /// A write without an answer is sent once more, over the same version: at
+    /// most one of the two can land, and the second answer tells which. Without
+    /// that one either, the error says that the passphrase may have changed.
     pub async fn change_passphrase(
         &self,
         expected: &replicix_chunkfmt::e2e::KeyringBlock,
@@ -583,14 +587,49 @@ impl ChunkStore {
             return Err(StoreError::CasConflict);
         }
         meta.keyring = Some(replicix_chunkfmt::e2e::rewrap_master(block, old, new)?);
-        self.store
-            .put_opts(
+        let body: bytes::Bytes = serde_json::to_vec_pretty(&meta)?.into();
+        // (The body is this attempt's alone: the rewrap has a nonce of its own.)
+        let put = || {
+            replicix_objcas::cas::put_conditional(
+                self.store.as_ref(),
                 &key,
-                PutPayload::from(serde_json::to_vec_pretty(&meta)?),
-                PutOptions::from(PutMode::Update(version)),
+                body.clone(),
+                PutMode::Update(version.clone()),
+                replicix_objcas::cas::Verify::Body,
             )
-            .await?;
-        Ok(())
+        };
+        let unknown = |why: String| {
+            StoreError::Meta(format!(
+                "it is not known whether the new passphrase was written ({why}). Either one may \
+                 be valid, and the new one may become so later: keep both, and try the new one \
+                 first"
+            ))
+        };
+        use object_store::Error as E;
+        use replicix_objcas::cas::CasPut;
+        let answer = match put().await {
+            Err(e @ E::NotImplemented { .. }) => return Err(e.into()),
+            // (The request may have been sent before, by the store's client, and
+            // have landed then.)
+            Err(e @ (E::PermissionDenied { .. } | E::Unauthenticated { .. })) => {
+                let now = async { self.store.get(&key).await?.bytes().await };
+                return match now.await {
+                    Ok(now) if now == body => Ok(()),
+                    Ok(_) => Err(e.into()),
+                    Err(read) => Err(unknown(format!("{e}; reading it back: {read}"))),
+                };
+            }
+            Err(first) => put()
+                .await
+                .map_err(|second| unknown(format!("{first}; asked again: {second}")))?,
+            Ok(answer) => answer,
+        };
+        match answer {
+            CasPut::Won(_) => Ok(()),
+            CasPut::Lost => Err(StoreError::CasConflict),
+            // (Any missing bucket or proxy says that.)
+            CasPut::Missing => Err(unknown("the store answers that meta.json is gone".into())),
+        }
     }
 
     /// Plan 30 §M10: set `epoch_slack` in `meta.json` with a CAS update
@@ -1314,7 +1353,7 @@ mod tests {
                 &self,
                 location: &Path,
                 payload: PutPayload,
-                opts: PutOptions,
+                opts: object_store::PutOptions,
             ) -> object_store::Result<object_store::PutResult> {
                 self.inner.put_opts(location, payload, opts).await
             }
@@ -1861,6 +1900,82 @@ mod tests {
             "chunk_size":1048576,"compression":"raw","e2e":false,"created_unix":0}"#;
         let parsed: FsMeta = serde_json::from_str(old).unwrap();
         assert_eq!(parsed.epoch_slack(), 0);
+    }
+
+    /// The write of the new passphrase lands and its answer is lost: it is
+    /// changed, and said to be. Without any answer it is said to be unknown.
+    /// Fails before: an error, with the old passphrase dead.
+    #[tokio::test]
+    async fn a_passphrase_change_whose_answer_is_lost_is_not_a_failure() {
+        use crate::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let s = ChunkStore::new(faulty.clone());
+        let block = replicix_chunkfmt::e2e::create_keyring_block("p0").unwrap();
+        let meta = FsMeta {
+            e2e: true,
+            keyring: Some(block),
+            ..FsMeta::new(1024 * 1024, "raw")
+        };
+        s.create_fs(&meta).await.unwrap();
+        let change = async |old: &str, new: &str| {
+            let checked = s.load_fs().await.unwrap().keyring.unwrap();
+            let changed = s.change_passphrase(&checked, old, new).await;
+            faulty.clear();
+            changed.map_err(|e| e.to_string())
+        };
+        let opens = async |p: &str| s.load_fs().await.unwrap().unlock(p).is_ok();
+        let put = |calls, fault| faulty.script(OpKind::Put, "meta.json", calls, fault);
+
+        faulty.clear();
+        put(Calls::Nth(1), Fault::AppliedThen(412));
+        change("p0", "p1").await.unwrap();
+        assert!(opens("p1").await);
+        put(Calls::Nth(1), Fault::AppliedThenTimeout);
+        change("p1", "p2").await.unwrap();
+        assert!(opens("p2").await);
+        put(Calls::Nth(1), Fault::Timeout);
+        change("p2", "p3").await.unwrap();
+        assert!(opens("p3").await);
+
+        // (One reads as changed, one as not: the caller can't tell which.)
+        put(Calls::Nth(1), Fault::AppliedThenTimeout);
+        put(Calls::Every, Fault::Timeout);
+        let said = change("p3", "p4").await.unwrap_err();
+        assert!(said.contains("keep both"), "{said}");
+        assert!(opens("p4").await);
+        put(Calls::Every, Fault::Timeout);
+        let said = change("p4", "p5").await.unwrap_err();
+        assert!(said.contains("keep both"), "{said}");
+        assert!(opens("p4").await);
+
+        // Refused, and changed by somebody else meanwhile: nothing was written.
+        put(Calls::Every, Fault::Status(403));
+        let said = change("p4", "p5").await.unwrap_err();
+        assert!(!said.contains("keep both"), "{said}");
+        // The refusal comes after a write that landed, and can't be looked at.
+        put(Calls::Every, Fault::AppliedThen(403));
+        change("p4", "p5").await.unwrap();
+        assert!(opens("p5").await);
+        put(Calls::Every, Fault::AppliedThen(403));
+        faulty.script(OpKind::Get, "meta.json", Calls::From(3), Fault::Timeout);
+        let said = change("p5", "p4").await.unwrap_err();
+        assert!(said.contains("keep both"), "{said}");
+        assert!(opens("p4").await);
+
+        // Not found, which a missing bucket or a proxy says too, after a write
+        // that landed.
+        put(Calls::Nth(1), Fault::AppliedThenTimeout);
+        put(Calls::Every, Fault::Status(404));
+        faulty.script(OpKind::Get, "meta.json", Calls::From(3), Fault::Status(404));
+        let said = change("p4", "p5").await.unwrap_err();
+        assert!(said.contains("keep both"), "{said}");
+        assert!(opens("p5").await);
+        change("p5", "p4").await.unwrap();
+
+        put(Calls::Nth(1), Fault::Status(412));
+        let said = change("p4", "p5").await.unwrap_err();
+        assert_eq!(said, StoreError::CasConflict.to_string());
+        assert!(opens("p4").await);
     }
 
     #[tokio::test]

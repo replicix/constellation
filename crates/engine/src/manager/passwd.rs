@@ -22,9 +22,9 @@ pub struct PasswdRequest {
 /// What a passphrase change came to.
 #[derive(Debug, Clone, Default)]
 pub struct PasswdOutcome {
-    /// Set when the change landed but `meta.json` read back afterwards
-    /// did not open with the new passphrase (the pin was then left as it
-    /// was).
+    /// Set when the change landed but `meta.json` could not be read back
+    /// afterwards, or did not open with the new passphrase (the pin was then
+    /// left as it was).
     pub warning: Option<String>,
 }
 
@@ -85,7 +85,19 @@ impl Manager {
         // The rewrap kept the master, so the pin's fingerprint stands;
         // confirm it once the new passphrase has opened the block (a pin
         // from `fs create` has none yet, and gets it here).
-        let rewrapped = self.load_meta(store).await.map_err(store_err)?;
+        let rewrapped = match self.load_meta(store).await {
+            Ok(rewrapped) => rewrapped,
+            Err(e) => {
+                let warning = format!(
+                    "the passphrase was changed, but meta.json could not be read back ({e}), so \
+                     that is not verified: keep both passphrases, and try the new one first. The \
+                     local E2E pin was not updated"
+                );
+                return Ok(PasswdOutcome {
+                    warning: Some(warning),
+                });
+            }
+        };
         let warning = match rewrapped.unlock(&new) {
             Ok(keys) => e2e_pin::check_with(self.pins(), pin, &rewrapped)
                 .and_then(|check| check.confirm(Some(&keys)))
