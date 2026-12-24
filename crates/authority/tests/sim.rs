@@ -8967,10 +8967,14 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 /// finder gives 1791 (1 unresolved release, 1 renewal), 2248 (1, 2) and 2967
 /// (1, 1), and the pin runs those. Without the wait 2248 leaves 2 unsettled
 /// `EIO`; the other two leave none and only show that the path is taken.)
+/// (The renewed release of a lock grant whose record moved took 2967 off the
+/// path; of 0..11,999 nineteen seeds take it, and three of them leave an
+/// unsettled `EIO` without the wait: 2248 (2), 3012 (1) and 11149 (2). The
+/// pin runs those; each has one unresolved release that a renewal ends.)
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
     let mut renewals = 0;
-    for seed in [1791, 2248, 2967] {
+    for seed in [2248, 3012, 11_149] {
         let cfg = SimConfig {
             strict_unsettled: true,
             ..locks_unlinked_blips_config()
@@ -23466,6 +23470,9 @@ fn regression_locks_root_own_unlinked_partition_seed_1404() {
 /// path, and no seed of 0..299 reaches it by default.)
 /// (The lease looks of a waiting lock request moved 23152 off the path: of
 /// 0..3,999 only 647 reaches it.)
+/// (The second recall of a lock grant whose record comes back took 647 off it,
+/// and 128 is on it again: one record is kept, and without the filter the run
+/// fails with a record taken from an inode the node's own stream serves.)
 #[test]
 fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
     // (s4fence: the simulation's renewal cap of non-stealable generations is
@@ -23476,9 +23483,9 @@ fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
         sticky_idle_ms: Some(1_200),
         ..locks_root_own_unlinked_partition_config(true)
     }));
-    let report = run_seed(647, config).unwrap_or_else(|e| {
+    let report = run_seed(128, config).unwrap_or_else(|e| {
         panic!(
-            "locks-root-own-unlinked-partition seed 647: {e}\n  replay with \
+            "locks-root-own-unlinked-partition seed 128: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-root-own-unlinked-partition \
              AUTHORITY_SIM_STICKY_IDLE_MS=1200"
         )
