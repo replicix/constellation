@@ -2859,8 +2859,20 @@ impl Engine {
         // no journal. Whatever the drain left stays in the replica either
         // way, and a failed flush only costs the next open its replay.
         if withdraw_holds {
-            if let Err(error) = self.meta.close() {
-                tracing::warn!(%error, "flushing the replica at shutdown failed; the next mount replays its journals");
+            // Said at both ends: on a busy disk it takes seconds after "drain
+            // complete", and a silent daemon there looks hung.
+            tracing::info!("flushing the local metadata store before the exit");
+            let started = std::time::Instant::now();
+            match self.meta.close() {
+                Ok(()) => tracing::info!(
+                    seconds = started.elapsed().as_secs_f64(),
+                    "flushed the local metadata store"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    seconds = started.elapsed().as_secs_f64(),
+                    "flushing the replica at shutdown failed; the next mount replays its journals"
+                ),
             }
         }
         result

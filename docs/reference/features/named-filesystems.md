@@ -150,6 +150,13 @@ fails, quoting what the daemon left behind (it stays in the state dir
 and ships at the next mount). It fails the same way if the daemon dies
 during the drain.
 
+After the drain the daemon still writes its local metadata store out
+(`flushing the local metadata store before the exit` in its log), which
+takes seconds when the disk is busy. A `kill -9` at that point (a service
+manager's stop timeout, say) loses nothing: the next mount replays the
+store's journals and only starts more slowly. `umount` then says that the
+daemon did not finish.
+
 A node that has no lease and cannot get one (its sequencer is gone, or it
 lost the lease itself) still ends its unmount, and the unmount is not
 clean if changes made there are only on its disk. `umount` and the daemon
