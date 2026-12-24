@@ -27,6 +27,7 @@ mod sim {
     pub mod session;
     pub mod sticky;
     pub mod store;
+    pub mod tags;
 }
 
 use sim::bus::StreamFaults;
@@ -9166,6 +9167,64 @@ fn regression_the_first_reread_of_a_release_in_doubt_does_not_lift_the_fence() {
     );
 }
 
+/// The holder flushes and its release is sent twice ([`Fault::SentTwice`]): it
+/// sees a conflict, and the first attempt lands within 600 ms, the lease body
+/// it names being back. From 100 ms after the flush began on, the others
+/// don't reach the holder and take the released lease over.
+fn release_sent_twice_config() -> SimConfig {
+    let release = Rule::new(
+        None,
+        OpKind::Put,
+        "leases/",
+        When::Nth(1),
+        Fault::SentTwice {
+            gone_ms: 100,
+            max_ms: 600,
+        },
+    );
+    let away = |b| FaultKind::Partition {
+        a: 1,
+        b,
+        for_ms: 6_000,
+    };
+    let faults = [
+        (0, FaultKind::S3Rule(release.releases_only())),
+        (600, FaultKind::FlushHolder),
+        (700, away(2)),
+        (700, away(3)),
+    ];
+    SimConfig {
+        nodes: 3,
+        ops_per_client: 60,
+        random_faults: 0,
+        faults: faults
+            .map(|(at_ms, kind)| ScheduledFault { at_ms, kind })
+            .into(),
+        ..SimConfig::default()
+    }
+}
+
+/// A release answered with a conflict can still land. A holder that took the
+/// conflict for its end lifted the fence, went on acknowledging, and lost those
+/// writes to the node that took the released lease over: 49 of seeds 0..200
+/// failed on the tree that did.
+#[test]
+fn regression_a_release_sent_twice_loses_no_acknowledged_write() {
+    let mut doubted = 0;
+    let mut failed = Vec::new();
+    for seed in 0..40 {
+        match run_seed(seed, release_sent_twice_config()) {
+            Ok(r) => doubted += r.stats.values().map(|s| s.release_unresolved).sum::<u64>(),
+            Err(e) => failed.push(format!("seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        doubted >= 20,
+        "only {doubted} releases in doubt: the pin would pass vacuously"
+    );
+}
+
 /// Re-pin helper for the two step-6a controls above: lists the seeds of
 /// `flex-tight+oracles` and `flex+commit` that pass as they are and, with the
 /// resumed tenure's span dropped, fail with the class claim (`control`); and
@@ -10278,6 +10337,7 @@ fn base_config(label: &str) -> SimConfig {
         "locks-late-applied-shortcut" => late_release_shortcut(locks_config()),
         "locks-late-applied-all" => late_every_lease_put(locks_config()),
         "locks-blips-tight-late-applied" => late_release(locks_blips_tight_config()),
+        "release-sent-twice" => release_sent_twice_config(),
         "locks-unlinked-delegated-partition" => locks_unlinked_partition_config(),
         "locks-root-own-unlinked-partition" => locks_root_own_unlinked_partition_config(true),
         "locks-root-own-unlinked-partition-nocrash" => {

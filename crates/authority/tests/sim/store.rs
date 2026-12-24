@@ -1,4 +1,4 @@
-//! The simulated bucket: `object_store::memory::InMemory` behind seeded
+//! The simulated bucket: an in-memory store ([`ContentTags`]) behind seeded
 //! latency, scripted error codes shaped like `object_store`'s S3 client's
 //! (plan 30 M4's `faulty.rs` rules, shared by idea rather than by file so
 //! this crate does not depend on an unmerged milestone), per-node
@@ -10,9 +10,9 @@
 //! `LogStore`/`LeaseStore`/`CommitChain` run on top, CAS semantics
 //! included.
 
+use super::tags::ContentTags;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -57,7 +57,17 @@ pub enum Fault {
     /// request lands before the cut ends, after it, after the node gave up
     /// on it, or after a successor claimed.
     TimeoutThenAppliedRand { max_ms: u64, cut_ms: u64 },
+    /// A lease CAS the store's client sends twice, around a node that only
+    /// reaches S3 and registers in the lease for a while (`PASSER_BY`). It has
+    /// registered when the second attempt arrives, so the caller sees that
+    /// one's conflict; it withdraws `gone_ms` later, which brings the earlier
+    /// body and its tag back; the first attempt arrives after that, within
+    /// `max_ms`. Any other PUT is applied.
+    SentTwice { gone_ms: u64, max_ms: u64 },
 }
+
+/// The node of [`Fault::SentTwice`], no member of the cluster.
+const PASSER_BY: u64 = 90;
 
 /// A scripted rule: `op` calls on paths containing `pattern`, from `node`
 /// (or any), fire `fault` on the n-th matching call (`Nth`) or with
@@ -206,7 +216,7 @@ pub type LeaseHook =
     Arc<dyn Fn(u64, Option<replicix_objcas::Lease>, replicix_objcas::Lease) + Send + Sync>;
 
 pub struct Bucket {
-    inner: Arc<InMemory>,
+    inner: Arc<ContentTags>,
     /// Plan 43 C7b: the lease-claim oracle's tap on the lease object.
     lease_hook: Mutex<Option<LeaseHook>>,
     /// Fence C9 (`FaultKind::CutS3OnClaim`): armed with a node, the first lease
@@ -249,7 +259,7 @@ pub struct Bucket {
 impl Bucket {
     pub fn new(seed: u64, latency: (u64, u64)) -> Arc<Self> {
         Arc::new(Self {
-            inner: Arc::new(InMemory::new()),
+            inner: Arc::<ContentTags>::default(),
             lease_hook: Mutex::new(None),
             claim_cut: Mutex::new(None),
             archive: super::oracle::ArchiveIndex::default(),
@@ -411,6 +421,24 @@ impl Bucket {
             node,
             reads,
         })
+    }
+
+    /// [`PASSER_BY`] registers in the lease, or withdraws. (The store never
+    /// waits, so the CAS can't lose.)
+    async fn pass_by(&self, wants: bool) {
+        let leases =
+            replicix_objcas::LeaseStore::new(self.raw(), "p0", replicix_objcas::LeaseMode::Cas);
+        let Ok(Some((lease, tag))) = leases.get().await else {
+            return;
+        };
+        let mut to = lease.clone();
+        to.wanted_by.retain(|n| *n != PASSER_BY);
+        if wants {
+            to = to.wanting(PASSER_BY);
+        }
+        if to != lease {
+            leases.try_swap(&to, &tag).await.expect("nothing between");
+        }
     }
 
     fn draw(&self, (lo, hi): (u64, u64)) -> Option<Duration> {
@@ -579,6 +607,37 @@ impl NodeStore {
         });
     }
 
+    /// [`Fault::SentTwice`]: what the caller sees.
+    async fn send_twice(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+        gone_ms: u64,
+        max_ms: u64,
+    ) -> object_store::Result<PutResult> {
+        if matches!(opts.mode, PutMode::Update(_)) {
+            let after_ms = self
+                .bucket
+                .rng
+                .lock()
+                .unwrap()
+                .random_range(gone_ms..=max_ms);
+            self.apply_later(location, payload.clone(), opts.clone(), after_ms, None);
+            self.bucket.pass_by(true).await;
+            let bucket = self.bucket.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(gone_ms)).await;
+                bucket.pass_by(false).await;
+            });
+        }
+        let landed = payload.clone();
+        let before = self.bucket.lease_before(location);
+        let r = self.bucket.inner.put_opts(location, payload, opts).await?;
+        self.bucket.put_landed(self.node, before, location, &landed);
+        Ok(r)
+    }
+
     async fn admit(
         &self,
         op: OpKind,
@@ -646,6 +705,10 @@ impl ObjectStore for NodeStore {
                 );
                 Err(timeout_error())
             }
+            Some(Fault::SentTwice { gone_ms, max_ms }) => {
+                self.send_twice(location, payload, opts, gone_ms, max_ms)
+                    .await
+            }
         }
     }
 
@@ -676,7 +739,10 @@ impl ObjectStore for NodeStore {
             tokio::time::sleep(d).await;
         }
         match self.admit(OpKind::Get, location, None).await? {
-            None | Some(Fault::AppliedThen(_)) | Some(Fault::AppliedThenTimeout) => {
+            None
+            | Some(Fault::AppliedThen(_))
+            | Some(Fault::AppliedThenTimeout)
+            | Some(Fault::SentTwice { .. }) => {
                 // Served now; the response is on its way back for a while
                 // (the object may change meanwhile, the caller sees the
                 // state of the serving instant).
@@ -728,9 +794,10 @@ impl ObjectStore for NodeStore {
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         let path = prefix.cloned().unwrap_or_else(|| Path::from(""));
         match self.admit(OpKind::List, &path, None).await? {
-            None | Some(Fault::AppliedThen(_)) | Some(Fault::AppliedThenTimeout) => {
-                self.bucket.inner.list_with_delimiter(prefix).await
-            }
+            None
+            | Some(Fault::AppliedThen(_))
+            | Some(Fault::AppliedThenTimeout)
+            | Some(Fault::SentTwice { .. }) => self.bucket.inner.list_with_delimiter(prefix).await,
             Some(Fault::Status(status)) => {
                 Err(s3_error(path.as_ref(), status, &PutMode::Overwrite))
             }
@@ -757,7 +824,7 @@ fn async_stream_list(
     bucket: Arc<Bucket>,
     node: u64,
     prefix: Path,
-    inner: Arc<InMemory>,
+    inner: Arc<ContentTags>,
 ) -> impl futures::Stream<Item = object_store::Result<ObjectMeta>> + Send + 'static {
     use futures::StreamExt;
     futures::stream::once(async move {
