@@ -6701,8 +6701,9 @@ property is `no_live_grant_off_roster` (`Leave` is enabled only once the root's
   neither an operator's act nor another cause.
 - **An admin leave** (`Control::EndGrantsOf`) of a node holding a non-stealable
   grant it has not been heard on within `abandon_heard_window` is refused at
-  once: `node N holds a sticky grant on <dirs>; run repair abandon --node N
-  first`. A sticky or designated generation has no expiry (`arm_gen_expiry`
+  once: `node N holds a sticky grant on <dirs>: start it, ...; only then run
+  repair abandon --node N first`. (It says what is lost if N never comes back:
+  an operator read only the command before.) A sticky or designated generation has no expiry (`arm_gen_expiry`
   arms none), so waiting would end at the leave's deadline with "run the leave
   again". A holder heard lately may be alive: it is recalled, and releases. The
   leave does not fold an abandon into itself (the abandon's `--force` is the

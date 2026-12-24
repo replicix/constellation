@@ -1125,9 +1125,10 @@ every grant it holds
 - `leave --node-id N` on the root of a node that is gone: a sticky or
   designated grant has no expiry, so a holder the root has not heard from
   within `abandon_heard_window` (the window of `repair abandon` below) is
-  refused at once with `node N holds a sticky grant on <dirs>; run repair
-  abandon --node N first (add --force, ...)`, and the leave is run again after
-  the abandon. A sticky or designated stream always needs `--force` (see
+  refused at once with `node N holds a sticky grant on <dirs>: start it, with
+  its own data folder, ...`. If N never comes back, the changes only it had,
+  answered ones too, are lost: only then run `repair abandon --node N`, as the
+  refusal says, and the leave again after it. A sticky or designated stream always needs `--force` (see
   below). Without `--force` the abandon of a placed generation refuses only
   while the root heard from the delegate or a member lately; `--force` is the operator's word that
   the node is down. A holder heard lately is asked to release, as a live node

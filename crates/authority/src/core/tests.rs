@@ -102432,6 +102432,13 @@ mod step4_sticky {
             refused.contains("node 3") && refused.contains("repair abandon --node 3"),
             "{refused}"
         );
+        let (keep, cost) = ("delete no data folder", "answered ones too, are lost");
+        assert!(refused.contains(keep), "{refused}");
+        assert!(
+            refused.find(cost) < refused.find("repair abandon"),
+            "{refused}"
+        );
+        assert!(refused.contains(cost), "{refused}");
         assert!(h.core.dl.leave_waits.is_empty());
         assert!(!h.core.is_leaving(3, &h.meta), "the refused node is marked");
         assert!(!h.core.dl.gens[&gen].ended);

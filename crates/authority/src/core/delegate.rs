@@ -20530,9 +20530,11 @@ impl Core {
     fn leave_abandon_first(node: NodeId, dirs: &[Ino]) -> String {
         let dirs: Vec<String> = dirs.iter().map(|d| d.to_string()).collect();
         format!(
-            "node {node} holds a sticky grant on {}; run repair abandon --node {node} first \
-             (add --force, the operator's word that node {node} is down, if it refuses because \
-             node {node} was heard from lately)",
+            "node {node} holds a sticky grant on {}: start it, with its own data folder, and \
+             delete no data folder; if it never comes back, the changes only it had, answered \
+             ones too, are lost: only then run repair abandon --node {node} first (add --force, \
+             the operator's word that node {node} is down, if it refuses because node {node} was \
+             heard from lately)",
             dirs.join(", ")
         )
     }
