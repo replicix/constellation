@@ -275,6 +275,20 @@ async fn refuse_member(store: Arc<dyn ObjectStore>, target: u64) -> Result<(), L
     }
 }
 
+/// Whether the root lease in S3 still names `target` and was not given back: it did
+/// not stop cleanly, and no node has taken over from it. Only that takeover, or a start
+/// of the node itself, shows which grants and rows end with it.
+pub(crate) async fn is_root(store: Arc<dyn ObjectStore>, target: u64) -> Result<bool, LeaveError> {
+    use constellation_store_s3::log::PARTITION;
+    let leases =
+        replicix_objcas::LeaseStore::new(store, PARTITION, replicix_objcas::LeaseMode::Cas);
+    let lease = leases
+        .get()
+        .await
+        .map_err(|e| LeaveError::Other(format!("cannot read the lease: {e}")))?;
+    Ok(lease.is_some_and(|(lease, _)| lease.holder == target && !lease.released))
+}
+
 /// Admin form on a member of a frozen epoch that `target` carries
 /// (ADR-22, ADR-61): no node can take over, so no root can retire it.
 /// Fence its leases and leave the epoch; the retirement is the new

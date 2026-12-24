@@ -333,17 +333,31 @@ constellation export NAME [--force]
    releases leases, tombstones the node's cluster registry record, and
    detaches every view — then waits for it to close.
 3. If the daemon is unreachable but a `node_id` was claimed, retires it
-   from the cluster registry directly (the admin-leave path); refuses if
-   `daemon.lock` is still held by a live process.
+   from the cluster registry directly (the admin-leave path). A node that did not stop
+   cleanly and still has the root lease is not retired, not even with
+   `--force`: mount the name, make and remove a file there (that has the node
+   take the lease again), and export it while it is mounted, so that the node
+   gives the lease back first.
 4. Deletes the state dir and the registry row.
+
+From the moment no daemon answers, or the daemon has left, `export` holds
+`daemon.lock` itself until everything is deleted. If a live process has it (a
+daemon starting up, wedged or still exiting), nothing is removed, with
+`--force` either: export again once it answers or has exited. If it never does,
+end it, mount the name (a mount takes over from a daemon that is dead but can't
+exit) and export then. To drop only the name, move the state dir away first.
 
 The state dir is deleted only when its store was read and holds nothing that
 is not in the bucket, or there is no store at all. Otherwise (unshipped
 changes, or a store that cannot be opened: in use, permissions, disk errors,
 damage, a newer format) nothing is removed, the node is not retired, and the
 error names the directory and what to do; run `export` again afterwards.
-`--force` deletes anyway and prints what it throws away. A store refused for
-a fault, or because an older version wrote it, is not removed even then.
+`--force` deletes unshipped changes and prints what it throws away. It does not
+remove a store that can't be read (also one that an older version wrote), or that is
+not known to be this filesystem's: node
+ids repeat between filesystems, so with a wrong disk at that path `export` would retire
+a node of this one and delete the other one's store. Move the directory away and
+export again to drop only the name.
 
 Before any of this, `export` refuses a name whose state dir holds (or is)
 another registered name's state or cache dir, the registry, or the data,

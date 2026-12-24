@@ -631,3 +631,71 @@ fn a_leave_and_an_unmount_name_a_damaged_chunk_list() {
     let refused = leave(&engine);
     assert!(refused.contains("1 chunks not uploaded"), "{refused}");
 }
+
+/// `gc` and `fsck` without a daemon read the log into the store of the directory they
+/// are given: not into another file system's, and not beside a tree of unknown origin.
+/// (Fails before: another node's changes were applied to the other store.)
+#[test]
+fn a_command_without_a_daemon_brings_only_its_own_store_up_to_the_log() {
+    let (a, b) = (Fixture::new(), Fixture::new());
+    a.run("state");
+    b.run("state");
+    assert_eq!(a.node_id("state"), b.node_id("state"), "premise");
+    let log = constellation_store_s3::LogStore::new(a.store());
+    let open = |dir: &str| {
+        let dir = a.dir(dir);
+        let opened = crate::shipper::open_offline(&dir, &log);
+        a.rt.block_on(opened).map_err(|e| format!("{e:#}"))
+    };
+    copy_dir(&b.dir("state"), &a.dir("other"));
+    let before = held(&a.closed("other"));
+    let err = open("other").err().expect("refused");
+    assert!(err.contains("may belong to another file system"), "{err}");
+    assert_eq!(held(&a.closed("other")), before);
+    // Its own, and none yet.
+    assert!(!open("state").unwrap().1);
+    assert!(open("none").unwrap().1);
+    // One that no node claimed: kept, also half loaded. A mount loads it again.
+    a.closed("none").kv_set_durable("whose", "unknown").unwrap();
+    let err = open("none").err().expect("refused");
+    assert!(
+        err.contains("has no node id") && err.contains("move it away"),
+        "{err}"
+    );
+    let whose = |dir: &str| a.closed(dir).kv_get("whose").unwrap();
+    assert_eq!(whose("none").as_deref(), Some("unknown"));
+    let db = a.dir("half").join("meta.db");
+    std::fs::create_dir_all(a.dir("half")).unwrap();
+    constellation_meta::Meta::open(&db)
+        .unwrap()
+        .begin_bootstrap()
+        .unwrap();
+    let err = open("half").err().expect("refused");
+    assert!(err.contains("nothing was removed"), "{err}");
+    assert!(db.exists());
+    a.run("none");
+    assert_eq!(whose("none"), None);
+    // One with a change nobody shipped: a mount keeps it too.
+    drop(open("new").unwrap());
+    let meta = a.closed("new");
+    meta.set_node_prefix(1).unwrap();
+    constellation_meta::MetaStore::mkdir(
+        &meta,
+        constellation_fs_core::types::ROOT_INO,
+        "d",
+        0o755,
+        0,
+        0,
+    )
+    .unwrap();
+    drop(meta);
+    let before = held(&a.closed("new"));
+    let err = open("new").err().expect("refused");
+    assert!(err.contains("has no node id"), "{err}");
+    assert!(a.refused("new").contains("has no node id"));
+    assert_eq!(held(&a.closed("new")), before);
+    // A node id that this file system doesn't know.
+    std::fs::remove_dir_all(a.bucket().join("nodes")).unwrap();
+    let err = open("state").err().expect("refused");
+    assert!(err.contains("may belong to another one"), "{err}");
+}

@@ -115,7 +115,7 @@ impl Fixture {
         &self,
         name: &str,
         force: bool,
-        daemons: &FakeDaemons,
+        daemons: &dyn Daemons,
     ) -> Result<Vec<ExportNote>, ControlError> {
         let notes = Mutex::new(Vec::new());
         let mut note = |n| notes.lock().unwrap().push(n);
@@ -584,6 +584,13 @@ fn doctor_reports_each_step() {
     assert!(report.cas.unwrap().unwrap().probes.len() > 1);
 }
 
+/// `dir`'s `daemon.lock`, if it is free.
+fn daemon_lock(dir: &Path) -> Option<replicix_platform_lite::LockGuard> {
+    let file = replicix_platform_lite::open_lock_file(&dir.join("daemon.lock")).unwrap();
+    let host = constellation_platform::native();
+    host.file_lock.try_lock(file).unwrap()
+}
+
 /// A daemon the export talks to, scripted.
 struct FakeDaemons {
     answers: bool,
@@ -614,9 +621,100 @@ impl Daemons for FakeDaemons {
         let answer = self.leave.lock().unwrap().take().expect("one leave");
         Box::pin(async move { answer })
     }
-    fn socket_exists(&self, _: &Path) -> bool {
-        false
+    fn lock(&self, dir: &Path) -> Result<Option<Box<dyn Send>>, ControlError> {
+        Ok(daemon_lock(dir).map(|guard| Box::new(guard) as Box<dyn Send>))
     }
+}
+
+/// No daemon answers, and one starts right then: it has the lock, its store is closed
+/// and holds nothing yet.
+struct StartsNow {
+    daemon: Mutex<Option<replicix_platform_lite::LockGuard>>,
+}
+
+impl Daemons for StartsNow {
+    fn answers<'a>(&'a self, dir: &'a Path) -> futures::future::BoxFuture<'a, bool> {
+        *self.daemon.lock().unwrap() = Some(daemon_lock(dir).expect("free"));
+        Box::pin(async { false })
+    }
+    fn leave<'a>(
+        &'a self,
+        _: &'a Path,
+        _: bool,
+    ) -> futures::future::BoxFuture<'a, Result<Result<String, ControlError>, ControlError>> {
+        Box::pin(async { Err(ControlError::unavailable("no socket")) })
+    }
+    fn lock(&self, dir: &Path) -> Result<Option<Box<dyn Send>>, ControlError> {
+        Ok(daemon_lock(dir).map(|guard| Box::new(guard) as Box<dyn Send>))
+    }
+}
+
+/// (Fails before: with `--force` the store of a daemon starting up was deleted.)
+#[test]
+fn export_keeps_the_store_of_a_daemon_that_starts_meanwhile() {
+    for force in [false, true] {
+        let f = Fixture::new();
+        let dir = f.registered("fs");
+        drop(constellation_meta::Meta::open(dir.join("meta.db")).unwrap());
+        let starts = StartsNow {
+            daemon: Mutex::new(None),
+        };
+        let e = f.export("fs", force, &starts).unwrap_err();
+        assert!(e.message.contains("is held by a live process"), "{e:?}");
+        kept(&f, &dir, "fs");
+        drop(starts);
+        f.export("fs", force, &gone()).unwrap();
+        assert!(!dir.exists());
+    }
+}
+
+/// A daemon that refused to leave, or doesn't exit, has its directory still.
+#[test]
+fn export_keeps_the_store_of_a_daemon_that_goes_on() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    drop(constellation_meta::Meta::open(dir.join("meta.db")).unwrap());
+    let held = daemon_lock(&dir).expect("free");
+    let answers = [
+        Ok(Err(ControlError::failed("busy"))),
+        Err(ControlError::unavailable("no socket")),
+    ];
+    for answer in answers {
+        let e = f.export("fs", true, &FakeDaemons::new(true, answer));
+        let e = e.unwrap_err();
+        assert!(e.message.contains("is held by a live process"), "{e:?}");
+        kept(&f, &dir, "fs");
+    }
+    // One that left is waited for.
+    let exits = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(held);
+    });
+    let leaving = FakeDaemons::new(true, Ok(Ok("left".into())));
+    f.export("fs", true, &leaving).unwrap();
+    assert!(!dir.exists());
+    exits.join().unwrap();
+}
+
+/// What can't be deleted leaves the lock's file there too, so that no daemon starts on
+/// half a directory unseen; the next export does the rest.
+#[cfg(unix)]
+#[test]
+fn export_removes_the_lock_last() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    let stuck = dir.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("f"), "").unwrap();
+    let mode = |mode| std::fs::set_permissions(&stuck, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o555);
+    let e = f.export("fs", false, &gone()).unwrap_err();
+    mode(0o755);
+    assert!(e.message.contains("removing"), "{e:?}");
+    assert!(dir.join("daemon.lock").exists() && f.manager.entry("fs").unwrap().is_some());
+    f.export("fs", false, &gone()).unwrap();
+    assert!(!dir.exists());
 }
 
 #[test]
@@ -644,6 +742,15 @@ fn export_leaves_through_a_live_daemon_and_stops_at_its_refusal() {
     assert_eq!(e.message, "leave failed: busy");
     assert!(dir.exists() && f.manager.entry("fs").unwrap().is_some());
 
+    // Forced, but it goes on: its open store is not deleted under it.
+    let open = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    let refusing = FakeDaemons::new(true, Ok(Err(ControlError::failed("busy"))));
+    let e = f.export("fs", true, &refusing).unwrap_err();
+    assert!(e.message.contains("another process using it"), "{e:?}");
+    assert!(dir.join("meta.db").exists() && f.manager.entry("fs").unwrap().is_some());
+    drop(open);
+    std::fs::remove_dir_all(dir.join("meta.db")).unwrap();
+
     let refusing = FakeDaemons::new(true, Ok(Err(ControlError::failed("busy"))));
     let notes = f.export("fs", true, &refusing).unwrap();
     assert_eq!(notes, vec![ExportNote::LeaveRefused("busy".into())]);
@@ -660,7 +767,7 @@ fn export_leaves_through_a_live_daemon_and_stops_at_its_refusal() {
 }
 
 #[test]
-fn export_does_not_retire_a_starting_daemon_unless_forced() {
+fn export_does_not_retire_a_starting_daemon() {
     let f = Fixture::new();
     let dir = f.registered("fs");
     // A node id on record, and a daemon that holds the lock but answers
@@ -668,15 +775,12 @@ fn export_does_not_retire_a_starting_daemon_unless_forced() {
     let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
     meta.kv_set_durable("node_id", "42").unwrap();
     drop(meta);
-    let lock = replicix_platform_lite::open_lock_file(&dir.join("daemon.lock")).unwrap();
-    let held = constellation_platform::native()
-        .file_lock
-        .try_lock(lock)
-        .unwrap()
-        .unwrap();
+    let held = daemon_lock(&dir).expect("free");
     let unreachable = FakeDaemons::new(false, Err(ControlError::unavailable("no socket")));
-    let e = f.export("fs", false, &unreachable).unwrap_err();
-    assert!(e.message.contains("is held by a live process"), "{e:?}");
+    for force in [false, true] {
+        let e = f.export("fs", force, &unreachable).unwrap_err();
+        assert!(e.message.contains("is held by a live process"), "{e:?}");
+    }
     assert!(dir.join("meta.db").exists());
     assert!(f.manager.entry("fs").unwrap().is_some());
     drop(held);
@@ -902,14 +1006,14 @@ fn export_keeps_a_state_dir_whose_store_cannot_be_read() {
     assert!(e.message.contains("nothing removed"), "{e:?}");
     kept(&f, &dir, "fs");
 
-    // --force deletes it unread, and says so.
-    let notes = f.export("fs", true, &gone()).unwrap();
-    assert!(
-        matches!(&notes[..], [ExportNote::Discarded(what)] if what.contains("could not be read")),
-        "{notes:?}"
-    );
-    assert!(!dir.exists() && f.manager.entry("fs").unwrap().is_none());
+    // Nor with --force: whose it is, nobody knows.
+    let e = f.export("fs", true, &gone()).unwrap_err();
+    assert!(e.message.contains("move the directory away"), "{e:?}");
+    kept(&f, &dir, "fs");
     drop(held);
+    std::fs::rename(&dir, f.dir.path().join("aside")).unwrap();
+    f.export("fs", true, &gone()).unwrap();
+    assert!(f.manager.entry("fs").unwrap().is_none());
 }
 
 #[test]
@@ -966,6 +1070,13 @@ fn export_keeps_a_dead_daemons_unshipped_changes_and_does_not_retire_it() {
                 .unwrap();
         assert!(!node.retired, "not retired: it can still ship");
 
+        if !claimed {
+            // Whose changes they are, nobody knows.
+            let e = f.export("fs", true, &gone()).unwrap_err();
+            assert!(e.message.contains("has no node id"), "{e:?}");
+            kept(&f, &dir, "fs");
+            continue;
+        }
         let notes = f.export("fs", true, &gone()).unwrap();
         assert!(
             notes
@@ -974,6 +1085,93 @@ fn export_keeps_a_dead_daemons_unshipped_changes_and_does_not_retire_it() {
             "{notes:?}"
         );
         assert!(!dir.exists());
+    }
+}
+
+/// A dead node that still has the root lease is not retired, forced or not: nobody
+/// knows yet what ends with it. Once the lease is given back it is. (Fails before: it
+/// was retired, and its lease fenced.)
+#[test]
+fn export_does_not_retire_a_dead_node_that_is_still_the_root() {
+    use constellation_store_s3::log::PARTITION;
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    let url = f.manager.entry("fs").unwrap().unwrap().s3;
+    let (store, _) = f.rt.block_on(f.manager.open(&url, None)).unwrap();
+    let store = store.inner().clone();
+    let id =
+        f.rt.block_on(constellation_store_s3::claim_node_id(store.clone()))
+            .unwrap();
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.kv_set_durable("node_id", &id.to_string()).unwrap();
+    drop(meta);
+    let lease = |released: bool| {
+        // (Expired: a dead node's lease is, sooner or later.)
+        let mut lease = replicix_objcas::Lease::granted(PARTITION, id, 1, 1_000);
+        lease.released = released;
+        let key = replicix_objcas::lease::lease_path(PARTITION);
+        let body = serde_json::to_vec(&lease).unwrap();
+        f.rt.block_on(store.put(&key, body.into())).unwrap();
+    };
+    lease(false);
+    for force in [false, true] {
+        let e = f.export("fs", force, &gone()).unwrap_err();
+        assert!(e.message.contains("root lease"), "{e:?}");
+        kept(&f, &dir, "fs");
+        let node = constellation_store_s3::get_node(store.clone(), id);
+        assert!(!f.rt.block_on(node).unwrap().unwrap().retired);
+    }
+    lease(true);
+    // (The local backend has no conditional update to fence the lease with: that it
+    // gets there is what counts.)
+    let said = f.export("fs", false, &gone()).map_err(|e| e.message);
+    assert!(!format!("{said:?}").contains("root lease"), "{said:?}");
+    let node = constellation_store_s3::get_node(store, id);
+    assert!(f.rt.block_on(node).unwrap().unwrap().retired);
+}
+
+/// The directory holds the store of another file system, whose node has the same id:
+/// it stays, and the node of this one stays registered. (Fails before: the node was
+/// retired and the store deleted.)
+#[test]
+fn export_keeps_another_file_systems_store_and_the_node_with_its_id() {
+    for (left, changes) in [(false, false), (false, true), (true, true)] {
+        let f = Fixture::new();
+        let dir = f.registered("fs");
+        let url = f.manager.entry("fs").unwrap().unwrap().s3;
+        let (store, _) = f.rt.block_on(f.manager.open(&url, None)).unwrap();
+        let store = store.inner().clone();
+        let id =
+            f.rt.block_on(constellation_store_s3::claim_node_id(store.clone()))
+                .unwrap();
+        // The node of `fs` ran, on another directory.
+        let own = Arc::new(constellation_meta::Meta::open_in_memory().unwrap());
+        f.rt.block_on(constellation_authority::mount::adopt_in_registry(
+            store.clone(),
+            &own,
+            id,
+            constellation_store_s3::mount::Backend::LocalFile,
+        ))
+        .unwrap();
+        if changes {
+            unshipped_store(&dir, Some(&id.to_string()));
+        }
+        let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+        meta.kv_set_durable("node_id", &id.to_string()).unwrap();
+        if left {
+            meta.kv_set_durable("left", "1").unwrap();
+        }
+        drop(meta);
+        for force in [false, true] {
+            let e = f.export("fs", force, &gone()).unwrap_err();
+            assert!(e.message.contains("nothing removed"), "{e:?}");
+            if force || !changes {
+                assert!(e.message.contains("another file system"), "{e:?}");
+            }
+            kept(&f, &dir, "fs");
+            let node = constellation_store_s3::get_node(store.clone(), id);
+            assert!(!f.rt.block_on(node).unwrap().unwrap().retired);
+        }
     }
 }
 
@@ -1031,12 +1229,7 @@ fn export_of_a_node_that_left_cleanly_or_of_an_empty_store_dir() {
 fn export_of_a_name_a_daemon_is_starting_on_waits_for_it() {
     let f = Fixture::new();
     let dir = f.registered("fs");
-    let lock = replicix_platform_lite::open_lock_file(&dir.join("daemon.lock")).unwrap();
-    let held = constellation_platform::native()
-        .file_lock
-        .try_lock(lock)
-        .unwrap()
-        .unwrap();
+    let held = daemon_lock(&dir).expect("free");
     let e = f.export("fs", false, &gone()).unwrap_err();
     assert!(e.message.contains("is held by a live process"), "{e:?}");
     assert!(dir.exists() && f.manager.entry("fs").unwrap().is_some());

@@ -36,7 +36,8 @@ last write, and says which of these things happened.
 systems have the same ids, so the directory of another one (a disk mounted at the
 wrong path) gets these messages too, and so does a node id that has no registry
 record. Then nothing is broken: mount each file system with its own directory, and
-delete neither. The refused start changed nothing in the directory. (A CSI controller
+delete neither. The refused start (or `gc`, `fsck`, `export` without
+a daemon, which check the same) changed nothing in the directory. (A CSI controller
 pod keeps failing with that message until its volume is the right one.)
 
 

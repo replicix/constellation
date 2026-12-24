@@ -91,8 +91,9 @@ async fn bootstrap_from_tree(db_path: &std::path::Path, log: &LogStore) -> Resul
 /// The replica at `db_path`, if there is one worth keeping: `None` when
 /// the directory is absent, or when a crash left it half-loaded (a
 /// bootstrap from a commit that never finished: names without the rows
-/// derived from them, `MetaError::BootstrapInterrupted`). A half-loaded
-/// one is removed, so the caller bootstraps it afresh.
+/// derived from them, `MetaError::BootstrapInterrupted`), or no node claimed it
+/// and it holds no change of its own: nothing says of which file system it is a
+/// replica. Those are removed, so the caller bootstraps it afresh.
 ///
 /// # Errors
 /// Any other failure to open the store.
@@ -101,7 +102,16 @@ pub fn open_existing_replica(db_path: &std::path::Path) -> Result<Option<Meta>> 
         return Ok(None);
     }
     match Meta::open(db_path) {
-        Ok(meta) => Ok(Some(meta)),
+        Ok(meta) => {
+            if meta.kv_get("node_id")?.is_some() || meta.unshipped_work()?.is_some() {
+                return Ok(Some(meta));
+            }
+            drop(meta);
+            tracing::info!("no node claimed the metadata replica; removing it to bootstrap again");
+            std::fs::remove_dir_all(db_path)
+                .with_context(|| format!("removing {}", db_path.display()))?;
+            Ok(None)
+        }
         Err(constellation_meta::MetaError::BootstrapInterrupted) => {
             tracing::warn!(
                 "the metadata replica was left half-loaded by an interrupted bootstrap; \
@@ -112,6 +122,31 @@ pub fn open_existing_replica(db_path: &std::path::Path) -> Result<Option<Meta>> 
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// The replica in `state_dir` for a command that runs without the daemon, which brings
+/// it up to the log of this file system, and whether it was loaded just now, for this
+/// command. One that was there is never removed: it is refused if it is another file
+/// system's, or if nothing says whose it is. The caller holds `daemon.lock`.
+///
+/// # Errors
+/// When the store can't be opened or loaded, when S3 can't be read, and when the store
+/// there is not known to be this file system's ([`crate::mount_record::check`]).
+pub async fn open_offline(state_dir: &std::path::Path, log: &LogStore) -> Result<(Meta, bool)> {
+    let db_path = state_dir.join("meta.db");
+    if !db_path.exists() {
+        bootstrap(&db_path, log).await?;
+        return Ok((Meta::open(&db_path)?, true));
+    }
+    let meta = Meta::open(&db_path).with_context(|| {
+        format!(
+            "opening {}: nothing was removed. If an interrupted start left it, mount the file \
+             system with this state directory, which loads it again; or use another --state-dir",
+            db_path.display()
+        )
+    })?;
+    crate::mount_record::check(log.inner().clone(), &meta, state_dir).await?;
+    Ok((meta, false))
 }
 
 /// The side store of a rebuild, in the state directory.
@@ -294,14 +329,16 @@ mod tests {
     use std::sync::Arc as StdArc;
 
     /// A replica a crash left half-loaded is removed, so the node
-    /// bootstraps it again; a complete one opens, and a missing one is
-    /// `None`.
+    /// bootstraps it again; a complete one that a node claimed opens, and a
+    /// missing one is `None`.
     #[test]
     fn a_half_loaded_replica_is_removed_not_opened() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("meta.db");
         assert!(open_existing_replica(&db).unwrap().is_none());
-        drop(Meta::open(&db).unwrap());
+        let meta = Meta::open(&db).unwrap();
+        meta.kv_set_durable("node_id", "1").unwrap();
+        drop(meta);
         assert!(open_existing_replica(&db).unwrap().is_some());
         {
             let meta = Meta::open(&db).unwrap();

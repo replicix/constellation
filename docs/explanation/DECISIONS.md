@@ -11160,8 +11160,13 @@ repeated its inos:
   its nonce. That is not only an older copy: the nodes of two file systems have the
   same ids, and with a wrong disk at its path a node opens the other one's store. The
   rebuild used to put its own tree there before the refusal, and the other file system
-  then shipped it. A node id without a registry record is not taken for an empty
-  directory that can be deleted either.
+  then shipped it. The commands that open the store without a daemon (`gc`, `fsck`,
+  `export`) compare it first too: they read the log into the store, retire its node and
+  delete it. `gc` and `fsck` hold `daemon.lock` while they run, and remove no store but
+  the one they loaded for themselves. Nothing says whose replica it is that no node
+  claimed: they refuse it, and a mount loads it again if it holds no change of its own.
+  A node id without a registry record is not taken for an empty directory that can be
+  deleted either.
 - The state directory adopts the grant in one synced transaction
   (`Meta::adopt_mount`): the incarnation, the ino counter at `lo`, the range's
   top, and **no per-directory cursors** (the copy's cursors point into blocks

@@ -688,8 +688,11 @@ impl constellation_engine::manager::Daemons for CliDaemons {
         })
     }
 
-    fn socket_exists(&self, state_dir: &Path) -> bool {
-        socket_exists(state_dir)
+    fn lock(&self, state_dir: &Path) -> Result<Option<Box<dyn Send>>, ControlError> {
+        match crate::daemon_lock::try_lock(state_dir) {
+            Ok(lock) => Ok(lock.map(|guard| Box::new(guard) as Box<dyn Send>)),
+            Err(e) => Err(ControlError::failed(format!("{e:#}"))),
+        }
     }
 }
 

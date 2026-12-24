@@ -13,6 +13,7 @@ use super::{failed, Manager, Retext};
 use crate::registry::{self, FsEntry, FsOverrides};
 use constellation_control::proto::ControlError;
 use constellation_meta::{inspect_store, InspectError, Meta};
+use constellation_store_s3::ChunkStore;
 use constellation_types::Code;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -37,9 +38,9 @@ pub trait Daemons: Send + Sync {
         force: bool,
     ) -> BoxFuture<'a, Result<Result<String, ControlError>, ControlError>>;
 
-    /// Whether the daemon of `state_dir` still has its socket (it removes
-    /// it only at the very end of a clean shutdown).
-    fn socket_exists(&self, state_dir: &Path) -> bool;
+    /// `state_dir`'s `daemon.lock`, held until the guard drops; `None`: a process
+    /// has it.
+    fn lock(&self, state_dir: &Path) -> Result<Option<Box<dyn Send>>, ControlError>;
 }
 
 /// What [`Manager::export`] did on the way, for its caller to report.
@@ -63,7 +64,7 @@ pub struct RegistryDocument {
     pub entry: FsEntry,
 }
 
-/// How long `export` waits for a daemon that left to close its socket.
+/// How long `export` waits for a daemon that left to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(30);
 
 impl Manager {
@@ -77,8 +78,7 @@ impl Manager {
     /// 2. the daemon answers: `node.leave` — drains the journal, releases
     ///    leases, tombstones the node, detaches every view — then wait for
     ///    it to close (a refusal is reported, and passed over by `force`);
-    /// 3. the daemon is unreachable: refuse while `daemon.lock` is held (a
-    ///    daemon starting up or wedged, not gone) or the store holds
+    /// 3. the daemon is unreachable: refuse while the store holds
     ///    unshipped changes (before the node is retired, so that it can
     ///    still ship them), else retire the node against the store;
     /// 4. delete the state dir — never one holding another name's state
@@ -86,8 +86,13 @@ impl Manager {
     ///    dir (or when one of those cannot be located), refused before
     ///    step 2 — and the row.
     ///
-    /// `force` passes over all of it but a store that is faulted or an older
-    /// version's, which is never removed, and reports what it throws away.
+    /// From the moment no daemon answers, or the one that did has left, `daemon.lock` is
+    /// held to the end: a daemon starts on the whole directory or on none of it. A
+    /// process that has it (starting up, wedged) stops the export, forced or not.
+    ///
+    /// `force` passes over the rest and reports what it throws away, but a store
+    /// that was not read, or that holds something and is not known to be this file
+    /// system's ([`crate::mount_record::check`]), is never removed, nor its node retired.
     pub async fn export(
         &self,
         name: &str,
@@ -114,6 +119,11 @@ impl Manager {
         // node id, and opening the store here would fail `Locked` and skip
         // the leave below.
         let alive = daemons.answers(&dir).await;
+        if !alive && !dir.try_exists().map_err(failed)? {
+            return reg.remove(name).map_err(failed);
+        }
+        let free = || daemons.lock(&dir)?.ok_or_else(|| locked(name));
+        let mut lock = if alive { None } else { Some(free()?) };
         // What the store holds, read while no daemon has it: nothing is
         // removed, and no node retired, on a store that was not read.
         let before = (!alive).then(|| inspect_store(&db_path));
@@ -128,32 +138,26 @@ impl Manager {
                 claimed = claimed_and_here;
                 lost = store.as_ref().and_then(|s| s.would_lose());
                 if !claimed && !force {
-                    if registry::daemon_lock_held(&dir) {
-                        return Err(starting(name));
-                    }
                     if let Some(lost) = &lost {
                         let left = store.as_ref().is_some_and(|s| s.left);
                         return Err(holds_unshipped(name, &dir, lost, left));
                     }
                 }
             }
-            Some(Err(e)) => {
-                if e.keeps_directory() || !force {
-                    if !e.keeps_directory() && registry::daemon_lock_held(&dir) {
-                        return Err(starting(name));
-                    }
-                    return Err(unread(name, &dir, e));
-                }
-                lost = Some(format!(
-                    "a store that could not be read ({e}); its node, if it claimed one, stays \
-                     in the registry (`constellation leave --node-id`)"
-                ));
-            }
+            Some(Err(e)) => return Err(unread(name, &dir, e)),
+        }
+        // (`retire` checks the others.)
+        if !claimed && lost.is_some() {
+            self.own_store(&entry, &dir).await?;
         }
         // Whether the daemon shipped everything and left.
         let mut left = false;
         if claimed {
-            match daemons.leave(&dir, force).await {
+            let answer = match alive {
+                true => daemons.leave(&dir, force).await,
+                false => Err(ControlError::unavailable("no daemon")),
+            };
+            match answer {
                 Ok(Ok(detail)) => {
                     left = true;
                     notes(ExportNote::Left(detail));
@@ -168,30 +172,34 @@ impl Manager {
                     notes(ExportNote::LeaveRefused(refusal.message));
                 }
                 Err(_) => {
+                    if lock.is_none() {
+                        lock = Some(free()?);
+                    }
                     if !force {
-                        if registry::daemon_lock_held(&dir) {
-                            return Err(starting(name));
-                        }
                         // Before the node is retired: a retired node can no
                         // longer ship.
                         if let Some(lost) = &lost {
                             return Err(holds_unshipped(name, &dir, lost, false));
                         }
                     }
-                    let node_id = self.retire(&entry, &db_path).await?;
+                    let node_id = self.retire(name, &entry, &dir).await?;
                     notes(ExportNote::Retired(node_id));
                 }
             }
         }
-        if !force {
-            // Once more, after the daemon: it may still be on its way out.
-            let deadline = Instant::now() + EXIT_WAIT;
-            while left
-                && (daemons.socket_exists(&dir) || registry::daemon_lock_held(&dir))
-                && Instant::now() < deadline
-            {
+        // (A daemon that left may still be on its way out.)
+        let deadline = Instant::now() + EXIT_WAIT;
+        while lock.is_none() {
+            lock = daemons.lock(&dir)?;
+            if lock.is_none() {
+                if !left || Instant::now() >= deadline {
+                    return Err(locked(name));
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+        }
+        if !force {
+            // Once more, after the daemon.
             match inspect_store(&db_path) {
                 Ok(store) => {
                     if let Some((lost, left)) = store.and_then(|s| Some((s.would_lose()?, s.left)))
@@ -210,32 +218,62 @@ impl Manager {
                             lost = Some(now);
                         }
                     }
-                    Err(e) => lost = Some(format!("a store that could not be read ({e})")),
+                    Err(e) => return Err(unread(name, &dir, &e)),
                 }
             }
             if let Some(lost) = lost.filter(|_| !left) {
                 notes(ExportNote::Discarded(lost));
             }
         }
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(failed(format!("removing {}: {e}", dir.display()))),
-        }
-        reg.remove(name).map_err(failed)
+        remove_state_dir(&dir).map_err(|e| failed(format!("removing {}: {e}", dir.display())))?;
+        reg.remove(name).map_err(failed)?;
+        drop(lock);
+        Ok(())
     }
 
-    /// Retire the node a dead daemon claimed in `db_path`, with the admin
+    /// The store in `dir`, known to be `entry`'s, and its bucket.
+    async fn own_store(
+        &self,
+        entry: &FsEntry,
+        dir: &Path,
+    ) -> Result<(Arc<Meta>, ChunkStore), ControlError> {
+        let meta = Arc::new(Meta::open(dir.join("meta.db")).map_err(failed)?);
+        let (store, _) = self.open(&entry.s3, None).await?;
+        crate::mount_record::check(store.inner().clone(), &meta, dir)
+            .await
+            .map_err(|e| {
+                failed(format!(
+                    "nothing removed: {e:#}. To drop only the name, move {} away first, then \
+                     export again",
+                    dir.display()
+                ))
+            })?;
+        Ok((meta, store))
+    }
+
+    /// Retire the node a dead daemon claimed in `dir`, with the admin
     /// path run directly against the store.
-    async fn retire(&self, entry: &FsEntry, db_path: &Path) -> Result<u64, ControlError> {
-        let meta = Arc::new(Meta::open(db_path).map_err(failed)?);
+    async fn retire(&self, name: &str, entry: &FsEntry, dir: &Path) -> Result<u64, ControlError> {
+        let (meta, store) = self.own_store(entry, dir).await?;
         let node_id: u64 = meta
             .kv_get("node_id")
             .map_err(failed)?
             .ok_or_else(|| ControlError::failed("no node_id on record"))?
             .parse()
             .map_err(failed)?;
-        let (store, _) = self.open(&entry.s3, None).await?;
+        // (`constellation leave` leaves this to the root, forced or not.)
+        let root = crate::leave::is_root(store.inner().clone(), node_id).await;
+        if root.map_err(|e| failed(format!("nothing removed: {e}")))? {
+            return Err(ControlError::failed(format!(
+                "nothing removed: node {node_id} of {name:?} did not stop cleanly and still has \
+                 the file system's root lease, so it can't be retired, with --force either. \
+                 Mount {name:?}, make and remove a file there (that has the node take the \
+                 lease again), and export it while it is mounted: the node then ships what it \
+                 has, gives the lease back and leaves. To drop only the name, move {} away \
+                 first",
+                dir.display()
+            )));
+        }
         let designations = crate::designation::DesignationManager::new(
             constellation_store_s3::designation::DesignationStore::new(
                 store.inner().clone(),
@@ -321,10 +359,34 @@ impl Manager {
     }
 }
 
-fn starting(name: &str) -> ControlError {
+/// Remove a state dir whose `daemon.lock` the caller holds. The lock's file goes last:
+/// without it, a daemon could start on the rest while that is being deleted.
+fn remove_state_dir(dir: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dir)?.is_symlink() {
+        return std::fs::remove_file(dir);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == "daemon.lock" {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    std::fs::remove_file(dir.join("daemon.lock"))?;
+    std::fs::remove_dir(dir)
+}
+
+fn locked(name: &str) -> ControlError {
     ControlError::from(Code::Busy).retext(format!(
-        "daemon.lock for {name:?} is held by a live process (starting up or wedged, not gone); \
-         pass --force to retire it anyway"
+        "nothing removed: daemon.lock for {name:?} is held by a live process that doesn't \
+         answer (starting up, wedged or exiting, not gone); --force does not pass over it. \
+         Export again once it answers or has exited. If it never does, end it, mount {name:?} \
+         (a mount takes over from a daemon that is dead but can't exit) and export then. To \
+         drop only the name, move its state directory away first"
     ))
 }
 
@@ -348,7 +410,8 @@ fn unread(name: &str, dir: &Path, error: &InspectError) -> ControlError {
         "--force does not remove such a store either: do what the message says"
     } else {
         "Fix the cause (another process using it, permissions, the disk, a newer version's \
-         store) and export again; --force deletes it unread, with whatever it holds"
+         store) and export again. --force does not remove it either: it may even belong to \
+         another file system. To give up the name all the same, move the directory away first"
     };
     ControlError::failed(format!(
         "nothing removed: cannot tell whether {} of {name:?} holds changes that are not in the \

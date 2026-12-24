@@ -8,6 +8,7 @@ use crate::backend::{BackendInfo, BackendKind};
 use anyhow::{bail, Context, Result};
 use constellation_meta::Meta;
 use constellation_store_s3::mount::{Backend, MountRecord};
+use constellation_store_s3::StoreError;
 use object_store::ObjectStore;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,6 +21,72 @@ pub(crate) fn arbitration(kind: BackendKind) -> Backend {
         BackendKind::LocalDir => Backend::LocalFile,
         BackendKind::S3 => Backend::Conditional,
     }
+}
+
+/// Whether `meta`, the store in `state_dir`, is the one that its node last ran on in
+/// the file system of `store`. Comes before anything changes either of them by what
+/// the other one says: the nodes of two file systems have the same ids, and with a
+/// wrong disk at its path a command opens the other one's store. Only reads.
+///
+/// # Errors
+/// When it is not, or cannot be told: the store and the bucket are to be left alone.
+pub(crate) async fn check(
+    store: Arc<dyn ObjectStore>,
+    meta: &Meta,
+    state_dir: &Path,
+) -> Result<()> {
+    let Some(node) = meta.kv_get("node_id")? else {
+        // A bootstrap that no node claimed. (A mount loads one that holds nothing of its
+        // own again: [`crate::shipper::open_existing_replica`].)
+        let (holds, way_out) = match meta.unshipped_work()? {
+            None => (
+                String::new(),
+                "mount the file system with it, which loads the store again, or move it away",
+            ),
+            Some(work) => (format!(" and holds {work}"), "do not delete it"),
+        };
+        bail!(
+            "{} has no node id{holds}: it cannot be told which file system it belongs to. \
+             Nothing was changed; {way_out}, or use another --state-dir",
+            state_dir.display()
+        );
+    };
+    let node: u64 = node.parse().context("corrupt node_id in state dir")?;
+    if constellation_store_s3::get_node(store.clone(), node)
+        .await
+        .with_context(|| format!("reading the registry record of node {node}"))?
+        .is_none()
+    {
+        return Err(not_registered(node, state_dir));
+    }
+    let checked =
+        constellation_authority::mount::check_in_registry(store.as_ref(), meta, node).await;
+    checked.map_err(|e| {
+        let not_its_own = matches!(
+            e,
+            StoreError::StateDirBehind { .. } | StoreError::StateDirNeverMounted { .. }
+        );
+        let e = anyhow::Error::new(e);
+        if !not_its_own {
+            return e.context(format!("checking the mount record of node {node}"));
+        }
+        e.context(format!(
+            "{} is not the state directory that node {node} of this file system last mounted: \
+             it may belong to another file system. Nothing was changed in it or in the bucket; \
+             keep it, and use the right one (in Kubernetes: attach the right volume)",
+            state_dir.display()
+        ))
+    })
+}
+
+/// (Not a node that left: whoever reads that may delete the directory.)
+pub(crate) fn not_registered(node: u64, state_dir: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "node {node} has no registry record in this file system: {} may belong to another one. \
+         Do not change or delete it; use the right --state-dir (in Kubernetes: attach the right \
+         volume), or a fresh one to claim a new id",
+        state_dir.display()
+    )
 }
 
 /// Write the mount record of the node whose directory `state_dir` is again,
@@ -50,11 +117,12 @@ pub async fn reassert(
     if matches!(meta.kv_get("left")?.as_deref(), Some("1")) {
         bail!("node {node} left the cluster from this directory; mount with a fresh --state-dir");
     }
-    if constellation_store_s3::get_node(store.clone(), node)
-        .await?
-        .is_some_and(|n| n.retired)
-    {
-        bail!("node {node} is retired in the registry; mount with a fresh --state-dir");
+    match constellation_store_s3::get_node(store.clone(), node).await? {
+        None => return Err(not_registered(node, state_dir)),
+        Some(n) if n.retired => {
+            bail!("node {node} is retired in the registry; mount with a fresh --state-dir")
+        }
+        Some(_) => {}
     }
     let record = constellation_authority::mount::reassert_in_registry(
         store,

@@ -28,7 +28,6 @@ use clap::{Parser, Subcommand};
 use cli_target::{FsPath, RawTarget, WholeFs};
 use constellation_control::methods as cm;
 use constellation_control::proto::types as api;
-use constellation_meta::Meta;
 use constellation_store_s3::{ChunkStore, FsMeta};
 use constellation_types::Code;
 use replicix_chunkfmt::CompressionSetting;
@@ -3810,26 +3809,39 @@ async fn run_gc_cli(
         Err(_) => {}
     }
 
-    let db = dir.join("meta.db");
-    if !db.exists() {
-        shipper::bootstrap(&db, &logs).await?;
-    }
-    let meta = std::sync::Arc::new(open_unmounted(db)?);
-    let mode = lease_mode(&chunks).await?;
-    let tail = gc::GcTail::standalone(logs, &meta)?;
-    gc::run(backend, chunks, meta, mode, verify_only, None, &tail).await
+    without_daemon(&dir, &logs, |meta| async {
+        let mode = lease_mode(&chunks).await?;
+        let tail = gc::GcTail::standalone(logs.clone(), &meta)?;
+        gc::run(backend, chunks, meta, mode, verify_only, None, &tail).await
+    })
+    .await
 }
 
-/// The metadata store of a file system that no daemon answered for. Only one process can
-/// open it, so this fails while a daemon that does not answer still has it.
-fn open_unmounted(db: PathBuf) -> Result<Meta> {
-    let shown = db.display().to_string();
-    Meta::open(db).with_context(|| {
-        format!(
-            "opening {shown}: if the file system is still mounted, its daemon does not answer; \
-             try again once it does, or unmount it first"
-        )
-    })
+/// `work` on the metadata store in `dir`, for which no daemon answered. `daemon.lock` is
+/// held to the end: a daemon that starts has its store closed for a while. A store
+/// loaded for this command goes with it, since no node claims it.
+async fn without_daemon<T, F: std::future::Future<Output = Result<T>>>(
+    dir: &Path,
+    logs: &constellation_store_s3::LogStore,
+    work: impl FnOnce(std::sync::Arc<constellation_meta::Meta>) -> F,
+) -> Result<T> {
+    let Some(_lock) = daemon_lock::try_lock(dir)? else {
+        bail!(
+            "{}/daemon.lock is held by another process, which does not answer: a daemon that \
+             starts, ends or is stuck, or another command like this one. Nothing was changed; \
+             try again once it answers or is gone",
+            dir.display()
+        );
+    };
+    let (meta, loaded) = shipper::open_offline(dir, logs).await?;
+    let result = work(std::sync::Arc::new(meta)).await;
+    let db = dir.join("meta.db");
+    if loaded {
+        if let Err(e) = std::fs::remove_dir_all(&db) {
+            tracing::error!("removing {}, loaded for this command: {e}", db.display());
+        }
+    }
+    result
 }
 
 async fn run_fsck_cli(
@@ -3872,33 +3884,31 @@ async fn run_fsck_cli(
         Err(_) => {}
     }
 
-    let db = dir.join("meta.db");
-    if !db.exists() {
-        shipper::bootstrap(&db, &logs).await?;
-    }
-    let meta = std::sync::Arc::new(open_unmounted(db)?);
-    let tail = gc::GcTail::standalone(logs.clone(), &meta)?;
-    let caps = chunks.probe_conditional_writes().await?;
-    let mode = if caps.etag_cas {
-        replicix_objcas::LeaseMode::Cas
-    } else {
-        replicix_objcas::LeaseMode::SingleWriter
-    };
-    let compression: CompressionSetting = fsmeta
-        .compression
-        .parse()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    fsck::run(
-        backend,
-        chunks,
-        &logs,
-        meta,
-        Some(&dir),
-        compression,
-        mode,
-        repair,
-        &tail,
-    )
+    without_daemon(&dir, &logs, |meta| async {
+        let tail = gc::GcTail::standalone(logs.clone(), &meta)?;
+        let caps = chunks.probe_conditional_writes().await?;
+        let mode = if caps.etag_cas {
+            replicix_objcas::LeaseMode::Cas
+        } else {
+            replicix_objcas::LeaseMode::SingleWriter
+        };
+        let compression: CompressionSetting = fsmeta
+            .compression
+            .parse()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        fsck::run(
+            backend,
+            chunks,
+            &logs,
+            meta,
+            Some(&dir),
+            compression,
+            mode,
+            repair,
+            &tail,
+        )
+        .await
+    })
     .await
 }
 
@@ -4981,6 +4991,87 @@ mod fmt_span_tests {
 #[cfg(test)]
 mod state_dir_lock_tests {
     use super::*;
+
+    /// `gc` and `fsck` without a daemon: not beside a process that has the state
+    /// directory, never on or over a store that nothing says whose it is, and a store
+    /// loaded for the command goes with it.
+    #[test]
+    fn a_command_without_a_daemon_removes_only_what_it_loaded() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, db) = (tmp.path(), tmp.path().join("meta.db"));
+        let memory = object_store::memory::InMemory::new();
+        let logs = constellation_store_s3::LogStore::new(std::sync::Arc::new(memory));
+        let run = |ok: bool| {
+            let work = |meta: std::sync::Arc<constellation_meta::Meta>| async move {
+                assert_eq!(meta.kv_get("node_id")?, None);
+                anyhow::ensure!(ok, "the work failed");
+                Ok(())
+            };
+            let done = rt.block_on(without_daemon(state, &logs, work));
+            done.map_err(|e| format!("{e:#}"))
+        };
+        let held = daemon_lock::try_lock(state).unwrap().expect("free");
+        assert!(run(true).unwrap_err().contains("daemon.lock is held"));
+        assert!(!db.exists());
+        drop(held);
+        run(true).unwrap();
+        assert!(!db.exists());
+        assert_eq!(run(false).unwrap_err(), "the work failed");
+        assert!(!db.exists());
+        let meta = constellation_meta::Meta::open(&db).unwrap();
+        meta.kv_set_durable("whose", "unknown").unwrap();
+        drop(meta);
+        let err = run(true).unwrap_err();
+        assert!(
+            err.contains("has no node id") && err.contains("move it away"),
+            "{err}"
+        );
+        let meta = constellation_meta::Meta::open(&db).unwrap();
+        assert_eq!(meta.kv_get("whose").unwrap().as_deref(), Some("unknown"));
+    }
+
+    /// The store of a node that is not mounted stays when the command ends.
+    #[test]
+    fn a_command_without_a_daemon_keeps_the_nodes_own_store() {
+        use constellation_engine::{Engine, EngineConfig, EngineProfile, P2pMode};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (bucket, state) = (tmp.path().join("bucket"), tmp.path().join("state"));
+        std::fs::create_dir(&bucket).unwrap();
+        let url = format!("file://{}", bucket.display());
+        let store = rt.block_on(backend::open_backend(&url)).unwrap();
+        let fs = FsMeta::new(1024 * 1024, "raw");
+        rt.block_on(ChunkStore::new(store.clone()).create_fs(&fs))
+            .unwrap();
+        // (A runtime of its own: its last tasks end with it, as with a daemon's process.)
+        let daemon = tokio::runtime::Runtime::new().unwrap();
+        let config = EngineConfig {
+            state_dir: Some(state.clone()),
+            cache_size: 64 * 1024 * 1024,
+            runtime: Some(daemon.handle().clone()),
+            ..EngineConfig::new(url)
+        };
+        let profile = EngineProfile {
+            p2p: P2pMode::Off,
+            ..EngineProfile::desktop()
+        };
+        let host = constellation_platform::HostServices::native();
+        let engine = Engine::start(config, host, profile).unwrap();
+        engine.shutdown().unwrap();
+        drop(engine);
+        daemon.shutdown_timeout(std::time::Duration::from_secs(10));
+        let closed = || constellation_meta::Meta::open(state.join("meta.db")).is_ok();
+        assert!((0..20).any(|_| closed()));
+        let logs = constellation_store_s3::LogStore::new(store);
+        let node = |meta: std::sync::Arc<constellation_meta::Meta>| async move {
+            Ok(meta.kv_get("node_id")?)
+        };
+        for _ in 0..2 {
+            let found = rt.block_on(without_daemon(&state, &logs, node)).unwrap();
+            assert_eq!(found.as_deref(), Some("1"));
+        }
+    }
 
     /// What an unfinished rebuild left goes, by its exact names, before the store
     /// opens, and only when no other process has the state directory.

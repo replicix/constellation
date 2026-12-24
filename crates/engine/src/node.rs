@@ -687,30 +687,10 @@ impl Engine {
         // Before anything below changes the store or the bucket by what the other one
         // says: it may be the store of another file system, whose nodes have the same
         // ids.
-        if let Some(node_id) = known_id.filter(|_| existing_replica) {
+        if existing_replica {
             phase(&on_phase, "checking whose state directory this is");
             let registry = store.inner().clone();
-            rt.block_on(constellation_authority::mount::check_in_registry(
-                registry.as_ref(),
-                &meta,
-                node_id,
-            ))
-            .map_err(|e| {
-                use constellation_store_s3::StoreError as E;
-                let not_its_own =
-                    matches!(e, E::StateDirBehind { .. } | E::StateDirNeverMounted { .. });
-                let e = anyhow::Error::new(e);
-                if !not_its_own {
-                    return e.context(format!("reading the mount record of node {node_id}"));
-                }
-                e.context(format!(
-                    "{} is not the state directory that node {node_id} of {backend_url} last \
-                     mounted: it may belong to another file system. Nothing was changed in it or \
-                     in the bucket; keep it, and mount with the right one (in Kubernetes: \
-                     attach the right volume)",
-                    state_dir.display()
-                ))
-            })?;
+            rt.block_on(crate::mount_record::check(registry, &meta, &state_dir))?;
         }
         meta.serve_a_node()?;
         meta.scratch_purge_all()?;
@@ -770,14 +750,7 @@ impl Engine {
             node_id,
         ))? {
             None => {
-                // (Not `departed`: whoever reads that may delete the directory.)
-                bail!(
-                    "node {node_id} has no registry record in this file system: {} may belong to \
-                     another one. Do not change or delete it; mount with the right --state-dir \
-                     (in Kubernetes: attach the right volume), or with a fresh one to claim a \
-                     new id",
-                    state_dir.display()
-                )
+                return Err(crate::mount_record::not_registered(node_id, &state_dir));
             }
             Some(info) if info.retired => {
                 return Err(departed(
