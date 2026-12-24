@@ -672,6 +672,46 @@ impl Engine {
             Some(meta) => meta,
             None => Meta::open(&db_path)?,
         });
+        let known_id: Option<u64> = meta
+            .kv_get("node_id")?
+            .map(|id| id.parse().context("corrupt node_id in state dir"))
+            .transpose()?;
+        if matches!(meta.kv_get("left")?.as_deref(), Some("1")) {
+            return Err(departed(
+                &meta,
+                "this state directory has permanently left the cluster (kv left=1); mount with \
+                 a fresh --state-dir to re-enroll under a new node id"
+                    .into(),
+            ));
+        }
+        // Before anything below changes the store or the bucket by what the other one
+        // says: it may be the store of another file system, whose nodes have the same
+        // ids.
+        if let Some(node_id) = known_id.filter(|_| existing_replica) {
+            phase(&on_phase, "checking whose state directory this is");
+            let registry = store.inner().clone();
+            rt.block_on(constellation_authority::mount::check_in_registry(
+                registry.as_ref(),
+                &meta,
+                node_id,
+            ))
+            .map_err(|e| {
+                use constellation_store_s3::StoreError as E;
+                let not_its_own =
+                    matches!(e, E::StateDirBehind { .. } | E::StateDirNeverMounted { .. });
+                let e = anyhow::Error::new(e);
+                if !not_its_own {
+                    return e.context(format!("reading the mount record of node {node_id}"));
+                }
+                e.context(format!(
+                    "{} is not the state directory that node {node_id} of {backend_url} last \
+                     mounted: it may belong to another file system. Nothing was changed in it or \
+                     in the bucket; keep it, and mount with the right one (in Kubernetes: \
+                     attach the right volume)",
+                    state_dir.display()
+                ))
+            })?;
+        }
         meta.serve_a_node()?;
         meta.scratch_purge_all()?;
         if existing_replica {
@@ -686,20 +726,12 @@ impl Engine {
         // the host's lifecycle say (`crate::lifecycle`).
         let background = crate::lifecycle::BackgroundGate::new();
         spawn_vacuum(&meta, &background);
-        if matches!(meta.kv_get("left")?.as_deref(), Some("1")) {
-            return Err(departed(
-                &meta,
-                "this state directory has permanently left the cluster (kv left=1); mount with \
-                 a fresh --state-dir to re-enroll under a new node id"
-                    .into(),
-            ));
-        }
         // Node identity: claim a cluster-unique id on first mount of this
         // state dir; it scopes ino allocation and marks log segment origin.
         phase(&on_phase, "resolving the node identity in the registry");
-        let first_mount = meta.kv_get("node_id")?.is_none();
-        let node_id: u64 = match meta.kv_get("node_id")? {
-            Some(v) => v.parse().context("corrupt node_id in state dir")?,
+        let first_mount = known_id.is_none();
+        let node_id: u64 = match known_id {
+            Some(id) => id,
             None => {
                 let id = rt
                     .block_on(constellation_store_s3::claim_node_id_as(
@@ -738,13 +770,14 @@ impl Engine {
             node_id,
         ))? {
             None => {
-                return Err(departed(
-                    &meta,
-                    format!(
-                        "node {node_id} has no registry record; an operator may have retired \
-                         it. Use a fresh --state-dir to claim a new id"
-                    ),
-                ))
+                // (Not `departed`: whoever reads that may delete the directory.)
+                bail!(
+                    "node {node_id} has no registry record in this file system: {} may belong to \
+                     another one. Do not change or delete it; mount with the right --state-dir \
+                     (in Kubernetes: attach the right volume), or with a fresh one to claim a \
+                     new id",
+                    state_dir.display()
+                )
             }
             Some(info) if info.retired => {
                 return Err(departed(

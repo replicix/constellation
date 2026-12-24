@@ -11102,6 +11102,15 @@ repeated its inos:
   under, and its range is disjoint from every range any of them drew from,
   whatever the state directory holds. A crash between the PUT and the local
   write burns an incarnation and a range, never repeats one.
+- **The record is compared first.** Right after a start has opened an existing store,
+  before anything changes the store or the bucket by what the other one says (the
+  rebuild after a pruned log, the purge of the scratch rows, the settling of a leave,
+  the retirement of an old id), it reads the record and refuses a directory without
+  its nonce. That is not only an older copy: the nodes of two file systems have the
+  same ids, and with a wrong disk at its path a node opens the other one's store. The
+  rebuild used to put its own tree there before the refusal, and the other file system
+  then shipped it. A node id without a registry record is not taken for an empty
+  directory that can be deleted either.
 - The state directory adopts the grant in one synced transaction
   (`Meta::adopt_mount`): the incarnation, the ino counter at `lo`, the range's
   top, and **no per-directory cursors** (the copy's cursors point into blocks

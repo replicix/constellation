@@ -88,11 +88,19 @@ impl Fixture {
         )
     }
 
-    /// Start and stop a node on `dir`, on a runtime of its own: its background
+    /// Start a node on `dir`, let it ship what it has, and stop it, on a runtime of its own: its background
     /// tasks end with that, as they do with a daemon's process.
     fn run(&self, dir: &str) {
         let rt = runtime();
         let engine = self.start(&rt, dir).unwrap();
+        let started = std::time::Instant::now();
+        while let Some(work) = engine.meta().unshipped_work().unwrap() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "not shipped: {work}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         engine.shutdown().unwrap();
         drop(engine);
         rt.shutdown_timeout(std::time::Duration::from_secs(10));
@@ -332,6 +340,99 @@ fn a_refused_start_changes_nothing_in_the_bucket() {
     let repair = crate::mount_record::reassert(store, &info, &dir);
     let err = format!("{:#}", f.rt.block_on(repair).unwrap_err());
     assert!(err.contains("retired"), "nor is it repaired: {err}");
+}
+
+/// What `meta` says of its node and holds of it: every name of its root, what is not
+/// shipped, and the notes a start acts on.
+fn held(meta: &Meta) -> (Vec<String>, Option<String>, Vec<Option<String>>, u64) {
+    use constellation_meta::MetaStore;
+    let names = meta
+        .readdir(constellation_fs_core::types::ROOT_INO)
+        .unwrap();
+    let mut names: Vec<_> = names.into_iter().map(|e| e.name).collect();
+    names.sort();
+    let notes = ["node_id", "left", UNSETTLED, RETIRE].map(|key| meta.kv_get(key).unwrap());
+    let (work, applied) = (meta.unshipped_work(), meta.applied_seq());
+    (names, work.unwrap(), notes.to_vec(), applied.unwrap())
+}
+
+const UNSETTLED: &str = "leave_unsettled";
+const RETIRE: &str = "retire_after_reenroll";
+
+/// The state directory of another file system, whose node has the same id, is
+/// refused before anything in it or in the bucket changes. (Fails before: the start
+/// put this file system's tree in place of the other one's, marked its node as
+/// departed or retired a node of this one, and only then refused.)
+#[test]
+fn another_file_systems_directory_is_refused_untouched() {
+    use constellation_meta::MetaStore;
+    let create = |f: &Fixture, name: &str| {
+        let node = f.node_id("state");
+        let meta = f.closed("state");
+        meta.set_node_prefix(node).unwrap();
+        meta.create(constellation_fs_core::types::ROOT_INO, name, 0o644, 0, 0)
+            .unwrap();
+    };
+    let (a, b) = (Fixture::new(), Fixture::new());
+    b.run("state");
+    create(&b, "shipped");
+    b.run("state");
+    create(&b, "pending");
+    a.run("state");
+    for name in ["a1", "a2", "a3", "a4", "a5", "a6"] {
+        create(&a, name);
+        a.run("state");
+    }
+    let node = a.node_id("state");
+    assert_eq!(b.node_id("state"), node, "premise: the same id");
+    // What GC does once a commit has it: the log no longer reaches back to where the
+    // other store stands.
+    let mut log: Vec<PathBuf> = files(&a.bucket().join("log")).into_keys().collect();
+    log.sort();
+    assert!(log.len() > 4, "premise: {log:?}");
+    for old in &log[..log.len() - 1] {
+        std::fs::remove_file(old).unwrap();
+    }
+    a.run("fresh");
+    assert_eq!(
+        held(&a.closed("fresh")).0.len(),
+        6,
+        "premise: a commit has it"
+    );
+
+    for note in [None, Some(UNSETTLED), Some(RETIRE)] {
+        let dir = note.unwrap_or("plain");
+        copy_dir(&b.dir("state"), &a.dir(dir));
+        if let Some(note) = note {
+            // (Node 2 is the fresh one.)
+            a.closed(dir).kv_set_durable(note, "2").unwrap();
+        }
+        let before = held(&a.closed(dir));
+        assert_eq!(before.0, ["pending", "shipped"], "premise");
+        assert!(before.1.is_some(), "premise: unshipped work");
+        let err = a.refused(dir);
+        assert!(err.contains("may belong to another file system"), "{err}");
+        assert_eq!(held(&a.closed(dir)), before, "{note:?}: the store changed");
+    }
+
+    // The same with that node retired here: the other one has not left.
+    a.rt.block_on(constellation_store_s3::leave_node(a.store(), node))
+        .unwrap();
+    let before = held(&a.closed(UNSETTLED));
+    a.refused(UNSETTLED);
+    assert_eq!(held(&a.closed(UNSETTLED)), before, "marked as departed");
+
+    // Back in its place it goes on, and its file system has all of it.
+    copy_dir(&a.dir("plain"), &b.dir("back"));
+    b.run("back");
+    b.run("fresh");
+    assert_eq!(held(&b.closed("fresh")).0, ["pending", "shipped"]);
+
+    // An id the file system never had: nobody may take the directory for empty.
+    std::fs::remove_dir_all(b.bucket().join("nodes")).unwrap();
+    let err = b.refused("back");
+    assert!(err.contains("may belong to another one"), "{err}");
+    assert!(!err.contains("left the cluster"), "{err}");
 }
 
 /// The bucket's record goes back under the node's own directory: the start is

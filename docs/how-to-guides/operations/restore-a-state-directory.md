@@ -30,7 +30,15 @@ nonce that the state directory stores before the write is sent. A directory that
 does not hold the record's nonce is not the one that ran last. The mount
 **refuses** it, read-only mounts included, changes nothing in the bucket, and
 serves nothing. The message gives the incarnation and the time of the record's
-last write, and says which of three things happened:
+last write, and says which of three things happened.
+
+**First make sure that it is this file system's directory.** Nodes of different file
+systems have the same ids, so the directory of another one (a disk mounted at the
+wrong path) gets these messages too, and so does a node id that has no registry
+record. Then nothing is broken: mount each file system with its own directory, and
+delete neither. The refused start changed nothing in the directory. (A CSI controller
+pod keeps failing with that message until its volume is the right one.)
+
 
 | the message says | what it means | go to |
 |---|---|---|

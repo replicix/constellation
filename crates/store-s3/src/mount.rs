@@ -457,6 +457,23 @@ pub async fn adopt_mount(
     Err(StoreError::CasConflict)
 }
 
+/// Whether a mount of `node` would be refused because the directory is not the
+/// one its record is of. Reads the record and nothing else: neither the bucket nor
+/// the directory is written.
+///
+/// # Errors
+/// The refusal, as [`adopt_mount`] has it, and a failed read.
+pub async fn check_mount(
+    store: &dyn ObjectStore,
+    node: u64,
+    local_incarnation: u32,
+    hooks: &MountHooks<'_>,
+) -> Result<(), StoreError> {
+    let current = read_record(store, node).await?;
+    let standing = judge(&(hooks.known)()?, current.as_ref().map(|(r, _)| r));
+    refusal(node, local_incarnation, standing, hooks.work)?.map_or(Ok(()), Err)
+}
+
 /// The error a mount refuses a directory of `standing` with (`None`: it is the
 /// node's).
 fn refusal(

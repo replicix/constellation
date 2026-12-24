@@ -16,8 +16,8 @@
 
 use constellation_meta::{Meta, INC_LIMIT, INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 use constellation_store_s3::mount::{
-    adopt_mount, reassert_mount, Backend, LocalNonces, MountGrant, MountHooks, MountParams,
-    MountRecord, RecordNotes,
+    adopt_mount, check_mount, reassert_mount, Backend, LocalNonces, MountGrant, MountHooks,
+    MountParams, MountRecord, RecordNotes,
 };
 use constellation_store_s3::StoreError;
 use object_store::ObjectStore;
@@ -82,6 +82,27 @@ async fn with_hooks<T>(
                     .map_err(local("noting the refused registry write"))
             },
         },
+    })
+    .await
+}
+
+/// Whether `meta` is the state directory that `node`'s record is of, before
+/// anything is done for the bucket's sake in either of them: another file system's
+/// store has the same node ids, and a mount rebuilds from the bucket's log, settles
+/// a leave and retires an old id by what it finds. Only reads.
+///
+/// # Errors
+/// The refusals of [`adopt_in_registry`], and a failed read.
+pub async fn check_in_registry(
+    store: &dyn ObjectStore,
+    meta: &Meta,
+    node: u64,
+) -> Result<(), StoreError> {
+    let incarnation = meta
+        .local_incarnation()
+        .map_err(local("the incarnation counter"))?;
+    with_hooks(meta, async |hooks| {
+        check_mount(store, node, incarnation, hooks).await
     })
     .await
 }
