@@ -1,7 +1,7 @@
 //! [`Meta::changed_seq_at`]: where the last change of an entry sits in the
 //! log, as a follower needs it to tell that the head commit holds all of it.
 
-use super::{kv_set_tx, Meta, KV_APPLIED_SEQ, KV_CHANGED_SEQ};
+use super::{kv_set_tx, last_dirty_seq, Meta, KV_APPLIED_SEQ, KV_CHANGED_SEQ};
 use crate::replay::TouchSet;
 use crate::LogRecord;
 use constellation_fs_core::types::ROOT_INO;
@@ -129,4 +129,101 @@ fn a_record_that_changes_no_entry_marks_nothing_dirty() {
     assert!(mkdir(1).changes_an_entry());
     apply(&meta, 2, &[mkdir(1)]);
     assert!(marks(&meta).len() > before.len());
+}
+
+/// Every namespace record, each alone in its segment, as a commit's record is
+/// not (its completion travels with it): it marks a key dirty and says so. One
+/// that was listed as no change would let a follower drop its marks early.
+#[test]
+fn every_record_that_marks_a_key_dirty_counts_as_a_change() {
+    let (dir, file, link) = ((1 << 33) + 1, (1 << 33) + 2, (1 << 33) + 3);
+    let (parent, time_ns, uid, gid) = (dir, 2, 0, 0);
+    let s = str::to_string;
+    let records = [
+        mkdir(1),
+        LogRecord::Create {
+            parent,
+            name: s("f"),
+            ino: file,
+            mode: 0o644,
+            uid,
+            gid,
+            time_ns,
+        },
+        LogRecord::Symlink {
+            parent,
+            name: s("s"),
+            ino: link,
+            target: s("f"),
+            uid,
+            gid,
+            time_ns,
+        },
+        LogRecord::Rename {
+            parent,
+            name: s("f"),
+            new_parent: ROOT_INO,
+            new_name: s("g"),
+            time_ns,
+        },
+        LogRecord::Exchange {
+            parent: ROOT_INO,
+            name: s("g"),
+            new_parent: parent,
+            new_name: s("s"),
+            time_ns,
+            ino: file,
+            new_ino: link,
+        },
+        LogRecord::Link {
+            ino: file,
+            parent,
+            name: s("l"),
+            time_ns,
+        },
+        LogRecord::Setattr {
+            ino: file,
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+            time_ns: 3,
+        },
+        LogRecord::SetXattr {
+            ino: file,
+            name: s("user.a"),
+            value: b"1".to_vec(),
+            time_ns: 4,
+        },
+        LogRecord::RemoveXattr {
+            ino: file,
+            name: s("user.a"),
+            time_ns: 5,
+        },
+        LogRecord::Unlink {
+            parent,
+            name: s("l"),
+            time_ns: 6,
+        },
+        LogRecord::Unlink {
+            parent,
+            name: s("s"),
+            time_ns: 7,
+        },
+        LogRecord::Rmdir {
+            parent: ROOT_INO,
+            name: s("d1"),
+            time_ns: 8,
+        },
+    ];
+    let meta = Meta::open_in_memory().unwrap();
+    let marked = || last_dirty_seq(&meta.db.read_tx(), &meta.local).unwrap();
+    for (seq, record) in (1..).zip(records) {
+        let before = marked();
+        assert!(record.changes_an_entry(), "{record:?}");
+        apply(&meta, seq, std::slice::from_ref(&record));
+        assert!(marked() > before, "marked nothing: {record:?}");
+    }
 }
