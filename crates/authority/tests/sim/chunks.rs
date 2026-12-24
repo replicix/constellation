@@ -30,13 +30,20 @@
 //! - every segment PUT is checked at PUT time: a `WriteManifest` naming
 //!   a chunk S3 does not hold is a violation ([`ChunkWorld::check_segment`]).
 //!
+//! - with [`ChunkWorld::proof_ms`], what says that S3 has a chunk wears out,
+//!   as the ship gate's proofs do (`store::ship_gate`): a pass enrolls the
+//!   chunk of an unshipped row again, and a pass [`ChunkWorld::look_ms`] later
+//!   finds it in S3. What the log then says of the order of a grant and an
+//!   earlier change is judged at the end ([`grants_ahead_of_rows`]).
+//!
 //! A node that dies for good keeps its dirty set (its disk), and no one
 //! else has the bytes: the run's end applies the operator procedure
 //! (`run.rs`).
 
 use constellation_authority::{segment, NodeId};
 use constellation_fs_core::{ChunkInfo, Ino, Manifest};
-use constellation_meta::{LogRecord, Meta};
+use constellation_meta::{LogRecord, Meta, TouchSet};
+use constellation_store_s3::LogStore;
 use replicix_chunkfmt::{ChunkHash, ChunkLayout};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +64,72 @@ pub struct DropCounts {
     pub acked_lost: u64,
     /// ADR-59 part B: follow-up decisions (expected 0).
     pub follow_ups: u64,
+}
+
+/// The grants that the log has ahead of an earlier change of the same journal
+/// under the granted directory: the node that gets it runs without the change.
+/// By the directories in which the inodes were made, so for a run without moves
+/// between directories.
+pub async fn grants_ahead_of_rows(log: &LogStore) -> Vec<String> {
+    let mut parent: HashMap<Ino, Ino> = HashMap::new();
+    // (holder, tenure, journal row, directory, node, segment)
+    let mut grants: Vec<(NodeId, u64, u64, Ino, NodeId, u64)> = Vec::new();
+    let mut ahead = Vec::new();
+    let mut next = 1;
+    loop {
+        let run = log.get_run(next, 8).await.expect("the log");
+        if run.is_empty() {
+            return ahead;
+        }
+        for (seq, payload) in run {
+            next = seq + 1;
+            let seg = segment::decode(&payload).expect("segment");
+            for rec in &seg.records {
+                if let LogRecord::Mkdir { parent: p, ino, .. }
+                | LogRecord::Create { parent: p, ino, .. } = rec
+                {
+                    parent.insert(*ino, *p);
+                }
+            }
+            // (Atimes ride along behind the rows; a claim's or an epoch's segment
+            // has no row at all.)
+            let (rowed, rest) = seg.records.split_at(seg.rows.len());
+            let atimes = (rest.iter()).all(|r| matches!(r, LogRecord::Atime { .. }));
+            assert!(
+                rowed.is_empty() || atimes,
+                "segment {seq}: which record is of which row"
+            );
+            let rows = seg.rows.iter().zip(rowed);
+            for (&row, rec) in rows {
+                let keys = TouchSet::from_records([rec].into_iter());
+                if let LogRecord::DelegateNode { node, dirs, .. } = rec {
+                    if *node != seg.node {
+                        grants.extend(
+                            (dirs.iter()).map(|g| (seg.node, seg.epoch, row, g.dir, *node, seq)),
+                        );
+                    }
+                }
+                let touched = keys.dentries.iter().map(|(p, _)| *p).chain(keys.inos);
+                for ino in touched {
+                    let up: Vec<Ino> =
+                        std::iter::successors(Some(ino), |i| parent.get(i).copied()).collect();
+                    for (holder, epoch, granted, dir, node, at) in &grants {
+                        if (*holder, *epoch) == (seg.node, seg.epoch)
+                            && row < *granted
+                            && *at < seq
+                            && up.contains(dir)
+                        {
+                            ahead.push(format!(
+                                "segment {at} of node {holder} grants {dir:#x} to node {node} \
+                                 (journal row {granted}) and segment {seq} has the earlier row \
+                                 {row}, of inode {ino:#x}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -111,6 +184,19 @@ pub struct ChunkWorld {
     pub hold_ms: AtomicU64,
     /// When each chunk was written (for the hold).
     written_at: Mutex<HashMap<ChunkHash, tokio::time::Instant>>,
+    /// How long an upload or a look proves that S3 has a chunk, in ms (0: for
+    /// ever).
+    pub proof_ms: AtomicU64,
+    /// How long it takes to find such a chunk in S3 again, in ms.
+    pub look_ms: AtomicU64,
+    /// Since when each node looks for a chunk.
+    looks_since: Mutex<HashMap<(NodeId, ChunkHash), tokio::time::Instant>>,
+    /// When each node last knew it of a chunk.
+    proven_at: Mutex<HashMap<(NodeId, ChunkHash), tokio::time::Instant>>,
+    /// Chunks of unshipped rows enrolled again for an old proof.
+    pub proofs_expired: AtomicU64,
+    /// Times the run saw a grant wait behind such a row (sampled).
+    pub grants_kept_seen: AtomicU64,
     /// Own chunks a round's pass left held.
     pub held_back: AtomicU64,
     /// Own chunks `Action::UploadAwaited` put up past the hold.
@@ -325,6 +411,12 @@ impl ChunkWorld {
                 }
                 continue;
             }
+            let look = std::time::Duration::from_millis(self.look_ms.load(Ordering::Relaxed));
+            if (self.looks_since.lock().unwrap().get(&(node, hash)))
+                .is_some_and(|since| since.elapsed() < look)
+            {
+                continue;
+            }
             // The metered hold: a round's pass leaves a young chunk of
             // this node's own on its disk.
             let young = !hold.is_zero()
@@ -355,6 +447,10 @@ impl ChunkWorld {
                     self.uploaded.fetch_add(1, Ordering::Relaxed);
                 }
                 meta.ack_upload(&hash, row_ino).expect("ack upload");
+                self.proven_at
+                    .lock()
+                    .unwrap()
+                    .insert((node, hash), tokio::time::Instant::now());
             } else {
                 // Not on this node's disk and not in S3: the row was
                 // enrolled here by a replay's adopted records
@@ -365,6 +461,46 @@ impl ChunkWorld {
                 meta.note_unrecoverable_chunks(&[(hash, row_ino)], false)
                     .expect("poison");
                 self.poisoned.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if ino.is_none() {
+            self.expire_proofs(node, meta);
+        }
+    }
+
+    /// The ship round after this pass finds the proofs of its rows too old, and
+    /// enrolls their chunks: the next pass looks for them.
+    fn expire_proofs(&self, node: NodeId, meta: &Meta) {
+        let lasts = std::time::Duration::from_millis(self.proof_ms.load(Ordering::Relaxed));
+        if lasts.is_zero() {
+            return;
+        }
+        let from = meta.journal_acked_seq().expect("acked") + 1;
+        let rows = meta.journal_txs_from(from, usize::MAX).expect("journal");
+        for named in rows
+            .iter()
+            .flat_map(|t| &t.records)
+            .flat_map(LogRecord::manifests)
+        {
+            for hash in Self::named(named.manifest) {
+                // (A peer's row comes with that peer's word for its chunks.)
+                let now = tokio::time::Instant::now();
+                let at = *(self.proven_at.lock().unwrap())
+                    .entry((node, hash))
+                    .or_insert(now);
+                if self.in_s3(&hash) && now.duration_since(at) >= lasts {
+                    let looks = &mut *self.looks_since.lock().unwrap();
+                    if meta
+                        .pending_uploads()
+                        .expect("pending")
+                        .contains(&(hash, named.ino))
+                    {
+                        continue;
+                    }
+                    looks.insert((node, hash), now);
+                    meta.add_pending_upload(&hash, named.ino).expect("enroll");
+                    self.proofs_expired.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }

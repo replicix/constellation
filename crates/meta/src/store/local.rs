@@ -2719,20 +2719,50 @@ impl Meta {
                 continue;
             }
             let first = decode_tx_key(&k)?;
-            let mut records = Vec::new();
-            for row in r.range(
-                &self.journal_ks,
-                journal::seq_key(first)..=journal::seq_key(h.last.max(first)),
-            ) {
-                let (rk, rv) = row.into_inner()?;
-                records.push(journal::decode_row(&rk, &rv)?.1);
-            }
-            let mut keys = TouchSet::from_records(records.iter());
-            let row: JournalTx = crate::record::from_bytes_exact(&v)?;
-            add_observed_keys(&mut keys, &row.observed);
-            out.push((first, keys));
+            out.push((first, self.keys_of_row(&r, first, &v)?));
         }
         Ok(out)
+    }
+
+    /// As [`Self::journal_root_rows_through`], the transactions, of any stream,
+    /// that start at one of `firsts`.
+    pub fn journal_rows_at(
+        &self,
+        firsts: &BTreeSet<u64>,
+    ) -> Result<Vec<(u64, crate::replay::TouchSet)>, MetaError> {
+        let r = self.db.read_tx();
+        let mut out = Vec::new();
+        for &first in firsts {
+            // (It shipped meanwhile, or its keys are not known: not decided.)
+            let row = r.get(&self.journal_tx, tx_key(first))?.ok_or_else(|| {
+                MetaError::Invalid(format!("no transaction is journaled at {first}"))
+            })?;
+            self.note_local_rows_read(1);
+            out.push((first, self.keys_of_row(&r, first, &row)?));
+        }
+        Ok(out)
+    }
+
+    /// The keys that the transaction at `first` touches or observed; `row` is
+    /// its [`JournalTx`].
+    fn keys_of_row(
+        &self,
+        r: &impl Readable,
+        first: u64,
+        row: &[u8],
+    ) -> Result<crate::replay::TouchSet, MetaError> {
+        let row: JournalTx = crate::record::from_bytes_exact(row)?;
+        let mut records = Vec::new();
+        for guard in r.range(
+            &self.journal_ks,
+            journal::seq_key(first)..=journal::seq_key(row.last.max(first)),
+        ) {
+            let (k, v) = guard.into_inner()?;
+            records.push(journal::decode_row(&k, &v)?.1);
+        }
+        let mut keys = TouchSet::from_records(records.iter());
+        add_observed_keys(&mut keys, &row.observed);
+        Ok(keys)
     }
 
     /// Plan 30 §M11: the journal seqs of this node's transactions whose

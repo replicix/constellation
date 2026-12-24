@@ -2254,7 +2254,7 @@ pub struct Stats {
     pub delegate_refused_far: u64,
     /// Grants to another node refused (or put off, for the placement) because
     /// the ship plan held back a root row of the subtree's keys, or a replay
-    /// was queued there (`Core::root_rows_unshipped_under`).
+    /// was queued there (`Core::rows_held_back_under`).
     pub delegate_refused_unshipped: u64,
     /// Plan 46 M1.3 step 7: sticky grants made by the placement.
     pub place_sticky: u64,

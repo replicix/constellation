@@ -333,6 +333,19 @@ pub struct InstallWaitingStatus {
     pub ended: Vec<u64>,
 }
 
+/// A grant that waits (`DelegationReport::grants_waiting`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct GrantWaitingStatus {
+    pub dir: u64,
+    pub path: Option<String>,
+    /// The node that is to get it.
+    pub node: u64,
+    /// Since the grant was first refused. Absent: the grant is journaled, and
+    /// stays behind that change.
+    pub waited_ms: Option<u64>,
+    pub reason: String,
+}
+
 /// A delegation generation that cannot end for want of its group's tail
 /// (plan 43 C2e).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -501,6 +514,10 @@ pub struct DelegationReport {
     /// (`install_waiting`: an ended generation's rows wait for its end),
     /// with the installs put off so far and how long they waited.
     pub install_waiting: Vec<InstallWaitingStatus>,
+    /// As the root: the directories whose grant to another node waits because
+    /// an earlier change under them is held back from the log.
+    #[serde(default)]
+    pub grants_waiting: Vec<GrantWaitingStatus>,
     pub install_waits: u64,
     pub install_wait_ms: u64,
     pub install_wait_max_ms: u64,

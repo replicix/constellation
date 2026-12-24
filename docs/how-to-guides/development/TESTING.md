@@ -2094,6 +2094,17 @@ met a held row (`handover_over_held_seeds`): 428 of 500 for each of the three. F
 The rarest labels lose one in about 1 of 80 seeds (`far-placement-release`, 6 and
 7 of 500); fewer seeds are not judged.
 
+The variant `+old-proofs` is an outage in which S3 takes chunks and no segments,
+three times: what says that S3 has the chunks of the unshipped rows wears out, and
+it takes 2 s to find them again (`SimConfig::proof_ms`, `look_ms`). The run then
+reads the log (`grants_ahead_of_rows`): no grant to another node may come before an
+earlier row of the same journal under its directory. For bases that delegate; it
+switches moves between directories off. `SWEEP-OLD-PROOFS` says per seed how many
+proofs wore out and how often a grant waited. Over 1000 seeds each of
+`far-placement`, `far-placement-release`, `sticky-idle-release`, `far-root-writes`
+and `placement-hot`, 658 failed this check before the ship plan kept such a grant
+back.
+
 ADR-89's urged renewal changes latency only: a refused commit under a
 recalled grant with nothing pinning it asks for the renewal at once, where
 the lane and the tick would send it when the window nears its end (the

@@ -294,6 +294,12 @@ pub trait Replica {
         &self,
         upto: u64,
     ) -> Result<Vec<(u64, constellation_meta::TouchSet)>, MetaError>;
+    /// The keys of the transactions, of any stream, that start at `firsts`
+    /// (`Meta::journal_rows_at`).
+    fn journal_rows_at(
+        &self,
+        firsts: &std::collections::BTreeSet<u64>,
+    ) -> Result<Vec<(u64, constellation_meta::TouchSet)>, MetaError>;
     /// The first journal seq of each unshipped transaction the ship plan
     /// holds or defers now (`Meta::journal_held_back`): what a later row may
     /// ship ahead of.
@@ -1653,6 +1659,12 @@ impl Replica for Meta {
         upto: u64,
     ) -> Result<Vec<(u64, constellation_meta::TouchSet)>, MetaError> {
         Meta::journal_root_rows_through(self, upto)
+    }
+    fn journal_rows_at(
+        &self,
+        firsts: &std::collections::BTreeSet<u64>,
+    ) -> Result<Vec<(u64, constellation_meta::TouchSet)>, MetaError> {
+        Meta::journal_rows_at(self, firsts)
     }
     fn journal_held_back(&self) -> Result<std::collections::BTreeSet<u64>, MetaError> {
         Meta::journal_held_back(self)

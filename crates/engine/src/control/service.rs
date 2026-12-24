@@ -758,6 +758,7 @@ impl EngineControl {
                             ended: ended.clone(),
                         })
                         .collect(),
+                    grants_waiting: self.grants_waiting(&v.grants_waiting),
                     install_waits: stats.deleg_install_waits_end,
                     install_wait_ms: stats.deleg_install_wait_ms,
                     install_wait_max_ms: stats.deleg_install_wait_max_ms,
@@ -1488,6 +1489,26 @@ impl EngineControl {
         &self,
     ) -> std::result::Result<Vec<api::DelegationStatus>, String> {
         Ok(self.table_status(&self.delegation_rows()?))
+    }
+
+    /// The grants the core refused for now (`refused`: directory, node, waited
+    /// ms) and the journaled ones that the last ship plan kept back.
+    fn grants_waiting(&self, refused: &[(u64, u64, u64)]) -> Vec<api::GrantWaitingStatus> {
+        let row = |dir: u64, node, waited_ms| api::GrantWaitingStatus {
+            dir,
+            path: self.meta.path_of(dir).ok(),
+            node,
+            waited_ms,
+            reason: "an earlier change under the directory is held back from the log until \
+                     its content is confirmed in the bucket"
+                .into(),
+        };
+        let journaled = self.meta.held_summary().grants;
+        refused
+            .iter()
+            .map(|&(dir, node, waited_ms)| row(dir, node, Some(waited_ms)))
+            .chain(journaled.iter().map(|&(dir, node)| row(dir, node, None)))
+            .collect()
     }
 
     fn table_status(

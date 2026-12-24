@@ -1564,6 +1564,7 @@ impl DelegationState {
             ("dl_designating", self.designating.len()),
             ("dl_growing", self.growing.len()),
             ("dl_install_waiting", self.install_waiting.len()),
+            ("dl_grant_waiting", self.grant_waiting.len()),
             ("dl_commit_waiting", self.commit_waiting.len()),
         ]
     }
@@ -1977,6 +1978,10 @@ pub(crate) struct DelegationState {
     /// generations (`None`: the journal could not be read), and when the
     /// last warning went out.
     pub(crate) install_waiting: BTreeMap<u64, InstallWait>,
+    /// The subtrees whose grant was refused because a change under them is held
+    /// back from the log: for which node, since when, and when it was last
+    /// refused ([`GRANT_WAIT_FORGET_MS`]).
+    pub(crate) grant_waiting: BTreeMap<Ino, (NodeId, WaitMs, WaitMs)>,
     /// Plan 46 M1.2 step 8b (M1.0 answer 4): the generations of this node
     /// the table lists whose `DelegateNode` record the root's configuration
     /// has not committed as far as this replica can tell (it holds the
@@ -2255,6 +2260,9 @@ pub struct DelegView {
     /// generation's rows still wait for its end in the log (`ended`
     /// empty: the journal could not be read).
     pub install_waiting: Vec<(Vec<Ino>, u64, u64, Vec<u64>)>,
+    /// `(dir, node, waited_ms)` for each subtree whose grant waits because a
+    /// change under it is held back from the log.
+    pub grants_waiting: Vec<(Ino, NodeId, u64)>,
     /// `(gen, end, waited_ms)` for each stream this node released whole, a
     /// root having acknowledged it, that is kept because the log does not have
     /// its rows through `end` yet.
@@ -2307,6 +2315,10 @@ pub(crate) struct InstallWait {
     pub ended: Option<Vec<u64>>,
     pub warned: Option<WaitMs>,
 }
+
+/// A refused grant that nobody has asked for again for this long is no longer
+/// said to wait.
+const GRANT_WAIT_FORGET_MS: i64 = 60_000;
 
 /// How often `delegation_sync` runs again while an install waits.
 const INSTALL_RETRY_MS: u64 = 1_000;
@@ -2455,6 +2467,15 @@ impl Core {
                         self.clk.wait.since(w.since).max(0) as u64,
                         w.ended.clone().unwrap_or_default(),
                     )
+                })
+                .collect(),
+            grants_waiting: self
+                .dl
+                .grant_waiting
+                .iter()
+                .filter(|(_, (.., last))| self.clk.wait.since(*last) < GRANT_WAIT_FORGET_MS)
+                .map(|(dir, (node, since, _))| {
+                    (*dir, *node, self.clk.wait.since(*since).max(0) as u64)
                 })
                 .collect(),
             ..DelegView::default()
@@ -3488,10 +3509,9 @@ impl Core {
         }
     }
 
-    /// Whether a root row of this node's journal that the ship plan holds or
-    /// defers (a later row, the grant's record among them, may ship ahead of
-    /// it: `Replica::journal_held_back`) touches a key in `dir` or below it,
-    /// or an entry of the replay queue does (a drop's requeued dependent, or
+    /// Whether a row of this node's journal that the ship plan holds or defers
+    /// (`Replica::journal_held_back`), its own or one it appended for a delegate,
+    /// touches a key in `dir` or below it, or an entry of the replay queue does (a drop's requeued dependent, or
     /// the placeholder of one: it executes here, as a root row, or settles
     /// here): a grant of `dir` to another node waits for it
     /// (`delegate_dir_from`). A row the plan ships as it is goes into the log
@@ -3499,15 +3519,15 @@ impl Core {
     ///
     /// It runs under the delegation gate too, so it never waits for a failed
     /// ownership read: that is "not decided", which refuses the grant.
-    pub(super) fn root_rows_unshipped_under(&self, dir: Ino, replica: &dyn Replica) -> bool {
+    pub(super) fn rows_held_back_under(&self, dir: Ino, replica: &dyn Replica) -> bool {
         let mut unshipped = true;
         let read = replica.ownership_read(&mut |rows| {
-            unshipped = self.root_rows_unshipped_in(dir, rows, replica);
+            unshipped = self.rows_held_back_in(dir, rows, replica);
         });
         read.is_err() || unshipped
     }
 
-    fn root_rows_unshipped_in(
+    fn rows_held_back_in(
         &self,
         dir: Ino,
         rows: &constellation_meta::delegation::OwnershipView<'_>,
@@ -3534,10 +3554,6 @@ impl Core {
             Err(_) => return true,
         }
         let acked = replica.journal_acked_seq().unwrap_or(0);
-        let bound = replica.journal_root_bound();
-        if bound <= self.ack.shipped_through.max(acked) {
-            return false;
-        }
         // The plan first: two reads when no chunk is poisoned or pending,
         // and then no row is held back and the journal is not scanned
         // (this runs again under the delegation gate, `journal_grant`).
@@ -3545,18 +3561,14 @@ impl Core {
             // (The journal could not be read: not decided.)
             return true;
         };
-        let Some(&lowest) = back.first() else {
-            return false;
-        };
-        if lowest > bound {
+        if back.is_empty() {
             return false;
         }
-        let Ok(rows) = replica.journal_root_rows_through(bound) else {
+        let Ok(rows) = replica.journal_rows_at(&back) else {
             return true;
         };
-        rows.iter().any(|(first, keys)| {
-            back.contains(first) && !self.archive_covers(*first, acked) && under(keys)
-        })
+        rows.iter()
+            .any(|(first, keys)| !self.archive_covers(*first, acked) && under(keys))
     }
 
     /// Journal the `DelegateNode` record `rec` that grants (or grows a
@@ -3565,7 +3577,7 @@ impl Core {
     /// its ownership check and its row: a fast-path row of the subtree that
     /// the ship plan holds or defers, journaled after `delegate_dir_from`'s
     /// check, would otherwise ship after the record
-    /// ([`Self::root_rows_unshipped_under`]). The root's own grant has R-H
+    /// ([`Self::rows_held_back_under`]). The root's own grant has R-H
     /// (b) for this.
     fn journal_grant(
         &mut self,
@@ -3583,15 +3595,27 @@ impl Core {
         }
         let this = &*self;
         let journaled = replica
-            .apply_grant_journaled(&[rec], &mut || this.root_rows_unshipped_under(dir, replica))
+            .apply_grant_journaled(&[rec], &mut || this.rows_held_back_under(dir, replica))
             .map_err(|e| e.to_string())?;
         if !journaled {
-            self.stats.delegate_refused_unshipped += 1;
-            return Err(format!(
-                "a row of this root under directory {dir} is held back from the log"
-            ));
+            return Err(self.grant_waits(dir, node));
         }
+        self.dl.grant_waiting.remove(&dir);
         Ok(())
+    }
+
+    /// The grant of `dir` to `node` waits for a change that is held back from
+    /// the log: counted and kept for `status`. Whoever asked for the grant asks
+    /// again.
+    fn grant_waits(&mut self, dir: Ino, node: NodeId) -> String {
+        self.stats.delegate_refused_unshipped += 1;
+        let now = self.clk.wait;
+        self.dl
+            .grant_waiting
+            .retain(|_, (.., last)| now.since(*last) < GRANT_WAIT_FORGET_MS);
+        let wait = self.dl.grant_waiting.entry(dir).or_insert((node, now, now));
+        (wait.0, wait.2) = (node, now);
+        format!("a change under directory {dir} is held back from the log")
     }
 
     /// R-H, once per event: decide the own streams not honoured yet, and
@@ -14747,7 +14771,7 @@ impl Core {
             if node != self.me()
                 && dirs
                     .iter()
-                    .any(|(d, _)| self.root_rows_unshipped_under(*d, replica))
+                    .any(|(d, _)| self.rows_held_back_under(*d, replica))
             {
                 // A root row there is held back from the log (or a replay
                 // is queued there), and a grant waits for it
@@ -18288,11 +18312,8 @@ impl Core {
         // 1527: it could no longer run on keys another node held). The grant
         // waits until none is left (the root's own grant has R-H (b) for
         // this, and a release bound).
-        if !own && self.root_rows_unshipped_under(dir, replica) {
-            self.stats.delegate_refused_unshipped += 1;
-            return Err(format!(
-                "a row of this root under directory {dir} is held back from the log"
-            ));
+        if !own && self.rows_held_back_under(dir, replica) {
+            return Err(self.grant_waits(dir, node));
         }
         // Plan 30 §M8 under M11: the read delegations this root granted
         // under `dir` must be gone before the delegate executes, since its

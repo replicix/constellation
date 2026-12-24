@@ -96545,7 +96545,7 @@ mod step9_one_stream_per_node {
     /// (far-placement+lost-chunk seed 1120: I1). A row the plan ships as it
     /// is holds nothing back (it goes into the log ahead of the record), nor
     /// does a held-back row elsewhere; once the row is no longer held back
-    /// the grant is made. Fails without `Core::root_rows_unshipped_under`:
+    /// the grant is made. Fails without `Core::rows_held_back_under`:
     /// the first grant is made.
     #[test]
     fn a_subtree_with_an_unshipped_root_row_is_not_granted_to_another_node() {
@@ -96589,6 +96589,69 @@ mod step9_one_stream_per_node {
             "refused once nothing held it back"
         );
         assert_eq!(h.core.stats.delegate_refused_unshipped, 1);
+    }
+
+    /// The same for a row that this root appended for the subtree's last holder
+    /// and whose chunk has to be looked for again (its proof is old after an
+    /// outage). The holder's stream ended without a release row, so no row of it
+    /// holds a later grant back. `status` names the subtree while it waits.
+    #[test]
+    fn a_subtree_with_a_held_back_row_of_an_ended_stream_is_not_granted() {
+        use constellation_fs_core::{ChunkInfo, Manifest};
+        use replicix_chunkfmt::{ChunkHash, ChunkLayout};
+        let (mut h, d1) = root_with_dir();
+        let (d2, rec) = mkdir(&h, "d2");
+        let f = (3u64 << 40) | 77;
+        let gen = (1u64 << 32) | 900;
+        let base = [
+            rec,
+            LogRecord::Create {
+                parent: d1,
+                name: "f".into(),
+                ino: f,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::delegate_one(3, gen, d1, SubtreeKind::Placed),
+        ];
+        crate::replica::Replica::apply_segment(&h.meta, 2, 1, 0, &[], &[], &base).unwrap();
+        let hash = ChunkHash::of(b"proven once");
+        let write = LogRecord::WriteManifest {
+            ino: f,
+            base_manifest: None,
+            manifest: Manifest {
+                layout: ChunkLayout::new(4096),
+                file_len: 11,
+                chunks: ChunkInfo::Inline([(0u64, hash)].into_iter().collect()),
+            }
+            .encode(),
+            size: 11,
+            time_ns: 2,
+            mtime_ns: 2,
+        };
+        h.meta
+            .apply_delegate_tx(&[write], None, gen, 1, Default::default())
+            .unwrap();
+        h.meta
+            .apply_records_journaled(&[LogRecord::DelegateNodeEnded {
+                node: 3,
+                gen,
+                through: 1,
+            }])
+            .unwrap();
+        h.meta.add_pending_upload(&hash, f).unwrap();
+        assert_eq!(h.meta.journal_held_back().unwrap().len(), 1, "premise");
+        assert!(!delegate(&mut h, 900, d1, 4), "granted over the row");
+        assert_eq!(h.core.stats.delegate_refused_unshipped, 1);
+        let waits = |h: &Harness| h.core.deleg_view().grants_waiting;
+        assert_eq!(waits(&h), [(d1, 4, 0)]);
+        assert!(delegate(&mut h, 901, d2, 4), "a row elsewhere held d2 back");
+        // The chunk is found, or uploaded again.
+        h.meta.cancel_pending_upload(&hash, f).unwrap();
+        assert!(delegate(&mut h, 902, d1, 4), "nothing holds it back now");
+        assert!(waits(&h).is_empty());
     }
 
     /// A refusal is a root row too: its `Refused` row names no key, the

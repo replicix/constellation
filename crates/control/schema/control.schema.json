@@ -1993,6 +1993,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "grants_waiting": {
+          "default": [],
+          "description": "As the root: the directories whose grant to another node waits because\nan earlier change under them is held back from the log.",
+          "items": {
+            "$ref": "#/$defs/GrantWaitingStatus"
+          },
+          "type": "array"
+        },
         "handovers": {
           "$ref": "#/$defs/StickyHandoverStatus",
           "default": {
@@ -4236,6 +4244,46 @@
       "required": [
         "objects",
         "bytes"
+      ],
+      "type": "object"
+    },
+    "GrantWaitingStatus": {
+      "description": "A grant that waits (`DelegationReport::grants_waiting`).",
+      "properties": {
+        "dir": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "node": {
+          "description": "The node that is to get it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "waited_ms": {
+          "description": "Since the grant was first refused. Absent: the grant is journaled, and\nstays behind that change.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dir",
+        "node",
+        "reason"
       ],
       "type": "object"
     },

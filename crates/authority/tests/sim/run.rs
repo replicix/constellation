@@ -959,6 +959,10 @@ pub struct SimConfig {
     /// deferred on the sequencer while its chunk is held, across the
     /// other nodes' ops on the same names.
     pub upload_hold_ms: u64,
+    /// How long the proof of a chunk lasts (`ChunkWorld::proof_ms`).
+    pub proof_ms: u64,
+    /// How long a look for it takes then (`ChunkWorld::look_ms`).
+    pub look_ms: u64,
     /// M12 round 2: model the daemon's FUSE fast path — a node holding a
     /// usable lease executes its own client ops outside the core
     /// (`view::View::mutate_op_rebasable_with_rid`), asking
@@ -1591,6 +1595,8 @@ impl Default for SimConfig {
             cross_links: 0.0,
             link_dirs: Vec::new(),
             upload_hold_ms: 0,
+            proof_ms: 0,
+            look_ms: 0,
             dirs: Vec::new(),
             delegations: Vec::new(),
             serial_delegations: false,
@@ -1994,6 +2000,9 @@ pub struct Report {
     pub remote_enrolled: u64,
     pub remote_acked: u64,
     pub deferred_seen: u64,
+    /// `ChunkWorld::proofs_expired` and `grants_kept_seen`.
+    pub proofs_expired: u64,
+    pub grants_kept_seen: u64,
     pub remote_dropped: u64,
     /// ADR-59: see `ChunkWorld::drop_counts`.
     pub drop_counts: super::chunks::DropCounts,
@@ -7653,6 +7662,12 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     env.world
         .hold_ms
         .store(cfg.upload_hold_ms, std::sync::atomic::Ordering::Relaxed);
+    env.world
+        .proof_ms
+        .store(cfg.proof_ms, std::sync::atomic::Ordering::Relaxed);
+    env.world
+        .look_ms
+        .store(cfg.look_ms, std::sync::atomic::Ordering::Relaxed);
     let history = Arc::new(History::default());
     let cluster = Arc::new(Cluster {
         nodes: Mutex::new(BTreeMap::new()),
@@ -8212,6 +8227,10 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                         continue;
                     }
                     let held = n.meta.held_summary();
+                    world.grants_kept_seen.fetch_add(
+                        held.grants.len() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     if held.deferred == 0 {
                         stalled.remove(&id);
                         continue;
@@ -9806,6 +9825,18 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 fault_log.lock().unwrap()
             ));
         }
+        if cfg.proof_ms > 0 {
+            let log = constellation_store_s3::LogStore::new(bucket.raw());
+            let ahead = super::chunks::grants_ahead_of_rows(&log).await;
+            if let Some(what) = ahead.first() {
+                return Err(format!(
+                    "a grant overtook a change under its directory: {what} ({} in all)\n  \
+                     faults: {:?}",
+                    ahead.len(),
+                    fault_log.lock().unwrap()
+                ));
+            }
+        }
         sampler_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let stall_violations = stall_violations.lock().unwrap().clone();
         if let Some(what) = stall_violations.first() {
@@ -9820,6 +9851,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         report.remote_enrolled = world.remote_enrolled.load(ord);
         report.remote_acked = world.remote_acked.load(ord);
         report.deferred_seen = world.deferred_seen.load(ord);
+        report.proofs_expired = world.proofs_expired.load(ord);
+        report.grants_kept_seen = world.grants_kept_seen.load(ord);
         report.remote_dropped = world.remote_dropped.load(ord);
         report.drop_counts = *world.drop_counts.lock().unwrap();
         report.drop_rolled_back = world.dropped_rids.lock().unwrap().iter().copied().collect();

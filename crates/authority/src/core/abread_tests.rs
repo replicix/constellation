@@ -3012,7 +3012,7 @@ fn a_step_waits_a_short_fault_out() {
     assert_eq!(format!("{out:?}"), format!("{want:?}"));
 }
 
-/// The grant's last check (`Core::root_rows_unshipped_under`) runs under the
+/// The grant's last check (`Core::rows_held_back_under`) runs under the
 /// delegation gate: a read that fails there is "not decided" at once, which
 /// refuses the grant; it never waits, nor takes the row as elsewhere.
 #[test]
@@ -3029,9 +3029,9 @@ fn the_grants_last_check_never_waits() {
         name: "a".into(),
     };
     h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
-    assert!(!h.core.root_rows_unshipped_under(dir, &h.meta));
+    assert!(!h.core.rows_held_back_under(dir, &h.meta));
     h.meta.fail_ownership_reads_for_tests(0, u32::MAX);
-    assert!(h.core.root_rows_unshipped_under(dir, &h.meta));
+    assert!(h.core.rows_held_back_under(dir, &h.meta));
     assert_eq!(h.meta.read_fault_stats().errors, 1, "it read again");
     assert!(!h.meta.store_fenced());
 }
@@ -3059,13 +3059,13 @@ fn no_failed_read_hides_a_held_back_row() {
         .unwrap();
     drop(before);
     assert!(!h.meta.journal_held_back().unwrap().is_empty());
-    assert!(h.core.root_rows_unshipped_under(dir, &h.meta));
+    assert!(h.core.rows_held_back_under(dir, &h.meta));
     let mut reads = 0;
     loop {
         let before = h.meta.read_fault_stats().errors;
         h.meta.fail_ownership_reads_for_tests(reads, 1);
         assert!(
-            h.core.root_rows_unshipped_under(dir, &h.meta),
+            h.core.rows_held_back_under(dir, &h.meta),
             "read {reads} failed"
         );
         let failed = h.meta.read_fault_stats().errors - before;

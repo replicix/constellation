@@ -11562,6 +11562,16 @@ fn sweep_config() {
                     }
                     chunks[0].fetch_add(report.remote_enrolled, ord);
                     chunks[1].fetch_add(report.deferred_seen, ord);
+                    if report.proofs_expired > 0 {
+                        let refused: u64 = (report.stats.values())
+                            .map(|s| s.delegate_refused_unshipped)
+                            .sum();
+                        eprintln!(
+                            "SWEEP-OLD-PROOFS {label} seed {seed}: {} proofs expired, grants \
+                             refused {refused}, seen kept back {}",
+                            report.proofs_expired, report.grants_kept_seen
+                        );
+                    }
                     chunks[2].fetch_add(report.remote_dropped, ord);
                     chunks[4].fetch_add(report.held_back, ord);
                     chunks[5].fetch_add(report.awaited_uploaded, ord);
@@ -19603,6 +19613,30 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
             SimConfig {
                 chunk_writes: 0.6,
                 chunk_write_nodes: vec![1],
+                faults,
+                ..cfg
+            }
+        }
+        // S3 takes chunks and no segments for a while, again and again, and what
+        // says that it has the chunks of the unshipped rows is too old by the
+        // time a segment goes out: a row that could ship when a grant was made
+        // waits for the next look at S3, and the grant must not overtake it.
+        // Judged on the log (`grants_ahead_of_rows`), without moves.
+        "old-proofs" => {
+            assert!(cfg.ops_per_client > 0, "{NO_CHUNK_TO_LOSE}");
+            let mut faults = cfg.faults.clone();
+            faults.extend([1_000, 6_000, 11_000].map(|at_ms| ScheduledFault {
+                at_ms,
+                kind: FaultKind::S3RuleFor {
+                    rule: Rule::new(None, OpKind::Put, "log/", When::From(1), Fault::Status(500)),
+                    for_ms: 2_500,
+                },
+            }));
+            SimConfig {
+                chunk_writes: 0.6,
+                proof_ms: 1_000,
+                look_ms: 2_000,
+                cross_ratio: 0.0,
                 faults,
                 ..cfg
             }
@@ -27990,6 +28024,40 @@ fn a_subtree_with_a_held_root_row_is_not_granted_to_a_far_writer() {
         run_seed(seed, config_variant(far_placement_config(), "lost-chunk"))
             .unwrap_or_else(|e| panic!("far-placement+lost-chunk seed {seed}: {e}"));
     }
+}
+
+/// `+old-proofs`: a grant must not reach the log ahead of an earlier row under
+/// its directory, which waits for a new look at S3 while the grant can ship. All
+/// seeds failed by the order in the log (`grants_ahead_of_rows`), with the check
+/// at the grant that saw the root's own rows alone and a ship plan that knew
+/// nothing of a grant.
+#[test]
+fn a_grant_does_not_overtake_a_row_whose_proof_wore_out() {
+    type Case = (&'static str, fn() -> SimConfig, &'static [u64]);
+    let cases: [Case; 5] = [
+        ("far-placement", far_placement_config, &[7, 10, 17, 23]),
+        (
+            "far-placement-release",
+            far_placement_release_config,
+            &[0, 6, 7, 12],
+        ),
+        (
+            "sticky-idle-release",
+            sticky_idle_release_config,
+            &[18, 19, 35, 45],
+        ),
+        ("far-root-writes", far_root_writes_config, &[61, 63, 100]),
+        ("placement-hot", placement_hot_config, &[10, 20, 38, 39]),
+    ];
+    let mut kept = 0;
+    for (label, config, seeds) in cases {
+        for &seed in seeds {
+            let r = run_seed(seed, config_variant(config(), "old-proofs"))
+                .unwrap_or_else(|e| panic!("{label}+old-proofs seed {seed}: {e}"));
+            kept += r.grants_kept_seen;
+        }
+    }
+    assert!(kept > 0, "no grant was ever kept behind a row");
 }
 
 /// ADR-59 part B, drop contiguity (option (a)): `repair drop-held` on the

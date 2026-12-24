@@ -740,6 +740,20 @@ The root then executes the op itself. There is no two-phase commit.
 After a cross-subtree op the root delegates the released subtrees to the
 same node again (they grow its live stream, or open a new one if it ended).
 
+#### A grant waits for what is held back under it
+
+The node that gets a directory executes on what the log says of it. A row can
+stay in the root's journal while later ones ship: its content is not in the
+bucket yet, is lost, or has to be looked for again (what proves that a chunk is
+there wears out, in an outage for instance). So the root grants no directory to
+another node while such a row, of its own or of any stream it appended, changed
+something under it, and whoever asked for the grant asks again. A grant that is
+journaled already when a row starts to wait stays behind it in the ship plan
+(`meta::store::held`). Grants of other directories go on, and so do the root's
+grants to itself: it has the row. The wait ends when the content is confirmed or
+uploaded again; for lost content it ends with the file's repair. `status.delegation.grants_waiting` names the directory, the node that is
+to get it and the reason.
+
 #### The generation's end and its cut
 
 `through` is the highest stream index of the generation the root had

@@ -33,6 +33,9 @@
 //!   below it is answered (`Meta::inbox_ack`), and a later one shipped first
 //!   would have the next holder skip the held op and delete its batch. Only
 //!   that requester's inbox ops wait, and only for earlier ones, as for a key;
+//! - so is a grant of a subtree in which a held one changed something: the
+//!   node that gets it executes on what the log says of the subtree, and the
+//!   grant itself writes no key there ([`Walk::grant_order`]);
 //! - everything else ships, in journal order, skipping the held ones.
 //!
 //! Two accesses of a key conflict unless both are commutative ([`conflicts`],
@@ -479,6 +482,9 @@ pub struct HeldSummary {
     /// Per requester, those of `transactions` and `deferred` that wait only
     /// because an earlier inbox op of that node is held or deferred.
     pub behind_inbox: BTreeMap<u64, u64>,
+    /// The subtrees whose grant is journaled and stays, each with the node that
+    /// gets it.
+    pub grants: BTreeSet<(Ino, u64)>,
     /// ADR-58 C3: the rids of the transactions that may be behind a lost
     /// chunk (`Meta::rid_behind_lost_chunk`): the *held* ones (a poisoned
     /// chunk exists nowhere), and the deferred ones that wait for another
@@ -1050,6 +1056,43 @@ impl Taint {
         self.excl.extend(keys.excl.iter().cloned());
         self.soft.extend(keys.merge.iter().cloned());
     }
+
+    /// Whether what reached a key is in or below one of `dirs`: the directory of
+    /// a name, or an inode by any of its names.
+    fn reaches_into(
+        &self,
+        r: &impl Readable,
+        meta: &Meta,
+        dirs: &BTreeSet<Ino>,
+    ) -> Result<bool, MetaError> {
+        use constellation_mtree::keys::{names_of, Key};
+        let mut seen: HashSet<Ino> = HashSet::new();
+        let mut look: Vec<Ino> = Vec::new();
+        for key in self.excl.iter().chain(&self.soft) {
+            look.extend(match Key::parse(key) {
+                Ok(Key::Dentry { parent_ino, .. }) => Some(parent_ino),
+                Ok(Key::Inode { ino } | Key::Xattr { ino, .. } | Key::RDentry { ino, .. }) => {
+                    Some(ino)
+                }
+                _ => None,
+            });
+            while let Some(ino) = look.pop() {
+                if dirs.contains(&ino) {
+                    return Ok(true);
+                }
+                if !seen.insert(ino) {
+                    continue;
+                }
+                let names = names_of(ino);
+                for guard in r.range(&meta.ns, super::ns::key_range_bounds(&names)) {
+                    if let Key::RDentry { parent_ino, .. } = Key::parse(&guard.key()?)? {
+                        look.push(parent_ino);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// A held-back transaction: the transaction, the poisoned inodes it is a
@@ -1074,6 +1117,8 @@ struct Plan {
     deferred: Vec<Tx>,
     /// `HeldSummary::behind_inbox`.
     behind_inbox: BTreeMap<u64, u64>,
+    /// `HeldSummary::grants`.
+    grants: BTreeSet<(Ino, u64)>,
     opaque: bool,
     /// With [`Blame`]: the blame of every held or deferred transaction
     /// planned (by its first journal seq; see [`Blame`]).
@@ -1161,6 +1206,10 @@ struct Place {
     /// The inode of the decided drop that names it, or `0` if the log retired
     /// its identity (see [`Named`]).
     named: Option<Ino>,
+    /// It grants a subtree in which a held (a deferred) transaction changed
+    /// something ([`Walk::grant_order`]).
+    over_held: bool,
+    over_deferred: bool,
 }
 
 impl Place {
@@ -1170,6 +1219,8 @@ impl Place {
             idx: row.map_or(0, |row| row.idx),
             deps: row.map_or(crate::session::Streams::NONE, |row| row.deps.streams),
             named,
+            over_held: false,
+            over_deferred: false,
         }
     }
 
@@ -1204,6 +1255,30 @@ enum Class {
 }
 
 impl Walk {
+    /// `place` of `tx`, with the order of a grant: the node that gets a subtree
+    /// executes on what the log says of it up to the grant, so the grant stays
+    /// behind every row that stays and changed something in the subtree, of
+    /// whatever stream. No key says so: the grant writes only the table. A grant
+    /// to this node itself does not wait: it has the rows, and those of its
+    /// stream that need one that stays wait by their keys.
+    fn grant_order(
+        &self,
+        r: &impl Readable,
+        meta: &Meta,
+        tx: &Tx,
+        mut place: Place,
+    ) -> Result<Place, MetaError> {
+        if self.any_held || self.any_deferred {
+            let dirs = granted(r, meta, tx)?
+                .into_iter()
+                .map(|(dir, _)| dir)
+                .collect();
+            place.over_held = self.tainted.reaches_into(r, meta, &dirs)?;
+            place.over_deferred = self.deferred_keys.reaches_into(r, meta, &dirs)?;
+        }
+        Ok(place)
+    }
+
     /// See the module doc's "What is held" and "Deferred". A transaction
     /// is *held* if it is a poisoned seed or depends on a held one;
     /// otherwise *deferred* if it is a pending seed or depends on anything
@@ -1243,6 +1318,7 @@ impl Walk {
         // (flex-crash seed 481).
         let own_held = self.opaque
             || !seeds.is_empty()
+            || place.over_held
             || place.stays(&self.held_gens)
             || match keys {
                 Some(keys) => self.tainted.hit(keys, observed),
@@ -1253,6 +1329,7 @@ impl Walk {
         let held = own_held || inbox.iter().any(|k| self.held_inbox.contains(k));
         let own_deferred = !held
             && (self.opaque_deferred
+                || place.over_deferred
                 || place.stays(&self.deferred_gens)
                 || !seed_inos(tx, pending).is_empty()
                 || match keys {
@@ -1271,6 +1348,9 @@ impl Walk {
             let mut mine: BTreeSet<Ino> = seed_inos(tx, theirs).into_iter().collect();
             for k in &inbox {
                 mine.extend(self.blame_inbox.get(k).into_iter().flatten());
+            }
+            if place.over_held || place.over_deferred {
+                mine.extend(&self.all_blame);
             }
             for back in [&self.held_gens, &self.deferred_gens] {
                 for gen in place.rests_on(back) {
@@ -1349,6 +1429,22 @@ impl Walk {
         };
         (class, seeds, blame)
     }
+}
+
+/// The subtrees `tx` grants to other nodes, each with the node that gets it.
+fn granted(r: &impl Readable, meta: &Meta, tx: &Tx) -> Result<BTreeSet<(Ino, u64)>, MetaError> {
+    let me = super::prefix_of(r, &meta.local)?;
+    Ok(tx
+        .rows
+        .iter()
+        .filter_map(|(_, rec)| match rec {
+            LogRecord::DelegateNode { node, dirs, .. } if *node != me => {
+                Some(dirs.iter().map(|g| (g.dir, *node)))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect())
 }
 
 /// The inbox positions `tx` answers, by what they are counted in.
@@ -1561,6 +1657,7 @@ fn plan(
         drop_released: Vec::new(),
         deferred: Vec::new(),
         behind_inbox: BTreeMap::new(),
+        grants: BTreeSet::new(),
         opaque: false,
         blame: BTreeMap::new(),
         found: None,
@@ -1587,8 +1684,11 @@ fn plan(
             &observed,
             (poisoned, pending),
             blame.map(|b| b.theirs),
-            place,
+            walk.grant_order(r, meta, &tx, place)?,
         );
+        if class != Class::Ship {
+            out.grants.extend(granted(r, meta, &tx)?);
+        }
         if let Some(mine) = mine {
             out.blame.insert(tx.first, mine);
         }
@@ -1596,6 +1696,7 @@ fn plan(
         // strands it, and it taints nothing after it.)
         let released = match (released_by, after.as_mut()) {
             (Some(decided), Some(after)) => {
+                let place = after.grant_order(r, meta, &tx, place)?;
                 ident.is_some_and(|i| decided.contains(&i))
                     || after
                         .step(
@@ -1850,7 +1951,7 @@ pub(crate) fn blame_walk(
             &observed,
             (&c.poisoned, &c.pending),
             Some(&c.theirs),
-            place,
+            c.walk.grant_order(r, meta, &tx, place)?,
         );
         c.through = c.through.max(tx.last);
         if class != Class::Ship || rid.is_some_and(|rid| rid.node == node) {
@@ -1898,6 +1999,7 @@ fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
         opaque: plan.opaque,
         deferred: plan.deferred.len() as u64,
         behind_inbox: plan.behind_inbox.clone(),
+        grants: plan.grants.clone(),
         acked_lost_total: 0,
         rids: std::sync::Arc::new(plan.held_rids.iter().copied().collect()),
         uploaders: std::sync::Arc::new(plan.uploaders.clone()),
@@ -6586,5 +6688,158 @@ mod drop_plan_state_tests {
         m.after_drop_plan_commit();
         assert_eq!(m.drop_plans_state_for_tests() & 1, 1, "set again");
         assert!(m.drop_plan_names_rid(rid), "the stored plan is seen");
+    }
+
+    /// What ships of a journal in which a grant of `dir` to node 2 follows a
+    /// write of a file in a directory below `d` whose chunk was in S3 when it was
+    /// journaled, and has to be looked for again (or is `lost`) at the ship.
+    /// `row_of`: the stream the write is of (0: the root's own); `handed`: how
+    /// that stream gave `d` up. `me`: the node whose journal it is.
+    fn shipped_with_a_grant_after(
+        me: u64,
+        row_of: u64,
+        handed: Option<LogRecord>,
+        dir: Ino,
+        lost: bool,
+    ) -> (Meta, Vec<LogRecord>) {
+        use crate::record::SubtreeKind;
+        use constellation_fs_core::types::ROOT_INO;
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_node_prefix(me).unwrap();
+        meta.set_holder_epoch(1);
+        let [d, f, elsewhere, sub] = [900, 901, 902, 903].map(|n| (3 << 40) | n);
+        let (gen, next) = ((1u64 << 32) | 5, (1u64 << 32) | 6);
+        let mkdir = |parent, name: &str, ino| LogRecord::Mkdir {
+            parent,
+            name: name.into(),
+            ino,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let mut base = vec![
+            mkdir(ROOT_INO, "d", d),
+            mkdir(ROOT_INO, "elsewhere", elsewhere),
+            mkdir(d, "sub", sub),
+            LogRecord::Create {
+                parent: sub,
+                name: "f".into(),
+                ino: f,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+        ];
+        if row_of != 0 {
+            base.push(LogRecord::delegate_one(3, gen, d, SubtreeKind::Placed));
+        }
+        meta.apply_segment(1, 1, &base, &crate::replay::TouchSet::default())
+            .unwrap();
+        let hash = ChunkHash::of(b"proven once");
+        let manifest = Manifest {
+            layout: replicix_chunkfmt::ChunkLayout::new(4096),
+            file_len: 11,
+            chunks: ChunkInfo::Inline(BTreeMap::from([(0u64, hash)])),
+        }
+        .encode();
+        let write = LogRecord::WriteManifest {
+            ino: f,
+            base_manifest: None,
+            manifest,
+            size: 11,
+            time_ns: 2,
+            mtime_ns: 2,
+        };
+        let at = crate::session::Position::ZERO;
+        if row_of != 0 {
+            meta.apply_delegate_tx(&[write], None, gen, 1, at).unwrap();
+        } else {
+            meta.apply_records_journaled(&[write]).unwrap();
+        }
+        match handed {
+            Some(end @ LogRecord::DelegateNodeEnded { .. }) => {
+                meta.apply_records_journaled(&[end]).unwrap()
+            }
+            Some(row) => {
+                meta.apply_delegate_tx(&[row], None, gen, 2, at).unwrap();
+            }
+            None => {}
+        }
+        meta.apply_records_journaled(&[LogRecord::delegate_one(2, next, dir, SubtreeKind::Placed)])
+            .unwrap();
+        assert_eq!(meta.journal_held_back().unwrap().len(), 0, "premise");
+        meta.add_pending_upload(&hash, f).unwrap();
+        if lost {
+            meta.note_unrecoverable_chunks(&[(hash, f)], false).unwrap();
+        }
+        let rows = meta.take_shippable(usize::MAX).unwrap();
+        (meta, rows.into_iter().map(|(_, rec)| rec).collect())
+    }
+
+    /// A grant does not go into the log ahead of a row under its directory that
+    /// stays, whatever stream the row is of and however that stream gave the
+    /// directory up: the node that gets the directory would run on a state
+    /// without the row. A grant of another directory goes on, and so
+    /// does the root's own; `status` knows the one that waits.
+    #[test]
+    fn a_grant_does_not_overtake_a_row_under_its_directory() {
+        let (d, elsewhere) = ((3 << 40) | 900, (3 << 40) | 902);
+        let gen = (1u64 << 32) | 5;
+        let ended = |through| LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen,
+            through,
+        };
+        let part = LogRecord::SubtreeReleased {
+            node: 3,
+            gen,
+            dir: d,
+            at: 1,
+        };
+        let whole = LogRecord::StreamReleased {
+            node: 3,
+            gen,
+            through: 1,
+        };
+        let mut overtaken = Vec::new();
+        for (name, row_of, handed) in [
+            ("a part released by a row", gen, Some(part)),
+            ("the stream released by a row", gen, Some(whole)),
+            ("ended without a row", gen, Some(ended(1))),
+            ("the root's own row", 0, None),
+        ] {
+            for lost in [false, true] {
+                let (meta, ships) = shipped_with_a_grant_after(1, row_of, handed.clone(), d, lost);
+                let grant = |rec: &LogRecord| matches!(rec, LogRecord::DelegateNode { .. });
+                assert!(
+                    !ships
+                        .iter()
+                        .any(|rec| matches!(rec, LogRecord::WriteManifest { .. })),
+                    "premise: the row stays"
+                );
+                if ships.iter().any(grant) {
+                    overtaken.push((name, lost));
+                } else {
+                    assert_eq!(meta.held_summary().grants, [(d, 2)].into(), "{name}");
+                }
+            }
+        }
+        let (meta, _) = shipped_with_a_grant_after(1, 0, None, d, false);
+        let back = meta.journal_held_back().unwrap();
+        assert_eq!(meta.journal_rows_at(&back).unwrap().len(), back.len());
+        meta.journal_rows_at(&[u64::MAX].into())
+            .expect_err("a row whose keys are not known is not left out");
+        assert_eq!(overtaken, [], "the grant shipped ahead of the row");
+        for (me, dir) in [(1, elsewhere), (2, d)] {
+            let (_, ships) = shipped_with_a_grant_after(me, 0, None, dir, false);
+            assert!(
+                ships
+                    .iter()
+                    .any(|rec| matches!(rec, LogRecord::DelegateNode { node: 2, .. })),
+                "a grant elsewhere or to the root itself waits: {ships:?}"
+            );
+        }
     }
 }
