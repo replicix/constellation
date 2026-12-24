@@ -44,6 +44,9 @@ fn now_ms() -> i64 {
 /// `local` key of the current (or last) epoch's resolution.
 const CARRIER_KEY: &str = "epoch_carrier";
 
+/// How often the log repeats that a promised epoch waits for other nodes.
+const WAIT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(test)]
 pub(crate) type OnClaim = Box<dyn FnMut(&EpochManager, &EpochClaimView) + Send>;
 
@@ -91,6 +94,8 @@ pub struct EpochManager {
     propose_after: Mutex<Option<std::time::Instant>>,
     /// ADR-99: the nodes whose answer the promised epoch waits for.
     waits_for: Mutex<Vec<u64>>,
+    /// When that wait was last logged, and for which nodes.
+    wait_logged: Mutex<Option<(std::time::Instant, Vec<u64>)>>,
     /// ADR-99: nodes an operator gave up here while this node waited for
     /// them (`leave --node-id`, their leases fenced): as good as retired
     /// for this one promise.
@@ -236,6 +241,7 @@ impl EpochManager {
             carrier: Mutex::new(carrier),
             propose_after: Mutex::new(None),
             waits_for: Mutex::new(Vec::new()),
+            wait_logged: Mutex::new(None),
             given_up: Mutex::new(BTreeSet::new()),
             retired: Mutex::new(BTreeSet::new()),
             forgotten: Mutex::new(BTreeSet::new()),
@@ -318,6 +324,7 @@ impl EpochManager {
             .store(m.blocks_s3_takeover(), Ordering::Relaxed);
         if m.promised().is_none() {
             self.waits_for.lock().unwrap().clear();
+            *self.wait_logged.lock().unwrap() = None;
             self.given_up.lock().unwrap().clear();
         }
         if !m.is_open() {
@@ -470,7 +477,10 @@ impl EpochManager {
             own_s3_outage: self.peers_reach_s3(),
             proposals: self.proposals.load(Ordering::Relaxed),
             fault: self.fault(),
-            unblock: unblock_hint(&waits_for, &self.roster()),
+            unblock: m
+                .promised()
+                .filter(|_| !waits_for.is_empty())
+                .map(|p| wait_advice(&p.epoch_id, &waits_for, &self.roster())),
             waits_for,
             ..Default::default()
         }
@@ -717,6 +727,9 @@ impl EpochManager {
                 };
             if accepted {
                 *m = next;
+                // (Another epoch than the one they were for.)
+                self.waits_for.lock().unwrap().clear();
+                *self.wait_logged.lock().unwrap() = None;
             }
             self.publish(&m);
             (accepted, open)
@@ -964,6 +977,19 @@ impl EpochManager {
         })
     }
 
+    /// Whether to log the wait for `nodes` now: when it begins, when the
+    /// nodes change, and once every [`WAIT_LOG_EVERY`].
+    fn wait_log_due(&self, nodes: &[u64], now: std::time::Instant) -> bool {
+        let mut logged = self.wait_logged.lock().unwrap();
+        let due = logged.as_ref().is_none_or(|(at, of)| {
+            of != nodes || now.saturating_duration_since(*at) >= WAIT_LOG_EVERY
+        });
+        if due {
+            *logged = Some((now, nodes.to_vec()));
+        }
+        due
+    }
+
     /// Whether the epoch this node is promised to waits for `node`'s answer.
     pub fn awaits(&self, node: u64) -> bool {
         self.waits_for.lock().unwrap().contains(&node)
@@ -1001,11 +1027,9 @@ impl EpochManager {
             EpochResolved::Wait(nodes) => {
                 let m = self.machine.lock().unwrap();
                 if m.promised().is_some_and(|p| p.epoch_id == id) {
-                    tracing::warn!(
-                        epoch_id = id,
-                        ?nodes,
-                        "still promised to an epoch that may be active: waiting for these nodes"
-                    );
+                    if self.wait_log_due(&nodes, std::time::Instant::now()) {
+                        tracing::warn!("{}", wait_advice(id, &nodes, &self.roster()));
+                    }
                     *self.waits_for.lock().unwrap() = nodes;
                 }
                 return;
@@ -1563,20 +1587,31 @@ impl EpochManager {
     }
 }
 
-/// What an operator can do about a promised epoch that waits for `nodes`
-/// (`status.epoch.unblock`).
-fn unblock_hint(nodes: &[u64], roster: &[u64]) -> Option<String> {
-    let commands: Vec<String> = nodes
+/// Why this node, promised to `epoch_id`, waits for `nodes`, and what an
+/// operator can do about it (the log line and `status.epoch.unblock`). A
+/// node that is not in the roster cannot be retired, only started.
+fn wait_advice(epoch_id: &str, nodes: &[u64], roster: &[u64]) -> String {
+    let names: Vec<String> = nodes.iter().map(u64::to_string).collect();
+    let leaves: Vec<String> = nodes
         .iter()
         .filter(|n| roster.is_empty() || roster.contains(n))
         .map(|n| format!("constellation leave --node-id {n}"))
         .collect();
-    (!commands.is_empty()).then(|| {
-        format!(
-            "start the nodes in waits_for, or, if one is gone for good, retire it: {}",
-            commands.join("; ")
-        )
-    })
+    let mut advice = format!(
+        "epoch {epoch_id} may be active, so this node takes no lease over until it has an \
+         answer from node(s) {}: start them first, and any other member that is down, as each may \
+         know the answer. One that runs needs its connection back, or a look at its \
+         status.epoch.fault, not a leave",
+        names.join(", ")
+    );
+    if !leaves.is_empty() {
+        advice += &format!(
+            "; only if one is gone for good, with its data, and the others are up, run {} \
+             (changes only that node had are lost, also acknowledged ones)",
+            leaves.join(" or ")
+        );
+    }
+    advice
 }
 
 /// Refresh the epoch coordinator's write-eligible roster from one LIST of
@@ -2799,13 +2834,23 @@ mod tests {
         assert!(accepted(&propose(&two, "1-1", 1, None)));
         let two = EpochManager::new(2, meta.clone(), constellation_net::Peers::disabled());
         two.set_roster(vec![1, 2, 3]);
+        assert_eq!(two.status().unblock, None, "nobody was asked yet");
         ask(&two, &[(1, None), (3, Some(&three))]);
         assert!(!two.close("1-1", false), "the core has no say");
         assert!(two.is_open() && !two.is_active() && !may_promise(&meta));
         let status = two.status();
         assert_eq!(status.waits_for, [1]);
         let hint = status.unblock.expect("a hint");
-        assert!(hint.contains("leave --node-id 1"), "{hint}");
+        assert!(hint.contains("epoch 1-1 "), "{hint}");
+        let (first, last) = hint
+            .split_once("only if")
+            .expect("the leave is the last resort");
+        assert!(first.contains("node(s) 1: start them first"), "{hint}");
+        assert!(first.contains("any other member that is down"), "{hint}");
+        assert!(first.contains("status.epoch.fault"), "{hint}");
+        assert!(last.contains("leave --node-id 1"), "{hint}");
+        assert!(last.contains("lost, also acknowledged ones"), "{hint}");
+        assert!(!hint.contains("--force"), "{hint}");
         // Node 3 has heard it by now: its word is as good as node 1's.
         three.handle_activate(activation("1-1", Some(1)));
         ask(&two, &[(1, None), (3, Some(&three))]);
@@ -2813,6 +2858,53 @@ mod tests {
         assert_eq!(two.carrier().0.map(|c| c.node), Some(1));
         assert_eq!(meta.epoch_fate("1-1").unwrap(), EpochFate::Active);
         assert_eq!(two.status().waits_for, [0u64; 0]);
+        assert_eq!(two.status().unblock, None);
+    }
+
+    /// The nodes that a replaced epoch waited for say nothing about the new one:
+    /// their leave would end no wait.
+    #[test]
+    fn a_replaced_epoch_leaves_no_wait_behind() {
+        let (two, _) = manager(2, 0);
+        assert!(accepted(&propose(&two, "1-1", 1, None)));
+        ask(&two, &[]);
+        assert!(two.awaits(1) && two.wait_logged.lock().unwrap().is_some());
+        assert!(accepted(&propose(&two, "1-2", 1, Some("1-1"))));
+        assert_eq!(two.status().waits_for, [0u64; 0]);
+        assert_eq!(two.status().unblock, None);
+        assert!(!two.awaits(1) && two.wait_logged.lock().unwrap().is_none());
+    }
+
+    /// The question goes out every round; the log does not repeat with it.
+    #[test]
+    fn the_wait_for_an_answer_is_logged_once_a_minute() {
+        let (two, _) = manager(2, 0);
+        assert!(accepted(&propose(&two, "1-1", 1, None)));
+        let t = std::time::Instant::now();
+        let sec = std::time::Duration::from_secs;
+        assert!(two.wait_log_due(&[1], t), "it begins");
+        assert!(!two.wait_log_due(&[1], t + sec(59)));
+        assert!(two.wait_log_due(&[1], t + sec(60)));
+        assert!(!two.wait_log_due(&[1], t + sec(61)));
+        assert!(two.wait_log_due(&[3], t + sec(62)), "other nodes");
+        // The next promise is a wait of its own.
+        two.handle_activate(activation("1-1", Some(1)));
+        assert!(two.wait_log_due(&[3], t + sec(63)));
+    }
+
+    /// A node this one does not find in the roster may be newer than it, or
+    /// be retired already: no leave is offered for it.
+    #[test]
+    fn a_node_outside_the_roster_is_only_to_be_started() {
+        let advice = wait_advice("1-1", &[1, 3], &[2, 3]);
+        assert!(
+            advice.contains("node(s) 1, 3: start them first"),
+            "{advice}"
+        );
+        assert!(advice.contains("leave --node-id 3"), "{advice}");
+        assert!(!advice.contains("leave --node-id 1"), "{advice}");
+        let advice = wait_advice("1-1", &[1], &[2, 3]);
+        assert!(!advice.contains("leave --node-id"), "{advice}");
     }
 
     /// What node 2 does on each answer of node 1, its epoch's proposer.

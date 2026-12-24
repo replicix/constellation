@@ -1456,13 +1456,18 @@ Operational rules:
   active nor that it was dropped asks the other members, and until one that
   knows answers it takes no lease over, also when S3 is back.
   `status.epoch.waits_for` names the nodes it waits for, normally the one
-  that proposed the epoch. Start that node. If it is gone for good, run
-  `constellation leave --node-id` for it (`status.epoch.unblock` gives the
-  command) on a root, or, if there is none, on the waiting member: there it
-  fences the node's leases without retiring it, and the leave is run again on
-  the root that takes over. A node heard from within `abandon_heard_window` is
-  not fenced without `--force`. Unshipped writes that only the lost node held are
-  lost, as at any leave
+  that proposed the epoch; `status.epoch.unblock` and, once a minute, the log
+  name the epoch, those nodes and what helps. Start that node, and any other
+  member of the epoch that is down: each may know the answer, and a leave gives up
+  the acknowledged changes that only the node had. If the node runs, restore the
+  connection to it; if its `status.epoch.fault` is set, look into that first, and
+  don't retire it. Only if it is gone for good, with its data, and the others are
+  up, run `constellation leave --node-id` for it on a root, or, if
+  there is none, on the waiting member: there it fences the node's leases
+  without retiring it, and the leave is run again on the root that takes over.
+  A node heard from within `abandon_heard_window` is not fenced without
+  `--force`. Unshipped writes that only the lost node held are lost, also
+  acknowledged ones, as at any leave
   ([ADR-99](../../explanation/DECISIONS.md#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer)).
 - After an upgrade from a version without this rule, a takeover may wait until
   the node that proposed an old epoch has answered what that epoch carried.
