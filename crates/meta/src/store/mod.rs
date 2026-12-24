@@ -1371,6 +1371,9 @@ const CLOSE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// entries (tombstones included): scanning that many is cheap.
 pub const VACUUM_MIN_ENTRIES: usize = 4096;
 
+/// How long a vacuum waits for a flush. The next one tries again.
+const VACUUM_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// See [`Meta::set_recall_drop_hook`].
 #[cfg(any(test, feature = "test-util"))]
 pub type RecallDropHook = Box<dyn Fn(u64, u64, crate::rid::Rid) + Send + Sync>;
@@ -3414,12 +3417,33 @@ impl Meta {
             }
             ks.rotate_memtable()
                 .map_err(|e| MetaError::Invalid(format!("vacuum {name}: {e}")))?;
+            // A compaction only reads what is flushed. Without this wait the deletes
+            // stayed, and counted as what the vacuum left: each next one came four
+            // times later.
+            if !self.wait_flushed(ks) {
+                break;
+            }
             ks.major_compact()
                 .map_err(|e| MetaError::Invalid(format!("vacuum {name}: {e}")))?;
             baselines.insert(name, ks.approximate_len());
             done.push(name);
         }
         Ok(done)
+    }
+
+    /// Wait until the sealed memtables of `ks` are flushed. `false`: they are not, and the
+    /// store closes, is poisoned, or has had [`VACUUM_FLUSH_WAIT`] for it. (fjall's
+    /// `rotate_memtable_and_wait` never returns once the flush worker is gone.)
+    fn wait_flushed(&self, ks: &fjall::Keyspace) -> bool {
+        let started = std::time::Instant::now();
+        while ks.sealed_memtable_count() > 0 {
+            let late = started.elapsed() > VACUUM_FLUSH_WAIT;
+            if late || self.is_closed() || self.db.inner().is_poisoned() {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        true
     }
 }
 
@@ -4779,6 +4803,64 @@ mod format_tests {
             )),
             "{msg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod vacuum_tests {
+    use super::*;
+    use crate::MetaStore;
+    use constellation_fs_core::types::ROOT_INO;
+    use fjall::AbstractTree;
+    use replicix_chunkfmt::ChunkHash;
+
+    /// Rows that come and go: the vacuum that is due waits for its flush, and only what it
+    /// left then decides when the next one runs. Without a flush it leaves that alone.
+    #[test]
+    fn a_vacuum_compacts_what_it_flushed() {
+        let meta = Meta::open_in_memory().unwrap();
+        let ino = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        let kept = ChunkHash([0xff; 32]);
+        meta.add_pending_upload(&kept, ino).unwrap();
+        let ks = meta.pending_upload.inner();
+        let baseline = || {
+            let baselines = meta.vacuum_baselines.lock().unwrap();
+            baselines.get("pending_upload").copied()
+        };
+        // (`true`: the store is poisoned before the flush.)
+        let vacuum = |poison: bool| {
+            for i in 0..VACUUM_MIN_ENTRIES as u32 {
+                let mut hash = [0; 32];
+                hash[..4].copy_from_slice(&i.to_be_bytes());
+                meta.add_pending_upload(&ChunkHash(hash), ino).unwrap();
+                meta.ack_upload(&ChunkHash(hash), ino).unwrap();
+            }
+            std::thread::scope(|threads| {
+                let flush = ks.tree.get_flush_lock();
+                let vacuum = threads.spawn(|| meta.vacuum_churn().unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let early = vacuum.is_finished();
+                if poison {
+                    meta.db.inner().poison_for_tests();
+                    assert!(!vacuum.join().unwrap().contains(&"pending_upload"));
+                    drop(flush);
+                } else {
+                    drop(flush);
+                    assert!(vacuum.join().unwrap().contains(&"pending_upload"));
+                }
+                assert!(!early, "it did not wait");
+            });
+        };
+        for round in 0..3 {
+            vacuum(false);
+            let left = ks.approximate_len();
+            assert!(left < 100, "round {round}: {left} entries left of one row");
+            assert_eq!(baseline(), Some(left));
+        }
+        assert_eq!(meta.pending_uploads().unwrap(), [(kept, ino)]);
+        let before = baseline();
+        vacuum(true);
+        assert_eq!(baseline(), before);
     }
 }
 
