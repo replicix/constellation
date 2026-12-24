@@ -7892,7 +7892,7 @@ fn regression_a_claim_racing_a_rival_during_its_kept_fetch_finds_no_gap() {
             panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={alias}")
         });
         assert_eq!(
-            r.stats.values().map(|s| s.kept_past_gap).sum::<u64>(),
+            (r.stats.values().map(|s| s.kept_past_gap + s.kept_gap_waits)).sum::<u64>(),
             0,
             "seed {seed}: a kept row lies past a gap"
         );
@@ -7931,7 +7931,7 @@ fn regression_a_seq_between_kept_copies_within_the_carried_union_is_no_gap() {
         let r = run_seed(seed, cfg).unwrap_or_else(|e| {
             panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={alias}")
         });
-        let past: u64 = r.stats.values().map(|s| s.kept_past_gap).sum();
+        let past: u64 = (r.stats.values().map(|s| s.kept_past_gap + s.kept_gap_waits)).sum();
         assert_eq!(past, 0, "seed {seed}: kept copies were counted past a gap");
     }
 }
@@ -11448,6 +11448,10 @@ fn sweep_config() {
                         let fenced = st(|s| s.tail_drop_fenced);
                         let diverged = st(|s| s.kept_diverged);
                         let past_gap = st(|s| s.kept_past_gap);
+                        let gap_waits = st(|s| s.kept_gap_waits);
+                        if gap_waits > 0 {
+                            eprintln!("SWEEP-KEPT-GAP {label} seed {seed}: waits {gap_waits}");
+                        }
                         let tail_done = st(|s| s.tail_done_skipped);
                         if decided > 0
                             || unapplied > 0
@@ -28221,7 +28225,11 @@ fn a_hole_and_a_logged_copy_at_one_seq_only_delay_the_claim() {
             "{label} seed {seed}: the shape is gone"
         );
         assert_eq!(st(|s| s.kept_forced), 0, "{label} seed {seed}");
-        assert_eq!(st(|s| s.kept_past_gap), 0, "{label} seed {seed}");
+        assert_eq!(
+            st(|s| s.kept_past_gap + s.kept_gap_waits),
+            0,
+            "{label} seed {seed}"
+        );
     }
 }
 

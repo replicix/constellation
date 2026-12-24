@@ -1931,6 +1931,12 @@ If `refused_by` names a node, that node refused, now or earlier in the
 wait, and may hold acknowledged rows: keep every node and its data folder, start the nodes that are down,
 and look at `status` on all of them.
 
+If the advice says that nodes have acknowledged changes that follow a missing
+one, some answers came, but not every change below the ones they hold. Start the
+nodes it names, with their data folders: the claim goes on when one of them
+hands the missing change over. An abandon would give up the changes that are
+there as well.
+
 The log line, `status` and a refused `leave` name the nodes that have not
 answered. Start each with its own data folder, delete no data folder, and report
 it before you give anything up. If they never come back, the changes only they

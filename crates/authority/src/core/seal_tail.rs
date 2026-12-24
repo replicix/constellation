@@ -152,6 +152,20 @@ pub(crate) struct GroupWait {
     /// (Only a kept fetch takes a node out again. One that answers a tail
     /// fetch with its tail stays until the wait ends.)
     pub refused_by: Vec<NodeId>,
+    /// Some have changes that follow one nobody has handed over.
+    pub gap: Option<GapWait>,
+}
+
+/// What the answers of a group lack. No abandon is offered then: it would give up
+/// the changes above the gap too.
+#[derive(Debug, Clone)]
+pub(crate) struct GapWait {
+    /// The missing numbers, by epoch.
+    pub lacking: Vec<(Epoch, u64)>,
+    /// The nodes with changes above them.
+    pub keepers: Vec<NodeId>,
+    /// The nodes that have not answered, and so may have them.
+    pub may_have: Vec<NodeId>,
 }
 
 impl GroupWait {
@@ -213,7 +227,7 @@ impl GroupWait {
         shown
     }
 
-    fn without_answered(&self, nodes: &[NodeId]) -> Vec<NodeId> {
+    pub(super) fn without_answered(&self, nodes: &[NodeId]) -> Vec<NodeId> {
         let answered = |n: &NodeId| self.answered.contains(n);
         nodes.iter().copied().filter(|n| !answered(n)).collect()
     }
@@ -238,6 +252,23 @@ impl GroupWait {
                  folder, start the nodes that are down{missing}, and look at `status` on all of \
                  them",
                 list(&self.refused_by)
+            );
+        }
+        if let Some(gap) = &self.gap {
+            let lacking: Vec<String> = gap
+                .lacking
+                .iter()
+                .map(|(epoch, n)| format!("change {n} of epoch {epoch}"))
+                .collect();
+            let who = match gap.may_have.as_slice() {
+                [] => "no node that answered has it".to_string(),
+                nodes => format!("node(s) {} may have it: start them", list(nodes)),
+            };
+            return format!(
+                "node(s) {} have acknowledged changes that follow {}, which is missing: {who}, and \
+                 keep every node and its data folder",
+                list(&gap.keepers),
+                lacking.join(", ")
             );
         }
         if silent.is_empty() {
@@ -1788,6 +1819,7 @@ impl Core {
             answered: Vec::new(),
             silent: Vec::new(),
             refused_by: Vec::new(),
+            gap: None,
         };
         let stale_after = self.group_wait_stale_after();
         let wait = self.bk.group_wait.get_or_insert_with(fresh);

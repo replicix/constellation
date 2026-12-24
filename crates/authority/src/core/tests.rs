@@ -91605,25 +91605,29 @@ mod kept_fetch {
     /// has the rows above a retired one also has the retired one's span (a
     /// journal, a member copy or a backup serves a hole there), so this shape
     /// is not produced; the merge cannot tell the retired span's extent from
-    /// the copies it holds and reads the first row above as past a gap. Pins
-    /// what the tree does with it: the rows are not carried
-    /// (`kept_past_gap`; the debug build's assertion stops there).
+    /// the copies it holds and reads the first row above as past a gap. Such
+    /// rows may have been answered for: the claim waits, and `status` offers no
+    /// abandon, also when node 1 is known to be silent. Before, it was made
+    /// without them (a debug build stopped at an assertion).
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        should_panic(expected = "a kept copy lies past a gap")
-    )]
-    fn a_row_above_a_retired_one_that_no_source_serves_is_past_a_gap() {
+    fn a_claim_does_not_go_on_without_rows_past_a_gap() {
         let (mut h, out, txs) = claimant_with_a_retired_first_row();
         let a = asks(&out);
         let _ = win(&mut h, out, &fenced());
         let out = answer_all(&mut h, &a, 2, 1, txs[1..].to_vec(), vec![vec![1, 2]]);
         let written = finish(&mut h, out, &fenced());
-        // (A debug build stops at the assertion above this line: a kept copy
-        // past a gap is a bug there. A release build counts it.)
-        assert!(written.is_some(), "the claim is made without the rows");
-        assert!(h.core.stats.kept_past_gap > 0);
-        assert!(reshipped(&h).is_empty(), "nothing is carried past the gap");
+        assert!(written.is_none() && h.core.lease.held.is_none());
+        assert_eq!(h.core.stats.kept_gap_waits, 1);
+        assert!(reshipped(&h).is_empty() && h.meta.backup_tail(1).unwrap().is_empty());
+        let wait = h.core.bk.group_wait.as_mut().expect("waits");
+        wait.silent = vec![1];
+        let advice = wait.advice();
+        let missing = format!("follow change {} of epoch 1", txs[1].first - 1);
+        assert!(advice.contains(&missing), "{advice}");
+        for part in ["node(s) 2 have acknowledged", "node(s) 1 may have it"] {
+            assert!(advice.contains(part), "{advice}");
+        }
+        assert!(!advice.contains("abandon"), "{advice}");
     }
 
     /// ADR-59 part B (D2), review F1: two sources serve the same retired
@@ -93453,8 +93457,8 @@ mod kept_fetch {
     /// debug build panicked in `kept_install`: `drop-held-chain-backed` seeds
     /// 9, 22, 89 and 175, `metered-shared+links` 44 and 101). With
     /// `through_txs` below the hole the seq is not covered. Returns the rows
-    /// carried and the rows counted past a gap.
-    fn hole_in_union(through_txs: usize) -> (u64, u64) {
+    /// carried, the rows counted past a gap and the attempts that wait at one.
+    fn hole_in_union(through_txs: usize) -> (u64, u64, u64) {
         let txs = named_rows("u", 4);
         let mut lease = lease_of(6, 3, 0);
         lease.inherited_tail = Some(Box::new(InheritedTail {
@@ -93476,25 +93480,20 @@ mod kept_fetch {
             .chain(out)
             .collect::<Vec<_>>();
         let _ = win(&mut h, out, &lease);
-        (h.core.stats.kept_rows_carried, h.core.stats.kept_past_gap)
+        let s = &h.core.stats;
+        (s.kept_rows_carried, s.kept_past_gap, s.kept_gap_waits)
     }
 
     #[test]
     fn a_seq_between_two_copies_within_the_carried_union_is_not_a_gap() {
-        assert_eq!(hole_in_union(4), (3, 0));
+        assert_eq!(hole_in_union(4), (3, 0, 0));
     }
 
     /// A seq the union does not reach and no copy covers is a gap still: the
-    /// assertion stands in a debug build; a release build carries the copies
-    /// before it and counts the others past it.
+    /// claim waits, and carries nothing.
     #[test]
     fn a_seq_between_two_copies_past_the_carried_union_is_still_a_gap() {
-        let r = std::panic::catch_unwind(|| hole_in_union(1));
-        if cfg!(debug_assertions) {
-            assert!(r.is_err(), "the assertion fires: {r:?}");
-        } else {
-            assert_eq!(r.unwrap(), (1, 2));
-        }
+        assert_eq!(hole_in_union(1), (0, 0, 1));
     }
 
     /// Another claimant won the lease while this one collected the kept

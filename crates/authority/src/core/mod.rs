@@ -3080,6 +3080,9 @@ pub struct Stats {
     /// but after an abandon).
     pub kept_rows_carried: u64,
     pub kept_past_gap: u64,
+    /// Claims that ended at such a gap: tried again, until a node hands the
+    /// missing transaction over.
+    pub kept_gap_waits: u64,
     /// Kept-row installs that ended because the log had reached the epoch the
     /// claim would write (another claimant won the lease meanwhile).
     pub kept_overtaken: u64,

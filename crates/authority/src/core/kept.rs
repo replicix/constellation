@@ -33,7 +33,7 @@
 //! from every member it names.
 
 use super::lease::Plan;
-use super::seal_tail::{FetchedTail, KeptFields, KeptSeal};
+use super::seal_tail::{FetchedTail, GapWait, KeptFields, KeptSeal};
 use super::Core;
 use crate::action::{Action, S3Op};
 use crate::event::{PeerMsg, SealRefusal};
@@ -953,6 +953,8 @@ impl Core {
         let mut owner_of: BTreeMap<Epoch, NodeId> = BTreeMap::new();
         let mut keepers: BTreeMap<Epoch, BTreeSet<NodeId>> = BTreeMap::new();
         let mut past_gap = 0usize;
+        // The first number of each epoch that no answer covers and the log lacks.
+        let mut lacking: Vec<(Epoch, u64)> = Vec::new();
         let mut forced = false;
         for e in &epochs {
             let mut all: BTreeMap<u64, std::borrow::Cow<'_, BackupTx>> = BTreeMap::new();
@@ -1099,13 +1101,15 @@ impl Core {
             let mut merged: Vec<BackupTx> = Vec::new();
             let mut next: Option<u64> = None;
             let mut gap = false;
+            // The copies above the first seq that no answer covers.
+            let mut above: Vec<(u64, u64)> = Vec::new();
             // Seq `s` is present for the gap rule when the log carries it (a
             // retired copy is a record-less span among the copies: it covers
             // its seqs there).
             let present = |s: u64| -> bool { replica.row_in_log(*e, s) };
             for (first, tx) in all {
                 if gap {
-                    past_gap += 1;
+                    above.push((first, tx.last));
                     continue;
                 }
                 if replica.row_in_log(*e, tx.last) {
@@ -1122,7 +1126,9 @@ impl Core {
                         || first - 1 <= carried_through(*e) => {}
                     None => {
                         gap = true;
-                        past_gap += 1;
+                        // (Below the first copy: the lowest is not known.)
+                        lacking.push((*e, first - 1));
+                        above.push((first, tx.last));
                         continue;
                     }
                     Some(n) if first <= n => {
@@ -1138,14 +1144,31 @@ impl Core {
                     Some(_)
                         if first > 0
                             && (present(first - 1) || first - 1 <= carried_through(*e)) => {}
-                    Some(_) => {
+                    Some(n) => {
                         gap = true;
-                        past_gap += 1;
+                        lacking.push((*e, n));
+                        above.push((first, tx.last));
                         continue;
                     }
                 }
                 next = Some(tx.last + 1);
                 merged.push(tx.into_owned());
+            }
+            // The group's tail, fetched before, may have stored them here: the claim
+            // carries it, as nothing of this union takes its place.
+            let carried = merged.is_empty()
+                && above.last().is_some_and(|(_, last)| {
+                    (self.bk.fetched.iter()).any(|f| f.epoch == *e && f.through >= *last)
+                })
+                && replica.backup_tail(*e).is_some_and(|stored| {
+                    above
+                        .iter()
+                        .all(|(a, b)| stored.iter().any(|t| t.first <= *a && *b <= t.last))
+                });
+            if carried {
+                lacking.retain(|(epoch, _)| epoch != e);
+            } else {
+                past_gap += above.len();
             }
             merged_by_epoch.insert(*e, merged);
         }
@@ -1189,6 +1212,45 @@ impl Core {
                 "the log is at the epoch this claim would write: another claimant won the lease \
                  while the kept rows were collected, the attempt ends"
             );
+            self.end_tail_fetch_attempt(now, replica, out);
+            return false;
+        }
+        // Rows past a seq that no answer covers were kept by a group that had
+        // acknowledged all below them: somebody may have been answered for them.
+        // The claim does not go on without them, unless the operator gave rows
+        // up. Nothing is written; the next attempt asks again.
+        if past_gap > 0 && !u.partial && !u.force {
+            self.stats.kept_gap_waits += 1;
+            let keepers: BTreeSet<NodeId> = (u.answers.iter())
+                .filter(|(_, a)| !a.txs.is_empty())
+                .map(|((_, n, _), _)| *n)
+                .collect();
+            let holder = u.prev.holder;
+            let mut told = false;
+            if let Some(w) = self.bk.group_wait.as_mut() {
+                let mut may_have = w.without_answered(&w.sources);
+                if holder != me && !may_have.contains(&holder) && !w.answered.contains(&holder) {
+                    may_have.push(holder);
+                }
+                told = w.gap.as_ref().is_some_and(|g| g.lacking == lacking);
+                w.gap = Some(GapWait {
+                    lacking: lacking.clone(),
+                    keepers: keepers.iter().copied().collect(),
+                    may_have,
+                });
+            }
+            // (Once for each gap; the wait itself is logged as every other one.)
+            if !told {
+                tracing::error!(
+                    node = me,
+                    prev_epoch = u.prev.epoch,
+                    missing = ?lacking,
+                    rows = past_gap,
+                    ?keepers,
+                    "changes follow one (epoch, number) that no answer has and the log lacks: the \
+                     claim waits for a node that has it"
+                );
+            }
             self.end_tail_fetch_attempt(now, replica, out);
             return false;
         }
@@ -1262,10 +1324,6 @@ impl Core {
         }
         self.bk.kept_floor = floor;
         self.bk.gate_tails_from = u.targets.iter().map(|t| t.tenure.1).min().unwrap_or(0);
-        debug_assert!(
-            past_gap == 0 || u.partial || u.force,
-            "a kept copy lies past a gap"
-        );
         if past_gap > 0 {
             self.stats.kept_past_gap += past_gap as u64;
             tracing::warn!(

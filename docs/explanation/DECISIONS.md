@@ -4901,6 +4901,16 @@ the lower epoch is not answered to a later claimant of a union (member copies an
 single-epoch union are no longer cut once it is stored contiguous. Under an operator abandon of the other keepers this copy is the
 last one: follow-up, per-epoch roles or answering from the lease's named union.
 
+**Amendment (2026-12-24)**: a plain claim does not go on past a number that no
+answer covers and the log lacks, when a copy has rows above it. A copy is
+contiguous when it is kept, so such rows were committed over the missing one.
+Before, a debug build stopped at an assertion, and a release build made the
+claim without the rows above: a second backup that nobody had restarted, with a
+copy trimmed too far, was enough. The attempt now ends before anything is
+written, and the next one asks again (`kept_gap_waits`). `status` names the
+number, the nodes with rows above it and those that have not answered. It
+offers no `repair abandon`: that gives up the rows above the gap as well.
+
 ## ADR-52: A singleton answer leaves only on a fresh reading of a usable lease
 
 **Status**: landed 2026-11-11, plan 46 M1.3 (the stale-clock re-check, lease6 triage F1).
