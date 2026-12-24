@@ -26937,7 +26937,12 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     // seeds), 21 seeds above and 20 below, late landings equal on both and
     // every integrity oracle (I1, I2, I2c, I4, I5, mismatched) 0 in all 800
     // runs; the fix measures 61 over seeds 0..99.)
-    let held_lost_chunk_ceilings: [(&str, usize); 1] = [("flex-crash", 56)];
+    // (A lease write that got a conflict stays in doubt until the lease has another
+    // write, raised with the user's OK of 2026-12-23: 56 to 57, which with its margin
+    // is 62. The write that ends the doubt shifts the schedule by 5 to 39 ms: seeds
+    // 0..99 measure 62, 61 before, the one more in seed 33. Seeds 0..9,999 measure
+    // 5,495, 5,504 before.)
+    let held_lost_chunk_ceilings: [(&str, usize); 1] = [("flex-crash", 57)];
     // ADR-58's classifier floor of 2026-11-13 has a column of its own: the
     // `no_sequencer_in_time` verdicts of a run under one ask cycle, which
     // were violations before and must not swell the old allowed classes'
@@ -26952,7 +26957,12 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     // (TFIX O1: a run held back by slow replies past its floor is classed
     // `no sequencer in time` under the ask-cycle cause, where it ended
     // `isolated` before; the column measures 0 in seeds 0..99 all the same.)
-    let floor_ceilings: [(&str, usize); 0] = [];
+    // (A lease write that got a conflict stays in doubt until the lease has another
+    // write, raised with the user's OK of 2026-12-23: flex-tight 0 to 1, in seed 9.
+    // The same node gets one `EIO` as before, under another cause: the takeover it
+    // waits for used to come far too late for the next outage, now less than 0.13 s
+    // too late. Seeds 0..9,999 measure 32, 27 before.)
+    let floor_ceilings: [(&str, usize); 1] = [("flex-tight", 1)];
     // ADR-58's lapsed-holder amendment (decided by the maintainer
     // 2026-11-14, "accept, counted") has a column of its own too: the
     // `no_sequencer_in_time` verdicts of a holder whose lease is not usable
