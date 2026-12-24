@@ -95,10 +95,16 @@ pub async fn open_backend_described_with(
         if bucket.is_empty() {
             bail!("missing bucket in {url:?}");
         }
-        let (builder, resolution) =
+        refuse_credentials(url)?;
+        let (mut builder, mut resolution) =
             replicix_objcas::amazon_s3_builder_resolved_with(bucket, supplied)
                 .await
                 .with_context(|| format!("resolving AWS credentials for {url:?}"))?;
+        if let Some(endpoint) = usable_endpoint(&resolution.endpoint)? {
+            tracing::warn!("the S3 endpoint URL has credentials in it: they are not used");
+            builder = builder.with_endpoint(&endpoint);
+            resolution.endpoint = endpoint;
+        }
         tracing::debug!(url, %resolution, "S3 backend resolved");
         let s3 = replicix_objcas::configure_s3_client(builder)
             .build()
@@ -131,6 +137,48 @@ pub async fn open_backend_described_with(
         };
         Ok((crate::guard::guarded(Arc::new(local)), info))
     }
+}
+
+/// Refuses an `s3://` URL with a user name or password in the bucket's place.
+///
+/// # Errors
+/// Without quoting the URL: what is before the `@` may be a secret.
+pub(crate) fn refuse_credentials(url: &str) -> Result<()> {
+    let rest = url.strip_prefix("s3://").unwrap_or_default();
+    let bucket = rest.split('/').next().unwrap_or_default();
+    // (A password may have a `/`.)
+    if bucket.contains('@') || (bucket.contains(':') && rest.contains('@')) {
+        bail!("no bucket name has an '@': credentials do not belong in the s3:// URL");
+    }
+    Ok(())
+}
+
+/// [`without_credentials`] for the endpoint that requests go to: one with an `@` after
+/// the host's place is refused, since it can't be told which part is the host.
+fn usable_endpoint(endpoint: &str) -> Result<Option<String>> {
+    let rest = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    if rest
+        .split_once('/')
+        .is_some_and(|(_, path)| path.contains('@'))
+    {
+        bail!(
+            "the S3 endpoint URL has an '@' after its first '/', so it can't be told which part \
+             is the host. Credentials do not belong in it; write an '@' in its path as %40"
+        );
+    }
+    Ok(without_credentials(endpoint))
+}
+
+/// `endpoint` without the user name and password in it, if it has them. They have no
+/// use there, as every request is signed, and the endpoint is quoted in errors and
+/// kept in the registry. (Up to the last `@`: a password may have a `/` or an `@`.)
+pub(crate) fn without_credentials(endpoint: &str) -> Option<String> {
+    let start = endpoint.find("://").map_or(0, |at| at + 3);
+    let (scheme, rest) = endpoint.split_at(start);
+    let (_, host) = rest.rsplit_once('@')?;
+    Some(format!("{scheme}{host}"))
 }
 
 /// An engine's `CredentialSource` as object_store's credential provider:
@@ -925,6 +973,67 @@ mod tests {
         );
         assert!(msg.contains("fs create"), "{msg}");
         assert!(!msg.contains("AWS_PROFILE /"), "{msg}");
+    }
+
+    /// Neither a request's error nor a message about the store quotes credentials
+    /// that somebody put into the endpoint's URL. (In a process of its own: the
+    /// endpoint comes from the environment.)
+    #[test]
+    fn credentials_in_an_endpoint_are_never_quoted() {
+        const CHILD: &str = "CONSTELLATION_TEST_ENDPOINT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("backend::tests::credentials_in_an_endpoint_are_never_quoted")
+                .env(CHILD, "1")
+                .env(
+                    "AWS_ENDPOINT_URL",
+                    "http://made-up-user:made@pw@127.0.0.1:1",
+                )
+                .env("AWS_ACCESS_KEY_ID", "made-up-id")
+                .env("AWS_SECRET_ACCESS_KEY", "made-up-key")
+                .env("AWS_REGION", "us-east-1")
+                .env("AWS_CONFIG_FILE", "/nonexistent")
+                .env("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
+                .output()
+                .unwrap();
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains("asked 127.0.0.1"), "{said}");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (store, info) = open_backend_described("s3://bucket/p").await.unwrap();
+            assert_eq!(info.endpoint(), Some("http://127.0.0.1:1"));
+            let path = object_store::path::Path::from("meta.json");
+            let get = object_store::ObjectStoreExt::get(&store, &path);
+            let error = match tokio::time::timeout(std::time::Duration::from_secs(60), get).await {
+                Ok(got) => format!("{:#}", anyhow::Error::from(got.unwrap_err())),
+                Err(_) => panic!("no answer from a closed port in 60 s"),
+            };
+            assert!(error.contains("127.0.0.1"), "{error}");
+            let missing = missing_fs_message(&info, &MissingFs::EmptyPrefix, None);
+            for said in [&error, &missing] {
+                assert!(!said.contains("made") && !said.contains("pw"), "{said}");
+            }
+            for url in ["s3://made-up-user:pw@bucket/p", "s3://made-up:p/w@bucket"] {
+                let refused = format!("{:#}", open_backend(url).await.err().unwrap());
+                assert!(refused.contains("no bucket name has an '@'"), "{refused}");
+                assert!(!refused.contains("made"), "{refused}");
+            }
+            for url in ["s3://bucket/a@b", "s3://bucket", "file:///a:b@c"] {
+                refuse_credentials(url).unwrap();
+            }
+            for url in ["https://made:up/pw@host", "https://made:pw@host/a@b"] {
+                let refused = usable_endpoint(url).unwrap_err().to_string();
+                assert!(refused.contains("can't be told"), "{refused}");
+                assert!(!refused.contains("made"), "{refused}");
+            }
+            println!("asked 127.0.0.1");
+        });
+        assert_eq!(without_credentials("https://s3.example.com/a"), None);
     }
 
     #[tokio::test]

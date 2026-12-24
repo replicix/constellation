@@ -48,6 +48,7 @@ pub struct MountEntry {
 /// One registered filesystem's node-level configuration plus its views.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FsEntry {
+    #[serde(deserialize_with = "url_without_credentials")]
     pub s3: String,
     pub state_dir: PathBuf,
     /// `"10G"`, `"512MiB"`, ... — kept as the operator's own spelling
@@ -69,7 +70,11 @@ pub struct FsEntry {
     /// different endpoint and finds no filesystem says so, because that
     /// is a command run without the filesystem's `AWS_PROFILE` /
     /// `AWS_CONFIG_FILE` / `AWS_ENDPOINT_URL` environment.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "endpoint_without_credentials"
+    )]
     pub endpoint: String,
     #[serde(rename = "mounts")]
     pub mounts: Vec<MountEntry>,
@@ -221,6 +226,7 @@ impl Registry {
     /// [`Manager`](crate::manager::Manager) does).
     pub fn merge_and_save(&mut self, name: &str, overrides: FsOverrides) -> Result<FsEntry> {
         validate_name(name)?;
+        crate::backend::refuse_credentials(overrides.s3.as_deref().unwrap_or_default())?;
         let mut entry = self.entries.remove(name).unwrap_or_default();
         if let Some(s3) = overrides.s3 {
             entry.s3 = s3;
@@ -253,7 +259,7 @@ impl Registry {
             entry.web_ui = v;
         }
         if let Some(v) = overrides.endpoint {
-            entry.endpoint = v;
+            entry.endpoint = crate::backend::without_credentials(&v).unwrap_or(v);
         }
         if let Some(view) = overrides.mount {
             match entry.mounts.iter_mut().find(|m| m.subtree == view.subtree) {
@@ -525,9 +531,68 @@ pub fn default_named_state_dir(name: &str) -> Result<PathBuf> {
         .context("locating the data dir")
 }
 
+/// The same for an `s3://` URL that was stored before it was refused.
+fn url_without_credentials<'de, D: serde::Deserializer<'de>>(
+    stored: D,
+) -> std::result::Result<String, D::Error> {
+    let stored = String::deserialize(stored)?;
+    if crate::backend::refuse_credentials(&stored).is_ok() {
+        return Ok(stored);
+    }
+    let bucket_ends = stored[5..].find('/').map_or(stored.len(), |at| at + 5);
+    let at = stored[..bucket_ends].rfind('@').or(stored.rfind('@'));
+    Ok(at.map_or_else(String::new, |at| format!("s3://{}", &stored[at + 1..])))
+}
+
+/// A registry written before credentials were taken out of endpoints may have some:
+/// they end here, and in the file with its next write.
+fn endpoint_without_credentials<'de, D: serde::Deserializer<'de>>(
+    stored: D,
+) -> std::result::Result<String, D::Error> {
+    let stored = String::deserialize(stored)?;
+    Ok(crate::backend::without_credentials(&stored).unwrap_or(stored))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_in_a_stored_endpoint_go_when_it_is_read_or_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = registry_path(dir.path());
+        let with = |endpoint: &str| FsOverrides {
+            s3: Some("s3://bucket/prefix".into()),
+            endpoint: Some(endpoint.into()),
+            ..Default::default()
+        };
+        let mut reg = Registry::load_locked_at(path.clone()).unwrap();
+        reg.merge_and_save("old", with("http://old:1")).unwrap();
+        drop(reg);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stored = text
+            .replace("http://old:1", "http://made-up:pw@old:1")
+            .replace("s3://bucket/prefix", "s3://made-up:pw@bucket/a@b");
+        assert_ne!(stored, text);
+        std::fs::write(&path, stored).unwrap();
+        let mut reg = Registry::load_locked_at(path.clone()).unwrap();
+        assert_eq!(reg.entry("old").unwrap().endpoint, "http://old:1");
+        assert_eq!(reg.entry("old").unwrap().s3, "s3://bucket/a@b");
+        // An s3:// URL with a password is not written at all.
+        let url = FsOverrides {
+            s3: Some("s3://made-up:pw@bucket".into()),
+            ..Default::default()
+        };
+        let refused = reg.merge_and_save("old", url).unwrap_err().to_string();
+        assert!(!refused.contains("made-up"), "{refused}");
+        assert!(reg.entry("old").is_some());
+        // The write of another name.
+        reg.merge_and_save("new", with("http://made-up:pw@new:1"))
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("http://old:1") && text.contains("http://new:1"));
+        assert!(!text.contains("made-up") && !text.contains("pw@"), "{text}");
+    }
 
     fn registry_path(dir: &Path) -> PathBuf {
         dir.join("registry.toml")

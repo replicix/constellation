@@ -326,6 +326,12 @@ fn a_name_is_repointed_only_while_its_state_dir_is_not_in_use() {
         .unwrap_err();
     assert!(e.message.contains("is in use"), "{}", e.message);
     drop(held);
+    let secret = Some("s3://made-up:pw@bucket");
+    let e = f
+        .manager
+        .save_mount(&mut reg, "fs", secret, None, FsOverrides::default())
+        .unwrap_err();
+    assert!(e.message.contains("no bucket name"), "{}", e.message);
     let entry = f
         .manager
         .save_mount(&mut reg, "fs", Some(&c), None, FsOverrides::default())

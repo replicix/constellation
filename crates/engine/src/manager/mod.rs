@@ -256,6 +256,8 @@ impl Manager {
         registry::validate_name(name).map_err(|e| ControlError::invalid(format!("{e:#}")))?;
         let current = reg.entry(name).cloned().unwrap_or_default();
         if let Some(s3) = s3 {
+            // (Before a message quotes it.)
+            crate::backend::refuse_credentials(s3).map_err(failed)?;
             reg.check_repoint(name, s3).map_err(repoint_err)?;
             if s3 != current.s3 {
                 overrides.endpoint = Some(String::new());
