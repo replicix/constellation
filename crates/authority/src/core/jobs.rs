@@ -1215,7 +1215,7 @@ impl Core {
             };
             self.stats.own_recovered += 1;
             // Plan 30 §M9: durable in the log, whichever way we learned it.
-            self.note_shipped(&seqs, seg.through);
+            self.note_shipped_in(seg.epoch, &seqs, seg.through);
             // M12 round 2 (long-sessions seed 10146): the segment is in
             // the window a forward reply's `base` is computed from, like
             // one whose PUT answered — or a reply names a base below a
@@ -1687,7 +1687,7 @@ impl Core {
         self.note_shipped_touches(seq, &payload);
         // Plan 30 §M9: these rows are durable in the log (`ack=s3`'s
         // acknowledgements, and a backup's, wait for exactly this).
-        self.note_shipped(seqs, through);
+        self.note_shipped_in(epoch, seqs, through);
         if !seqs.is_empty() {
             self.answer_shipped_barriers(replica, out);
             // Plan 46 M0.3 (S5, ADR-42): `answer_awaiting_log` leaves an op

@@ -16,11 +16,12 @@ fn backup_traffic(out: &[Action]) -> Vec<(NodeId, PeerMsg)> {
         .collect()
 }
 
-/// A holder (node 1) and its listed backup (node 2), exchanging real
-/// messages.
+/// A holder (node 1) and its listed backup (node 2), and maybe a second one
+/// (node 4), exchanging real messages.
 struct Pair {
     h: Harness,
     b: Harness,
+    second: Option<Harness>,
     /// The rids the holder answered to its clients as accepted.
     answered: Vec<Rid>,
     /// The holder's first row: `(last journal seq, records)`, in the log.
@@ -36,6 +37,7 @@ impl Pair {
         let mut p = Pair {
             h: holder(1),
             b,
+            second: None,
             answered: Vec::new(),
             logged: (0, Vec::new()),
         };
@@ -94,19 +96,27 @@ impl Pair {
     /// Delivers everything the two say to each other from `out` (the
     /// holder's) on, until they are quiet.
     fn exchange(&mut self, out: Vec<Action>) {
-        let mut queue: std::collections::VecDeque<_> = backup_traffic(&out).into();
+        let traffic = |from, out: &[Action]| {
+            let sent = backup_traffic(out).into_iter();
+            sent.map(move |(to, msg)| (from, to, msg))
+                .collect::<Vec<_>>()
+        };
+        let mut queue: std::collections::VecDeque<_> = traffic(1, &out).into();
         for _ in 0..50 {
-            let Some((to, msg)) = queue.pop_front() else {
+            let Some((from, to, msg)) = queue.pop_front() else {
                 return;
             };
-            let out = if to == 2 {
-                self.b.step(Event::Peer { from: 1, msg })
-            } else {
-                let out = self.h.step(Event::Peer { from: 2, msg });
-                self.note(&out);
-                out
+            let ev = Event::Peer { from, msg };
+            let out = match (to, self.second.as_mut()) {
+                (4, Some(second)) => second.step(ev),
+                (2, _) => self.b.step(ev),
+                _ => {
+                    let out = self.h.step(ev);
+                    self.note(&out);
+                    out
+                }
             };
-            queue.extend(backup_traffic(&out));
+            queue.extend(traffic(to, &out));
         }
         panic!("the holder and its backup do not settle");
     }
@@ -773,4 +783,296 @@ fn a_member_without_a_cursor_does_not_acknowledge_over_a_deferred_row() {
     assert_eq!(deliver(vec![d.clone()]), [] as [u64; 0]);
     // Sent again from what the member acknowledged: all of it is held.
     assert_eq!(deliver(txs.clone()), [d.last]);
+}
+
+/// How the store takes a segment's PUT.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Put {
+    Stored,
+    /// The PUT fails, and the store has the object some time later.
+    FailedThenStored,
+    /// No answer yet.
+    Pending,
+}
+
+/// The lease object and the log, as the nodes of a test see them.
+struct Bucket {
+    lease: Lease,
+    log: Vec<(u64, Vec<u8>)>,
+    late: Vec<(u64, Vec<u8>)>,
+}
+
+impl Bucket {
+    /// Answers all that `n` asks of the store, from `out` on, until it is quiet; `put` says
+    /// what becomes of a segment. What else it sent is returned.
+    fn serve(
+        &mut self,
+        n: &mut Harness,
+        mut out: Vec<Action>,
+        put: impl Fn(&crate::segment::Segment) -> Put,
+    ) -> Vec<Action> {
+        let mut rest = Vec::new();
+        for _ in 0..200 {
+            n.settle(&mut out);
+            if out.is_empty() {
+                return rest;
+            }
+            let mut next = Vec::new();
+            for a in &out {
+                match a {
+                    Action::UploadDirtyChunks { op, .. } => {
+                        next.extend(n.step(Event::UploadsDone {
+                            op: *op,
+                            result: UploadResult::Done { held: 0 },
+                        }))
+                    }
+                    Action::Publish { op, .. } => {
+                        // A file is read meanwhile.
+                        let at = constellation_fs_core::types::now_ns();
+                        MetaStore::queue_atime(&n.meta, &[(ROOT_INO, at, at)]).unwrap();
+                        next.extend(n.step(Event::PublishDone { op: *op, ok: true }));
+                    }
+                    Action::RefreshRoster => {
+                        n.advance(1);
+                        let issued = n.clk().wait;
+                        next.extend(n.step(roster_ev(vec![1, 2, 3, 4], issued)));
+                    }
+                    _ => {}
+                }
+            }
+            for (op, req) in s3_ops(&out) {
+                let result = match req {
+                    S3Op::LeaseCreate { lease } | S3Op::LeaseSwap { lease, .. } => {
+                        self.lease = lease.clone();
+                        S3Result::LeasePut(Ok(tag()))
+                    }
+                    S3Op::SegmentRun { from, .. } => {
+                        let run = (*from..).map_while(|s| {
+                            let found = self.log.iter().find(|(have, _)| *have == s);
+                            found.cloned()
+                        });
+                        S3Result::SegmentRun(Ok(run.collect()))
+                    }
+                    S3Op::SegmentPut { seq, payload } => {
+                        let object = (*seq, payload.to_vec());
+                        if self.log.iter().any(|(have, _)| have == seq) {
+                            S3Result::SegmentPut(Err(CasFailure::Conflict))
+                        } else {
+                            let how = put(&crate::segment::decode(payload).unwrap());
+                            match how {
+                                Put::Stored => self.log.push(object),
+                                Put::FailedThenStored => self.late.push(object),
+                                Put::Pending => continue,
+                            }
+                            S3Result::SegmentPut(match how {
+                                Put::Stored => Ok(()),
+                                _ => Err(CasFailure::Failed("timed out".into())),
+                            })
+                        }
+                    }
+                    _ => answer_from_bucket(req, &self.lease, &mut None),
+                };
+                next.extend(n.step(Event::S3 { op, result }));
+            }
+            rest.append(&mut out);
+            out = next;
+        }
+        panic!("node {} does not settle", n.core.node_id());
+    }
+}
+
+/// Node 1 releases its lease; the PUT of the last segment, with access times only, fails, and
+/// the store has it later all the same. Node 1 takes the lease again, and meets the segment
+/// when it ships: it says how far the tenure before had shipped, and the log has nothing of
+/// the new one. Node 2, its backup, starts again. Node 1 dies before its next segment lands.
+/// Node 2 has all that was answered: its claim takes it over, whether node 1 is gone or back
+/// with a new disk, and it hands it to node 3, if that claims; also after it has read the log to its head. A second backup (node 4) that did
+/// not start again changes nothing.
+#[test]
+fn a_late_segment_of_the_tenure_before_does_not_trim_the_new_tenures_stream() {
+    let mut wrong = Vec::new();
+    for (claimant, new_disk, second, restarts, reads) in [
+        (3, false, false, true, false),
+        (2, false, false, true, false),
+        (2, true, false, true, false),
+        (2, false, true, true, false),
+        (3, false, true, true, false),
+        (3, false, false, false, false),
+        (3, false, false, true, true),
+        (2, false, false, true, true),
+        (2, true, false, true, true),
+        (2, false, true, true, true),
+        (3, false, true, true, true),
+    ] {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let mut s3 = Bucket {
+            lease: h.core.lease.held.as_ref().unwrap().0.clone(),
+            log: Vec::new(),
+            late: Vec::new(),
+        };
+        for i in 101..=103 {
+            let create = h.create(&format!("f{i}"));
+            constellation_meta::execute_mutate(&h.meta, &create, Some(h.rid(i))).unwrap();
+        }
+        let tip = h.meta.journal_tip().unwrap();
+        let control = |op, req| Event::Control { op: OpId(op), req };
+        let out = h.step(control(700, Control::Flush));
+        s3.serve(&mut h, out, |s| {
+            let atime = |r: &LogRecord| matches!(r, LogRecord::Atime { .. });
+            if s.records.iter().all(atime) {
+                Put::FailedThenStored
+            } else {
+                Put::Stored
+            }
+        });
+        assert!(s3.lease.released && h.core.lease.held.is_none());
+        assert_eq!((s3.log.len(), s3.late.len()), (1, 1));
+
+        // Taken again, past the pause after a release. Then the late segment is there.
+        h.advance(10_000);
+        let out = h.step(control(701, Control::Acquire));
+        s3.serve(&mut h, out, |_| Put::Stored);
+        assert_eq!(h.core.lease.held.as_ref().expect("holds").0.epoch, 2);
+        assert_eq!(
+            s3.log.len(),
+            1,
+            "a claim of a released lease ships no marker"
+        );
+        s3.log.append(&mut s3.late);
+
+        // Node 2 is listed.
+        h.core.lease.held.as_mut().unwrap().0.singleton = false;
+        h.core.ack.candidate = Some(2);
+        h.core.ack.peers = std::mem::take(&mut holder(1).core.ack.peers);
+        let wait = h.clk().wait;
+        let peer = h.core.ack.peers.get_mut(&2).unwrap();
+        (peer.alive_at, peer.short_since, peer.last_progress) = (wait, wait, wait);
+        let peer = peer.clone();
+        let backups = if second { vec![2, 4] } else { vec![2] };
+        for n in &backups {
+            h.core.ack.peers.insert(*n, peer.clone());
+        }
+        let mut b = Harness::new(2);
+        b.core.cfg.takeover_promise_check = false;
+        // (As a mount runs: a claim collects the kept rows first.)
+        b.core.cfg.kept_fetch_skipped = false;
+        let second = second.then(|| {
+            let mut n = Harness::new(4);
+            n.core.cfg.takeover_promise_check = false;
+            n.core.cfg.kept_fetch_skipped = false;
+            n
+        });
+        let mut p = Pair {
+            h,
+            b,
+            second,
+            answered: Vec::new(),
+            logged: (tip, Vec::new()),
+        };
+        let out = reconfigure(&mut p.h, backups, Ok(()));
+        p.exchange(out);
+        s3.lease = p.h.core.lease.held.as_ref().unwrap().0.clone();
+        let out = p.submit(1);
+        p.exchange(out);
+        // It ships: the first PUT meets the late segment, the next one gets no answer.
+        let out = p.h.step(control(702, Control::PublishNow));
+        let mut rest = s3.serve(&mut p.h, out, |_| Put::Pending);
+        for id in timers(&rest, TimerKind::Poll) {
+            let out = p.h.step(Event::Timer { id });
+            rest.extend(s3.serve(&mut p.h, out, |_| Put::Pending));
+        }
+        p.note(&rest);
+        p.exchange(rest);
+        let out = p.submit(2);
+        p.exchange(out);
+        for i in [1, 2] {
+            assert!(p.answered.contains(&p.h.rid(i)), "f{i} is answered");
+        }
+        assert_eq!(
+            p.h.core.ack.shipped_through, tip,
+            "the late segment was read"
+        );
+        assert_eq!(s3.log.len(), 2, "nothing of the new tenure is in the log");
+
+        let watch = restarts.then(|| p.restart_backup());
+        if reads {
+            // It reads the log to its head before node 1 is missed.
+            let out = p.b.step(control(704, Control::TailToHead));
+            let rest = s3.serve(&mut p.b, out, |_| Put::Stored);
+            for id in timers(&rest, TimerKind::Poll) {
+                let out = p.b.step(Event::Timer { id });
+                s3.serve(&mut p.b, out, |_| Put::Stored);
+            }
+        }
+        let hold = p.b.core.bk.hold;
+        let mut c = Harness::new(3);
+        c.core.cfg = Config {
+            node_id: 3,
+            ..p.b.core.cfg.clone()
+        };
+        c.now = p.b.now;
+        c.watch(&s3.lease);
+        c.advance(20_000);
+        p.b.advance(20_000);
+        if let Some(n) = p.second.as_mut() {
+            n.now = p.b.now;
+        }
+        s3.lease.expires_unix_ms = p.b.now.0 - 1;
+        let mut one = Harness::new(1);
+        let (c, mut out, mut others) = if claimant == 2 {
+            let out = p.b.step(Event::Timer {
+                id: watch.expect("it started again"),
+            });
+            (&mut p.b, out, vec![&mut one, &mut c])
+        } else {
+            let out = c.step(control(703, Control::Acquire));
+            (&mut c, out, vec![&mut one, &mut p.b])
+        };
+        others.extend(p.second.as_mut());
+        for _ in 0..60 {
+            let rest = s3.serve(c, out, |_| Put::Stored);
+            let lease = &c.core.lease;
+            if lease.held.is_some() && lease.gate.is_none() {
+                break;
+            }
+            c.advance(500);
+            out = c.step(control(703, Control::Acquire));
+            for (to, msg) in sends(&rest) {
+                let PeerMsg::SealTail { req, .. } = msg else {
+                    continue;
+                };
+                if to == 1 && !new_disk {
+                    let (req, outage) = (*req, true);
+                    out.extend(c.step(Event::PeerFailed { req, to, outage }));
+                    continue;
+                }
+                let Some(other) = others.iter_mut().find(|o| o.core.node_id() == to) else {
+                    continue;
+                };
+                let (from, msg) = (claimant, msg.clone());
+                for (_, msg) in sends(&other.step(Event::Peer { from, msg })) {
+                    let msg = msg.clone();
+                    out.extend(c.step(Event::Peer { from: to, msg }));
+                }
+            }
+            c.advance(c.core.cfg.backup_takeover_ms);
+            for id in timers(&rest, TimerKind::JobRequestTimeout) {
+                out.extend(c.step(Event::Timer { id }));
+            }
+        }
+        let held = c.core.lease.held.is_some();
+        // (Its gate takes them into its journal, for its next segment.)
+        let there = ["f1", "f2"].map(|f| c.meta.lookup(ROOT_INO, f).unwrap().is_some());
+        if (held, there) != (true, [true, true]) {
+            wrong.push(format!(
+                "node {claimant} claims, new disk {new_disk}, node 2 started again {restarts} and \
+                 read the log {reads} ({hold:?}), lists {:?}: holds {held}, f1 and f2 {there:?}, \
+                 waits for {:?}",
+                s3.lease.backups,
+                c.core.bk.group_wait.as_ref().map(|w| w.advice())
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

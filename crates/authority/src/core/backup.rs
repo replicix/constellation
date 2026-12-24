@@ -625,6 +625,9 @@ pub(crate) struct AckState {
     /// above it (M4/M7 ship out of order).
     pub shipped_through: u64,
     pub shipped_rows: BTreeSet<u64>,
+    /// How far the segments of one tenure, the newest with any in the log, have shipped the
+    /// journal: `(epoch, row)`. What a backup is told ([`Core::tenure_through`]).
+    tenure_shipped: (Epoch, u64),
     pub tick_timer: Option<TimerId>,
     last_reconfig: WaitMs,
     /// The last reconfiguration attempt (a failed CAS is not retried on
@@ -3615,8 +3618,9 @@ impl Core {
     }
 
     /// `ship_landed`: journal rows `seqs` are in the log, shipped through
-    /// `through`.
-    pub(crate) fn note_shipped(&mut self, seqs: &[u64], through: u64) {
+    /// `through` by a segment of `epoch`.
+    pub(crate) fn note_shipped_in(&mut self, epoch: Epoch, seqs: &[u64], through: u64) {
+        self.ack.tenure_shipped = self.ack.tenure_shipped.max((epoch, through));
         if through > self.ack.shipped_through {
             self.ack.shipped_through = through;
         }
@@ -3627,6 +3631,26 @@ impl Core {
         }
         let floor = self.ack.shipped_through;
         self.ack.shipped_rows.retain(|s| *s > floor);
+    }
+
+    /// [`Self::note_shipped_in`] the tenure held.
+    #[cfg(test)]
+    pub(crate) fn note_shipped(&mut self, seqs: &[u64], through: u64) {
+        let epoch = self.lease.held.as_ref().map_or(0, |(l, _)| l.epoch);
+        self.note_shipped_in(epoch, seqs, through);
+    }
+
+    /// How far segments of tenure `epoch` have shipped the journal. Not `shipped_through`: a
+    /// PUT of the tenure before can fail and land after all, while this one holds. Its
+    /// `through` is true of the rows, but a backup that trimmed by it could not tell, after a
+    /// restart, that nothing is missing below its rows: its log has no segment of `epoch`.
+    fn tenure_through(&self, epoch: Epoch) -> u64 {
+        let (of, through) = self.ack.tenure_shipped;
+        if of == epoch {
+            through
+        } else {
+            0
+        }
     }
 
     /// Tell the replica's session gate where durability stands (the
@@ -4773,6 +4797,7 @@ impl Core {
                 self.ack.shipped_through = 0;
                 self.ack.shipped_rows.clear();
             }
+            self.ack.tenure_shipped = (0, 0);
             if self.epoch_streams_ahead() {
                 // A continuation epoch's hold owner: its journal is
                 // acknowledged on its disk alone (`durable_jseq`) and
@@ -5119,7 +5144,7 @@ impl Core {
         let tip = replica.journal_tip();
         let heartbeat = self.cfg.backup_heartbeat_ms as i64;
         let max_inflight = self.cfg.backup_max_inflight.max(1);
-        let through = self.ack.shipped_through;
+        let through = self.tenure_through(lease.epoch);
         let nodes: Vec<NodeId> = self
             .ack
             .peers
@@ -5137,7 +5162,7 @@ impl Core {
         }
         for n in nodes {
             let p = &self.ack.peers[&n];
-            // Rows through `shipped_through` are in the log (and trimmed
+            // Rows through `through` are in the log (and trimmed
             // from the journal): a backup needs nothing below them, so
             // the batch starts past whichever is highest. Rows missing
             // above that are rolled-back transactions (their heads stay,
