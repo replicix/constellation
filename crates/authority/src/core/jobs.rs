@@ -6894,6 +6894,7 @@ impl Core {
                     self.job_failed(now, apply_error, replica, out);
                 } else if matches!(then, TailThen::EpochProbe) {
                     // S3 is still away: the epoch stays open.
+                    self.pr.close_waits = None;
                     self.finish_round(now, None, replica, out);
                 } else {
                     self.job_failed(now, format!("tailing: {}", error.0), replica, out);
@@ -7170,6 +7171,7 @@ impl Core {
                 self.epoch_carrier_checked(object.map(|(l, _)| l), replica, out)
             }
             (Phase::EpochCarrierCheck, S3Result::LeaseGet(Err(_))) => {
+                self.pr.close_waits = None;
                 // S3 is away again: the epoch stays open.
                 self.finish_round(now, None, replica, out);
             }
@@ -7680,6 +7682,7 @@ impl Core {
     /// The epoch probe's round may close the epoch: mark it probed and
     /// run the complete upload pass; `on_uploads_done` closes.
     fn epoch_probe_close(&mut self, out: &mut Vec<Action>) {
+        self.pr.close_waits = None;
         if let Some(Job {
             what: What::Round { epoch_probed, .. },
             ..
@@ -7759,6 +7762,9 @@ impl Core {
             return;
         }
         let _ = replica;
+        if let Some(c) = carried {
+            self.note_close_waits(c);
+        }
         self.epoch_probe_wait(out);
     }
 

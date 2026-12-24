@@ -102,7 +102,7 @@ pub use delegate::{
     DelegKind, DelegRenewCert, DelegView, RecallPhase, StickyEnd, StickyStreamView,
 };
 use hold::{Adopt, EpochAsk, HoldRecState};
-pub use hold::{HoldKey, HoldRecord, Reclaim};
+pub use hold::{CloseWaits, HoldKey, HoldRecord, Reclaim};
 pub use roster::RosterView;
 pub use seal_tail::WaitingForGroup;
 

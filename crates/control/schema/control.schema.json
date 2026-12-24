@@ -2803,6 +2803,15 @@
             "null"
           ]
         },
+        "close_waits_for": {
+          "description": "S3 is back, but this epoch, which carries this node's lease, stays open. Read\nthe status of each of its members: one with `writes_stopped` is the cause. It\nmay not end by itself then; every node and its data folder must be kept.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "epoch_id": {
           "type": [
             "string",
@@ -2920,7 +2929,7 @@
           "type": "array"
         },
         "writes_stopped": {
-          "description": "Why this node takes no write until S3 is back, e.g. a release in doubt.",
+          "description": "Why this node takes no write, e.g. a release in doubt until S3 is back, or an\nepoch that no node holds.",
           "type": [
             "string",
             "null"

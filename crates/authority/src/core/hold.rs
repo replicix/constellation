@@ -33,7 +33,7 @@
 use super::Core;
 use crate::action::Action;
 use crate::event::{Carrier, HoldOffer, PeerMsg, XferNo};
-use crate::ids::{Epoch, NodeId, Now, OpId};
+use crate::ids::{Epoch, NodeId, Now, OpId, WaitMs};
 use crate::replica::Replica;
 use std::fmt;
 use std::str::FromStr;
@@ -86,6 +86,25 @@ impl HoldRecord {
             | HoldRecord::Ended { n, .. } => *n,
         }
     }
+}
+
+/// The reads of the lease object that showed the carried lease `key`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CarriedSeen {
+    key: HoldKey,
+    since: WaitMs,
+    last: WaitMs,
+    /// The log said that the epoch stays open.
+    said: bool,
+}
+
+/// S3 is back, and this node's epoch is still open (`Core::epoch_close_waits`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseWaits {
+    /// The node whose lease the epoch carries.
+    pub carrier: NodeId,
+    /// This node let the hold go and did not close the epoch: no node holds it.
+    pub hold_ended_here: bool,
 }
 
 /// Why a stored record could not be read back.
@@ -511,6 +530,53 @@ impl Core {
     pub(crate) fn hold_ended_is(&self, key: HoldKey, reclaim: Reclaim) -> bool {
         matches!(self.hold_record(), Some(HoldRecord::Ended { key: k, reclaim: r, .. })
             if *k == key && *r == reclaim)
+    }
+
+    /// The last read of the carried lease says nothing any more. (A probe round, with
+    /// its uploads, may take longer than a TTL.)
+    fn close_seen_is_old(&self, seen: &CarriedSeen) -> bool {
+        self.clk.wait.since(seen.last) >= 3 * self.cfg.ttl_ms as i64
+    }
+
+    /// S3 answers, and this node's open epoch goes on because the lease object is
+    /// still the carried one. Said in the log once it has lasted a lease TTL.
+    pub(super) fn note_close_waits(&mut self, key: Carrier) {
+        let now = self.clk.wait;
+        // (After an outage or a pause it counts from the first read again.)
+        let seen = self.pr.close_waits;
+        let seen = seen.filter(|s| s.key == key && !self.close_seen_is_old(s));
+        let mut seen = seen.unwrap_or(CarriedSeen {
+            key,
+            since: now,
+            last: now,
+            said: false,
+        });
+        seen.last = now;
+        self.pr.close_waits = Some(seen);
+        if let (false, Some(waits)) = (seen.said, self.epoch_close_waits()) {
+            seen.said = true;
+            self.pr.close_waits = Some(seen);
+            tracing::warn!(
+                node = self.cfg.node_id,
+                carrier = waits.carrier,
+                hold_ended_here = waits.hold_ended_here,
+                "S3 is back, but the continuation epoch is not closed: keep every node and its data folder (status.epoch)"
+            );
+        }
+    }
+
+    /// The epoch has stayed open for a lease TTL with S3 back.
+    pub(crate) fn epoch_close_waits(&self) -> Option<CloseWaits> {
+        let seen = self.pr.close_waits?;
+        // (`adopt_retry`: this node is about to take the hold.)
+        let open =
+            self.epoch.open && self.pr.carried == Some(seen.key) && self.pr.adopt_retry.is_none();
+        let long = seen.last.since(seen.since) >= self.cfg.ttl_ms as i64;
+        (open && long && !self.close_seen_is_old(&seen)).then(|| CloseWaits {
+            carrier: seen.key.node,
+            hold_ended_here: !self.lease.epoch_held()
+                && matches!(self.hold_record(), Some(HoldRecord::Ended { key, .. }) if *key == seen.key),
+        })
     }
 
     /// The record is about `key` (any kind).

@@ -1454,6 +1454,14 @@ Operational rules:
   says so; writes there get `EROFS`, those on the other members wait up to twice
   the lease TTL and then fail with an unknown outcome. Nothing acknowledged is
   lost, and no command is needed once S3 is back.
+- When S3 is back, the node that has the epoch's hold closes the epoch, and then
+  the others do. If that takes longer than a lease TTL,
+  `status.epoch.close_waits_for` on them names the node whose lease the epoch
+  carries. Start the members that are down, and read the `status` of each: if a
+  process stopped between giving the hold up and closing the epoch, no node takes a
+  write after that, and `status.epoch.writes_stopped` on that node says so. This may
+  not end by itself, not even with a restart. **Keep every node and its data
+  folder**, and do not run `leave`: confirmed changes may be on one node only.
 - A member that acked a continuation epoch and heard neither that it became
   active nor that it was dropped asks the other members, and until one that
   knows answers it takes no lease over, also when S3 is back.

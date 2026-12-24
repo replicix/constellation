@@ -1542,6 +1542,8 @@ pub struct AckView {
     pub last_group_wait: Option<super::seal_tail::WaitingForGroup>,
     /// `Core::writes_stopped`.
     pub writes_stopped: Option<&'static str>,
+    /// `Core::epoch_close_waits`.
+    pub close_waits: Option<super::CloseWaits>,
     /// The member copies this node keeps of epochs it sealed.
     pub member_copies: usize,
     /// The persisted seal could not be read since the start: `sealed_epoch`
@@ -1661,6 +1663,7 @@ impl Core {
             waiting_for_group: self.asking_group(self.clk),
             last_group_wait: self.waiting_for_group(self.clk),
             writes_stopped: self.writes_stopped(),
+            close_waits: self.epoch_close_waits(),
             member_copies: self.bk.member_epochs.len(),
             sealed_unread: self.bk.sealed_unread,
             lone: self.root_lone() || self.dl.reported.values().any(|r| r.commit.is_singleton()),

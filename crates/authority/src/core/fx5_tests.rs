@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::core::hold::Adopt;
-use crate::core::{HoldRecord, Reclaim};
+use crate::core::{CloseWaits, HoldRecord, Reclaim};
 use crate::event::{Carrier, HoldOffer, OfferKind, S3Failure, XferNo};
 use crate::replica::{hold_faults, GateFact};
 use constellation_meta::BackupTx;
@@ -1352,6 +1352,93 @@ fn a_write_waits_for_the_hold_of_a_closed_carried_lease() {
             ),
             "{reply:?}"
         );
+    }
+}
+
+/// S3 is back and the epoch stays open: a node says so after a lease TTL, and the one
+/// that let the hold go and stopped before its close says that nobody holds it. Reads
+/// may be some TTLs apart (a round's uploads); from before an outage they don't count.
+#[test]
+fn a_node_says_that_its_epoch_stays_open_with_s3_back() {
+    for id in [1, 2] {
+        let mut c = Cluster::new(&[1, 2]);
+        let object = c.node(1).core.lease.held.as_ref().unwrap().0.clone();
+        let ended = c.ended(0, Reclaim::Owed);
+        let meta = &c.node(1).meta;
+        meta.persist_epoch_hold_record(Some(&ended)).unwrap();
+        c.restart(1);
+        c.report(1, true, true, false);
+        assert!(!c.node(1).core.lease.epoch_held(), "premise");
+        let (key, ttl) = (c.key, c.node(id).core.cfg.ttl_ms);
+        let polls = |h: &mut Harness| drive_until(h, key, object.clone(), &|_| false);
+        let hold_ended_here = id == 1;
+        let waits = CloseWaits {
+            carrier: 1,
+            hold_ended_here,
+        };
+        // Twice: S3 is gone in between.
+        for gap in [ttl, 2 * ttl] {
+            let h = c.node(id);
+            assert!(!polls(h), "closed");
+            assert_eq!(h.core.epoch_close_waits(), None, "at once");
+            h.advance(gap);
+            assert!(!polls(h), "closed");
+            assert_eq!(h.core.epoch_close_waits(), Some(waits));
+            assert_eq!(h.core.writes_stopped().is_some(), hold_ended_here);
+            h.advance(3 * ttl);
+            c.report(id, true, true, false);
+            let h = c.node(id);
+            assert_eq!(h.core.epoch_close_waits(), None);
+            assert_eq!(h.core.writes_stopped(), None);
+        }
+        // One read of the log that S3 does not answer ends it at once.
+        let h = c.node(id);
+        assert!(!polls(h), "closed");
+        h.advance(ttl);
+        assert!(!polls(h), "closed");
+        assert!(h.core.epoch_close_waits().is_some());
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        let mut unanswered = 0;
+        while unanswered == 0 {
+            let mut next = Vec::new();
+            for action in std::mem::take(&mut out) {
+                match action {
+                    Action::S3 {
+                        op,
+                        req: S3Op::SegmentRun { .. },
+                    } => {
+                        unanswered += 1;
+                        let result = S3Result::SegmentRun(Err(S3Failure("away".into()).into()));
+                        next.extend(h.step(Event::S3 { op, result }));
+                    }
+                    Action::SetTimer {
+                        id,
+                        kind: TimerKind::Poll,
+                        ..
+                    } => {
+                        next.extend(h.step(Event::Timer { id }));
+                    }
+                    _ => {}
+                }
+            }
+            assert!(unanswered > 0 || !next.is_empty(), "vacuous: no probe");
+            out = next;
+        }
+        assert_eq!(h.core.epoch_close_waits(), None);
+        // The lease has moved on: the epoch closes.
+        assert!(!polls(h), "closed");
+        assert_eq!(h.core.epoch_close_waits(), None, "it counts anew");
+        h.advance(ttl);
+        assert!(!polls(h), "closed");
+        assert!(h.core.epoch_close_waits().is_some());
+        h.core.pr.adopt_retry = Some(Adopt::Fresh);
+        assert_eq!(h.core.epoch_close_waits(), None, "it may take the hold yet");
+        h.core.pr.adopt_retry = None;
+        let mut later = object.clone();
+        (later.holder, later.epoch) = (2, later.epoch + 1);
+        assert!(drive_until(h, key, later, &|_| false), "not closed");
+        assert_eq!(h.core.epoch_close_waits(), None);
     }
 }
 

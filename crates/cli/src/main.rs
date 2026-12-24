@@ -1989,6 +1989,13 @@ fn run() -> Result<()> {
             if let Some(why) = &s.epoch.writes_stopped {
                 eprintln!("no writes on this node: {why}");
             }
+            if let Some(node) = s.epoch.close_waits_for {
+                eprintln!(
+                    "S3 is back, but the continuation epoch, which carries node {node}'s lease, is not closed: \
+                     start each of its members that is down and read their status (the one that says \
+                     `no writes on this node` is the cause); keep every node and its data folder"
+                );
+            }
             for line in render_waiting_generations(&s.delegation) {
                 eprintln!("{line}");
             }

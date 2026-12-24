@@ -1876,7 +1876,12 @@ pub struct EpochStatus {
     /// ADR-99: why this node takes no part in epochs until it is restarted
     /// (a row of them could not be written).
     pub fault: Option<String>,
-    /// Why this node takes no write until S3 is back, e.g. a release in doubt.
+    /// S3 is back, but this epoch, which carries this node's lease, stays open. Read
+    /// the status of each of its members: one with `writes_stopped` is the cause. It
+    /// may not end by itself then; every node and its data folder must be kept.
+    pub close_waits_for: Option<u64>,
+    /// Why this node takes no write, e.g. a release in doubt until S3 is back, or an
+    /// epoch that no node holds.
     pub writes_stopped: Option<String>,
     /// Proposals this node made (sent to its members).
     pub proposals: u64,

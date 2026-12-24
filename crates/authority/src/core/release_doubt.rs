@@ -136,7 +136,7 @@ impl Core {
         self.release_unresolved.is_some()
     }
 
-    /// Why this node takes no write because of a release in doubt
+    /// Why this node takes no write: a release in doubt, or an epoch that nobody holds
     /// (`status.epoch.writes_stopped`).
     pub(crate) fn writes_stopped(&self) -> Option<&'static str> {
         if self.release_in_doubt() {
@@ -149,6 +149,8 @@ impl Core {
             } else {
                 Some("nobody holds the continuation epoch, which carries this node's lease: writes start again once S3 is back")
             }
+        } else if self.epoch_close_waits().is_some_and(|w| w.hold_ended_here) {
+            Some("this node let the continuation epoch's hold go and stopped before it closed the epoch, so no node holds it and none can take writes; this may not end by itself: keep every node and its data folder, confirmed changes may be on one of them only")
         } else {
             None
         }

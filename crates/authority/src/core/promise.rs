@@ -225,6 +225,9 @@ pub(crate) struct PromiseState {
     pub(crate) epoch_left: Option<String>,
     /// The members of the epoch last reported (`Control::Epoch`).
     pub epoch_members: Vec<NodeId>,
+    /// S3 answered and still shows the lease `carried` that this node's epoch waits
+    /// for (`epoch_close_waits`).
+    pub(super) close_waits: Option<super::hold::CarriedSeen>,
     /// Admin `leave --node-id` retired this node.
     pub retired: bool,
     /// The running takeover check.

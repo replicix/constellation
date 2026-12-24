@@ -400,6 +400,9 @@ impl EngineControl {
         let designations = self.list_designations();
         let mut epoch = self.epochs.status();
         epoch.writes_stopped = core.ack.writes_stopped.map(str::to_owned);
+        if let Some(waits) = core.ack.close_waits.filter(|w| !w.hold_ended_here) {
+            epoch.close_waits_for = Some(waits.carrier);
+        }
         epoch.promise_puts = stats.promise_puts;
         epoch.promise_requests_answered = stats.promise_requests_answered;
         epoch.promise_requests_refused = stats.promise_requests_refused;
