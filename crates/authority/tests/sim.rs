@@ -15774,7 +15774,9 @@ fn regression_a_usable_root_ends_the_released_stream_a_gate_appended_seed_2734()
 /// (This replaces the pin of seed 1841 and its successors (6773): since
 /// ADR-88's stamps before the first forward no seed of 0..125,000 of the plain
 /// configuration times a position wait out and fences an I/O; the delay hook
-/// does not depend on the schedule.)
+/// does not depend on the schedule. It still needs a seed whose grant lapses in
+/// the wait: the lock, lease and epoch changes of 2026-12-24 moved 15 off the
+/// path, and 20 of 0..299 are on it.)
 #[test]
 fn locks_client_rechecks_its_fence_after_the_watermark_wait_directed() {
     let cfg = SimConfig {
@@ -15782,7 +15784,7 @@ fn locks_client_rechecks_its_fence_after_the_watermark_wait_directed() {
         lock_turn_delay_ms: 10_000,
         ..locks_stall_step_delegated_config()
     };
-    for seed in [15u64, 24] {
+    for seed in [6u64, 24] {
         let report = run_seed(seed, cfg.clone()).unwrap_or_else(|e| {
             panic!(
                 "locks-stall-step-delegated (turn delay) seed {seed}: {e}\n  replay with \
@@ -22239,14 +22241,15 @@ fn locks_writer_hold_delegated_own_clock_without_the_settle_is_caught() {
 /// ([`locks_writer_hold_delegated_dense_config`]), as the sweep runs it: 22
 /// of the seeds 0..2,000 fail on the delegate's own clock, none on the
 /// root's (the label above fails on about 3 seeds in a thousand, on none of
-/// 0..2,000).
+/// 0..2,000). (The lock, lease and epoch changes of 2026-12-24 moved 17, 36 and
+/// 46 off the path; nine of 0..999 are on it.)
 #[test]
 fn locks_writer_hold_delegated_dense_needs_the_roots_clock() {
     let unsettled = || SimConfig {
         settle_tagged_writes: false,
         ..locks_writer_hold_delegated_dense_config()
     };
-    for seed in [17, 46, 36] {
+    for seed in [32, 230, 391] {
         let e = run_clocked_seed(seed, head_at_own_clock(unsettled()))
             .expect_err("clean on the delegate's own clock: no control");
         assert!(e.contains("held write"), "seed {seed}: {e}");
@@ -22363,7 +22366,9 @@ fn locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end() 
 /// (ADR-88's stamps before the first forward moved 27240 off the path (no
 /// landing was voided): 5188, the pin of the lease-read rounds before, shows it
 /// again. The lease looks of a waiting lock request moved it off: of
-/// 3,001..19,999 seeds 10101 (the pin now), 13059 and 16545 show it.)
+/// 3,001..19,999 seeds 10101, 13059 and 16545 show it. The lock, lease and epoch
+/// changes of 2026-12-24 moved 10101 off: of 0..19,999 seeds 133, 7137, 13059 (the
+/// pin now) and 16545 show it, and each fails if the checker does not skip.)
 #[test]
 fn locks_writer_hold_delegated_unsettled_slow_lease_seed_is_a_write_the_log_never_carried() {
     let slow = |cfg: SimConfig| SimConfig {
@@ -22373,16 +22378,16 @@ fn locks_writer_hold_delegated_unsettled_slow_lease_seed_is_a_write_the_log_neve
         },
         ..cfg
     };
-    let r = run_clocked_seed(10101, slow(locks_writer_hold_delegated_unsettled_config()))
-        .unwrap_or_else(|e| panic!("seed 10101: {e}"));
+    let r = run_clocked_seed(13059, slow(locks_writer_hold_delegated_unsettled_config()))
+        .unwrap_or_else(|e| panic!("seed 13059: {e}"));
     assert!(
         r.locks.held_violations_voided >= 1,
-        "seed 10101: no landing that the check would have failed was voided (the run took another \
+        "seed 13059: no landing that the check would have failed was voided (the run took another \
          path): {:?}",
         r.locks
     );
-    run_clocked_seed(10101, slow(locks_writer_hold_delegated_config()))
-        .unwrap_or_else(|e| panic!("seed 10101 is not clean with the settle on: {e}"));
+    run_clocked_seed(13059, slow(locks_writer_hold_delegated_config()))
+        .unwrap_or_else(|e| panic!("seed 13059 is not clean with the settle on: {e}"));
 }
 
 /// Plan 43 C2d: a delegate whose group is not itself (the root near, or a
@@ -22610,8 +22615,10 @@ fn a_probe_that_ignores_what_it_reads_is_caught() {
 fn a_proof_dated_at_the_return_of_the_read_is_caught() {
     // (W2 C4: of seeds 0..799 the mutant fails and the design passes on 284
     // and 682 now; 109 and 230 were the pins before the held-lease
-    // acquisition stopped reading the lease.)
-    for seed in [284u64, 682] {
+    // acquisition stopped reading the lease. The lock, lease and epoch changes
+    // of 2026-12-24 moved 682 off the path: of 0..1,999 seeds 284, 347, 363,
+    // 871, 1518 and 1612 do both.)
+    for seed in [284u64, 347] {
         run_seed(
             seed,
             fixed_lane(locks_core_stall_backup_long_slow_reads_config()),
@@ -23085,23 +23092,6 @@ fn locks_survive_core_stalls() {
     );
     assert!(t.grants > 300, "{t:?}");
     assert!(t.lane_renewals > 20, "the lane never renewed: {t:?}");
-    // The fail-before: the code without the lane.
-    let u = run_m14(
-        "locks-core-stall-unlaned",
-        locks_core_stall_unlaned_config(),
-        231_500..231_580,
-    );
-    assert_eq!(u.lane_renewals, 0, "the lane renewed with the lane off");
-    assert!(
-        u.clients.fenced_ios > 0,
-        "without the lane the stalls fenced nothing: the configuration is vacuous: {u:?}"
-    );
-    assert!(
-        t.clients.fenced_ios * 4 <= u.clients.fenced_ios,
-        "the lane saves too little of the I/O the stalls fence ({} with it, {} without): {t:?}",
-        t.clients.fenced_ios,
-        u.clients.fenced_ios
-    );
     // What the lane leaves fenced is the default clock-fault mix's (a reboot,
     // a suspend: a stop, not a slow disk): without it, nothing is fenced
     // (sweeps of 200 seeds: 0 with the lane, 92 I/Os without it).
@@ -23114,6 +23104,43 @@ fn locks_survive_core_stalls() {
     assert_eq!(
         c.clients.fenced_ios, 0,
         "a core stall alone fenced I/O with the lane on: {c:?}"
+    );
+}
+
+/// What the lane is for, counted over 1,000 seeds: how much I/O the stalls fence
+/// with it and without it (the fail-before). The ceiling is what a program feels,
+/// the factor says that the scenario is not vacuous and the lane helps.
+/// (80 seeds were too few for the factor: they gave 8 with and 34 without, then 8
+/// and 31 once other changes had moved the schedules, and the test failed though
+/// the lane fenced no more. Over 1,000 seeds: 80 and 375 before, 82 and 363 after.)
+#[test]
+fn the_lane_saves_most_of_the_io_that_core_stalls_fence() {
+    const FENCED_WITH_THE_LANE: u64 = 82;
+    let fenced = |label: &str, cfg: fn() -> SimConfig| {
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = (0..4)
+                .map(|i| 231_500 + 250 * i)
+                .map(|from| scope.spawn(move || run_m14(label, cfg(), from..from + 250)))
+                .collect();
+            parts
+                .into_iter()
+                .map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .fold((0, 0), |(renewals, ios), t| {
+                    (renewals + t.lane_renewals, ios + t.clients.fenced_ios)
+                })
+        })
+    };
+    let (renewals, with) = fenced("locks-core-stall", locks_core_stall_config);
+    assert!(renewals > 0, "the lane never renewed");
+    let (renewals, without) = fenced("locks-core-stall-unlaned", locks_core_stall_unlaned_config);
+    assert_eq!(renewals, 0, "the lane renewed with the lane off");
+    assert!(
+        with <= FENCED_WITH_THE_LANE,
+        "the stalls fence more I/O with the lane than before: {with}, above {FENCED_WITH_THE_LANE}"
+    );
+    assert!(
+        with * 4 <= without,
+        "the lane saves too little of the I/O the stalls fence ({with} with it, {without} without)"
     );
 }
 
@@ -23570,20 +23597,22 @@ fn regression_locks_root_own_unlinked_partition_seed_1404() {
 /// 0..3,999 only 647 reaches it.)
 /// (The second recall of a lock grant whose record comes back took 647 off it,
 /// and 128 is on it again: one record is kept, and without the filter the run
-/// fails with a record taken from an inode the node's own stream serves.)
+/// fails with a record taken from an inode the node's own stream serves. The lock,
+/// lease and epoch changes of 2026-12-24 moved 128 off: 647 is the only one of
+/// 0..3,999 on the path, and it fails without the filter.)
 #[test]
-fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
+fn regression_locks_root_own_unlinked_partition_idle_seed_647() {
     // (s4fence: the simulation's renewal cap of non-stealable generations is
-    // off here, the schedule seed 128 reaches the path on. That configuration
+    // off here, the schedule seed 647 reaches the path on. That configuration
     // violates check D20 (the renewal period equals the fence's window), which
     // no label may: do not copy `uncapped_renewals` for a new pin.)
     let config = main_answers(uncapped_renewals(SimConfig {
         sticky_idle_ms: Some(1_200),
         ..locks_root_own_unlinked_partition_config(true)
     }));
-    let report = run_seed(128, config).unwrap_or_else(|e| {
+    let report = run_seed(647, config).unwrap_or_else(|e| {
         panic!(
-            "locks-root-own-unlinked-partition seed 128: {e}\n  replay with \
+            "locks-root-own-unlinked-partition seed 647: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-root-own-unlinked-partition \
              AUTHORITY_SIM_STICKY_IDLE_MS=1200"
         )
@@ -26041,14 +26070,16 @@ fn c2f_a_lone_root_answers_other_nodes_from_the_archive() {
 /// obligation. No seed of `metered-shared` in 0..11,999 passes both tests now:
 /// the label has no pin. A client's reports of the rids it is done with moved
 /// `locks-core-stall-backup-beats` 570 off the path; 223 took its place (10 of
-/// 0..2,999 pass both tests, as before).
+/// 0..2,999 pass both tests, as before). The lock, lease and epoch changes of
+/// 2026-12-24 moved 443 and 1399 off the path: 390 and 2615 took their places, and
+/// both fire the obligation (nine of 0..2,999 pass both tests).
 const ROOT_GROUP_BY_EPOCH_PINS: [(&str, u64); 8] = [
     ("placement-hot", 378),
     ("placement-hot", 606),
     ("locks-core-stall-backup-beats", 2012),
-    ("locks-core-stall-backup-beats", 1399),
+    ("locks-core-stall-backup-beats", 2615),
     ("locks-core-stall-backup-beats", 298),
-    ("locks-core-stall-backup-beats", 443),
+    ("locks-core-stall-backup-beats", 390),
     ("locks-core-stall-backup-beats", 223),
     ("locks-core-stall-backup-beats", 1849),
 ];
@@ -26084,7 +26115,7 @@ fn root_group_by_epoch_commits_the_pinned_answers() {
 /// and the end-of-run check speaks; under `+report`, the cut oracle and
 /// `member_copies_drained` that are strict by default would fail every
 /// run first): the obligation fires on at least one
-/// pin (locks-core-stall-backup-beats 1399). Of the others, some fail an
+/// pin (locks-core-stall-backup-beats 390 and 2615). Of the others, some fail an
 /// earlier end-of-run check first (`member_copies_drained`,
 /// `read_holds_gone`: a deposed answerer's member copy re-created after the
 /// loss) and some pass (the row was re-shipped before the loss); the counts
@@ -30747,6 +30778,9 @@ fn i4_a_root_run_too_short_to_commit_is_none_in_time_not_a_violation() {
 /// (With the replay queue's rework seed 1587 passes. Of seeds 0..1,999 the
 /// finder gives 481, 593, 1069 and 1226; the pin runs 593, which it gave
 /// before, too.)
+/// (With the lock, lease and epoch changes of 2026-12-24 seed 593 passes. Of
+/// seeds 0..1,999 the finder gives 1201, 1212, 1376, 1393, 1449 and 1577; the pin
+/// runs 1201.)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -30754,10 +30788,10 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    let e = run_seed(593, config).expect_err("seed 593 still tells a violation");
+    let e = run_seed(1201, config).expect_err("seed 1201 still tells a violation");
     assert!(
         e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [28112, 29129]")
+            && e.contains("LeasePath during [34265, 35364]")
             && e.contains("(1 I4 "),
         "{e}"
     );
