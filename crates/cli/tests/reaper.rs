@@ -613,7 +613,7 @@ fn the_next_daemon_clears_the_probe_mount_a_killed_one_left() {
 /// of the dead daemon's descriptors stay open, and asking for that file's
 /// attributes waits for a daemon that never answers. The daemon's pid, or
 /// `None` if the probe was over first (the daemon is dead then too).
-fn kill_in_probes_write(state: &Path) -> Option<u32> {
+fn kill_in_probes_write(state: &Path) -> (u32, bool) {
     // The kernel shows a link's target without asking the file system.
     // (One thread's files are all of them; a dead one has none.)
     let writes = |pid: u32| {
@@ -653,7 +653,69 @@ fn kill_in_probes_write(state: &Path) -> Option<u32> {
     sigkill(pid);
     // (A daemon that isn't held up is gone at once, or a zombie without files.)
     std::thread::sleep(Duration::from_millis(100));
-    writes(pid).then_some(pid)
+    (pid, writes(pid))
+}
+
+/// Waits until nothing is left of a killed daemon whose reaper is there: no
+/// process, no probe mount, no mount in `dir`.
+///
+/// One way to be left behind is a known fault and is reported, not failed: a
+/// daemon killed while its start-up probe has its file open closes that file
+/// itself and waits for the answer that only it could give. Its open files are
+/// not visible any more, so the reaper doesn't take it for the holder of
+/// `daemon.lock` and leaves without ending the probe's connection. The daemon
+/// stays a zombie with a thread in the kernel for good. This ends the
+/// connection, and all must be gone then.
+fn nothing_is_left_of(child: &mut std::process::Child, dir: &Path, state: &Path, pid: u32) {
+    let left = |child: &mut std::process::Child| {
+        let _ = child.try_wait();
+        let states = task_states(pid);
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let mounts = mounts.lines().filter_map(|l| l.split(' ').nth(4));
+        let mounts = mounts.filter(|m| Path::new(m).starts_with(dir)).count();
+        let left = (
+            states,
+            probe_mounts(pid).len(),
+            mounts,
+            reapers(state).len(),
+        );
+        (left != (String::new(), 0, 0, 0)).then_some(left)
+    };
+    let mut gone = |within| {
+        let t = Instant::now();
+        loop {
+            match left(child) {
+                None => return None,
+                Some(l) if t.elapsed() > within => return Some(l),
+                Some(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    };
+    let Some((states, probes, mounts, reapers)) = gone(Duration::from_secs(30)) else {
+        return;
+    };
+    let what =
+        format!("threads {states:?}, probe mounts {probes}, mounts {mounts}, reapers {reapers}");
+    let known = states.contains('Z') && states.contains('D') && probes == 1 && reapers == 0;
+    abort_connections(dir, pid);
+    assert!(known, "left of the killed daemon {pid}: {what}");
+    eprintln!("KNOWN-FAULT daemon-left-at-startup-probe: daemon {pid}: {what}");
+    let after = gone(Duration::from_secs(10));
+    assert!(after.is_none(), "left after the abort: {after:?}");
+}
+
+/// The state letters of the threads of `pid`, sorted.
+fn task_states(pid: u32) -> String {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+    let mut states: Vec<char> = tasks
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("stat")).ok())
+        .filter_map(|s| s.rsplit_once(") ")?.1.chars().next())
+        .collect();
+    states.sort_unstable();
+    states.into_iter().collect()
 }
 
 /// Aborts every FUSE connection mounted under `dir` or by the probe of `pid`,
@@ -687,16 +749,14 @@ fn a_dead_daemons_file_on_its_own_mount_holds_nobody_up() {
         let caught = (1..=60).any(|attempt| {
             let dir = tempfile::tempdir().unwrap();
             // (The reaper looks at the files of a background mount's daemon.)
-            let (mut mount, mnt, state) = spawn_mount(dir.path(), "mnt", !by_reaper);
-            let Some(pid) = kill_in_probes_write(&state) else {
+            let (mut mount, _, state) = spawn_mount(dir.path(), "mnt", !by_reaper);
+            let (pid, held) = kill_in_probes_write(&state);
+            if !held {
                 eprintln!("attempt {attempt}: the probe was over");
+                nothing_is_left_of(&mut mount, dir.path(), &state, pid);
                 let _ = mount.wait();
-                wait_until("the reaper's exit", Duration::from_secs(30), || {
-                    reapers(&state).is_empty()
-                });
-                let _ = Command::new("fusermount3").arg("-uz").arg(&mnt).status();
                 return false;
-            };
+            }
             let next = (!by_reaper).then(|| {
                 reapers(&state).into_iter().for_each(sigkill);
                 spawn_mount(dir.path(), "mnt2", true).0
@@ -709,6 +769,8 @@ fn a_dead_daemons_file_on_its_own_mount_holds_nobody_up() {
             if let Some(mut next) = next {
                 sigkill(next.id());
                 abort_connections(dir.path(), pid);
+                // (It may have been in its own start-up probe.)
+                abort_connections(dir.path(), next.id());
                 let _ = next.wait();
             }
             abort_connections(dir.path(), pid);
