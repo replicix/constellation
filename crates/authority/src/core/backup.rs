@@ -367,7 +367,7 @@ use super::{Core, S3For, Timer};
 use crate::action::{Action, AnswerSource, S3Op};
 use crate::event::{PeerMsg, S3Result};
 use crate::ids::{Epoch, HonourMs, Ms, NodeId, Now, OpId, Seq, TimerId, WaitMs};
-use crate::replica::Replica;
+use crate::replica::{GateFact, Replica};
 pub use constellation_meta::GroupOn;
 use constellation_meta::{BackupRole, BackupTx, MutateOutcome, Rid};
 use replicix_objcas::{AckPolicy, Lease, LeaseTag};
@@ -7649,6 +7649,16 @@ impl Core {
         }
     }
 
+    /// Whether the stored tail is that of a claim: one that collects it or has it, or the
+    /// lease held.
+    fn claim_has_tail(&self) -> bool {
+        self.lease.held.is_some()
+            || !self.bk.fetched.is_empty()
+            || self.bk.tf.is_some()
+            || self.bk.kept.is_some()
+            || self.bk.kept_union.is_some()
+    }
+
     /// The watch fired: silence past `backup_takeover_ms` reads the lease,
     /// and the epoch is sealed and taken over only if it still lists this
     /// node (`on_takeover_get`). A holder that removed this node from its
@@ -7685,12 +7695,7 @@ impl Core {
         // that lost to the holder, which came back and may not list this node
         // any more, failed or was deposed in its gate leaves the role to the
         // watch.
-        if self.lease.held.is_some()
-            || !self.bk.fetched.is_empty()
-            || self.bk.tf.is_some()
-            || self.bk.kept.is_some()
-            || self.bk.kept_union.is_some()
-        {
+        if self.claim_has_tail() {
             self.arm_backup_watch(now, out);
             return;
         }
@@ -7801,6 +7806,12 @@ impl Core {
             self.arm_backup_watch(now, out);
             return;
         };
+        // The watch reads nothing then (`on_backup_watch`), but this read can be from
+        // before the claim: what it says about the role ends nothing now.
+        if self.claim_has_tail() {
+            self.arm_backup_watch(now, out);
+            return;
+        }
         let Some(role) = self.bk.role else {
             return;
         };
@@ -8481,6 +8492,85 @@ impl Core {
         Ok(())
     }
 
+    /// The oldest stored tail that this node's own claim carries, when a segment of epoch
+    /// `above` arrives: the claim has just fetched it, or was about to write the lease that
+    /// names it (maybe before a restart). With a segment of that lease's epoch or a later
+    /// one this node shipped the tail, or another took over.
+    fn claim_oldest_tail(&self, above: Epoch, replica: &dyn Replica) -> Option<Epoch> {
+        let noted = match replica.claim_tail() {
+            Ok(claim) => claim.filter(|c| above < c.epoch).and_then(|c| c.tail),
+            Err(error) => {
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    %error,
+                    "whether a claim of this node carries the stored tail could not be read: the \
+                     tail stays"
+                );
+                Some(0)
+            }
+        };
+        let fetched = self.bk.fetched.iter().map(|f| f.epoch);
+        fetched.chain(noted).min()
+    }
+
+    /// Whether the stored tail of `epoch` stays with this node's own claim
+    /// ([`Self::claim_oldest_tail`]) when a segment of the later epoch `above` arrives.
+    pub(crate) fn claim_carries(&self, epoch: Epoch, above: Epoch, replica: &dyn Replica) -> bool {
+        let oldest = self.claim_oldest_tail(above, replica);
+        oldest.is_some_and(|oldest| oldest <= epoch)
+    }
+
+    /// `Replica::backup_trim`, which also deletes the rows of older epochs: not those that
+    /// this node's own claim carries.
+    pub(crate) fn trim_stored(
+        &self,
+        epoch: Epoch,
+        through: u64,
+        rows: &[u64],
+        replica: &dyn Replica,
+    ) {
+        let older = replica.backup_tail_may_be_older(epoch)
+            && self
+                .claim_oldest_tail(epoch, replica)
+                .is_some_and(|oldest| oldest < epoch);
+        match older {
+            true => replica.backup_trim_epoch(epoch, through, rows),
+            false => replica.backup_trim(epoch, through, rows),
+        }
+    }
+
+    /// Notes durably the oldest tail that the claim of `lease` carries, before the claim
+    /// writes it ([`Self::claim_carries`]). `false`: not noted, and the claim must end.
+    pub(crate) fn note_claim_tail(&self, lease: &Lease, replica: &dyn Replica) -> bool {
+        let fetched = self.bk.fetched.iter().filter(|f| f.through > 0);
+        let named = lease.inherited_tail.as_deref().map(|t| t.epoch);
+        let Some(oldest) = fetched.map(|f| f.epoch).chain(named).min() else {
+            return true;
+        };
+        let noted = replica.claim_tail().and_then(|before| {
+            // (A lease that is written again may name this node's own rows only.)
+            let same = before.filter(|b| b.epoch == lease.epoch);
+            let tail = same.and_then(|b| b.tail).map_or(oldest, |t| t.min(oldest));
+            let claim = GateFact {
+                epoch: lease.epoch,
+                tail: Some(tail),
+            };
+            if before == Some(claim) {
+                return Ok(());
+            }
+            replica.persist_claim_tail(claim)
+        });
+        if let Err(error) = &noted {
+            tracing::error!(
+                node = self.cfg.node_id,
+                epoch = lease.epoch,
+                %error,
+                "the tail that a claim carries could not be noted: the claim ends"
+            );
+        }
+        noted.is_ok()
+    }
+
     /// A segment of `epoch` applied here: trim the backup tail by its
     /// rows, and re-sync the pre-S3 stream cursor.
     pub(crate) fn backup_note_segment(
@@ -8498,11 +8588,15 @@ impl Core {
                 // carries it (the successor may yet be replaced before it
                 // ships); the backup tail itself is void. (Before the trim
                 // below, which drops every older epoch of the tail.)
-                if self.keep_tail_as_member_copy(role, replica) {
+                // Not a tail that this node's own claim carries: what the log has of it
+                // is left out when the gate ships it.
+                if !self.claim_carries(role.epoch, epoch, replica)
+                    && self.keep_tail_as_member_copy(role, replica)
+                {
                     self.drop_ended_tail(replica);
                 }
             } else {
-                replica.backup_trim(epoch, through, rows);
+                self.trim_stored(epoch, through, rows, replica);
                 self.note_logged(through);
             }
         }

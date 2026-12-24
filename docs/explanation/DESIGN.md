@@ -2425,7 +2425,11 @@ member answers; only `constellation repair abandon` lets it go on
 without. A tenure that re-ships a predecessor's tail names the old group
 in its lease (`inherited_tail`) until its journal shipped through the
 rows, so a successor that dies first does not take the last copies of
-acknowledged rows with it. A holder that sealed itself keeps its rows as
+acknowledged rows with it. Before the claim writes that lease, it notes
+durably which tail it carries and for which epoch (`claim_tail`): a segment
+of an epoch between the two, which this node had not read yet, then doesn't
+end its hold on the tail, as it does for a backup, also after a restart.
+A holder that sealed itself keeps its rows as
 a member copy and re-claims at the next epoch: at once when the claim that
 sealed it can no longer land, after the sealer's grace when it can, and
 after a TTL when it has forgotten who sealed it. At that self-reclaim its

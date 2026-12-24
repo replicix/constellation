@@ -1746,7 +1746,7 @@ impl Core {
         // the log since, would be that gap here.)
         if self.bk.role.is_none_or(|r| r.epoch == epoch) {
             if let Ok(logged @ 1..) = replica.applied_jseq_of(epoch) {
-                replica.backup_trim(epoch, logged, &[]);
+                self.trim_stored(epoch, logged, &[], replica);
             }
         }
         match replica.backup_append_contiguous(epoch, txs) {

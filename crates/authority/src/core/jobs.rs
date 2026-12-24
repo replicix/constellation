@@ -1254,9 +1254,12 @@ impl Core {
             // segment ends keeps its tail as a member copy *before* the
             // segment is applied: the marker's `TailFollowsThrough` and the
             // re-shipped rows' identities that follow it are what drop and
-            // retire the copy, and they find it there.
+            // retire the copy, and they find it there. (Not the tail that this
+            // node's own claim carries.)
             if let Some(role) = self.bk.role.filter(|r| r.epoch < seg.epoch) {
-                if self.keep_tail_as_member_copy(role, replica) {
+                if !self.claim_carries(role.epoch, seg.epoch, replica)
+                    && self.keep_tail_as_member_copy(role, replica)
+                {
                     self.drop_ended_tail(replica);
                 }
             }
@@ -5700,6 +5703,10 @@ impl Core {
             self.ack.floor_mark_unreadable = false;
             // Nothing durable covers this claim's floor yet.
             self.ack.floor_mark_locks = None;
+        }
+        if !self.note_claim_tail(&lease, replica) {
+            self.finish_acquire(now, false, replica, out);
+            return;
         }
         let op = self.issue_moving_cas(&lease, Some((prev, tag.clone())), out);
         self.set_phase(

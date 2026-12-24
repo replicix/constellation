@@ -624,6 +624,32 @@ impl Meta {
     /// transaction's `last` is at least its `first`, so nothing beyond
     /// it is doomed. Nothing to remove, nothing committed.
     pub fn backup_trim(&self, epoch: u64, through: u64, rows: &[u64]) -> Result<usize, MetaError> {
+        self.backup_trim_with(epoch, through, rows, false)
+    }
+
+    /// [`Self::backup_trim`] for `epoch` alone: the rows of older epochs stay.
+    pub fn backup_trim_epoch(
+        &self,
+        epoch: u64,
+        through: u64,
+        rows: &[u64],
+    ) -> Result<usize, MetaError> {
+        self.backup_trim_with(epoch, through, rows, true)
+    }
+
+    /// Whether the tail may have rows of an epoch before `epoch`: `false` is certain.
+    pub fn backup_tail_may_be_older(&self, epoch: u64) -> bool {
+        let floor = *self.backup_tail_floor.lock().unwrap();
+        floor.is_none_or(|(first, _)| first < epoch)
+    }
+
+    fn backup_trim_with(
+        &self,
+        epoch: u64,
+        through: u64,
+        rows: &[u64],
+        keep_older: bool,
+    ) -> Result<usize, MetaError> {
         let mut floor = self.backup_tail_floor.lock().unwrap();
         let start = match *floor {
             Some(f) if f <= (epoch, u64::MAX) => tail_key(f.0, f.1),
@@ -640,7 +666,10 @@ impl Meta {
             let (k, v) = guard.into_inner()?;
             let (e, first) = decode_tail_key(&k)?;
             if e < epoch {
-                doomed.push(k.to_vec());
+                match keep_older {
+                    true => survivor = Some(survivor.map_or((e, first), |s| s.min((e, first)))),
+                    false => doomed.push(k.to_vec()),
+                }
                 continue;
             }
             if first > stop {
@@ -669,7 +698,7 @@ impl Meta {
                 survivor = Some(survivor.map_or((e, first), |s| s.min((e, first))));
             }
         }
-        // Every live key of `epoch` (and no older epoch) is at or above
+        // Every live key of `epoch` (and of an older one that stays) is at or above
         // the lowest survivor; with none, a later append begins above
         // what the holder shipped through.
         *floor = Some(survivor.unwrap_or((epoch, through.saturating_add(1))));
@@ -1765,6 +1794,9 @@ mod tests {
             Some((3, txs[2].first))
         );
         // A newer epoch's trim clears the older epoch from the floor up.
+        assert!(backup.backup_tail_may_be_older(4) && !backup.backup_tail_may_be_older(3));
+        assert_eq!(backup.backup_trim_epoch(4, 0, &[]).unwrap(), 0);
+        assert!(backup.backup_tail_may_be_older(4), "it stays");
         assert_eq!(backup.backup_trim(4, 0, &[]).unwrap(), 2);
         assert!(backup.backup_tail(3).unwrap().is_empty());
         assert_eq!(*backup.backup_tail_floor.lock().unwrap(), Some((4, 1)));

@@ -92,6 +92,23 @@ fn gate_fact_value(fact: Option<GateFact>) -> String {
     }
 }
 
+/// The fact that `local[key]` holds, as [`gate_fact_value`] wrote it.
+fn read_gate_fact(meta: &Meta, key: &str) -> Result<Option<GateFact>, MetaError> {
+    let Some(v) = Meta::kv_get(meta, key)?.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let bad = || MetaError::Invalid(format!("{key} is not a fact: {v:?}"));
+    let (epoch, tail) = match v.split_once(':') {
+        Some((e, t)) => (e, Some(t)),
+        None => (v.as_str(), None),
+    };
+    let tail = tail.map(|t| t.parse().map_err(|_| bad())).transpose()?;
+    Ok(Some(GateFact {
+        epoch: epoch.parse().map_err(|_| bad())?,
+        tail,
+    }))
+}
+
 pub trait Replica {
     // ---- executing ops (holder side, local fast path, lease path) ----
 
@@ -1104,6 +1121,10 @@ pub trait Replica {
     /// A segment of `epoch` shipped through `through` with journal
     /// `rows`: trim what it confirms (and every older epoch).
     fn backup_trim(&self, epoch: Epoch, through: u64, rows: &[u64]);
+    /// `backup_trim` that leaves the rows of older epochs.
+    fn backup_trim_epoch(&self, epoch: Epoch, through: u64, rows: &[u64]);
+    /// `Meta::backup_tail_may_be_older`.
+    fn backup_tail_may_be_older(&self, epoch: Epoch) -> bool;
     fn backup_clear(&self);
     /// The role ends and its stored rows stay.
     fn backup_role_clear(&self);
@@ -1337,6 +1358,12 @@ pub trait Replica {
     /// execute before it does. `Err`: unreadable; callers fail closed.
     fn takeover_gate_pending(&self) -> Result<Option<GateFact>, MetaError>;
     fn persist_takeover_gate_pending(&self, fact: Option<GateFact>) -> Result<(), MetaError>;
+    /// The last claim of this node that carried a stored tail: the epoch of the lease it
+    /// was about to write, and the epoch of the tail that the lease names. Synced before
+    /// the lease is written, and never cleared: it says nothing once a segment of that
+    /// epoch or a later one is there (`Core::claim_carries`).
+    fn claim_tail(&self) -> Result<Option<GateFact>, MetaError>;
+    fn persist_claim_tail(&self, claim: GateFact) -> Result<(), MetaError>;
     /// The fact, and `local["lease_released"]` cleared, in one durable write.
     fn persist_takeover_gate_claimed(&self, fact: GateFact) -> Result<(), MetaError>;
 }
@@ -2854,6 +2881,14 @@ impl Replica for Meta {
         let _ = Meta::backup_trim(self, epoch, through, rows);
     }
 
+    fn backup_trim_epoch(&self, epoch: Epoch, through: u64, rows: &[u64]) {
+        let _ = Meta::backup_trim_epoch(self, epoch, through, rows);
+    }
+
+    fn backup_tail_may_be_older(&self, epoch: Epoch) -> bool {
+        Meta::backup_tail_may_be_older(self, epoch)
+    }
+
     fn backup_clear(&self) {
         let _ = Meta::backup_clear(self);
     }
@@ -3230,25 +3265,23 @@ impl Replica for Meta {
                 "injected takeover gate fact read fault".into(),
             ));
         }
-        match Meta::kv_get(self, "takeover_gate_pending")? {
-            None => Ok(None),
-            Some(v) if v.is_empty() => Ok(None),
-            Some(v) => {
-                let bad =
-                    || MetaError::Invalid(format!("takeover_gate_pending is not a fact: {v:?}"));
-                let (epoch, tail) = match v.split_once(':') {
-                    Some((e, t)) => (e, Some(t)),
-                    None => (v.as_str(), None),
-                };
-                Ok(Some(GateFact {
-                    epoch: epoch.parse().map_err(|_| bad())?,
-                    tail: match tail {
-                        Some(t) => Some(t.parse().map_err(|_| bad())?),
-                        None => None,
-                    },
-                }))
-            }
+        read_gate_fact(self, "takeover_gate_pending")
+    }
+
+    fn claim_tail(&self) -> Result<Option<GateFact>, MetaError> {
+        #[cfg(test)]
+        if hold_faults::GATE_READ.with(std::cell::Cell::get) {
+            return Err(MetaError::Invalid("injected claim tail read fault".into()));
         }
+        read_gate_fact(self, "claim_tail")
+    }
+
+    fn persist_claim_tail(&self, claim: GateFact) -> Result<(), MetaError> {
+        #[cfg(test)]
+        if hold_faults::GATE_WRITE.with(std::cell::Cell::get) {
+            return Err(MetaError::Invalid("injected claim tail write fault".into()));
+        }
+        Meta::kv_set_durable(self, "claim_tail", &gate_fact_value(Some(claim)))
     }
 
     fn persist_takeover_gate_pending(&self, fact: Option<GateFact>) -> Result<(), MetaError> {

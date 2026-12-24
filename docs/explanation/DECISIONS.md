@@ -4844,6 +4844,19 @@ lease shape.
   owner's disk and streams as before. A node that leaves the roster is
   gated and never resent to (a resend is committed).
 
+**Amended 2026-12-24**: the tail that a claim collected stays with it when a
+segment of an epoch between the tail's and the claim's arrives. Before, that ended
+its hold on the tail as it does for a backup, and the takeover went on without the
+confirmed changes. The claim notes durably which tail it carries before it writes
+the lease (`claim_tail`), so this holds after a restart too.
+
+**Known limit** (open): a claim that collected a tail which its lease names as a plain
+one, and rows of the epoch after it, and that starts again between its lease write and
+its upload, finds only the later of the two in its store. The confirmed changes of the
+older one are then left out; the members' copies stay. It takes two takeovers in a row
+and that restart. The ignored test
+`a_restart_finds_both_tails_that_a_claim_collected` shows it.
+
 **Rejected**: triggering on the fence or the lease shape; sealing every stream
 `(E, s)` and `(E + 1, s)` (it refused the successor's own streams for ever);
 claiming at `E + 1` and deduplicating against the transferee's rows (identity

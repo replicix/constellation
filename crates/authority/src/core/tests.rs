@@ -94758,6 +94758,369 @@ mod kept_fetch {
         }
     }
 
+    /// When the claimant comes to read the segment that the dead holder had written: only
+    /// its marker, for a tail that it had not shipped yet.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Late {
+        /// It reads the log to its head, with the tail collected.
+        BeforeTheLease,
+        /// Its own marker finds the place in the log taken.
+        BeforeItsMarker,
+        /// It started again right after its lease write, and reads the log then.
+        AfterARestart,
+        /// The same, before its record of the takeover named the tail.
+        AfterARestartWithoutTheTailsEpoch,
+        /// The same, before it heard that its lease write had landed.
+        AfterARestartWithoutAnAnswer,
+    }
+
+    impl Late {
+        fn restarts(self) -> bool {
+            !matches!(self, Late::BeforeTheLease | Late::BeforeItsMarker)
+        }
+    }
+
+    /// Node 7 takes over from node 6, which had taken the tail of epoch 1 over and died
+    /// before it shipped it. The segment of node 6's epoch reaches node 7 `late`.
+    /// With `both`, the members also kept a row of node 6's own epoch.
+    fn claims_with_a_late_marker(kept: bool, late: Late, both: bool) -> Harness {
+        let mut lease = left_by_6(true);
+        lease.inherited_tail = Some(Box::new(older_tail(kept)));
+        let marker = LogRecord::TailFollowsThrough {
+            prev_epoch: 1,
+            through: 4,
+        };
+        let segment = crate::segment::encode(6, 2, 0, &[], &[], &[marker]).unwrap();
+        let mut peers = if both {
+            group_of_two_epochs()
+        } else {
+            older_group()
+        };
+        let mut h = Harness::new(7);
+        h.core.cfg.kept_fetch_skipped = false;
+        h.core.cfg.takeover_promise_check = false;
+        h.core.cfg.epoch_slack = 1;
+        h.watch(&lease);
+        let issued = h.clk().wait;
+        h.step(roster_ev(vec![1, 2, 4, 6], issued));
+        h.advance(10);
+        let mut out = acquire(&mut h, &lease);
+        let (mut won, mut there) = (None, late == Late::BeforeTheLease);
+        for _ in 0..80 {
+            h.settle(&mut out);
+            let now = std::mem::take(&mut out);
+            for (op, req) in s3_ops(&now) {
+                let result = match req {
+                    S3Op::SegmentRun { from: 1, .. } if there => {
+                        S3Result::SegmentRun(Ok(vec![(1, segment.clone())]))
+                    }
+                    S3Op::SegmentPut { seq: 1, .. } if !late.restarts() => {
+                        there = true;
+                        S3Result::SegmentPut(Err(CasFailure::Conflict))
+                    }
+                    _ => answer_from_bucket(req, &lease, &mut won),
+                };
+                if late.restarts() && !there && won.is_some() {
+                    let written = won.take().expect("it wrote the lease");
+                    if late != Late::AfterARestartWithoutAnAnswer {
+                        // (What it does next is lost.)
+                        let _ = h.step(Event::S3 { op, result });
+                        let epoch = written.epoch;
+                        let named = h.meta.takeover_gate_pending().unwrap();
+                        assert_eq!(named.map(|f| (f.epoch, f.tail)), Some((epoch, Some(1))));
+                        if late == Late::AfterARestartWithoutTheTailsEpoch {
+                            let fact = crate::replica::GateFact { epoch, tail: None };
+                            h.meta.persist_takeover_gate_pending(Some(fact)).unwrap();
+                        }
+                    }
+                    restarted(&mut h);
+                    h.watch(&written);
+                    lease = written;
+                    there = true;
+                    out = h.step(Event::Control {
+                        op: OpId(701),
+                        req: Control::Acquire,
+                    });
+                    break;
+                }
+                out.extend(h.step(Event::S3 { op, result }));
+            }
+            for a in &now {
+                if let Action::UploadDirtyChunks { op, .. } = a {
+                    let result = UploadResult::Done { held: 0 };
+                    out.extend(h.step(Event::UploadsDone { op: *op, result }));
+                }
+            }
+            for (to, msg) in sends(&now) {
+                let peer = peers.iter_mut().find(|(n, _)| *n == to);
+                let (Some((_, p)), PeerMsg::SealTail { .. }) = (peer, msg) else {
+                    continue;
+                };
+                let msg = msg.clone();
+                for (back, msg) in sends(&p.step(Event::Peer { from: 7, msg })) {
+                    if back == 7 {
+                        let msg = msg.clone();
+                        out.extend(h.step(Event::Peer { from: to, msg }));
+                    }
+                }
+            }
+        }
+        assert!(
+            there && h.core.ship.head_seq >= 1,
+            "premise: it read node 6's segment"
+        );
+        h
+    }
+
+    /// What a claim notes of its tail holds for the segments below the epoch of its lease:
+    /// with that epoch or a later one, the tail is in the log's hands. Unreadable: it stays.
+    #[test]
+    fn a_claims_tail_is_its_own_below_its_leases_epoch() {
+        use crate::replica::{hold_faults::GATE_READ, GateFact};
+        let h = Harness::new(7);
+        assert!(!h.core.claim_carries(1, 2, &h.meta));
+        for (tail, epoch, above, stays) in [
+            (1, 1, 2, true),
+            (1, 2, 3, true),
+            (1, 1, 4, false),
+            (1, 1, 5, false),
+            (2, 1, 3, false),
+        ] {
+            let claim = GateFact {
+                epoch: 4,
+                tail: Some(tail),
+            };
+            h.meta.persist_claim_tail(claim).unwrap();
+            let says = h.core.claim_carries(epoch, above, &h.meta);
+            assert_eq!(says, stays, "tail {tail}, stored {epoch}, segment {above}");
+        }
+        GATE_READ.with(|f| f.set(true));
+        let says = h.core.claim_carries(1, 5, &h.meta);
+        GATE_READ.with(|f| f.set(false));
+        assert!(says);
+    }
+
+    /// The note names the oldest tail of the claim, also when the node writes the same
+    /// lease again and names only its own rows in it.
+    #[test]
+    fn a_claims_note_names_its_oldest_tail() {
+        use crate::replica::GateFact;
+        let h = Harness::new(7);
+        let mut lease = lease_of(7, 4, 0);
+        for (epoch, tail, noted) in [(4, 2, 2), (4, 4, 2), (4, 1, 1), (6, 4, 4)] {
+            lease.epoch = epoch;
+            lease.inherited_tail = Some(Box::new(InheritedTail {
+                epoch: tail,
+                ..older_tail(false)
+            }));
+            assert!(h.core.note_claim_tail(&lease, &h.meta));
+            let tail = Some(noted);
+            assert_eq!(h.meta.claim_tail().unwrap(), Some(GateFact { epoch, tail }));
+        }
+        let mut h = h;
+        for (through, noted) in [(0, 4), (3, 1)] {
+            h.core.bk.fetched = vec![crate::core::seal_tail::FetchedTail {
+                epoch: 1,
+                config_version: 1,
+                members: vec![2, 4],
+                through,
+                kept_owner: None,
+            }];
+            assert!(h.core.note_claim_tail(&lease, &h.meta));
+            let (epoch, tail) = (6, Some(noted));
+            assert_eq!(h.meta.claim_tail().unwrap(), Some(GateFact { epoch, tail }));
+        }
+    }
+
+    /// A claim that lost the lease leaves a note. It holds the stored tail no longer than
+    /// until this node reads the other's lease, also when that has a lower epoch.
+    #[test]
+    fn the_note_of_a_lost_claim_ends() {
+        for lower in [false, true] {
+            let mut lease = left_by_6(true);
+            lease.inherited_tail = Some(Box::new(older_tail(false)));
+            let (mut h, mut peers) = (Harness::new(7), older_group());
+            h.core.cfg.takeover_promise_check = false;
+            h.core.cfg.epoch_slack = 1;
+            if lower {
+                h.core.bk.sealed = 3;
+            }
+            h.watch(&lease);
+            h.advance(10);
+            let mut out = acquire(&mut h, &lease);
+            let mut other: Option<Lease> = None;
+            for _ in 0..80 {
+                h.settle(&mut out);
+                let now = std::mem::take(&mut out);
+                for (op, req) in s3_ops(&now) {
+                    let result = match (req, &other) {
+                        (S3Op::LeaseSwap { lease: sent, .. }, None) => {
+                            assert_eq!(sent.epoch, if lower { 4 } else { 3 }, "premise");
+
+                            let won = lease_of(4, 3, h.now.0 + 600_000);
+                            other = Some(won);
+                            S3Result::LeasePut(Err(CasFailure::Conflict))
+                        }
+                        (S3Op::LeaseGet, Some(o)) => {
+                            S3Result::LeaseGet(Ok(Some((o.clone(), tag()))))
+                        }
+                        _ => answer_from_bucket(req, &lease, &mut None),
+                    };
+                    out.extend(h.step(Event::S3 { op, result }));
+                }
+                for (to, msg) in sends(&now) {
+                    let peer = peers.iter_mut().find(|(n, _)| *n == to);
+                    let (Some((_, p)), PeerMsg::SealTail { .. }) = (peer, msg) else {
+                        continue;
+                    };
+                    let msg = msg.clone();
+                    for (back, msg) in sends(&p.step(Event::Peer { from: 7, msg })) {
+                        if back == 7 {
+                            let msg = msg.clone();
+                            out.extend(h.step(Event::Peer { from: to, msg }));
+                        }
+                    }
+                }
+            }
+            let other = other.expect("premise: it wrote the lease");
+            assert!(h.core.lease.held.is_none(), "lower {lower}");
+            assert!(h.meta.claim_tail().unwrap().is_some());
+            h.core.backup_note_segment(other.epoch, 0, &[], &h.meta);
+            if h.core.bk.role.is_some() {
+                assert!(lower, "a segment of the claim's own epoch ends it");
+                assert!(watch_reads(&mut h, &other));
+            }
+            assert!(h.core.bk.role.is_none(), "lower {lower}");
+            assert!(h.meta.backup_tail(1).unwrap().is_empty(), "lower {lower}");
+            assert_eq!(h.meta.member_copy_held(1), Some(true), "lower {lower}");
+        }
+    }
+
+    /// A claim that cannot note which tail it carries writes no lease.
+    #[test]
+    fn a_claim_that_cannot_note_its_tail_ends() {
+        use crate::replica::hold_faults::GATE_WRITE;
+        for fails in [false, true] {
+            let mut lease = left_by_6(true);
+            lease.inherited_tail = Some(Box::new(older_tail(false)));
+            let (mut h, mut peers) = (Harness::new(7), older_group());
+            h.core.cfg.takeover_promise_check = false;
+            h.core.cfg.epoch_slack = 1;
+            h.watch(&lease);
+            h.advance(10);
+            let out = acquire(&mut h, &lease);
+            GATE_WRITE.with(|f| f.set(fails));
+            let all = go_on(&mut h, out, &lease, &mut peers, Uploads::Unanswered);
+            GATE_WRITE.with(|f| f.set(false));
+            let swaps = s3_ops(&all).into_iter();
+            let swaps = swaps.filter(|(_, op)| matches!(op, S3Op::LeaseSwap { .. }));
+            assert_eq!(swaps.count() == 0, fails);
+        }
+    }
+
+    /// The backup watch read the lease before the claim began, and the answer comes when
+    /// the claim has its tail: in it this node is no backup (any more). Fails before: the
+    /// tail was deleted, or became a member copy, and the lease that the claim wrote named
+    /// none.
+    #[test]
+    fn an_old_lease_read_does_not_end_a_collected_tail() {
+        let mut lease = left_by_6(true);
+        lease.inherited_tail = Some(Box::new(older_tail(false)));
+        let mut same_epoch = lease_of(6, 1, 0);
+        same_epoch.config_version = 9;
+        let later = lease_of(6, 2, 0);
+        for old in [same_epoch, later] {
+            let (mut h, mut peers) = (Harness::new(7), older_group());
+            h.core.cfg.takeover_promise_check = false;
+            h.core.cfg.epoch_slack = 1;
+            h.watch(&lease);
+            h.advance(10);
+            let mut read = Vec::new();
+            let watch = h
+                .core
+                .issue_s3(S3Op::LeaseGet, S3For::TakeoverGet, &mut read);
+            let mut out = acquire(&mut h, &lease);
+            let (mut won, mut answered) = (None, false);
+            for _ in 0..80 {
+                h.settle(&mut out);
+                let now = std::mem::take(&mut out);
+                for (op, req) in s3_ops(&now) {
+                    if !answered && !h.core.bk.fetched.is_empty() {
+                        assert!(won.is_none(), "premise: before the lease write");
+                        answered = true;
+                        let result = S3Result::LeaseGet(Ok(Some((old.clone(), tag()))));
+                        out.extend(h.step(Event::S3 { op: watch, result }));
+                    }
+                    let result = answer_from_bucket(req, &lease, &mut won);
+                    out.extend(h.step(Event::S3 { op, result }));
+                }
+                for (to, msg) in sends(&now) {
+                    let peer = peers.iter_mut().find(|(n, _)| *n == to);
+                    let (Some((_, p)), PeerMsg::SealTail { .. }) = (peer, msg) else {
+                        continue;
+                    };
+                    let msg = msg.clone();
+                    for (back, msg) in sends(&p.step(Event::Peer { from: 7, msg })) {
+                        if back == 7 {
+                            let msg = msg.clone();
+                            out.extend(h.step(Event::Peer { from: to, msg }));
+                        }
+                    }
+                }
+            }
+            assert!(answered, "premise: the old read was answered");
+            let written = won.expect("a claim");
+            assert_eq!(named(&written), Some((1, 4)), "read epoch {}", old.epoch);
+            assert_eq!(reshipped(&h), [(1, 1), (1, 3)], "read epoch {}", old.epoch);
+        }
+    }
+
+    /// What is wrong after `claims_with_a_late_marker`: it has the lease and has shipped
+    /// every collected row, or this says what it has.
+    fn wrong_with_a_late_marker(kept: bool, late: Late, both: bool) -> Option<String> {
+        let h = claims_with_a_late_marker(kept, late, both);
+        let holds = h.core.lease.held.is_some();
+        let rows = reshipped(&h);
+        let mut all = vec![(1, 1), (1, 3)];
+        all.extend(both.then_some((2, 1)));
+        (!holds || rows != all)
+            .then(|| format!("{late:?}, kept {kept}, both {both}: holds {holds}, {rows:?}"))
+    }
+
+    /// The tail that a claim collected stays the claim's when a segment of a later epoch
+    /// arrives: that ends the role of a backup, and this node is none any more. Fails
+    /// before: the tail went into a member copy, and the takeover went on without it.
+    /// (One combination is open: `a_restart_finds_both_tails_that_a_claim_collected`.)
+    #[test]
+    fn a_collected_tail_stays_with_the_claim_when_the_dead_holders_segment_arrives() {
+        let mut wrong = Vec::new();
+        for late in [
+            Late::BeforeTheLease,
+            Late::BeforeItsMarker,
+            Late::AfterARestart,
+            Late::AfterARestartWithoutTheTailsEpoch,
+            Late::AfterARestartWithoutAnAnswer,
+        ] {
+            for (kept, both) in [(false, false), (true, false), (false, true), (true, true)] {
+                if !(both && !kept && late.restarts()) {
+                    wrong.extend(wrong_with_a_late_marker(kept, late, both));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// OPEN (ADR-51, known limit): a claim collected a plain tail and a row of the epoch
+    /// after it, and starts again after its lease write. It finds only the later one in its
+    /// store and ships that alone: the confirmed changes of the older one are left out. It
+    /// needs no late segment. Not solved here, so this fails.
+    #[test]
+    #[ignore = "open: a restart leaves out the older of two collected tails (ADR-51, known limit)"]
+    fn a_restart_finds_both_tails_that_a_claim_collected() {
+        let wrong = wrong_with_a_late_marker(false, Late::AfterARestart, true);
+        assert_eq!(wrong, None);
+    }
+
     /// `h` goes on from `out`: S3 has `lease`, `peers` answer its seals.
     fn go_on(
         h: &mut Harness,
