@@ -41462,6 +41462,176 @@ mod locks {
         }
     }
 
+    /// Node 2 wrote a file under its grant and was killed; the write is still
+    /// on its way. Its next process asks for the lock, gives up, and releases
+    /// the late answer although it knows nothing of that write. Node 4 gets the
+    /// lock and writes. The older write must not land over that one, neither at
+    /// the owner that made the grant nor at a delegate the grant moved to.
+    /// (`write_first`: the write before the new process asks. It lands.)
+    #[test]
+    fn a_write_of_a_killed_process_never_lands_after_its_successors_release() {
+        for moved in [false, true] {
+            for write_first in [true, false] {
+                let case = format!("moved {moved}, write first {write_first}");
+                let ttl_ms = 20_000;
+                let (mut root, _, f) = carry_root(ttl_ms);
+                let out = request_inc(&mut root, 2, 1, 7, f, X, true);
+                let (g1, ttl) = granted(&lock_replies(&out)[0].2);
+                let window = root.now.0 + ttl as i64 - 1_000;
+                let (mut own, f) = if moved {
+                    let (mut d, _, f, req) = carry_delegate(ttl_ms);
+                    let of_2 = constellation_meta::locks::GrantWire {
+                        id: g1,
+                        node: 2,
+                        ino: f,
+                        mode: X,
+                        until_ms: d.now.0 + ttl as i64 + 1_000,
+                        recalled: false,
+                        gen: 0,
+                        confirmed: constellation_meta::locks::Grant::MINTED,
+                        settled: true,
+                        lapsed: false,
+                    };
+                    handoff_to(&mut d, req, vec![of_2], vec![]);
+                    assert!(d.meta.locks().get(g1).is_some(), "not moved");
+                    (d, f)
+                } else {
+                    (root, f)
+                };
+                let write = |own: &mut Harness, from, req, mtime, grant| {
+                    let out = own.step_archived(Event::Peer {
+                        from,
+                        msg: PeerMsg::MutateRequest {
+                            req: OpId(req),
+                            rid: peer_rid(from, 1),
+                            op: setattr_mtime(f, mtime),
+                            acked_through: 0,
+                            deps: Position::ZERO,
+                            tag: token(grant, window),
+                            applied: 0,
+                            settle: false,
+                            routed_gen: if moved { 7 } else { 0 },
+                            touched_gen: 0,
+                            inbox_ever: false,
+                            echo: None,
+                            df: Default::default(),
+                        },
+                    });
+                    // (Not its reply: a delegate answers once the root has the row.)
+                    let outcome = own.meta.completed_outcome(peer_rid(from, 1)).unwrap();
+                    let refused = outcome
+                        == Some(constellation_meta::CompletedOutcome::Refused {
+                            code: crate::core::client::LAPSED_CODE,
+                        });
+                    (refused, format!("{outcome:?} {out:?}"))
+                };
+                own.advance(100);
+                if write_first {
+                    let (refused, out) = write(&mut own, 2, 21, 2, g1);
+                    assert!(!refused, "{case}: {out}");
+                    assert_eq!(mtime(&own, f), 2, "{case}: {out}");
+                    continue;
+                }
+                let out = request_inc(&mut own, 2, 2, 8, f, X, true);
+                let (g2, _) = granted(&lock_replies(&out)[0].2);
+                assert_ne!(g1, g2);
+                own.advance(10);
+                request(&mut own, 4, 9, f, X, true);
+                own.advance(10);
+                let out = release_of(&mut own, 2, f, g2);
+                let gs = grants_to(&out);
+                let [(4, g4)] = gs.as_slice() else {
+                    panic!("{case}: node 4 is next: {out:?}")
+                };
+                let (refused, out) = write(&mut own, 4, 22, 4, *g4);
+                assert!(!refused, "{case}: {out}");
+                assert_eq!(mtime(&own, f), 4, "{case}: {out}");
+                own.advance(10);
+                assert!(own.now.0 < window, "{case}: its window must be open");
+                let (refused, out) = write(&mut own, 2, 23, 2, g1);
+                assert_eq!(mtime(&own, f), 4, "{case}: node 4's write stands");
+                assert!(refused, "{case}: {out}");
+            }
+        }
+    }
+
+    /// The same write, still in the killed process's replay queue. The next
+    /// process releases the late answer before it has sent the write. The write
+    /// is refused then, and its content is not lost: it becomes a conflict copy.
+    #[test]
+    fn a_queued_write_refused_after_a_late_answers_release_becomes_a_conflict_copy() {
+        let mut r = requester();
+        let MutateOp::Create { ino, .. } = r.create("x") else {
+            unreachable!()
+        };
+        let rid = Rid {
+            node: 2,
+            incarnation: 0,
+            seq: 9,
+        };
+        let content = commit_of(ino, None, b"kept");
+        let of_the_dead = token(GrantId { node: 1, seq: 1 }, r.now.0 + 60_000);
+        r.meta.queue_replay(rid, &content, &of_the_dead).unwrap();
+        let old = timed_out_request(&mut r, 50, ino);
+        let g = GrantId { node: 1, seq: 3 };
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockRecall {
+                req: OpId(903),
+                ino,
+                grant: g,
+            },
+        });
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(3),
+            },
+        });
+        assert_eq!(releases_of(&out), vec![(1, g)], "{out:?}");
+        let mut sent = None;
+        let mut out = Vec::new();
+        for _ in 0..20 {
+            out.clear();
+            r.core.on_drain_tick(r.clk(), &r.meta, &mut out);
+            sent = sends(&out).into_iter().find_map(|(_, m)| match m {
+                PeerMsg::MutateRequest { req, rid: of, .. } if *of == rid => Some(*req),
+                _ => None,
+            });
+            if sent.is_some() {
+                break;
+            }
+            r.advance(500);
+        }
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::MutateReply {
+                req: sent.unwrap_or_else(|| panic!("not sent: {out:?}")),
+                outcome: MutateOutcome::LockLapsed,
+                base: None,
+                position: Position::ZERO,
+                gen: 0,
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed: false,
+                non_stealable: false,
+                stamp: None,
+            },
+        });
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::ConflictCopy { op, .. } if *op == content)),
+            "{out:?}"
+        );
+        assert_eq!(r.core.stats.replay_conflicts, 1);
+        let queued = r.meta.pending_replays().unwrap();
+        assert!(
+            queued.iter().any(|q| q.rid == rid && q.refused.is_some()),
+            "kept until its copy is made: {queued:?}"
+        );
+    }
+
     /// The takeover gate's local replay checks the token too.
     #[test]
     fn a_local_replay_under_a_lapsed_grant_is_refused() {
