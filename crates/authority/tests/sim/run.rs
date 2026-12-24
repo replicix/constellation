@@ -287,6 +287,14 @@ pub enum FaultKind {
         within_ms: u64,
         restart_ms: Option<u64>,
     },
+    /// Once the holder `node` has sealed its own epoch for a claimant (waiting up to
+    /// `within_ms`): crash every other node, back after `restart_ms`, so that no claim
+    /// uses the rows it gave and `node` can take its lease again.
+    CrashPeersWhenSealed {
+        node: NodeId,
+        within_ms: u64,
+        restart_ms: u64,
+    },
     /// Q-STALE-ROOT-ANSWER (directed): once `node` holds the lease and its
     /// takeover gate has settled a peer's rid as the root
     /// (`Stats::gate_settles_answered`: a root row of its unshipped journal),
@@ -6471,6 +6479,43 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 },
                 log.clone(),
             ))
+            .await;
+        }
+        FaultKind::CrashPeersWhenSealed {
+            node,
+            within_ms,
+            restart_ms,
+        } => {
+            let sealed = || cluster.get(node).view().stats.seal_tail_holder > 0;
+            for _ in 0..within_ms {
+                if sealed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if !sealed() {
+                note(format!(
+                    "t={} crash-peers-when-sealed: nobody asked node {node} for its tail",
+                    fault.at_ms
+                ));
+                return;
+            }
+            note(format!(
+                "t={} node {node} sealed its own epoch: crash the others",
+                cluster.env.clock.elapsed_ms()
+            ));
+            let crash = |peer| ScheduledFault {
+                at_ms: 0,
+                kind: FaultKind::CrashNode {
+                    node: peer,
+                    restart_ms: Some(restart_ms),
+                    keep_journal: true,
+                },
+            };
+            let peers = cluster.ids().into_iter().filter(|n| *n != node);
+            futures::future::join_all(
+                peers.map(|n| Box::pin(run_fault(cluster.clone(), crash(n), log.clone()))),
+            )
             .await;
         }
         FaultKind::CutWhenGateSettled {

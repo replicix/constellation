@@ -468,6 +468,7 @@ fn replay_seed() {
         Ok("acks3-runtime-lag-timers-first") => timers_first(acks3_runtime_lag_config()),
         Ok("backup-hot") => backup_hot_config(),
         Ok("placement-hot") => placement_hot_config(),
+        Ok("reclaimed-before-the-ship") => reclaimed_before_the_ship_config(),
         // `long_backup`'s odd seeds: the same, under `ack=s3`.
         Ok("long-acks3") => SimConfig {
             core: std::sync::Arc::new(sim::run::ack_s3_core_config),
@@ -7679,6 +7680,56 @@ fn backup_hot_config() -> SimConfig {
     }
 }
 
+/// The root writes in `d1` and hands it to node 2, which goes on there, but the root's
+/// writes to S3 fail. A claimant asks it for its rows, so it gives its own epoch up,
+/// and then the other nodes die before one of them has the lease. The root takes its
+/// lease again, at the next epoch: its own rows go into the journal anew, and the
+/// appended rows of the delegate stand on them.
+fn reclaimed_before_the_ship_config() -> SimConfig {
+    let at = |at_ms, kind| ScheduledFault { at_ms, kind };
+    let cut = |at_ms, pattern, for_ms| {
+        let rule = Rule::new(
+            Some(1),
+            OpKind::Put,
+            pattern,
+            When::From(1),
+            Fault::Status(500),
+        );
+        at(at_ms, FaultKind::S3RuleFor { rule, for_ms })
+    };
+    SimConfig {
+        nodes: 3,
+        clients_per_node: 2,
+        ops_per_client: 60,
+        names: 3,
+        random_faults: 0,
+        dirs: vec!["d1".into(), "d2".into()],
+        cross_ratio: 0.0,
+        core: std::sync::Arc::new(sim::run::deleg_backup_core_config),
+        faults: vec![
+            cut(2_500, "log/", 20_000),
+            at(
+                3_000,
+                FaultKind::DelegateDir {
+                    dir: "d1".into(),
+                    within_ms: 3_000,
+                    sticky: true,
+                },
+            ),
+            cut(5_000, "leases/", 17_500),
+            at(
+                5_000,
+                FaultKind::CrashPeersWhenSealed {
+                    node: 1,
+                    within_ms: 20_000,
+                    restart_ms: 25_000,
+                },
+            ),
+        ],
+        ..SimConfig::default()
+    }
+}
+
 /// `backup-hot` with the placement on over two directories the four
 /// nodes share unevenly (renames crossing between them): the root
 /// executes names in a directory before the placement delegates it, and
@@ -10215,6 +10266,7 @@ fn base_config(label: &str) -> SimConfig {
         "delegated-core-stall-root-recall" => delegated_core_stall_root_recall_config(),
         "delegated-core-stall-root-recall-open" => delegated_core_stall_root_recall_open_config(),
         "placement-hot" => placement_hot_config(),
+        "reclaimed-before-the-ship" => reclaimed_before_the_ship_config(),
         "delegated-fast-path" => delegated_fast_path_config(),
         "delegated-fast-path-unchecked" => delegated_fast_path_unchecked_config(),
         "backup-hot" => backup_hot_config(),
