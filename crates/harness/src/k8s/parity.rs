@@ -355,6 +355,10 @@ pub const SKIPPED: &[(&str, Skip)] = &[
         ),
     ),
     (
+        "rw-mount-name-taken",
+        Skip::Local(&["mounts snapshot views of a local mount", P2P_OFF]),
+    ),
+    (
         "snapshot-sparse",
         Skip::Local(&["mounts snapshot views of a local mount"]),
     ),

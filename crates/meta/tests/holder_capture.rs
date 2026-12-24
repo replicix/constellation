@@ -182,6 +182,9 @@ fn every_journaled_api_is_captured_and_rolls_back_byte_for_byte() {
     assert_captured(&meta, "write_quota", |m| {
         m.write_quota(Some(1 << 30)).unwrap()
     });
+    let source = constellation_meta::snapshot_id("/d", "snap0");
+    meta.record_snapshot(&SnapshotRow::new(&source, "/d", "snap0", "abc", 0))
+        .unwrap();
     assert_captured(&meta, "eager_clone", |m| {
         m.eager_clone(
             "/d",

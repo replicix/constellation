@@ -199,6 +199,9 @@ fn every_mutating_api_dirties_the_keys_it_changes() {
         meta.write_quota(Some(1 << 30)).unwrap();
     });
 
+    let source = constellation_meta::snapshot_id("/src", "snap1");
+    meta.record_snapshot(&SnapshotRow::new(&source, "/src", "snap1", "abc", 0))
+        .unwrap();
     step!(meta, "eager_clone", {
         meta.eager_clone(
             "/src",

@@ -743,8 +743,14 @@ fn a_forward_is_not_sent_when_its_chunks_cannot_be_enrolled() {
     assert_eq!(pending().unwrap(), [ChunkHash::of(&bytes)]);
 }
 
-/// A clone of `ino`'s content, out of the snapshot `/@{name}`.
+/// A clone of `ino`'s content, out of the snapshot `/@{name}`: one that is there, or one
+/// that is deleted right after.
 fn clone_file(e: &Env, name: &str, ino: Ino) {
+    let id = constellation_meta::snapshot_id("/", name);
+    let kept = e.meta.snapshot_by_id(&id).unwrap().is_some();
+    if !kept {
+        snapshot(e, name);
+    }
     let spec = |parent_index, name: &str, kind, size, manifest| constellation_meta::CloneSpec {
         parent_index,
         name: name.into(),
@@ -772,6 +778,9 @@ fn clone_file(e: &Env, name: &str, ino: Ino) {
             ],
         )
         .unwrap();
+    if !kept {
+        assert!(e.meta.delete_snapshot("/", name).unwrap());
+    }
 }
 
 fn snapshot(e: &Env, name: &str) {

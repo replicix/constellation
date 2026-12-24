@@ -583,6 +583,8 @@ pub struct SessionStats {
     /// Writes refused unwritten under the writer lock because what had admitted them
     /// was over (`store::journal::WriteAdmission`): each went through the core.
     pub refused_at_write: u64,
+    /// Clones applied over another entry of their name.
+    pub clones_over_entry: u64,
     /// Plan 43 C1-2 (D4): fast-path answers given with the gate off whose
     /// rows were re-tagged `Lone`.
     pub fast_acks_downgraded: u64,
@@ -1351,6 +1353,10 @@ impl SessionState {
         if n > 0 {
             self.stats.lock().unwrap().floor_truncated += n;
         }
+    }
+
+    pub fn count_clone_over_entry(&self) {
+        self.stats.lock().unwrap().clones_over_entry += 1;
     }
 
     pub fn count_refused_at_write(&self) {

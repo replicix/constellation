@@ -2075,30 +2075,14 @@ impl EngineControl {
     ) -> std::result::Result<String, String> {
         let (path, name) = snapshot::split_selector(selector).map_err(|error| error.to_string())?;
         self.acquire_namespace_barrier(&path)?;
-        let snapshots = self.snapshots.clone();
-        let destination = destination.to_string();
-        let ack = self.control_ack();
         tokio::task::block_in_place(|| {
-            // (`block_on` polls on this thread, and the clone's one
-            // transaction is the last thing it does.)
-            let (result, waits) = ack.journal(self.lease.admit(), || {
-                self.rt
-                    .block_on(snapshots.clone_to(&path, &name, &destination))
-            });
-            let _ = self.sync_tx.send(sync::SyncRequest::Nudge);
-            // "Exists" may be a first attempt's clone that nobody has
-            // confirmed yet: it waits too.
-            let exists = |error: &anyhow::Error| {
-                matches!(
-                    error.downcast_ref(),
-                    Some(constellation_meta::MetaError::Exists)
-                )
-            };
-            if result.as_ref().err().is_none_or(exists) {
-                ack.wait(waits, "ls <mount point>/<destination>")
-                    .map_err(|unknown| unknown.to_string())?;
-            }
-            result.map_err(|error| format!("{error:#}"))
+            self.control_ack().clone_snapshot(
+                &self.rt,
+                &self.snapshots,
+                (&path, &name),
+                destination,
+                crate::control_ack::CLONE_LEASE_WAIT,
+            )
         })
     }
 

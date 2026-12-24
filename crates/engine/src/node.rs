@@ -2223,11 +2223,30 @@ impl Engine {
                         snapshot::normalize_path(&format!("{parent}/{clone_name}"))
                     }
                 };
-                self.rt.block_on(self.snapshots.clone_to(
-                    source_path,
-                    snapshot_name,
+                let ack = crate::control_ack::ControlAck {
+                    meta: self.meta.clone(),
+                    tx: self.sync_tx.clone(),
+                    lease: self.lease.clone(),
+                };
+                let forwards = self.core_status.lock().unwrap().authority.forwards();
+                let lease_wait = if forwards {
+                    Duration::ZERO
+                } else {
+                    crate::control_ack::CLONE_LEASE_WAIT
+                };
+                ack.clone_snapshot(
+                    &self.rt,
+                    &self.snapshots,
+                    (source_path, snapshot_name),
                     &destination,
-                ))?;
+                    lease_wait,
+                )
+                .map_err(|error| {
+                    if spec.ephemeral && crate::control_ack::is_unknown(&error) {
+                        tracing::warn!(path = %destination, "an ephemeral clone may stay behind: if the directory is there, delete it by hand");
+                    }
+                    anyhow::Error::msg(error)
+                })?;
                 if spec.ephemeral {
                     ephemeral_clone = Some(destination.clone());
                 }
@@ -2323,7 +2342,7 @@ impl Engine {
             _ => view.set_subtree_root(&mounted_path),
         };
         if let Err(error) = rooted {
-            self.remove_ephemeral(ephemeral_clone.as_deref());
+            self.remove_ephemeral(&view, ephemeral_clone.as_deref());
             return Err(error);
         }
         view.apply_spec(&spec);
@@ -2428,7 +2447,7 @@ impl Engine {
             (entry, views.is_empty())
         };
         if let Some(entry) = entry {
-            self.remove_ephemeral(entry.ephemeral_clone.as_deref());
+            self.remove_ephemeral(view, entry.ephemeral_clone.as_deref());
         }
         now_empty
     }
@@ -2454,10 +2473,12 @@ impl Engine {
         self.views.lock().unwrap().remove(&id);
     }
 
-    fn remove_ephemeral(&self, path: Option<&str>) {
+    fn remove_ephemeral(&self, view: &View, path: Option<&str>) {
         if let Some(path) = path {
-            if let Err(e) = remove_live_subtree(&self.meta, path) {
-                tracing::warn!(error = %e, path, "removing ephemeral clone failed");
+            let removed =
+                tokio::task::block_in_place(|| remove_live_subtree(&self.meta, view, path));
+            if let Err(e) = removed {
+                tracing::warn!(error = %e, path, "an ephemeral clone stays behind, whole or in part: delete the directory by hand");
             }
         }
     }
@@ -3617,23 +3638,38 @@ pub(crate) fn some_files(files: &[String]) -> String {
     said
 }
 
-/// Remove the live subtree at `path` (an ephemeral clone).
-fn remove_live_subtree(meta: &Meta, path: &str) -> Result<()> {
+/// The longest that closing a view goes on deleting its ephemeral clone. (One deletion
+/// that finds no sequencer ends with the deadline of any mutation, and is the last.)
+const EPHEMERAL_REMOVE_MAX: Duration = Duration::from_secs(30);
+
+/// Remove the live subtree at `path` (an ephemeral clone), each entry as an application
+/// on `view` would: this node need not hold the write lease. Stops at the first failure.
+fn remove_live_subtree(meta: &Meta, view: &View, path: &str) -> Result<()> {
+    use constellation_meta::MutateOp;
     let ino = meta
         .resolve_path(path)?
         .with_context(|| format!("clone path {path} disappeared"))?;
-    fn clear(meta: &Meta, ino: u64) -> Result<()> {
+    let started = Instant::now();
+    let run = |op: MutateOp| {
+        if started.elapsed() > EPHEMERAL_REMOVE_MAX {
+            bail!("still deleting {path} after {EPHEMERAL_REMOVE_MAX:?}");
+        }
+        view.mutate_op(ino, op)
+            .map_err(|code| anyhow::anyhow!("removing an entry of {path}: {code:?}"))
+    };
+    fn clear(meta: &Meta, ino: u64, run: &impl Fn(MutateOp) -> Result<()>) -> Result<()> {
         for entry in constellation_meta::MetaStore::readdir(meta, ino)? {
+            let (parent, name) = (ino, entry.name);
             if entry.kind == constellation_fs_core::InodeKind::Dir {
-                clear(meta, entry.ino)?;
-                constellation_meta::MetaStore::rmdir(meta, ino, &entry.name)?;
+                clear(meta, entry.ino, run)?;
+                run(MutateOp::Rmdir { parent, name })?;
             } else {
-                constellation_meta::MetaStore::unlink(meta, ino, &entry.name)?;
+                run(MutateOp::Unlink { parent, name })?;
             }
         }
         Ok(())
     }
-    clear(meta, ino)?;
+    clear(meta, ino, &run)?;
     let parent = meta
         .parent_of(ino)?
         .context("ephemeral clone cannot be the filesystem root")?;
@@ -3641,8 +3677,8 @@ fn remove_live_subtree(meta: &Meta, path: &str) -> Result<()> {
         .rsplit('/')
         .find(|part| !part.is_empty())
         .context("ephemeral clone has no basename")?;
-    constellation_meta::MetaStore::rmdir(meta, parent, name)?;
-    Ok(())
+    let name = name.to_string();
+    run(MutateOp::Rmdir { parent, name })
 }
 
 #[cfg(test)]

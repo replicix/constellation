@@ -345,7 +345,10 @@ impl LeaseView {
             .await
             .map_err(|_| "lease acquisition stopped".to_string())??;
         if !progress.acquired {
-            return Err("subtree write lease is held by another node".into());
+            return Err(format!(
+                "subtree write lease is held by another node (node {})",
+                progress.holder
+            ));
         }
         let deadline = tokio::time::Instant::now() + ADMIT_WAIT;
         loop {

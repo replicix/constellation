@@ -11,10 +11,21 @@
 //! The caller is told so, and how to check ([`OutcomeUnknown`]).
 
 use crate::lease::{AdmitGuard, LeaseView};
+use crate::snapshot::SnapshotManager;
 use crate::sync::SyncRequest;
 use crate::view::{AckPath, FastAck};
-use constellation_meta::Meta;
+use constellation_meta::{Meta, MetaError};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long a clone waits for the write lease.
+pub(crate) const CLONE_LEASE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long it waits for its name while another node may still write there.
+const CLONE_NAME_WAIT: Duration = Duration::from_secs(30);
+
+/// How long it waits before it asks for the lease again.
+const CLONE_LEASE_RETRY: Duration = Duration::from_millis(500);
 
 /// How the text of every [`OutcomeUnknown`] starts. An answer from the
 /// lease holder is only a string on the peer path, and most control calls
@@ -116,6 +127,125 @@ impl ControlAck {
         (result, waits)
     }
 
+    /// Clone a snapshot to `destination` under the write lease, and answer once the
+    /// clone is as safe as an acknowledged mutation. Blocks the thread. `lease_wait`:
+    /// none at a node that no other one hands the lease to.
+    pub(crate) fn clone_snapshot(
+        &self,
+        rt: &tokio::runtime::Handle,
+        snapshots: &SnapshotManager,
+        (path, name): (&str, &str),
+        destination: &str,
+        lease_wait: Duration,
+    ) -> Result<String, String> {
+        let source = rt
+            .block_on(snapshots.read_clone(path, name))
+            .map_err(|error| format!("{error:#}"))?;
+        let lease_by = Instant::now() + lease_wait;
+        let name_by = Instant::now() + CLONE_NAME_WAIT;
+        let (result, waits) = loop {
+            let admitted = rt.block_on(self.lease_for_clone(lease_by)).map_err(|why| {
+                format!(
+                    "nothing was cloned: {why}. If another node has the write lease, run \
+                     `constellation clone <filesystem>:{path}@{name} <destination>` there, \
+                     then mount <destination> here"
+                )
+            })?;
+            let (result, waits) = self.journal(Some(admitted), || {
+                snapshots.write_clone(&source, destination)
+            });
+            let refused = result.as_ref().err().and_then(|error| error.downcast_ref());
+            if !matches!(refused, Some(MetaError::NotAdmitted)) {
+                break (result, waits);
+            }
+            rt.block_on(self.take_back_name(destination, name_by))
+                .map_err(|why| format!("nothing was cloned: {why}"))?;
+        };
+        let _ = self.tx.send(SyncRequest::Nudge);
+        // "Exists" may be a first attempt's clone that nobody has confirmed yet: it
+        // waits too.
+        let exists =
+            |error: &anyhow::Error| matches!(error.downcast_ref(), Some(MetaError::Exists));
+        if result.as_ref().err().is_none_or(exists) {
+            self.wait(waits, "ls <mount point>/<destination>")
+                .map_err(|unknown| unknown.to_string())?;
+            self.recall_directory_of(destination).map_err(|error| {
+                format!("{destination} is there, but maybe not yet on every node: {error}")
+            })?;
+        }
+        result.map_err(|error| format!("{error:#}"))
+    }
+
+    /// The write lease, asked for until `deadline`: another node that holds it hands it
+    /// over once it has heard of the request, which without P2P is later than its answer.
+    async fn lease_for_clone(&self, deadline: Instant) -> Result<AdmitGuard<'_>, String> {
+        loop {
+            match self.lease.admit_command(&self.tx).await {
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(CLONE_LEASE_RETRY).await;
+                }
+                admitted => return admitted,
+            }
+        }
+    }
+
+    /// Wait until no other node answers from a read delegation that `destination` is not
+    /// there, as a write of an application on this node does. Blocks the thread.
+    fn recall_directory_of(&self, destination: &str) -> Result<(), String> {
+        let resolved = self.meta.resolve_path(destination);
+        let Some(clone) = resolved.map_err(|error| error.to_string())? else {
+            return Ok(());
+        };
+        let parent = self.meta.parent_of(clone);
+        let inos = Vec::from_iter(parent.map_err(|error| error.to_string())?);
+        let now = constellation_platform::clock::protocol().now().wait;
+        let grants = self.meta.read_delegations();
+        if grants.touching(&inos, None, now).is_empty() {
+            return Ok(());
+        }
+        let (reply, done) = tokio::sync::oneshot::channel();
+        let stopped = || "sync task stopped".to_string();
+        (self.tx.send(SyncRequest::Recall { inos, reply })).map_err(|_| stopped())?;
+        done.blocking_recv().map_err(|_| stopped())
+    }
+
+    /// Have the nodes that write at `destination` under a delegation give it back, so
+    /// that everything they answered for is here.
+    async fn take_back_name(&self, destination: &str, deadline: Instant) -> Result<(), String> {
+        let delegated = || {
+            self.meta
+                .clone_name_delegations(destination)
+                .map_err(|error| error.to_string())
+        };
+        for dir in delegated()? {
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            self.tx
+                .send(SyncRequest::Undelegate { dir, reply })
+                .map_err(|_| "sync task is not running".to_string())?;
+            let ended = tokio::time::timeout_at(deadline.into(), receive)
+                .await
+                .map_err(|_| {
+                    format!("another node still writes in the directory of {destination}")
+                })?
+                .map_err(|_| "sync task stopped".to_string())?;
+            if let Err(why) = ended {
+                // (It may have ended by itself.)
+                if delegated()?.contains(&dir) {
+                    return Err(why);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the directory of {destination} is still changing; try again"
+            ));
+        }
+        // What else refuses the name passes by itself: a change to it that is still to
+        // be replayed here, a directory that moved.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok(())
+    }
+
     /// As [`Self::journal`] for an answer that rests on what is there.
     pub(crate) fn so_far(&self) -> FastAck {
         self.journal(None, || ()).1
@@ -180,7 +310,7 @@ impl ControlAck {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use constellation_authority::core::LeaseState;
     use constellation_authority::Config;
@@ -217,6 +347,11 @@ mod tests {
         ControlAck,
         tokio::sync::mpsc::UnboundedReceiver<SyncRequest>,
     ) {
+        holder_with(Arc::new(Meta::open_in_memory().unwrap()))
+    }
+
+    /// `lease` says from now on that this node holds the lease of epoch 1.
+    pub(crate) fn lead(lease: &LeaseView) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -232,9 +367,18 @@ mod tests {
         let mut state = LeaseState::default();
         let granted = state.granted_lease(now, &cfg, None, false, false);
         state.adopt(now, granted, tag, None);
-        let lease = Arc::new(LeaseView::default());
         lease.mirror(&state, now, &cfg, true);
-        let meta = Arc::new(Meta::open_in_memory().unwrap());
+    }
+
+    /// [`holder`] with the replica `meta`.
+    pub(crate) fn holder_with(
+        meta: Arc<Meta>,
+    ) -> (
+        ControlAck,
+        tokio::sync::mpsc::UnboundedReceiver<SyncRequest>,
+    ) {
+        let lease = Arc::new(LeaseView::default());
+        lead(&lease);
         meta.set_holder_epoch(1);
         meta.session().set_durable(
             true,
@@ -248,7 +392,7 @@ mod tests {
     }
 
     /// The core lost the lease: the gate is off, and says nothing.
-    fn depose(ack: &ControlAck) {
+    pub(crate) fn depose(ack: &ControlAck) {
         let now = constellation_platform::clock::protocol().now();
         let none = LeaseState::default();
         ack.lease.mirror(&none, now, &Config::defaults(1, 1), false);

@@ -338,6 +338,17 @@ impl Meta {
         &self,
         blocks: u64,
     ) -> Result<SingleWriterWriteTx<'_>, MetaError> {
+        let ((), tx) = self.admitted_write_tx_with_ino_room(blocks, || Ok(()))?;
+        Ok(tx)
+    }
+
+    /// [`Self::write_tx_with_ino_room`] for a write that `admit` admits before the
+    /// transaction opens, by a guard that must not be held while the registry is asked.
+    pub(crate) fn admitted_write_tx_with_ino_room<A>(
+        &self,
+        blocks: u64,
+        admit: impl Fn() -> Result<A, MetaError>,
+    ) -> Result<(A, SingleWriterWriteTx<'_>), MetaError> {
         // Each pass either finds room or adds a range; more passes than
         // concurrent writers could take it away would be a registry that
         // keeps answering below what was asked.
@@ -345,9 +356,10 @@ impl Meta {
         let mut top = 0;
         for _ in 0..PASSES {
             self.ensure_ino_room(blocks)?;
+            let admitted = admit()?;
             let tx = self.db.write_tx();
             match self.ino_room_missing(&tx, blocks)? {
-                None => return Ok(tx),
+                None => return Ok((admitted, tx)),
                 Some((hi, _)) => top = hi,
             }
         }

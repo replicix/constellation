@@ -2074,6 +2074,19 @@ fn apply_clone(
     nodes: &[CloneNode],
     staged: &crate::store::UsageTracker,
 ) -> Result<Applied, MetaError> {
+    if let Some(root) = nodes.first() {
+        let there = ns::get_dentry_record(tx, &meta.ns, root.parent, &root.name)?;
+        if let Some(there) = there.filter(|d| d.ino != root.ino) {
+            meta.session().count_clone_over_entry();
+            tracing::error!(
+                parent = root.parent,
+                name = root.name,
+                clone = root.ino,
+                replaced = there.ino,
+                "a clone in the log takes a name that is in use: what had it can no longer be reached by it"
+            );
+        }
+    }
     for node in nodes {
         let Some(kind) = InodeKind::from_u8(node.kind) else {
             return Err(MetaError::Invalid(format!(

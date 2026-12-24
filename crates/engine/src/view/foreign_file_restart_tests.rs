@@ -20,10 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const URL: &str = "s3://bucket/fs";
-const CACHE: u64 = 64 * 1024 * 1024;
+pub(super) const URL: &str = "s3://bucket/fs";
+pub(super) const CACHE: u64 = 64 * 1024 * 1024;
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -38,6 +38,19 @@ fn start(
     mode: WriteMode,
     secrets: &Path,
     cache_size: u64,
+) -> Engine {
+    let profile = EngineProfile::desktop();
+    start_as(rt, bucket, state, mode, secrets, cache_size, profile)
+}
+
+pub(super) fn start_as(
+    rt: &tokio::runtime::Runtime,
+    bucket: &Arc<FailingStore>,
+    state: PathBuf,
+    mode: WriteMode,
+    secrets: &Path,
+    cache_size: u64,
+    profile: EngineProfile,
 ) -> Engine {
     // Each node its own P2P key: one process's engines would share the host's.
     let host = HostServices {
@@ -56,12 +69,12 @@ fn start(
             ..EngineConfig::new(URL)
         },
         host,
-        EngineProfile::desktop(),
+        profile,
     )
     .expect("Engine::start")
 }
 
-fn view(engine: &Engine) -> Arc<super::View> {
+pub(super) fn view(engine: &Engine) -> Arc<super::View> {
     engine
         .open_view(
             crate::ViewSpec::new("/"),
@@ -105,7 +118,7 @@ fn connect(owner: &Engine, writer: &Engine) {
     );
 }
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let within = Duration::from_secs(60);
     let started = Instant::now();
     while started.elapsed() < within {

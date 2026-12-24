@@ -531,6 +531,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: snapshot_mount,
     },
     Scenario {
+        name: "rw-mount-name-taken",
+        desc: "a snapshot mounted --rw under a name that another node has just made a directory of is refused, and the directory keeps its file",
+        requires: &[],
+        caps: &[],
+        run: rw_mount_name_taken,
+    },
+    Scenario {
         name: "snapshot-sparse",
         desc: "cp, tar, rsync and a SEEK_DATA walk copy sparse files out of a snapshot, its mount and its clone",
         requires: &[],
@@ -4398,6 +4405,89 @@ fn clone_workflow(_seed: u64) -> Result<()> {
         "deleting source snapshot broke clone"
     );
     client.unmount()
+}
+
+/// One node makes `/d/copy<n>` with a file while another one mounts a snapshot
+/// `--rw --clone-name /d/copy<n>`, at a later moment of the mount each time (the clone is
+/// made at its end). S3 is slow and there is no P2P, so the mounting node learns of the
+/// directory late.
+fn rw_mount_name_taken(_seed: u64) -> Result<()> {
+    const ROUNDS: u32 = 12;
+    let (env, root) = setup("rw-mount-name-taken")?;
+    let proxy = env.s3_proxy()?;
+    let backend = format!("s3://{BUCKET}/rw-mount-name-taken-{}", ts());
+    let node = |name: &str| -> Result<Client> {
+        let node = Client::new(root.path(), name, &env.endpoint, &backend)?;
+        Ok(node.with_env("CONSTELLATION_P2P", "off"))
+    };
+    let mut main = node("main")?;
+    main.fs_create()?;
+    main.mount()?;
+    std::fs::create_dir(main.mnt.join("project"))?;
+    std::fs::write(main.mnt.join("project/data"), b"from the snapshot")?;
+    std::fs::create_dir(main.mnt.join("d"))?;
+    main.snapshot_create("/project@release")?;
+    proxy.latency(200, 0)?;
+
+    let mount = |name: &str| -> Result<(Duration, Result<()>)> {
+        let mut node = node(&format!("rw-{name}"))?;
+        let target = format!("/d/{name}");
+        let started = std::time::Instant::now();
+        let mounted = node.mount_view(
+            Some("/project@release"),
+            &["--rw", "--clone-name", target.as_str()],
+        );
+        let took = started.elapsed();
+        if mounted.is_ok() {
+            node.unmount()?;
+        }
+        Ok((took, mounted))
+    };
+    let (usual, first) = mount("free")?;
+    first.context("a name that nobody has")?;
+    let (mut clone_first, mut refused, mut lost) = (0, 0, Vec::new());
+    for round in 0..ROUNDS {
+        let name = format!("copy{round}");
+        let dir = main.mnt.join("d").join(&name);
+        let (made, mounted) = std::thread::scope(|scope| {
+            let mounting = scope.spawn(|| mount(&name));
+            std::thread::sleep(usual * (ROUNDS + round) / (2 * ROUNDS));
+            let made = std::fs::create_dir(&dir)
+                .and_then(|()| std::fs::write(dir.join("x"), b"confirmed"));
+            (made, mounting.join().expect("the mounting thread"))
+        });
+        let mounted = mounted?.1;
+        if made.is_err() {
+            clone_first += 1;
+            continue;
+        }
+        // (An unmount ships what its node has.)
+        std::thread::sleep(Duration::from_secs(3));
+        let there = std::fs::read(dir.join("x"));
+        println!(
+            "round {round}: mounted {}, the file: {there:?}",
+            mounted.is_ok()
+        );
+        match mounted {
+            Err(_) => refused += 1,
+            Ok(()) => lost.push(round),
+        }
+        if there.ok().as_deref() != Some(b"confirmed".as_slice()) && !lost.contains(&round) {
+            lost.push(round);
+        }
+    }
+    println!(
+        "mounted first {clone_first}, refused {refused}, both succeeded or file lost {lost:?}"
+    );
+    anyhow::ensure!(
+        refused + lost.len() > 0,
+        "NOT REACHED: the clone was always first"
+    );
+    anyhow::ensure!(
+        lost.is_empty(),
+        "a confirmed directory was replaced in rounds {lost:?}"
+    );
+    main.unmount()
 }
 
 fn snapshot_mount(_seed: u64) -> Result<()> {

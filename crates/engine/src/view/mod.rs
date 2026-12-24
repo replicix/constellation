@@ -192,6 +192,8 @@ mod quota_tests;
 #[cfg(test)]
 mod refused_truncate_tests;
 #[cfg(test)]
+mod rw_snapshot_tests;
+#[cfg(test)]
 mod sealed_chunk_tests;
 #[cfg(test)]
 mod size_tests;

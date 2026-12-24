@@ -190,6 +190,12 @@ pub struct FrozenDir {
     pub xattrs: Vec<(String, Vec<u8>)>,
 }
 
+/// A snapshot's tree as a clone writes it ([`SnapshotManager::read_clone`]).
+pub(crate) struct CloneSource {
+    row: SnapshotRow,
+    specs: Vec<CloneSpec>,
+}
+
 #[derive(Clone)]
 pub struct SnapshotManager {
     meta: Arc<Meta>,
@@ -720,7 +726,8 @@ impl SnapshotManager {
         Ok(format!("deleted snapshot {path}@{name}"))
     }
 
-    pub async fn clone_to(&self, path: &str, name: &str, destination: &str) -> Result<String> {
+    /// What [`Self::write_clone`] writes, read before it takes the write lease.
+    pub(crate) async fn read_clone(&self, path: &str, name: &str) -> Result<CloneSource> {
         let path = normalize_path(path);
         let row = self
             .meta
@@ -751,17 +758,16 @@ impl SnapshotManager {
             xattrs: Vec::new(),
         }];
         self.flatten(root.object(), 0, &mut specs).await?;
-        self.meta.eager_clone(
-            &path,
-            name,
-            &row.root_hash,
-            &normalize_path(destination),
-            &specs,
-        )?;
-        Ok(format!(
-            "cloned {path}@{name} to {}",
-            normalize_path(destination)
-        ))
+        Ok(CloneSource { row, specs })
+    }
+
+    /// Journals the clone on this thread, in one transaction.
+    pub(crate) fn write_clone(&self, source: &CloneSource, destination: &str) -> Result<String> {
+        let CloneSource { row, specs } = source;
+        let destination = normalize_path(destination);
+        self.meta
+            .eager_clone(&row.path, &row.name, &row.root_hash, &destination, specs)?;
+        Ok(format!("cloned {}@{} to {destination}", row.path, row.name))
     }
 
     fn flatten<'a>(
@@ -1596,6 +1602,196 @@ mod tests {
         assert!(manager.hold("/vol@nope", true, None, false).await.is_err());
     }
 
+    const WAIT: std::time::Duration = crate::control_ack::CLONE_LEASE_WAIT;
+
+    /// Another node writes where the clone goes, under a delegation. The clone takes
+    /// that back first: what the node has confirmed there keeps its name. If the
+    /// delegation cannot be ended, nothing is written.
+    #[test]
+    fn a_clone_takes_back_the_directory_that_it_goes_to() {
+        use constellation_meta::LogRecord;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let apply = |meta: &Meta, seq, records: &[LogRecord]| {
+            let rows: Vec<u64> = (1..=records.len() as u64).collect();
+            let origins = vec![(0, 0); records.len()];
+            let tip = rows.len() as u64;
+            meta.apply_segment_rows(seq, 1, tip, &rows, &origins, records, &Default::default())
+                .unwrap();
+        };
+        for ends in [false, true] {
+            let meta = Arc::new(crate::mtree_publish::test_meta());
+            meta.mkdir(1, "source", 0o755, 1, 1).unwrap();
+            let dir = meta.mkdir(1, "d", 0o755, 1, 1).unwrap().ino;
+            let chunks = Arc::new(constellation_store_s3::ChunkStore::new(Arc::new(
+                InMemory::new(),
+            )));
+            let (manager, _nodes) = test_manager(meta.clone(), chunks, DEFAULT_CHUNK_SIZE);
+            ship_all(&meta, 1);
+            rt.block_on(manager.create("/source", "before")).unwrap();
+            ship_all(&meta, 2);
+            let kind = constellation_meta::SubtreeKind::Sticky;
+            apply(&meta, 3, &[LogRecord::delegate_one(2, 7, dir, kind)]);
+            let (ack, mut requests) = crate::control_ack::tests::holder_with(meta.clone());
+            let class = constellation_meta::RowCommit::ROOT_GROUP;
+            meta.session().set_durable(false, 0, false, class, true);
+
+            let theirs = (2 << 40) | 1;
+            let core = std::thread::spawn({
+                let meta = meta.clone();
+                move || {
+                    let mut asked = 0;
+                    while let Some(request) = requests.blocking_recv() {
+                        let crate::sync::SyncRequest::Undelegate { dir: d, reply } = request else {
+                            continue;
+                        };
+                        assert_eq!(d, dir);
+                        asked += 1;
+                        if !ends {
+                            reply.send(Err("it is designated".into())).unwrap();
+                            continue;
+                        }
+                        let mkdir = LogRecord::Mkdir {
+                            parent: dir,
+                            name: "copy".into(),
+                            ino: theirs,
+                            mode: 0o755,
+                            uid: 0,
+                            gid: 0,
+                            time_ns: 1,
+                        };
+                        let ended = LogRecord::DelegateNodeEnded {
+                            node: 2,
+                            gen: 7,
+                            through: 0,
+                        };
+                        apply(&meta, 4, &[mkdir, ended]);
+                        reply.send(Ok("ended".into())).unwrap();
+                    }
+                    asked
+                }
+            });
+            let cloned = ack.clone_snapshot(
+                rt.handle(),
+                &manager,
+                ("/source", "before"),
+                "/d/copy",
+                WAIT,
+            );
+            drop(ack);
+            assert_eq!(core.join().unwrap(), 1);
+            let why = cloned.unwrap_err();
+            let expected = if ends { "exists" } else { "nothing was cloned" };
+            assert!(why.contains(expected), "{why}");
+            let there = meta.resolve_path("/d/copy").unwrap();
+            assert_eq!(there, ends.then_some(theirs));
+        }
+    }
+
+    /// The first request for the lease finds another node holding it, which hands it over
+    /// a little later. The clone waits for that.
+    #[test]
+    fn a_clone_waits_for_the_node_that_hands_the_lease_over() {
+        use crate::sync::{AcquireProgress, SyncRequest};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let meta = Arc::new(crate::mtree_publish::test_meta());
+        meta.mkdir(1, "source", 0o755, 1, 1).unwrap();
+        let chunks = Arc::new(constellation_store_s3::ChunkStore::new(Arc::new(
+            InMemory::new(),
+        )));
+        let (manager, _nodes) = test_manager(meta.clone(), chunks, DEFAULT_CHUNK_SIZE);
+        ship_all(&meta, 1);
+        rt.block_on(manager.create("/source", "before")).unwrap();
+        ship_all(&meta, 2);
+        let (ack, mut requests) = crate::control_ack::tests::holder_with(meta.clone());
+        crate::control_ack::tests::depose(&ack);
+
+        let core = std::thread::spawn({
+            let (meta, lease) = (meta.clone(), ack.lease.clone());
+            move || {
+                let mut asked = 0;
+                while let Some(request) = requests.blocking_recv() {
+                    let SyncRequest::Acquire { reply } = request else {
+                        continue;
+                    };
+                    asked += 1;
+                    let mut progress = AcquireProgress::busy(2, 1);
+                    if asked == 2 {
+                        crate::control_ack::tests::lead(&lease);
+                        meta.set_holder_epoch(1);
+                        let class = constellation_meta::RowCommit::LONE;
+                        meta.session().set_durable(false, 0, false, class, true);
+                        progress.acquired = true;
+                    }
+                    reply.send(Ok(progress)).unwrap();
+                }
+                asked
+            }
+        });
+        let cloned =
+            ack.clone_snapshot(rt.handle(), &manager, ("/source", "before"), "/copy", WAIT);
+        drop(ack);
+        assert!(cloned.is_ok(), "{cloned:?}");
+        assert_eq!(core.join().unwrap(), 2);
+        assert!(meta.resolve_path("/copy").unwrap().is_some());
+    }
+
+    /// Node 2 answers its strict readers from read delegations on the destination's
+    /// directory, so one of them may have been told that the clone's name is free. The
+    /// clone is reported only when that delegation is gone, also if an earlier attempt
+    /// made it.
+    #[test]
+    fn a_clone_is_reported_once_no_node_answers_that_its_name_is_free() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let meta = Arc::new(crate::mtree_publish::test_meta());
+        meta.mkdir(1, "source", 0o755, 1, 1).unwrap();
+        let dir = meta.mkdir(1, "d", 0o755, 1, 1).unwrap().ino;
+        let chunks = Arc::new(constellation_store_s3::ChunkStore::new(Arc::new(
+            InMemory::new(),
+        )));
+        let (manager, _nodes) = test_manager(meta.clone(), chunks, DEFAULT_CHUNK_SIZE);
+        ship_all(&meta, 1);
+        rt.block_on(manager.create("/source", "before")).unwrap();
+        ship_all(&meta, 2);
+        let (ack, mut requests) = crate::control_ack::tests::holder_with(meta.clone());
+        let class = constellation_meta::RowCommit::ROOT_GROUP;
+        meta.session().set_durable(false, 0, false, class, true);
+
+        let core = std::thread::spawn({
+            let meta = meta.clone();
+            move || {
+                let mut recalled = Vec::new();
+                while let Some(request) = requests.blocking_recv() {
+                    let crate::sync::SyncRequest::Recall { inos, reply } = request else {
+                        continue;
+                    };
+                    let there = meta.resolve_path("/d/copy").unwrap().is_some();
+                    let now = constellation_platform::clock::protocol().now().wait;
+                    for grant in meta.read_delegations().touching(&inos, None, now).grants {
+                        meta.read_delegations().forget(grant.id);
+                    }
+                    recalled.push((inos, there));
+                    reply.send(()).unwrap();
+                }
+                recalled
+            }
+        });
+        let now = || constellation_platform::clock::protocol().now().wait;
+        for made in [true, false] {
+            meta.read_delegations().grant(2, dir, now().plus(60_000));
+            let cloned = ack.clone_snapshot(
+                rt.handle(),
+                &manager,
+                ("/source", "before"),
+                "/d/copy/",
+                WAIT,
+            );
+            assert_eq!(cloned.is_ok(), made, "{cloned:?}");
+            assert!(!meta.read_delegations().has_live_grant(now()));
+        }
+        drop(ack);
+        assert_eq!(core.join().unwrap(), vec![(vec![dir], true); 2]);
+    }
+
     /// A snapshot is a retained tree root: later writes to the source and
     /// to a clone of it leave what the snapshot reads unchanged, down to
     /// xattrs and manifests, and GC's view of its chunks is the frozen one.
@@ -1649,10 +1845,8 @@ mod tests {
         meta.set_manifest(file.ino, &manifest_of(b"newer"), 3)
             .unwrap();
         meta.create(source.ino, "late", 0o644, 1, 1).unwrap();
-        manager
-            .clone_to("/source", "before", "/copy")
-            .await
-            .unwrap();
+        let clone = manager.read_clone("/source", "before").await.unwrap();
+        manager.write_clone(&clone, "/copy").unwrap();
         let clone_root = meta.resolve_path("/copy").unwrap().unwrap();
         let clone_attr = meta.getattr(clone_root).unwrap().unwrap();
         assert_eq!(

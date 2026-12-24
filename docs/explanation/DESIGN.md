@@ -2952,8 +2952,23 @@ namespace reuses all of that machinery unchanged, while "writable snapshot
 under `.constellation/`" would silently fork state in a hidden location and
 break the one meaning of a snapshot name: *this exact frozen tree*. The
 `--rw` selector exists as sugar: `mount --rw <path>@<name>` auto-creates a
-clone (named, or ephemeral with `--ephemeral`: deleted on unmount) and
-mounts it.
+clone (named with `--clone-name`, or ephemeral with `--ephemeral`: deleted on
+unmount) and mounts it. Like the `clone` command, the mount takes the
+filesystem's write lease first, so the main role moves to the mounting node. It
+fails, with nothing written, if it cannot have the lease within 30 seconds or the
+name is taken, and it returns once the clone is as safe as any acknowledged change.
+Without P2P the main node hears of the request only through S3, and the mount takes
+some seconds longer. If another
+node writes in the destination's directory under a delegation, the command first
+takes that back (at most 30 seconds, else it fails): the name may be one that
+the node has just given out. An offline designation is not taken back.
+
+An ephemeral clone is deleted entry by entry when its mount closes. If the main
+node cannot be reached then, or the deletion takes longer than 30 seconds, the
+mount closes anyway and what is left of the clone stays, named
+`.constellation-ephemeral-<process>-<milliseconds>` in the filesystem's root; the
+log says so. Delete it like any directory, from any mount of the root:
+`rm -r <mount point>/.constellation-ephemeral-<process>-<milliseconds>`.
 
 ### Mounting subtrees and snapshots anywhere
 

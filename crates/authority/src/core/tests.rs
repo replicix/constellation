@@ -135795,7 +135795,9 @@ mod lockwait;
 mod late_fast_path_tests {
     use super::*;
     use constellation_fs_core::{Ino, Manifest};
-    use constellation_meta::{with_admission, CompletedOutcome, MetaError, WriteAdmission};
+    use constellation_meta::{
+        with_admission, CloneSpec, CompletedOutcome, MetaError, WriteAdmission,
+    };
     use replicix_chunkfmt::ChunkHash;
 
     fn manifest_of(bytes: &[u8]) -> Vec<u8> {
@@ -135947,5 +135949,150 @@ mod late_fast_path_tests {
         assert!(MetaStore::journal_is_empty(&h.meta).unwrap());
         assert_eq!(h.meta.session().stats().refused_at_write, 1);
         run(&h, 2).unwrap();
+    }
+
+    fn specs() -> Vec<CloneSpec> {
+        vec![CloneSpec {
+            parent_index: None,
+            name: String::new(),
+            kind: constellation_fs_core::InodeKind::Dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            mtime_ns: 1,
+            target: None,
+            manifest: None,
+            xattrs: Vec::new(),
+        }]
+    }
+
+    /// Node 2's directory `/{parent}/copy` with the file `x`, as a segment has them.
+    /// Returns the file.
+    fn directory_of_node_2(parent: Ino) -> (Vec<LogRecord>, Ino) {
+        let (dir, file) = ((2 << 40) | 1, (2 << 40) | 2);
+        let mkdir = LogRecord::Mkdir {
+            parent,
+            name: "copy".into(),
+            ino: dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let create = LogRecord::Create {
+            parent: dir,
+            name: "x".into(),
+            ino: file,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        (vec![mkdir, create], file)
+    }
+
+    fn apply(h: &Harness, seq: u64, records: &[LogRecord]) {
+        let rows: Vec<u64> = (1..=records.len() as u64).collect();
+        let origins = vec![(0, 0); records.len()];
+        let tip = rows.len() as u64;
+        h.meta
+            .apply_segment_rows(seq, 1, tip, &rows, &origins, records, &Default::default())
+            .unwrap();
+    }
+
+    fn snapshot() -> LogRecord {
+        LogRecord::SnapCreate2 {
+            id: constellation_meta::snapshot_id("/", "snap"),
+            path: "/".into(),
+            name: "snap".into(),
+            root_hash: "root".into(),
+            created_unix_ms: 1,
+            origin: 0,
+            policy_ino: 0,
+            creator: 1,
+            refer_bytes: None,
+        }
+    }
+
+    fn clone_to(h: &Harness, epoch: u64, destination: &str) -> Result<(), MetaError> {
+        let admission = WriteAdmission::lease(epoch, Box::new(|| true));
+        with_admission(admission, || {
+            h.meta
+                .eager_clone("/", "snap", "root", destination, &specs())
+        })
+    }
+
+    /// A clone (`mount --rw` of a snapshot) on a node without the lease, whose copy
+    /// does not have the root's latest changes: a directory of that name, with a file.
+    /// The file is still reachable once this node leads and ships.
+    #[test]
+    fn a_clone_does_not_take_the_name_of_a_directory_that_another_node_made() {
+        let mut h = Harness::new(1);
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        apply(&h, 1, &[snapshot()]);
+        assert!(matches!(
+            clone_to(&h, 1, "/copy"),
+            Err(MetaError::NotAdmitted)
+        ));
+        let (records, file) = directory_of_node_2(ROOT_INO);
+        apply(&h, 2, &records);
+        h.hold(2, None);
+        assert!(matches!(clone_to(&h, 2, "/copy"), Err(MetaError::Exists)));
+        assert_eq!(h.meta.resolve_path("/copy/x").unwrap(), Some(file));
+        // Nor does it go where the directory for it is gone.
+        assert!(matches!(
+            clone_to(&h, 2, "/gone/copy"),
+            Err(MetaError::NoEntry)
+        ));
+        // Or once the snapshot is deleted, whose chunks it would name.
+        let id = constellation_meta::snapshot_id("/", "snap");
+        let (path, name) = ("/".into(), "snap".into());
+        apply(&h, 3, &[LogRecord::SnapDelete { id, path, name }]);
+        assert!(matches!(
+            clone_to(&h, 2, "/other"),
+            Err(MetaError::Invalid(_))
+        ));
+        assert!(MetaStore::journal_is_empty(&h.meta).unwrap());
+    }
+
+    /// Node 2 writes in `/d` under a delegation: what it has confirmed there is not on
+    /// the root yet. The root's clone waits until that is so.
+    #[test]
+    fn a_clone_does_not_take_a_name_in_a_directory_that_another_node_writes() {
+        let mut h = Harness::new(1);
+        let d = (1 << 40) | 1;
+        let mkdir = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "d".into(),
+            ino: d,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        apply(&h, 1, &[snapshot(), mkdir]);
+        let kind = constellation_meta::SubtreeKind::Sticky;
+        apply(&h, 2, &[LogRecord::delegate_one(2, 7, d, kind)]);
+        h.hold(2, None);
+        for destination in ["/d/copy", "/d/copy/deeper"] {
+            assert!(matches!(
+                clone_to(&h, 2, destination),
+                Err(MetaError::NotAdmitted)
+            ));
+            assert_eq!(h.meta.clone_name_delegations(destination).unwrap(), [d]);
+        }
+        let (mut records, file) = directory_of_node_2(d);
+        records.push(LogRecord::DelegateNodeEnded {
+            node: 2,
+            gen: 7,
+            through: 0,
+        });
+        apply(&h, 3, &records);
+        assert!(h.meta.clone_name_delegations("/d/copy").unwrap().is_empty());
+        assert!(matches!(clone_to(&h, 2, "/d/copy"), Err(MetaError::Exists)));
+        assert_eq!(h.meta.resolve_path("/d/copy/x").unwrap(), Some(file));
+        clone_to(&h, 2, "/beside").unwrap();
     }
 }

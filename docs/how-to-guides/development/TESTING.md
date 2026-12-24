@@ -1407,6 +1407,11 @@ roots:
   `cp`, `tar`, `rsync` and `dd` (sparse options too), `bsdtar` if there is one,
   and a walk of `SEEK_DATA`/`SEEK_HOLE`. Every copy must have the local file's
   size and bytes; a tool that is wrong without an error is named as such.
+- `rw-mount-name-taken` makes a directory with a file on one node while another
+  one mounts a snapshot `--rw --clone-name` with that name, twelve times at
+  different moments of the mount and with a slow S3. Exactly one of the two may
+  succeed, and the file stays readable. `NOT REACHED` means that the mount was
+  always first.
 - `snapshot-mount` mounts `<path>@<name>` as a FUSE root, checks exact content
   and `EROFS` on mutation, then mounts `--rw --ephemeral`, writes the clone,
   cleanly unmounts, and verifies the temporary namespace entry disappears.

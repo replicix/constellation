@@ -9,7 +9,9 @@
 //! subtree directly (fresh inos, ordinary `0x01`/`0x02`/`0x03`/`0x04`
 //! writes) and journals one `LogRecord::Clone` covering the batch.
 
+use crate::delegation::Ownership;
 use crate::error::MetaError;
+use crate::mutate::MutateOp;
 use crate::record::{CloneNode, LogRecord};
 use crate::store::{alloc_ino_tx, journal, misc, ns, Meta, INO_BLOCK_SIZE};
 use crate::{CloneSpec, SnapshotRow};
@@ -113,6 +115,29 @@ pub fn parse_quota_record(value: &[u8]) -> Result<Option<u64>, MetaError> {
             (*f).try_into()
                 .map_err(|_| MetaError::Invalid("quota record".into()))?,
         ))),
+    }
+}
+
+/// Where a clone goes: `name` in `parent`, or (`no_directory`) the first directory on
+/// the way that is not there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClonePlace<'d> {
+    parent: Ino,
+    name: &'d str,
+    no_directory: bool,
+}
+
+impl ClonePlace<'_> {
+    /// The clone as the owner of the name sees it.
+    fn as_mkdir(&self) -> MutateOp {
+        MutateOp::Mkdir {
+            parent: self.parent,
+            name: self.name.to_string(),
+            ino: 0,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+        }
     }
 }
 
@@ -384,6 +409,50 @@ impl Meta {
 
     // ------------------------------------------------------------ clone
 
+    fn clone_place<'d>(
+        &self,
+        r: &impl Readable,
+        destination: &'d str,
+    ) -> Result<ClonePlace<'d>, MetaError> {
+        let mut names = destination.split('/').filter(|s| !s.is_empty()).peekable();
+        let mut parent = constellation_fs_core::types::ROOT_INO;
+        while let Some(name) = names.next() {
+            let last = names.peek().is_none();
+            let child = ns::child_ino(r, &self.ns, parent, name)?;
+            match child {
+                Some(dir) if !last => parent = dir,
+                _ => {
+                    return Ok(ClonePlace {
+                        parent,
+                        name,
+                        no_directory: !last,
+                    })
+                }
+            }
+        }
+        Err(MetaError::Invalid("empty clone destination".into()))
+    }
+
+    /// The delegated directories whose holders decide what is at `destination`.
+    /// [`Self::eager_clone`] writes nothing there while there are any.
+    pub fn clone_name_delegations(&self, destination: &str) -> Result<Vec<Ino>, MetaError> {
+        let op = self
+            .clone_place(&self.db.read_tx(), destination)?
+            .as_mkdir();
+        let owner = self
+            .ownership_read(|view| view.owner_of(&view.keys_of(&op)))
+            .map_err(|fault| fault.error)?;
+        Ok(match owner {
+            Ownership::Root => Vec::new(),
+            Ownership::Delegated(held) => vec![held.dir],
+            Ownership::CrossSubtree { involved, .. } => involved.iter().map(|d| d.dir).collect(),
+        })
+    }
+
+    /// Write a snapshot's tree at `destination`, a name that must be free. The caller
+    /// has the write lease. `NotAdmitted` (nothing written): the lease is over, the name
+    /// is not this node's to give ([`Self::clone_name_delegations`]), or something moved
+    /// meanwhile.
     pub fn eager_clone(
         &self,
         source_path: &str,
@@ -404,11 +473,6 @@ impl Meta {
                 }
             }
         }
-        let mut components: Vec<&str> = destination.split('/').filter(|s| !s.is_empty()).collect();
-        let final_name = components
-            .pop()
-            .ok_or_else(|| MetaError::Invalid("empty clone destination".into()))?;
-
         // The inos this clone draws: a block per directory it makes and
         // one for the destination's, at most, and the overflow blocks of a
         // wide one; asked of the registry before the transaction starts.
@@ -424,13 +488,36 @@ impl Meta {
             .checked_add(u64::try_from(dirs).map_err(|_| too_large())?)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(too_large)?;
-        let mut tx = self.write_tx_with_ino_room(blocks)?;
+        // As every write of the root outside its core, under the delegation gate: another
+        // node's stream may have taken the name.
+        let place = self.clone_place(&self.db.read_tx(), destination)?;
+        let op = place.as_mkdir();
+        let (_gate, mut tx) = self.admitted_write_tx_with_ino_room(blocks, || {
+            self.root_fast_path(&op).ok_or(MetaError::NotAdmitted)
+        })?;
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);
-        let mut parent = constellation_fs_core::types::ROOT_INO;
-        for comp in &components {
-            parent = ns::child_ino(&tx, &self.ns, parent, comp)?.ok_or(MetaError::NoEntry)?;
+        // The snapshot keeps the chunks: it may have been deleted since the tree was read.
+        let id = crate::snapshot_id(source_path, snapshot);
+        let row = tx.get(
+            &self.ns,
+            keys::subsystem(Subsystem::Snapshot, id.as_bytes()),
+        )?;
+        let row = row
+            .map(|raw| parse_snapshot_record(&id, &raw))
+            .transpose()?;
+        if row.is_none_or(|row| row.root_hash != root_hash) {
+            return Err(MetaError::Invalid(format!(
+                "the snapshot {source_path}@{snapshot} was deleted meanwhile"
+            )));
         }
+        if self.clone_place(&tx, destination)? != place {
+            return Err(MetaError::NotAdmitted);
+        }
+        if place.no_directory {
+            return Err(MetaError::NoEntry);
+        }
+        let (parent, final_name) = (place.parent, place.name);
         if ns::child_ino(&tx, &self.ns, parent, final_name)?.is_some() {
             return Err(MetaError::Exists);
         }
