@@ -1637,10 +1637,15 @@ impl Vfs for View {
             r.done(self.ino_err(ino, code));
             return;
         }
+        let by = if cx.page_writeback {
+            flush::WrittenBy::Mapping
+        } else {
+            flush::WrittenBy::Program
+        };
         let done = self
             .lock_for_change(ino, cx.deadline, &mut waiter!(cx, r))
             .and_then(|_op| {
-                let n = self.do_write(ino, off, data.as_slice());
+                let n = self.do_write_by(ino, off, data.as_slice(), by);
                 // ADR-92 (b): the quarantine changed while the bytes were staged.
                 // Looked at before the operation lock is free: staged after the
                 // grant's end they carry none, and a publication that waits for

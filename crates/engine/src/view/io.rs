@@ -35,6 +35,7 @@
 //! in flight at once (a single thread's next request waits for this one's
 //! answer).
 
+use super::flush::WrittenBy;
 use super::*;
 
 /// See the module doc.
@@ -519,6 +520,16 @@ impl View {
     }
 
     pub(super) fn do_write(&self, ino: Ino, offset: u64, data: &[u8]) -> Result<u32, Code> {
+        self.do_write_by(ino, offset, data, WrittenBy::Program)
+    }
+
+    pub(super) fn do_write_by(
+        &self,
+        ino: Ino,
+        offset: u64,
+        data: &[u8],
+        by: WrittenBy,
+    ) -> Result<u32, Code> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -569,7 +580,7 @@ impl View {
         let hashes = self.chunk_list(&manifest)?;
         let layout = replicix_chunkfmt::ChunkLayout::new(self.chunk_size);
         let mut writes = self.writes.lock(ino);
-        let ws = self.write_state(&mut writes, ino, &manifest)?;
+        let ws = self.write_state_by(&mut writes, ino, &manifest, by)?;
         // Guard the range arithmetic: a huge offset near u64::MAX would
         // otherwise overflow and panic here while holding the write-shard
         // lock (poisoning it — see WriteShards::lock). Refuse with EFBIG,

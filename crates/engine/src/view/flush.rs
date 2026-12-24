@@ -533,7 +533,18 @@ impl View {
         ino: Ino,
         manifest: &Manifest,
     ) -> Result<&'a mut WriteState, Code> {
-        let under = self.stage_under(ino, writes.get(&ino))?;
+        self.write_state_by(writes, ino, manifest, WrittenBy::Program)
+    }
+
+    /// [`Self::write_state`] for a change that comes from `by`.
+    pub(super) fn write_state_by<'a>(
+        &self,
+        writes: &'a mut HashMap<Ino, WriteState>,
+        ino: Ino,
+        manifest: &Manifest,
+        by: WrittenBy,
+    ) -> Result<&'a mut WriteState, Code> {
+        let under = self.stage_under(ino, writes.get(&ino), by)?;
         if let std::collections::hash_map::Entry::Vacant(e) = writes.entry(ino) {
             debug_assert!(
                 !self.truncates.running(ino),
@@ -593,10 +604,10 @@ impl View {
     }
 
     /// ADR-91 (M2 option A, N1): the grant `ino`'s session is stamped with: the
-    /// one held here, at any write while one is held and the session has none
-    /// yet, not only at its first write (what an unlocked write left before the
-    /// grant came is published, or discarded, with what was written under
-    /// it). Every write, truncate and allocation takes its session through
+    /// one that the change about to be made is under, if the session has none
+    /// yet, not only at its first write (what an unlocked write left before is
+    /// published, or discarded, with what was written under the lock). Every
+    /// write, truncate and allocation takes its session through
     /// [`Self::write_state`], after its fence (`lock_discard_tainted_for_write`).
     /// `EIO` when a grant ended since that fence (the op waited for the file's
     /// operation lock, or was throttled): staged without a stamp, the bytes would
@@ -604,17 +615,26 @@ impl View {
     /// program has brought the file's next grant since, the stamp is that one: the
     /// caller's own fence is asked after it is taken, and refuses.
     /// Two relaxed loads while this node holds no grant, lock or taint.
+    ///
+    /// A write made while no local lock is on the file gets no stamp. The
+    /// grant can still be held here then: kept for the next local lock, or
+    /// being released. After the release's last flush no later one could
+    /// publish the stamped session, and it was discarded with everything
+    /// written since. What was written under the lock is in the session that
+    /// flush takes: it takes it under the inode's operation lock, which a
+    /// write holds from its stamp until its bytes are in the session.
     pub(super) fn stage_under(
         &self,
         ino: Ino,
         ws: Option<&WriteState>,
+        by: WrittenBy,
     ) -> Result<Option<constellation_meta::locks::GrantId>, Code> {
         let locks = self.meta.locks();
         let under = match ws.and_then(|ws| ws.under) {
             Some(under) => Some(under),
             None if locks.nothing_to_discard() => return Ok(None),
             None => locks
-                .stage_under(ino, crate::locks::now())
+                .stage_under(ino, by == WrittenBy::Mapping, crate::locks::now())
                 .map_err(|_| Code::Io)?,
         };
         if crate::locks::caller_fenced() {
@@ -2107,6 +2127,15 @@ impl View {
         );
         Err(Code::Again)
     }
+}
+
+/// Who a change to a write session comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum WrittenBy {
+    /// A system call: a write, a truncate, an allocation, a copy.
+    Program,
+    /// The kernel, writing back a page of a mapping.
+    Mapping,
 }
 
 /// A session's stamp names a grant this node no longer holds in that

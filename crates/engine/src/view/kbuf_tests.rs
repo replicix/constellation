@@ -11,6 +11,7 @@ use super::durable_ack_tests::holder_fs;
 use super::*;
 use crate::kernel_inval::KernelInvalidator;
 use crate::locks::LockFlush;
+use crate::view::lock_gate::Waiter;
 use constellation_fs_core::types::ROOT_INO;
 use constellation_meta::locks::{EndHeld, GrantId, HeldGrant, LocalLock, LocalOutcome, LockMode};
 use constellation_vfs::{
@@ -319,7 +320,7 @@ fn env_staging(limit: Option<u64>) -> Env {
 /// `staging`: the view's own staging limit (`ViewQos::max_staging_bytes`).
 fn env_with(cluster: bool, staging: Option<u64>) -> Env {
     let meta = Arc::new(Meta::open_in_memory().unwrap());
-    let (mut fs, dir, mut core) = holder_fs(meta.clone(), false);
+    let (mut fs, dir, core) = holder_fs(meta.clone(), false);
     let inval = KernelInvalidator::start_with(Duration::from_millis(600));
     let (tx, locks_core) = tokio::sync::mpsc::unbounded_channel();
     if cluster {
@@ -349,7 +350,20 @@ fn env_with(cluster: bool, staging: Option<u64>) -> Env {
     let kernel = Kernel::new();
     *kernel.view.lock().unwrap() = Some(Arc::downgrade(&fs));
     inval.register(1, kernel.clone(), ROOT_INO);
-    // The core's side: the publication's drains and barriers are answered.
+    answer_core(core);
+    Env {
+        fs,
+        meta,
+        kernel,
+        inval,
+        file,
+        _dir: dir,
+        _locks_core: locks_core,
+    }
+}
+
+/// The core's side: the publication's drains and barriers are answered.
+fn answer_core(mut core: tokio::sync::mpsc::UnboundedReceiver<SyncRequest>) {
     std::thread::spawn(move || {
         while let Some(req) = core.blocking_recv() {
             match req {
@@ -366,15 +380,6 @@ fn env_with(cluster: bool, staging: Option<u64>) -> Env {
             }
         }
     });
-    Env {
-        fs,
-        meta,
-        kernel,
-        inval,
-        file,
-        _dir: dir,
-        _locks_core: locks_core,
-    }
 }
 
 impl Env {
@@ -906,9 +911,10 @@ fn k34_a_change_under_a_lost_lock_is_not_staged_under_the_files_next_grant() {
         let done = e.locks().local_set(e.file, lock, crate::locks::now());
         assert_eq!(done, LocalOutcome::Done);
     };
-    // The second program writes before the first one's change is staged, or after.
-    let orders = |change| [(change, false), (change, true)];
-    for (change, before) in CHANGES.into_iter().flat_map(orders) {
+    // The second program writes before the first one's change is staged, or after;
+    // or it has unlocked by then, and the grant is held for no lock.
+    let orders = |change| [(false, false), (true, false), (false, true)].map(|o| (change, o));
+    for (change, (before, unlocked)) in CHANGES.into_iter().flat_map(orders) {
         let e = env();
         e.grant(GF);
         lock(&e, HOLDER, 0);
@@ -923,6 +929,9 @@ fn k34_a_change_under_a_lost_lock_is_not_staged_under_the_files_next_grant() {
         lock(&e, SECOND, 100);
         if before {
             e.write(100, b"second");
+        }
+        if unlocked {
+            e.unlock(SECOND);
         }
         drop(op);
         assert_eq!(changed.join().unwrap(), Err(Code::Io), "{change:?}");
@@ -1615,4 +1624,202 @@ fn k19r_progress_by_another_writer_does_not_keep_the_release_waiting() {
     );
     wait_for("Q's write", || q_done.load(O::SeqCst) == 1);
     e.publish();
+}
+
+/// The stamp of the file's write session (`None`: no session, or none).
+fn stamp(e: &Env) -> Option<GrantId> {
+    let writes = e.fs.writes.lock(e.file);
+    writes.get(&e.file).and_then(|ws| ws.under)
+}
+
+/// K24: a `write(2)` by a program that holds no lock, after the release's
+/// flush and before the grant's end: published as any unlocked write, by the
+/// next flush. It got the stamp of the grant that was just ending, and the
+/// flush discarded it with everything written since.
+#[test]
+fn k24_an_unlocked_write_between_a_releases_flush_and_its_end_is_published() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.turn();
+    e.write(0, b"before");
+    assert_eq!(stamp(&e), None, "no local lock is on the file");
+    assert!(e.release().ok);
+    e.write(16, b"between");
+    assert_eq!(e.locks().end_release(e.file, GF), EndHeld::Ended);
+    e.write(32, b"after");
+    e.publish();
+    assert_eq!(e.content(0, 6), b"before".to_vec());
+    assert_eq!(e.content(16, 7), b"between".to_vec());
+    assert_eq!(e.content(32, 5), b"after".to_vec());
+    assert_eq!(e.locks().error_seq(e.file), 0, "nobody is told an error");
+}
+
+/// K25: a page of a mapping keeps the stamp of the grant held here, also
+/// after the release's launder: written back, it is whole, with this node's
+/// older bytes around what was stored, and published after the next holder's
+/// writes it would take them back in silence. It is discarded, and reported.
+#[test]
+fn k25_a_page_written_back_after_the_launder_is_discarded_with_an_error() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.kernel.handles.store(1, O::SeqCst);
+    e.turn();
+    e.kernel.store(e.file, 0, b"locked");
+    assert!(e.release().ok);
+    e.kernel.store(e.file, PAGE, b"unlocked");
+    assert!(e.kernel.flusher(e.file).iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(stamp(&e), Some(GF));
+    assert_eq!(e.locks().end_release(e.file, GF), EndHeld::Ended);
+    assert_eq!(e.fs.flush_inode(e.file, true), Err(Code::Io));
+    assert_ne!(e.locks().error_seq(e.file), 0, "reported");
+    assert_eq!(e.content(0, 6), b"locked".to_vec());
+    assert_eq!(e.content(PAGE, 8), vec![0u8; 8]);
+}
+
+/// K26: what is written while any local lock is on the file is stamped, after
+/// a release's flush as before it, and never published once the grant is
+/// gone.
+#[test]
+fn k26_a_write_under_any_local_lock_is_stamped_and_ends_with_its_grant() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.turn();
+    assert!(e.release().ok);
+    // (Not recalled any more, so that it admits a lock: the release was
+    // called off.)
+    e.locks().drop_held(e.file, GF);
+    e.consume_taint();
+    e.hold_on(e.file, GG, 20_000, false);
+    e.lock(HOLDER);
+    e.write(0, b"locked");
+    assert_eq!(stamp(&e), Some(GG));
+    e.unlock(HOLDER);
+    e.lapse(GG);
+    e.consume_taint();
+    assert_eq!(e.fs.flush_inode(e.file, true), Err(Code::Io));
+    assert_ne!(e.locks().error_seq(e.file), 0, "reported");
+    assert_eq!(e.content(0, 6), vec![0u8; 6], "nothing of it is published");
+}
+
+/// K27: a write under a lock that has its stamp, and not yet its bytes in the
+/// session, when the lock goes and the release flushes: the flush waits for
+/// it and publishes it under the grant. (Paused between the two; were the
+/// stamp taken before the inode's operation lock, the flush would run past
+/// the write, and the stamped bytes would be discarded after the grant's
+/// end.)
+#[test]
+fn k27_a_write_stamped_while_its_lock_goes_is_in_what_the_release_flushes() {
+    use std::sync::atomic::AtomicBool;
+    let e = env();
+    e.hold(GF, 20_000);
+    e.lock(HOLDER);
+    let paused = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let (paused, go) = (paused.clone(), go.clone());
+        move |_: &constellation_meta::locks::LockTables, point: &'static str| {
+            if point == "stage_under" && !paused.swap(true, O::SeqCst) {
+                wait_for("the release to flush", || go.load(O::SeqCst));
+            }
+        }
+    };
+    e.locks().set_gap_hook_for_tests(Some(Arc::new(hook)));
+    std::thread::scope(|s| {
+        let written = s.spawn(|| e.write(0, b"during"));
+        wait_for("the write to stop at its stamp", || paused.load(O::SeqCst));
+        e.unlock(HOLDER);
+        let release = s.spawn(|| e.release());
+        let laundered = || {
+            let held = e.locks().held(e.file);
+            held.is_some_and(|h| h.laundered == Some(h.turns))
+        };
+        wait_for("the launder to be confirmed", laundered);
+        // Were the flush not held back by the write, it would end now.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!release.is_finished(), "the flush ran past the write");
+        go.store(true, O::SeqCst);
+        written.join().unwrap();
+        assert!(release.join().unwrap().ok);
+    });
+    e.locks().set_gap_hook_for_tests(None);
+    assert_eq!(e.locks().end_release(e.file, GF), EndHeld::Ended);
+    assert_eq!(stamp(&e), None, "nothing stamped is left behind");
+    e.publish();
+    assert_eq!(e.content(0, 6), b"during".to_vec());
+    assert_eq!(e.locks().error_seq(e.file), 0, "nobody is told an error");
+}
+
+/// K28: a release whose flush failed every attempt leaves its session where
+/// it was, stamped, and ends with the file tainted. What was written under
+/// the grant is never published after it, and not dropped in silence: the
+/// next fence discards it and every open description is told `EIO`.
+#[test]
+fn k28_what_a_failed_release_flush_left_is_discarded_with_an_error() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.lock(HOLDER);
+    e.write(0, b"locked");
+    e.unlock(HOLDER);
+    assert_eq!(
+        e.locks().end_unflushed(e.file, GF, true),
+        EndHeld::Ended,
+        "the flush failed every attempt"
+    );
+    assert_eq!(stamp(&e), Some(GF), "the session is as it was");
+    assert_eq!(e.locks().error_seq(e.file), 0);
+    let fenced = e.fs.lock_discard_tainted(e.file, &mut Waiter::cancel(None));
+    assert_eq!(fenced, Ok(()));
+    assert_ne!(e.locks().error_seq(e.file), 0, "reported");
+    e.publish();
+    assert_eq!(e.content(0, 6), vec![0u8; 6], "nothing of it is published");
+}
+
+/// K29: bytes a program wrote under its lock that the kernel sends only after
+/// the unlock (a page writeback, `FUSE_WRITE_CACHE`): no local lock is left,
+/// and they are stamped all the same. A `write(2)` never comes that late: the
+/// mount asks the kernel for no writeback cache, so it is sent before the call
+/// returns. Were that ever to change, it would come with this flag.
+#[test]
+fn k29_what_the_kernel_sends_after_the_unlock_is_stamped() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.lock(HOLDER);
+    e.kernel.store(e.file, 0, b"locked");
+    e.unlock(HOLDER);
+    assert!(e.kernel.flusher(e.file).iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(stamp(&e), Some(GF));
+    e.lapse(GF);
+    e.consume_taint();
+    assert_eq!(e.fs.flush_inode(e.file, true), Err(Code::Io));
+    assert_ne!(e.locks().error_seq(e.file), 0, "reported");
+    assert_eq!(e.content(0, 6), vec![0u8; 6], "nothing of it is published");
+}
+
+/// K30: a store without a lock into a page this node still holds in its old
+/// form, written back between the release's flush and the grant's end; then
+/// the next holder writes the page's first 100 bytes. The page, whole and with
+/// the old bytes, does not come after it.
+#[test]
+fn k30_a_whole_page_from_a_release_does_not_take_back_the_next_holders_bytes() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.kernel.handles.store(1, O::SeqCst);
+    e.turn();
+    e.kernel.store(e.file, 0, &[1; 300]);
+    assert!(e.release().ok);
+    e.kernel.store(e.file, 200, b"unlocked");
+    assert!(e.kernel.flusher(e.file).iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(e.locks().end_release(e.file, GF), EndHeld::Ended);
+    // The next holder, on another node: a view of its own over the same file.
+    // (One cache for both: there is no S3 here to fetch chunks from.)
+    let (mut next, _dir, core) = holder_fs(e.meta.clone(), false);
+    next.cache = e.fs.cache.clone();
+    answer_core(core);
+    next.do_write(e.file, 0, &[2; 100]).expect("write");
+    next.flush_inode(e.file, false).expect("flush");
+    let theirs = e.fs.load_manifest(e.file).unwrap();
+    assert_eq!(e.fs.flush_inode(e.file, false), Err(Code::Io));
+    let now = e.fs.load_manifest(e.file).unwrap();
+    assert_eq!(now.encode(), theirs.encode(), "nothing came after it");
+    assert_ne!(e.locks().error_seq(e.file), 0, "reported");
 }

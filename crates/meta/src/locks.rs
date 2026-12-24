@@ -6392,16 +6392,34 @@ impl LockTables {
     /// The grant that bytes staged for `ino` now are written under, if any. `Err`:
     /// one ended after the write passed its fence ([`Self::take_discard`] left
     /// neither a taint nor a fenced lock then), and they must not be staged.
-    pub fn stage_under(&self, ino: u64, now: Now) -> Result<Option<GrantId>, GrantEnded> {
+    ///
+    /// None with no local lock on the file: nobody they could belong to holds
+    /// the lock. Any local lock counts, whoever holds it: a program can write
+    /// for the one that holds the lock without being known as its child.
+    ///
+    /// `mapping`: a page the kernel writes back. Its stores may be older than
+    /// the unlock, so it is under any grant held here.
+    pub fn stage_under(
+        &self,
+        ino: u64,
+        mapping: bool,
+        now: Now,
+    ) -> Result<Option<GrantId>, GrantEnded> {
         if self.nothing_to_discard() {
             return Ok(None);
         }
-        let g = self.lock();
-        let held = g.held.get(&ino).map(|h| h.id);
-        if g.taint.contains(&ino) || (held.is_none() && g.fenced_at(ino, now.honour)) {
-            return Err(GrantEnded);
-        }
-        Ok(held)
+        let got = {
+            let g = self.lock();
+            let held = g.held.get(&ino).map(|h| h.id);
+            if g.taint.contains(&ino) || (held.is_none() && g.fenced_at(ino, now.honour)) {
+                return Err(GrantEnded);
+            }
+            let locked = g.local.get(&ino).is_some_and(|v| !v.is_empty());
+            held.filter(|_| locked || mapping)
+        };
+        #[cfg(any(test, feature = "test-util"))]
+        self.gap("stage_under");
+        Ok(got)
     }
 
     /// Whether no local lock exists on this node (one relaxed load: the
@@ -13429,24 +13447,29 @@ mod kq_tests {
     fn bytes_are_staged_under_the_grant_held_or_not_at_all_once_it_ended() {
         let now = Now::same(1);
         let t = LockTables::default();
-        assert_eq!(t.stage_under(7, now), Ok(None));
+        assert_eq!(t.stage_under(7, false, now), Ok(None));
         let t = table(i64::MAX);
-        assert_eq!(t.stage_under(7, now), Ok(Some(ID)));
-        assert_eq!(t.stage_under(8, now), Ok(None));
+        assert_eq!(t.stage_under(7, false, now), Ok(None), "no lock here");
+        assert_eq!(t.stage_under(7, true, now), Ok(Some(ID)), "a mapped page");
+        assert_eq!(t.stage_under(8, true, now), Ok(None));
         assert!(t.drop_held(7, ID));
-        assert_eq!(t.stage_under(7, now), Err(GrantEnded));
+        assert_eq!(t.stage_under(7, false, now), Err(GrantEnded));
         assert!(matches!(
             t.take_discard(7, now, true),
             Discard::Discard { .. }
         ));
-        assert_eq!(t.stage_under(7, now), Ok(None), "a write that comes now");
+        assert_eq!(
+            t.stage_under(7, false, now),
+            Ok(None),
+            "a write that comes now"
+        );
         // Another op took the taint, but the lock is still there.
         let t = table(i64::MAX);
         assert_eq!(t.local_set(7, lk(1), now), LocalOutcome::Done);
-        assert_eq!(t.stage_under(7, now), Ok(Some(ID)));
+        assert_eq!(t.stage_under(7, false, now), Ok(Some(ID)));
         assert!(t.drop_held(7, ID));
         t.take_discard(7, now, false);
-        assert_eq!(t.stage_under(7, now), Err(GrantEnded));
+        assert_eq!(t.stage_under(7, false, now), Err(GrantEnded));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Write sessions and per-inode ordering: [`WriteState`], [`WriteShards`],
 //! [`InodeOps`].
 
+use super::flush::WrittenBy;
 use super::*;
 
 /// In-flight write state for one inode: bytes live on disk in `staging`
@@ -121,14 +122,14 @@ pub(super) struct WriteState {
     pub(super) floor: Option<u64>,
     /// ADR-91 (M2 option A): the grant held here on the file when this
     /// session's data was written under one — taken by any write while a
-    /// grant on the file is held and the session has none yet
-    /// ([`View::stage_under`]), so bytes written before the grant came share
-    /// its fate. It stays with the session through a failed flush (put back,
-    /// published by a later one) and goes only with the session, published
-    /// or discarded. The flush names its lineage's current id as a file
-    /// token whoever publishes, or discards the data if the file's grant
-    /// is no longer of that lineage ([`View::flush_inode`], in its
-    /// publication half `publish_inode`).
+    /// local lock is on the file, or by a mapping's page while the grant is
+    /// held, if the session has none yet ([`View::stage_under`]), so bytes
+    /// written before share its fate. It stays with the session through a
+    /// failed flush (put back, published by a later one) and goes only with
+    /// the session, published or discarded. The flush names its lineage's
+    /// current id as a file token whoever publishes, or discards the data if
+    /// the file's grant is no longer of that lineage ([`View::flush_inode`],
+    /// in its publication half `publish_inode`).
     pub(super) under: Option<constellation_meta::locks::GrantId>,
     /// The session's last commit, while nobody could say whether it landed.
     pub(super) open: Option<Box<super::commit_doubt::OpenCommit>>,
@@ -747,7 +748,7 @@ impl View {
         // Its token is the one of a lock that is still good here: a grant that
         // comes while the sequencer is asked is not taken for it.
         crate::locks::current_tag_for(|| vec![ino])?;
-        self.stage_under(ino, None)?;
+        self.stage_under(ino, None, WrittenBy::Program)?;
         self.quota_check(ino, size)?;
         Ok(Some(self.truncates.begin(ino)))
     }

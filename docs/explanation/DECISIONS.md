@@ -10619,7 +10619,7 @@ live grant, judged exactly at its owner, after the next holder's writes
   check is local, and the commit after it remote: a grant that lapses
   while the commit is in transit is caught only by a token the commit
   carries. So a write session is stamped with the grant held here on F by
-  any write while one is held and none is stamped yet
+  any write made while a local lock is on F, if none is stamped yet
   (`WriteState.under`; unlocked bytes written before it share its fate).
   A grant can also end after a change passed its fence and before its bytes are
   staged: it waited for F's operation lock, or was throttled. They would carry no
@@ -10632,6 +10632,22 @@ live grant, judged exactly at its owner, after the next holder's writes
   so what the second one writes is not refused. A page's writeback has no program to
   ask about; its check is F's quarantine, whose sequence number shows that a grant
   ended in between, whatever came after it (ADR-92).
+  Amended 2026-12-24: it was any write while the grant was held. A grant
+  outlives the last unlock, so a write by a program without a lock was
+  stamped too; made after the last flush of a release, it was discarded at
+  the next one with all that was written since, at nearly every handover of
+  the lock. Any local lock counts, not only the writer's own: one program can
+  write for another that holds the lock. A page of a mapping is stamped while
+  the grant is held, lock or not: its stores may be older than the unlock.
+  Such a page is sent whole, with this node's older bytes around what was
+  stored; without the stamp it could take back the next holder's writes. (A
+  `write(2)` is sent before it returns, with its own bytes only.) Still open:
+  a page stored without a lock and written back between a release's last
+  flush and the grant's end is discarded, and one written back after the
+  grant's end is published whole. A write running in one thread while
+  another thread unlocks counts as either. A grant that lapses, or whose last
+  flush failed, still taints F, and that discard takes the whole session,
+  stamped or not.
   The publication itself (`flush_inode`, the one path of every close,
   release, `fsync`, `O_SYNC` write, `syncfs`, release flush and rename out
   of scratch) names the current id of the stamp's lineage as a file token,
