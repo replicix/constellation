@@ -302,6 +302,36 @@ fn the_next_mount_names_a_wedged_daemon_in_the_background() {
     });
 }
 
+/// A daemon in a normal exit looks dead for a moment and still has its store: the next
+/// `mount` waits for it. (Fails before: it took over at its first look.)
+#[test]
+#[ignore = "needs FUSE"]
+fn the_next_mount_waits_for_a_daemon_on_its_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    assert!(background_mount(dir, "mnt").status().unwrap().success());
+    let pid = daemon_pid(dir);
+    // SAFETY: kill(2) of this test's daemon.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+    let next = background_mount(dir, "next")
+        .env("CONSTELLATION_FAULT_ASSUME_WEDGED_PID", pid.to_string())
+        .env("CONSTELLATION_CONTROL_TIMEOUT_MS", "200")
+        .stderr(Stdio::piped())
+        .spawn();
+    std::thread::sleep(Duration::from_millis(1500));
+    sigkill(pid);
+    let next = next.unwrap().wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&next.stderr);
+    assert!(next.status.success(), "{said}");
+    assert!(!said.contains("is dead but still held"), "{said}");
+    let now = daemon_pid(dir);
+    assert_ne!(now, pid);
+    sigkill(now);
+    wait_until("the mount's end", Duration::from_secs(20), || {
+        !mounted(&dir.join("next"))
+    });
+}
+
 #[test]
 #[ignore = "needs FUSE"]
 fn an_unreaped_zombie_daemon_is_gone_too() {
@@ -379,6 +409,13 @@ fn probe_mounts(pid: u32) -> Vec<String> {
         .filter(|mp| mp.contains(&needle))
         .map(str::to_string)
         .collect()
+}
+
+/// The killed daemon `pid` is still there: its probe's mount, or a thread beside its
+/// leader (which stays until its parent reaps it).
+fn left_behind(pid: u32) -> bool {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+    tasks.into_iter().flatten().count() > 1 || !probe_mounts(pid).is_empty()
 }
 
 /// A daemon on the local file backend in `dir` (a file system created
@@ -611,8 +648,8 @@ fn the_next_daemon_clears_the_probe_mount_a_killed_one_left() {
 /// whose reply the probe holds, and SIGKILL it once what the kernel knows of
 /// that file is out of date (1 s): the thread that writes stays in `D`, so all
 /// of the dead daemon's descriptors stay open, and asking for that file's
-/// attributes waits for a daemon that never answers. The daemon's pid, or
-/// `None` if the probe was over first (the daemon is dead then too).
+/// attributes waits for a daemon that never answers. The daemon's pid, and
+/// whether it was caught there (it is dead in any case).
 fn kill_in_probes_write(state: &Path) -> (u32, bool) {
     // The kernel shows a link's target without asking the file system.
     // (One thread's files are all of them; a dead one has none.)
@@ -658,14 +695,6 @@ fn kill_in_probes_write(state: &Path) -> (u32, bool) {
 
 /// Waits until nothing is left of a killed daemon whose reaper is there: no
 /// process, no probe mount, no mount in `dir`.
-///
-/// One way to be left behind is a known fault and is reported, not failed: a
-/// daemon killed while its start-up probe has its file open closes that file
-/// itself and waits for the answer that only it could give. Its open files are
-/// not visible any more, so the reaper doesn't take it for the holder of
-/// `daemon.lock` and leaves without ending the probe's connection. The daemon
-/// stays a zombie with a thread in the kernel for good. This ends the
-/// connection, and all must be gone then.
 fn nothing_is_left_of(child: &mut std::process::Child, dir: &Path, state: &Path, pid: u32) {
     let left = |child: &mut std::process::Child| {
         let _ = child.try_wait();
@@ -681,27 +710,21 @@ fn nothing_is_left_of(child: &mut std::process::Child, dir: &Path, state: &Path,
         );
         (left != (String::new(), 0, 0, 0)).then_some(left)
     };
-    let mut gone = |within| {
-        let t = Instant::now();
-        loop {
-            match left(child) {
-                None => return None,
-                Some(l) if t.elapsed() > within => return Some(l),
-                Some(_) => std::thread::sleep(Duration::from_millis(100)),
-            }
+    let t = Instant::now();
+    let left = loop {
+        match left(child) {
+            None => break None,
+            Some(l) if t.elapsed() > Duration::from_secs(60) => break Some(l),
+            Some(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     };
-    let Some((states, probes, mounts, reapers)) = gone(Duration::from_secs(30)) else {
-        return;
-    };
-    let what =
-        format!("threads {states:?}, probe mounts {probes}, mounts {mounts}, reapers {reapers}");
-    let known = states.contains('Z') && states.contains('D') && probes == 1 && reapers == 0;
-    abort_connections(dir, pid);
-    assert!(known, "left of the killed daemon {pid}: {what}");
-    eprintln!("KNOWN-FAULT daemon-left-at-startup-probe: daemon {pid}: {what}");
-    let after = gone(Duration::from_secs(10));
-    assert!(after.is_none(), "left after the abort: {after:?}");
+    if left.is_some() {
+        abort_connections(dir, pid);
+    }
+    assert!(
+        left.is_none(),
+        "left of the killed daemon {pid} (threads, probe mounts, mounts, reapers): {left:?}"
+    );
 }
 
 /// The state letters of the threads of `pid`, sorted.
@@ -749,37 +772,35 @@ fn a_dead_daemons_file_on_its_own_mount_holds_nobody_up() {
         let caught = (1..=60).any(|attempt| {
             let dir = tempfile::tempdir().unwrap();
             // (The reaper looks at the files of a background mount's daemon.)
-            let (mut mount, _, state) = spawn_mount(dir.path(), "mnt", !by_reaper);
-            let (pid, held) = kill_in_probes_write(&state);
-            if !held {
-                eprintln!("attempt {attempt}: the probe was over");
+            let (mut mount, mnt, state) = spawn_mount(dir.path(), "mnt", !by_reaper);
+            let (pid, caught) = kill_in_probes_write(&state);
+            eprintln!("attempt {attempt}: caught in its write: {caught}");
+            // (Not caught in its write, it can still be caught in its exit, with no
+            // descriptor to be seen.)
+            if by_reaper || !caught {
                 nothing_is_left_of(&mut mount, dir.path(), &state, pid);
                 let _ = mount.wait();
-                return false;
+                return caught;
             }
-            let next = (!by_reaper).then(|| {
-                reapers(&state).into_iter().for_each(sigkill);
-                spawn_mount(dir.path(), "mnt2", true).0
-            });
+            reapers(&state).into_iter().for_each(sigkill);
+            let mut next = spawn_mount(dir.path(), "mnt2", true).0;
             let t = Instant::now();
-            while !probe_mounts(pid).is_empty() && t.elapsed() < Duration::from_secs(60) {
+            while left_behind(pid) && t.elapsed() < Duration::from_secs(60) {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let cleared = probe_mounts(pid).is_empty();
-            if let Some(mut next) = next {
-                sigkill(next.id());
-                abort_connections(dir.path(), pid);
-                // (It may have been in its own start-up probe.)
-                abort_connections(dir.path(), next.id());
-                let _ = next.wait();
-            }
+            let cleared = !left_behind(pid);
+            sigkill(next.id());
             abort_connections(dir.path(), pid);
+            // (It may have been in its own start-up probe.)
+            abort_connections(dir.path(), next.id());
+            let _ = next.wait();
             let _ = mount.wait();
             wait_until("the reaper's exit", Duration::from_secs(30), || {
                 reapers(&state).is_empty()
             });
-            assert!(cleared, "by the reaper: {by_reaper}: not cleared in 60 s");
-            true
+            let _ = Command::new("fusermount3").arg("-uz").arg(&mnt).status();
+            assert!(cleared, "not cleared by the next mount in 60 s");
+            caught
         });
         assert!(caught, "never caught a probe's write");
     }

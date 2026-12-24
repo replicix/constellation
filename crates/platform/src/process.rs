@@ -52,6 +52,8 @@ pub struct ProcessFacts {
     pub dead: bool,
     /// SIGKILL is pending on the leader or on the thread group.
     pub sigkill_pending: bool,
+    /// The leader has no address space any more (see [`TaskFacts::has_mm`]).
+    pub released_mm: bool,
     /// Every thread but the leader.
     pub tasks: Vec<TaskFacts>,
 }

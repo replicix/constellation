@@ -31,7 +31,7 @@
 //! takeover is of a process the kernel has already killed.
 
 use anyhow::{bail, Context, Result};
-use constellation_platform::{native, ProcessFacts, UnmountMode};
+use constellation_platform::{native, MountEntry, ProcessFacts, UnmountMode};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -177,11 +177,18 @@ fn holds_lock(pid: u32, lock: &Path) -> bool {
     lock_holder_pids(lock).contains(&pid) || native().process.holds_flock(pid, lock)
 }
 
-/// Whether `pid` is a process that can still run (not gone, not a zombie
-/// past its exit): a daemon a `umount` or `mount` waits for is gone once
-/// this is false.
+/// Whether `pid` is a process that can still run or is on its way out (not gone, not a
+/// zombie past its exit): a daemon a `umount` or `mount` waits for is gone, and its
+/// `daemon.lock` free, once this is false.
 pub fn alive(pid: u32) -> bool {
-    matches!(classify_pid(pid), Holder::Live { .. })
+    match native().process.facts(pid) {
+        Ok(facts) => not_gone(pid, &facts),
+        Err(_) => native().process.is_alive(pid),
+    }
+}
+
+fn not_gone(pid: u32, facts: &ProcessFacts) -> bool {
+    !(facts.zombie || facts.dead) || matches!(classify(pid, facts), Holder::Live { .. })
 }
 
 /// Classify `pid` from what the kernel reports about it and its threads.
@@ -211,6 +218,17 @@ pub fn classify(pid: u32, facts: &ProcessFacts) -> Holder {
                 pid,
                 name,
                 why: "the process is dead (state X)".into(),
+            };
+        }
+        // Stuck in its own exit: the leader is the thread that closes the files.
+        if facts.released_mm && tasks.iter().all(|t| !t.has_mm) {
+            return Holder::Wedged {
+                pid,
+                name,
+                why: format!(
+                    "it is exiting (state {state}) and all its threads have released their \
+                     address space"
+                ),
             };
         }
         return Holder::Live { pid, state, name };
@@ -476,8 +494,12 @@ pub fn record_probe_mount(state_dir: &Path, mountpoint: &Path, fs_name: &str) ->
     let dir = state_dir.join(MOUNTS_DIR);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = probe_record_path(state_dir);
-    std::fs::write(&path, format!("{}\n{fs_name}\n", mountpoint.display()))
-        .with_context(|| format!("writing {}", path.display()))
+    let made_by = identity(std::process::id()).unwrap_or_default();
+    std::fs::write(
+        &path,
+        format!("{}\n{fs_name}\n{made_by}\n", mountpoint.display()),
+    )
+    .with_context(|| format!("writing {}", path.display()))
 }
 
 /// The probe of this process ended: drop its record.
@@ -538,10 +560,11 @@ impl std::fmt::Display for StaleMount {
 }
 
 /// Abort the FUSE connections of the mounts recorded in `state_dir` by a
-/// previous daemon, and drop the records. A probe's mount
+/// previous daemon, and drop the records (a probe's stays if its abort fails, so that
+/// it is still named). A probe's mount
 /// ([`record_probe_mount`]) is also unmounted and its directory removed.
-/// Only for a caller that holds `daemon.lock`: the records then belong to
-/// a daemon that is gone, and its mounts serve nothing any more — at best
+/// Only for a caller that holds `daemon.lock` (and see [`takeover_mutex`]): the records
+/// then belong to a daemon that is gone, and its mounts serve nothing any more — at best
 /// they answer `ENOTCONN`, at worst (the daemon `kill -9`ed while a thread was inside a
 /// `FUSE_NOTIFY_INVAL_ENTRY` write, EC2 campaign 6 B-1) they hang every
 /// process that touches them, keep the dead daemon's last thread wedged
@@ -549,57 +572,196 @@ impl std::fmt::Display for StaleMount {
 /// `umount` too. The abort ends the requests the dead daemon can never
 /// answer, which releases the wedged thread, which lets the zombie go.
 pub fn abort_stale_mounts(state_dir: &Path) -> Vec<StaleMount> {
+    match takeover_mutex(state_dir) {
+        Ok(_mutex) => abort_records(state_dir, None),
+        Err(e) => abort_records(state_dir, Some(&format!("{e:#}"))),
+    }
+}
+
+/// [`abort_stale_mounts`], the caller having the takeover mutex, or else `no_mutex`,
+/// why it hasn't: the mounts are then named and left alone, and so are their records.
+/// (Until the new daemon's own mount gets the same id: the output of this start is what
+/// names an old one for good.)
+fn abort_records(state_dir: &Path, no_mutex: Option<&str>) -> Vec<StaleMount> {
     let dir = state_dir.join(MOUNTS_DIR);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let table = &native().mounts;
-    let mounts = table.list().unwrap_or_default();
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let mut lines = text.lines();
-        let (Some(mountpoint), Some(fs_name)) = (lines.next(), lines.next()) else {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        };
         let is_probe = entry
             .file_name()
             .to_string_lossy()
             .starts_with(PROBE_RECORD_PREFIX);
-        let mut stale = StaleMount {
-            mountpoint: PathBuf::from(mountpoint),
-            fs_name: fs_name.to_string(),
-            connection: None,
-            waiting: None,
-            aborted: None,
-        };
-        if let Some(connection) = mounts
-            .iter()
-            .find(|m| m.fstype == "fuse" && m.source == fs_name && m.mountpoint == stale.mountpoint)
-            .and_then(|m| m.fuse_connection())
-        {
-            stale.connection = Some(connection);
-            stale.waiting = table.fuse_waiting(connection).ok();
-            // The fusectl files belong to the user who mounted, so the
-            // daemon's own user may abort.
-            stale.aborted = Some(table.abort_fuse(connection).map_err(|e| e.to_string()));
+        let stale = abort_recorded(&text, is_probe, no_mutex);
+        // (A probe's stays while its mount does.)
+        let still_there = matches!(&stale, Some(s) if matches!(s.aborted, Some(Err(_))));
+        if !(is_probe && still_there) && no_mutex.is_none() {
+            let _ = std::fs::remove_file(&path);
         }
-        if is_probe {
-            // The probe's mount is a directory of its own that nothing else
-            // is ever mounted on, so the dead connection goes at once
-            // (whoever aborts has no mountpoint to protect, as for a
-            // view's) and the directory with it.
-            let _ = lazy_unmount_connection(&stale);
-            let _ = std::fs::remove_dir(&stale.mountpoint);
-        }
-        let _ = std::fs::remove_file(&path);
-        out.push(stale);
+        out.extend(stale);
     }
     out
+}
+
+/// Abort the connection of the mount that the record `text` names, if it is still
+/// mounted. `None`: not a record. The caller has the takeover mutex: another process
+/// that aborts and unmounts the same mount frees its connection's number, and the next
+/// FUSE mount of the host, anybody's, can get it. Without it (`no_mutex` says why),
+/// nothing is aborted.
+fn abort_recorded(text: &str, is_probe: bool, no_mutex: Option<&str>) -> Option<StaleMount> {
+    let table = &native().mounts;
+    let mut lines = text.lines();
+    let (mountpoint, fs_name) = (lines.next()?, lines.next()?);
+    let mut stale = StaleMount {
+        mountpoint: PathBuf::from(mountpoint),
+        fs_name: fs_name.to_string(),
+        connection: None,
+        waiting: None,
+        aborted: None,
+    };
+    // While this file is open the number stays this mount's, whoever unmounts it. (A
+    // probe's directory gets only the one mount. A view's path can lead through a dead
+    // mount and hang.)
+    let pin = is_probe.then(|| open_path(&stale.mountpoint));
+    let mounts = native().mounts.list().unwrap_or_default();
+    if let Some(connection) = recorded_connection(&mounts, &stale.mountpoint, fs_name) {
+        stale.connection = Some(connection);
+        stale.waiting = table.fuse_waiting(connection).ok();
+        // The fusectl files belong to the user who mounted, so the
+        // daemon's own user may abort.
+        stale.aborted = Some(match (no_mutex, &pin) {
+            (Some(why), _) => Err(why.to_string()),
+            (None, Some(Err(e))) => Err(format!("opening the mountpoint: {e}")),
+            _ => table.abort_fuse(connection).map_err(|e| e.to_string()),
+        });
+    }
+    drop(pin);
+    if is_probe && no_mutex.is_none() && !matches!(stale.aborted, Some(Err(_))) {
+        // The probe's mount is a directory of its own that nothing else
+        // is ever mounted on, so the dead connection goes at once
+        // (whoever aborts has no mountpoint to protect, as for a
+        // view's) and the directory with it.
+        let _ = lazy_unmount_connection(&stale);
+        let _ = std::fs::remove_dir(&stale.mountpoint);
+    }
+    Some(stale)
+}
+
+/// `path` itself, opened without asking its file system.
+fn open_path(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::fs::File::open(path)
+}
+
+/// Which process `pid` is, whoever had the number before or gets it after: the boot and
+/// the process's start. `None`: it can't be told.
+fn identity(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let start = constellation_platform::linux::parse_start_time(&stat)?;
+        let boot = constellation_platform::clock::boot_id();
+        (boot != 0).then(|| format!("{boot:x} {start}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Abort the probe mounts of dead daemons of this state dir, whoever has
+/// `daemon.lock`. Returns those found mounted: with `aborted: None`, one that was left
+/// alone because the process now under its daemon's pid is another, or can't be told.
+///
+/// A daemon serves its probe's mount and has a file open there. Killed at that time
+/// it can end up waiting, in its own exit, for its own answer about that file, with
+/// `/dev/fuse` still open, so the connection does not end by itself. Its descriptors
+/// can't be seen any more by then, and `/proc/locks` names the command that took the
+/// lock for a background mount: nothing shows that it is the holder. That isn't needed
+/// here: the record says which process made the mount, whose directory is named after
+/// it, and nothing is done unless the kernel says that this very process is dead.
+pub fn abort_dead_probes(state_dir: &Path) -> Vec<(u32, StaleMount)> {
+    let entries = std::fs::read_dir(state_dir.join(MOUNTS_DIR));
+    let mut out = Vec::new();
+    for entry in entries.into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(PROBE_RECORD_PREFIX));
+        let Some(pid) = pid.and_then(|pid| pid.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let mut lines = text.lines();
+        let (Some(dir), Some(fs_name), made_by) = (lines.next(), lines.next(), lines.next()) else {
+            continue;
+        };
+        let own = format!("constellation-kernel-probe-{pid}-");
+        let dir_name = Path::new(dir).file_name().unwrap_or_default();
+        if !dir_name.to_string_lossy().starts_with(&own) {
+            continue;
+        }
+        // (Its state before its identity: a pid that is reused in between fails the
+        // second.)
+        let dead = matches!(classify_pid(pid), Holder::Wedged { .. });
+        let known = made_by.is_some() && identity(pid).as_deref() == made_by;
+        if known && !dead {
+            continue;
+        }
+        let stale = if known {
+            let Ok(_mutex) = takeover_mutex(state_dir) else {
+                continue;
+            };
+            // (Whoever had the mutex before may have done it.)
+            if std::fs::read_to_string(entry.path()).ok().as_ref() != Some(&text) {
+                continue;
+            }
+            let stale = abort_recorded(&text, true, None);
+            if matches!(&stale, Some(s) if matches!(s.aborted, Some(Ok(())))) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            stale
+        } else {
+            let mounts = native().mounts.list().unwrap_or_default();
+            let mounted = recorded_connection(&mounts, Path::new(dir), fs_name);
+            mounted.map(|connection| StaleMount {
+                mountpoint: PathBuf::from(dir),
+                fs_name: fs_name.to_string(),
+                connection: Some(connection),
+                waiting: None,
+                aborted: None,
+            })
+        };
+        let Some(stale) = stale.filter(|s| s.connection.is_some()) else {
+            continue;
+        };
+        out.push((pid, stale));
+    }
+    out
+}
+
+/// The connection of the FUSE mount `fs_name` at `mountpoint`, if it is there.
+fn recorded_connection(mounts: &[MountEntry], mountpoint: &Path, fs_name: &str) -> Option<u32> {
+    mounts
+        .iter()
+        .find(|m| m.fstype == "fuse" && m.source == fs_name && m.mountpoint == mountpoint)?
+        .fuse_connection()
 }
 
 /// The reaper's log in the state dir: one line per mount it aborted.
@@ -607,8 +769,13 @@ pub const REAPER_LOG: &str = "reaper.log";
 
 /// How long the parent must have been a zombie the kernel has killed
 /// before the reaper acts (a clean exit is a zombie for milliseconds,
-/// and releases the lock, which ends the reaper first anyway).
-const REAPER_GRACE: Duration = Duration::from_secs(2);
+/// and releases the lock, which ends the reaper first anyway). The same for a daemon
+/// whose state dir a mount takes over: one in a normal exit still closes its store.
+pub const REAPER_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the reaper waits after an abort for the dead daemon to let go of
+/// `daemon.lock`.
+const REAPER_EXIT_WAIT: Duration = Duration::from_secs(10);
 
 const REAPER_POLL: Duration = Duration::from_millis(500);
 
@@ -692,14 +859,36 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
     let lock = state_dir.join(LOCK_NAME);
     let mut wedged_since: Option<Instant> = None;
     let mut released_polls = 0u32;
+    let mut freed: Option<Instant> = None;
+    let mut said: Vec<String> = Vec::new();
     loop {
         std::thread::sleep(REAPER_POLL);
+        // (First: such a daemon doesn't look like the holder below, and the reaper
+        // would leave.)
+        for (pid, stale) in abort_dead_probes(state_dir) {
+            match stale.aborted {
+                None => continue,
+                Some(Ok(())) => freed = Some(Instant::now()),
+                Some(Err(_)) => {}
+            }
+            let line = format!("daemon {pid} is dead; its probe {stale}\n");
+            if !said.contains(&line) {
+                append_reaper_log(state_dir, &line);
+                said.push(line);
+            }
+        }
         if !holds_lock(parent, &lock) {
             // Released (a clean exit, a crash whose file table closed, a
             // takeover), or `/proc` unreadable: nothing to reap. Leaving is
             // for good, so a live parent must look released on several
             // polls running.
             released_polls += 1;
+            // (The thread that waited for the probe needs a moment to end.)
+            if freed.is_some_and(|t| t.elapsed() < REAPER_EXIT_WAIT)
+                && !(parent_gone(parent) && try_take_lock(state_dir).is_some())
+            {
+                continue;
+            }
             if parent_gone(parent) {
                 // Gone however it died: what it left mounted goes too.
                 reap_left_mounts(state_dir, parent, keep_mounts);
@@ -750,7 +939,7 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
         // the aborted connection is still the one mounted there.
         let t = Instant::now();
         let mut guard = None;
-        while t.elapsed() < Duration::from_secs(10) {
+        while t.elapsed() < REAPER_EXIT_WAIT {
             if parent_gone(parent) {
                 guard = try_take_lock_in_place(state_dir);
                 if guard.is_some() {
@@ -791,7 +980,7 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
 /// until the mounts are aborted. `None`: not `parent`'s, or not known now.
 fn abort_mounts_of(parent: u32, state_dir: &Path) -> Option<Vec<StaleMount>> {
     let _mutex = takeover_mutex(state_dir).ok()?;
-    (confirmed_holder(state_dir, &[parent]) == Some(parent)).then(|| abort_stale_mounts(state_dir))
+    (confirmed_holder(state_dir, &[parent]) == Some(parent)).then(|| abort_records(state_dir, None))
 }
 
 /// Whether `pid` is gone for good: no longer in the process table, or
@@ -1175,6 +1364,133 @@ mod tests {
             "{found:?}"
         );
         assert!(held);
+    }
+
+    /// Only a dead daemon's own probe is touched: not a living one's (this process), not
+    /// one whose pid is now another process's or was before a reboot, not one that can't
+    /// be told, and no directory that isn't named after the daemon.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_dead_daemons_own_probe_is_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dead = leave_a_dead_daemon(dir.path());
+        let me = std::process::id();
+        let (mine, its) = (identity(me).unwrap(), identity(dead.id()).unwrap());
+        let (boot, start) = its.split_once(' ').unwrap();
+        std::fs::create_dir(dir.path().join(MOUNTS_DIR)).unwrap();
+        // The directory goes with the probe's mount.
+        let left = |pid: u32, of: u32, made_by: &str| {
+            let probe = dir
+                .path()
+                .join(format!("constellation-kernel-probe-{of}-1"));
+            std::fs::create_dir_all(&probe).unwrap();
+            let record = dir.path().join(MOUNTS_DIR).join(format!("probe-{pid}"));
+            let text = format!("{}\nconstellation-probe\n{made_by}\n", probe.display());
+            std::fs::write(&record, text).unwrap();
+            abort_dead_probes(dir.path());
+            let _ = std::fs::remove_file(record);
+            probe.exists()
+        };
+        let found = [
+            left(me, me, &mine),
+            left(dead.id(), dead.id(), &mine),
+            left(dead.id(), dead.id(), &format!("1{boot} {start}")),
+            left(dead.id(), dead.id(), &format!("{boot} 1{start}")),
+            left(dead.id(), dead.id(), ""),
+            left(dead.id(), me, &its),
+        ];
+        let own = left(dead.id(), dead.id(), &its);
+        let _ = dead.wait();
+        assert_eq!(found, [true; 6]);
+        assert!(!own);
+    }
+
+    /// Whoever aborts has the takeover mutex, and goes by what the record says then:
+    /// another process may have done it, and the connection's number may be another
+    /// mount's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounts_are_aborted_under_the_takeover_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut dead = leave_a_dead_daemon(state);
+        let pid = dead.id();
+        let its = identity(pid).unwrap();
+        std::fs::create_dir(state.join(MOUNTS_DIR)).unwrap();
+        let record = state.join(MOUNTS_DIR).join(format!("probe-{pid}"));
+        let probe = |n: u32| state.join(format!("constellation-kernel-probe-{pid}-{n}"));
+        let write = |n: u32| {
+            std::fs::create_dir_all(probe(n)).unwrap();
+            let text = format!("{}\nconstellation-probe\n{its}\n", probe(n).display());
+            std::fs::write(&record, text).unwrap();
+        };
+        // What is left while the mutex is held, and after it.
+        let run = |abort: &(dyn Fn() + Sync), again: bool| {
+            write(1);
+            std::thread::scope(|s| {
+                let mutex = takeover_mutex(state).unwrap();
+                let aborts = s.spawn(abort);
+                std::thread::sleep(Duration::from_millis(500));
+                let before = probe(1).exists();
+                if again {
+                    write(2);
+                }
+                drop(mutex);
+                aborts.join().unwrap();
+                (before, probe(1).exists())
+            })
+        };
+        let dead_probes = || drop(abort_dead_probes(state));
+        let found = [
+            run(&dead_probes, false),
+            run(&dead_probes, true),
+            run(&|| drop(abort_stale_mounts(state)), false),
+        ];
+        let _ = dead.wait();
+        assert_eq!(found, [(true, false), (true, true), (true, false)]);
+    }
+
+    /// The mutex's file can't be made (a full disk, here a directory in its place):
+    /// nothing is touched, and the records stay for the next start.
+    #[test]
+    fn without_the_takeover_mutex_the_old_mounts_and_their_records_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::create_dir(state.join(TAKEOVER_MUTEX)).unwrap();
+        std::fs::create_dir(state.join(MOUNTS_DIR)).unwrap();
+        let probe = state.join("constellation-kernel-probe-4242-1");
+        std::fs::create_dir(&probe).unwrap();
+        let text = format!("{}\nconstellation-probe\n", probe.display());
+        let records = ["probe-4242", "1"].map(|n| state.join(MOUNTS_DIR).join(n));
+        for record in &records {
+            std::fs::write(record, &text).unwrap();
+        }
+        assert_eq!(abort_stale_mounts(state).len(), 2);
+        assert!(probe.exists() && records.iter().all(|r| r.exists()));
+        std::fs::remove_dir(state.join(TAKEOVER_MUTEX)).unwrap();
+        abort_stale_mounts(state);
+        assert!(!probe.exists() && !records.iter().any(|r| r.exists()));
+    }
+
+    /// The leader can be the thread that is stuck in its exit: it is dead once no thread
+    /// has an address space. Whoever waits for its lock waits on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_leader_stuck_in_its_exit_is_wedged() {
+        let task = |vm| live("D (disk sleep)", vm);
+        let of = |leader_vm, tasks: &[String]| {
+            let text = live("D (disk sleep)", leader_vm);
+            let facts = constellation_platform::linux::parse_process_facts(&text, tasks);
+            assert!(not_gone(4242, &facts));
+            matches!(classify(4242, &facts), Holder::Wedged { .. })
+        };
+        assert!(of(false, &[]) && of(false, &[task(false)]));
+        assert!(!of(true, &[]) && !of(true, &[task(false)]) && !of(false, &[task(true)]));
+        let zombie = classify_text(4242, &live("Z (zombie)", false), &[task(false)]);
+        assert!(matches!(zombie, Holder::Wedged { .. }));
+        let zombie = live("Z (zombie)", false);
+        let facts = constellation_platform::linux::parse_process_facts(&zombie, &[]);
+        assert!(!not_gone(4242, &facts));
     }
 
     /// The same with the lock free by now: the next mount takes it as it is.

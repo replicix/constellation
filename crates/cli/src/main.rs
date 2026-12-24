@@ -3236,6 +3236,7 @@ fn cmd_mount_body(
     let mut attach_started = std::time::Instant::now();
     let attach_deadline = daemon_lock::attach_timeout();
     let mut took_over = false;
+    let mut dead_since = None;
     let fail = |verdict: Option<daemonize::Verdict>, msg: String| -> Result<()> {
         if let Some(v) = verdict {
             v.failure(&msg)?;
@@ -3251,9 +3252,38 @@ fn cmd_mount_body(
                 match probe {
                     Ok(true) => {}
                     other => {
+                        // A dead daemon can wait for its own probe's mount and hold the
+                        // lock without looking like its holder. Where the abort works,
+                        // the lock is free in a moment.
+                        let probes = daemon_lock::abort_dead_probes(state_dir);
+                        let probes: String = probes
+                            .iter()
+                            .map(|(pid, stale)| match stale.aborted {
+                                Some(_) => {
+                                    format!(
+                                        "; daemon {pid} is dead and waits for its probe {stale}"
+                                    )
+                                }
+                                None => format!(
+                                    "; the probe {stale} is left over from a daemon that had pid \
+                                     {pid} and can't be identified now, so it is left alone"
+                                ),
+                            })
+                            .collect();
                         let holder = daemon_lock::holder_for_takeover(state_dir);
                         match (&other, &holder) {
                             (_, daemon_lock::Holder::Wedged { pid, why, .. }) if !took_over => {
+                                // (One in a normal exit looks the same for a moment, and
+                                // still has its store.)
+                                let since = match dead_since {
+                                    Some((dead, since)) if dead == *pid => since,
+                                    _ => std::time::Instant::now(),
+                                };
+                                dead_since = Some((*pid, since));
+                                if since.elapsed() < daemon_lock::REAPER_GRACE {
+                                    std::thread::sleep(std::time::Duration::from_millis(100));
+                                    continue;
+                                }
                                 tracing::warn!(
                                     pid,
                                     why,
@@ -3284,7 +3314,7 @@ fn cmd_mount_body(
                                 verdict,
                                 format!(
                                     "another daemon holds {}/daemon.lock but could not be attached \
-                                     to within {attach_deadline:?}: {detail}; {holder}. Not taking \
+                                     to within {attach_deadline:?}: {detail}; {holder}{probes}. Not taking \
                                      its state dir over while it can still run: if it is stuck, \
                                      kill it and retry; if it then lingers as a zombie, its last \
                                      thread is stuck in the kernel (abort its FUSE connection under \
@@ -3296,6 +3326,7 @@ fn cmd_mount_body(
                         tracing::info!(
                             %holder,
                             detail,
+                            probes,
                             waited_s = attach_started.elapsed().as_secs(),
                             "daemon.lock is held; retrying the attach"
                         );

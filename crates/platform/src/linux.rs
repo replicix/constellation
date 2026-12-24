@@ -250,6 +250,11 @@ fn sigkill_pending(status: &str) -> bool {
     })
 }
 
+/// Whether reading a thread's file in `/proc` failed because the thread has ended.
+fn task_is_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 /// [`ProcessFacts`] from the leader's `/proc/<pid>/status` and the other
 /// threads' `task/<tid>/status`.
 pub fn parse_process_facts(status: &str, tasks: &[String]) -> ProcessFacts {
@@ -258,6 +263,8 @@ pub fn parse_process_facts(status: &str, tasks: &[String]) -> ProcessFacts {
         name: status_field(status, "Name").unwrap_or("?").to_string(),
         zombie: state.starts_with('Z'),
         dead: state.starts_with('X'),
+        released_mm: status_field(status, "State").is_some()
+            && status_field(status, "VmSize").is_none(),
         state,
         sigkill_pending: sigkill_pending(status),
         tasks: tasks
@@ -403,14 +410,17 @@ impl Process for LinuxProcess {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
             .map_err(|e| io::Error::new(e.kind(), format!("/proc/{pid}/status: {e}")))?;
         let mut tasks = Vec::new();
-        if let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-            for entry in dir.flatten() {
-                if entry.file_name().to_string_lossy() == pid.to_string() {
-                    continue;
-                }
-                if let Ok(s) = std::fs::read_to_string(entry.path().join("status")) {
-                    tasks.push(s);
-                }
+        // (A thread that can't be read may be a running one; only one that is gone
+        // doesn't count.)
+        for entry in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy() == pid.to_string() {
+                continue;
+            }
+            match std::fs::read_to_string(entry.path().join("status")) {
+                Ok(s) => tasks.push(s),
+                Err(e) if task_is_gone(&e) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(parse_process_facts(&status, &tasks))
@@ -1348,6 +1358,7 @@ garbage line without the separator
                 state: "Z (zombie)".into(),
                 zombie: true,
                 dead: false,
+                released_mm: true,
                 sigkill_pending: true,
                 tasks: vec![TaskFacts {
                     state: "D (disk sleep)".into(),
@@ -1360,6 +1371,14 @@ garbage line without the separator
         assert_eq!(parse_groups("Name:\tx\n"), Vec::<u32>::new());
         let empty = parse_process_facts("", &[]);
         assert_eq!((empty.name.as_str(), empty.state.as_str()), ("?", "?"));
+        assert!(!empty.released_mm, "nothing was read");
+    }
+
+    #[test]
+    fn only_a_thread_that_has_ended_is_left_out() {
+        let gone = |code| task_is_gone(&io::Error::from_raw_os_error(code));
+        assert!(gone(libc::ENOENT) && gone(libc::ESRCH));
+        assert!(!gone(libc::EMFILE) && !gone(libc::EACCES) && !gone(libc::EIO));
     }
 
     #[test]
@@ -1369,7 +1388,10 @@ garbage line without the separator
         assert!(p.is_alive(me));
         assert!(!p.is_alive(u32::MAX));
         let facts = p.facts(me).unwrap();
-        assert!(!facts.zombie && !facts.dead, "{facts:?}");
+        assert!(
+            !facts.zombie && !facts.dead && !facts.released_mm,
+            "{facts:?}"
+        );
         assert!(p
             .facts(u32::MAX)
             .unwrap_err()
