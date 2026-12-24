@@ -343,7 +343,7 @@ changes, or a store that cannot be opened: in use, permissions, disk errors,
 damage, a newer format) nothing is removed, the node is not retired, and the
 error names the directory and what to do; run `export` again afterwards.
 `--force` deletes anyway and prints what it throws away. A store refused for
-a fault is not removed even then.
+a fault, or because an older version wrote it, is not removed even then.
 
 Before any of this, `export` refuses a name whose state dir holds (or is)
 another registered name's state or cache dir, the registry, or the data,

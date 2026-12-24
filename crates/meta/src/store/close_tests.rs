@@ -202,6 +202,64 @@ fn a_refused_open_leaves_the_journals_alone() {
     );
 }
 
+/// Every row of every table of the store at `db`. The files are no measure: any open
+/// drops old table lists and may start a compaction, whichever version it is.
+fn rows(db: &Path) -> std::collections::BTreeMap<(String, Vec<u8>), Vec<u8>> {
+    use fjall::Readable;
+    let store = fjall::SingleWriterTxDatabase::builder(db).open().unwrap();
+    let mut all = std::collections::BTreeMap::new();
+    for name in store.list_keyspace_names() {
+        let table = store.keyspace(&name, super::ns_options).unwrap();
+        for row in store.read_tx().iter(&table) {
+            let (key, value) = row.into_inner().unwrap();
+            all.insert((name.to_string(), key.to_vec()), value.to_vec());
+        }
+    }
+    all
+}
+
+/// A store whose sealed tenures an older version wrote (`holder:epoch`), or that are
+/// damaged, is refused by the open, which changes no row, after a clean close and after
+/// a crash. Before, the node started and the next takeover never ended.
+#[test]
+fn a_store_with_unreadable_seals_is_refused_and_not_changed() {
+    for row in ["1:1", "1:1,3:2", "2:5:1:x"] {
+        for clean in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("m.db");
+            let meta = Meta::open(&db).unwrap();
+            fill(&meta, 100);
+            meta.kv_set("sealed_tenures", row).unwrap();
+            if clean {
+                meta.close().unwrap();
+                drop(meta);
+            } else {
+                meta.drop_without_close_for_tests();
+            }
+            let before = rows(&db);
+            assert!(before.len() > 200, "premise");
+            for _ in 0..2 {
+                let refused = Meta::open(&db).err().expect("unreadable seals are refused");
+                assert!(
+                    matches!(refused, crate::MetaError::UnreadableRecord(_)),
+                    "{refused}"
+                );
+                let said = refused.to_string();
+                for part in [&*db.to_string_lossy(), "older version"] {
+                    assert!(said.contains(part), "{said}");
+                }
+                assert!(rows(&db) == before, "{row} clean={clean}: a row changed");
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let meta = Meta::open(&db).unwrap();
+    meta.kv_set("sealed_tenures", "2:5:1:70").unwrap();
+    drop(meta);
+    assert_eq!(Meta::open(&db).unwrap().sealed_bodies().unwrap().len(), 1);
+}
+
 /// Writes that race the close lose nothing: the journal a write lands in is
 /// never evicted before that write's keyspace has flushed past it. The
 /// writer runs through the whole close, and the store is then dropped the

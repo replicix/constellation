@@ -137,13 +137,14 @@ pub enum InspectError {
 }
 
 impl InspectError {
-    /// The store stands refused for a fault: its directory is not removed,
-    /// forced or not.
-    pub fn is_store_fault(&self) -> bool {
+    /// The store stands refused for a fault, or for a record of an older version
+    /// ([`MetaError::UnreadableRecord`]), which can still read what only this
+    /// store may hold: its directory is not removed, forced or not.
+    pub fn keeps_directory(&self) -> bool {
         matches!(
             self,
             Self::Store {
-                source: MetaError::StoreFault(_),
+                source: MetaError::StoreFault(_) | MetaError::UnreadableRecord(_),
                 ..
             }
         )
@@ -739,7 +740,7 @@ mod tests {
         std::fs::write(&marker, kept).unwrap();
 
         std::fs::write(db.join("store-fault.json"), b"{").unwrap();
-        assert!(inspect_store(&db).unwrap_err().is_store_fault());
+        assert!(inspect_store(&db).unwrap_err().keeps_directory());
     }
 
     #[test]

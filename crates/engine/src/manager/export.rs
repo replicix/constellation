@@ -86,8 +86,8 @@ impl Manager {
     ///    dir (or when one of those cannot be located), refused before
     ///    step 2 — and the row.
     ///
-    /// `force` passes over all of it but a faulted store, which is never
-    /// removed, and reports what it throws away.
+    /// `force` passes over all of it but a store that is faulted or an older
+    /// version's, which is never removed, and reports what it throws away.
     pub async fn export(
         &self,
         name: &str,
@@ -138,8 +138,8 @@ impl Manager {
                 }
             }
             Some(Err(e)) => {
-                if e.is_store_fault() || !force {
-                    if !e.is_store_fault() && registry::daemon_lock_held(&dir) {
+                if e.keeps_directory() || !force {
+                    if !e.keeps_directory() && registry::daemon_lock_held(&dir) {
                         return Err(starting(name));
                     }
                     return Err(unread(name, &dir, e));
@@ -344,8 +344,8 @@ fn holds_unshipped(name: &str, dir: &Path, what: &str, left: bool) -> ControlErr
 }
 
 fn unread(name: &str, dir: &Path, error: &InspectError) -> ControlError {
-    let way_out = if error.is_store_fault() {
-        "--force does not remove a faulted store either: do what the fault says"
+    let way_out = if error.keeps_directory() {
+        "--force does not remove such a store either: do what the message says"
     } else {
         "Fix the cause (another process using it, permissions, the disk, a newer version's \
          store) and export again; --force deletes it unread, with whatever it holds"

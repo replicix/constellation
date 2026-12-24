@@ -925,6 +925,23 @@ fn export_never_removes_a_faulted_store() {
     }
 }
 
+/// Forced or not: only the older version can tell what the store holds, and ship it.
+#[test]
+fn export_never_removes_a_store_with_records_of_an_older_version() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    unshipped_store(&dir, Some("42"));
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.kv_set("sealed_tenures", "1:1").unwrap();
+    drop(meta);
+    for force in [false, true] {
+        let e = f.export("fs", force, &gone()).unwrap_err();
+        assert!(e.message.contains("nothing removed"), "{e:?}");
+        assert!(e.message.contains("older version"), "{e:?}");
+        kept(&f, &dir, "fs");
+    }
+}
+
 /// A dead daemon's journal was deleted with its state dir, its node retired
 /// first so that it could never ship it.
 #[test]

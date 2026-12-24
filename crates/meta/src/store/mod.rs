@@ -2369,19 +2369,52 @@ impl Meta {
                     "the store predates the primaries index: re-bootstrap it".into(),
                 ));
             }
-            return Ok(());
+            return self.check_records(&tx);
         }
         let found = found.map_or_else(|| "unreadable".to_string(), |f| f.to_string());
-        let at = self
-            .path
-            .as_ref()
-            .map_or_else(|| "(in memory)".to_string(), |p| p.display().to_string());
+        let at = self.shown_path();
         Err(MetaError::Invalid(format!(
             "metadata store {at} has on-disk format {found}, this binary reads only \
              format {META_FORMAT} and has no migration: stop the node cleanly on the \
              binary that wrote it (its journal shipped), remove the store, and start \
              it again to rebuild from the log"
         )))
+    }
+
+    /// Where this store is, for a message.
+    fn shown_path(&self) -> String {
+        self.path
+            .as_ref()
+            .map_or_else(|| "(in memory)".to_string(), |p| p.display().to_string())
+    }
+
+    /// Refuse a store with a record that this version cannot read, where the node
+    /// would start and then answer nothing: with a seal it cannot read, the next
+    /// takeover of the lease waits for it without end. Such a record is an older
+    /// version's (its encoding changed, there is no migration) or damaged.
+    fn check_records(&self, r: &impl Readable) -> Result<(), MetaError> {
+        // One line per record whose encoding changes in place.
+        let read = [("sealed tenures", self.sealed_bodies_in(r).map(drop))];
+        for (what, read) in read {
+            match read {
+                Ok(()) => {}
+                Err(MetaError::Invalid(why)) => {
+                    return Err(MetaError::UnreadableRecord(format!(
+                        "metadata store {}: this version cannot read its {what} ({why}): an \
+                         older version wrote them, or they are damaged. Nothing was changed, \
+                         and the file system in the bucket is not affected. Keep this \
+                         directory: the older version still starts on it. Let the node leave \
+                         there (`constellation leave`), then mount it here with a new, empty \
+                         state directory, or use a new file system. See \"A directory of an \
+                         older version\" in \
+                         docs/how-to-guides/operations/restore-a-state-directory.md",
+                        self.shown_path()
+                    )));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     /// A store written before `pending_upload_by_ino` existed: build the

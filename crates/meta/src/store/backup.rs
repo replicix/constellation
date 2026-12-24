@@ -772,8 +772,15 @@ impl Meta {
     pub fn sealed_bodies(&self) -> Result<Vec<(u64, LeaseBody)>, MetaError> {
         #[cfg(any(test, feature = "test-util"))]
         read_fault::check()?;
-        let r = self.db.read_tx();
-        parse_sealed_bodies(kv_get_tx(&r, &self.local, KV_SEALED_TENURES)?.as_deref())
+        self.sealed_bodies_in(&self.db.read_tx())
+    }
+
+    /// [`Self::sealed_bodies`] as `r` sees them.
+    pub(super) fn sealed_bodies_in(
+        &self,
+        r: &impl Readable,
+    ) -> Result<Vec<(u64, LeaseBody)>, MetaError> {
+        parse_sealed_bodies(kv_get_tx(r, &self.local, KV_SEALED_TENURES)?.as_deref())
     }
 
     /// ADR-51: whether the tenure `(holder, epoch)` is sealed here.

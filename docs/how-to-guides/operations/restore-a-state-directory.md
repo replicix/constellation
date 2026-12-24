@@ -30,7 +30,7 @@ nonce that the state directory stores before the write is sent. A directory that
 does not hold the record's nonce is not the one that ran last. The mount
 **refuses** it, read-only mounts included, changes nothing in the bucket, and
 serves nothing. The message gives the incarnation and the time of the record's
-last write, and says which of three things happened.
+last write, and says which of these things happened.
 
 **First make sure that it is this file system's directory.** Nodes of different file
 systems have the same ids, so the directory of another one (a disk mounted at the
@@ -44,6 +44,7 @@ pod keeps failing with that message until its volume is the right one.)
 |---|---|---|
 | `... is older than the node: another copy of it has mounted since` | an older copy | [below](#an-older-copy) |
 | `... carries node id N but has never mounted` | the directory holds a node id it never ran under (copied before the node's first mount, or made by hand) | mount the node with the directory it ran on, or use an empty `--state-dir` |
+| `this version cannot read its ...` | an older version wrote the directory, or it is damaged | [A directory of an older version](#a-directory-of-an-older-version) |
 | `the bucket's mount record of node N went back` | the bucket is behind, not the directory | [The bucket went back](#the-bucket-went-back) |
 
 ### An older copy
@@ -81,6 +82,46 @@ an image: let each machine create its own.)
    applied by anyone, and no tool reads or replays its journal. Recover them by hand if
    they matter: check against the current tree what the node already did before
    redoing any of them.
+
+### A directory of an older version
+
+This version cannot read a record of the metadata store: an older version wrote
+it in another form (a node has one after it took part in a takeover), or it is
+damaged. Nothing was changed. The older version still starts on the directory,
+and the file system in the bucket is not affected. Keep the directory: what the
+node had not shipped is in it alone.
+
+If you upgrade and a node is refused, let the older version finish its work:
+
+1. Stop every node. Old and new versions do not run side by side, and nothing
+   refuses the mix. This holds too if only one node went back to the old version
+   after a refused `daemon --upgrade`.
+2. Mount every directory with the older version again, all of them together, not
+   only the refused ones. Wait until `constellation status` shows nothing pending
+   on every node.
+3. Write a file on the node that stays, or that leaves last: it then holds the
+   lease, and the others can leave. On each node whose directory was refused,
+   still with the older version, run `constellation leave <target>`, one after
+   the other. It checks that nothing is left behind and retires the node id. The
+   last node of a file system can leave as well. If it refuses, step 2 is not
+   finished: do not force it, and end nothing by hand.
+4. Unmount the others. With the new version, first mount the nodes that keep
+   their own directory, then the ones that left, each with a new, empty
+   `--state-dir`. Do not use the file system until all are up. A node that is
+   refused only now took part in a takeover since: go back to step 1.
+
+To avoid the refusal, do steps 2 to 4 before the upgrade, with step 3 on every
+node.
+
+Do not go back to the older version once files were changed, or a node crashed,
+under the new one: an older version ignores the records that it cannot read, a
+node's promise not to acknowledge for a dead holder among them. In that case,
+and if the version that wrote the directory refuses it too (the
+record is damaged), keep the directory and report it.
+
+An engine pod of the CSI driver has its directory on the node (under
+`<hostRoot>/node-identity/`). Keep that as well, and go back to the older image
+for step 2. Do not delete a controller's engine pod: its directory goes with it.
 
 ### The bucket went back
 

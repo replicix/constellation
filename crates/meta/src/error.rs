@@ -107,6 +107,11 @@ pub enum MetaError {
     #[error("store fault: {0}")]
     StoreFault(String),
 
+    /// The store holds a record that this version cannot read, and it cannot
+    /// serve without (`Meta::check_records`). The open changed nothing.
+    #[error("{0}")]
+    UnreadableRecord(String),
+
     #[error("fjall: {0}")]
     Fjall(#[from] fjall::Error),
 
@@ -155,6 +160,7 @@ impl MetaError {
             | PremiseNotMet(_)
             | BootstrapInterrupted
             | StoreFault(_)
+            | UnreadableRecord(_)
             | InoReserveExhausted { .. }
             | InoExtension(_)
             | TailDiverged { .. } => Code::Io,
