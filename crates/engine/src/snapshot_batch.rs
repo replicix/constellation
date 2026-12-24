@@ -533,10 +533,13 @@ impl Recent {
         self.results.get(rid).cloned()
     }
 
-    /// The batch's rows are safe: a duplicate is answered at once.
-    fn answered(&mut self, rid: &Rid) {
+    /// The rows of the batch's run in `epoch` are safe: a duplicate is answered at
+    /// once. (A run in another epoch, or one that was refused, says nothing of those.)
+    fn answered(&mut self, rid: &Rid, epoch: u64) {
         if let Some(executed) = self.results.get_mut(rid) {
-            executed.acks.clear();
+            if executed.epoch == epoch {
+                executed.acks.clear();
+            }
         }
     }
 
@@ -718,7 +721,7 @@ impl SnapshotBatcher {
         };
         match self.host.ack().wait_all(executed.acks, CHECK).await {
             Ok(()) => {
-                self.recent.lock().unwrap().answered(&rid);
+                self.recent.lock().unwrap().answered(&rid, executed.epoch);
                 SnapshotBatchOutcome::Done(executed.results)
             }
             // What it waits for stays with its results: a retry under this
@@ -2300,6 +2303,77 @@ pub(crate) mod tests {
         b.meta.set_holder_epoch(b.meta.holder_epoch() + 1);
         no_answer(third, hold("user:three")).await;
         assert!(tip() > unconfirmed, "the retry in a new epoch ran");
+    }
+
+    /// A batch ran in an epoch that ended before its rows were confirmed, and its retry
+    /// is refused because the lease ended right before the write. That says nothing of the
+    /// first run's rows, which a takeover dropped: the next retry is answered "done"
+    /// with its rows in the log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_retry_does_not_confirm_the_run_before_it() {
+        for what in ["create", "hold", "delete"] {
+            let (_store, a, b, _, _) = holder_b().await;
+            let first = vec![create("/data", "s", 2)];
+            let made = b.batcher.run(b.batcher.next_rid(), first).await.unwrap();
+            let id = created(&made.results[0]).id;
+            b.sync().await;
+            let item = match what {
+                "create" => create("/data", "t", 2),
+                "hold" => SnapshotItem::Hold {
+                    id,
+                    held: true,
+                    by: Some("user:one".into()),
+                    force: true,
+                },
+                _ => SnapshotItem::Delete { id, force: true },
+            };
+            let done = |rows: &[SnapshotRow]| match what {
+                "create" => rows.iter().any(|row| row.name == "t"),
+                "hold" => rows[0].held,
+                _ => rows.is_empty(),
+            };
+            let (rid, items) = (b.batcher.next_rid(), vec![item]);
+            let class = constellation_meta::RowCommit::ROOT_GROUP;
+            let tip = b.meta.journal_tip().unwrap();
+            b.meta.session().set_durable(true, tip, false, class, false);
+            let limit = Duration::from_millis(500);
+            let run = tokio::time::timeout(limit, b.batcher.execute(rid, &items)).await;
+            assert!(run.is_err(), "{what}: not confirmed yet: {run:?}");
+            assert!(done(&b.rows()), "{what}");
+
+            // Its rows are dropped, and this node leads again.
+            b.meta.strand_deposed(b.meta.holder_epoch() + 1).unwrap();
+            assert!(!done(&b.rows()), "{what}");
+            {
+                let mut driver = b.driver.lock().await;
+                driver.flush_release().await.unwrap();
+                let since = std::time::Instant::now();
+                while !driver.acquire().await.unwrap() {
+                    assert!(
+                        since.elapsed() < Duration::from_secs(30),
+                        "{what}: no lease"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                driver.mirror(&b.host.view);
+            }
+            b.host.admits_left.store(1, Ordering::Relaxed);
+            let refused = b.batcher.execute(rid, &items).await;
+            assert!(
+                matches!(&refused, SnapshotBatchOutcome::Done(results) if is_lease_lost(&results[0])),
+                "{what}: {refused:?}"
+            );
+            b.host.admits_left.store(-1, Ordering::Relaxed);
+            let retry = b.batcher.execute(rid, &items).await;
+            assert!(matches!(retry, SnapshotBatchOutcome::Done(_)), "{retry:?}");
+            b.sync().await;
+            a.tail().await;
+            assert!(
+                done(&a.rows()),
+                "{what}: answered {retry:?}: {:?}",
+                a.rows()
+            );
+        }
     }
 
     /// No holder anywhere: the requester takes the free lease and runs the
