@@ -563,16 +563,22 @@ impl View {
                 .getattr(ino)
                 .map_err(|e| e.code())?
                 .map_or(manifest.file_len, |a| a.size);
-            let gen = self.staging_gen.next();
-            let mut staging = Staging::create(
-                &self.staging_dir,
-                ino,
-                gen,
-                self.chunk_size,
-                self.session_staging_budget(),
-                self.host.fs.clone(),
-            )
-            .map_err(|e| staging_code(&e))?;
+            let mut staging = loop {
+                let created = Staging::create(
+                    &self.staging_dir,
+                    ino,
+                    crate::staging::next_gen(),
+                    self.chunk_size,
+                    self.session_staging_budget(),
+                    self.host.fs.clone(),
+                );
+                match created {
+                    // An earlier process's that could not be cleared.
+                    Err(crate::staging::StagingError::Io(error))
+                        if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    created => break created.map_err(|e| staging_code(&e))?,
+                }
+            };
             staging.set_len_sparse(size).map_err(|e| staging_code(&e))?;
             e.insert(WriteState {
                 staging,

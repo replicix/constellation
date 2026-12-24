@@ -1,10 +1,11 @@
 //! Bounded-memory write staging (plan 07, DESIGN.md §7/§9).
 //!
 //! One file per open, dirty inode at
-//! `<state_dir>/staging/<ino>.<gen>`. `<gen>` is a per-mount monotonic
-//! counter so a stale file from a previous life is never confused with
-//! a live one — mount-time GC (`gc`) simply deletes everything under
-//! the staging root before the FUSE loop starts, no locking required.
+//! `<state_dir>/staging/<ino>.<gen>`. `<gen>` is a counter of
+//! the process ([`next_gen`]), so that no two sessions share a file, also
+//! two mounts' on one inode — start-up GC (`gc`) simply deletes everything
+//! an earlier process left under the staging root before the first view
+//! opens, no locking required.
 //!
 //! Per-inode RAM is `file_len`, the optional base manifest, the slots
 //! of the admitted chunks (bounded by the staging budget), and a
@@ -665,7 +666,8 @@ pub fn poison_slots(on: bool) {
 
 impl Staging {
     /// `dir` is the staging root (`<state_dir>/staging`); the file is
-    /// created at `dir/<ino>.<gen>`.
+    /// created at `dir/<ino>.<gen>`. One that exists is refused
+    /// (`AlreadyExists`), never truncated: it may be a live session's.
     pub fn create(
         dir: &Path,
         ino: Ino,
@@ -679,8 +681,7 @@ impl Staging {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&path)?;
         let chunk_size = u64::from(chunk_size.max(1));
         let kept = Arc::new(Kept {
@@ -1302,8 +1303,7 @@ impl Drop for Staging {
 }
 
 /// Mount-time GC (plan 07 step 6): nothing under the staging root can
-/// be live at mount start — the generation counter guarantees a fresh
-/// mount never reuses a name, and staging holds only bytes POSIX
+/// be live at mount start, and staging holds only bytes POSIX
 /// permits losing on a crash. Returns the reclaimed byte count so the
 /// caller can log it (a large number after a crash is the operator's
 /// signal that a big write was in flight).
@@ -1322,14 +1322,12 @@ pub fn gc(dir: &Path) -> std::io::Result<u64> {
     Ok(reclaimed)
 }
 
-/// Per-mount monotonic generation counter for staging file names.
-#[derive(Default)]
-pub struct GenCounter(AtomicU64);
-
-impl GenCounter {
-    pub fn next(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed)
-    }
+/// The next staging file's generation, unique in this process: every view of
+/// a node stages in the one directory, and two of them may have a session on
+/// the same inode at a time.
+pub fn next_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -2081,10 +2079,23 @@ mod tests {
     }
 
     #[test]
-    fn gen_counter_is_monotonic() {
-        let g = GenCounter::default();
-        let a = g.next();
-        let b = g.next();
-        assert!(b > a);
+    fn a_file_that_exists_is_not_cut() {
+        let dir = TempDir::new().unwrap();
+        let make = |gen| {
+            let fs = constellation_platform::HostServices::native().fs;
+            Staging::create(dir.path(), 7, gen, 4096, budget(1 << 20), fs)
+        };
+        let mut first = make(0).unwrap();
+        first.write_at(0, b"live").unwrap();
+        match make(0) {
+            Err(StagingError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        let mut back = [0; 4];
+        first.read_at(0, &mut back).unwrap();
+        assert_eq!(&back, b"live");
+        assert!(next_gen() < next_gen());
     }
 }

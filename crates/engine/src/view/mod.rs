@@ -227,7 +227,7 @@ pub(crate) use write_gate::{AckPath, FastAck};
 pub(crate) use synthetic::SyntheticNode;
 
 use crate::chunk_claims::Enrol;
-use crate::staging::{GenCounter, Staging, StagingBudget};
+use crate::staging::{Staging, StagingBudget};
 use crate::sync::SyncRequest;
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -521,7 +521,6 @@ pub struct View {
     sync: Option<SyncHandle>,
     staging_dir: PathBuf,
     staging_budget: Arc<StagingBudget>,
-    staging_gen: GenCounter,
     snapshots: Arc<crate::snapshot::SnapshotManager>,
     synthetic: Mutex<SyntheticRegistry>,
     /// The node's cookie key and listing hints.
@@ -662,7 +661,6 @@ impl View {
             sync: deps.sync,
             staging_dir: deps.staging_dir,
             staging_budget: deps.staging_budget,
-            staging_gen: GenCounter::default(),
             snapshots: deps.snapshots,
             synthetic: Mutex::new(SyntheticRegistry {
                 nodes: HashMap::new(),

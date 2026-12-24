@@ -773,3 +773,56 @@ fn a_size_set_before_the_loss_stays() {
     assert_eq!(s.meta.getattr(ino).unwrap().unwrap().size, size);
     assert!(read_all(&fs, ino) == want);
 }
+
+/// Two mounts of one node stage in the same directory: a session of one on a
+/// file the other is writing leaves the other's staged bytes alone.
+#[test]
+fn two_views_writing_one_file_keep_their_staged_bytes() {
+    let s = shared();
+    let a = view(&s, "staging", CHUNK, 1 << 30);
+    let b = view(&s, "staging", CHUNK, 1 << 30);
+    let ino = s.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+    let data = pattern(4 * BLOCK, 3);
+    a.do_write(ino, 0, &data[..2 * BLOCK]).unwrap();
+    b.do_write(ino, 2 * BLOCK as u64, &data[2 * BLOCK..])
+        .unwrap();
+    // Both files are there, each session's own.
+    let dir = s.dir.path().join("staging");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    assert!(read_all(&a, ino) == data[..2 * BLOCK]);
+    a.do_write(ino, 0, &data[..BLOCK]).unwrap();
+    assert!(read_all(&b, ino)[2 * BLOCK..] == data[2 * BLOCK..]);
+    let (files_a, files_b) = (Files::new(&a), Files::new(&b));
+    let (fh_a, fh_b) = (files_a.open(ino), files_b.open(ino));
+    assert_eq!(files_a.fsync(ino, fh_a), Ok(()));
+    assert_eq!(files_b.fsync(ino, fh_b), Ok(()));
+    assert!(read_all(&view(&s, "elsewhere", CHUNK, 1 << 30), ino) == data);
+}
+
+/// Staging files an earlier process left and nobody could clear: a write
+/// takes the next free name, and leaves them as they are.
+#[test]
+fn a_staging_file_left_behind_is_neither_cut_nor_in_the_way() {
+    let s = shared();
+    let fs = view(&s, "staging", CHUNK, 1 << 30);
+    let ino = s.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+    let dir = s.dir.path().join("staging");
+    std::fs::create_dir_all(&dir).unwrap();
+    // More names than the tests that run beside this one can use up.
+    let first = crate::staging::next_gen();
+    let left: Vec<_> = (first..first + 5000)
+        .map(|gen| dir.join(format!("{ino}.{gen}")))
+        .collect();
+    for path in &left {
+        std::fs::write(path, b"left").unwrap();
+    }
+    let data = pattern(BLOCK, 4);
+    fs.do_write(ino, 0, &data).unwrap();
+    assert!(crate::staging::next_gen() > first + 5000, "setup: not met");
+    assert!(read_all(&fs, ino) == data);
+    for path in &left {
+        assert_eq!(std::fs::read(path).unwrap(), b"left");
+    }
+    fs.flush_inode(ino, false).unwrap();
+    assert!(read_all(&fs, ino) == data);
+}
