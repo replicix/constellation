@@ -128138,6 +128138,30 @@ mod readopt_after_deposition {
         }
     }
 
+    /// The rows of a sealed hold could not be copied: no claimant hears that
+    /// there are none. The recovery keeps them before it takes them out of
+    /// the journal, and fails while it cannot.
+    #[test]
+    fn a_claimant_is_not_told_empty_while_a_sealed_holds_rows_are_not_kept() {
+        let mut h = lone_epoch_holder(true);
+        h.meta.backup_seal(1).unwrap();
+        h.core.bk.sealed = 1;
+        constellation_meta::fail_reads_on_this_thread_for_tests("journal_txs_from", 0, 1);
+        h.step(Event::Timer { id: TimerId(0) });
+        assert_eq!(h.core.stats.hold_copy_failed, 1);
+        assert!(h.meta.member_copy(1).unwrap().is_none());
+        assert_eq!(seal_answer(&mut h), Some((false, false, 0)));
+
+        constellation_meta::fail_reads_on_this_thread_for_tests("journal_txs_from", 0, 1);
+        assert!(h.core.recover_deposed(&h.meta, &mut Vec::new()).is_err());
+        assert!(h.core.lease.lost, "it tries again");
+        assert!(h.meta.journal_has_epoch_rows(1).unwrap());
+        assert_eq!(seal_answer(&mut h), Some((false, false, 0)));
+
+        let mut d = recovered(h);
+        assert_eq!(seal_answer(&mut d.h), Some((true, false, 1)));
+    }
+
     /// A node whose sealed hold ended, restarted with S3 back: recovered.
     fn recovered(mut h: Harness) -> Deposed {
         let own = lease_of(1, 1, h.now.plus(30_000).0);

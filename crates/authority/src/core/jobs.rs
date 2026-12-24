@@ -2856,6 +2856,43 @@ impl Core {
         }
     }
 
+    /// The rows of the tenure this node sealed, kept for whoever claims next,
+    /// if that has not worked yet (`end_sealed_hold`): the strand takes them
+    /// out of the journal, and a claimant would then be told that there are
+    /// none. Until it works the round fails and the node stays lost, which
+    /// answers no claimant so. Not once the log is at a later tenure: that
+    /// claim is made, and nothing would end the copy.
+    fn keep_sealed_rows(&mut self, replica: &dyn Replica) -> Result<(), String> {
+        if !self.backup_sealed_known(replica) {
+            return Err("which epochs this node sealed could not be read".into());
+        }
+        let epoch = self.bk.sealed;
+        if epoch == 0 || replica.applied_epoch() > epoch {
+            return Ok(());
+        }
+        let unread = || format!("what this node keeps of epoch {epoch} could not be read");
+        if !replica.journal_has_epoch_rows(epoch).ok_or_else(unread)?
+            || replica.member_copy_held(epoch).ok_or_else(unread)?
+        {
+            return Ok(());
+        }
+        let first = replica.journal_acked_seq().unwrap_or(0) + 1;
+        let cv = self.lease.last_config_version;
+        let rows = replica
+            .member_copy_put_journal(epoch, cv, first)
+            .ok_or_else(|| format!("the rows of the sealed epoch {epoch} could not be kept"))?;
+        if !self.bk.member_epochs.contains(&epoch) {
+            self.bk.member_epochs.push(epoch);
+        }
+        tracing::warn!(
+            node = self.cfg.node_id,
+            epoch,
+            rows = rows.len(),
+            "kept the rows of the sealed epoch for the next holder"
+        );
+        Ok(())
+    }
+
     /// `recovery::recover_deposed` after the tail to head: roll back from
     /// the before-images; journal rows the strand by epoch leaves (a
     /// delegation generation's rows this root appended, which belong to
@@ -2863,13 +2900,14 @@ impl Core {
     /// the namespace rebuilt from the log, which the driver does (plan 43
     /// C3 replaces this with the member copy).
     /// `Ok(true)` when the recovery is complete now.
-    fn recover_deposed(
+    pub(super) fn recover_deposed(
         &mut self,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> Result<bool, String> {
         let floor = self.lease.lost_floor.max(1);
         let mut rolled = 0u64;
+        self.keep_sealed_rows(replica)?;
         replica.clear_streamed();
         // Plan 46 M1.2 step 7 (c3-spec §6.2): the delegates' rows this node
         // appended as the root go to the member copy of their generation
