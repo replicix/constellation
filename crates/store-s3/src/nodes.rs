@@ -87,6 +87,14 @@ impl NodeInfo {
     pub fn is_write_eligible(&self) -> bool {
         !self.retired && !self.ro
     }
+
+    /// Whether `claim` made this record; true if either is not known.
+    pub fn is_of(&self, claim: Option<&str>) -> bool {
+        match (self.claim.as_deref(), claim) {
+            (Some(made), Some(ours)) => made == ours,
+            _ => true,
+        }
+    }
 }
 
 fn node_key(id: u64) -> object_store::path::Path {
@@ -205,62 +213,112 @@ async fn read_record(
         .map_err(StoreError::from)
 }
 
+/// What is known of a node's retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retirement {
+    /// The node's record says `retired`.
+    Landed,
+    /// The node has no record, and the registry shows those of other nodes
+    /// ([`RegistryScan::shows_only_others`]).
+    NoRecord,
+    /// The node is a member, and no retirement sent before can land any more.
+    Never,
+}
+
+/// `node_id`'s record was answered with a 404. A 404 comes from a missing
+/// bucket, a wrong endpoint or a proxy too, so it alone proves nothing: only a
+/// registry that shows other nodes and not this one does.
+async fn confirm_no_record(
+    store: &dyn ObjectStore,
+    node_id: u64,
+) -> Result<Retirement, StoreError> {
+    if registry_scan(store).await?.shows_only_others(node_id) {
+        return Ok(Retirement::NoRecord);
+    }
+    Err(StoreError::Registry(format!(
+        "the store answers that node {node_id} has no record, but its listing of the registry \
+         does not confirm it: the bucket or the endpoint may be the wrong one, or unavailable"
+    )))
+}
+
+/// Refuse a record that another claim than `claim` made: node ids are small
+/// numbers, and another file system's bucket has the same ones. (`None`: the
+/// caller does not know the claim.)
+fn check_claim(record: &NodeInfo, claim: Option<&str>) -> Result<(), StoreError> {
+    if record.is_of(claim) {
+        return Ok(());
+    }
+    Err(StoreError::Registry(format!(
+        "the record of node {} is not the one this node made: the bucket or the endpoint may \
+         be the wrong one",
+        record.node_id
+    )))
+}
+
 /// Permanently retire `node_id` from the write-eligible roster.
 ///
 /// Writes a tombstone (`retired: true`) rather than deleting the object
-/// so the numeric id stays reserved. Idempotent: retiring an already-
-/// retired record or a missing record is `Ok` (a missing record means
-/// the id was never claimed or was deleted by hand — treating it as
-/// success keeps admin leave safe to retry).
+/// so the numeric id stays reserved. Idempotent: an already-retired record
+/// is [`Retirement::Landed`], and one that the registry proves to be gone
+/// (never claimed, or deleted by hand) is [`Retirement::NoRecord`]. A 404
+/// that nothing confirms is an error: ask again.
 ///
 /// Written over exactly the version read, so that an attempt whose answer was
 /// lost can be settled ([`settle_retirement`]).
-pub async fn leave_node(store: Arc<dyn ObjectStore>, node_id: u64) -> Result<(), StoreError> {
-    leave_node_noting(store, node_id, &|| Ok(())).await
+pub async fn leave_node(
+    store: Arc<dyn ObjectStore>,
+    node_id: u64,
+) -> Result<Retirement, StoreError> {
+    leave_node_noting(store, node_id, None, &|| Ok(())).await
 }
 
 /// [`leave_node`] for the node itself, which must know after a crash that its
 /// retirement may have landed: `will_write` runs before each write is sent.
+/// A record of another claim than `claim` is an error.
 pub async fn leave_node_noting(
     store: Arc<dyn ObjectStore>,
     node_id: u64,
+    claim: Option<&str>,
     will_write: &(dyn Fn() -> Result<(), StoreError> + Sync),
-) -> Result<(), StoreError> {
+) -> Result<Retirement, StoreError> {
     let key = node_key(node_id);
     loop {
         let Some((existing, meta)) = read_record(store.as_ref(), &key).await? else {
-            return Ok(());
+            return confirm_no_record(store.as_ref(), node_id).await;
         };
+        check_claim(&existing, claim)?;
         if existing.retired {
-            return Ok(());
+            return Ok(Retirement::Landed);
         }
         will_write()?;
         if replace_record(store.as_ref(), &key, &meta, &tombstone(existing)).await? {
-            return Ok(());
+            return Ok(Retirement::Landed);
         }
     }
 }
 
 /// Whether a retirement of `node_id` whose answer was lost took effect.
-/// `Ok(true)`: the node is retired (or its record is gone). `Ok(false)`: it
-/// is not, and no attempt sent before can land any more: the record was
-/// rewritten with a body of its own, and every retirement is written over the
-/// version it read. An error settles nothing: ask again.
+/// [`Retirement::Never`]: the record was rewritten with a body of its own, and
+/// every retirement is written over the version it read. An error settles
+/// nothing (nor does a 404 that nothing confirms, nor a record of another
+/// claim than `claim`): ask again.
 pub async fn settle_retirement(
     store: Arc<dyn ObjectStore>,
     node_id: u64,
-) -> Result<bool, StoreError> {
+    claim: Option<&str>,
+) -> Result<Retirement, StoreError> {
     let key = node_key(node_id);
     loop {
         let Some((mut record, meta)) = read_record(store.as_ref(), &key).await? else {
-            return Ok(true);
+            return confirm_no_record(store.as_ref(), node_id).await;
         };
+        check_claim(&record, claim)?;
         if record.retired {
-            return Ok(true);
+            return Ok(Retirement::Landed);
         }
         record.settled = Some(uuid::Uuid::new_v4().to_string());
         if replace_record(store.as_ref(), &key, &meta, &record).await? {
-            return Ok(false);
+            return Ok(Retirement::Never);
         }
     }
 }
@@ -425,14 +483,27 @@ impl RegistryScan {
     }
 
     /// Whether the scan read `id`'s record as live (listed, parsed, not
-    /// retired). `false` says nothing for sure — absent from a LIST, or
+    /// retired) and made by `claim` ([`NodeInfo::is_of`]). `false` says nothing for sure — absent from a LIST, or
     /// unreadable — so a caller that acts on a missing or retired record
     /// reads it directly first.
-    pub fn is_live(&self, id: u64) -> bool {
+    pub fn is_live(&self, id: u64, claim: Option<&str>) -> bool {
         let key = node_key(id).to_string();
-        self.records
-            .iter()
-            .any(|(k, read)| *k == key && matches!(read, RecordRead::Info(info) if info.is_live()))
+        self.records.iter().any(|(k, read)| {
+            *k == key
+                && matches!(read, RecordRead::Info(info) if info.is_live() && info.is_of(claim))
+        })
+    }
+
+    /// Whether the registry shows other nodes and has no object for `id`: with
+    /// a 404 on `id`'s record itself, the proof that the record is gone. (An
+    /// empty listing is also what a wrong or emptied bucket gives.)
+    pub fn shows_only_others(&self, id: u64) -> bool {
+        let key = node_key(id).to_string();
+        self.records.iter().all(|(k, _)| *k != key)
+            && self
+                .records
+                .iter()
+                .any(|(_, read)| matches!(read, RecordRead::Info(_)))
     }
 
     /// Every **live** node record. Unparseable and retired records are
@@ -731,9 +802,10 @@ mod tests {
         let scan = registry_scan(store.as_ref()).await.unwrap();
         assert_eq!(scan.roster().unwrap(), vec![a], "the retirement is seen");
         assert_eq!(gets(), before + 1, "only the changed record is read");
-        assert!(scan.is_live(a));
-        assert!(!scan.is_live(b), "retired");
-        assert!(!scan.is_live(b + 1), "never claimed");
+        assert!(scan.is_live(a, None));
+        assert!(!scan.is_live(a, Some("another")), "not that claim's");
+        assert!(!scan.is_live(b, None), "retired");
+        assert!(!scan.is_live(b + 1, None), "never claimed");
     }
 
     #[tokio::test]
@@ -977,10 +1049,45 @@ mod tests {
         assert_eq!(d, c + 1, "retired id {b} must stay reserved");
     }
 
+    /// A 404 on a node's record is no proof that the node was removed: not from
+    /// a store that lists nothing, nor from one that can't list, nor from one
+    /// that lists the record. It is one beside a listing of other nodes.
     #[tokio::test]
-    async fn leave_of_missing_record_is_ok() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        leave_node(store, 42).await.unwrap();
+    async fn a_404_alone_retires_nobody() {
+        use crate::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        leave_node(store.clone(), 42).await.unwrap_err();
+        settle_retirement(store.clone(), 42, None)
+            .await
+            .unwrap_err();
+
+        let other = claim_node_id(store.clone()).await.unwrap();
+        let id = claim_node_id(store.clone()).await.unwrap();
+        faulty.script(
+            OpKind::Get,
+            node_key(id).as_ref(),
+            Calls::Every,
+            Fault::Status(404),
+        );
+        assert!(get_node(store.clone(), id).await.unwrap().is_none());
+        leave_node(store.clone(), id).await.unwrap_err();
+        settle_retirement(store.clone(), id, None)
+            .await
+            .unwrap_err();
+        faulty.clear();
+        // (Nothing it lists can be read: that names no node.)
+        let unread = RegistryScan {
+            records: vec![(node_key(other).to_string(), RecordRead::Missing)],
+        };
+        assert!(!unread.shows_only_others(id + 1));
+
+        let gone = Ok(Retirement::NoRecord);
+        let left = leave_node(store.clone(), id + 1).await;
+        assert_eq!(left.map_err(|e| e.to_string()), gone);
+        let settled = settle_retirement(store.clone(), id + 1, None).await;
+        assert_eq!(settled.map_err(|e| e.to_string()), gone);
+        assert_eq!(list_node_ids(store).await.unwrap(), [other, id]);
     }
 
     #[tokio::test]
@@ -1042,7 +1149,10 @@ mod tests {
         let key = node_key(id);
         let (record, meta) = read_record(store.as_ref(), &key).await.unwrap().unwrap();
         // The attempt is on its way; the node asks.
-        assert!(!settle_retirement(store.clone(), id).await.unwrap());
+        assert_eq!(
+            settle_retirement(store.clone(), id, None).await.unwrap(),
+            Retirement::Never
+        );
         let landed = replace_record(store.as_ref(), &key, &meta, &tombstone(record.clone()))
             .await
             .unwrap();
@@ -1058,12 +1168,18 @@ mod tests {
         );
         // Asked again, the record is another version again.
         let (_, before) = read_record(store.as_ref(), &key).await.unwrap().unwrap();
-        assert!(!settle_retirement(store.clone(), id).await.unwrap());
+        assert_eq!(
+            settle_retirement(store.clone(), id, None).await.unwrap(),
+            Retirement::Never
+        );
         let (_, after) = read_record(store.as_ref(), &key).await.unwrap().unwrap();
         assert_ne!(before.e_tag, after.e_tag);
         // One that landed is found.
         leave_node(store.clone(), id).await.unwrap();
-        assert!(settle_retirement(store.clone(), id).await.unwrap());
+        assert_eq!(
+            settle_retirement(store.clone(), id, None).await.unwrap(),
+            Retirement::Landed
+        );
         assert!(get_node(store, id).await.unwrap().unwrap().retired);
     }
 
@@ -1074,7 +1190,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let id = claim_node_id(store.clone()).await.unwrap();
         let refuse = || Err(StoreError::Registry("disk full".into()));
-        let e = leave_node_noting(store.clone(), id, &refuse).await;
+        let e = leave_node_noting(store.clone(), id, None, &refuse).await;
         assert!(e.unwrap_err().to_string().contains("disk full"));
         assert!(!get_node(store, id).await.unwrap().unwrap().retired);
     }

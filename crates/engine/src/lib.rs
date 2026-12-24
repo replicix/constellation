@@ -62,6 +62,7 @@ mod mtree_gc;
 pub mod mtree_publish;
 mod mtree_read;
 mod node;
+mod own_record;
 pub mod p2p;
 pub mod paths;
 pub mod pin;

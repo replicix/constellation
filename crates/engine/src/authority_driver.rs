@@ -7645,9 +7645,7 @@ impl Driver {
                             }
                         };
                         let settle_leave = || async {
-                            crate::leave::settle_leave(store.clone(), &gate_meta, node_id)
-                                .await
-                                .map_err(|e| e.to_string())
+                            crate::leave::has_left(store.clone(), &gate_meta, node_id).await
                         };
                         // The bulk goes out first, with the mounts writing;
                         // then their mutations are held back for the rest,
@@ -7823,7 +7821,13 @@ where
                     {
                         Ok(Ok(true)) => Ok(done),
                         Ok(Ok(false)) => Err(e),
-                        Ok(Err(_)) | Err(_) => {
+                        unsettled @ (Ok(Err(_)) | Err(_)) => {
+                            let e = match unsettled {
+                                Ok(Err(why)) if !e.contains(crate::leave::KEEP_DIR) => {
+                                    format!("{e}; {why}")
+                                }
+                                _ => e,
+                            };
                             let _ = reply.send(Err(format!(
                                 "leave: outcome unknown, waiting for S3 ({e}): the node may be \
                                  retired already; its writes wait and then fail until S3 says \
@@ -10170,7 +10174,7 @@ mod tests {
                 if hangs {
                     std::future::pending::<()>().await;
                 }
-                Err::<bool, String>("no answer".into())
+                Err::<bool, String>("nothing tells".into())
             };
             let known = super::run_leave_tail(
                 frx,
@@ -10188,6 +10192,7 @@ mod tests {
             assert!(!known, "hangs={hangs}");
             let e = rrx.await.unwrap().unwrap_err();
             assert!(e.contains("outcome unknown"), "{e}");
+            assert_eq!(e.contains("nothing tells"), !hangs, "{e}");
             assert!(!taken_back(&mut irx), "hangs={hangs}");
         }
     }

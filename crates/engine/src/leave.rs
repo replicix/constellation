@@ -9,6 +9,7 @@
 use crate::designation::DesignationManager;
 use crate::epoch::EpochManager;
 use constellation_meta::Meta;
+use constellation_store_s3::Retirement;
 use object_store::ObjectStore;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -855,6 +856,19 @@ where
     .await
 }
 
+/// The store's key for the claim that made this node's registry record
+/// (`NodeInfo::claim`), noted by a mount whose directory the bucket's mount
+/// record is of.
+pub(crate) const CLAIM: &str = "registry_claim";
+
+/// What the user is told while nothing says that the node has left.
+pub(crate) const KEEP_DIR: &str =
+    "Do not delete its state directory: it may hold changes that are nowhere else";
+
+fn known_claim(meta: &Meta) -> Result<Option<String>, LeaveError> {
+    meta.kv_get(CLAIM).map_err(persisting)
+}
+
 /// The note of [`finish_leave`].
 const UNSETTLED: &str = constellation_meta::LEAVE_UNSETTLED;
 
@@ -869,14 +883,23 @@ pub async fn finish_leave(
     meta: &Meta,
     node_id: u64,
 ) -> Result<(), LeaveError> {
-    constellation_store_s3::leave_node_noting(store, node_id, &|| {
-        meta.kv_set_durable(UNSETTLED, "1").map_err(|e| {
-            constellation_store_s3::StoreError::Registry(format!("noting the retirement: {e}"))
+    let claim = known_claim(meta)?;
+    let retirement =
+        constellation_store_s3::leave_node_noting(store, node_id, claim.as_deref(), &|| {
+            meta.kv_set_durable(UNSETTLED, "1").map_err(|e| {
+                constellation_store_s3::StoreError::Registry(format!("noting the retirement: {e}"))
+            })
         })
-    })
-    .await
-    .map_err(|e| LeaveError::Other(format!("retiring node {node_id}: {e}")))?;
-    mark_left(meta)
+        .await
+        .map_err(|e| LeaveError::Other(format!("retiring node {node_id}: {e}")))?;
+    match retirement {
+        Retirement::Landed => mark_left(meta),
+        Retirement::NoRecord | Retirement::Never => Err(LeaveError::Other(format!(
+            "node {node_id} has no registry record any more, so there is nothing to retire and \
+             nothing tells whether it left. {}",
+            KEEP_DIR
+        ))),
+    }
 }
 
 fn mark_left(meta: &Meta) -> Result<(), LeaveError> {
@@ -884,26 +907,52 @@ fn mark_left(meta: &Meta) -> Result<(), LeaveError> {
 }
 
 /// Whether a self-leave whose [`finish_leave`] failed, timed out or was cut
-/// off by a crash has retired the node after all. `false` is final: no write
-/// of that leave can land any more. An error settles nothing.
+/// off by a crash has retired the node after all. `Never` is final: no write
+/// of that leave can land any more. An error settles nothing. `NoRecord` is no
+/// member's answer either, and leaves the question open in the store: only a
+/// record that says `retired` ends the use of it.
 pub async fn settle_leave(
     store: Arc<dyn ObjectStore>,
     meta: &Meta,
     node_id: u64,
-) -> Result<bool, LeaveError> {
+) -> Result<Retirement, LeaveError> {
     if meta.kv_get(UNSETTLED).map_err(persisting)?.is_none() {
         // (No retirement was sent, or it is settled.)
-        return Ok(meta.kv_get("left").map_err(persisting)?.as_deref() == Some("1"));
+        let left = meta.kv_get("left").map_err(persisting)?;
+        return Ok(match left.as_deref() {
+            Some("1") => Retirement::Landed,
+            _ => Retirement::Never,
+        });
     }
-    let retired = constellation_store_s3::settle_retirement(store, node_id)
+    let claim = known_claim(meta)?;
+    let retirement = constellation_store_s3::settle_retirement(store, node_id, claim.as_deref())
         .await
         .map_err(|e| LeaveError::Other(format!("reading node {node_id}'s record: {e}")))?;
-    if retired {
-        mark_left(meta)?;
-    } else {
-        meta.kv_del(UNSETTLED).map_err(persisting)?;
+    match retirement {
+        Retirement::Landed => mark_left(meta)?,
+        Retirement::Never => meta.kv_del(UNSETTLED).map_err(persisting)?,
+        Retirement::NoRecord => {}
     }
-    Ok(retired)
+    Ok(retirement)
+}
+
+/// [`settle_leave`] for the leave that runs: whether the node has left. That it
+/// has no record says neither, and is an error, like every answer that settles
+/// nothing.
+pub async fn has_left(
+    store: Arc<dyn ObjectStore>,
+    meta: &Meta,
+    node_id: u64,
+) -> Result<bool, String> {
+    match settle_leave(store, meta, node_id).await {
+        Ok(Retirement::Landed) => Ok(true),
+        Ok(Retirement::Never) => Ok(false),
+        Ok(Retirement::NoRecord) => Err(format!(
+            "node {node_id} has no registry record any more, so nothing tells whether it left. \
+             {KEEP_DIR}"
+        )),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The retirement was sent and nobody knows whether it landed: with the gate
@@ -1187,9 +1236,7 @@ mod tests {
             view.leave_gate.unknown.store(false, Ordering::SeqCst);
             let ask = || async {
                 assert_eq!(view.leave_gate.state(), state, "asked without saying so");
-                settle_leave(store.clone(), &meta, id)
-                    .await
-                    .map_err(|e| e.to_string())
+                has_left(store.clone(), &meta, id).await
             };
             assert_eq!(settle_unknown(&shut, bound, ask).await, landed);
             assert_eq!(meta.kv_get(UNSETTLED).unwrap(), None);
@@ -1199,7 +1246,75 @@ mod tests {
             assert_eq!(passes(&view), !landed);
             // Settled, and asked again without a question open.
             let again = settle_leave(store.clone(), &meta, id).await.unwrap();
-            assert_eq!(again, landed);
+            assert_eq!(again == Retirement::Landed, landed);
+        }
+    }
+
+    /// The record is gone when the leave retires the node, or asks how that
+    /// ended. No proof, no answer; with it the node is no member, but its store
+    /// is not marked as left, for nobody retired it.
+    #[tokio::test]
+    async fn a_leave_without_a_record_marks_no_store_as_left() {
+        use object_store::ObjectStoreExt;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let id = claim_node_id(store.clone()).await.unwrap();
+        let key = object_store::path::Path::from(format!("nodes/{id:08x}.json"));
+        store.delete(&key).await.unwrap();
+        let meta = open_meta();
+        for others in [false, true] {
+            if others {
+                let key = object_store::path::Path::from("nodes/00000063.json");
+                let record =
+                    r#"{"node_id":99,"hostname":"h","created_unix":1,"ro":false,"retired":false}"#;
+                store.put(&key, record.into()).await.unwrap();
+            }
+            finish_leave(store.clone(), &meta, id).await.unwrap_err();
+            assert_eq!(meta.kv_get("left").unwrap(), None);
+            meta.kv_set_durable(UNSETTLED, "1").unwrap();
+            let said = has_left(store.clone(), &meta, id).await.unwrap_err();
+            assert_eq!(said.contains("Do not delete"), others, "{said}");
+            let settled = settle_leave(store.clone(), &meta, id).await;
+            let expected = others.then_some(Retirement::NoRecord);
+            assert_eq!(settled.ok(), expected);
+            assert_eq!(meta.kv_get("left").unwrap(), None);
+            assert_eq!(meta.kv_get(UNSETTLED).unwrap().as_deref(), Some("1"));
+            meta.kv_del(UNSETTLED).unwrap();
+        }
+    }
+
+    /// Another file system's bucket answers, and its node of our number is
+    /// retired or live: our leave writes nothing there and settles nothing.
+    #[tokio::test]
+    async fn a_leave_takes_no_other_claims_record_for_its_own() {
+        for retired in [false, true] {
+            let (ours, other): (Arc<dyn ObjectStore>, Arc<dyn ObjectStore>) =
+                (Arc::new(InMemory::new()), Arc::new(InMemory::new()));
+            let id = claim_node_id(ours.clone()).await.unwrap();
+            assert_eq!(claim_node_id(other.clone()).await.unwrap(), id);
+            if retired {
+                constellation_store_s3::leave_node(other.clone(), id)
+                    .await
+                    .unwrap();
+            }
+            let record = |store| async move {
+                let info = constellation_store_s3::get_node(store, id).await;
+                info.unwrap().unwrap()
+            };
+            let meta = open_meta();
+            let claim = record(ours.clone()).await.claim.unwrap();
+            meta.kv_set(CLAIM, &claim).unwrap();
+            let before = record(other.clone()).await;
+            finish_leave(other.clone(), &meta, id).await.unwrap_err();
+            meta.kv_set_durable(UNSETTLED, "1").unwrap();
+            settle_leave(other.clone(), &meta, id).await.unwrap_err();
+            has_left(other.clone(), &meta, id).await.unwrap_err();
+            let after = record(other.clone()).await;
+            assert_eq!((after.retired, after.settled), (retired, before.settled));
+            assert_eq!(meta.kv_get("left").unwrap(), None);
+            // The right one settles it.
+            assert!(!has_left(ours.clone(), &meta, id).await.unwrap());
+            finish_leave(ours, &meta, id).await.unwrap();
+            assert_eq!(meta.kv_get("left").unwrap().as_deref(), Some("1"));
         }
     }
 

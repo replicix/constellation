@@ -2283,7 +2283,15 @@ invariant 2 forces its op after the delete regardless of what it had seen.
     lease object records `N` as retired, so `N` can never claim it again
     whatever it believes it holds, and epoch members abandon an epoch that
     carried `N`'s lease. A still-running target that sees its own record
-    vanished or retired must stop writing (treat as deposition).
+    retired must stop writing (treat as deposition), and its state dir is
+    marked `left=1`. A record that is *not found* is no proof of that: a
+    missing bucket, a wrong endpoint or a proxy answers 404 as well. Only
+    if a complete listing shows other nodes' records and not this one does the
+    node stop writing, without `left=1`, so that the state dir can be mounted
+    again if the record comes back. A record that another claim made counts the
+    same, whatever it says. Otherwise it goes on and asks again. A
+    leave whose outcome is asked for follows the same rule
+    ([ADR-130](DECISIONS.md#adr-130-a-record-that-is-not-found-is-no-proof-that-the-node-left)).
   - **Rejoin** is new enrollment: mount with a new state dir (or delete
     the old one) and claim a fresh id.
 

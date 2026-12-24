@@ -764,3 +764,152 @@ fn a_start_for_one_node_makes_no_store_and_takes_no_others() {
     assert_eq!(engine.node_id(), ours);
     engine.shutdown().unwrap();
 }
+
+/// Whether the running `engine` has stopped writing, and whether its store is
+/// marked as one that has left.
+fn stopped(engine: &Engine) -> (bool, bool) {
+    let departed = engine.departed().load(std::sync::atomic::Ordering::Relaxed);
+    let left = engine.meta().kv_get("left").unwrap();
+    (departed, left.as_deref() == Some("1"))
+}
+
+fn stops_within(engine: &Engine, bound: Duration) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < bound {
+        if stopped(engine).0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// Longer than two rounds of the check of a node's own record.
+const TWO_CHECKS: Duration = Duration::from_secs(12);
+
+/// The whole registry answers "not found", as with a missing bucket or a proxy
+/// that has none: the node has not left. It goes on, and its store mounts again
+/// once the registry is back. Fails before: marked as left for good.
+#[test]
+fn a_registry_that_is_not_found_retires_no_running_node() {
+    let f = Fixture::new();
+    let rt = runtime();
+    let engine = f.start(&rt, "state").unwrap();
+    let (nodes, away) = (f.bucket().join("nodes"), f.dir("away"));
+    std::fs::rename(&nodes, &away).unwrap();
+    assert!(!stops_within(&engine, TWO_CHECKS), "stopped without proof");
+    assert_eq!(stopped(&engine), (false, false));
+    std::fs::rename(&away, &nodes).unwrap();
+    engine.shutdown().unwrap();
+    drop(engine);
+    rt.shutdown_timeout(Duration::from_secs(10));
+    f.closed("state");
+    f.run("state");
+}
+
+/// Its record alone is gone: the node stops, but nobody retired it. Its store
+/// is refused without the word on which a store is deleted, and mounts again
+/// with the record back. Fails before: marked as left for good.
+#[test]
+fn a_node_whose_record_alone_is_gone_stops_and_can_come_back() {
+    let f = Fixture::new();
+    f.run("other");
+    let rt = runtime();
+    let engine = f.start(&rt, "state").unwrap();
+    let id = engine.node_id();
+    let record = f.bucket().join(format!("nodes/{id:08x}.json"));
+    let away = f.dir("away");
+    std::fs::rename(&record, &away).unwrap();
+    assert!(stops_within(&engine, Duration::from_secs(60)));
+    assert_eq!(stopped(&engine), (true, false));
+    let _ = engine.shutdown();
+    drop(engine);
+    rt.shutdown_timeout(Duration::from_secs(10));
+    f.closed("state");
+    let said = f.refused("state");
+    assert!(said.contains("no registry record"), "{said}");
+    assert!(!said.contains("left the cluster"), "{said}");
+    // Nor does it say so if a leave had been sent: nothing tells how it ended.
+    let meta = f.closed("state");
+    meta.kv_set_durable("leave_unsettled", "1").unwrap();
+    drop(meta);
+    let said = f.refused("state");
+    assert!(said.contains("no registry record"), "{said}");
+    assert!(!said.contains("left the cluster"), "{said}");
+    assert_eq!(f.closed("state").kv_get("left").unwrap(), None);
+    std::fs::rename(&away, &record).unwrap();
+    f.run("state");
+}
+
+/// The bucket became another file system's, whose node of the same number is
+/// retired: this node stops, and its store mounts again on the right bucket.
+/// Fails before: marked as left for good.
+#[test]
+fn a_running_node_takes_no_other_claims_retirement_for_its_own() {
+    let f = Fixture::new();
+    let rt = runtime();
+    let engine = f.start(&rt, "state").unwrap();
+    let id = engine.node_id();
+    let record = f.bucket().join(format!("nodes/{id:08x}.json"));
+    let ours = std::fs::read(&record).unwrap();
+    let mut other: serde_json::Value = serde_json::from_slice(&ours).unwrap();
+    assert!(other["claim"].is_string(), "premise: {other}");
+    other["claim"] = "another".into();
+    other["retired"] = true.into();
+    let put = |body: &[u8]| {
+        let new = f.dir("record");
+        std::fs::write(&new, body).unwrap();
+        std::fs::rename(&new, &record).unwrap();
+    };
+    put(&serde_json::to_vec(&other).unwrap());
+    assert!(stops_within(&engine, Duration::from_secs(60)));
+    assert_eq!(stopped(&engine), (true, false));
+    let _ = engine.shutdown();
+    drop(engine);
+    rt.shutdown_timeout(Duration::from_secs(10));
+    f.closed("state");
+    put(&ours);
+    f.run("state");
+}
+
+/// The record of a file system's only node was deleted, so the registry gives
+/// its number away again. The mount record, which is still there, guards it: the
+/// new directory is refused, and the old one mounts.
+#[test]
+fn a_number_given_away_again_is_guarded_by_the_mount_record() {
+    let f = Fixture::new();
+    f.run("state");
+    let id = f.node_id("state");
+    std::fs::remove_file(f.bucket().join(format!("nodes/{id:08x}.json"))).unwrap();
+    for _ in 0..2 {
+        // (Not `refused`: the registry record is made again.)
+        let said = f.start(&f.rt, "new").err().expect("refused");
+        let said = format!("{said:#}");
+        assert!(said.contains("has never mounted"), "{said}");
+    }
+    assert_eq!(
+        f.node_id("new"),
+        id,
+        "premise: the number was claimed again"
+    );
+    f.run("state");
+    f.run("newer");
+    assert_ne!(f.node_id("newer"), id);
+}
+
+/// Retired by another node (`leave --node-id`): it still stops, for good.
+#[test]
+fn a_running_node_that_is_retired_stops_for_good() {
+    let f = Fixture::new();
+    let rt = runtime();
+    let engine = f.start(&rt, "state").unwrap();
+    let id = engine.node_id();
+    f.rt.block_on(constellation_store_s3::leave_node(f.store(), id))
+        .unwrap();
+    assert!(stops_within(&engine, Duration::from_secs(60)));
+    let _ = engine.shutdown();
+    drop(engine);
+    rt.shutdown_timeout(Duration::from_secs(10));
+    let left = f.closed("state").kv_get("left").unwrap();
+    assert_eq!(left.as_deref(), Some("1"));
+}

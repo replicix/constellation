@@ -12746,3 +12746,52 @@ owner changed in between, and one lost by a node that restarted.
 **Rejected**: recalling again when the link comes back. Only the sender of a
 release may have seen the break, and a request can run out of time over a link
 that never went down.
+
+## ADR-130: A record that is not found is no proof that the node left
+
+**Status**: decided on 2026-12-24 (chunk ghostleft).
+
+**Context**: a running node reads its own registry record every 5 s, because
+another node may have retired it (`leave --node-id`): it must stop writing then,
+or two histories would grow. A record that was not found counted as retired as
+well, for an operator who deletes it by hand. The node marked its store with
+`left=1`, which nothing takes back.
+
+But a store answers 404 for much more: the bucket is missing or being restored,
+the endpoint is a different one, a proxy has no such page. One such answer made a
+healthy node give up its state directory for good, with every change that S3 did
+not have yet, and every node of the cluster at the same time. The question how a
+leave ended took a 404 for "retired" too, and so did a leave itself.
+
+**Decision**:
+
+- Only a record that says `retired` marks a store with `left=1`.
+- A record that is not found, while a listing of the registry made in the same
+  round (or, for a leave, after the read) succeeded, shows another node's record
+  and has no object for this node, was removed. The node stops writing, as
+  before, but its store is not marked. It does not start writing again by itself:
+  it is mounted again once the record is back.
+- A record that another claim made (`claim`, a random value written with the
+  record and noted in the state directory by a mount) is not the node's, whatever
+  it says: node ids are small numbers, and another file system's bucket has the
+  same ones. The node stops as above, and a leave neither writes over such a
+  record nor takes it for its own.
+- Everything else proves nothing: an empty listing, one that failed, one that has
+  the object after all. The node goes on, warns once, and asks again in the next
+  round. A leave stays unsettled, with the node's writes held back, and so does
+  one that finds the record removed: it says that nothing tells how it ended, and
+  that the state directory must be kept.
+
+**Consequences**: an operator removes a node with `leave --node-id`, which writes
+`retired`; the node stops within one round, also when the listing fails. A record
+deleted by hand still stops it if any other node is registered. The only node of
+a file system whose record was deleted goes on until its next mount, which
+refuses a missing record. The registry no longer reserves its number meanwhile: a
+new directory claims the same one. What keeps the two apart is the mount record
+(`mounts/<id>.json`, [ADR-93](#adr-93-a-mounts-incarnation-and-ino-range-come-from-the-registry-q-incarnation-reuse)),
+which shows that another directory mounted as that node: the new directory is
+refused. The old node stops when it reads the new claim. If the mount record was
+deleted too, nothing keeps the new directory out, and only that stop is left.
+
+**Rejected**: asking several times before a 404 counts. A missing bucket gives the
+same answer for hours.

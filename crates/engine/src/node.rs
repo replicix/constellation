@@ -750,14 +750,23 @@ impl Engine {
         // that is gone: settled before this one answers anything. Without S3
         // the mount fails.
         phase(&on_phase, "checking for a leave whose outcome is unknown");
-        let left = rt
+        let settled = rt
             .block_on(crate::leave::settle_leave(
                 store.inner().clone(),
                 &meta,
                 node_id,
             ))
             .context("leave: outcome unknown, waiting for S3")?;
-        if left {
+        if settled == constellation_store_s3::Retirement::NoRecord {
+            // (Not `departed`, as below.)
+            bail!(
+                "node {node_id} was leaving the cluster and has no registry record any more, so \
+                 nothing tells whether it left. Do not delete {}: it may hold changes that are \
+                 nowhere else",
+                state_dir.display()
+            );
+        }
+        if settled == constellation_store_s3::Retirement::Landed {
             return Err(departed(
                 &meta,
                 format!(
@@ -768,7 +777,7 @@ impl Engine {
         }
         // A remount whose registry record was retired (or deleted) under us
         // must not silently reclaim that id.
-        let registered_read_only = match rt.block_on(constellation_store_s3::get_node(
+        let (registered_read_only, claim) = match rt.block_on(constellation_store_s3::get_node(
             store.inner().clone(),
             node_id,
         ))? {
@@ -784,7 +793,7 @@ impl Engine {
                     ),
                 ))
             }
-            Some(info) => info.ro,
+            Some(info) => (info.ro, info.claim),
         };
         // The registry has the mode since the id was claimed; it is recorded
         // here after that. A first mount that ended in between is finished in
@@ -845,6 +854,18 @@ impl Engine {
         ))?;
         let node_id = adopted.node_id;
         let incarnation = adopted.incarnation;
+        let claim = if adopted.reenrolled {
+            let record = constellation_store_s3::get_node(store.inner().clone(), node_id);
+            rt.block_on(record)?.and_then(|info| info.claim)
+        } else {
+            claim
+        };
+        // (The mount record has just shown that the directory is this node's, in
+        // this bucket.)
+        match &claim {
+            Some(claim) => meta.kv_set(crate::leave::CLAIM, claim)?,
+            None => meta.kv_del(crate::leave::CLAIM)?,
+        }
         let first_mount = first_mount || adopted.reenrolled;
         tracing::info!(node_id, incarnation, "node incarnation");
         crate::mount_record::note_file_system(&meta, &fsmeta)?;
@@ -1620,6 +1641,15 @@ impl Engine {
             coop: coop.clone(),
             placement: placement.clone(),
         });
+        let mut own_record = crate::own_record::OwnRecord {
+            node_id,
+            claim,
+            store: store.inner().clone(),
+            meta: meta.clone(),
+            departed: departed.clone(),
+            sync_tx: sync_tx.clone(),
+            in_doubt: false,
+        };
         if peers.is_enabled() {
             // Refresh-on-miss: an unknown key may be a peer that mounted
             // after us, which on a cold start is the normal case rather than
@@ -1676,15 +1706,13 @@ impl Engine {
             }
             // Periodically re-read the registry so nodes that join later are
             // dialable and enrolled without a remount. Also detect our own
-            // record vanishing or being retired (admin leave under us).
+            // record being retired (admin leave under us) or removed.
             {
-                let (peers, store_inner, epochs, departed, node_id, meta, sync_tx, off_core) = (
+                let (peers, store_inner, epochs, node_id, sync_tx, off_core) = (
                     peers.clone(),
                     store.inner().clone(),
                     epochs.clone(),
-                    departed.clone(),
                     node_id,
-                    meta.clone(),
                     sync_tx.clone(),
                     off_core.clone(),
                 );
@@ -1718,51 +1746,14 @@ impl Engine {
                             )
                             .await;
                         }
-                        // The scan just listed and (ETag-cached) read our
-                        // record: live, so there is nothing to check. Only
-                        // an absent or retired one is read directly before
-                        // anything stops (EC2 finding R2-2: this GET was
-                        // one per node every 5 s).
-                        if scan.as_ref().is_some_and(|s| s.is_live(node_id)) {
-                            continue;
-                        }
-                        match constellation_store_s3::get_node(store_inner.clone(), node_id).await {
-                            Ok(None) => {
-                                tracing::error!(
-                                    node_id,
-                                    "our registry record vanished; stopping writes \
-                                     (operator admin-leave?). remount with a fresh state dir"
-                                );
-                                departed.store(true, Ordering::Relaxed);
-                                let _ = meta.kv_set("left", "1");
-                            }
-                            Ok(Some(info)) if info.retired => {
-                                tracing::error!(
-                                    node_id,
-                                    "our registry record is retired; stopping writes"
-                                );
-                                departed.store(true, Ordering::Relaxed);
-                                let _ = meta.kv_set("left", "1");
-                                let _ = sync_tx.send(crate::sync::SyncRequest::Retired);
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::debug!(error = %e, "own-record membership check failed")
-                            }
-                        }
+                        own_record.check(scan.as_ref()).await;
                     }
                 });
             }
         } else {
             // P2P off: still refresh the epoch roster and watch our own record.
-            let (store_inner, epochs, departed, node_id, meta, off_core) = (
-                store.inner().clone(),
-                epochs.clone(),
-                departed.clone(),
-                node_id,
-                meta.clone(),
-                off_core.clone(),
-            );
+            let (store_inner, epochs, off_core) =
+                (store.inner().clone(), epochs.clone(), off_core.clone());
             let sync_tx_roster = sync_tx.clone();
             let background = background.clone();
             rt.spawn(async move {
@@ -1783,26 +1774,7 @@ impl Engine {
                         // polls it at once (plan 30 M13 round 2).
                         let _ = sync_tx_roster.send(req);
                     }
-                    match constellation_store_s3::get_node(store_inner.clone(), node_id).await {
-                        Ok(None) => {
-                            tracing::error!(
-                                node_id,
-                                "our registry record vanished; stopping writes"
-                            );
-                            departed.store(true, Ordering::Relaxed);
-                            let _ = meta.kv_set("left", "1");
-                        }
-                        Ok(Some(info)) if info.retired => {
-                            tracing::error!(
-                                node_id,
-                                "our registry record is retired; stopping writes"
-                            );
-                            departed.store(true, Ordering::Relaxed);
-                            let _ = meta.kv_set("left", "1");
-                            let _ = sync_tx_roster.send(crate::sync::SyncRequest::Retired);
-                        }
-                        _ => {}
-                    }
+                    own_record.check(scan.as_ref()).await;
                 }
             });
         }
