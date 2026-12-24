@@ -1204,6 +1204,13 @@ pub(super) fn unmount_with_held_records(seed: u64) -> Result<()> {
         Duration::from_secs(60),
         || held_ino(&a).map(|_| ()),
     )?;
+    // The held set comes from the local disk. A node that loses S3 before it
+    // has its lease back refuses writes (`EROFS`): its epoch carries none.
+    eventually("the remount has its lease", Duration::from_secs(60), || {
+        let lease = a.control_status()?["lease"].clone();
+        anyhow::ensure!(lease["held"] == true, "no lease yet: {lease}");
+        Ok(())
+    })?;
     proxy.cut()?;
     let offline = super::pattern(seed + 1, 200 * 1024);
     std::fs::write(a.mnt.join("offline"), &offline)?;

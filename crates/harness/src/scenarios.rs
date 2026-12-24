@@ -7515,12 +7515,24 @@ fn node_leave(_seed: u64) -> Result<()> {
     let c3_id = c3.control_status()?["node_id"].as_u64().unwrap();
     c3.leave(None, false)?;
     anyhow::ensure!(!c3.is_mounted(), "self-leave must unmount");
-    eventually("A sees C3 gone from peers", Duration::from_secs(20), || {
-        let p = p2p_of(&c0)?;
-        let peers = p["peers"].as_array().cloned().unwrap_or_default();
-        anyhow::ensure!(peers.iter().all(|p| p["node_id"].as_u64() != Some(c3_id)));
-        Ok(())
-    })?;
+    // Both: a member whose roster still lists C3 when S3 goes keeps it until
+    // S3 is back, and no epoch forms.
+    eventually(
+        "A and B see C3 gone from peers",
+        Duration::from_secs(20),
+        || {
+            for c in [&c0, &c1] {
+                let p = p2p_of(c)?;
+                let peers = p["peers"].as_array().cloned().unwrap_or_default();
+                anyhow::ensure!(
+                    peers.iter().all(|p| p["node_id"].as_u64() != Some(c3_id)),
+                    "{} still lists C3: {p}",
+                    c.name
+                );
+            }
+            Ok(())
+        },
+    )?;
     proxy.cut()?;
     wait_for_epoch([&c0, &c1])?;
     proxy.heal()?;
