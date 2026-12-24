@@ -496,7 +496,7 @@ thread_local! {
     pub(crate) static FAIL_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: this thread's next write of the staging file lands only this
     /// many bytes and then fails, as on a full disk.
-    static CUT_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CUT_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// One open, dirty inode's staged bytes. Each chunk the session admits

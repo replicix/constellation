@@ -67,7 +67,7 @@ pub(super) struct OpenCommit {
     /// The session's `own_end` and `own_cut` up to the commit. The session's
     /// own fields start anew with it.
     own_end: u64,
-    own_cut: Option<u64>,
+    own_cut: Option<OwnCut>,
     /// What was written since ([`WriteState::written`]).
     pub(super) written: Written,
     /// The chunks punched or zeroed whole since.
@@ -119,10 +119,10 @@ impl WriteState {
 
     /// `open` never ran: all of the session is still to be published.
     fn never_ran(&mut self, open: OpenCommit) {
-        let cut_since = self.own_cut.unwrap_or(u64::MAX);
+        let cut_since = self.own_cut.as_ref().map_or(u64::MAX, |cut| cut.to);
         self.own_end = self.own_end.max(open.own_end.min(cut_since));
-        self.own_cut = match (open.own_cut, self.own_cut) {
-            (Some(a), Some(b)) => Some(a.min(b)),
+        self.own_cut = match (open.own_cut, self.own_cut.take()) {
+            (Some(before), Some(since)) => Some(before.and(since)),
             (a, b) => a.or(b),
         };
     }
@@ -141,8 +141,15 @@ impl WriteState {
     /// manifest it published.
     fn landed(&mut self, open: OpenCommit, base: Manifest, chunk_size: u64) {
         self.file_len = self.len_over(&open);
+        // A cut made since is one of what landed, also if this node's replica
+        // did not have that yet.
+        if let Some(cut) = &mut self.own_cut {
+            if cut.of == open.commit.base || Some(&cut.of) == self.base.as_ref() {
+                cut.of = base.clone();
+            }
+        }
         self.base = Some(base);
-        self.floor = self.own_cut;
+        self.floor = self.own_cut.as_ref().map(|cut| cut.to);
         let wrote_into = |written: &Written, idx: u64| {
             let start = idx * chunk_size;
             written

@@ -4,6 +4,28 @@
 use super::flush::WrittenBy;
 use super::*;
 
+/// A truncate made in a write session, and the content it was made on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct OwnCut {
+    pub(super) to: u64,
+    /// The manifest published at the time. What the file has got since is not
+    /// the truncate's to remove ([`View::cut_over`]).
+    pub(super) of: Manifest,
+}
+
+impl OwnCut {
+    /// The two cuts of one session as one. The lower one says what is left. A
+    /// higher one that came `later` was made on content that the lower one may
+    /// not know: that counts as another node's, which errs towards keeping it.
+    pub(super) fn and(self, later: Self) -> Self {
+        if later.to <= self.to {
+            later
+        } else {
+            self
+        }
+    }
+}
+
 /// In-flight write state for one inode: bytes live on disk in `staging`
 /// (bounded RAM regardless of file size, plan 07), not in a `Vec` per
 /// chunk. The staging file's dirty set tracks which chunk indices have
@@ -22,7 +44,7 @@ pub(super) struct WriteState {
     /// The lowest length this session itself truncated the file to. Not the
     /// same as `floor`, which can also come from another node's cut that was
     /// applied while the session was opened.
-    pub(super) own_cut: Option<u64>,
+    pub(super) own_cut: Option<OwnCut>,
     /// The session holds nothing but the length of a truncate that is
     /// committed and made the file longer ([`View::end_truncate`]): its
     /// commit gives way to any other content the file got meanwhile.
@@ -162,6 +184,37 @@ impl WriteState {
         self.zeroed.mark_range(start, end);
         if let Some(open) = &mut self.open {
             open.zeroed.mark_range(start, end);
+        }
+    }
+
+    /// Nothing from chunk `keep` on is punched or zeroed any more (a
+    /// truncate): what the file gets there later is not this session's.
+    pub(super) fn clip_zeroed(&mut self, keep: u64) {
+        self.holes.retain_below(keep);
+        self.zeroed.retain_below(keep);
+        if let Some(open) = &mut self.open {
+            open.zeroed.retain_below(keep);
+        }
+    }
+
+    /// Chunk `idx`, punched or zeroed whole, was cut at `end`: its zeros in
+    /// `[start, end)` are bytes the session wrote, and the rest is nobody's
+    /// here. Staging has them, if the chunk is staged.
+    pub(super) fn zeros_are_written(&mut self, idx: u64, start: u64, end: u64) {
+        self.written.insert(start, end);
+        if let Some(open) = &mut self.open {
+            // (Of what was done before the commit, it only says so if the
+            // chunk was not punched again since.)
+            if open.zeroed.contains(idx) {
+                open.written.insert(start, end);
+                open.zeroed.clear(idx);
+            }
+        }
+        if self.staging.is_dirty(idx) {
+            self.zeroed.clear(idx);
+        } else {
+            self.sealed_zeros.insert(idx);
+            self.sealed_base.remove(&idx);
         }
     }
 

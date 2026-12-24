@@ -21,6 +21,7 @@ between nodes safely. It is on by default whenever P2P is on.
   - [Conflicts, recalls and blocking waits](#conflicts-recalls-and-blocking-waits)
   - [Waiting for a grace](#waiting-for-a-grace)
   - [Coherence from one holder to the next](#coherence-from-one-holder-to-the-next)
+  - [Which programs must take the lock](#which-programs-must-take-the-lock)
   - [Failover](#failover)
   - [Delegations](#delegations)
   - [Without P2P](#without-p2p)
@@ -1771,6 +1772,30 @@ matters when the exclusive grant lapsed and another local process's
 request then brought a shared one. A grant whose id is older than one
 the same owner already gave this node for the file is refused: the
 owner has replaced it.
+
+### Which programs must take the lock
+
+Every program, on every node, that changes the file holds the lock for its
+writes **and** its truncates. `flock` and `fcntl` (`lockf`) work alike, if all
+programs use the same one. Locks are advisory: one program that does not take
+the lock is enough to undo what it does for the others.
+
+What becomes of a file that one node writes and truncates, while another node
+writes past the cut and calls `fsync` before the first one closes it:
+
+| Who takes the lock | Result |
+|---|---|
+| Both, each for all it does to the file | The changes follow one another, as on one machine |
+| One of them, or none | The first node's changes are laid over the other's file at the close |
+| Both, but one writes or truncates again after its unlock | The same as without a lock, once the other node has had the lock |
+
+Without the lock on both sides, the bytes that the other node wrote past the
+cut stay. If the truncate had removed published bytes and the file has changed
+there since, the first node's `close` or `fsync` fails with `EIO`, and its
+version is kept in `.constellation-conflict/`. One loss is not noticed: the
+other node wrote the same bytes there that the truncate removed. Bytes that both
+wrote are the ones of the node that closes last. See
+[ADR-108](../../explanation/DECISIONS.md#adr-108-a-truncate-is-decided-before-it-cuts-and-a-close-publishes-only-its-own-bytes).
 
 ### Failover
 

@@ -12162,6 +12162,13 @@ what another node had published in it, where the session had written nothing.
   was opened on, the close fails and the session stays.
 - A chunk of zeros is a hole on the session's own account only if the session
   wrote or punched all of it.
+- A truncate in a session removes only the content it was made on. What another
+  node has published since stays, with the session's writes laid over it, as in
+  any conflict. If the truncate has removed published bytes and the file has
+  changed from the cut on meanwhile, nobody can tell old bytes from new ones: a
+  manifest names chunks, not who wrote which byte. The other node's file stays
+  then, the session's becomes a conflict copy, and the close or `fsync` fails
+  with `EIO`.
 
 **Consequences**: a truncate among unpublished writes is durable with the next
 `fsync` or close, not by itself, and other nodes see it then: that call commits
@@ -12190,6 +12197,25 @@ after opening it for writing, or a `daemon --upgrade`, published that cut over
 whatever had been written since. A daemon with the fault may still hold such a
 session: unmount and mount to get to a fixed version, both end it without
 publishing it; the handover of `--upgrade` publishes every session first.
+
+**Corrected on 2026-12-24** (chunk foreigncut): the session's truncate was made
+on whatever the file had at the commit. Bytes that another node had written past
+the cut after the truncate, and was told are durable, became zeros or were cut
+off, and both nodes heard success. Now the truncate keeps the manifest it was
+made on, and a commit that meets another one compares the two from the cut on,
+by chunk, and by bytes in the chunk the cut is in and in the last one of a file
+that got shorter (at most four chunks are read, only at a conflict). If the old
+chunk cannot be read any more, that counts as changed. A loss remains: if the
+other node writes past the cut exactly the bytes that were there before, they
+look like the old ones and go with the cut, without an error. Noticing that
+takes a content's identity beyond its bytes. Two limits cost no other node's
+bytes, but the truncate may do less than its program asked for, without an
+error: of two truncates in one session only the lower counts, with the content
+it was made on, so a later and higher one need not remove what another node
+published between them; and a truncate after a commit in doubt, made while this
+node's replica was at a content that is neither from before that commit nor what
+it published, may leave the session's own bytes past the cut. Two programs that take a lock for their turn do
+not get here: the lock moves on only once what was written under it is published.
 
 **Rejected**: keeping the cut bytes until the answer comes (a request in doubt
 has none, and every later write would have to work with both outcomes);

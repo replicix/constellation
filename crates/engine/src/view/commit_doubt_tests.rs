@@ -22,11 +22,11 @@ const NEWER: &[u8] = b"node 2 was later";
 
 /// Node 1 (`here`, the lease holder at first) and node 2 (`there`) with one
 /// file of four chunks.
-struct Nodes {
-    s: Shared,
-    here: View,
-    there: View,
-    ino: Ino,
+pub(super) struct Nodes {
+    pub(super) s: Shared,
+    pub(super) here: View,
+    pub(super) there: View,
+    pub(super) ino: Ino,
     core: tokio::sync::mpsc::UnboundedReceiver<SyncRequest>,
     /// The rids the core was given.
     /// The closer's signal ends its wait for the lock token, under these locks.
@@ -36,11 +36,11 @@ struct Nodes {
     deposed_at_the_answer: bool,
 }
 
-fn old() -> Vec<u8> {
+pub(super) fn old() -> Vec<u8> {
     pattern(4 * CHUNK, 5)
 }
 
-fn with(mut file: Vec<u8>, at: usize, data: &[u8]) -> Vec<u8> {
+pub(super) fn with(mut file: Vec<u8>, at: usize, data: &[u8]) -> Vec<u8> {
     file.resize(file.len().max(at + data.len()), 0);
     file[at..at + data.len()].copy_from_slice(data);
     file
@@ -52,7 +52,7 @@ fn done(s: &Shared, rid: Rid) -> bool {
 }
 
 /// The sequencer's answer: an op it knows is not run again.
-fn sequencer(s: &Shared, op: &MutateOp, rid: Rid) -> ClientReply {
+pub(super) fn sequencer(s: &Shared, op: &MutateOp, rid: Rid) -> ClientReply {
     let MutateOp::SetManifest { ino, .. } = op else {
         panic!("{op:?}");
     };
@@ -75,7 +75,7 @@ fn sequencer(s: &Shared, op: &MutateOp, rid: Rid) -> ClientReply {
 }
 
 impl Nodes {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let s = shared();
         let mut here = view(&s, "staging-here", CHUNK as u32, 1 << 30);
         let there = view(&s, "staging-there", CHUNK as u32, 1 << 30);
@@ -98,7 +98,7 @@ impl Nodes {
         }
     }
 
-    fn write_there(&self, at: usize, data: &[u8]) {
+    pub(super) fn write_there(&self, at: usize, data: &[u8]) {
         self.there.do_write(self.ino, at as u64, data).unwrap();
         self.there.flush_inode(self.ino, false).unwrap();
     }
@@ -106,7 +106,7 @@ impl Nodes {
     /// Node 1 closes the file; `answer` is the core's to each commit it is
     /// given. `lapses`: node 1's lease ends once its own commit is journaled,
     /// so that one is in doubt. `meanwhile` runs before the core hears of it.
-    fn close(
+    pub(super) fn close(
         &mut self,
         lapses: bool,
         meanwhile: impl FnOnce(&Self),
@@ -195,11 +195,11 @@ impl Nodes {
         closed
     }
 
-    fn close_until_known(&mut self) -> Result<(), Code> {
+    pub(super) fn close_until_known(&mut self) -> Result<(), Code> {
         self.close(false, |_| {}, |n, op, rid| sequencer(&n.s, op, rid))
     }
 
-    fn file(&self) -> Vec<u8> {
+    pub(super) fn file(&self) -> Vec<u8> {
         read_all(&self.there, self.ino)
     }
 }
@@ -217,7 +217,7 @@ fn content(fs: &View, manifest: &Manifest) -> Vec<u8> {
 }
 
 /// The content of the one conflict copy that `fs` has queued.
-fn conflict_copy(fs: &View) -> Vec<u8> {
+pub(super) fn conflict_copy(fs: &View) -> Vec<u8> {
     let queued = fs.meta.pending_replays().unwrap();
     let [copy] = queued.as_slice() else {
         panic!("not one copy: {queued:?}");

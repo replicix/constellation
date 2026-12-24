@@ -1165,8 +1165,9 @@ impl View {
                     tracing::warn!(
                         target: "constellation::locks",
                         ino,
-                        "writes whose commit was refused (the lock grant they were made under has ended), or \
-                         whose earlier commit nobody can tell the outcome of any more, are kept as a \
+                        "writes whose commit was refused (the lock grant they were made under has ended), \
+                         whose earlier commit nobody can tell the outcome of any more, or with a truncate that may be \
+                         older or newer than what another node wrote past it, are kept as a \
                          conflict copy, not published into the file (EIO)"
                     );
                 } else {
@@ -2050,15 +2051,14 @@ impl View {
         mut dirty_hashes: Vec<ChunkHash>,
         mut attempt_commit: impl FnMut(&Manifest, &[u8], u64, &[ChunkHash]) -> Result<(), MutateFail>,
     ) -> Result<Commit, Code> {
-        // A session that cut the file itself, below its base, is a
-        // truncate, and must not be silently re-extended by a peer's
-        // length. Any other flush adopts the longer of the two so a
+        // A session that cut the file itself gives it its own length, and is
+        // not silently re-extended by a peer's, unless what lies past the
+        // cut is newer (`cut_over`). Any other flush adopts the longer of
+        // the two so a
         // concurrent extension survives the rebase, unless that base was
         // cut meanwhile (a manifest gets shorter in no other way): then
         // only what this session itself added reaches past the cut. The
         // length it found would bring the cut part back as zeros.
-        let truncates =
-            ws.own_cut.is_some() && ws.base.as_ref().is_some_and(|b| ws.file_len < b.file_len);
         let mut file_len = ws.file_len;
         let mut cut_meanwhile = false;
         for attempt in 1..=MANIFEST_COMMIT_ATTEMPTS {
@@ -2104,11 +2104,20 @@ impl View {
             };
             cut_meanwhile |= base.file_len < superseded_len;
             // A cut that was newer than the manifest the session was opened
-            // on is in this one, and so is what was written after it.
-            ws.floor = ws.own_cut;
-            file_len = if truncates {
+            // on is in this one, and so is what was written after it. What is
+            // left to do is the session's own.
+            ws.floor = match self.cut_over(ws, &base)? {
+                CutOver::Applies(to) => Some(to),
+                CutOver::NothingToCut => None,
+                CutOver::Unclear => {
+                    crate::locks::note_lapsed();
+                    self.refuse_commit(ino, &commit, CUT_UNCLEAR);
+                    return Err(Code::Io);
+                }
+            };
+            file_len = if ws.floor.is_some() {
                 ws.file_len
-            } else if cut_meanwhile {
+            } else if cut_meanwhile && ws.own_cut.is_none() {
                 ws.own_end.max(base.file_len)
             } else {
                 ws.file_len.max(base.file_len)
@@ -2136,6 +2145,73 @@ impl View {
     }
 }
 
+/// What a truncate in a write session does to content that another node has
+/// published since ([`View::cut_over`]).
+enum CutOver {
+    /// Nobody has written past the cut: it is made there too.
+    Applies(u64),
+    /// The session has cut nothing that was published: all there is is newer.
+    NothingToCut,
+    /// Past the cut there are bytes that may be from before it or newer.
+    Unclear,
+}
+
+impl View {
+    /// What `ws`'s own truncate has to remove from `now`, the content the file
+    /// has got in the meantime: only what it was made on, nothing that another
+    /// node has published since. A manifest does not say who wrote which byte,
+    /// so where the part past the cut has changed at all, nobody can tell.
+    ///
+    /// Reads at most two pairs of chunks, one after the other.
+    fn cut_over(&self, ws: &WriteState, now: &Manifest) -> Result<CutOver, Code> {
+        let Some(OwnCut { to, of }) = &ws.own_cut else {
+            return Ok(CutOver::NothingToCut);
+        };
+        let (to, cs) = (*to, u64::from(self.chunk_size));
+        if to >= of.file_len {
+            return Ok(CutOver::NothingToCut);
+        }
+        if now.file_len > of.file_len {
+            return Ok(CutOver::Unclear);
+        }
+        let Ok(before) = self.chunk_list(of) else {
+            return Ok(CutOver::Unclear);
+        };
+        let after = self.chunk_list(now)?;
+        // Only these can have another hash and yet the same bytes from the cut
+        // on: the chunk the cut is in, and a shorter file's last one.
+        let first = to / cs;
+        let last = now.file_len.saturating_sub(1) / cs;
+        let indices: std::collections::BTreeSet<u64> =
+            before.keys().chain(after.keys()).copied().collect();
+        for idx in indices {
+            let chunk = idx * cs;
+            let (start, end) = (to.max(chunk), now.file_len.min(chunk + cs));
+            let (then, now) = (before.get(&idx), after.get(&idx));
+            if start >= end || then == now {
+                continue;
+            }
+            if idx != first && idx != last {
+                return Ok(CutOver::Unclear);
+            }
+            // (No chunk: zeros.)
+            let part = |hash: Option<&ChunkHash>| -> Result<Vec<u8>, Code> {
+                let mut data = match hash {
+                    Some(hash) => Vec::from(self.fetch_chunk(hash)?),
+                    None => Vec::new(),
+                };
+                data.resize((end - chunk) as usize, 0);
+                Ok(data.split_off((start - chunk) as usize))
+            };
+            let now = part(now)?;
+            if part(then) != Ok(now) {
+                return Ok(CutOver::Unclear);
+            }
+        }
+        Ok(CutOver::Applies(to))
+    }
+}
+
 /// Who a change to a write session comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum WrittenBy {
@@ -2153,6 +2229,11 @@ struct StampMismatch;
 /// [`RefusedCommit::reason`] of a commit refused for its lock grant.
 pub(super) const GRANT_ENDED: &str =
     "the lock grant it was written under had ended (fencing token)";
+
+/// [`RefusedCommit::reason`] of a session with a truncate that may be older or
+/// newer than what another node has published past it.
+const CUT_UNCLEAR: &str =
+    "it cuts the file, and another node has changed the part that was to be cut";
 
 /// Plan 30 §M14 phase 2: the manifest commit the sequencer refused for a
 /// lock grant that had ended, as `commit_manifest_with_rebase` last tried

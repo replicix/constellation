@@ -211,19 +211,18 @@ fn what_follows_a_cut_that_came_at_the_open_stays() {
     assert_eq!(nodes.close_here(), with(new, OWN));
 }
 
-/// Of what the other node writes, the cut made here takes its part, also from
-/// what lies below a later write.
+/// A cut made here after that is one of what the other node had left, not of
+/// what it writes afterwards.
 #[test]
-fn a_cut_here_counts_after_one_that_came_at_the_open() {
+fn what_follows_a_cut_here_after_one_that_came_at_the_open_stays() {
     let new = pattern(5 * CHUNK as usize, 77);
     let nodes = opened_across_a_cut();
     nodes.here.do_write(nodes.ino, 60, b"cut").unwrap();
     nodes.here.truncate(nodes.ino, 40).unwrap();
     nodes.here.do_write(nodes.ino, 60, b"own").unwrap();
     nodes.write_there(0, &new);
-    let mut expected = new[..40].to_vec();
-    expected.resize(60, 0);
-    expected.extend_from_slice(b"own");
+    let mut expected = new;
+    expected[60..63].copy_from_slice(b"own");
     assert_eq!(nodes.close_here(), with(expected, OWN));
 }
 
@@ -382,7 +381,7 @@ fn a_chunk_of_the_first_base_cannot_be_read() {
             let shard = nodes.here.writes.lock(nodes.ino);
             let ws = shard.get(&nodes.ino).expect("the session");
             assert_eq!(ws.sealed.contains_key(&1), sealed, "setup");
-            (ws.floor, ws.own_cut, ws.own_end, ws.file_len)
+            (ws.floor, ws.own_cut.clone(), ws.own_end, ws.file_len)
         };
         let before = state();
         let bytes = nodes.s.cache.get_shared(&base).unwrap().expect("cached");

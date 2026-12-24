@@ -765,6 +765,26 @@ impl View {
                 );
             }
         }
+        // Punched or zeroed whole, the chunk the point falls inside keeps its
+        // zeros only up to there. If it is staged, they are staged too: what
+        // was not written since the punch. (Staging had zeros there, but a
+        // write that failed part way leaves the blocks it got to, and only
+        // `written` says that they are none of the file's.)
+        let zeros_before = (shrinks && !new_size.is_multiple_of(cs))
+            .then_some(new_size / cs)
+            .filter(|idx| ws.discarded(*idx));
+        if let Some(idx) = zeros_before.filter(|idx| ws.staging.is_dirty(*idx)) {
+            let mut at = idx * cs;
+            let written: Vec<_> = ws.written.overlapping(at, new_size).collect();
+            for (from, to) in written.into_iter().chain([(new_size, new_size)]) {
+                if at < from {
+                    ws.staging
+                        .write_at(at, &vec![0; (from - at) as usize])
+                        .map_err(|e| staging_code(&e))?;
+                }
+                at = to;
+            }
+        }
         // The session's length in staging (only recorded: staging's file
         // is its slots', and this cannot fail).
         ws.staging
@@ -777,7 +797,14 @@ impl View {
             // staged bytes, its recorded writes — so that a later
             // extension reads zeros there.
             ws.floor = Some(ws.floor.map_or(new_size, |f| f.min(new_size)));
-            ws.own_cut = Some(ws.own_cut.map_or(new_size, |cut| cut.min(new_size)));
+            let cut = OwnCut {
+                to: new_size,
+                of: manifest.clone(),
+            };
+            ws.own_cut = Some(match ws.own_cut.take() {
+                Some(earlier) => earlier.and(cut),
+                None => cut,
+            });
             let keep = layout.chunk_count(new_size);
             let old_chunks = layout.chunk_count(ws.file_len);
             // Sealed chunks wholly past the point: dropped.
@@ -805,6 +832,10 @@ impl View {
                 base.until = base.until.min(new_size);
             }
             ws.clip_written(new_size);
+            ws.clip_zeroed(keep);
+            if let Some(idx) = zeros_before {
+                ws.zeros_are_written(idx, idx * cs, new_size);
+            }
             ws.runs.retain_mut(|(start, end)| {
                 *end = (*end).min(new_size);
                 *start < new_size

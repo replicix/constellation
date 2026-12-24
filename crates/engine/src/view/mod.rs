@@ -154,6 +154,8 @@ mod failed_flush_tests;
 #[cfg(test)]
 mod flush_stamp_tests;
 #[cfg(test)]
+mod foreign_cut_tests;
+#[cfg(test)]
 mod foreign_file_restart_tests;
 #[cfg(test)]
 mod fsync_drain_tests;
