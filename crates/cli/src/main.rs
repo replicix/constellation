@@ -3245,11 +3245,15 @@ fn cmd_mount_body(
                                     "daemon.lock is held by a daemon the kernel has killed; \
                                      taking the state dir over"
                                 );
-                                eprintln!(
-                                    "previous daemon (pid {pid}) is dead but still holds this \
-                                     state dir: {why}; taking over"
-                                );
                                 if daemon_lock::take_over(state_dir, *pid)? {
+                                    let said = format!(
+                                        "previous daemon (pid {pid}) is dead but still held this \
+                                         state dir: {why}; took it over"
+                                    );
+                                    match &verdict {
+                                        Some(verdict) => verdict.progress(&said),
+                                        None => eprintln!("{said}"),
+                                    }
                                     took_over = true;
                                     continue;
                                 }

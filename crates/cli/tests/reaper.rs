@@ -192,6 +192,116 @@ fn a_killed_background_daemons_mount_is_gone_too() {
     assert!(!left_mounted, "the dead daemon's mount stayed");
 }
 
+/// `mount` of a filesystem in `dir` at `dir/<name>`, in the background.
+fn background_mount(dir: &Path, name: &str) -> Command {
+    let s3 = dir.join("s3").display().to_string();
+    if !dir.join("s3").exists() {
+        let created = Command::new(bin())
+            .args(["fs", "create", "reaper-test", "--s3", &s3])
+            .status();
+        assert!(created.unwrap().success());
+    }
+    std::fs::create_dir_all(dir.join(name)).unwrap();
+    let mut mount = Command::new(bin());
+    mount.args(["mount", "/"]).arg(dir.join(name));
+    mount.args(["--s3", &s3, "--state-dir"]);
+    mount.arg(dir.join("state"));
+    mount.env("CONSTELLATION_FUSE_TRANSPORT", "dev-fuse");
+    mount
+}
+
+fn daemon_pid(dir: &Path) -> u32 {
+    let pid = std::fs::read_to_string(dir.join("state/daemon.pid")).unwrap();
+    pid.trim().parse().unwrap()
+}
+
+/// `mount`s of one state directory that start together make one daemon, and nobody
+/// gets its lock while it is upgraded.
+#[test]
+#[ignore = "needs FUSE"]
+fn mounts_at_the_same_time_make_one_daemon_that_keeps_its_lock() {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let mut mounts = names.map(|name| background_mount(dir, name));
+    let started = mounts.each_mut().map(|m| m.spawn().unwrap());
+    for mut mount in started {
+        assert!(mount.wait().unwrap().success());
+    }
+    assert!(names.iter().all(|name| mounted(&dir.join(name))));
+    let state = dir.join("state").display().to_string();
+    let daemons = pids_with("mount", &state);
+    let pid = daemon_pid(dir);
+    assert_eq!(daemons, [pid]);
+
+    let lock = std::fs::File::open(dir.join("state/daemon.lock")).unwrap();
+    let done = AtomicBool::new(false);
+    let (upgraded, granted) = std::thread::scope(|s| {
+        let other = s.spawn(|| {
+            let mut granted = 0;
+            while !done.load(Ordering::SeqCst) {
+                // SAFETY: flock(2) on an open descriptor.
+                let got = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                granted += usize::from(got == 0);
+            }
+            granted
+        });
+        let upgraded = Command::new(bin())
+            .args(["daemon", "--upgrade", "--state-dir", &state])
+            .status();
+        done.store(true, Ordering::SeqCst);
+        (upgraded.unwrap(), other.join().unwrap())
+    });
+    assert!(upgraded.success());
+    assert_eq!((granted, daemon_pid(dir)), (0, pid));
+    assert!(names.iter().all(|n| std::fs::read_dir(dir.join(n)).is_ok()));
+    sigkill(pid);
+    wait_until("the mounts' end", Duration::from_secs(20), || {
+        !names.iter().any(|name| mounted(&dir.join(name)))
+    });
+}
+
+/// The next `mount` takes a wedged daemon's state directory over and says so on
+/// the terminal. (A stopped one stands in for it: no test can wedge
+/// a thread in the kernel.)
+#[test]
+#[ignore = "needs FUSE"]
+fn the_next_mount_names_a_wedged_daemon_in_the_background() {
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    assert!(background_mount(dir, "mnt").status().unwrap().success());
+    let pid = daemon_pid(dir);
+    // SAFETY: kill(2) of this test's daemon.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+    let next = background_mount(dir, "next")
+        .env("CONSTELLATION_FAULT_ASSUME_WEDGED_PID", pid.to_string())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut next = next.unwrap();
+    let named = format!("previous daemon (pid {pid}) is dead but still held");
+    let (mut said, mut told) = (String::new(), false);
+    for line in std::io::BufReader::new(next.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.contains(&named) {
+            told = true;
+            sigkill(pid); // which, unlike a wedged one, still has the store
+        }
+        said += &line;
+    }
+    sigkill(pid);
+    assert!(next.wait().unwrap().success() && told, "{said}");
+    let now = daemon_pid(dir);
+    assert_ne!(now, pid);
+    assert!(mounted(&dir.join("next")));
+    sigkill(now);
+    wait_until("the mount's end", Duration::from_secs(20), || {
+        !mounted(&dir.join("next"))
+    });
+}
+
 #[test]
 #[ignore = "needs FUSE"]
 fn an_unreaped_zombie_daemon_is_gone_too() {
