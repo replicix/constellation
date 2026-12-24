@@ -7101,7 +7101,14 @@ impl Core {
             }
             // ---- release ----
             (Phase::Release, S3Result::LeasePut(Ok(_))) => {
+                self.end_release_unresolved(out);
                 self.release_landed(now, kind, replica, out)
+            }
+            // Released again in an epoch. Whatever came of it, it proves nothing
+            // about the first one: the timer looks again. (Not at once: S3 may
+            // refuse every write and still answer the reads.)
+            (Phase::Release, S3Result::LeasePut(Err(_))) if self.release_in_doubt() => {
+                self.set_release_reread_phase(None);
             }
             // A write came after the flush (the driver's guard): the lease is
             // kept, and the next round decides again. Not if an earlier send

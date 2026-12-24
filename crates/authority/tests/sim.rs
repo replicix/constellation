@@ -501,8 +501,11 @@ fn replay_seed() {
         Ok("taken-again-3") => moved_on_config(3, sim::epochs::OtherProposal::TakenAgain),
         Ok("taken-again-4") => moved_on_config(4, sim::epochs::OtherProposal::TakenAgain),
         Ok("kept-in-doubt") => moved_on_config(2, sim::epochs::OtherProposal::KeptInDoubt),
+        Ok("released-again") => moved_on_config(2, sim::epochs::OtherProposal::ReleasedAgain),
         Ok("kept-in-doubt-3") => moved_on_config(3, sim::epochs::OtherProposal::KeptInDoubt),
+        Ok("released-again-3") => moved_on_config(3, sim::epochs::OtherProposal::ReleasedAgain),
         Ok("kept-in-doubt-4") => moved_on_config(4, sim::epochs::OtherProposal::KeptInDoubt),
+        Ok("released-again-4") => moved_on_config(4, sim::epochs::OtherProposal::ReleasedAgain),
         Ok("reclaim-in-doubt") => moved_on_config(2, sim::epochs::OtherProposal::ReclaimInDoubt),
         Ok("reclaim-in-doubt-3") => moved_on_config(3, sim::epochs::OtherProposal::ReclaimInDoubt),
         Ok("reclaim-in-doubt-4") => moved_on_config(4, sim::epochs::OtherProposal::ReclaimInDoubt),
@@ -5918,6 +5921,21 @@ fn fixed_lane(cfg: SimConfig) -> SimConfig {
     }
 }
 
+/// Runs `check` on every case and then fails with each case that panicked, so
+/// that one run names all the seeds that moved off a pin's path.
+fn every_case<T>(cases: impl IntoIterator<Item = T>, check: impl Fn(T)) {
+    let failed: Vec<String> = cases
+        .into_iter()
+        .filter_map(|case| {
+            let run = std::panic::AssertUnwindSafe(|| check(case));
+            let panic = std::panic::catch_unwind(run).err()?;
+            let text = panic.downcast_ref::<String>().cloned();
+            Some(text.unwrap_or_else(|| "a panic without a text".into()))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// The runners of this file with [`unclocked`] applied (`use pinned::{..}`
 /// at the top of a pinning test shadows the plain ones).
 mod pinned {
@@ -6889,31 +6907,29 @@ fn lag_does_not_cost_the_holder_its_backup() {
 }
 
 /// A candidate given up before it answered anything is no backup dropped
-/// (seeds 362, 1045 and 1552: asked while it lagged).
-/// (873 is off the path since a client reports the rids it is done with: the
-/// other three are all of 0..5,999; before, there were four.)
+/// (asked while it lagged).
 #[test]
 fn a_candidate_that_never_answered_is_no_backup_dropped() {
-    for seed in [362u64, 1045, 1552] {
+    every_case([362u64, 1045, 3_127], |seed| {
         let r = pinned::run_seed(seed, backup_lag_keeps_its_backup_config())
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let sum =
             |f: fn(&constellation_authority::Stats) -> u64| r.stats.values().map(f).sum::<u64>();
         assert_eq!(sum(|s| s.backup_candidates_unanswered), 1, "seed {seed}");
         assert_eq!(sum(|s| s.backup_ack_timeouts), 1, "seed {seed}");
-    }
+    });
 }
 
 /// The two defects `SimConfig::keeps_backups` was made for are still found:
 /// silence measured as before `Config::liveness_lag_aware` (in seeds 1166
 /// and 1653 it costs only a candidate, one that had answered), and a listed
 /// backup whose append acknowledgements do not count as answers.
-/// (A client's reports of the rids it is done with moved 3040 and 8518 off that
-/// path: of 0..29,999 four are on it, six before.)
 #[test]
 fn a_lagging_backup_dropped_by_either_old_rule_is_found() {
     let found = |seed: u64, config: SimConfig| {
-        let e = pinned::run_seed(seed, config).expect_err("the old rule drops a backup");
+        let Err(e) = pinned::run_seed(seed, config) else {
+            panic!("seed {seed}: the old rule drops no backup");
+        };
         assert!(
             e.contains("a backup was dropped for want"),
             "seed {seed}: {e}"
@@ -6931,15 +6947,15 @@ fn a_lagging_backup_dropped_by_either_old_rule_is_found() {
             ..base
         }
     };
-    for seed in [0u64, 1, 2, 259, 1166, 1653] {
+    every_case([0u64, 1, 2, 259, 1166, 1653], |seed| {
         found(seed, with_rule(|c| c.liveness_lag_aware = false));
-    }
+    });
     let no_answer = with_rule(|c| c.append_ack_is_no_answer = true);
-    for seed in [5_887u64, 9_574, 14_046] {
+    every_case([5_887u64, 8_696, 9_574], |seed| {
         found(seed, no_answer.clone());
         pinned::run_seed(seed, backup_lag_keeps_its_backup_config())
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-    }
+    });
 }
 
 /// The bound on the time without a listed backup
@@ -8499,6 +8515,13 @@ fn a_restart_after_a_release_in_doubt_leaves_one_authority() {
     moved_on(sim::epochs::OtherProposal::KeptInDoubt);
 }
 
+/// The holder ends the doubt about its release with another one, as no renewal
+/// may go out in the epoch, and closes the epoch.
+#[test]
+fn a_release_sent_again_in_an_epoch_leaves_one_authority() {
+    moved_on(sim::epochs::OtherProposal::ReleasedAgain);
+}
+
 /// S3 goes away while the holder waits for the answer to its release, an epoch
 /// forms, and the holder gives the lease up: nobody holds the epoch. S3 back,
 /// writing starts again by itself, also with a write that waited on another
@@ -8997,69 +9020,47 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 /// the tree without the wait on the `EIO` count of each seed. (Seed 1045 is
 /// not on this path: its re-read succeeded and found the release landed.)
 ///
-/// ADR-67 (an epoch's flush keeps the lease it re-claimed when nobody wants
-/// it): the release CAS that seeds 64, 391 and 1477 timed out on was the
-/// epoch flush's own, which no longer happens in a cut, so those seeds stopped
-/// reaching an unresolved release (0 of 3). The pin now runs seeds 1118, 1519
-/// and 1934, the first of seeds 0..4,400 whose release in doubt reaches the
-/// wait and has a renewal lift the fence, with no unsettled `EIO` left. They
-/// were chosen by reaching the path, not by failing on a tree without the
-/// wait: the original seeds were that evidence, on the tree before the flush
-/// kept its lease. The inbox reroute on link-up (ADR-68) moved the schedules
-/// again: 1118, 1519 and 1934 no longer reach an unresolved release; of seeds
-/// 0..4,399 the finder gives 724, 1452, 2452, 2777, 3002 and 4012 (each with a
-/// renewal), and the pin runs 724, 1452 and 2452. A peer heard counted as
-/// reached (FX-2) and 724 and 2777 stopped reaching an unresolved release; of
-/// seeds 0..4,499 the finder gives 1452, 2452, 2698, 3002, 3568 and 4012, and
-/// the pin runs 1452, 2452 and 3002. A thaw that reaches the carrier (TFIX)
-/// moved 3002 off the path; of seeds 0..4,499 the finder gives 1452, 1558,
-/// 1754, 2248, 2452, 2533 and 4012 (the first forty it prints), and the pin
-/// runs 1452, 2452 and 4012. Plan 46 M1.4 R4 moved all three off it; of seeds
-/// 0..4,499 the finder gives 1558, 1754, 2052, 2248, 3568 and 4411, and the pin
-/// runs 1558, 1754 and 2052 (each with a renewal). ADR-78: the settle's tick
-/// moved 2052 off the path (its run now ends an op unsettled with a sequencer
-/// reachable for 190 ms by the lease path, a class of this configuration the
-/// base has on 5 of seeds 0..1,499 and this tree on 2); of seeds 0..1,499 the
-/// finder gives 545 for it, and the pin runs 1558, 1754 and 545. ADR-87 moved
-/// 1754 and 545 off the path; of seeds 300..4,499 the finder gives 1045, 1558,
-/// 1559, 1791, 2052, 3002 and 4445, and the pin runs 1558, 1045 and 1791.
-/// finder gives 545 for it, and the pin runs 1558, 1754 and 545.
-/// (ADR-88's stamps before the first forward moved 304, 3664 and 5726 off the
-/// path (no unresolved release): 2698, 545 and 831 of 0 to 2,999 took their
-/// places, with a renewal that lifted a fence among them.)
-/// (the rebase onto ADR-87's answers and ADR-88 moved 2698, 545 and 831 off the
-/// path (no unresolved release): 1347, 1558 and 1791 of 0 to 1,999 took their
-/// places.)
-/// (ADR-78's held settle asking the root moved 1347 off the path; of seeds
-/// 0..2,999 the finder `find_release_in_doubt_wait_seeds` gives 1558, 1791,
-/// 2052, 2452 and 2956, and the pin runs 2052, 1558 and 1791.)
-/// (The note of an epoch's first acknowledgement, written off the core, moved
-/// 1558 off the path; of seeds 0..2,999 the finder gives 1791, 2052, 2452 and
-/// 2956, and the pin runs 2052, 1791 and 2452.)
-/// (A waiting lock request looking at the lease, and an epoch's flush keeping
-/// it for one, moved 2052, 2452 and 2956 off the path; of the same seeds the
-/// finder gives 1791 (1 unresolved release, 1 renewal), 2248 (1, 2) and 2967
-/// (1, 1), and the pin runs those. Without the wait 2248 leaves 2 unsettled
-/// `EIO`; the other two leave none and only show that the path is taken.)
-/// (The renewed release of a lock grant whose record moved took 2967 off the
-/// path; of 0..11,999 nineteen seeds take it, and three of them leave an
-/// unsettled `EIO` without the wait: 2248 (2), 3012 (1) and 11149 (2). The
-/// pin runs those; each has one unresolved release that a renewal ends.)
+/// The sequence is scripted, as no seed stayed on this path for long: the holder
+/// flushes, its release gets no answer, S3 is away from it for 4.5 s, and an
+/// outage of the whole group begins meanwhile, so an epoch carries the lease.
+/// Without the wait every one of these seeds leaves an `EIO`.
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
-    let mut renewals = 0;
-    for seed in [2248, 3012, 11_149] {
-        let cfg = SimConfig {
-            strict_unsettled: true,
-            ..locks_unlinked_blips_config()
-        };
-        let r = run_seed(seed, cfg).unwrap_or_else(|e| {
-            panic!(
-                "seed {seed}: {e}\n  replay with \
-                 AUTHORITY_SIM_CONFIG=locks-unlinked-delegated-blips+unsettled \
-                 AUTHORITY_SIM_SEED={seed}"
-            )
-        });
+    let release_lost = Rule::new(
+        None,
+        OpKind::Put,
+        "leases/",
+        When::Nth(1),
+        Fault::TimeoutThenAppliedCut {
+            after_ms: 20_000,
+            cut_ms: 4_500,
+        },
+    );
+    let faults = [
+        (0, FaultKind::S3Rule(release_lost.releases_only())),
+        (600, FaultKind::FlushHolder),
+        (
+            800,
+            FaultKind::EpochOutage {
+                members: 3,
+                for_ms: 4_000,
+            },
+        ),
+    ];
+    let cfg = SimConfig {
+        nodes: 3,
+        ops_per_client: 40,
+        random_faults: 0,
+        idle_gaps: true,
+        strict_unsettled: true,
+        faults: faults
+            .map(|(at_ms, kind)| ScheduledFault { at_ms, kind })
+            .into(),
+        ..SimConfig::default()
+    };
+    let renewals = std::cell::Cell::new(0);
+    every_case(0..24, |seed| {
+        let r = run_seed(seed, cfg.clone()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert_eq!(
             r.unsettled_isolated
                 + r.unsettled_no_sequencer_in_time
@@ -9086,57 +9087,12 @@ fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
             sum(|s| s.release_unresolved) > 0,
             "seed {seed} no longer reaches an unresolved release: the pin would pass vacuously"
         );
-        renewals += sum(|s| s.release_unresolved_renewals);
-    }
+        renewals.set(renewals.get() + sum(|s| s.release_unresolved_renewals));
+    });
     assert!(
-        renewals >= 1,
+        renewals.get() >= 1,
         "no renewal lifted a fence: the path of the fix is not exercised"
     );
-}
-
-/// Re-pin helper for `regression_a_release_in_doubt_waits_and_asks_the_peers`:
-/// lists the seeds of `locks-unlinked-delegated-blips+unsettled` that reach an
-/// unresolved release, lift a fence with a renewal and leave no unsettled `EIO`,
-/// on this tree's timing. `AUTHORITY_SIM_START`/`AUTHORITY_SIM_SEEDS` as for
-/// `long_random`; `AUTHORITY_SIM_THREADS` threads.
-#[test]
-#[ignore]
-fn find_release_in_doubt_wait_seeds() {
-    let env = |k: &str, d: u64| {
-        std::env::var(k)
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(d)
-    };
-    let start = env("AUTHORITY_SIM_START", 0);
-    let seeds: Vec<u64> = (start..start + env("AUTHORITY_SIM_SEEDS", 2_000)).collect();
-    let threads = env("AUTHORITY_SIM_THREADS", 6).max(1) as usize;
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let Some(&seed) = seeds.get(i) else { break };
-                let cfg = SimConfig {
-                    strict_unsettled: true,
-                    ..locks_unlinked_blips_config()
-                };
-                let Ok(r) = run_seed(seed, cfg) else { continue };
-                let left = r.unsettled_isolated
-                    + r.unsettled_no_sequencer_in_time
-                    + r.unsettled_generation_tail_unreachable
-                    + r.unsettled_violations;
-                let sum = |f: fn(&constellation_authority::Stats) -> u64| {
-                    r.stats.values().map(f).sum::<u64>()
-                };
-                let (unresolved, renewals) =
-                    (sum(|s| s.release_unresolved), sum(|s| s.release_unresolved_renewals));
-                if left == 0 && unresolved > 0 && renewals > 0 {
-                    eprintln!("release-in-doubt seed {seed}: unresolved {unresolved}, renewals {renewals}");
-                }
-            });
-        }
-    });
 }
 
 /// The release CAS a node timed out on is applied by S3 later
@@ -10232,8 +10188,11 @@ fn base_config(label: &str) -> SimConfig {
         "taken-again-3" => moved_on_config(3, sim::epochs::OtherProposal::TakenAgain),
         "taken-again-4" => moved_on_config(4, sim::epochs::OtherProposal::TakenAgain),
         "kept-in-doubt" => moved_on_config(2, sim::epochs::OtherProposal::KeptInDoubt),
+        "released-again" => moved_on_config(2, sim::epochs::OtherProposal::ReleasedAgain),
         "kept-in-doubt-3" => moved_on_config(3, sim::epochs::OtherProposal::KeptInDoubt),
+        "released-again-3" => moved_on_config(3, sim::epochs::OtherProposal::ReleasedAgain),
         "kept-in-doubt-4" => moved_on_config(4, sim::epochs::OtherProposal::KeptInDoubt),
+        "released-again-4" => moved_on_config(4, sim::epochs::OtherProposal::ReleasedAgain),
         "reclaim-in-doubt" => moved_on_config(2, sim::epochs::OtherProposal::ReclaimInDoubt),
         "reclaim-in-doubt-3" => moved_on_config(3, sim::epochs::OtherProposal::ReclaimInDoubt),
         "reclaim-in-doubt-4" => moved_on_config(4, sim::epochs::OtherProposal::ReclaimInDoubt),
@@ -11787,6 +11746,7 @@ fn sweep_config() {
         "renewal-out",
         "taken-again",
         "kept-in-doubt",
+        "released-again",
         "reclaim-in-doubt",
         "closed-uncarried",
         "unanswered",
@@ -17032,15 +16992,17 @@ fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
     // Q-SETTLE-ASK-CAP moved it off the path on every label. Each label pins a
     // seed that reaches it and whose run fails when the pending gate is not
     // owed: 233 and 72, pinned before, reached it and passed all the same.)
-    for (label, seed) in [
+    let seeds = [
         ("flex-tight", 168),
-        // (227 until an epoch's first acknowledgement waited for its note.)
-        // (344 until the replay queue's rework.)
+        ("flex-tight", 87),
         ("flex-tight-late-applied", 113),
+        ("flex-tight-late-applied", 89),
         ("flex-tight-late-applied-nocut", 63),
-        // (213 until a release in doubt renewed no lease in an epoch.)
-        ("flex-tight-late-applied-shortcut", 456),
-    ] {
+        ("flex-tight-late-applied-nocut", 89),
+        ("flex-tight-late-applied-shortcut", 89),
+        ("flex-tight-late-applied-shortcut", 113),
+    ];
+    every_case(seeds, |(label, seed)| {
         let report = run_seed(seed, lr_config(label)).unwrap_or_else(|e| {
             panic!(
                 "{label} lr {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
@@ -17048,7 +17010,7 @@ fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
             )
         });
         assert_rehold_carried_a_gate(label, seed, &report);
-    }
+    });
 }
 
 /// `flex-tight-late-applied-all+unsettled` lr seed 6179: a continuation epoch
@@ -17179,7 +17141,8 @@ fn epoch_hold_answer_lost_in_flight_finds_its_way_back() {
 /// (FX-2): its schedule no longer loses an answer. Plan 46 M1.4 R4 moved
 /// 231 and 364 the same way: 272 and 798, of the 18 seeds of 0..1599 that pass
 /// with an answer lost, a nudge and a re-offer taken, replace them.
-const HOLD_LOSS_SEEDS: &[u64] = &[272, 869, 1261, 2552, 455, 323, 556, 483, 675];
+/// (272 lost no answer any more when a conflict stopped ending a release.)
+const HOLD_LOSS_SEEDS: &[u64] = &[869, 1261, 2552, 455, 323, 556, 483, 675];
 
 /// Plan 30 §M11 phase 2b round 2: the seed whose successor root replayed
 /// a delegate-accepted shadow ahead of the delegate's earlier
@@ -30464,37 +30427,28 @@ fn gbusy_a_gated_root_holds_its_own_settle() {
 /// 707 of `flex-tight+unsettled` (owed to the moved deadline) and 700 of
 /// `flex-tight-late-applied-shortcut+unsettled` (taken at once), at lr. Fail
 /// on the fix without the claim's keep; pass on the parent (no gate hold).
-/// (The replay queue's rework moved 700 off the path: 1789 takes its place
-/// and fails without the keep. 944 replaces 35, which passed without it. Few
-/// seeds can: of seeds 0..4,999 of the first label 176 keep a claim and pass,
-/// and only 944, 2683 and 3734 of them fail without the keep.)
+/// (Few seeds that keep a claim fail without the keep: these three do.)
 #[test]
 fn gbusy_a_gate_hold_keeps_the_lease_waits_claim_extension() {
-    let (mut failed, mut kept) = (Vec::new(), 0);
-    for (label, seed) in [
+    let seeds = [
         ("flex-tight+unsettled", 944),
-        ("flex-tight-late-applied-shortcut+unsettled", 1789),
-    ] {
+        ("flex-tight+unsettled", 3734),
+        ("flex-tight-late-applied-shortcut+unsettled", 326),
+    ];
+    every_case(seeds, |(label, seed)| {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config(label)
         };
-        match run_seed(seed, config) {
-            Ok(report) => {
-                assert_eq!(report.late_landings, 0, "{label} seed {seed}");
-                let n = report
-                    .stats
-                    .values()
-                    .map(|s| s.gate_outwait_claims_kept)
-                    .sum::<u64>();
-                assert!(n > 0, "{label} seed {seed}: no claim extension kept");
-                kept += n;
-            }
-            Err(e) => failed.push(format!("{label} seed {seed}: {e}")),
-        }
-    }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert!(kept > 0, "no claim extension kept: the pin is vacuous");
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+        assert_eq!(report.late_landings, 0, "{label} seed {seed}");
+        let kept = report
+            .stats
+            .values()
+            .map(|s| s.gate_outwait_claims_kept)
+            .sum::<u64>();
+        assert!(kept > 0, "{label} seed {seed}: no claim extension kept");
+    });
 }
 
 /// ADR-82 (Q-ARCHIVE-HELD-WINDOW): at lr, seed 691 of
@@ -30626,41 +30580,34 @@ fn avail2_a_releasing_hold_keeps_the_settles_deadline() {
 /// (R2.1.1, EIO at 13,552). Red on the parent by the run's own I4 report (the
 /// rid's unsettled `EIO`); non-vacuous: held settles were counted and a
 /// settle was answered `Abandoned`.
-/// (The replay queue's rework moved 1508 and 1036 off the path: 195 and 534
-/// take their places. 1 replaces 1547, which still reaches it. The three old
-/// seeds had come to pass without the hold; the new ones fail without it.)
+/// (Those three left the path or came to pass without the hold. The ones below fail
+/// without it, as only a few of the many seeds that hold a settle do.)
 #[test]
 fn relunr_a_release_in_doubt_holds_the_settle() {
-    let (mut failed, mut held) = (Vec::new(), 0);
-    for (label, seed, slow) in [
-        ("flex-tight-late-applied+unsettled", 1, true),
-        ("flex-tight-late-applied-shortcut+unsettled", 195, true),
-        ("flex-tight-late-applied+unsettled", 534, false),
-    ] {
+    let seeds = [
+        ("flex-tight-late-applied+unsettled", 7, true),
+        ("flex-tight-late-applied+unsettled", 18, true),
+        ("flex-tight-late-applied-shortcut+unsettled", 232, true),
+        ("flex-tight-late-applied+unsettled", 592, false),
+    ];
+    every_case(seeds, |(label, seed, slow)| {
         let mut config = label_config(label);
         if slow {
             config.lease_reads = SLOW_LEASE_READS;
         }
-        match run_seed(seed, config) {
-            Ok(report) => {
-                assert_eq!(report.late_landings, 0, "{label} seed {seed}");
-                let n = report
-                    .stats
-                    .values()
-                    .map(|s| s.release_unresolved_settles_held)
-                    .sum::<u64>();
-                assert!(n > 0, "{label} seed {seed}: no held settle (vacuous)");
-                assert!(
-                    report.abandoned_returned > 0,
-                    "{label} seed {seed}: no settle was answered"
-                );
-                held += n;
-            }
-            Err(e) => failed.push(format!("{label} seed {seed}: {e}")),
-        }
-    }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert!(held > 0, "the pin is vacuous");
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+        assert_eq!(report.late_landings, 0, "{label} seed {seed}");
+        let held = report
+            .stats
+            .values()
+            .map(|s| s.release_unresolved_settles_held)
+            .sum::<u64>();
+        assert!(held > 0, "{label} seed {seed}: no held settle (vacuous)");
+        assert!(
+            report.abandoned_returned > 0,
+            "{label} seed {seed}: no settle was answered"
+        );
+    });
 }
 
 /// ADR-58's settle-commit amendment (the user's decision of 2026-12-20): a

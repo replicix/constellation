@@ -2429,12 +2429,11 @@ fn the_unresolved_release_gives_up_at_the_lease_honour_end() {
 /// An activation that carries the lease while the release waits owes the move
 /// and adopts no hold (`epoch_carries_let_go`). Neither a peer's read that
 /// shows the lease standing (the failed PUT may still release the lease under
-/// a hold) nor the node's own re-read alone changes that. The renewal CAS that
-/// ends the wait moves the lease object, so the lease it holds is no longer
-/// the one the epoch carries: no hold is adopted then either, the node goes on
-/// as the S3 holder, and the epoch closes.
+/// a hold) nor the node's own re-read alone changes that. The release sent
+/// again ends the wait: no hold is adopted then either, the lease is free, and
+/// this node closes the epoch.
 #[test]
-fn an_epoch_activated_while_unresolved_adopts_no_hold_before_or_after_the_renewal() {
+fn an_epoch_activated_while_unresolved_adopts_no_hold_before_or_after_the_release() {
     let mut h = Harness::new(1);
     h.hold(1, None);
     let carried = h.core.lease.held.as_ref().unwrap().0.clone();
@@ -2458,21 +2457,20 @@ fn an_epoch_activated_while_unresolved_adopts_no_hold_before_or_after_the_renewa
     );
     assert_eq!(h.core.stats.release_unresolved_kept_by_peer, 1);
     assert!(h.core.lease().releasing);
-    let (renew, _) = own_reread_keeps(&mut h, timer, &carried);
+    let (again, _, sent) = own_reread_keeps_sent(&mut h, timer, &carried);
+    assert!(sent.released, "{sent:?}");
     assert!(
         !h.core.lease.epoch_held(),
         "the own re-read alone adopted the epoch hold"
     );
     h.step(Event::S3 {
-        op: renew,
+        op: again,
         result: S3Result::LeasePut(Ok(tag())),
     });
-    // The renewal moved the lease object: it no longer is the lease the epoch
-    // carries, so no hold is adopted on it. The node goes on as the S3 holder
-    // and the epoch closes, its members seeing the carried lease move.
     assert!(!h.core.lease().releasing);
-    assert!(h.core.lease().held.is_some());
+    assert!(h.core.lease().held.is_none());
     assert!(!h.core.lease.epoch_held());
+    assert_eq!(h.core.pr.owes_move, id, "nobody closes the epoch");
     assert_eq!(h.core.job(), None);
 }
 
@@ -3498,6 +3496,95 @@ fn an_activation_before_the_answer_of_an_unsent_claim_is_held_after_it() {
         });
         assert!(h.core.lease.epoch_held(), "alone {alone}: nobody holds");
     }
+}
+
+/// A release in doubt in an epoch the core knows of: the read shows the lease
+/// standing, and the node releases that very object. When this lands, the
+/// doubt is over at once. When the first release landed between the read and
+/// this one, or this one has no answer either or was not sent, the next read
+/// tells.
+#[test]
+fn a_release_in_doubt_is_sent_again_in_an_epoch() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Answer {
+        Lands,
+        FirstLanded,
+        HeldBack,
+        LostAndLanded,
+        LostAndGone,
+    }
+    use Answer::{FirstLanded, HeldBack, Lands, LostAndGone, LostAndLanded};
+    for answer in [Lands, FirstLanded, HeldBack, LostAndLanded, LostAndGone] {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let carried = acks(&mut h, "2-1");
+        let (mine, out) = unresolved_release(&mut h);
+        h.step(epoch_report(carried, true, true, false, false));
+        assert!(!h.core.lease.epoch_held() && h.core.owes_carried_move());
+        let timer = timers(&out, TimerKind::ReleaseReread)[0];
+        let (op, next, sent) = own_reread_keeps_sent(&mut h, timer, &mine);
+        assert!(sent.released, "{answer:?}: {sent:?}");
+        assert_eq!(sent.expires_unix_ms, mine.expires_unix_ms, "{answer:?}");
+        assert!(!h.core.withholds(op, || true), "{answer:?}");
+        let failure = match answer {
+            Lands => None,
+            FirstLanded => Some(CasFailure::Conflict),
+            HeldBack => Some(CasFailure::NotSent),
+            LostAndLanded | LostAndGone => Some(CasFailure::Failed("timed out".into())),
+        };
+        let out = h.step(Event::S3 {
+            op,
+            result: S3Result::LeasePut(failure.map_or(Ok(tag()), Err)),
+        });
+        if answer != Lands {
+            assert!(h.core.lease.releasing, "{answer:?}: the fence lifted");
+            // (Not at once: refused each time, with the reads fine, it would
+            // go out in a loop.)
+            assert!(s3_ops(&out).is_empty(), "{answer:?}: {out:?}");
+            h.advance(1_000);
+            let out = h.step(Event::Timer { id: next });
+            let read = s3_ops(&out)[0].0;
+            let object = match answer {
+                HeldBack | LostAndGone => mine.clone(),
+                _ => sent.clone(),
+            };
+            let out = h.step(Event::S3 {
+                op: read,
+                result: S3Result::LeaseGet(Ok(Some((object, tag())))),
+            });
+            if matches!(answer, HeldBack | LostAndGone) {
+                let (op, again) = s3_ops(&out)[0];
+                assert!(matches!(again, S3Op::LeaseSwap { lease, .. } if lease.released));
+                h.step(Event::S3 {
+                    op,
+                    result: S3Result::LeasePut(Ok(tag())),
+                });
+            }
+        }
+        assert!(h.core.lease.held.is_none(), "{answer:?}: still held");
+        assert!(h.core.release_unresolved.is_none(), "{answer:?}: in doubt");
+        assert_eq!(h.core.job(), None, "{answer:?}: the job goes on");
+        assert!(h.core.owes_carried_move(), "{answer:?}: nobody closes");
+        assert_eq!(h.core.stats.release_unresolved_gave_up, 0);
+    }
+    // Not over a lease with another change than the nodes it names: the wait
+    // goes on.
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let carried = acks(&mut h, "2-1");
+    let (mine, out) = unresolved_release(&mut h);
+    h.step(epoch_report(carried, true, true, false, false));
+    h.advance(1_000);
+    let out = h.step(Event::Timer {
+        id: timers(&out, TimerKind::ReleaseReread)[0],
+    });
+    let marked = mine.with_granted_delegations();
+    let out = h.step(Event::S3 {
+        op: s3_ops(&out)[0].0,
+        result: S3Result::LeaseGet(Ok(Some((marked, tag2())))),
+    });
+    assert!(swap_in(&out).is_none(), "{out:?}");
+    assert!(h.core.lease.releasing && h.core.release_in_doubt());
 }
 
 /// The write of a claim's gate fact failed, perhaps behind its commit: what
@@ -54488,6 +54575,54 @@ fn a_release_under_an_epoch_hold_that_conflicts_is_sent_again() {
         let (closed, reclaimed) = epoch_probe_until_close(&mut h, carrier, object);
         assert!(closed, "{second:?}: nobody closes the epoch");
         assert_eq!(reclaimed.is_some(), !gone, "{second:?}");
+    }
+}
+
+/// The release of a lease that has run out by the node's own clock meets a
+/// conflict: another node registered in it. Nobody took it over, and no renewal
+/// may be waited for: the release is sent again over the lease read. Before, the
+/// lease was given up, still standing in S3, and nobody held it until this node
+/// claimed it again or its TTL had run out for another. Over any other change it
+/// is given up as before.
+#[test]
+fn a_release_of_a_lease_that_ran_out_is_sent_again_after_a_conflict() {
+    for other_change in [false, true] {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let mine = h.core.lease.held.as_ref().unwrap().0.clone();
+        let release = handoff_release_in_flight(&mut h);
+        h.advance(10_000);
+        assert!(!h.core.lease.usable(h.clk(), &h.core.cfg));
+        let out = h.step(Event::S3 {
+            op: release,
+            result: S3Result::LeasePut(Err(CasFailure::Conflict)),
+        });
+        assert!(h.core.lease.releasing, "the fence lifted");
+        let mut read = mine.wanting(3);
+        if other_change {
+            // (With the held `config_version`: the first release may still land.)
+            read.singleton = false;
+        }
+        let out = h.step(Event::S3 {
+            op: s3_ops(&out)[0].0,
+            result: S3Result::LeaseGet(Ok(Some((read.clone(), tag2())))),
+        });
+        if other_change {
+            assert!(swap_in(&out).is_none(), "{out:?}");
+            assert_eq!(h.core.stats.release_unresolved_gave_up, 1);
+            continue;
+        }
+        let (op, sent) = swap_in(&out).expect("the release is sent again");
+        assert!(sent.released && h.core.lease.releasing);
+        assert_eq!(sent.renewal_key(), read.released().renewal_key());
+        h.step(Event::S3 {
+            op,
+            result: S3Result::LeasePut(Ok(tag())),
+        });
+        assert!(h.core.lease.held.is_none());
+        assert_eq!(h.core.stats.releases, 1);
+        assert_eq!(h.core.stats.release_unresolved_gave_up, 0);
+        assert_eq!(h.core.pr.given_up, None);
     }
 }
 

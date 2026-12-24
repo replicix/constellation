@@ -180,6 +180,9 @@ pub enum OtherProposal {
     /// As `TakenAgain`, but the release fails unanswered, and the holder goes
     /// to end the doubt with a renewal.
     KeptInDoubt,
+    /// As `KeptInDoubt`, but the holder's core has heard of the epoch, and ends
+    /// the doubt with another release. It doesn't restart.
+    ReleasedAgain,
     /// The holder acks with two renewals unanswered, of which the first
     /// landed. It closes the epoch, and S3 goes away again under its claim,
     /// which lands. Then the next epoch forms (`sent_and_closed`).
@@ -255,7 +258,11 @@ async fn let_go(
     let others: Vec<NodeId> = ids.iter().copied().filter(|n| *n != holder).collect();
     let cut_others = |cut| others.iter().for_each(|n| bucket.set_cut(*n, cut));
     cut_others(true);
-    let untold = (other == OtherProposal::TakenAgain).then_some(holder);
+    let untold = matches!(
+        other,
+        OtherProposal::TakenAgain | OtherProposal::KeptInDoubt
+    )
+    .then_some(holder);
     let formed = try_form(
         &cluster,
         &ids,
@@ -294,18 +301,29 @@ async fn let_go(
         unfreeze_after_heal(&cluster, &ids).await;
         return;
     }
-    if other == OtherProposal::KeptInDoubt {
+    let in_doubt = matches!(
+        other,
+        OtherProposal::KeptInDoubt | OtherProposal::ReleasedAgain
+    );
+    if in_doubt {
         let times_out = |op| Rule::new(Some(holder), op, "leases/", When::From(1), Fault::Timeout);
         bucket.script(times_out(OpKind::Put).releases_only());
         bucket.script(times_out(OpKind::Get));
     }
-    let doubts = node.view().stats.release_unresolved;
+    let before = node.view().stats;
     drop(node.control(constellation_authority::Control::Flush));
-    if other == OtherProposal::KeptInDoubt {
-        until(&node, |v| v.stats.release_unresolved > doubts).await;
+    if in_doubt {
+        until(&node, |v| {
+            v.stats.release_unresolved > before.release_unresolved
+        })
+        .await;
         bucket.unscript(Some(holder), OpKind::Put, "leases/");
         bucket.unscript(Some(holder), OpKind::Get, "leases/");
-        until(&node, |v| v.stats.release_unresolved_renewals > 0).await;
+        until(&node, |v| match other {
+            OtherProposal::ReleasedAgain => v.s3_held.is_none(),
+            _ => v.stats.release_unresolved_renewals > 0,
+        })
+        .await;
         // (It lands, if it was sent.)
         tokio::time::sleep(Duration::from_millis(500)).await;
     } else {
@@ -325,6 +343,12 @@ async fn let_go(
     }
     met(match other {
         OtherProposal::KeptInDoubt => node.view().stats.release_unresolved_renewals > 0,
+        OtherProposal::ReleasedAgain => {
+            let after = node.view().stats;
+            let_go
+                && after.release_unresolved_again > before.release_unresolved_again
+                && after.releases > before.releases
+        }
         _ => let_go,
     });
     let object = bucket.peek_lease().expect("a lease");
@@ -338,7 +362,8 @@ async fn let_go(
     ));
     bucket.set_cut(holder, holder_ms > 0);
     // (A holder that is down restarts by the fault that took it down.)
-    if other != OtherProposal::LetGo && cluster.get(holder).alive() {
+    let restarts = !matches!(other, OtherProposal::LetGo | OtherProposal::ReleasedAgain);
+    if restarts && cluster.get(holder).alive() {
         let now = cluster.env.clock.wall().0;
         let at_ms = cluster.env.clock.elapsed_ms();
         cluster.note_takedown(holder, Some(now), at_ms).await;
@@ -618,8 +643,8 @@ pub async fn late_proposal(
 ) {
     let note = |s: String| log.lock().unwrap().push(s);
     use OtherProposal::{
-        ClosedUncarried, GivenUp, KeptInDoubt, LetGo, ReclaimInDoubt, RenewalOut, TakenAgain,
-        Unanswered, UnansweredGiven,
+        ClosedUncarried, GivenUp, KeptInDoubt, LetGo, ReclaimInDoubt, ReleasedAgain, RenewalOut,
+        TakenAgain, Unanswered, UnansweredGiven,
     };
     if other == GivenUp {
         return given_up(cluster, holder_ms, &note).await;
@@ -630,7 +655,10 @@ pub async fn late_proposal(
     ) {
         return sent_and_closed(cluster, other, holder_ms, &note).await;
     }
-    if matches!(other, LetGo | RenewalOut | TakenAgain | KeptInDoubt) {
+    if matches!(
+        other,
+        LetGo | RenewalOut | TakenAgain | KeptInDoubt | ReleasedAgain
+    ) {
         return let_go(cluster, other, holder_ms, &note).await;
     }
     let Some(lease) = super::node::read_lease(&cluster.env.bucket).await else {
@@ -658,6 +686,7 @@ pub async fn late_proposal(
         | RenewalOut
         | TakenAgain
         | KeptInDoubt
+        | ReleasedAgain
         | ReclaimInDoubt
         | ClosedUncarried
         | Unanswered

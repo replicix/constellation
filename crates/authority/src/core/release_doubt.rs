@@ -38,9 +38,9 @@
 //! changes the object's version, so the failed PUT can never apply after it,
 //! and the fence is lifted only when it lands: only the node's own CAS lifts
 //! the fence. Where the node may not wait (a shutdown, an epoch hold, no
-//! honour left) it gives the lease up instead of keeping it. Under an epoch
-//! hold it first sends the release again, over the lease read: no renewal may
-//! go out there, and that changes the object's version just as well. Whichever
+//! honour left) it gives the lease up instead of keeping it. Except in a
+//! shutdown it first sends the release again, over the lease read: that
+//! changes the object's version just as well as a renewal would. Whichever
 //! of the two lands, the lease is released; and no later tenure or renewal has
 //! the body the first one names (`Lease::renewal_key`).
 //!
@@ -51,6 +51,10 @@
 //! renewal, or another `config_version`, rules that out
 //! (`same_but_for_names`), and keeps the lease on the read alone. A renewal that
 //! conflicts reads again, one that gets no answer leaves the wait as it was.
+//! In a continuation epoch no renewal may go out; there the node sends the
+//! release again, over the object it read, if that is the held one but for
+//! the nodes it names. That changes the version just as well, and once it lands
+//! the release is over.
 //!
 //! The decision table is the re-read's ([`Core::resolve_release_doubt`]).
 //!
@@ -253,7 +257,7 @@ impl Core {
 
     /// Drop the unresolved state: its timer, and its probes (a late reply
     /// is then ignored).
-    fn end_release_unresolved(&mut self, out: &mut Vec<Action>) {
+    pub(super) fn end_release_unresolved(&mut self, out: &mut Vec<Action>) {
         let Some(st) = self.release_unresolved.take() else {
             return;
         };
@@ -426,7 +430,10 @@ impl Core {
     /// |---|---|
     /// | this node, the held epoch, released | the release landed |
     /// | this node, the held epoch, standing, own read | a renewal CAS; kept when it lands ([`Core::on_release_renew`]) |
+    /// | the same in a continuation epoch, the held body but for its names | released again; over when that lands |
+    /// | the same in a continuation epoch, any other body | still fenced, until the next look |
     /// | the same after a conflict, no wait began, not the body released | kept (`renewed`) |
+    /// | the same, no wait began and none allowed, no shutdown, the held body but for its names | released again |
     /// | the same, a peer's read | inconclusive: still fenced (`release_unresolved_kept_by_peer`) |
     /// | this node, an older epoch, a peer's read | inconclusive |
     /// | another holder, a later epoch, or no object | deposed |
@@ -561,7 +568,15 @@ impl Core {
         // stays up until it does.
         if was_waiting {
             if let Decision::KeptOwn(cur, tag) = decision {
-                self.renew_in_doubt(now, *cur, tag, out);
+                if !self.epoch.open {
+                    self.renew_in_doubt(now, *cur, tag, out);
+                } else if only_names_differ(&cur, &mine) {
+                    self.release_in_doubt_again(now, &cur, tag, out);
+                } else {
+                    // Another change landed (of this node's own, or another
+                    // node's leave): the timer looks again.
+                    self.set_release_reread_phase(None);
+                }
                 return;
             }
         }
@@ -580,10 +595,11 @@ impl Core {
         self.release_job_tail(now, kind, replica, out);
     }
 
-    /// Under an epoch hold, and no shutdown waits for the release's end.
+    /// For a node that may not wait for a renewal ([`Core::may_wait_unresolved`]):
+    /// it holds an epoch, or its lease is within its expiry margin or past its
+    /// end, or has no known end. Not while a shutdown waits for the release's end.
     fn may_release_again(&self) -> bool {
-        self.lease.epoch_held()
-            && !self.job_is_stop_flush()
+        !self.job_is_stop_flush()
             && !self.stop_flush_queued()
             && self.release_again < RELEASE_AGAIN_MAX
     }

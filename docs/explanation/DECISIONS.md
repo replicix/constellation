@@ -1949,12 +1949,20 @@ acknowledged is lost, and writing starts again without an operator once S3 is
 back: the node that gave up closes the epoch and claims its lease again, and a
 write still waiting on another member goes through.
 
-A holder of the epoch itself doesn't wait, as no renewal may go out there. If the
-lease read is the held one but for the nodes waiting for it, it sends the release
-again over that read, three times at most; else, and after that, it gives the
-lease up. The body read becomes the held one first, so the next read is judged
+A holder of the epoch itself doesn't wait, as no renewal may go out there, nor
+does a node whose lease has run out by its own clock before the first read. If
+the lease read is the held one but for the nodes waiting for it, it sends the
+release again over that read, three times at most; else, and after that, it gives
+the lease up. The body read becomes the held one first, so the next read is judged
 against the body the last release replaces. Of several releases under way only
 one can land: a released lease is no version any of them names.
+
+A node whose release is in doubt when an epoch opens, and which doesn't hold that
+epoch, can't renew either. As long as it reaches S3 it ends the doubt the same
+way: at each look (after 250 ms, then 500 ms at the default forward timeout) it
+releases the lease it reads, if that is the held one but for its names, and goes
+on waiting otherwise. Once one lands, the lease is free and the node closes the
+epoch. Without S3 the price above stays.
 
 **C1-2 and C1-3 (plan 43)**: the class a row's answer waits for is decided
 when the row is journaled and stored with it (`RowClass`; the fast path's
