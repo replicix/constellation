@@ -3314,17 +3314,7 @@ impl Meta {
     /// (and therefore holding a higher counter by the time the clear
     /// runs) survives the clear.
     pub fn dirty_snapshot(&self, snap: &Snapshot) -> Result<Vec<(Vec<u8>, u64)>, MetaError> {
-        let mut out = Vec::new();
-        for guard in snap.iter(&self.dirty) {
-            let (k, v) = guard.into_inner()?;
-            let counter = u64::from_be_bytes(
-                v.as_ref()
-                    .try_into()
-                    .map_err(|_| MetaError::Invalid("dirty counter".into()))?,
-            );
-            out.push((k.to_vec(), counter));
-        }
-        Ok(out)
+        read_dirty(snap, &self.dirty)
     }
 
     /// Remove each `(key, counter)` from `dirty`, but only if `dirty`
@@ -3467,9 +3457,43 @@ pub(crate) fn next_dirty_seq_tx(
     tx: &mut SingleWriterWriteTx,
     local: &SingleWriterTxKeyspace,
 ) -> Result<u64, MetaError> {
-    let next = kv_get_u64(tx, local, KV_NEXT_DIRTY_SEQ)?.unwrap_or(0) + 1;
+    let next = last_dirty_seq(tx, local)? + 1;
     kv_set_tx(tx, local, KV_NEXT_DIRTY_SEQ, &next.to_string());
     Ok(next)
+}
+
+/// The counter of the newest dirty mark set so far (0: none ever).
+fn last_dirty_seq(r: &impl Readable, local: &SingleWriterTxKeyspace) -> Result<u64, MetaError> {
+    Ok(kv_get_u64(r, local, KV_NEXT_DIRTY_SEQ)?.unwrap_or(0))
+}
+
+/// The dirty marks (key, counter) set after the counter `after`.
+fn dirty_after(
+    r: &impl Readable,
+    dirty: &SingleWriterTxKeyspace,
+    after: u64,
+) -> Result<Vec<(Vec<u8>, u64)>, MetaError> {
+    let mut out = read_dirty(r, dirty)?;
+    out.retain(|(_, counter)| *counter > after);
+    Ok(out)
+}
+
+/// Every dirty mark: (key, counter).
+fn read_dirty(
+    r: &impl Readable,
+    dirty: &SingleWriterTxKeyspace,
+) -> Result<Vec<(Vec<u8>, u64)>, MetaError> {
+    let mut out = Vec::new();
+    for guard in r.iter(dirty) {
+        let (k, v) = guard.into_inner()?;
+        let counter = u64::from_be_bytes(
+            v.as_ref()
+                .try_into()
+                .map_err(|_| MetaError::Invalid("dirty counter".into()))?,
+        );
+        out.push((k.to_vec(), counter));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------- free helpers

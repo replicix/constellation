@@ -656,6 +656,12 @@ impl TreePublisher {
     /// one GET-next probe when nothing moved (`adopt_head`'s
     /// `head <= known` return leaves `state` as it is — it already is the
     /// head, so its pack indices were loaded when it was adopted).
+    /// The head may be some segments older than this replica, all of them
+    /// without a change of an entry (`Meta::changed_seq_at`): its tree is the
+    /// replica's, only its log facts (the requesters' floors) are older. That
+    /// is safe: a restore replays the log from the commit's `applied`, log GC
+    /// keeps the segments from there, and an older floor declares fewer
+    /// requests dead. A holder that shipped a floor last hands out the same.
     /// `None` while the chain is empty and nothing was ever published here.
     /// Errors with [`PUBLISH_DEFERRED`] when the head `follow_head` cleared
     /// against cannot be adopted (it vanished or is unreadable): the old

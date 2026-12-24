@@ -6956,6 +6956,41 @@ impl Meta {
         Ok(out)
     }
 
+    /// [`apply_batch_tx`] for the records of segment `seq`. Debug and test
+    /// builds check here what [`LogRecord::changes_an_entry`] promises: a
+    /// batch without a change marks no key dirty. Around the records' own
+    /// apply only: a strand or a marker in the same transaction, and the redo
+    /// after a rewind, mark keys of their own.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_segment_records_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        seq: u64,
+        cx: ApplyCx<'_>,
+        records: &[LogRecord],
+        pending: &TouchSet,
+        staged: &UsageTracker,
+        keep: bool,
+    ) -> Result<(usize, Vec<LogRecord>), MetaError> {
+        let check = cfg!(any(test, debug_assertions, feature = "test-util"))
+            && !records.iter().any(LogRecord::changes_an_entry);
+        let before = match check {
+            true => Some(crate::store::last_dirty_seq(&*tx, &self.local)?),
+            false => None,
+        };
+        let out = apply_batch_tx(tx, self, cx, records, pending, staged, keep)?;
+        if let Some(before) = before {
+            if crate::store::last_dirty_seq(&*tx, &self.local)? != before {
+                let marked = crate::store::dirty_after(&*tx, &self.dirty, before)?;
+                panic!(
+                    "segment {seq} counts as no change of an entry but marked {marked:?} dirty: \
+                     {records:?}"
+                );
+            }
+        }
+        Ok(out)
+    }
+
     /// What a segment does to this replica but for moving its position, in the
     /// caller's transaction.
     fn apply_segment_tx(
@@ -7566,7 +7601,7 @@ impl Meta {
                     durable: true,
                     logged: true,
                 };
-                apply_batch_tx(tx, self, cx, records, pending, &row_staged, true)?
+                self.apply_segment_records_tx(tx, seq, cx, records, pending, &row_staged, true)?
             };
             let usage = row_staged.raw_delta();
             staged.adjust(usage.0, usage.1);
@@ -7585,7 +7620,8 @@ impl Meta {
                 durable: true,
                 logged: true,
             };
-            apply_batch_tx(tx, self, cx, records, pending, staged, false)?.0
+            self.apply_segment_records_tx(tx, seq, cx, records, pending, staged, false)?
+                .0
         };
         let mut retired = retire_tx(tx, self, &completes, seq, Some(seg_pos), &superseded)?;
         // Plan 43 C1-4: the committed streamed transactions this segment
