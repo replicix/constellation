@@ -900,7 +900,8 @@ impl Meta {
 
     /// `decide` on one snapshot, once: the failure when any of its reads
     /// failed, or once the store is fenced. Never waits, so it may be called
-    /// under a lock. The caller refuses on an error.
+    /// under a lock; except on a store that takes no more writes, where it
+    /// waits for the abort. The caller refuses on an error.
     pub fn ownership_read<T>(
         &self,
         decide: impl FnOnce(&OwnershipView<'_>) -> T,

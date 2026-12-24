@@ -2405,6 +2405,10 @@ relay of its own so requests can be attributed per role):
     another node truncates a file it had `fsync`ed: that fails, and the
     descriptor, and a fresh node after the close, still read every byte
     (ADR-108).
+  - `store-write-fails`: the lease holder's metadata store takes no more
+    writes (a file size limit on the running daemon). It stops: every call on
+    its mount fails and the dead mount stays, the other node writes again, and
+    a restart on the same state directory has everything (ADR-65).
   - `fsyncdir-barrier`: under `--fsync-mode s3` with rare sync rounds, an
     `fsync` of a directory after a rename into it returns with
     `spool.journal_backlog` 0; after `kill -9` a fresh node sees every

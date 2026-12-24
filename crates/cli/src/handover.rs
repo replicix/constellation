@@ -172,6 +172,13 @@ pub fn set_lock_fd(fd: RawFd) {
 
 pub fn set_reaper_pid(pid: u32) {
     REAPER_PID.store(pid, Ordering::SeqCst);
+    static ON_STORE_FAULT: std::sync::Once = std::sync::Once::new();
+    ON_STORE_FAULT.call_once(|| {
+        constellation_meta::add_before_abort(|| {
+            let pid = REAPER_PID.load(Ordering::SeqCst);
+            crate::daemon_lock::keep_mounts_of_this_daemon(pid);
+        });
+    });
 }
 
 /// A daemon's handover bookkeeping.

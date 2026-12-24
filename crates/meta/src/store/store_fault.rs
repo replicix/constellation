@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The recorded fault, inside the store's own directory: it goes when the
@@ -99,6 +99,12 @@ pub enum FaultRow {
     PendingUploads,
     /// The subtrees this node's own streams cut.
     OwnCuts,
+    /// Any row: a write or a sync of the store failed, and only a reopen
+    /// clears that (a full disk, a broken one).
+    Store {
+        /// The disk or the quota was full.
+        full: bool,
+    },
     /// A read the open cannot repeat: its record stands until an operator
     /// removes it.
     Other { what: String },
@@ -129,14 +135,33 @@ impl std::fmt::Display for FaultRow {
             }
             Self::PendingUploads => write!(f, "the pending uploads"),
             Self::OwnCuts => write!(f, "the own-cut keys"),
+            Self::Store { .. } => write!(f, "the store"),
             Self::Other { what } => write!(f, "{what}"),
         }
     }
 }
 
-/// A failed read: which row, and why.
+impl FaultRow {
+    /// What an operator can do.
+    fn advice(&self, dir: &Path) -> String {
+        match self {
+            Self::Store { full } => write_advice(*full),
+            _ => advice(dir),
+        }
+    }
+
+    /// What failed.
+    fn doing(&self) -> String {
+        match self {
+            Self::Store { .. } => "writing the store".into(),
+            row => format!("reading {row}"),
+        }
+    }
+}
+
+/// A failed read (or write, [`FaultRow::Store`]): which row, and why.
 #[derive(Debug, thiserror::Error)]
-#[error("reading {row}: {error}")]
+#[error("{}: {error}", .row.doing())]
 pub struct ReadFault {
     pub row: FaultRow,
     #[source]
@@ -218,7 +243,11 @@ pub struct ReadFaultStats {
 
 #[derive(Default)]
 pub(crate) struct FaultState {
+    /// The store's own directory.
+    dir: PathBuf,
     fenced: AtomicBool,
+    /// [`Meta::close`] has begun.
+    pub(crate) closing: AtomicBool,
     errors: AtomicU64,
     noted: Mutex<Noted>,
     /// The record as the open found or left it.
@@ -246,6 +275,83 @@ struct Noted {
     last: Option<String>,
     logged: Option<Instant>,
     waiting: Option<Instant>,
+}
+
+impl FaultState {
+    pub(crate) fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            ..Self::default()
+        }
+    }
+
+    fn record(&self) -> std::sync::MutexGuard<'_, Option<Record>> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a test asked for a panic on the thread that met a store fault
+    /// ([`Meta::panic_on_store_fault_for_tests`]); every other build and test
+    /// aborts.
+    fn panics_in_tests(&self) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        let panics = self.panics.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "test-util")))]
+        let panics = false;
+        panics
+    }
+
+    /// Fence the store, record the fault, abort.
+    fn stop(&self, fault: &ReadFault, more: &str) -> ! {
+        if self.fenced.swap(true, Ordering::SeqCst) {
+            // Another thread is recording its fault, and aborts.
+            if !self.panics_in_tests() {
+                std::thread::sleep(RECORD_WAIT.saturating_mul(2));
+            }
+            self.die(&fault.to_string());
+        }
+        let path = self.dir.join(FAULT_FILE);
+        let record = Record::of(fault, self.record().as_ref(), wall_ms());
+        // On a thread of its own: a disk that does not answer must not keep
+        // the process.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let to = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cst-store-fault".into())
+            .spawn(move || {
+                let _ = tx.send(write_record(&to, &record));
+            });
+        let recorded = match spawned {
+            Ok(_) => match rx.recv_timeout(RECORD_WAIT) {
+                Ok(Ok(())) => true,
+                Ok(Err(error)) => {
+                    tracing::error!(%error, path = %path.display(), "the store fault could not be recorded");
+                    false
+                }
+                Err(_) => {
+                    tracing::error!(path = %path.display(), "recording the store fault takes too long");
+                    false
+                }
+            },
+            Err(error) => {
+                tracing::error!(%error, "no thread to record the store fault");
+                false
+            }
+        };
+        self.die(&format!(
+            "{fault}{more}; the store is fenced (recorded: {recorded}). {}",
+            fault.row.advice(&self.dir)
+        ))
+    }
+
+    fn die(&self, why: &str) -> ! {
+        assert!(!self.panics_in_tests(), "store fault: {why}");
+        tracing::error!(why, "store fault: aborting");
+        let hooks = BEFORE_ABORT.lock().unwrap_or_else(PoisonError::into_inner);
+        for hook in hooks.iter().rev() {
+            hook();
+        }
+        std::process::abort();
+    }
 }
 
 impl MetaError {
@@ -365,12 +471,13 @@ fn assert_may_wait() {
 
 // ------------------------------------------------------------- the abort
 
-static BEFORE_ABORT: OnceLock<fn()> = OnceLock::new();
+static BEFORE_ABORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
-/// What the process does right before the abort of a store fault (the
-/// daemon flushes its log). The first registration wins.
-pub fn set_before_abort(hook: fn()) {
-    let _ = BEFORE_ABORT.set(hook);
+/// What the process also does right before the abort of a store fault (the
+/// daemon tells its reaper and flushes its log): the one added last comes first.
+pub fn add_before_abort(hook: fn()) {
+    let mut hooks = BEFORE_ABORT.lock().unwrap_or_else(PoisonError::into_inner);
+    hooks.push(hook);
 }
 
 // ------------------------------------------------------------- the reads
@@ -382,11 +489,16 @@ impl Meta {
         self.fault.fenced.load(Ordering::Acquire)
     }
 
-    /// Refuses once the store is fenced.
+    /// Once the store is fenced, waits for the abort, which comes within
+    /// seconds: a caller that got an error could go on without the store. (An
+    /// error only where a test has the fault panic instead.)
     pub(crate) fn check_fence(&self) -> Result<(), MetaError> {
         if self.store_fenced() {
+            while !self.fault.panics_in_tests() {
+                std::thread::sleep(RECORD_WAIT);
+            }
             return Err(MetaError::StoreFault(
-                "the store is fenced after an ownership read failed for good".into(),
+                "the store is fenced after a read or a write failed for good".into(),
             ));
         }
         Ok(())
@@ -402,7 +514,7 @@ impl Meta {
             store_fault: self.fault_record().as_ref().and_then(|r| {
                 Some(StoreFaultStatus {
                     count: r.count,
-                    what: format!("reading {}: {}", r.row, r.error),
+                    what: format!("{}: {}", r.row.doing(), r.error),
                     at_ms: *r.recent_ms.last()?,
                 })
             }),
@@ -410,10 +522,7 @@ impl Meta {
     }
 
     fn fault_record(&self) -> std::sync::MutexGuard<'_, Option<Record>> {
-        self.fault
-            .record
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.fault.record()
     }
 
     /// The bound of a wait outside a step: what the configured expiry margin
@@ -649,65 +758,33 @@ impl Meta {
 
     /// Fence the store, record the fault, abort.
     pub(super) fn give_up(&self, fault: &ReadFault, limit: Duration) -> ! {
-        if self.fault.fenced.swap(true, Ordering::SeqCst) {
-            // Another thread is recording its fault, and aborts.
-            if !self.panics_in_tests() {
-                std::thread::sleep(RECORD_WAIT.saturating_mul(2));
-            }
-            self.die(&fault.to_string());
-        }
-        let path = self.dir.join(FAULT_FILE);
-        let record = Record::of(fault, self.fault_record().as_ref(), wall_ms());
-        // On a thread of its own: a disk that does not answer must not keep
-        // the process.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let to = path.clone();
-        let spawned = std::thread::Builder::new()
-            .name("cst-store-fault".into())
-            .spawn(move || {
-                let _ = tx.send(write_record(&to, &record));
-            });
-        let recorded = match spawned {
-            Ok(_) => match rx.recv_timeout(RECORD_WAIT) {
-                Ok(Ok(())) => true,
-                Ok(Err(error)) => {
-                    tracing::error!(%error, path = %path.display(), "the store fault could not be recorded");
-                    false
-                }
-                Err(_) => {
-                    tracing::error!(path = %path.display(), "recording the store fault takes too long");
-                    false
-                }
-            },
-            Err(error) => {
-                tracing::error!(%error, "no thread to record the store fault");
-                false
-            }
-        };
-        self.die(&format!(
-            "{fault} (a wait's bound here: {limit:?}); the store is fenced (recorded: {recorded}). {}",
-            advice(&self.dir)
-        ))
+        self.fault
+            .stop(fault, &format!(" (a wait's bound here: {limit:?})"))
     }
 
-    /// Whether a test asked for a panic on the thread that met a store fault
-    /// ([`Self::panic_on_store_fault_for_tests`]); every other build and test
-    /// aborts.
-    fn panics_in_tests(&self) -> bool {
-        #[cfg(any(test, feature = "test-util"))]
-        let panics = self.fault.panics.load(Ordering::SeqCst);
-        #[cfg(not(any(test, feature = "test-util")))]
-        let panics = false;
-        panics
-    }
-
-    fn die(&self, why: &str) -> ! {
-        assert!(!self.panics_in_tests(), "store fault: {why}");
-        tracing::error!(why, "store fault: aborting");
-        if let Some(hook) = BEFORE_ABORT.get() {
-            hook();
-        }
-        std::process::abort();
+    /// From now on a write of the store that fails for good is a store fault:
+    /// without its writes a node keeps to what it had, and gives old contents,
+    /// leases and locks for current ones. ([`Self::close`] ends this: the node
+    /// serves nothing any more, and the next open replays what is left.)
+    ///
+    /// # Errors
+    /// A write failed already, during the open.
+    pub(crate) fn stop_when_unwritable(&self) -> Result<(), MetaError> {
+        let fault = std::sync::Arc::clone(&self.fault);
+        self.db.inner().on_poison(move |failed| {
+            if !fault.closing.load(Ordering::Acquire) {
+                let failed = ReadFault {
+                    row: FaultRow::Store {
+                        full: is_full(failed.kind),
+                    },
+                    error: MetaError::StoreFault(failed.text.clone()),
+                };
+                fault.stop(&failed, "");
+            }
+        });
+        self.db.inner().poison_cause().map_or(Ok(()), |failed| {
+            Err(unwritable(&failed.text, is_full(failed.kind)))
+        })
     }
 
     /// At open: the record of the store faults of earlier runs, or `None`.
@@ -741,22 +818,22 @@ impl Meta {
         if record.standing {
             if let Err(error) = self.probe(&record.row) {
                 return Err(MetaError::StoreFault(format!(
-                    "an earlier run stopped on reading {} ({}), and it still fails: {error}. {}",
-                    record.row,
+                    "an earlier run stopped on {} ({}), and it still fails: {error}. {}",
+                    record.row.doing(),
                     record.error,
-                    advice(&self.dir)
+                    record.row.advice(&self.dir)
                 )));
             }
             let now_ms = wall_ms();
             if let Some(left) = record.back_off_ms(now_ms) {
                 return Err(MetaError::StoreFault(format!(
-                    "{} store faults on this store, the last on reading {} ({}). It can be read \
-                     again, but the disk keeps failing: the store opens again in {} s. {}",
+                    "{} store faults on this store, the last on {} ({}). That works again, but \
+                     the disk keeps failing: the store opens again in {} s. {}",
                     record.count,
-                    record.row,
+                    record.row.doing(),
                     record.error,
                     left / 1_000 + 1,
-                    advice(&self.dir)
+                    record.row.advice(&self.dir)
                 )));
             }
             record.standing = false;
@@ -772,7 +849,7 @@ impl Meta {
                 row = %record.row,
                 error = %record.error,
                 faults = record.count,
-                "the row an earlier run stopped on can be read again: its recorded fault is cleared"
+                "what an earlier run stopped on works again: its recorded fault is cleared"
             );
         }
         *self.fault_record() = Some(record);
@@ -827,6 +904,8 @@ impl Meta {
             FaultRow::InboxAck { epoch, node } => self.inbox_ack(*epoch, *node).map(drop),
             FaultRow::PendingUploads => self.pending_uploads().map(drop),
             FaultRow::OwnCuts => self.own_cuts_tx(&self.db.read_tx()).map(drop),
+            // (Settled after the open has begun a new journal, which proves it.)
+            FaultRow::Store { .. } => Ok(()),
             FaultRow::Other { .. } => Err(MetaError::Invalid(
                 "the open cannot repeat this read".into(),
             )),
@@ -840,13 +919,33 @@ pub(crate) struct RecordedFault {
     record: Record,
 }
 
-/// What an operator can do about a store that takes no writes, by what the system
-/// said to the one that failed.
-pub(crate) fn write_advice(kind: Option<std::io::ErrorKind>) -> String {
+impl RecordedFault {
+    /// Whether the store took no writes ([`FaultRow::Store`]).
+    pub(crate) fn is_a_write(&self) -> bool {
+        matches!(self.record.row, FaultRow::Store { .. })
+    }
+}
+
+/// Whether a write failed because the disk or the quota was full.
+pub(crate) fn is_full(kind: Option<std::io::ErrorKind>) -> bool {
     use std::io::ErrorKind::{QuotaExceeded, StorageFull};
-    let first = match kind {
-        Some(StorageFull | QuotaExceeded) => "Free space on the disk of the state directory",
-        _ => "Check the disk of the state directory",
+    matches!(kind, Some(StorageFull | QuotaExceeded))
+}
+
+/// The open's error for a store that takes no writes.
+pub(crate) fn unwritable(why: &str, full: bool) -> MetaError {
+    MetaError::StoreFault(format!(
+        "the store cannot be written: {why}. {}",
+        write_advice(full)
+    ))
+}
+
+/// What an operator can do about a store that takes no writes.
+pub(crate) fn write_advice(full: bool) -> String {
+    let first = if full {
+        "Free space on the disk of the state directory"
+    } else {
+        "Check the disk of the state directory"
     };
     format!(
         "{first}, and start again with the same directory. Delete nothing in it: it holds the \
@@ -870,15 +969,56 @@ fn wall_ms() -> i64 {
     constellation_fs_core::types::now_ns() / 1_000_000
 }
 
+/// The room a record is written into: made at the open, since the disk may be
+/// full when it is needed. (A file system that copies on write needs new
+/// blocks even so.)
+fn spare_of(path: &Path) -> PathBuf {
+    path.with_extension("json.spare")
+}
+
+const SPARE_BYTES: usize = 4_096;
+
+/// Make the room for the next record.
+pub(crate) fn reserve_record(dir: &Path) -> std::io::Result<()> {
+    let spare = spare_of(&dir.join(FAULT_FILE));
+    if std::fs::metadata(&spare).is_ok_and(|m| m.len() >= SPARE_BYTES as u64) {
+        return Ok(());
+    }
+    std::fs::write(&spare, [b' '; SPARE_BYTES])?;
+    std::fs::File::open(&spare)?.sync_all()
+}
+
+/// Why the last daemon of the store in `dir` stopped, and what to do, if that was
+/// a store fault that no start has cleared since.
+pub fn standing_fault(dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(dir.join(FAULT_FILE)).ok()?;
+    let record: Record = serde_json::from_slice(&bytes).ok()?;
+    record.standing.then(|| {
+        let (doing, error) = (record.row.doing(), &record.error);
+        format!(
+            "the node stopped on {doing}: {error}. {}",
+            record.row.advice(dir)
+        )
+    })
+}
+
 /// The record, durable: a file of its own renamed into place, and the
 /// directory synced.
 fn write_record(path: &Path, record: &Record) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(&serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?)?;
+    let mut text = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+    // (Blanks after the text do no harm.)
+    text.resize(text.len().max(SPARE_BYTES), b' ');
+    let spare = spare_of(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&spare)?;
+    file.write_all(&text)?;
+    file.set_len(text.len() as u64)?;
     file.sync_all()?;
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(&spare, path)?;
     if let Some(dir) = path.parent() {
         std::fs::File::open(dir)?.sync_all()?;
     }
@@ -941,8 +1081,9 @@ impl Meta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LogRecord;
+    use crate::{LogRecord, MetaStore};
     use constellation_fs_core::types::ROOT_INO;
+    use std::io::ErrorKind;
 
     const BAD: &[u8] = &[0xff; 3];
 
@@ -1186,6 +1327,30 @@ mod tests {
         }
     }
 
+    /// Runs this very test again with `env` naming `dir`: that process must abort.
+    fn aborted_child(test: &str, env: &str, dir: &Path) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(env, dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > until {
+                let _ = child.kill();
+                panic!("the child neither answered nor aborted");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(6), "{status:?}");
+    }
+
     /// The daemon's end: the process aborts with the fault recorded, and
     /// every start refuses the store until the row reads again.
     #[test]
@@ -1207,28 +1372,7 @@ mod tests {
         };
         // Nothing is recorded yet, and the open reads no dentry.
         drop(Meta::open(dir.path()).expect("no fault recorded"));
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
-            .env(CHILD, dir.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let until = Instant::now() + Duration::from_secs(60);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() > until {
-                let _ = child.kill();
-                panic!("the child neither answered nor aborted");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        {
-            use std::os::unix::process::ExitStatusExt;
-            assert_eq!(status.signal(), Some(6), "{status:?}");
-        }
+        aborted_child(NAME, CHILD, dir.path());
         assert!(dir.path().join(FAULT_FILE).exists());
         for _ in 0..2 {
             let why = refused(dir.path());
@@ -1255,6 +1399,107 @@ mod tests {
         let shown = meta.read_fault_stats().store_fault.expect("shown");
         assert_eq!(shown.count, 1);
         assert!(shown.what.contains("the dentry \"d\""), "{shown:?}");
+    }
+
+    /// A store that takes no more writes: the process aborts, `status` says what to
+    /// do, and the next start has every row that a sync had confirmed.
+    #[test]
+    fn a_failed_write_aborts_and_the_next_open_has_everything() {
+        const CHILD: &str = "CONSTELLATION_FAILED_WRITE_CHILD";
+        const NAME: &str =
+            "store::store_fault::tests::a_failed_write_aborts_and_the_next_open_has_everything";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let meta = Meta::open(dir).unwrap();
+            meta.create(ROOT_INO, "confirmed", 0o644, 0, 0).unwrap();
+            meta.sync().unwrap();
+            meta.poison_for_tests();
+            // Went on: the parent sees a clean exit and fails.
+            std::process::exit(0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        aborted_child(NAME, CHILD, dir.path());
+        let why = standing_fault(dir.path()).expect("recorded");
+        assert!(
+            why.contains("writing the store: ")
+                && why.contains("by a test")
+                && why.contains("Delete nothing"),
+            "{why}"
+        );
+        assert!(!why.contains("Free space"), "not a full disk: {why}");
+        let meta = Meta::open(dir.path()).expect("it can be written again");
+        assert!(meta.lookup(ROOT_INO, "confirmed").unwrap().is_some());
+        assert_eq!(standing_fault(dir.path()), None);
+        let kept = record_in(dir.path());
+        assert_eq!((kept.standing, kept.count), (false, 1));
+        assert!(write_advice(is_full(Some(ErrorKind::StorageFull))).contains("Free space"));
+    }
+
+    /// Until the process ends nobody gets an error it could go on with: neither a
+    /// change, which asks the fence first, nor a sync, which asks the database.
+    /// (Not a second change: it would wait for the first one's writer lock.)
+    #[test]
+    fn nobody_goes_on_between_a_failed_write_and_the_abort() {
+        const CHILD: &str = "CONSTELLATION_WAIT_FOR_ABORT_CHILD";
+        const NAME: &str =
+            "store::store_fault::tests::nobody_goes_on_between_a_failed_write_and_the_abort";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let spare = spare_of(&Path::new(&dir).join(FAULT_FILE));
+            let meta = std::sync::Arc::new(Meta::open(&dir).unwrap());
+            // Recording the fault hangs until its bound: nobody reads this pipe.
+            std::fs::remove_file(&spare).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&spare).status();
+            assert!(made.unwrap().success());
+            let failing = meta.clone();
+            std::thread::spawn(move || failing.poison_for_tests());
+            while !meta.store_fenced() {
+                std::thread::yield_now();
+            }
+            let syncing = meta.clone();
+            std::thread::spawn(move || {
+                let _ = syncing.sync();
+                std::process::exit(0);
+            });
+            let _ = meta.create(ROOT_INO, "f", 0o644, 0, 0);
+            // Went on: the parent sees a clean exit and fails.
+            std::process::exit(0);
+        }
+        aborted_child(NAME, CHILD, tempfile::tempdir().unwrap().path());
+    }
+
+    /// A start that still cannot write keeps the record, so `status` goes on saying
+    /// why the node is down.
+    #[test]
+    fn a_failed_write_is_cleared_only_by_a_start_that_writes() {
+        use crate::store::close_tests::{set_tree_read_only, writes_read_only_folders};
+        let dir = tempfile::tempdir().unwrap();
+        if writes_read_only_folders(dir.path()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let meta = Meta::open(dir.path()).unwrap();
+        meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+        meta.drop_without_close_for_tests();
+        let failed = ReadFault {
+            row: FaultRow::Store { full: true },
+            error: MetaError::StoreFault("no space".into()),
+        };
+        let record = Record::of(&failed, None, wall_ms());
+        write_record(&dir.path().join(FAULT_FILE), &record).unwrap();
+        // The folders of the tables: the open writes into the one above them first.
+        let tables = |read_only| {
+            for keyspace in std::fs::read_dir(dir.path().join("keyspaces")).unwrap() {
+                set_tree_read_only(&keyspace.unwrap().path(), read_only);
+            }
+        };
+        tables(true);
+        let refused = Meta::open(dir.path()).err().map(|e| e.to_string());
+        tables(false);
+        let why = refused.expect("refused");
+        assert!(why.contains("cannot be written"), "{why}");
+        assert!(standing_fault(dir.path()).is_some_and(|w| w.contains("no space")));
+        let meta = Meta::open(dir.path()).unwrap();
+        assert!(meta.lookup(ROOT_INO, "f").unwrap().is_some());
+        assert_eq!(standing_fault(dir.path()), None);
     }
 
     /// A record that cannot be read, or whose read the open cannot repeat,

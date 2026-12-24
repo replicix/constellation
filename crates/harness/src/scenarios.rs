@@ -104,6 +104,8 @@ mod snapsparse;
 mod snapwrite;
 #[cfg(target_os = "linux")]
 mod staginglost;
+/// A lease holder whose metadata store takes no more writes.
+mod storefull;
 /// stress-ng's filesystem stressors, all at once, with verification.
 mod stressfs;
 /// Plan 38 §6/§3(e): the transport a mount negotiates, and whether a
@@ -748,6 +750,13 @@ pub const SCENARIOS: &[Scenario] = &[
         requires: &[],
         caps: &[],
         run: fsync::fsync_truncate_fails,
+    },
+    Scenario {
+        name: "store-write-fails",
+        desc: "the lease holder's metadata store takes no more writes: the holder stops (no old contents, no locks, its dead mount stays), the other node writes again, and a restart on the same state directory has everything",
+        requires: &[],
+        caps: &[],
+        run: storefull::store_write_fails,
     },
     Scenario {
         name: "fsyncdir-barrier",

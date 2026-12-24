@@ -245,7 +245,7 @@ fn writes_racing_a_close_survive_a_crash_after_it() {
 }
 
 /// Every folder under `dir` read-only (`ro`) or writable again.
-fn set_tree_read_only(dir: &Path, ro: bool) {
+pub(super) fn set_tree_read_only(dir: &Path, ro: bool) {
     use std::os::unix::fs::PermissionsExt;
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -262,7 +262,7 @@ fn set_tree_read_only(dir: &Path, ro: bool) {
 }
 
 /// Root does: a test that makes writes fail so has nothing to see then.
-fn writes_read_only_folders(dir: &Path) -> bool {
+pub(super) fn writes_read_only_folders(dir: &Path) -> bool {
     let probe = dir.join("probe");
     std::fs::create_dir(&probe).unwrap();
     set_tree_read_only(dir, true);

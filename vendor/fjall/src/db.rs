@@ -402,6 +402,37 @@ impl Database {
         self.is_poisoned.is_poisoned()
     }
 
+    /// The error that poisoned the database.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 13).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn poison_cause(&self) -> Option<crate::WriteFailure> {
+        self.is_poisoned.cause()
+    }
+
+    /// Tests only: what a failed journal write or flush leaves.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 13).
+    #[doc(hidden)]
+    pub fn poison_for_tests(&self) {
+        self.is_poisoned.poison(crate::WriteFailure {
+            text: "by a test".into(),
+            kind: None,
+        });
+    }
+
+    /// Runs `hook` when a write of the database fails for good
+    /// ([`Self::is_poisoned`]), on the thread that met it and under its locks: it
+    /// must not use the database. Every other thread that asks for the state of the
+    /// database waits until it returns. Only the first hook is kept.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 13).
+    #[doc(hidden)]
+    pub fn on_poison(&self, hook: impl Fn(&crate::WriteFailure) + Send + Sync + 'static) {
+        self.is_poisoned.on_poison(Box::new(hook));
+    }
+
     /// Returns the disk space usage of the journal.
     #[doc(hidden)]
     pub fn journal_disk_space(&self) -> crate::Result<u64> {

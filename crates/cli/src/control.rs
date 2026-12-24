@@ -476,12 +476,47 @@ impl ControlHost for DaemonHost {
 // The CLI's side
 // ---------------------------------------------------------------------------
 
+/// What to say when no daemon serves a state directory whose disk has only `free`
+/// bytes left: a daemon that stopped because of that may have had no room to
+/// record why (a file system that copies on write).
+fn nearly_full(state_dir: &Path, free: u64) -> Option<String> {
+    const LOW: u64 = 64 << 20; // one journal of the metadata store
+    (free < LOW).then(|| {
+        format!(
+            "The disk of {} has {free} bytes left, and a daemon stops when it cannot write there. \
+             Free space, and start again with the same directory. Delete nothing in it: it holds \
+             the changes and file contents this node has not shipped yet",
+            state_dir.display()
+        )
+    })
+}
+
+/// The bytes an unprivileged process may still write to `dir`'s file system.
+pub(crate) fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
+    // SAFETY: plain data, for which zeroes are valid.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid path and a struct that the call fills.
+    if unsafe { libc::statvfs(path.as_ptr(), &raw mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)] // narrower on macOS
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
 /// A connection to the daemon serving `state_dir`.
 pub async fn connect(state_dir: &Path) -> Result<Client> {
+    let fault = || {
+        constellation_meta::standing_fault(&state_dir.join("meta.db"))
+            .or_else(|| nearly_full(state_dir, free_bytes(state_dir).ok()?))
+            .map(|why| format!(" {why}"))
+            .unwrap_or_default()
+    };
     let Some(sock) = locate_socket(state_dir) else {
         bail!(
-            "no daemon is serving {} (is the mount running?)",
-            state_dir.display()
+            "no daemon is serving {} (is the mount running?){}",
+            state_dir.display(),
+            fault()
         );
     };
     Client::connect_unix_with(
@@ -489,7 +524,7 @@ pub async fn connect(state_dir: &Path) -> Result<Client> {
         ClientOptions::default().named("constellation", env!("CONSTELLATION_VERSION")),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("{} (is the mount running?)", e.message))
+    .map_err(|e| anyhow::anyhow!("{} (is the mount running?){}", e.message, fault()))
 }
 
 /// Whether `e` means "nobody is listening" (as opposed to a daemon that
@@ -638,6 +673,16 @@ impl constellation_engine::manager::Daemons for CliDaemons {
 mod tests {
     use super::*;
     use constellation_control::authz::{Principal, Role};
+
+    /// No daemon and no record of why: a full disk is named, a disk with room not.
+    #[test]
+    fn a_full_disk_is_named_when_no_daemon_serves() {
+        let dir = Path::new("/state");
+        assert_eq!(nearly_full(dir, 1 << 40), None);
+        let why = nearly_full(dir, 4096).expect("named");
+        assert!(why.contains("Free space") && why.contains("Delete nothing"));
+        assert!(free_bytes(Path::new("/")).unwrap() > 0);
+    }
 
     /// A `view.list` answered after the daemon's node is gone (a drain
     /// over at once, the node dropped, the control server still serving

@@ -124,7 +124,8 @@ pub use store::spec::{
     fail_shadow_installs_on_this_thread_for_tests,
 };
 pub use store::store_fault::{
-    set_before_abort, FaultRow, NoWait, ReadFault, ReadFaultStats, StepWaits, StoreFaultStatus,
+    add_before_abort, standing_fault, FaultRow, NoWait, ReadFault, ReadFaultStats, StepWaits,
+    StoreFaultStatus,
 };
 pub use store::{
     fault_caller_scope, gate_totals, priority_writes, FaultCallerScope, GateTotals, PriorityStats,

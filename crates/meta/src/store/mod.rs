@@ -989,7 +989,7 @@ pub struct Meta {
     pub(crate) deleg_gate: std::sync::RwLock<()>,
     /// The ownership reads that failed, and the fence of a store fault
     /// ([`store_fault`]).
-    pub(crate) fault: store_fault::FaultState,
+    pub(crate) fault: Arc<store_fault::FaultState>,
     /// The rows whose readers hold because they cannot be read.
     pub(crate) unreadable: held_reads::Unreadable,
     /// Plan 30 §M4: what the last ship plan held back behind an
@@ -1692,6 +1692,7 @@ impl Meta {
     /// for the next open. `Drop` calls this when nobody has.
     pub fn close(&self) -> Result<(), MetaError> {
         self.closed.store(true, Ordering::Release);
+        self.fault.closing.store(true, Ordering::Release);
         let mut first: Option<MetaError> = None;
         let mut note = |r: Result<(), MetaError>| {
             if let Err(e) = r {
@@ -1752,6 +1753,13 @@ impl Meta {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Tests only: the store as a journal write leaves it that found the disk
+    /// full.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn poison_for_tests(&self) {
+        self.db.inner().poison_for_tests();
     }
 
     /// Whether [`Self::close`] has run (and `Drop` will not run it again).
@@ -1983,7 +1991,7 @@ impl Meta {
             own_cut_gens: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             deleg_exec_in_cut: AtomicU64::new(0),
             deleg_gate: std::sync::RwLock::new(()),
-            fault: Default::default(),
+            fault: Arc::new(store_fault::FaultState::new(dir.clone())),
             unreadable: Default::default(),
             held: std::sync::Mutex::new(held::HeldSummary::default()),
             held_any: AtomicBool::new(false),
@@ -2089,19 +2097,23 @@ impl Meta {
         };
         meta.check_format()?;
         // First: the reads below may meet the recorded row.
-        if let Some(fault) = recorded {
+        // (A failed write is settled below, by the writes that succeed.)
+        let (unwritable, unreadable) = match recorded {
+            Some(fault) if fault.is_a_write() => (Some(fault), None),
+            fault => (None, fault),
+        };
+        if let Some(fault) = unreadable {
             meta.settle_recorded_fault(fault)?;
         }
         if meta.path.is_some() {
             // Before anything is confirmed: the last process may have left a journal
             // with a hole that only the disk knows of.
             meta.db.inner().begin_new_journal().map_err(|failed| {
-                MetaError::StoreFault(format!(
-                    "the store cannot begin a new journal: {}. {}",
-                    failed.text,
-                    store_fault::write_advice(failed.kind)
-                ))
+                store_fault::unwritable(&failed.text, store_fault::is_full(failed.kind))
             })?;
+        }
+        if let Some(fault) = unwritable {
+            meta.settle_recorded_fault(fault)?;
         }
         meta.init_trims()?;
         meta.init_root_tx_hint()?;
@@ -2122,6 +2134,10 @@ impl Meta {
             );
         }
         meta.read_log_state()?;
+        store_fault::reserve_record(&meta.dir).map_err(|e| {
+            store_fault::unwritable(&e.to_string(), store_fault::is_full(Some(e.kind())))
+        })?;
+        meta.stop_when_unwritable()?;
         meta.closed.store(false, Ordering::Release);
         Ok(meta)
     }

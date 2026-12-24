@@ -180,6 +180,8 @@ mod pending_row_tests;
 #[cfg(test)]
 mod plus_perf;
 #[cfg(test)]
+mod poisoned_store_tests;
+#[cfg(test)]
 mod published_size_tests;
 #[cfg(test)]
 mod qos_tests;

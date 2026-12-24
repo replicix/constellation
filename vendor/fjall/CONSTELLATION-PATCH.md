@@ -614,6 +614,14 @@ text, and the operating system's error kind if it has one. A later call gets
 `Error::Poisoned`, which does not say whether the disk was full or broken. Every
 caller of `poison()` passes its error.
 
+`Database::on_poison` registers what runs with that error, on the thread that met
+it and under its locks (so it must not use the database). Until it returns,
+`is_poisoned()` waits, so no other thread gets an error meanwhile. Reads go on in a poisoned
+database; the metadata store stops the process instead (ADR-65).
+`poison_for_tests` poisons by hand. The tests:
+`crates/engine/src/view/poisoned_store_tests.rs` and the harness scenario
+`store-write-fails`.
+
 ## Change 14: a new journal at the open
 
 Recovery appends to the last journal of the previous process. If a sync of that

@@ -33,6 +33,7 @@
 use anyhow::{bail, Context, Result};
 use constellation_platform::{native, ProcessFacts, UnmountMode};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const LOCK_NAME: &str = "daemon.lock";
@@ -555,6 +556,33 @@ pub fn spawn_reaper(state_dir: &Path) -> Result<u32> {
     Ok(pid)
 }
 
+/// Set in the reaper once its daemon says that it stops on a store fault.
+static KEEP_MOUNTS: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_keep_mounts(_: libc::c_int) {
+    KEEP_MOUNTS.store(true, Ordering::SeqCst);
+}
+
+/// Tell the reaper `pid`, right before the abort of a store fault, to leave the
+/// dead mounts in place: they fail every call. Without them the programs would go
+/// on in the directory below, and what they write there would seem to be stored
+/// until the next mount hides it. (A signal: the disk may take no file. Its
+/// default is to be ignored.)
+pub fn keep_mounts_of_this_daemon(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        // SAFETY: kill(2) of the reaper, a child this process waits for.
+        unsafe { libc::kill(pid, libc::SIGURG) };
+    }
+}
+
+/// `constellation zombie-reaper`: the process of [`spawn_reaper`].
+pub fn run_reaper(parent: u32, state_dir: &Path) -> Result<()> {
+    let handler = on_keep_mounts as extern "C" fn(libc::c_int);
+    // SAFETY: the handler only stores into an atomic.
+    unsafe { libc::signal(libc::SIGURG, handler as libc::sighandler_t) };
+    reaper_main(parent, state_dir, &KEEP_MOUNTS)
+}
+
 /// `constellation zombie-reaper --parent <pid> --state-dir <dir>`: watch
 /// `parent` until it releases `daemon.lock` (its exit, clean or not, or
 /// its takeover by another daemon) — or until the kernel says it can
@@ -564,7 +592,7 @@ pub fn spawn_reaper(state_dir: &Path) -> Result<u32> {
 /// the requests its wedged thread waits behind, lets the zombie go, and
 /// with it the lock and the socket. Every step is logged to
 /// `<state_dir>/reaper.log`.
-pub fn reaper_main(parent: u32, state_dir: &Path) -> Result<()> {
+fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Result<()> {
     let lock = state_dir.join(LOCK_NAME);
     let mut wedged_since: Option<Instant> = None;
     let mut released_polls = 0u32;
@@ -581,7 +609,7 @@ pub fn reaper_main(parent: u32, state_dir: &Path) -> Result<()> {
             released_polls += 1;
             if parent_gone(parent) {
                 // Gone however it died: what it left mounted goes too.
-                reap_left_mounts(state_dir, parent);
+                reap_left_mounts(state_dir, parent, keep_mounts);
                 return Ok(());
             }
             if released_polls >= REAPER_RELEASED_POLLS {
@@ -594,7 +622,7 @@ pub fn reaper_main(parent: u32, state_dir: &Path) -> Result<()> {
         let Holder::Wedged { why, .. } = holder else {
             wedged_since = None;
             if matches!(holder, Holder::Unknown { .. }) && parent_gone(parent) {
-                reap_left_mounts(state_dir, parent);
+                reap_left_mounts(state_dir, parent, keep_mounts);
                 return Ok(());
             }
             continue;
@@ -647,7 +675,10 @@ pub fn reaper_main(parent: u32, state_dir: &Path) -> Result<()> {
         }
         let gone = parent_gone(parent);
         let unmounted = if guard.is_some() {
-            stale.iter().filter_map(lazy_unmount_connection).count()
+            stale
+                .iter()
+                .filter_map(|s| drop_left_mount(s, keep_mounts))
+                .count()
         } else {
             0
         };
@@ -719,7 +750,7 @@ fn lazy_unmount_connection(s: &StaleMount) -> Option<Result<(), String>> {
 /// its harness dying, anything). Done holding `daemon.lock`
 /// (`try_take_lock`), and skipped when that cannot be had: another daemon
 /// holds it and the records are its own. Logged to `reaper.log`.
-fn reap_left_mounts(state_dir: &Path, parent: u32) {
+fn reap_left_mounts(state_dir: &Path, parent: u32, keep_mounts: &AtomicBool) {
     let Some(_guard) = try_take_lock(state_dir) else {
         return;
     };
@@ -729,10 +760,14 @@ fn reap_left_mounts(state_dir: &Path, parent: u32) {
         .unwrap_or(0);
     let mut log = String::new();
     for s in abort_stale_mounts(state_dir) {
-        let unmounted = lazy_unmount_connection(&s);
+        let unmounted = drop_left_mount(&s, keep_mounts);
         log.push_str(&format!(
             "{now} daemon {parent} is gone; {s}; lazy unmount: {}\n",
             match unmounted {
+                None if keep_mounts.load(Ordering::SeqCst) =>
+                    "no, the daemon stopped on a store fault: free space or repair the disk, and \
+                     start it again"
+                        .to_string(),
                 None => "nothing to unmount".to_string(),
                 Some(Ok(())) => "done".to_string(),
                 Some(Err(e)) => format!("failed ({e})"),
@@ -740,6 +775,15 @@ fn reap_left_mounts(state_dir: &Path, parent: u32) {
         ));
     }
     append_reaper_log(state_dir, &log);
+}
+
+/// [`lazy_unmount_connection`], unless the daemon wants its dead mounts kept
+/// ([`keep_mounts_of_this_daemon`]).
+fn drop_left_mount(s: &StaleMount, keep_mounts: &AtomicBool) -> Option<Result<(), String>> {
+    if keep_mounts.load(Ordering::SeqCst) {
+        return None;
+    }
+    lazy_unmount_connection(s)
 }
 
 fn append_reaper_log(state_dir: &Path, text: &str) {
@@ -1062,7 +1106,8 @@ mod tests {
         let state = dir.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(reaper_main(std::process::id(), &state).is_ok());
+            let _ =
+                tx.send(reaper_main(std::process::id(), &state, &AtomicBool::new(false)).is_ok());
         });
         assert!(
             rx.recv_timeout(REAPER_POLL * (REAPER_RELEASED_POLLS + 3))
@@ -1214,7 +1259,8 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let state = a.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(reaper_main(std::process::id(), &state).is_ok());
+                let _ = tx
+                    .send(reaper_main(std::process::id(), &state, &AtomicBool::new(false)).is_ok());
             });
             assert!(
                 rx.recv_timeout(REAPER_POLL * (REAPER_RELEASED_POLLS + 3))

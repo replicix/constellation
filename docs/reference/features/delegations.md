@@ -1780,6 +1780,27 @@ loses the changes and file contents this node had not shipped.
 `last_store_fault`, `last_store_fault_ms`): when one is not zero, check the
 disk.
 
+### The daemon stopped because its store takes no writes
+
+The log ends with `writing the store: ...`, and `constellation status` says so
+until the node has started again. Most often the disk of the state directory is
+full. The daemon stops because it could no longer tell current contents from old
+ones. Its mounts stay and answer with an error (`Transport endpoint is not
+connected`), so that no program writes into the directory below.
+
+Restart every program that has a file of the mount open or mapped. It keeps the
+dead mount's files, and goes on seeing the parts that were in its memory or in
+the kernel's cache without an error, although another node may have changed them
+since; with FUSE passthrough that is the whole file. What it writes there is
+refused with an error; a program that writes through a mapping learns of it only
+from `msync` or `fsync`. That is so after every end of a daemon, also a crash or a
+`kill -9`.
+
+Free space on that disk, or repair it, and mount again with the same state
+directory. Delete nothing in the state directory: it holds the changes and file
+contents this node has not shipped. What an `fsync` had confirmed is there after
+the start.
+
 ### The root lease never moves
 
 A live delegation (or a lock grant) keeps the root lease where it is.

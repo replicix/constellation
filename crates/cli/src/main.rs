@@ -1874,7 +1874,7 @@ fn run() -> Result<()> {
         Command::Fs {
             command: FsCommand::List,
         } => cmd_fs_list(&rt),
-        Command::ZombieReaper { parent, state_dir } => daemon_lock::reaper_main(parent, &state_dir),
+        Command::ZombieReaper { parent, state_dir } => daemon_lock::run_reaper(parent, &state_dir),
         Command::Daemon {
             target,
             state_dir,

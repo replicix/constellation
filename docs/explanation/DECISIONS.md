@@ -7523,6 +7523,47 @@ a value that is there and does not decode is one. A spilled payload whose body i
 missing is an error, not an empty one. Tests:
 `fail_reads_on_this_thread_for_tests` fails one named read.
 
+**Writes** (2026-12-24): a write or a sync of the store that fails is a store
+fault at once, whatever the error. fjall then refuses every later write until
+the store is opened again, and the node went on without: it gave what its store
+held for current, kept its lease and renewed it, so that the other nodes waited
+too, and calls that waited for the store hung. fjall reports every such failure
+at one place (`Database::on_poison`), whichever thread met it.
+
+- The record is written into a file that the open has made for it, since a
+  full disk may take no new one. Without a record (btrfs and xfs took none in a
+  test) the process stops all the same, and `status` names the full disk.
+- *The dead mount stays.* The reaper unmounts what a daemon left behind; the
+  programs would go on in the directory below, and what they wrote there would
+  look stored until the next mount hides it. The daemon therefore tells its
+  reaper why it stops (a signal: it needs no disk). The next mount on the
+  path replaces the dead one.
+- *What the kernel already holds stays readable*, as after every end of a daemon
+  (a crash, `kill -9`): a program that has a file open or mapped gets the pages
+  that were in memory without an error, however old they are by then, and with
+  FUSE passthrough the whole chunk file it has open. Whatever
+  has to ask the daemon fails. To drop those pages before the abort can block on
+  a page whose read or write waits for the stopping daemon, and would not help
+  after a `kill -9`; it is left open for all ends of a daemon together.
+- Until the process ends, whoever asks the store waits: a caller that got an
+  error could go on without it. What is read meanwhile is what a node that
+  crashed a moment later would have given.
+- The next open clears the record once it has begun a new journal. A start that
+  still cannot write is refused, and the record stays.
+- A side copy of the store (a rebuild) has the same rule: it is on the same disk.
+  Its record lies in its own directory, so only the log names that fault.
+- A failure while the store is closed at the end of a shutdown is only
+  reported: the node serves nothing any more, and the next open replays the rows.
+
+*Rejected*: an error for every call while the process stays, which has to be
+right at every read, lane and lock, and whatever is missed gives old contents;
+handing over to a new process on the same mounts, which loses the unsynced
+writes and the cluster locks of open files without an error.
+
+See: `FaultState::stop`, `Meta::stop_when_unwritable`
+(`crates/meta/src/store/store_fault.rs`), `keep_mounts_of_this_daemon`
+(`crates/cli/src/daemon_lock.rs`), the harness scenario `store-write-fails`.
+
 ## ADR-66: A write-through close retries like an fsync
 
 **Status**: decided on 2026-11-20 by the maintainer, after the `stress-ng-fs-faults`
