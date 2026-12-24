@@ -1338,7 +1338,7 @@ pub fn scenario() -> String {
 pub const TRANSPORT_CENSUS_ENV: &str = "CONSTELLATION_HARNESS_TRANSPORT_CENSUS";
 
 /// `key=value` of a tracing line (quotes and ANSI styling stripped).
-fn log_field(line: &str, key: &str) -> Option<String> {
+pub(crate) fn log_field(line: &str, key: &str) -> Option<String> {
     let plain: String = {
         let mut out = String::with_capacity(line.len());
         let mut chars = line.chars();

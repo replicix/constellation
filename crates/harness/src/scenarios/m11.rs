@@ -1032,8 +1032,30 @@ fn delegate_crash_with(scenario: &'static str, default_ttl: Option<u64>) -> Resu
     result
 }
 
+/// `name`, whose every write was refused, does not exist on `c`.
+fn nothing_written(c: &Client, name: &str) -> Result<()> {
+    match std::fs::read(c.mnt.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => anyhow::bail!(
+            "{} shows {name}, which nobody could write: {other:?}",
+            c.name
+        ),
+    }
+}
+
+/// How many strict reads of `dir` the log says were refused (EIO) because no
+/// answer came under a non-stealable stream (ADR-90).
+fn strict_reads_refused(log: &str, dir: u64) -> usize {
+    let dir = dir.to_string();
+    log.lines()
+        .filter(|l| l.contains("strict read under a non-stealable stream"))
+        .filter(|l| crate::client::log_field(l, "ino").as_ref() == Some(&dir))
+        .count()
+}
+
 /// Plan 46 M1.3 step 13: the sticky holder of `d1` is killed; its subtree
-/// blocks (`EROFS`) for longer than the delegation TTL (a sticky grant is not
+/// blocks (`EROFS`, or `EIO` from the lookup before the write) for longer than
+/// the delegation TTL (a sticky grant is not
 /// TTL-ended); `repair abandon --node b` is refused without `--force` within
 /// the TTL of the kill, and with it ends the stream after the read
 /// delegations `b` granted are recalled (or waited out). Then `c` writes
@@ -1098,6 +1120,7 @@ pub fn sticky_abandon(_seed: u64) -> Result<()> {
         // else sometimes be in the log before the abandon, and nothing is
         // left to replay). The root heard from b within the TTL just before.
         let a_id = node_id(a)?;
+        let d1_ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(c.mnt.join("d1"))?);
         std::fs::write(deny_path(root.path(), &a.name), format!("{b_id}\n"))?;
         std::fs::write(deny_path(root.path(), &b.name), format!("{a_id}\n"))?;
         let last = "d1/b-last".to_string();
@@ -1125,17 +1148,18 @@ pub fn sticky_abandon(_seed: u64) -> Result<()> {
         // and it ends in doubt (EIO) at its settle cap, tens of seconds on.
         // That is the design, not a fault: this sacrificial write takes it,
         // and fails with EIO or EROFS, never succeeds. The writes of the loop
-        // below are sent after c's forward to b timed out, so they are
-        // refused for good by the root (EROFS); in practice the first of
-        // them returns only when the sacrificial one has (the same
-        // directory), tens of seconds after the kill.
+        // below are sent after c's forward to b timed out, so the root
+        // refuses them for good (EROFS), if they get that far: the lookup of
+        // the name comes first, and as a strict read under the dead holder's
+        // stream it ends EIO after its wait (ADR-90).
         let sacrifice_path = c.mnt.join("d1/c-sacrifice");
         let sacrifice = std::thread::spawn(move || std::fs::write(sacrifice_path, b"c"));
         std::thread::sleep(Duration::from_millis(2_000));
-        // c's write into d1 fails EROFS for longer than the delegation TTL:
-        // the sticky grant is not TTL-ended.
+        // c's write into d1 fails for longer than the delegation TTL: the
+        // sticky grant is not TTL-ended. EROFS, or EIO if c's log shows that
+        // the lookup was refused (once more than for the sacrificial write).
         let blocked = "d1/c-blocked";
-        let mut erofs = 0;
+        let (mut erofs, mut eio) = (0, 0);
         while killed.elapsed() < Duration::from_millis(DELEG_TTL_MS * 2 + 2_000) {
             match std::fs::write(c.mnt.join(blocked), b"c") {
                 Ok(()) => anyhow::bail!(
@@ -1143,12 +1167,27 @@ pub fn sticky_abandon(_seed: u64) -> Result<()> {
                     killed.elapsed()
                 ),
                 Err(e) if e.raw_os_error() == Some(30) => erofs += 1,
-                Err(e) => anyhow::bail!("c's write into d1 failed with {e}, not EROFS"),
+                Err(e) if e.raw_os_error() == Some(5) => {
+                    eio += 1;
+                    eventually(
+                        "c's log shows the refused lookup of the write that failed EIO",
+                        Duration::from_secs(5),
+                        || {
+                            let refused = strict_reads_refused(&c.log_text(), d1_ino);
+                            anyhow::ensure!(
+                                refused > eio,
+                                "{eio} write(s) failed EIO, {refused} strict read(s) of d1 refused"
+                            );
+                            Ok(())
+                        },
+                    )?;
+                }
+                Err(e) => anyhow::bail!("c's write into d1 failed with {e}, not EROFS or EIO"),
             }
             std::thread::sleep(Duration::from_millis(500));
         }
         eprintln!(
-            "    {SCENARIO}: c's writes into d1 failed EROFS {erofs} times over {:?} \
+            "    {SCENARIO}: c's writes into d1 failed EROFS {erofs} and EIO {eio} times over {:?} \
              (delegation TTL {DELEG_TTL_MS} ms): the sticky grant is not TTL-ended",
             killed.elapsed()
         );
@@ -1177,6 +1216,16 @@ pub fn sticky_abandon(_seed: u64) -> Result<()> {
             Err(e) if matches!(e.raw_os_error(), Some(5 | 30)) => {}
             Err(e) => anyhow::bail!("c's write sent to the dead sticky holder failed with {e}"),
         }
+        // The refused writes changed nothing.
+        for x in [a, c] {
+            nothing_written(x, blocked)?;
+            anyhow::ensure!(
+                std::fs::read(x.mnt.join("d1/x"))? == b"old",
+                "{} shows another d1/x after the refused writes",
+                x.name
+            );
+            all_visible(x, &names_b, Duration::from_secs(60))?;
+        }
         // c writes b-last (different content) and x: through the root.
         let new_last = b"c took this name";
         write_timed(&c.mnt.join(&last), new_last).context("c writing d1/b-last")?;
@@ -1200,6 +1249,7 @@ pub fn sticky_abandon(_seed: u64) -> Result<()> {
         let c = &clients[2];
         for x in [a, b, c] {
             all_visible(x, &names_b, Duration::from_secs(60))?;
+            nothing_written(x, blocked)?;
         }
         eventually(
             "every node shows c's d1/b-last and d1/x",
@@ -3459,4 +3509,22 @@ pub fn shared_dir_multi_writer(_seed: u64) -> Result<()> {
     dump_logs_on_failure(NAME, &clients, &result);
     unmount_all(&mut clients);
     result
+}
+
+#[cfg(test)]
+mod refused_lookup_tests {
+    #[test]
+    fn only_the_refusals_of_that_directory_count() {
+        let line = |text: &str, ino: u64| {
+            format!("\u{1b}[33m WARN\u{1b}[0m {text}: refused \u{1b}[3mino\u{1b}[0m\u{1b}[2m=\u{1b}[0m{ino}\n")
+        };
+        let log = [
+            line("strict read under a non-stealable stream", 7),
+            line("strict read under a non-stealable stream", 71),
+            line("another line", 7),
+        ]
+        .concat();
+        assert_eq!(super::strict_reads_refused(&log, 7), 1);
+        assert_eq!(super::strict_reads_refused("", 7), 0);
+    }
 }
