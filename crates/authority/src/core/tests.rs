@@ -105543,6 +105543,63 @@ mod step5_sticky_release {
         assert_root_has_all_once(&r);
     }
 
+    /// A continuation epoch without the root stops the holder's sticky stream
+    /// and is over before any root was usable in it, so nothing recalls the
+    /// stream. Its subtree must get an owner again without a restart: the
+    /// holder's client is answered, by the stream or after its release.
+    #[test]
+    fn a_stream_that_an_epoch_stopped_is_released_when_no_root_recalled_it() {
+        let epoch = |open: bool| Event::Control {
+            op: OpId(1 << 40),
+            req: Control::Epoch {
+                epoch_id: open.then(|| "3-1".into()),
+                open,
+                active: open,
+                frozen: false,
+                flushing: false,
+                base: 0,
+                members: vec![2, 3],
+                carrier: None,
+                stale_below: 0,
+            },
+        };
+        let mut h = Harness::new(3);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let (a, _) = sticky_grant_in_the_log(&h);
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let out = create_in(&mut h, a, 1);
+        drain_uncommitted(&mut h, out);
+        assert_eq!(h.core.dl.mine[&7].streamed_through, 1, "premise: it runs");
+        h.step(epoch(true));
+        assert!(h.core.dl.mine[&7].stopped, "premise: the epoch stops it");
+        h.core.lease.cached_holder = Some(1);
+        for _ in 0..5 {
+            let out = poke(&mut h);
+            drain_uncommitted(&mut h, out);
+        }
+        assert!(
+            h.core.dl.mine[&7].release.is_none(),
+            "in the epoch a root recalls it"
+        );
+        h.step(epoch(false));
+        h.core.lease.cached_holder = Some(1);
+        for _ in 0..5 {
+            let out = poke(&mut h);
+            drain_uncommitted(&mut h, out);
+        }
+        let owned = h.core.dl.mine.get(&7).is_some_and(|d| !d.stopped);
+        let released =
+            (h.core.dl.mine.get(&7)).is_none_or(|d| d.release.is_some() || d.release_acked);
+        assert!(
+            owned || released,
+            "stopped for ever: {:?}",
+            h.core.dl.mine[&7].dirs
+        );
+    }
+
     /// Root 1 acknowledged both rows, was deposed, and is the root again with
     /// what the log has: the holder saw neither. Its node id is the same, no
     /// recall comes, and nothing is left to send: the holder's probe finds the

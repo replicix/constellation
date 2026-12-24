@@ -754,6 +754,14 @@ grants to itself: it has the row. The wait ends when the content is confirmed or
 uploaded again; for lost content it ends with the file's repair. `status.delegation.grants_waiting` names the directory, the node that is
 to get it and the reason.
 
+#### A stream that an epoch stopped
+
+A continuation epoch stops every stream of its members, and a root that is usable
+in the epoch recalls them all. If there was none, a placed stream runs out by its
+TTL, and the holder of a sticky or designated one releases it itself once the epoch
+is over (`Core::deleg_release_over`). The placement or the designation then grants
+the directory again.
+
 #### The generation's end and its cut
 
 `through` is the highest stream index of the generation the root had

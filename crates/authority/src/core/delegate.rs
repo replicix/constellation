@@ -1342,6 +1342,10 @@ pub(crate) struct DelegateState {
     /// reached the log ([`Core::deleg_find_row_lost`]): the root takes no row
     /// above it, so the stream is over and is released below it.
     pub row_lost: bool,
+    /// A continuation epoch stopped it. A root that is usable in the epoch
+    /// recalls it; if none was, only its holder can end it
+    /// ([`Self::holder_ends`]).
+    pub stopped_by_epoch: bool,
 }
 
 /// The longest wait between two lease reads for a held stream ([`SealHold`]).
@@ -1385,6 +1389,12 @@ impl DelegateState {
     /// ended it, or a rebuild took a row of it.
     fn over_for_good(&self, replica: &dyn Replica) -> bool {
         self.row_lost || replica.deleg_ended_at_gate_known(self.gen)
+    }
+
+    /// It stays stopped, and its holder has to release it. `in_epoch`: this
+    /// node is in a continuation epoch.
+    fn holder_ends(&self, in_epoch: bool, replica: &dyn Replica) -> bool {
+        (self.stopped_by_epoch && !in_epoch) || self.over_for_good(replica)
     }
 
     /// Released whole with a row that a root acknowledged: a subtree the table
@@ -4407,6 +4417,7 @@ impl Core {
                     sync_inflight: None,
                     lost_from: None,
                     row_lost: false,
+                    stopped_by_epoch: false,
                 },
             );
             if !own_cut.is_empty() {
@@ -10140,7 +10151,7 @@ impl Core {
                                     && !r.held
                                     && now.wait.since(r.left_at) >= (tick * 4) as i64
                             })
-                            && d.over_for_good(replica)
+                            && d.holder_ends(self.epoch.open, replica)
                     })
                     .map(|(g, _)| *g)
                     .collect()
@@ -20276,6 +20287,8 @@ impl Core {
     /// The holder releases the whole stream to the root, once drained, as any
     /// holder does: rowless, at the cut its rows reach
     /// ([`Self::sticky_part_progress`]). Nothing is ended by the root alone.
+    /// So does the holder whose stream an epoch stopped, once that epoch is over
+    /// ([`DelegateState::holder_ends`]).
     /// Level-triggered on the durable mark (every event): a restart installs
     /// the stream stopped again, and a command that ran out of time is made
     /// again.
@@ -20295,7 +20308,7 @@ impl Core {
                     .get(gen)
                     .is_some_and(|asked| d.dirs.iter().all(|x| asked.contains(x)))
             });
-            if !whole_queued && d.over_for_good(replica) {
+            if !whole_queued && d.holder_ends(self.epoch.open, replica) {
                 parts.insert(*gen, d.dirs.iter().copied().collect());
             }
         }
@@ -20486,7 +20499,11 @@ impl Core {
         let Some(d) = self.dl.mine.get(&gen) else {
             return false;
         };
-        let (over, row_lost, stopped) = (d.over_for_good(replica), d.row_lost, d.stopped);
+        let (over, row_lost, stopped) = (
+            d.holder_ends(self.epoch.open, replica),
+            d.row_lost,
+            d.stopped,
+        );
         let Some(root) = root else {
             self.deleg_learn_root(now, out);
             return false;
@@ -22049,6 +22066,7 @@ impl Core {
         for gen in mine {
             if let Some(d) = self.dl.mine.get_mut(&gen) {
                 d.stopped = true;
+                d.stopped_by_epoch = true;
                 let parked = std::mem::take(&mut d.parked);
                 for p in parked {
                     self.answer_not_owner(now, p, root, replica, out);
