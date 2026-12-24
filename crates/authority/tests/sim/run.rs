@@ -2164,6 +2164,8 @@ pub struct Report {
     pub handover_core: [u64; 12],
     /// Unmounts that left rows of the node's own on its disk.
     pub unmounts_with_rows: u64,
+    /// How long each unmount took, up to the stop of its core (simulated ms).
+    pub unmount_ms: Vec<u64>,
     /// Unmounts that found something not in the log that this disk has a copy
     /// of, and those that still did after the wait: `[an operation another node
     /// answered, a row held for another node]` each.
@@ -2427,6 +2429,7 @@ pub struct Cluster {
     pub leave_violations: Mutex<Vec<String>>,
     /// Unmounts that left rows of the node's own on its disk.
     unmounts_with_rows: std::sync::atomic::AtomicU64,
+    unmount_ms: Mutex<Vec<u64>>,
     /// [`Report::unmount_copies`].
     unmount_copies: Mutex<[[u64; 2]; 2]>,
     /// Q-INCARNATION-REUSE: the copies of a node's state directory
@@ -4703,6 +4706,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 note(format!("t={} unmount: node {node} not alive", fault.at_ms));
                 return;
             }
+            let began = cluster.env.clock.elapsed_ms();
             // As the engine: it takes no more copies, and what it has a copy
             // of may still reach the log.
             let release = h.control(constellation_authority::Control::StickyRelease {
@@ -4739,8 +4743,10 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 Ok(Ok(Ok(_)))
             );
             cluster.judge_unmount(node, clean);
+            let took = cluster.env.clock.elapsed_ms().saturating_sub(began);
+            cluster.unmount_ms.lock().unwrap().push(took);
             note(format!(
-                "t={} unmounted node {node} (clean {clean})",
+                "t={} unmounted node {node} after {took} ms (clean {clean})",
                 cluster.env.clock.elapsed_ms()
             ));
             if !h.alive() {
@@ -4749,6 +4755,8 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             let back = cluster.env.clock.wall().0 + restart_ms as i64;
             cluster.note_takedown(node, Some(back), fault.at_ms).await;
             let meta = cluster.crash(node);
+            let since = cluster.env.clock.elapsed_ms();
+            cluster.failovers.lock().unwrap().push((since, None));
             tokio::time::sleep(Duration::from_millis(restart_ms)).await;
             cluster.host_resumed(node).await;
             cluster.restart(node, Some(meta));
@@ -7663,6 +7671,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         retired: Mutex::new(BTreeMap::new()),
         leave_violations: Mutex::new(Vec::new()),
         unmounts_with_rows: std::sync::atomic::AtomicU64::new(0),
+        unmount_ms: Mutex::new(Vec::new()),
         unmount_copies: Mutex::default(),
         state_copies: Mutex::new(BTreeMap::new()),
         leave_driver: Mutex::new(LeaveDriver::default()),
@@ -10550,6 +10559,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     );
     report.handover_core[11] = handover.handovers;
     report.unmount_copies = *cluster.unmount_copies.lock().unwrap();
+    report.unmount_ms = cluster.unmount_ms.lock().unwrap().clone();
     report.unmounts_with_rows = cluster
         .unmounts_with_rows
         .load(std::sync::atomic::Ordering::Relaxed);

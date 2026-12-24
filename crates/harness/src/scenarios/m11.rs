@@ -21,7 +21,7 @@ use crate::reqlog::CountingProxy;
 use crate::s3env::BUCKET;
 use anyhow::{Context, Result};
 use constellation_types::Code;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -131,8 +131,27 @@ pub(super) fn cluster_with_deleg_ttl(
     counting: usize,
     deleg_ttl_ms: Option<u64>,
 ) -> Result<Cluster> {
+    cluster_on(false, scenario, names, extra, counting, deleg_ttl_ms)
+}
+
+/// `local`: a directory is the store. It has no `If-Match`, so only the node
+/// that took the lease first can ever hold it.
+fn cluster_on(
+    local: bool,
+    scenario: &str,
+    names: &[&str],
+    extra: &[(&str, &str)],
+    counting: usize,
+    deleg_ttl_ms: Option<u64>,
+) -> Result<Cluster> {
     let (env, root) = setup(scenario)?;
-    let backend = format!("s3://{BUCKET}/{scenario}-{}", ts());
+    let backend = if local {
+        let dir = root.path().join("store");
+        std::fs::create_dir(&dir)?;
+        dir.display().to_string()
+    } else {
+        format!("s3://{BUCKET}/{scenario}-{}", ts())
+    };
     let ttl = TTL_MS.to_string();
     let mut clients = Vec::new();
     let mut proxies = Vec::new();
@@ -1958,6 +1977,378 @@ pub fn root_own_sticky_unmount(_seed: u64) -> Result<()> {
 /// subtree before it exits (`sticky-release-on-unmount`).
 pub fn sticky_release_on_unmount(_seed: u64) -> Result<()> {
     sticky_leaves("sticky-release-on-unmount", Leave::Unmount)
+}
+
+/// Nodes that unmount one right after the other, one of them with a delegation:
+/// the holder first, the root first (or each when the last one has ended), or all
+/// at once. Every daemon ends cleanly
+/// and soon, whoever has to write the end of the delegation, and after a new
+/// mount every node locks and writes in the directory without a wait.
+pub fn unmount_together(_seed: u64) -> Result<()> {
+    for local in [false, true] {
+        for names in [&["a", "b"][..], &["a", "b", "c"][..]] {
+            unmount_together_with(local, names).with_context(|| format!("local store: {local}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn unmount_together_with(local: bool, names: &[&str]) -> Result<()> {
+    const NAME: &str = "unmount-together";
+    // (Backed up, as a cluster is by default.)
+    // The lock TTL is short: a root that starts again grants no lock before those
+    // of its last process have expired, wherever they are.
+    let env = &[
+        ("CONSTELLATION_BACKUP_RTT_BUDGET_MS", "500"),
+        ("CONSTELLATION_LOCK_TTL_MS", "2000"),
+    ];
+    let (_env, _root, mut clients, _) = cluster_on(local, NAME, names, env, 0, None)?;
+    let mut written: Vec<String> = Vec::new();
+    let (mut unmounts, mut kept) = (0, 0);
+    let result = (|| -> Result<()> {
+        std::fs::create_dir(clients[0].mnt.join("d1"))?;
+        for (order, rounds) in [
+            ("holder first", 4),
+            ("root first", 4),
+            ("one by one", 2),
+            ("at once", 20),
+            ("sticky, at once", 6),
+        ] {
+            for round in 0..rounds {
+                let kept_a_write = unmount_round(&mut clients, local, order, round, &mut written)
+                    .with_context(|| {
+                    format!("{} nodes, {order}, round {round}", names.len())
+                })?;
+                unmounts += 1;
+                kept += usize::from(kept_a_write);
+            }
+        }
+        Ok(())
+    })();
+    eprintln!(
+        "    {} nodes, only the root can log: {local}: in {kept} of {unmounts} rounds the holder \
+         kept a write that nobody could log any more",
+        names.len()
+    );
+    dump_logs_on_failure(NAME, &clients, &result);
+    unmount_all(&mut clients);
+    result
+}
+
+/// `root` delegates `/d1` to `holder`, which takes it up. The root has to take the
+/// request within the usual time. Only a grant that lapsed before the holder heard
+/// of it (a slow disk held the root up) is asked for again.
+fn grant_d1(root: &Client, holder: &Client, sticky: bool) -> Result<()> {
+    let id = node_id(holder)?;
+    let args = serde_json::json!({"path": "/d1", "node": id, "sticky": sticky});
+    let lapsed = || Ok::<_, anyhow::Error>(n(&deleg_of(root)?, "reclaimed"));
+    for more in (0..3).rev() {
+        let before = lapsed()?;
+        eventually("d1 delegated", Duration::from_secs(20), || {
+            (root.control("designation.delegate", args.clone())).map(|_| ())
+        })?;
+        match wait_installed(holder, "/d1", Duration::from_secs(20)) {
+            Err(e) if more > 0 && lapsed()? > before => {
+                eprintln!("    the grant lapsed before {} had it: {e}", holder.name)
+            }
+            end => return end.map(|_| ()),
+        }
+    }
+    unreachable!("the last round returns")
+}
+
+fn unmount_round(
+    clients: &mut [Client],
+    local: bool,
+    order: &str,
+    round: usize,
+    written: &mut Vec<String>,
+) -> Result<bool> {
+    // Well below what an unmount waits at most for a root that is gone.
+    const SOON: Duration = Duration::from_secs(10);
+    const AT_ONCE: Duration = Duration::from_secs(5);
+    // The directory is there, and every node locks and writes in it.
+    for c in clients.iter() {
+        eventually("d1 visible", Duration::from_secs(20), || {
+            anyhow::ensure!(c.mnt.join("d1").is_dir());
+            Ok(())
+        })?;
+        // (One outside the directory first: that wait is no delegation's.)
+        let elsewhere = std::fs::File::create(c.mnt.join("lock"))?;
+        super::m14::flock_timed(&elsewhere, libc::LOCK_EX)
+            .0
+            .map_err(|code| anyhow::anyhow!("flock on {}: {code:?}", c.name))?;
+        drop(elsewhere);
+        let t = Instant::now();
+        let name = format!("d1/{}-{}", c.name, written.len());
+        let lock = std::fs::File::create(c.mnt.join("d1").join("lock"))?;
+        super::m14::flock_timed(&lock, libc::LOCK_EX)
+            .0
+            .map_err(|code| anyhow::anyhow!("flock on {}: {code:?}", c.name))?;
+        std::fs::write(c.mnt.join(&name), &name)?;
+        drop(lock);
+        anyhow::ensure!(
+            t.elapsed() < AT_ONCE,
+            "{} waited {:?} for a lock and a write in d1",
+            c.name,
+            t.elapsed()
+        );
+        written.push(name);
+    }
+    for c in clients.iter() {
+        eventually("every file is there", Duration::from_secs(20), || {
+            for name in written.iter() {
+                let got = std::fs::read(c.mnt.join(name))?;
+                anyhow::ensure!(got == name.as_bytes(), "{name} on {}", c.name);
+            }
+            Ok(())
+        })?;
+    }
+    let mut root = 0;
+    eventually("a node holds the lease", Duration::from_secs(20), || {
+        for (i, c) in clients.iter().enumerate() {
+            if lease_of(c)?["held"] == true {
+                root = i;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("nobody holds the lease")
+    })?;
+    let sticky = order.starts_with("sticky");
+    let holder = (root + 1) % clients.len();
+    grant_d1(&clients[root], &clients[holder], sticky)?;
+    let name = format!("d1/held-{}", written.len());
+    std::fs::write(clients[holder].mnt.join(&name), &name)?;
+    written.push(name);
+    if round % 2 == 1 {
+        // (Otherwise the last write is still on its way.)
+        std::thread::sleep(Duration::from_millis(700));
+    }
+
+    let first = match order {
+        "holder first" => holder,
+        "root first" | "one by one" => root,
+        _ => 0,
+    };
+    let gap = Duration::from_millis(if order.ends_with("at once") { 0 } else { 30 });
+    let logged: Vec<usize> = clients.iter().map(|c| c.log_text().len()).collect();
+    let n = clients.len();
+    let ended = &AtomicUsize::new(0);
+    let ends: Vec<(String, Duration, Result<std::process::ExitStatus>)> = std::thread::scope(|s| {
+        let runs: Vec<_> = (clients.iter_mut().enumerate())
+            .map(|(i, c)| {
+                s.spawn(move || {
+                    let turn = (i + n - first) % n;
+                    std::thread::sleep(gap * turn as u32);
+                    // (The next one when this one's process has ended.)
+                    while order == "one by one" && ended.load(Ordering::SeqCst) < turn {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let t = Instant::now();
+                    let end = c.unmount_exit(Duration::from_secs(90));
+                    ended.fetch_add(1, Ordering::SeqCst);
+                    (c.name.clone(), t.elapsed(), end)
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    let holder_name = clients[holder].name.clone();
+    let mut bad = Vec::new();
+    let mut kept: Option<(u64, u64)> = None;
+    for ((name, took, end), (c, from)) in ends.iter().zip(clients.iter().zip(logged)) {
+        eprintln!("    {order}: {name} ended after {took:?}: {end:?}");
+        let log = c.log_text();
+        let errors: Vec<&str> = (log.get(from..).unwrap_or(&log).lines())
+            .filter(|l| l.contains("ERROR"))
+            .collect();
+        // Where only the root can write the log, nobody may be left to end the
+        // sticky grant. Then the exit says so, and nothing else.
+        let held = [
+            "the files are safe, but other nodes cannot write in",
+            "the end of a sticky delegation of node",
+        ];
+        if local
+            && sticky
+            && !errors.is_empty()
+            && (errors.iter()).all(|e| {
+                held.iter().any(|h| e.contains(h))
+                    && !e.contains("change(s)")
+                    && !e.contains("transaction(s)")
+            })
+            && matches!(end, Ok(status) if status.code() == Some(1))
+            && *took < 2 * SOON
+        {
+            continue;
+        }
+        // Nor may there be anybody to log the write that was still on its way.
+        // It is on the holder's disk and the exit says so (checked below); the
+        // next round finds it on every node.
+        if local
+            && round.is_multiple_of(2)
+            && *name == holder_name
+            && !errors.is_empty()
+            && (errors.iter()).all(|e| {
+                e.contains("are only on this node's disk")
+                    && e.contains("which alone can write the log on this store")
+            })
+            && matches!(end, Ok(status) if status.code() == Some(1))
+            && *took < 2 * SOON
+        {
+            // "N change(s) are only .. journal backlog M record(s), ..".
+            let before = |e: &str, what: &str| -> Option<u64> {
+                e.split(what).next()?.rsplit(' ').next()?.parse().ok()
+            };
+            let named = |e: &str| {
+                let changes = before(e, " change(s) are only on")?;
+                Some((changes, before(e, " record(s), ")?))
+            };
+            kept = errors.first().and_then(|e| named(e));
+            if kept.is_none() || errors.iter().any(|e| named(e) != kept) {
+                bad.push(format!("{name}: how many changes? {errors:?}"));
+            }
+            continue;
+        }
+        if !matches!(end, Ok(status) if status.success()) || !errors.is_empty() || *took > SOON {
+            bad.push(format!("{name}: {end:?} after {took:?}, {errors:?}"));
+        }
+    }
+    anyhow::ensure!(
+        bad.is_empty(),
+        "root {}, holder {}: {}",
+        clients[root].name,
+        clients[holder].name,
+        bad.join("; ")
+    );
+    if kept.is_some() || local && round == 0 && !sticky {
+        // With nobody to write the log, a row that was left behind stays, and
+        // the node's next unmount is a clean one all the same. A write is not.
+        clients[holder].mount()?;
+        if let Some((changes, records)) = kept {
+            // (What is left of a grant may be one record more, and no change.)
+            let row = records.checked_sub(changes);
+            anyhow::ensure!(
+                changes > 0 && row.is_some_and(|row| row <= u64::from(!sticky)),
+                "{holder_name} named {changes} changes in {records} records"
+            );
+            eventually("its disk has what it named", SOON, || {
+                let s = clients[holder].control_status()?;
+                let backlog = &s["spool"]["journal_backlog"];
+                anyhow::ensure!(*backlog == records, "{records} named, {backlog} there");
+                Ok(())
+            })?;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let t = Instant::now();
+        let end = clients[holder].unmount_exit(Duration::from_secs(90))?;
+        anyhow::ensure!(
+            end.code() == Some(i32::from(kept.is_some())) && t.elapsed() < 2 * SOON,
+            "alone, the holder ended after {:?}: {end}",
+            t.elapsed()
+        );
+    }
+    if let Some((changes, _)) = kept {
+        // The others lack just the last write: the file, or its content.
+        clients[root].mount()?;
+        let last = written.last().expect("the holder wrote one");
+        for name in written.iter() {
+            let got = match std::fs::read(clients[root].mnt.join(name)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                got => got.with_context(|| format!("reading {name} without its writer"))?,
+            };
+            let there = got == name.as_bytes();
+            anyhow::ensure!(
+                there == (name != last) && (there || got.is_empty()),
+                "{name} on the root while {holder_name} keeps {last}: {got:?}"
+            );
+        }
+        eprintln!("    {order}: {holder_name} kept {changes} changes, its last write");
+    }
+    if clients.len() == 3 && round == 1 && !sticky {
+        // The holder stays away. The others get on in the directory by
+        // themselves, and one of them gets the grant: when the holder is back at
+        // last, what it may still have of its old one does nothing to that.
+        let other = (holder + 1) % 3;
+        let other = if other == root {
+            (other + 1) % 3
+        } else {
+            other
+        };
+        clients[root].mount()?;
+        clients[other].mount()?;
+        if local {
+            // (Only this node can hold the lease there, and it takes it up again
+            // for a change of its own only, with or without a delegation.)
+            std::fs::write(clients[root].mnt.join("again"), "")?;
+        }
+        let t = Instant::now();
+        let name = format!("d1/without-{}", written.len());
+        eventually(
+            "a write without the holder",
+            Duration::from_secs(60),
+            || Ok(std::fs::write(clients[other].mnt.join(&name), &name)?),
+        )?;
+        eprintln!(
+            "    {order}: written without the holder after {:?}",
+            t.elapsed()
+        );
+        written.push(name);
+        // (By the one that is the root now, to the one that is not.)
+        let mut by = root;
+        eventually("a node holds the lease", Duration::from_secs(20), || {
+            by = if lease_of(&clients[root])?["held"] == true {
+                root
+            } else {
+                other
+            };
+            anyhow::ensure!(lease_of(&clients[by])?["held"] == true, "nobody does");
+            Ok(())
+        })?;
+        let got = if by == root { other } else { root };
+        grant_d1(&clients[by], &clients[got], false)?;
+        clients[holder].mount()?;
+        std::thread::sleep(Duration::from_secs(3));
+        wait_installed(&clients[got], "/d1", Duration::from_millis(500))
+            .context("the old release ended the new grant")?;
+        // (The next round grants it anew.)
+        let end = clients[got].unmount_exit(Duration::from_secs(90))?;
+        anyhow::ensure!(end.success(), "{}: {end}", clients[got].name);
+    }
+    for c in clients.iter_mut().filter(|c| !c.is_mounted()) {
+        c.mount()?;
+    }
+    if local {
+        // A release that was left behind when the last root had gone waits here
+        // until the root takes the lease again. It is harmless: `status` shows one
+        // record in the holder's journal backlog and no error, and every unmount
+        // until then ends with 0 and notes in its log that the next mount sends
+        // it (these are placed grants; with a sticky one it would end with 1).
+        std::fs::write(clients[root].mnt.join("again"), "")?;
+    }
+    for c in clients.iter() {
+        eventually("nothing is left in the journal", SOON, || {
+            let s = c.control_status()?;
+            anyhow::ensure!(
+                s["spool"]["journal_backlog"] == 0,
+                "{}: {}",
+                c.name,
+                s["spool"]
+            );
+            Ok(())
+        })?;
+    }
+    if sticky && kept.is_some() {
+        // The grant could not end before that write was logged. The holder has it
+        // still, and can give it back now.
+        wait_installed(&clients[holder], "/d1", SOON)?;
+        let out = clients[holder].release_cli(&["/d1"], true)?;
+        anyhow::ensure!(
+            out.status.success(),
+            "release --wait failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(kept.is_some())
 }
 
 /// Plan 46 M1.3 steps 6 and 7: a sticky holder released by a suspension

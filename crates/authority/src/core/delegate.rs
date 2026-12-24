@@ -1648,6 +1648,12 @@ pub(crate) struct HandoverWait {
     pub last_asked: WaitMs,
 }
 
+/// Why a release at an unmount was given up at once
+/// ([`Core::unmount_gives_up`]).
+pub const NO_LOG: &str = "the bucket cannot be reached";
+/// The same: the root has left, and only that node can take its lease again.
+pub const NO_OTHER_ROOT: &str = "the root has left, and no other node can follow it on this store";
+
 /// How long a draining release holds the new ops of its subtrees at most
 /// (a stalled drain, a root that does not answer, must not stop the
 /// holder's clients: past it the ops run and the release goes on waiting).
@@ -2139,8 +2145,16 @@ pub(crate) struct DelegationState {
     /// installs no grant from here on.
     pub leave_self: bool,
     /// This node unmounts: it takes no copy of another node's rows any more,
-    /// as one that leaves ([`Core::takes_copies`]). Until the process ends.
+    /// as one that leaves ([`Core::takes_copies`]), and no grant, and as the
+    /// root it makes none. Until the process ends.
     pub unmounting: bool,
+    /// When the unmount last read the lease ([`Core::unmount_seeks_root`]).
+    pub unmount_read_at: Option<WaitMs>,
+    /// The unmount has read the lease: what was seen before may be long over.
+    pub unmount_lease_read: bool,
+    /// The last reads of the lease in an unmount that failed, in a row: there is
+    /// no log to wait for. ([`Core::unmount_gives_up`] wants more than one.)
+    pub unmount_reads_failed: u32,
     /// What of other nodes' rows this node's own leave waits for, as of the
     /// last look (`status`).
     pub leave_waits_on: Option<String>,
@@ -3700,6 +3714,21 @@ impl Core {
                 }))
     }
 
+    /// The root unmounts, and a delegate that unmounts beside it hands its
+    /// subtrees back: rows that end a delegation are still taken while the last
+    /// flush ships and publishes, which goes on until the journal is empty, so
+    /// they are in the log before the lease is given up. Refused, they would need
+    /// another root, and there may be none. Nothing else is taken: each delegate
+    /// has only so many of these, and a busy one would hold up the unmount.
+    fn leaving_root_takes(&self, now: Now, txs: &[constellation_meta::DelegateTx]) -> bool {
+        self.stop_flush_ships()
+            && self.lease.ship_epoch(now, &self.cfg).is_some()
+            && !txs.is_empty()
+            && txs
+                .iter()
+                .all(|tx| tx.records.iter().all(LogRecord::is_release_class))
+    }
+
     /// ADR-44 (amends ADR-42): what a takeover gate whose journal work is
     /// done recalls for an op on `keys` it cannot execute before it opens:
     /// exactly the generations an open root would recall for that op, and
@@ -4102,12 +4131,16 @@ impl Core {
                     .is_some_and(|raw| StreamView::of(&raw).non_stealable());
             let ns = d.non_stealable() || cut_kind_ns;
             // (A leaving node installs nothing: a grant that reached it
-            // before the root heard it leaves is released unheld.)
+            // before the root heard it leaves is released unheld. Nor does
+            // one that unmounts take up what it would only hand back:
+            // `unmount_release_rest` does that. A stream with a designation,
+            // or with rows under a cut, has something to ship.)
             // (Not a remnant: nothing executes under it, and its rows must
             // reach the log before the node may leave.)
+            let unmounts = self.dl.unmounting && Self::unmount_releases_whole(&st.subtrees);
             if self.dl.mine.contains_key(&d.gen)
                 || self.dl.epoch_active
-                || (self.dl.leave_self && !remnant)
+                || ((self.dl.leave_self || unmounts) && !remnant)
             {
                 continue;
             }
@@ -15318,24 +15351,21 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        // Plan 46 M1.3 step 7 (D-e): the holder's own release of a sticky
-        // subtree (a release row, no recall under way) keeps the placement
-        // from granting it straight back to that node on the window's old
-        // counts. (`kind()` is read before the dirs leave the stream.) A
-        // release that races a recall under way for the same stream records
-        // nothing: the recall decides.
+        // Plan 46 M1.3 step 7 (D-e): the holder's own release of a subtree
+        // (no recall under way; a row, or a cut for a stream it never took up)
+        // keeps the placement from granting it straight back to that node on
+        // the window's old counts: it may be unmounting. Not a designation,
+        // which the placement does not make. (`kind()` is read before the dirs
+        // leave the stream.) A release that races a recall under way for the
+        // same stream records nothing: the recall decides.
         if let Some(g) = self.dl.gens.get(&gen) {
-            if !g.ended
-                && cut.is_none()
-                && g.recall == RecallPhase::None
-                && g.kind() == DelegKind::Sticky
-            {
+            if !g.ended && g.recall == RecallPhase::None && g.kind() != DelegKind::Designated {
                 let until = now.wait.plus(self.cfg.placement_window_ms);
                 // A stream released whole (an unmount, a suspension, a
                 // release of everything) carries no dirs in its row: it
-                // gives up all it still holds.
+                // gives up all it still holds. So does a cut.
                 let mut held = dirs.to_vec();
-                if whole {
+                if whole || cut.is_some() {
                     held.extend(g.dir_list());
                 }
                 for dir in held {
@@ -17612,7 +17642,9 @@ impl Core {
         // done takes its inherited delegates' batches. `root_ends_recall`
         // stays as it was: it also gates `on_deleg_expiry`, and the gate
         // reclaims and seals nothing.
-        let usable = (self.root_ends_recall(now, gen) || self.gated_takes_stream(now, gen))
+        let usable = (self.root_ends_recall(now, gen)
+            || self.gated_takes_stream(now, gen)
+            || self.leaving_root_takes(now, &txs))
             && self.cfg.delegation;
         #[cfg(test)]
         let usable = usable && !(self.dl.test_refuse_own_batches && from == self.me());
@@ -18092,6 +18124,10 @@ impl Core {
                 ));
             }
             self.dl.abandoned_at.remove(&node);
+        }
+        // (Its holder would have to hand it back to a root that is gone.)
+        if self.dl.unmounting {
+            return Err("this node is unmounting; it grants nothing".into());
         }
         let own = node == self.me();
         if own && (kind != DelegKind::Sticky || source == GrantSource::Operator) {
@@ -19837,6 +19873,35 @@ impl Core {
 
     /// The sticky subtrees of stream `gen` this node holds and honours.
     fn sticky_held(&self, gen: u64, replica: &dyn Replica) -> BTreeSet<Ino> {
+        self.held_of(gen, replica, false, |kind| kind == SubtreeKind::Sticky)
+    }
+
+    /// Those an unmount hands back: nobody renews a grant once this node is
+    /// gone, and a root that takes over cannot end it without the root that
+    /// made it. A designation is the operator's, and meant to outlast the
+    /// node's absence: only `online` ends it.
+    fn unmount_releases(kind: SubtreeKind) -> bool {
+        kind != SubtreeKind::Designated
+    }
+
+    /// Whether an unmount has nothing to do for a stream of `subtrees` that is
+    /// not taken up, but to hand it back. (One without any has been.)
+    fn unmount_releases_whole(subtrees: &[(Ino, SubtreeKind)]) -> bool {
+        !subtrees.is_empty()
+            && subtrees
+                .iter()
+                .all(|(_, kind)| Self::unmount_releases(*kind))
+    }
+
+    /// The subtrees of stream `gen` this node holds whose kind is one of
+    /// `kinds`; those it honours, or also those it has only learned (`grown`).
+    fn held_of(
+        &self,
+        gen: u64,
+        replica: &dyn Replica,
+        grown: bool,
+        kinds: impl Fn(SubtreeKind) -> bool,
+    ) -> BTreeSet<Ino> {
         let me = self.me();
         let Some(d) = self.dl.mine.get(&gen) else {
             return BTreeSet::new();
@@ -19844,13 +19909,176 @@ impl Core {
         let table = replica.delegation_table();
         d.dirs
             .iter()
+            .chain(d.grown.keys().filter(|_| grown))
             .copied()
             .filter(|dir| {
                 table
                     .get(*dir)
-                    .is_some_and(|t| t.node == me && t.gen == gen && t.kind == SubtreeKind::Sticky)
+                    .is_some_and(|t| t.node == me && t.gen == gen && kinds(t.kind))
             })
             .collect()
+    }
+
+    /// The unmount's release goes on for as long as the node runs: what this
+    /// node learned it holds since the last look (a grant made before the root
+    /// knew) joins it. A stream never taken up is given back as a recall of it
+    /// would be, again until the log ends it.
+    ///
+    /// Returns whether the release is still to finish: the table lists a subtree
+    /// of this node's that an unmount hands back, or the log lacks the row of
+    /// one it released (which its own table forgets as soon as it is written). A
+    /// note that was sent says nothing: it may be lost, rows may be on their
+    /// way, and an epoch hands nothing back. A node that holds the lease ships
+    /// its rows itself, in the flush that follows. And without the bucket there
+    /// is no log to wait for. (The journal is looked at only while somebody waits
+    /// for the answer: `asked`, or a release under way.)
+    fn unmount_release_rest(
+        &mut self,
+        now: Now,
+        asked: bool,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        if !self.dl.unmounting {
+            return false;
+        }
+        let me = self.me();
+        let mut parts: BTreeMap<u64, BTreeSet<Ino>> = BTreeMap::new();
+        for gen in self.dl.mine.keys() {
+            let mut held = self.held_of(*gen, replica, true, Self::unmount_releases);
+            for named in self.dl.sticky_cmds.iter().filter_map(|c| c.parts.get(gen)) {
+                held.retain(|dir| !named.contains(dir));
+            }
+            if !held.is_empty() {
+                parts.insert(*gen, held);
+            }
+        }
+        if !parts.is_empty() {
+            let made_at = self.dl.step;
+            let cmds = &mut self.dl.sticky_cmds;
+            match cmds.iter_mut().find(|c| c.why == StickyEnd::Unmount) {
+                Some(c) => {
+                    for (gen, dirs) in parts {
+                        c.parts.entry(gen).or_default().extend(dirs);
+                    }
+                    c.made_at = made_at;
+                }
+                None => self.push_release(now, None, parts, StickyEnd::Unmount),
+            }
+        }
+        let table = replica.delegation_table();
+        let listed = table
+            .streams()
+            .filter(|s| s.node == me)
+            .any(|s| s.subtrees.iter().any(|(_, k)| Self::unmount_releases(*k)));
+        let waited = asked || (self.dl.sticky_cmds.iter()).any(|c| c.why == StickyEnd::Unmount);
+        let open = listed
+            || (waited
+                && self.lease.held.is_none()
+                && self.dl.unmount_reads_failed < 2
+                && replica.release_unlogged().unwrap_or(true));
+        if self.dl.epoch_active {
+            return open;
+        }
+        if open {
+            self.unmount_seeks_root(now, out);
+        }
+        // (Whole, as the sync does not take them up: see there.)
+        let unseen: Vec<(u64, Vec<Ino>)> = table
+            .streams()
+            .filter(|s| s.node == me && !self.dl.mine.contains_key(&s.gen))
+            .filter(|s| Self::unmount_releases_whole(&s.subtrees))
+            .map(|s| (s.gen, s.subtrees.iter().map(|(dir, _)| *dir).collect()))
+            .collect();
+        let resend = self.leave_resend_ms();
+        for (gen, dirs) in &unseen {
+            let sent = self.dl.handed_back.get(gen).map(|(_, at, _)| *at);
+            if sent.is_some_and(|at| now.wait.since(at) < resend) {
+                continue;
+            }
+            match self.holder_root() {
+                Some(root) => {
+                    self.release_subtrees(now, (root, None), *gen, dirs.clone(), replica, out)
+                }
+                None => {
+                    self.deleg_learn_root(now, out);
+                }
+            }
+        }
+        open
+    }
+
+    /// Nobody can take the release, so waiting for the bound would only hold the
+    /// unmount up: neither the bucket nor the root answers, or the root has left
+    /// and the store does not let another node follow it
+    /// ([`Config::single_writer`]). In an epoch nothing is handed back; only a
+    /// sticky grant, which ends by itself never, is worth waiting for its end.
+    fn unmount_gives_up(&self, replica: &dyn Replica) -> Option<&'static str> {
+        if self.lease.held.is_some() {
+            return None;
+        }
+        let left = |l: &replicix_objcas::Lease| {
+            l.released && l.holder != 0 && l.holder != self.cfg.node_id
+        };
+        if self.cfg.single_writer
+            && self.dl.unmount_lease_read
+            && self.lease.last_seen.as_ref().is_some_and(left)
+        {
+            return Some(NO_OTHER_ROOT);
+        }
+        if self.dl.epoch_active {
+            let sticky = (replica.delegation_table().streams())
+                .filter(|s| s.node == self.cfg.node_id)
+                .any(|s| s.subtrees.iter().any(|(_, k)| *k == SubtreeKind::Sticky));
+            return (!sticky).then_some(NO_LOG);
+        }
+        let root_answers = self
+            .root_node()
+            .and_then(|root| self.roster.links().get(&root))
+            .is_some_and(|l| l.connected);
+        (self.dl.unmount_reads_failed > 1 && !root_answers).then_some(NO_LOG)
+    }
+
+    /// An unmount waits for the root to take a release, and the root may have
+    /// left as well: nothing tells this node, whose own operations have ended.
+    /// So it reads the lease, at once and then every resend interval;
+    /// [`Core::leave_acquire_progress`] takes it if the root released it.
+    fn unmount_seeks_root(&mut self, now: Now, out: &mut Vec<Action>) {
+        let resend = self.leave_resend_ms();
+        if self.lease.held.is_some()
+            || self.acquiring()
+            || self
+                .dl
+                .unmount_read_at
+                .is_some_and(|at| now.wait.since(at) < resend)
+        {
+            return;
+        }
+        if self.deleg_learn_root(now, out) {
+            self.dl.unmount_read_at = Some(now.wait);
+        }
+    }
+
+    /// A release of `parts` by the holder's own decision; `op` is answered once
+    /// it is done.
+    fn push_release(
+        &mut self,
+        now: Now,
+        op: Option<OpId>,
+        parts: BTreeMap<u64, BTreeSet<Ino>>,
+        why: StickyEnd,
+    ) {
+        self.dl.sticky_cmds.push(StickyReleaseCmd {
+            op,
+            started: now.wait,
+            deadline: now.wait.plus(self.leave_wait_ms() as u64),
+            parts,
+            handover: false,
+            root: 0,
+            made_at: self.dl.step,
+            idle: 0,
+            why,
+        });
     }
 
     /// Whether a release of this node's is draining the subtree the keys lie
@@ -19909,7 +20137,14 @@ impl Core {
         let mut found: BTreeSet<Ino> = BTreeSet::new();
         let gens: Vec<u64> = self.dl.mine.keys().copied().collect();
         for gen in gens {
-            let mut pool = self.sticky_held(gen, replica);
+            let mut pool = match why {
+                StickyReleaseWhy::Unmount => {
+                    self.held_of(gen, replica, true, Self::unmount_releases)
+                }
+                StickyReleaseWhy::Command | StickyReleaseWhy::Suspend => {
+                    self.sticky_held(gen, replica)
+                }
+            };
             // (Subtrees a release in progress has named count: the command
             // is repeated, and waits for the same rows.)
             for c in &self.dl.sticky_cmds {
@@ -19942,7 +20177,7 @@ impl Core {
             });
             return;
         }
-        if parts.is_empty() {
+        if parts.is_empty() && !self.unmount_release_rest(now, true, replica, out) {
             out.push(Action::ControlDone {
                 op,
                 result: Ok(ControlOk::Text("this node holds no sticky grant".into())),
@@ -19956,21 +20191,12 @@ impl Core {
                 result: Ok(ControlOk::Text(format!("releasing {n} sticky subtree(s)"))),
             });
         }
-        self.dl.sticky_cmds.push(StickyReleaseCmd {
-            op: wait.then_some(op),
-            started: now.wait,
-            deadline: now.wait.plus(self.leave_wait_ms() as u64),
-            parts,
-            handover: false,
-            root: 0,
-            made_at: self.dl.step,
-            idle: 0,
-            why: match why {
-                StickyReleaseWhy::Command => StickyEnd::Command,
-                StickyReleaseWhy::Unmount => StickyEnd::Unmount,
-                StickyReleaseWhy::Suspend => StickyEnd::Suspend,
-            },
-        });
+        let why = match why {
+            StickyReleaseWhy::Command => StickyEnd::Command,
+            StickyReleaseWhy::Unmount => StickyEnd::Unmount,
+            StickyReleaseWhy::Suspend => StickyEnd::Suspend,
+        };
+        self.push_release(now, wait.then_some(op), parts, why);
         self.sticky_release_progress(now, replica, out);
     }
 
@@ -20078,8 +20304,13 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         self.deleg_release_over(now, replica);
+        let open = self.unmount_release_rest(now, false, replica, out);
         if self.dl.sticky_cmds.is_empty() {
             return;
+        }
+        // (Nobody may be left to take the release: a root that unmounted too.)
+        if self.dl.unmounting {
+            self.leave_acquire_progress(now, replica, out);
         }
         let mut cmds = std::mem::take(&mut self.dl.sticky_cmds);
         let mut keep = Vec::new();
@@ -20091,7 +20322,7 @@ impl Core {
                     c.parts.insert(gen, dirs);
                 }
             }
-            if c.parts.is_empty() {
+            if c.parts.is_empty() && !(open && c.why == StickyEnd::Unmount) {
                 self.stats.deleg_sticky_released_idle += c.idle;
                 if let Some(op) = c.op {
                     out.push(Action::ControlDone {
@@ -20101,7 +20332,11 @@ impl Core {
                 }
                 continue;
             }
-            if now.wait >= c.deadline {
+            let nobody = match c.why {
+                StickyEnd::Unmount => self.unmount_gives_up(replica),
+                _ => None,
+            };
+            if nobody.is_some() || now.wait >= c.deadline {
                 self.stats.deleg_sticky_releases_given_up += 1;
                 self.stats.deleg_sticky_idle_given_up += c.idle;
                 if c.handover {
@@ -20116,6 +20351,7 @@ impl Core {
                 }
                 tracing::warn!(
                     node = self.me(),
+                    left = ?c.parts,
                     "a release of sticky subtrees did not complete in time; the grants stay"
                 );
                 if let Some(op) = c.op {
@@ -20126,7 +20362,9 @@ impl Core {
                         "drop pending: the stream holds a decided `repair drop-held` whose \
                          record the log lacks, and no release goes before it"
                     } else {
-                        "the holder has not drained, or the root has not appended the release"
+                        nobody.unwrap_or(
+                            "the holder has not drained, or the root has not appended the release",
+                        )
                     };
                     out.push(Action::ControlDone {
                         op,
@@ -20181,7 +20419,9 @@ impl Core {
         let still: Vec<Ino> = dirs
             .iter()
             .copied()
-            .filter(|x| d.dirs.contains(x))
+            .filter(|x| {
+                d.dirs.contains(x) || (why == StickyEnd::Unmount && d.grown.contains_key(x))
+            })
             .collect();
         // Released (by this command's row, or a recall's): done once the
         // root has appended the row (the note is not pending any more).
@@ -20212,10 +20452,8 @@ impl Core {
                     )
             });
         let (inflight, refused, streamed) = (d.inflight.is_some(), d.refused, d.streamed_through);
-        let (non_stealable, all_held) = (
-            d.non_stealable,
-            still.len() == d.dirs.len() && d.grown.is_empty(),
-        );
+        let (non_stealable, all_held) =
+            (d.non_stealable, still.len() == d.dirs.len() + d.grown.len());
         let root = d.last_root.or_else(|| self.holder_root());
         let idx = replica.delegate_idx(gen);
         // A stream that cannot release by a row (a lost dependency, rows its
@@ -20287,7 +20525,10 @@ impl Core {
         }
         self.release_subtrees(now, (root, None), gen, still, replica, out);
         if let Some(d) = self.dl.mine.get(&gen) {
-            if dirs.iter().all(|x| !d.dirs.contains(x)) {
+            if dirs
+                .iter()
+                .all(|x| !d.dirs.contains(x) && !d.grown.contains_key(x))
+            {
                 self.stats.deleg_sticky_releases += 1;
                 if !d.stopped {
                     // (The stream lives on: MUST-1.)

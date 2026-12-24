@@ -1005,7 +1005,33 @@ command, with the drain and the row above):
   the command can be run again. The NetworkManager dispatcher script
   (`packaging/networkmanager/50-constellation-release`) calls it before a
   planned network change;
-- a clean unmount;
+- a clean unmount. It hands back placed grants as well: nobody renews them
+  once the node is gone, and if the root goes too, its successor can end them
+  only with that root's word. From its start on, the node takes no new grant (one
+  that still arrives is given back unused), and as the root it makes none. A
+  designation stays: only `constellation online` ends it. The release is done
+  once the log has it, rows that were still here first. If the root has left,
+  the node takes the released lease itself to write the end, which can make the
+  unmount longer: the takeover of the lease has to finish first (up to 40 s if
+  it hangs; then the lease runs out by itself, and another node waits for that).
+  A root that is unmounting as well still takes a release while its last flush
+  runs. If nobody takes the release in time, the unmount goes on, is not a clean
+  one, names the directories and asks to keep the state directory. It does not
+  wait when nobody can take it: the bucket is away (and no root answers, or an
+  epoch is on), or the root has left on a store without `If-Match`, where no other
+  node can have the lease. An end that was written here and is not in the log then
+  stays in the journal, and the next mount sends it. It holds no change, and it
+  names its own generation, so it does nothing to a later grant. (Without
+  `If-Match` it waits there until the last root takes the lease again, for a
+  change of its own: `status` shows one record of journal backlog on this node and
+  no error.) If the grant was a placed one the unmount is a clean one, also a
+  later one that still finds the end there (its log notes that): should the node
+  never come back, the
+  root ends the grant once its term is over, when the directory is next needed:
+  about 20 s after the node was last heard, or after the root started again (up to
+  26 s were seen). A sticky one has no term: the
+  others cannot write there until the node is mounted again, so the unmount is not
+  a clean one and names the directories;
 - a suspension or a shutdown: the node takes a delay inhibitor from
   systemd-logind and holds it until its suspension sequence has released the
   grants (within logind's `InhibitDelayMaxSec`; `packaging/systemd` raises

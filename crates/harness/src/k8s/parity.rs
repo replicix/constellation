@@ -577,6 +577,10 @@ pub const SKIPPED: &[(&str, Skip)] = &[
         Skip::Local(&[CTO_STRICT, NODES3, "unmounts a local daemon and reads its log"]),
     ),
     (
+        "unmount-together",
+        Skip::Local(&[NODES3, "unmounts local daemons and reads their logs"]),
+    ),
+    (
         "sticky-release-cmd",
         Skip::Local(&[CTO_STRICT, NODES3, "runs the CLI against a local daemon's state dir"]),
     ),

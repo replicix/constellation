@@ -48,7 +48,8 @@ pub use core::{
     beat_sent_ms, lease_may_carry, refused_outcome, resolve_epoch_claims, BeyondGapClass,
     BeyondGapNote, Config, Core, DelegRenewCert, EchoBound, EpochAckClaim, EpochClaimView,
     EpochState, HandEvent, InboxView, LeaseClaim, LockView, ShipState, Stats, StickyEnd,
-    ABANDONED_CODE, DELEG_READ_EPOCH_BASE, MAX_LATE_REQS, MAX_RELAYED_STAMPS,
+    ABANDONED_CODE, DELEG_READ_EPOCH_BASE, MAX_LATE_REQS, MAX_RELAYED_STAMPS, NO_LOG,
+    NO_OTHER_ROOT,
 };
 pub use event::{
     AbandonTarget, AheadGrants, Carrier, CasFailure, Control, DoubtFence, Echo, Event,

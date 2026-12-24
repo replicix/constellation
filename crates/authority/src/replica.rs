@@ -728,6 +728,9 @@ pub trait Replica {
     /// assigned the stream indices of, as their delegate
     /// (`Meta::journal_own_gens`).
     fn journal_own_gens(&self) -> Result<Vec<u64>, MetaError>;
+    /// Whether a release row of this node's own waits for the log
+    /// (`Meta::release_unlogged`).
+    fn release_unlogged(&self) -> Result<bool, MetaError>;
     /// [`Self::journal_own_gens`] where nothing can be refused.
     fn journal_own_gens_known(&self) -> Vec<u64>;
     /// This node assigned stream indices under `gen`: it is, or was, one of
@@ -2451,6 +2454,10 @@ impl Replica for Meta {
 
     fn journal_own_gens(&self) -> Result<Vec<u64>, MetaError> {
         Meta::journal_own_gens(self)
+    }
+
+    fn release_unlogged(&self) -> Result<bool, MetaError> {
+        Meta::release_unlogged(self)
     }
 
     fn journal_own_gens_known(&self) -> Vec<u64> {

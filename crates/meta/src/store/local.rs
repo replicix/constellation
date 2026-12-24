@@ -2136,6 +2136,7 @@ impl Meta {
         // generation the takeover gate ended: `set_release` refuses anything
         // but release records, before a row.
         let _d = journal::PendingDelegate::set_release(gen, deps, records)?;
+        self.note_sticky_release(records, gen)?;
         // WP6.2b: a whole release marks the stream in this transaction.
         let whole = records
             .iter()
@@ -2152,6 +2153,26 @@ impl Meta {
         // (The row is in the stream now: it ends it, and the fence stays even
         // if its index can't be read.)
         self.delegate_idx(gen)
+    }
+
+    /// Which subtrees that `records` release are sticky, before the row makes the
+    /// table forget them ([`StickyReleased`]). In a transaction of its own:
+    /// without the row the note says nothing.
+    fn note_sticky_release(&self, records: &[LogRecord], gen: u64) -> Result<(), MetaError> {
+        let table = self.delegation_table_folded();
+        let sticky: std::collections::BTreeSet<Ino> = table
+            .streams()
+            .filter(|s| s.gen == gen)
+            .flat_map(|s| s.subtrees)
+            .filter(|(_, kind)| *kind == crate::record::SubtreeKind::Sticky)
+            .map(|(dir, _)| dir)
+            .collect();
+        if sticky.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.db.write_tx();
+        note_sticky_release_tx(&mut tx, &self.local, records, gen, &sticky)?;
+        Ok(tx.commit()?)
     }
 
     /// The end of this node's stream `gen` for a release that writes no row
@@ -4473,6 +4494,150 @@ mod root_substitution_tests {
 
     /// ADR-64 fixture: a store holding `/d` and `/e` as one placed stream
     /// `(1, 5)`.
+    /// A node unmounted before the log had the end of its delegation. The end is
+    /// told from a change by its records, and it does nothing once the directory
+    /// has been given to another node: not on the node's own disk, where the log
+    /// takes it away, and not in a log that gets it late.
+    #[test]
+    fn a_release_left_behind_ends_nothing_but_its_own_generation() {
+        use crate::record::{SubtreeGrant, SubtreeKind};
+        let (meta, d, e) = cut_fixture();
+        let end = |dir| LogRecord::SubtreeReleased {
+            node: 1,
+            gen: 5,
+            dir,
+            at: 0,
+        };
+        assert!(!meta.release_unlogged().unwrap());
+        meta.delegate_release(&[end(d)], 5, Default::default())
+            .unwrap();
+        let left = meta.unshipped().unwrap();
+        assert!(left.only_releases(), "{left:?}");
+        assert_eq!((left.journal, left.releases), (1, 1));
+        assert!(meta.release_unlogged().unwrap());
+        // A refusal in the same stream is somebody's outcome, no release.
+        let rid = Rid {
+            node: 3,
+            incarnation: 1,
+            seq: 1,
+        };
+        meta.delegate_refusal(
+            rid,
+            constellation_types::Code::ReadOnly,
+            5,
+            Default::default(),
+        )
+        .unwrap();
+        let left = meta.unshipped().unwrap();
+        assert!(!left.only_releases(), "{left:?}");
+        assert_eq!(left.releases, 1);
+
+        let (meta, ..) = cut_fixture();
+        meta.delegate_release(&[end(d), end(e)], 5, Default::default())
+            .unwrap();
+        let regrant = [
+            LogRecord::DelegateNodeEnded {
+                node: 1,
+                gen: 5,
+                through: 0,
+            },
+            LogRecord::DelegateNode {
+                node: 2,
+                gen: 6,
+                dirs: vec![SubtreeGrant {
+                    dir: d,
+                    kind: SubtreeKind::Placed,
+                }],
+            },
+        ];
+        meta.apply_segment(1, 1, &regrant, &crate::replay::TouchSet::default())
+            .unwrap();
+        let holder = |meta: &Meta| meta.delegation_table().get(d).map(|t| (t.node, t.gen));
+        assert_eq!(holder(&meta), Some((2, 6)));
+        let left = meta.unshipped().unwrap();
+        assert!(left.own_is_empty(), "the log took the row away: {left:?}");
+
+        let (late, ..) = cut_fixture();
+        late.apply_records(&regrant).unwrap();
+        late.apply_records(&[LogRecord::ReleaseCut {
+            node: 1,
+            gen: 5,
+            dirs: vec![d],
+            at: 0,
+        }])
+        .unwrap();
+        late.apply_records(&[end(d)]).unwrap();
+        late.apply_records(&[LogRecord::StreamReleased {
+            node: 1,
+            gen: 5,
+            through: 1,
+        }])
+        .unwrap();
+        assert_eq!(holder(&late), Some((2, 6)));
+    }
+
+    /// A release row that is left says of which kind the subtree was: a sticky
+    /// grant ends with that row only. Also for one that was cut first; and no
+    /// longer once the log has ended the stream.
+    #[test]
+    fn a_release_of_a_sticky_subtree_left_behind_is_known_as_one() {
+        use crate::record::{SubtreeGrant, SubtreeKind};
+        for whole in [false, true] {
+            let (meta, d, e) = cut_fixture();
+            let grant = |dir, kind| SubtreeGrant { dir, kind };
+            let grants = [
+                LogRecord::DelegateNodeEnded {
+                    node: 1,
+                    gen: 5,
+                    through: 0,
+                },
+                LogRecord::DelegateNode {
+                    node: 1,
+                    gen: 6,
+                    dirs: vec![grant(d, SubtreeKind::Sticky), grant(e, SubtreeKind::Placed)],
+                },
+            ];
+            meta.apply_segment(1, 1, &grants, &crate::replay::TouchSet::default())
+                .unwrap();
+            let end = |dir| LogRecord::SubtreeReleased {
+                node: 1,
+                gen: 6,
+                dir,
+                at: 0,
+            };
+            let release = |rows: &[LogRecord]| {
+                meta.delegate_release(rows, 6, Default::default()).unwrap();
+                assert!(meta.unshipped().unwrap().only_releases());
+                meta.sticky_releases_unlogged().unwrap()
+            };
+            let both = std::collections::BTreeSet::from([d]);
+            if whole {
+                let row = LogRecord::StreamReleased {
+                    node: 1,
+                    gen: 6,
+                    through: 1,
+                };
+                assert_eq!(release(&[row]), both);
+            } else {
+                assert!(release(&[end(e)]).is_empty(), "a placed one");
+                meta.delegate_cut(1, 6, &[d], 1, Default::default())
+                    .unwrap();
+                assert!(meta.sticky_releases_unlogged().unwrap().is_empty());
+                assert_eq!(release(&[end(d)]), both);
+            }
+            let ended = LogRecord::DelegateNodeEnded {
+                node: 1,
+                gen: 6,
+                through: 3,
+            };
+            meta.apply_segment(2, 1, &[ended], &crate::replay::TouchSet::default())
+                .unwrap();
+            assert!(meta.sticky_releases_unlogged().unwrap().is_empty());
+            let noted = sticky_released_tx(&meta.db.read_tx(), &meta.local, 6).unwrap();
+            assert!(noted.single.is_empty() && noted.whole.is_empty());
+        }
+    }
+
     fn cut_fixture() -> (Meta, Ino, Ino) {
         let meta = Meta::open_in_memory().unwrap();
         let (d, e) = ((3 << 40) | 900, (3 << 40) | 901);
@@ -5706,11 +5871,65 @@ pub(crate) fn clear_released_whole_tx(
     local: &SingleWriterTxKeyspace,
     gen: u64,
 ) -> Result<(), MetaError> {
-    let key = deleg_released_whole_key(gen);
-    if kv_get_tx(&*tx, local, &key)?.is_some() {
-        tx.remove(local, key.into_bytes());
+    for key in [
+        deleg_released_whole_key(gen),
+        deleg_released_sticky_key(gen),
+    ] {
+        if tx.get(local, key.as_bytes())?.is_some() {
+            tx.remove(local, key.into_bytes());
+        }
     }
     Ok(())
+}
+
+/// `local` kv: this node's releases of sticky subtrees in one stream. The row
+/// doesn't say the kind and the table forgets it with the row, but an unmount
+/// that leaves the row here has to say so: a placed grant ends by itself, a
+/// sticky one only with the row. Read together with the journal's rows, so what
+/// is left of it after they reached the log says nothing. Goes with the
+/// released-whole mark ([`clear_released_whole_tx`]).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StickyReleased {
+    /// One by one (`SubtreeReleased`).
+    pub single: std::collections::BTreeSet<Ino>,
+    /// With the whole stream (`StreamReleased`).
+    pub whole: std::collections::BTreeSet<Ino>,
+}
+
+fn deleg_released_sticky_key(gen: u64) -> String {
+    format!("deleg_released_sticky:{gen}")
+}
+
+/// `records` release `sticky` (the sticky ones of the stream) or a part of it.
+fn note_sticky_release_tx(
+    tx: &mut SingleWriterWriteTx,
+    local: &SingleWriterTxKeyspace,
+    records: &[LogRecord],
+    gen: u64,
+    sticky: &std::collections::BTreeSet<Ino>,
+) -> Result<(), MetaError> {
+    let mut noted = sticky_released_tx(&*tx, local, gen)?;
+    for record in records {
+        match record {
+            LogRecord::SubtreeReleased { dir, .. } => noted.single.extend(sticky.get(dir)),
+            LogRecord::StreamReleased { .. } => noted.whole.extend(sticky),
+            _ => {}
+        }
+    }
+    let row = postcard::to_allocvec(&noted)?;
+    tx.insert(local, deleg_released_sticky_key(gen).into_bytes(), row);
+    Ok(())
+}
+
+pub(crate) fn sticky_released_tx(
+    r: &impl Readable,
+    local: &SingleWriterTxKeyspace,
+    gen: u64,
+) -> Result<StickyReleased, MetaError> {
+    match r.get(local, deleg_released_sticky_key(gen).as_bytes())? {
+        Some(v) => Ok(crate::record::from_bytes_exact(&v)?),
+        None => Ok(StickyReleased::default()),
+    }
 }
 
 pub(crate) fn released_whole_tx(

@@ -99,7 +99,8 @@ pub use deleg_windows::{
 };
 pub(crate) use delegate::STICKY_HOLD_MAX_MS;
 pub use delegate::{
-    DelegKind, DelegRenewCert, DelegView, RecallPhase, StickyEnd, StickyStreamView,
+    DelegKind, DelegRenewCert, DelegView, RecallPhase, StickyEnd, StickyStreamView, NO_LOG,
+    NO_OTHER_ROOT,
 };
 use hold::{Adopt, EpochAsk, HoldRecState};
 pub use hold::{CloseWaits, HoldKey, HoldRecord, Reclaim};
@@ -5708,6 +5709,14 @@ impl Core {
             S3For::LearnHolder(rid) => self.on_holder_learned(now, rid, op, result, replica, out),
             S3For::RefreshHolder => {
                 self.deleg_root_read_done(op);
+                self.dl.unmount_reads_failed = match &result {
+                    S3Result::LeaseGet(Err(_)) if self.dl.unmounting => {
+                        self.dl.unmount_reads_failed + 1
+                    }
+                    _ => 0,
+                };
+                self.dl.unmount_lease_read |=
+                    self.dl.unmounting && matches!(&result, S3Result::LeaseGet(Ok(_)));
                 if let S3Result::LeaseGet(Ok(Some((lease, _)))) = result {
                     self.lease.note_object(&lease);
                     self.deleg_rootless_acquire(now, replica, out);

@@ -1487,6 +1487,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: m11::sticky_release_on_unmount,
     },
     Scenario {
+        name: "unmount-together",
+        desc: "2 and 3 nodes that unmount one right after the other, one of them with a delegation (d1): the holder first, the root first (4 rounds each), all at once (20 rounds); every daemon exits 0 within 10 s and logs no ERROR, and after a new mount every node has all files and locks and writes in d1 at once",
+        requires: &[],
+        caps: &[],
+        run: m11::unmount_together,
+    },
+    Scenario {
         name: "sticky-release-cmd",
         desc: "plan 46 M1.3 step 6: `constellation release --dirs /d1 --wait` on the sticky holder of d1 (b), which stays mounted, returns once the root has the release row: d1 has left the root's table, c writes into it at once, b's files are on every node; a second release finds nothing and exits 0, a path that is no grant exits non-zero",
         requires: &[],

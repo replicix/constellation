@@ -3,9 +3,13 @@
 //! node identities). A directory is removed only when this shows that
 //! nothing is lost with it; every error means "keep it".
 
+use super::local::{decode_tx_key, read_journal_txs, sticky_released_tx, tx_key, JournalTx};
 use super::spec::{self, FwdKind, SpecKind};
 use super::{read_faults, Meta};
+use crate::delegation::DelegationTable;
 use crate::error::MetaError;
+use crate::record::{LogRecord, SubtreeKind};
+use constellation_fs_core::Ino;
 use fjall::Readable;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -29,6 +33,9 @@ const STREAM_ACKED: &str = "stream_acked";
 pub struct Unshipped {
     /// Journal rows.
     pub journal: u64,
+    /// Those of them that only end a delegation of this node's
+    /// ([`Meta::journal_releases_at`]).
+    pub releases: u64,
     /// Chunks owed to the bucket.
     pub uploads: u64,
     /// Stranded operations waiting to be run again.
@@ -36,6 +43,9 @@ pub struct Unshipped {
     /// Transactions held for other nodes (backup tails, member copies, streams
     /// acknowledged in a continuation epoch).
     pub held_for_others: u64,
+    /// Those of them that only end a delegation ([`HeldForOthers::placed_ends`]
+    /// and [`HeldForOthers::sticky_ends`]).
+    pub held_releases: u64,
     /// Operations another node answered that the log does not show yet
     /// ([`Meta::forwarded_awaiting_log`], without the replays).
     pub awaiting_log: u64,
@@ -44,6 +54,12 @@ pub struct Unshipped {
 impl Unshipped {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The transactions held for other nodes without the ends of delegations: no
+    /// program was answered for one of those.
+    pub fn held_changes(&self) -> u64 {
+        self.held_for_others.saturating_sub(self.held_releases)
     }
 
     /// The changes made on this node that only it has (without the chunks,
@@ -55,6 +71,13 @@ impl Unshipped {
     /// Nothing of this node's own is left that only it has.
     pub fn own_is_empty(&self) -> bool {
         self.own_changes() == 0 && self.uploads == 0
+    }
+
+    /// Nothing of this node's own is left but ends of its delegations. They hold
+    /// no change of anybody's: a file system without them has every file as it
+    /// is, and each one names a generation, which no later grant shares.
+    pub fn only_releases(&self) -> bool {
+        self.journal == self.releases && self.replays == 0 && self.uploads == 0
     }
 }
 
@@ -80,12 +103,40 @@ pub struct HeldForOthers {
     pub epochs: BTreeMap<u64, u64>,
     /// As a delegate's backup, by generation.
     pub streams: BTreeMap<u64, u64>,
+    /// Of [`Self::streams`], those that only end placed grants. Nothing is lost
+    /// with the last copy of one: the grant ends by itself.
+    pub placed_ends: u64,
+    /// Of [`Self::streams`], those that only end grants, a sticky one or a
+    /// designation among them, by the delegate: only the row ends that. The
+    /// delegate keeps it until the log has it.
+    pub sticky_ends: BTreeMap<u64, u64>,
 }
 
 impl HeldForOthers {
     pub fn total(&self) -> u64 {
         self.root + self.epochs.values().sum::<u64>() + self.streams.values().sum::<u64>()
     }
+}
+
+/// Whose grants the release-class `records` of stream `gen` end, and whether one
+/// of them does not end by itself, by the `table` of a node that has not applied
+/// them. `None`: it does not list one of them, so what they end is unknown.
+fn only_ends(table: &DelegationTable, gen: u64, records: &[LogRecord]) -> Option<(u64, bool)> {
+    let node = table.node_of_gen(gen)?;
+    let kinds: BTreeMap<Ino, SubtreeKind> = table.stream(node, gen)?.subtrees.into_iter().collect();
+    let mut stays = false;
+    for record in records {
+        let dirs: Vec<Ino> = match record {
+            LogRecord::SubtreeReleased { dir, .. } => vec![*dir],
+            LogRecord::ReleaseCut { dirs, .. } => dirs.clone(),
+            LogRecord::StreamReleased { .. } => kinds.keys().copied().collect(),
+            _ => return None,
+        };
+        for dir in dirs {
+            stays |= *kinds.get(&dir)? != SubtreeKind::Placed;
+        }
+    }
+    (!records.is_empty()).then_some((node, stays))
 }
 
 /// What a node held at one moment of the rows other nodes streamed to it
@@ -200,6 +251,11 @@ impl Meta {
     /// back (queued, answered by another node, queued again, journaled), so
     /// between two readings, in any order, it could be in neither.
     pub fn unshipped(&self) -> Result<Unshipped, MetaError> {
+        Ok(self.unshipped_and_ends()?.0)
+    }
+
+    /// The same, and [`HeldForOthers::sticky_ends`] of the same snapshot.
+    pub fn unshipped_and_ends(&self) -> Result<(Unshipped, BTreeMap<u64, u64>), MetaError> {
         let r = self.db.read_tx();
         let acked = self.stream_acked_at(&r)?;
         let streamed = self.committed_streamed_at(&r)?;
@@ -210,13 +266,85 @@ impl Meta {
         read_faults::check("replay queue")?;
         let replays = spec::read_pending_replays(&r, self)?;
         let awaiting = |kind: &FwdKind| matches!(kind, FwdKind::Shadow | FwdKind::StreamedOwn);
-        Ok(Unshipped {
+        let held = self.held_for_others_at(&r)?;
+        let unshipped = Unshipped {
             journal: self.journal_len_at(&r)?,
+            releases: self.journal_releases_at(&r)?,
             uploads: self.pending_upload_count_at(&r)?,
             replays: replays.len() as u64,
-            held_for_others: streamed.count() as u64 + self.held_for_others_at(&r)?.total(),
+            held_for_others: streamed.count() as u64 + held.total(),
+            held_releases: held.placed_ends + held.sticky_ends.values().sum::<u64>(),
             awaiting_log: answered.iter().filter(|(_, kind)| awaiting(kind)).count() as u64,
-        })
+        };
+        Ok((unshipped, held.sticky_ends))
+    }
+
+    /// The journal rows of transactions that are releases or cuts of a delegation
+    /// and nothing else. Judged by the records themselves. (This node's own, or
+    /// as the root its append of a delegate's, which still has it.)
+    fn journal_releases_at(&self, r: &impl Readable) -> Result<u64, MetaError> {
+        let mut n = 0;
+        for (first, tx) in read_journal_txs(r, self)? {
+            n += self.tx_only_releases(r, first, &tx)?;
+        }
+        Ok(n)
+    }
+
+    /// The rows of one transaction if they are all releases or cuts, else 0.
+    fn tx_only_releases(
+        &self,
+        r: &impl Readable,
+        first: u64,
+        tx: &JournalTx,
+    ) -> Result<u64, MetaError> {
+        let rows = super::local::journal_records(r, self, first, tx.last)?;
+        let all = rows.iter().all(|(_, record)| record.is_release_class());
+        Ok(if all { rows.len() as u64 } else { 0 })
+    }
+
+    /// Whether the journal holds the end of a delegation of this node's that the
+    /// log lacks ([`Unshipped::releases`]). From the newest row back: a release
+    /// ends the writing in its subtree, so few rows come after it, and only the
+    /// answer "none" reads the whole journal.
+    pub fn release_unlogged(&self) -> Result<bool, MetaError> {
+        let r = self.db.read_tx();
+        let from = super::journal::acked_watermark(&r, &self.local)?.saturating_add(1);
+        for guard in r.range(&self.journal_tx, tx_key(from)..).rev() {
+            let (k, v) = guard.into_inner()?;
+            let tx: JournalTx = crate::record::from_bytes_exact(&v)?;
+            if self.tx_only_releases(&r, decode_tx_key(&k)?, &tx)? > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The sticky subtrees this node released and whose release the log lacks:
+    /// for everybody else they are still its own, and nothing but the row ends
+    /// that. (Its own table forgot them with the row, see
+    /// [`super::local::StickyReleased`].)
+    pub fn sticky_releases_unlogged(&self) -> Result<BTreeSet<Ino>, MetaError> {
+        let r = self.db.read_tx();
+        let mut dirs = BTreeSet::new();
+        for (first, tx) in read_journal_txs(&r, self)? {
+            if tx.appended {
+                // Another node's: that node has the row as well.
+                continue;
+            }
+            for (_, record) in super::local::journal_records(&r, self, first, tx.last)? {
+                match record {
+                    LogRecord::SubtreeReleased { gen, dir, .. } => {
+                        let sticky = sticky_released_tx(&r, &self.local, gen)?;
+                        dirs.extend(sticky.single.get(&dir));
+                    }
+                    LogRecord::StreamReleased { gen, .. } => {
+                        dirs.extend(sticky_released_tx(&r, &self.local, gen)?.whole);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(dirs)
     }
 
     /// The nodes that answered the [`Unshipped::awaiting_log`] operations, as
@@ -254,6 +382,7 @@ impl Meta {
         super::backup::injected_read_fault()?;
         let mut held = HeldForOthers::default();
         let mut logged = (0, 0);
+        let mut table = None;
         // (A tail is trimmed after its segment is applied, not with it.)
         let applied = super::applied_pos_at(r, &self.local)?;
         let in_log = |epoch, last| applied.is_some_and(|p| p.epoch == epoch && last <= p.jseq);
@@ -268,6 +397,17 @@ impl Meta {
                 }
                 if idx > logged.1 {
                     *held.streams.entry(gen).or_default() += 1;
+                    let tx: crate::DelegateTx = crate::record::from_bytes_exact(&value)?;
+                    if tx.records.iter().all(LogRecord::is_release_class) {
+                        if table.is_none() {
+                            table = Some(crate::delegation::read_table_tx(r, self)?);
+                        }
+                        match table.as_ref().and_then(|t| only_ends(t, gen, &tx.records)) {
+                            Some((node, true)) => *held.sticky_ends.entry(node).or_default() += 1,
+                            Some((_, false)) => held.placed_ends += 1,
+                            None => {}
+                        }
+                    }
                 }
             } else if slot >= super::member::MEMBER_COPY_BASE {
                 if !super::member::is_hole(&value)? {
@@ -607,6 +747,7 @@ mod tests {
             root: 1,
             epochs: [(3, 1)].into(),
             streams: [(7, 3), (8, 1)].into(),
+            ..Default::default()
         };
         assert_eq!(meta.held_for_others().unwrap(), held);
         assert_eq!(held.total(), 6);
@@ -619,6 +760,104 @@ mod tests {
         }
         meta.kv_set(&key, "three").unwrap();
         meta.held_for_others().unwrap_err();
+    }
+
+    /// A copy of a delegate's row that only ends grants is told apart by what it
+    /// ends, as far as this node's table says, and a row with a change in it, or a
+    /// change before or after the end, counts as ever.
+    #[test]
+    fn a_held_end_of_a_delegation_is_told_by_its_kind() {
+        use crate::record::SubtreeGrant;
+        use crate::DelegateTx;
+        let (placed, sticky) = (5, 6);
+        let grant = |node, gen, dirs: &[(u64, SubtreeKind)]| LogRecord::DelegateNode {
+            node,
+            gen,
+            dirs: (dirs.iter())
+                .map(|(dir, kind)| SubtreeGrant {
+                    dir: *dir,
+                    kind: *kind,
+                })
+                .collect(),
+        };
+        let one = |dir| LogRecord::SubtreeReleased {
+            node: 2,
+            gen: 8,
+            dir,
+            at: 1,
+        };
+        let cut = |dirs: &[u64]| LogRecord::ReleaseCut {
+            node: 2,
+            gen: 8,
+            dirs: dirs.to_vec(),
+            at: 1,
+        };
+        let all = |node, gen| LogRecord::StreamReleased {
+            node,
+            gen,
+            through: 1,
+        };
+        let row = || {
+            vec![LogRecord::Completed {
+                rid: crate::Rid {
+                    node: 1,
+                    incarnation: 1,
+                    seq: 1,
+                },
+            }]
+        };
+        let change = || row().remove(0);
+        // What the rows of the stream are, and then: held in all, ends of placed
+        // grants, ends of others.
+        type Case = (u64, Vec<Vec<LogRecord>>, (u64, u64, u64));
+        let cases: Vec<Case> = vec![
+            (8, vec![vec![one(placed)]], (1, 1, 0)),
+            (8, vec![vec![one(sticky)]], (1, 0, 1)),
+            (8, vec![vec![cut(&[placed])], vec![one(placed)]], (2, 2, 0)),
+            (8, vec![vec![cut(&[placed, sticky])]], (1, 0, 1)),
+            (8, vec![vec![all(2, 8)]], (1, 0, 1)),
+            (9, vec![vec![all(2, 9)]], (1, 1, 0)),
+            (8, vec![vec![one(7)]], (1, 0, 0)),
+            (10, vec![vec![all(2, 10)]], (1, 0, 0)),
+            (8, vec![vec![one(placed), change()]], (1, 0, 0)),
+            (8, vec![vec![change()], vec![one(placed)]], (2, 1, 0)),
+            (8, vec![vec![one(placed)], vec![change()]], (2, 1, 0)),
+        ];
+        for (gen, rows, (total, placed_ends, sticky_ends)) in cases {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.apply_records(&[
+                grant(
+                    2,
+                    8,
+                    &[(placed, SubtreeKind::Placed), (sticky, SubtreeKind::Sticky)],
+                ),
+                grant(2, 9, &[(11, SubtreeKind::Placed)]),
+            ])
+            .unwrap();
+            let txs: Vec<DelegateTx> = (1..)
+                .zip(&rows)
+                .map(|(idx, records)| DelegateTx {
+                    idx,
+                    rid: None,
+                    records: records.clone(),
+                    deps: Default::default(),
+                })
+                .collect();
+            meta.deleg_backup_append(gen, 0, &txs).unwrap();
+            let held = meta.held_for_others().unwrap();
+            assert_eq!(held.total(), total, "{rows:?}");
+            assert_eq!(held.placed_ends, placed_ends, "{rows:?}");
+            let by_node = BTreeMap::from_iter((sticky_ends > 0).then_some((2, sticky_ends)));
+            assert_eq!(held.sticky_ends, by_node, "{rows:?}");
+            let (unshipped, ends) = meta.unshipped_and_ends().unwrap();
+            assert_eq!(unshipped.held_for_others, total, "{rows:?}");
+            assert_eq!(
+                unshipped.held_changes(),
+                total - placed_ends - sticky_ends,
+                "{rows:?}"
+            );
+            assert_eq!(ends, by_node);
+        }
     }
 
     #[test]

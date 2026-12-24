@@ -60038,6 +60038,16 @@ fn delegate_learning_a_streamed_grant_of(
     h.core.cfg.delegation = true;
     h.core.cfg.p2p = true;
     h.core.lease.cached_holder = Some(1);
+    let (records, dir) = learn_a_streamed_grant(&h, committed, kind);
+    (h, records, dir)
+}
+
+/// The root (node 1) streams node 3 its grant of `/d` (generation 7).
+fn learn_a_streamed_grant(
+    h: &Harness,
+    committed: bool,
+    kind: constellation_meta::SubtreeKind,
+) -> (Vec<LogRecord>, constellation_fs_core::Ino) {
     let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
     let records = vec![
         LogRecord::Mkdir {
@@ -60053,7 +60063,7 @@ fn delegate_learning_a_streamed_grant_of(
     ];
     crate::replica::Replica::install_streamed(&h.meta, 1, 1, 1, 2, &records, committed, (0, 0))
         .unwrap();
-    (h, records, dir)
+    (records, dir)
 }
 
 /// Plan 46 M1.2 step 8b (M1.0 answer 4, `sticky_answers_before_grant_
@@ -97552,6 +97562,32 @@ mod step9_one_stream_per_node {
         assert!(h.core.dl.gens.is_empty());
     }
 
+    /// So does the release of a placed one, by its row or by a cut: its holder
+    /// may be unmounting. A recall's does not.
+    #[test]
+    fn a_holders_release_of_a_placed_grant_is_remembered() {
+        for (cut, recalled) in [
+            (None, false),
+            (Some((0, false, false)), false),
+            (None, true),
+        ] {
+            let (mut h, dirs) = root_with_peer(Some(1));
+            let mut out = Vec::new();
+            let gen = h
+                .core
+                .delegate_dir(h.clk(), dirs[1], 2, DelegKind::Placed, &h.meta, &mut out)
+                .unwrap();
+            if recalled {
+                h.core.dl.gens.get_mut(&gen).unwrap().recall = RecallPhase::Sent;
+            }
+            let whole = cut.is_none();
+            h.core
+                .root_release_appended(h.clk(), gen, &[], whole, cut, &h.meta, &mut out);
+            let kept = h.core.pl.released.get(&dirs[1]).map(|(n, _)| *n);
+            assert_eq!(kept, (!recalled).then_some(2), "cut {cut:?}");
+        }
+    }
+
     /// D-e: a holder's own release of a sticky subtree keeps the placement
     /// from granting it straight back to that node for one window, and does
     /// not hold back another node.
@@ -101122,6 +101158,142 @@ mod step9_one_stream_per_node {
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
         assert!(h.core.dl.mine.contains_key(&7));
+    }
+
+    /// Nor does one that unmounts, whether the grant came before the drain or
+    /// after: it is given back, again while the root does not hear it, and the
+    /// drain waits until the log has its end.
+    #[test]
+    fn an_unmounting_node_gives_back_a_grant_it_never_took_up() {
+        for late in [false, true] {
+            let mut h = Harness::new(3);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            h.core.lease.cached_holder = Some(1);
+            let grant = |h: &Harness| {
+                learn_a_streamed_grant(h, true, constellation_meta::SubtreeKind::Placed);
+            };
+            if !late {
+                grant(&h);
+            }
+            let mut out = h.step(Event::Control {
+                op: OpId(6),
+                req: Control::StickyRelease {
+                    dirs: Vec::new(),
+                    wait: true,
+                    why: crate::event::StickyReleaseWhy::Unmount,
+                },
+            });
+            let answered = |out: &[Action]| {
+                out.iter()
+                    .any(|a| matches!(a, Action::ControlDone { op, .. } if *op == OpId(6)))
+            };
+            assert_eq!(answered(&out), late, "{out:?}");
+            if late {
+                grant(&h);
+                h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            }
+            assert!(h.core.dl.mine.is_empty(), "a node that unmounts took it up");
+            // (Lost on the way.)
+            for _ in 0..2 {
+                let (now, mut out) = (h.clk(), Vec::new());
+                h.core.sticky_release_progress(now, &h.meta, &mut out);
+                h.advance(h.core.leave_resend_ms() as u64);
+            }
+            let mut out = Vec::new();
+            h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+            assert!(!sends(&out).is_empty(), "late {late}: not given back again");
+            assert_eq!(h.core.stats.deleg_release_rowless_unseen, 1);
+            if !late {
+                let ended = LogRecord::DelegateNodeEnded {
+                    node: 3,
+                    gen: 7,
+                    through: 0,
+                };
+                Replica::install_streamed(&h.meta, 1, 1, 3, 3, &[ended], true, (0, 0)).unwrap();
+                h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+                assert!(answered(&out), "{out:?}");
+            }
+        }
+    }
+
+    /// A designation outlasts the unmount, so its stream is taken up for the
+    /// rows it may have; one that the holder has given back whole is left alone.
+    #[test]
+    fn an_unmounting_node_takes_up_a_designation() {
+        use constellation_meta::SubtreeKind::{Designated, Placed};
+        for (kind, taken) in [(Designated, true), (Placed, false)] {
+            let mut h = Harness::new(3);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            h.core.lease.cached_holder = Some(1);
+            h.core.dl.unmounting = true;
+            learn_a_streamed_grant(&h, true, kind);
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            assert_eq!(h.core.dl.mine.contains_key(&7), taken, "{kind:?}");
+            h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+            let given_back = h.core.stats.deleg_release_rowless_unseen;
+            assert_eq!(given_back, u64::from(!taken), "{kind:?}");
+        }
+        let mut h = Harness::new(3);
+        h.core.lease.cached_holder = Some(1);
+        h.core.dl.unmounting = true;
+        learn_a_streamed_grant(&h, true, Placed);
+        let released = [LogRecord::StreamReleased {
+            node: 3,
+            gen: 7,
+            through: 0,
+        }];
+        Replica::install_streamed(&h.meta, 1, 1, 3, 3, &released, true, (0, 0)).unwrap();
+        let mut out = Vec::new();
+        h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+        assert_eq!(h.core.stats.deleg_release_rowless_unseen, 0, "{out:?}");
+    }
+
+    /// A directory that has joined the stream but is not honoured yet goes back
+    /// with the rest.
+    #[test]
+    fn an_unmount_hands_back_a_grown_directory() {
+        let (mut h, _, a) = delegate_learning_a_streamed_grant(true);
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let (_, req, _) = renewal_sent(&out).expect("no first renewal");
+        h.step(renewed(&h, req, 7, 5_000));
+        let (b, mk) = mkdir(&h, "e");
+        let grow = [mk, LogRecord::delegate_one(3, 7, b, SubtreeKind::Placed)];
+        Replica::install_streamed(&h.meta, 1, 1, 3, 4, &grow, true, (0, 0)).unwrap();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let d = &h.core.dl.mine[&7];
+        assert!(d.dirs.contains(&a) && d.grown.contains_key(&b), "setup");
+        h.step(Event::Control {
+            op: OpId(6),
+            req: Control::StickyRelease {
+                dirs: Vec::new(),
+                wait: true,
+                why: crate::event::StickyReleaseWhy::Unmount,
+            },
+        });
+        let mut out = Vec::new();
+        h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+        let d = &h.core.dl.mine[&7];
+        assert!(d.dirs.is_empty() && d.grown.is_empty(), "{:?}", d.grown);
+        assert_eq!(h.meta.delegation_table().iter().count(), 0);
+    }
+
+    /// A root that unmounts makes no grant: it would be gone before the grant
+    /// is given back.
+    #[test]
+    fn an_unmounting_root_grants_nothing() {
+        let (mut h, dir) = root_with_dir();
+        h.core.dl.unmounting = true;
+        let mut out = Vec::new();
+        let kind = crate::core::delegate::DelegKind::Placed;
+        let refused = h
+            .core
+            .delegate_dir(h.clk(), dir, 3, kind, &h.meta, &mut out);
+        assert!(refused.is_err_and(|why| why.contains("unmounting")));
+        assert_eq!(h.meta.delegation_table().iter().count(), 0);
     }
 
     /// The ack of a leave note in `out` to `to`: refused or not.
@@ -110613,6 +110785,464 @@ mod step5_sticky_release {
         sample(&mut h, &[], &[]);
         release_tick(&mut h, 200);
         assert!(last_is_release(&h));
+    }
+
+    /// A clean unmount ends whatever this node executes in: nobody renews the
+    /// grant once it is gone, and a successor of a root that went too waits for
+    /// that root before it ends the generation. A designation is the operator's:
+    /// it stays.
+    #[test]
+    fn an_unmount_hands_back_every_grant() {
+        for kind in [
+            SubtreeKind::Sticky,
+            SubtreeKind::Placed,
+            SubtreeKind::Designated,
+        ] {
+            let (mut h, _) = holder_of(&["a"], kind);
+            h.core.cfg.fast_path_sampled = true;
+            sample(&mut h, &[], &[]);
+            let out = h.step(Event::Control {
+                op: OpId(6),
+                req: Control::StickyRelease {
+                    dirs: Vec::new(),
+                    wait: true,
+                    why: crate::event::StickyReleaseWhy::Unmount,
+                },
+            });
+            sample(&mut h, &[], &[]);
+            if h.core.dl.sticky_timer.is_some() && !last_is_release(&h) {
+                release_tick(&mut h, 200);
+            }
+            let stays = kind == SubtreeKind::Designated;
+            assert_eq!(last_is_release(&h), !stays, "{kind:?}: {out:?}");
+        }
+    }
+
+    /// What an unmount's release answered in `out`.
+    fn unmount_answer(out: &[Action]) -> Option<bool> {
+        out.iter().find_map(|a| match a {
+            Action::ControlDone { op, result } if *op == OpId(6) => Some(result.is_ok()),
+            _ => None,
+        })
+    }
+
+    fn unmount(h: &mut Harness) -> Vec<Action> {
+        h.step(Event::Control {
+            op: OpId(6),
+            req: Control::StickyRelease {
+                dirs: Vec::new(),
+                wait: true,
+                why: crate::event::StickyReleaseWhy::Unmount,
+            },
+        })
+    }
+
+    /// A grant of an earlier process, never taken up by this one, with rows the
+    /// log lacks: the rows go, then the end, and the unmount waits for it.
+    #[test]
+    fn an_unmount_waits_for_the_rows_of_a_grant_it_never_took_up() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        create_in(&mut h, dirs[0], 1);
+        let idx = Replica::delegate_idx(&h.meta, 7);
+        assert!(idx > Replica::log_stream_idx(&h.meta, 7), "setup: no rows");
+        forget_process_state(&mut h);
+        let mut out = unmount(&mut h);
+        let note = note_sent(&out).expect("not given back");
+        assert_eq!(note.end_at, Some(idx));
+        assert!(!note.no_stream, "the root would not wait for the rows");
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let d = h.core.dl.mine.get(&7).expect("nothing sends the rows");
+        assert!(d.stopped && d.dirs.is_empty());
+        h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+        assert_eq!(unmount_answer(&out), None, "answered before the rows went");
+        let ended = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 7,
+            through: idx,
+        };
+        Replica::install_streamed(&h.meta, 1, 1, 3, 3, &[ended], true, (0, 0)).unwrap();
+        h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+        assert_eq!(unmount_answer(&out), Some(true));
+    }
+
+    /// Nobody hears that the grant is given back, there is no root, or an epoch
+    /// is on, in which nothing is: the unmount goes on at its bound, and is not
+    /// told that it was.
+    #[test]
+    fn an_unmount_whose_release_nobody_takes_is_told_so() {
+        for (what, root, epoch) in [
+            ("every message lost", Some(1), false),
+            ("no root", None, false),
+            ("an epoch", Some(1), true),
+        ] {
+            // (An epoch is not waited for with a grant that ends by itself.)
+            let kind = if epoch {
+                SubtreeKind::Sticky
+            } else {
+                SubtreeKind::Placed
+            };
+            let (mut h, _) = holder_of(&["a"], kind);
+            forget_process_state(&mut h);
+            h.core.lease.cached_holder = root;
+            h.core.dl.epoch_active = epoch;
+            let mut out = unmount(&mut h);
+            assert_eq!(unmount_answer(&out), None, "{what}");
+            let (mut waited, step) = (0, h.core.leave_resend_ms() as u64);
+            while unmount_answer(&out).is_none() {
+                assert!(waited <= h.core.leave_wait_ms() as u64, "{what}: no bound");
+                h.advance(step);
+                waited += step;
+                h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+                h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+            }
+            assert_eq!(unmount_answer(&out), Some(false), "{what}");
+            assert!(waited >= h.core.leave_wait_ms() as u64, "{what}: too early");
+        }
+    }
+
+    /// The root left cleanly while this node unmounts, and nobody else asks for
+    /// the lease: the node takes the released lease itself, to end its grant,
+    /// and never one that somebody holds.
+    #[test]
+    fn an_unmount_takes_a_released_lease_to_end_its_grants() {
+        for released in [false, true] {
+            let (mut h, _) = holder_of(&["a"], SubtreeKind::Placed);
+            h.core.cfg.p2p = true;
+            let mut lease = Lease::granted("p0", 1, 1, 5_000);
+            if released {
+                lease = lease.released();
+            }
+            h.core.lease.note_object(&lease);
+            h.step(Event::Control {
+                op: OpId(6),
+                req: Control::StickyRelease {
+                    dirs: Vec::new(),
+                    wait: true,
+                    why: crate::event::StickyReleaseWhy::Unmount,
+                },
+            });
+            let (now, mut out) = (h.clk(), Vec::new());
+            h.core.sticky_release_progress(now, &h.meta, &mut out);
+            assert_eq!(h.core.stats.leave_acquires, u64::from(released), "{out:?}");
+        }
+    }
+
+    /// Unmount the holder of placed `a` until its release row is in the journal
+    /// and the root (node 1) has acknowledged it.
+    fn unmount_until_taken(h: &mut Harness) -> Vec<Action> {
+        h.core.cfg.fast_path_sampled = true;
+        sample(h, &[], &[]);
+        let mut out = unmount(h);
+        sample(h, &[], &[]);
+        while !last_is_release(h) {
+            out.extend(release_tick(h, 200));
+        }
+        out.extend(release_tick(h, 200));
+        let (req, round) = sends(&out)
+            .into_iter()
+            .rev()
+            .find_map(|(_, m)| match m {
+                PeerMsg::DelegateStream {
+                    req, round, txs, ..
+                } if !txs.is_empty() => Some((*req, *round)),
+                _ => None,
+            })
+            .expect("the release was not sent");
+        out.extend(h.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::DelegateStreamAck {
+                req,
+                gen: 7,
+                round,
+                through: Replica::delegate_idx(&h.meta, 7),
+                committed: 0,
+                refused: false,
+                archive_bound: false,
+                committed_on_group: 0,
+            },
+        }));
+        assert!(
+            h.core.dl.mine.get(&7).is_none_or(|d| d.release.is_none()),
+            "setup: the root has not taken it"
+        );
+        out
+    }
+
+    /// The root has the release row and the log does not: if the root dies, only
+    /// this disk has it. The unmount goes on once the row is in the log, or when
+    /// this node holds the lease and ships it itself.
+    #[test]
+    fn an_unmount_waits_until_its_release_is_in_the_log() {
+        for own_lease in [false, true] {
+            let (mut h, _) = holder_of(&["a"], SubtreeKind::Placed);
+            let mut out = unmount_until_taken(&mut h);
+            out.extend(release_tick(&mut h, 200));
+            assert_eq!(
+                unmount_answer(&out),
+                None,
+                "answered with the row here only"
+            );
+            if own_lease {
+                h.hold(2, None);
+            } else {
+                let through = Replica::delegate_idx(&h.meta, 7);
+                let ended = LogRecord::DelegateNodeEnded {
+                    node: 3,
+                    gen: 7,
+                    through,
+                };
+                let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+                Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[(7, through)], &[ended]).unwrap();
+            }
+            let mut out = Vec::new();
+            h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+            assert_eq!(unmount_answer(&out), Some(true), "own lease: {own_lease}");
+        }
+    }
+
+    /// The root has left. Where another node may follow it, the unmount waits; on
+    /// a store without `If-Match` nobody can, and it goes on at once. A lease that
+    /// merely ran out is the root's still.
+    #[test]
+    fn an_unmount_does_not_wait_for_a_root_that_nobody_can_follow() {
+        for (single_writer, released) in [(true, true), (true, false), (false, true)] {
+            let (mut h, _) = holder_of(&["a"], SubtreeKind::Placed);
+            h.core.cfg.single_writer = single_writer;
+            let mut lease = Lease::granted("p0", 1, 1, 5_000);
+            if released {
+                lease = lease.released();
+            }
+            h.core.lease.note_object(&lease);
+            let mut out = unmount(&mut h);
+            h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+            // (What was read before the unmount may be over.)
+            assert_eq!(unmount_answer(&out), None, "{single_writer} {released}");
+            let read = s3_ops(&out).into_iter().find_map(|(op, r)| match r {
+                S3Op::LeaseGet => Some(op),
+                _ => None,
+            });
+            let mut out = h.step(Event::S3 {
+                op: read.expect("the lease is not read"),
+                result: S3Result::LeaseGet(Ok(Some((lease, tag())))),
+            });
+            h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+            let given_up = (single_writer && released).then_some(false);
+            assert_eq!(unmount_answer(&out), given_up, "{single_writer} {released}");
+        }
+    }
+
+    /// The bucket is away: with a root that answers the release may still get
+    /// there, without one it cannot. One failed read is no outage. In an epoch
+    /// nothing is handed back, so it is not waited for.
+    #[test]
+    fn an_unmount_does_not_wait_when_neither_the_bucket_nor_the_root_answers() {
+        for (linked, epoch) in [(false, false), (true, false), (true, true)] {
+            let (mut h, _) = holder_of(&["a"], SubtreeKind::Placed);
+            let now = h.clk().wait;
+            h.step(Event::Peers {
+                registry_complete: true,
+                links: vec![crate::event::PeerLink {
+                    node: 1,
+                    connected: linked,
+                    last_seen: Some(now),
+                    rtt_ms: Some(1),
+                    since: Some(now),
+                }],
+                lapses: 0,
+            });
+            h.core.dl.epoch_active = epoch;
+            let mut out = unmount(&mut h);
+            for failed in 0..3 {
+                h.core.sticky_release_progress(h.clk(), &h.meta, &mut out);
+                let given_up = epoch || (failed > 1 && !linked);
+                assert_eq!(
+                    unmount_answer(&out),
+                    given_up.then_some(false),
+                    "linked {linked}, epoch {epoch}, {failed} failed reads"
+                );
+                if epoch || failed == 2 {
+                    break;
+                }
+                let read = s3_ops(&out).into_iter().rev().find_map(|(op, r)| match r {
+                    S3Op::LeaseGet => Some(op),
+                    _ => None,
+                });
+                let op = read.expect("the lease is not read");
+                out = h.step(Event::S3 {
+                    op,
+                    result: S3Result::LeaseGet(Err(crate::event::S3Failure("away".into()))),
+                });
+                h.advance(h.core.leave_resend_ms() as u64);
+            }
+        }
+    }
+
+    /// The root unmounts while a delegate beside it does: the release row that
+    /// comes while the last flush publishes is taken, and shipped before the
+    /// lease goes. Any other row is not, nor is one that comes when the lease is
+    /// on its way out.
+    #[test]
+    fn a_root_that_unmounts_still_takes_a_release() {
+        for (what, taken) in [
+            ("release", true),
+            ("in a ship", true),
+            ("write", false),
+            ("late", false),
+        ] {
+            let mut h = Harness::new(1);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            h.core.cfg.publisher = true;
+            h.hold(1, None);
+            let (d, rec) = mkdir(&h, "a");
+            let grant = LogRecord::DelegateNode {
+                node: 3,
+                gen: 7,
+                dirs: vec![constellation_meta::SubtreeGrant {
+                    dir: d,
+                    kind: SubtreeKind::Placed,
+                }],
+            };
+            Replica::install_streamed(&h.meta, 1, 1, 1, 2, &[rec, grant], true, (0, 0)).unwrap();
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            assert!(h.core.dl.gens.contains_key(&7), "setup: no generation");
+            if what == "in a ship" {
+                let own = h.create("own");
+                constellation_meta::execute_mutate(&h.meta, &own, None).unwrap();
+            }
+            let out = h.step(Event::Control {
+                op: OpId(904),
+                req: Control::Shutdown,
+            });
+            let upload = out.iter().find_map(|a| match a {
+                Action::UploadDirtyChunks { op, .. } => Some(*op),
+                _ => None,
+            });
+            let mut out = h.step(Event::UploadsDone {
+                op: upload.expect("no flush"),
+                result: crate::event::UploadResult::Done { held: 0 },
+            });
+            let shipping = s3_ops(&out)
+                .iter()
+                .any(|(_, r)| matches!(r, S3Op::SegmentPut { .. }));
+            assert_eq!(shipping, what == "in a ship", "setup: {out:?}");
+            assert!(h.core.lease.releasing, "setup: not on its way out");
+            if what == "late" {
+                out = flush_goes_on(&mut h, out);
+            }
+            let row = match what {
+                "write" => LogRecord::Mkdir {
+                    parent: d,
+                    name: "w".into(),
+                    ino: h.meta.allocate_ino(d).unwrap(),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                },
+                _ => LogRecord::StreamReleased {
+                    node: 3,
+                    gen: 7,
+                    through: 0,
+                },
+            };
+            let row = constellation_meta::DelegateTx {
+                idx: 1,
+                rid: None,
+                records: vec![row],
+                deps: Position::ZERO,
+            };
+            let out_before = out;
+            let out = deliver_stream(&mut h, 3, 7, vec![row], None);
+            let refused = sends(&out).into_iter().find_map(|(_, m)| match m {
+                PeerMsg::DelegateStreamAck { refused, .. } => Some(*refused),
+                _ => None,
+            });
+            assert_eq!(refused, Some(!taken), "{what}: {out:?}");
+            if taken {
+                flush_goes_on(&mut h, out_before);
+            }
+        }
+    }
+
+    /// Answer what the last flush of the root asks for in `out` until the lease
+    /// goes: by then the journal is empty, so all it took is in the log.
+    fn flush_goes_on(h: &mut Harness, mut out: Vec<Action>) -> Vec<Action> {
+        for _ in 0..20 {
+            let publish = out.iter().find_map(|a| match a {
+                Action::Publish { op, .. } => Some(*op),
+                _ => None,
+            });
+            let ship = s3_ops(&out).into_iter().find_map(|(op, r)| match r {
+                S3Op::SegmentPut { .. } => Some(op),
+                _ => None,
+            });
+            let event = match (publish, ship) {
+                (Some(op), _) => Event::PublishDone { op, ok: true },
+                (None, Some(op)) => Event::S3 {
+                    op,
+                    result: S3Result::SegmentPut(Ok(())),
+                },
+                (None, None) => {
+                    assert_eq!(
+                        Replica::journal_len(&h.meta).unwrap(),
+                        0,
+                        "left behind: {out:?}"
+                    );
+                    return out;
+                }
+            };
+            out = h.step(event);
+        }
+        panic!("the flush does not end: {out:?}")
+    }
+
+    /// A release row that was left behind comes when the directory has long been
+    /// given to another node: the root refuses it, and the new grant stays.
+    #[test]
+    fn an_old_release_ends_no_newer_grant() {
+        let mut h = Harness::new(1);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.hold(1, None);
+        let (d, rec) = mkdir(&h, "a");
+        let grant = |node, gen| LogRecord::DelegateNode {
+            node,
+            gen,
+            dirs: vec![constellation_meta::SubtreeGrant {
+                dir: d,
+                kind: SubtreeKind::Placed,
+            }],
+        };
+        let ended = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 7,
+            through: 0,
+        };
+        let log = [rec, grant(3, 7), ended, grant(2, 8)];
+        Replica::install_streamed(&h.meta, 1, 1, 1, 4, &log, true, (0, 0)).unwrap();
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let row = constellation_meta::DelegateTx {
+            idx: 1,
+            rid: None,
+            records: vec![LogRecord::StreamReleased {
+                node: 3,
+                gen: 7,
+                through: 0,
+            }],
+            deps: Position::ZERO,
+        };
+        let out = deliver_stream(&mut h, 3, 7, vec![row], None);
+        let refused = sends(&out).into_iter().find_map(|(_, m)| match m {
+            PeerMsg::DelegateStreamAck { refused, .. } => Some(*refused),
+            _ => None,
+        });
+        assert_eq!(refused, Some(true), "{out:?}");
+        let table = Replica::delegation_table(&h.meta);
+        assert_eq!(table.get(d).map(|t| (t.node, t.gen)), Some((2, 8)));
+        assert!(!h.core.dl.gens[&8].ended);
     }
 
     /// The release of a sticky handover leaves the fast path's view of the

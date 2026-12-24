@@ -331,6 +331,15 @@ fn fault_forward_reply_delay_ms() -> u64 {
 /// saving on latency rather than banking it.
 const SYNC_IDLE_MAX_MS: u64 = 10_000;
 
+/// What an exiting node leaves behind ([`Engine::left_unshipped`]).
+#[derive(Debug)]
+struct Left {
+    /// All of it, in words.
+    what: String,
+    /// What this node's next start does about it.
+    then: &'static str,
+}
+
 /// One node (see the module doc).
 pub struct Engine {
     host: HostServices,
@@ -449,6 +458,12 @@ pub struct Engine {
     /// rotates a static source in place.
     credentials: Arc<CredentialSource>,
     shutdown_started: AtomicBool,
+    /// The unmount could not end its delegations because nobody was there to
+    /// write the log.
+    no_log_at_exit: AtomicBool,
+    /// Who was connected at the last look of the unmount's wait for the log: what
+    /// it did not wait for is not left either when that node ends before this one.
+    connected_at_exit: Mutex<Option<std::collections::BTreeSet<u64>>>,
     /// See [`Self::drop_sessions_deferred`].
     drop_sessions_deferred: AtomicU64,
     /// Why the shutdown could not ship everything, when it could not.
@@ -2089,6 +2104,8 @@ impl Engine {
             views: Mutex::new(HashMap::new()),
             next_view_id: AtomicU64::new(1),
             shutdown_started: AtomicBool::new(false),
+            no_log_at_exit: AtomicBool::new(false),
+            connected_at_exit: Mutex::new(None),
             drop_sessions_deferred: AtomicU64::new(0),
             shutdown_error: Mutex::new(None),
             unpublished: Mutex::default(),
@@ -2802,6 +2819,14 @@ impl Engine {
         let drained = self.drain_for_shutdown(withdraw_holds);
         let result = match (drained, self.left_unshipped(withdraw_holds)) {
             (Ok(()), None) => Ok(()),
+            (Err(error), None) if self.release_left() => {
+                tracing::info!(
+                    error = %format!("{error:#}"),
+                    "the end of this node's delegation is not in the log yet; the next \
+                     mount sends it"
+                );
+                Ok(())
+            }
             (Err(error), None) => {
                 tracing::warn!(
                     error = %format!("{error:#}"),
@@ -2809,15 +2834,24 @@ impl Engine {
                 );
                 Ok(())
             }
-            (drained, Some(left)) => {
+            (drained, Some(Left { what: left, then })) => {
                 let why = match drained {
                     Err(error) => format!("final flush failed: {error:#}"),
                     Ok(()) => "the final flush did not ship everything".to_string(),
                 };
+                let holder = self.lease.status().holder;
                 let next = if matches!(self.meta.kv_get("left"), Ok(Some(v)) if v == "1") {
-                    "the node has left the cluster and cannot ship them"
+                    "the node has left the cluster and cannot ship them".to_string()
+                } else if self.lease_mode() == replicix_objcas::LeaseMode::SingleWriter
+                    && holder != 0
+                    && holder != self.node_id
+                {
+                    format!(
+                        "start the node again, and node {holder}, which alone can write the log \
+                         on this store: {then}"
+                    )
                 } else {
-                    "start the node again: it ships them then"
+                    format!("start the node again: {then}")
                 };
                 let message = format!(
                     "{why}; {left}. Keep the state directory {}; {next}",
@@ -2887,21 +2921,25 @@ impl Engine {
         }
     }
 
-    /// What an exiting node leaves for its next mount that is not in S3, or
+    /// What an exiting node leaves for its next mount that is not in S3 (a sticky
+    /// delegation too, which holds others up until then), or
     /// `None` when nothing is left. What cannot be read counts as left.
     /// `copies`: also what other nodes answered or have here, which may be the
     /// last copy (a successor image goes on holding it).
-    fn left_unshipped(&self, copies: bool) -> Option<String> {
-        let held = match self.meta.unshipped() {
+    fn left_unshipped(&self, copies: bool) -> Option<Left> {
+        let (held, ends) = match self.held_at_exit() {
             Ok(held) => held,
             Err(e) => {
-                return Some(format!(
-                    "whether changes are only on this node's disk cannot be read ({e})"
-                ))
+                return Some(Left {
+                    what: format!(
+                        "whether changes are only on this node's disk cannot be read ({e})"
+                    ),
+                    then: "it ships them then",
+                })
             }
         };
         let mut left = Vec::new();
-        if !held.own_is_empty() {
+        if !held.only_releases() {
             left.push(format!(
                 "{} change(s) are only on this node's disk: journal backlog {} record(s), {} \
                  operation(s) to run again, {} pending chunk upload(s)",
@@ -2926,12 +2964,17 @@ impl Engine {
                 held.awaiting_log
             ));
         }
-        if copies && held.held_for_others > 0 {
+        if copies && held.held_changes() > 0 {
             left.push(format!(
                 "{} transaction(s) held here for other nodes are not in S3 yet; this disk has \
                  a copy",
-                held.held_for_others
+                held.held_changes()
             ));
+        }
+        // (With no log to end it in nobody waits for a placed one: it ends by
+        // itself.)
+        if copies && !self.no_log_at_exit.load(Ordering::SeqCst) {
+            left.extend(self.delegations_kept());
         }
         let lost = self.meta.held_summary();
         if lost.transactions > 0 {
@@ -2943,7 +2986,125 @@ impl Engine {
                 lost.inodes.keys().collect::<Vec<_>>()
             ));
         }
-        (!left.is_empty()).then(|| left.join("; "))
+        let data = !left.is_empty();
+        let mut then = "it ships them then";
+        if copies && !ends.is_empty() {
+            let nodes: Vec<String> = ends.keys().map(u64::to_string).collect();
+            let nodes = nodes.join(", ");
+            if !data {
+                then = "it keeps the copy until S3 has it";
+            }
+            left.push(format!(
+                "the end of a sticky delegation of node {nodes} is not in S3 yet; this disk has \
+                 a copy, and it is in S3 once node {nodes} is mounted again"
+            ));
+        }
+        if copies {
+            match self.sticky_kept() {
+                Ok(dirs) if dirs.is_empty() => {}
+                Ok(dirs) => {
+                    if !data {
+                        then = "the directories are free again then";
+                    }
+                    left.push(format!(
+                        "{}other nodes cannot write in {} until this node is mounted again",
+                        if data { "" } else { "the files are safe, but " },
+                        dirs.join(", ")
+                    ));
+                }
+                Err(e) => left.push(format!(
+                    "whether other nodes can write in every directory cannot be read ({e})"
+                )),
+            }
+        }
+        (!left.is_empty()).then(|| Left {
+            what: left.join("; "),
+            then,
+        })
+    }
+
+    /// What the store holds, and the copies in it that end a sticky delegation of
+    /// a node that is not connected, by that node. (One that is has the row
+    /// itself, and says so if it exits before the log has it.)
+    fn held_at_exit(
+        &self,
+    ) -> Result<
+        (
+            constellation_meta::Unshipped,
+            std::collections::BTreeMap<u64, u64>,
+        ),
+        constellation_meta::MetaError,
+    > {
+        let (held, mut ends) = self.meta.unshipped_and_ends()?;
+        if !ends.is_empty() {
+            let then = self.connected_at_exit.lock().unwrap().clone();
+            let connected = then.unwrap_or_else(|| self.connected_nodes());
+            ends.retain(|node, _| !connected.contains(node));
+        }
+        Ok((held, ends))
+    }
+
+    fn connected_nodes(&self) -> std::collections::BTreeSet<u64> {
+        let peers = self.peers.snapshot();
+        (peers.iter().filter(|p| p.connected))
+            .map(|p| p.node_id)
+            .collect()
+    }
+
+    /// Whether the unmount still waits for the log. What cannot be read counts.
+    fn awaits_log(&self, connected: std::collections::BTreeSet<u64>) -> bool {
+        *self.connected_at_exit.lock().unwrap() = Some(connected);
+        self.held_at_exit().map_or(true, |(held, ends)| {
+            held.awaiting_log + held.held_changes() + held.replays > 0 || !ends.is_empty()
+        })
+    }
+
+    /// Whether ends of this node's delegations are left, and nothing else of its
+    /// own ([`constellation_meta::Unshipped::only_releases`]).
+    fn release_left(&self) -> bool {
+        (self.meta.unshipped()).is_ok_and(|held| held.releases > 0 && held.only_releases())
+    }
+
+    /// The sticky delegations that are this node's for all others: those it has,
+    /// and those whose release is only here. Unlike a placed one they do not end
+    /// while it is away.
+    fn sticky_kept(&self) -> Result<Vec<String>, constellation_meta::MetaError> {
+        let mut dirs = self.meta.sticky_releases_unlogged()?;
+        dirs.extend(
+            (self.meta.delegation_table_folded().streams())
+                .filter(|s| s.node == self.node_id)
+                .flat_map(|s| s.subtrees)
+                .filter(|(_, kind)| *kind == constellation_meta::SubtreeKind::Sticky)
+                .map(|(dir, _)| dir),
+        );
+        Ok(dirs.into_iter().map(|dir| self.dir_name(dir)).collect())
+    }
+
+    fn dir_name(&self, dir: constellation_fs_core::Ino) -> String {
+        (self.meta.path_of(dir)).unwrap_or_else(|_| format!("inode {dir}"))
+    }
+
+    /// The placed delegations the unmount could not hand back, which stay this
+    /// node's. (A designation is meant to; for sticky ones see
+    /// [`Self::sticky_kept`]. A mark that a stream was released whole
+    /// says that this node gave it up, not that a root heard of it.)
+    fn delegations_kept(&self) -> Option<String> {
+        let kept: Vec<String> = self
+            .meta
+            .delegation_table()
+            .streams()
+            .filter(|s| s.node == self.node_id)
+            .flat_map(|s| s.subtrees)
+            .filter(|(_, kind)| *kind == constellation_meta::SubtreeKind::Placed)
+            .map(|(dir, _)| self.dir_name(dir))
+            .collect();
+        (!kept.is_empty()).then(|| {
+            format!(
+                "the delegation of {} could not be handed back; other nodes may have to wait \
+                 there until this node is back",
+                kept.join(", ")
+            )
+        })
     }
 
     fn drain_for_shutdown(&self, withdraw_holds: bool) -> Result<()> {
@@ -2990,8 +3151,8 @@ impl Engine {
                      (run `constellation status --state-dir ...` after remounting to drain it)",
                 );
             }
-            // Plan 46 M1.3 step 7: a clean unmount releases the sticky
-            // subtrees this node holds before anything else leaves: the
+            // Plan 46 M1.3 step 7: a clean unmount releases the subtrees
+            // delegated to this node before anything else leaves: the
             // holder's own decision, bounded by `Deadlines::leave_wait` (a
             // holder that cannot reach the root never hangs the exit). Not
             // for a handover: its successor carries the grants on.
@@ -3005,7 +3166,19 @@ impl Engine {
                 .await
                 {
                     Ok(done) => tracing::info!(%done, "unmount: sticky grants released"),
-                    Err(error) => tracing::warn!(%error, "unmount: sticky grants not released"),
+                    Err(error) => {
+                        let why = error.to_string();
+                        let alone = why.contains(constellation_authority::NO_OTHER_ROOT);
+                        if alone || why.contains(constellation_authority::NO_LOG) {
+                            self.no_log_at_exit.store(true, Ordering::SeqCst);
+                        }
+                        tracing::warn!(%error, "unmount: sticky grants not released");
+                        if alone {
+                            // The root may have shipped this node's rows as its
+                            // last act, and nothing here has read them yet.
+                            self.tail_to_head().await;
+                        }
+                    }
                 }
             }
             // What another node answered, or has a copy of here (no more are
@@ -3016,11 +3189,7 @@ impl Engine {
             // has the same disk and the same queue.)
             if withdraw_holds {
                 let bound = LOG_WAIT.min(shutdown_stall_limit() / 2);
-                let awaited = || {
-                    self.meta.unshipped().map_or(true, |held| {
-                        held.awaiting_log + held.held_for_others + held.replays > 0
-                    })
-                };
+                let awaited = || self.awaits_log(self.connected_nodes());
                 wait_for_log(bound, awaited, || self.tail_to_head()).await;
             }
             // Plan 30 M5: the final flush + publish + release is the core's
@@ -4250,7 +4419,8 @@ mod tests {
         constellation_meta::fail_store_reads_after_on_this_thread_for_tests(0, 1);
         let unread = engine
             .left_unshipped(true)
-            .expect("an unreadable store counts as left");
+            .expect("an unreadable store counts as left")
+            .what;
         assert!(unread.contains("cannot be read"), "{unread}");
 
         let row = constellation_meta::BackupTx {
@@ -4266,7 +4436,54 @@ mod tests {
             origin: (0, 0),
         };
         engine.meta().member_copy_put(1 << 40, 9, &[row]).unwrap();
-        let successor = engine.left_unshipped(false).unwrap_or_default();
+        // The end of a placed grant is not said: that grant ends by itself. The
+        // end of a sticky one is, unless the node that had it was there when this
+        // one last looked: it does not wait for that then.
+        use constellation_meta::{LogRecord, SubtreeGrant, SubtreeKind};
+        for (gen, kind) in [(7, SubtreeKind::Placed), (8, SubtreeKind::Sticky)] {
+            let dir = gen;
+            engine
+                .meta()
+                .apply_records(&[LogRecord::DelegateNode {
+                    node: 9,
+                    gen,
+                    dirs: vec![SubtreeGrant { dir, kind }],
+                }])
+                .unwrap();
+            let end = constellation_meta::DelegateTx {
+                idx: 1,
+                rid: None,
+                records: vec![LogRecord::StreamReleased {
+                    node: 9,
+                    gen,
+                    through: 1,
+                }],
+                deps: Default::default(),
+            };
+            engine.meta().deleg_backup_append(gen, 0, &[end]).unwrap();
+            let said = engine.left_unshipped(true).unwrap().what;
+            assert!(
+                said.contains("1 transaction(s) held here for other nodes"),
+                "{kind:?}: {said}"
+            );
+            assert_eq!(
+                said.contains("the end of a sticky delegation of node 9 is not in S3"),
+                kind == SubtreeKind::Sticky,
+                "{kind:?}: {said}"
+            );
+        }
+        let names_the_end = || {
+            let said = engine.left_unshipped(true).unwrap().what;
+            said.contains("the end of a sticky delegation of node 9")
+        };
+        // (It waits for the change in any case.)
+        assert!(engine.awaits_log([9].into()));
+        assert!(!names_the_end(), "it is away only since that look");
+        assert!(engine.awaits_log([7].into()));
+        assert!(names_the_end());
+        let successor = engine
+            .left_unshipped(false)
+            .map_or(String::new(), |l| l.what);
         assert!(
             !successor.contains("held here"),
             "it keeps them: {successor}"
@@ -4277,6 +4494,101 @@ mod tests {
                 && said.contains("Keep the state directory"),
             "{said}"
         );
+    }
+
+    /// A delegation that could not be handed back is named; not to a successor
+    /// image, which goes on with it, and not a designation, which is to stay.
+    #[test]
+    fn a_shutdown_names_the_delegations_it_keeps() {
+        use constellation_meta::{LogRecord, MetaStore, SubtreeGrant, SubtreeKind};
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let engine = Engine::start(
+            config(&rt, &backend, root.path().join("state")),
+            HostServices::native(),
+            offline(),
+        )
+        .expect("Engine::start");
+        let grants = [
+            ("mine", SubtreeKind::Placed),
+            ("offline", SubtreeKind::Designated),
+        ];
+        for (gen, (name, kind)) in (1u64..).zip(grants) {
+            let dir = engine.meta().mkdir(ROOT_INO, name, 0o755, 0, 0).unwrap();
+            let grant = LogRecord::DelegateNode {
+                node: engine.node_id(),
+                gen,
+                dirs: vec![SubtreeGrant { dir: dir.ino, kind }],
+            };
+            engine.meta().apply_records(&[grant]).unwrap();
+        }
+        let kept = engine.delegations_kept().expect("nothing named");
+        assert!(kept.contains("the delegation of /mine could"), "{kept}");
+        // (Given back, but the log has no end of it.)
+        engine.meta().mark_released_whole(1).unwrap();
+        assert_eq!(engine.delegations_kept(), Some(kept.clone()));
+        assert!(engine.left_unshipped(true).unwrap().what.contains(&kept));
+        assert!(!engine.left_unshipped(false).unwrap().what.contains(&kept));
+        let _ = engine.shutdown();
+    }
+
+    /// Nobody can take a hand-back: a placed grant ends by itself, so nothing is
+    /// said of it, listed or released. A sticky one holds the others up until this
+    /// node is back: it is named either way.
+    #[test]
+    fn a_shutdown_without_a_log_names_the_sticky_delegations_only() {
+        use constellation_meta::{LogRecord, MetaStore, SubtreeGrant, SubtreeKind};
+        for (kind, named) in [(SubtreeKind::Placed, false), (SubtreeKind::Sticky, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let backend = format!("file://{}/backend", root.path().display());
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            create_fs(&rt, &backend);
+            let engine = Engine::start(
+                config(&rt, &backend, root.path().join("state")),
+                HostServices::native(),
+                offline(),
+            )
+            .expect("Engine::start");
+            engine.no_log_at_exit.store(true, Ordering::SeqCst);
+            let (node, gen) = (engine.node_id(), 1);
+            let dir = engine.meta().mkdir(ROOT_INO, "d", 0o755, 0, 0).unwrap().ino;
+            let dirs = vec![SubtreeGrant { dir, kind }];
+            engine
+                .meta()
+                .apply_records(&[LogRecord::DelegateNode { node, gen, dirs }])
+                .unwrap();
+            let said = |engine: &Engine| {
+                let left = engine.left_unshipped(true);
+                left.is_some_and(|l| l.what.contains("cannot write in /d until"))
+            };
+            assert_eq!(said(&engine), named, "{kind:?}, still listed");
+            let row = LogRecord::SubtreeReleased {
+                node,
+                gen,
+                dir,
+                at: 0,
+            };
+            engine
+                .meta()
+                .delegate_release(&[row], gen, Default::default())
+                .unwrap();
+            assert!(engine.meta().delegation_table().get(dir).is_none());
+            assert_eq!(said(&engine), named, "{kind:?}, released");
+            assert!(!engine
+                .left_unshipped(false)
+                .is_some_and(|l| l.what.contains("cannot write")));
+            let _ = engine.shutdown();
+        }
     }
 
     /// An engine whose view `/` has a file `/f` that a failed last close left:

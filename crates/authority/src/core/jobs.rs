@@ -765,6 +765,17 @@ impl Core {
         )
     }
 
+    /// A shutdown flush ships or publishes: it looks at the journal again
+    /// ([`Self::flush_continue`]) before it gives the lease up.
+    pub(super) fn stop_flush_ships(&self) -> bool {
+        self.job_is_stop_flush()
+            && self.job.as_ref().is_some_and(|j| match &j.phase {
+                Phase::FlushPublish { .. } => true,
+                Phase::Ship { purpose, .. } => matches!(purpose, ShipPurpose::Journal),
+                _ => false,
+            })
+    }
+
     /// A shutdown flush waits in the queue.
     pub(super) fn stop_flush_queued(&self) -> bool {
         self.queued_jobs

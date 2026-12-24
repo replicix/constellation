@@ -379,8 +379,9 @@ pub struct PeerLink {
 pub enum StickyReleaseWhy {
     /// The operator's `sticky.release` (and the network dispatcher's).
     Command,
-    /// The node unmounts: it also takes no copy of another node's rows from
-    /// here on, so that what it holds of them ends.
+    /// The node unmounts: it releases placed grants too, and from here on takes
+    /// no grant and no copy of another node's rows, so that what it holds of
+    /// them ends.
     Unmount,
     /// The node suspends.
     Suspend,

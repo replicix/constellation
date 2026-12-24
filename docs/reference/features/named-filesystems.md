@@ -170,7 +170,21 @@ another node answered, and those it holds as another node's backup. Should
 that node die for good, this copy is the last one. An unmounting node takes no
 more such copies (the other node then stops counting on it) and waits up to 10
 seconds for what it has to reach S3; without any it does not wait. If some are
-still not there, the unmount is not clean, with the same advice.
+still not there, the unmount is not clean, with the same advice. The end of
+another node's delegation is no change: a copy of it counts only for a sticky one,
+and only while that node is away.
+
+A delegation that could not be handed back (no root took it) makes the unmount
+not clean either, and is named by its directory: other nodes may have to wait
+there until this node is started again. If there is nobody to take it (the bucket
+is away, or the last writer has left a bucket or directory without `If-Match`),
+the unmount does not wait. For a delegation that ends by itself (a placed one)
+that alone does not make it unclean. For a sticky one it does: other nodes cannot
+write in the directories it names until this node is mounted again. On such a
+store only the node that holds the lease can write the log: changes left on
+another node's disk are shipped once both run again, and the message says so.
+So on such a store unmount the node that holds the lease last (its `status` says
+so under `lease`).
 
 Operations that wait to be run again are waited for in the same way: after a
 takeover, or the conflict copy that `repair drop-held` leaves to be made.
