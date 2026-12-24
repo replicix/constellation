@@ -4,7 +4,8 @@
 use super::{kv_set_tx, last_dirty_seq, Meta, KV_APPLIED_SEQ, KV_CHANGED_SEQ};
 use crate::replay::TouchSet;
 use crate::LogRecord;
-use constellation_fs_core::types::ROOT_INO;
+use constellation_fs_core::types::{InodeKind, ROOT_INO};
+use constellation_fs_core::Manifest;
 
 fn floor(at: u64) -> LogRecord {
     LogRecord::RequesterFloor {
@@ -105,13 +106,16 @@ fn the_position_survives_a_restart_and_not_a_rebuild() {
     let meta = Meta::open(&path).unwrap();
     assert_eq!(positions(&meta), (1, 2));
 
-    // Even at the same position: it is another store's word for the log.
-    let side = Meta::open_in_memory().unwrap();
-    apply(&side, 1, &[mkdir(1)]);
-    side.set_applied_seq(2).unwrap();
-    meta.replace_ns_from_rebuilt(&side, &Default::default())
-        .unwrap();
-    assert_eq!(positions(&meta), (2, 2));
+    // At the same position and at the next one: it is another store's word for
+    // the log.
+    for at in [2, 3] {
+        let side = Meta::open_in_memory().unwrap();
+        apply(&side, 1, &[mkdir(1)]);
+        side.set_applied_seq(at).unwrap();
+        meta.replace_ns_from_rebuilt(&side, &Default::default())
+            .unwrap();
+        assert_eq!(positions(&meta), (at, at));
+    }
 }
 
 /// What `false` promises: the apply marks no key dirty.
@@ -136,7 +140,7 @@ fn a_record_that_changes_no_entry_marks_nothing_dirty() {
 /// that was listed as no change would let a follower drop its marks early.
 #[test]
 fn every_record_that_marks_a_key_dirty_counts_as_a_change() {
-    let (dir, file, link) = ((1 << 33) + 1, (1 << 33) + 2, (1 << 33) + 3);
+    let (dir, file, link, fifo) = ((1 << 33) + 1, (1 << 33) + 2, (1 << 33) + 3, (1 << 33) + 4);
     let (parent, time_ns, uid, gid) = (dir, 2, 0, 0);
     let s = str::to_string;
     let records = [
@@ -158,6 +162,40 @@ fn every_record_that_marks_a_key_dirty_counts_as_a_change() {
             uid,
             gid,
             time_ns,
+        },
+        LogRecord::Mknod {
+            parent,
+            name: s("p"),
+            ino: fifo,
+            kind: InodeKind::Fifo.as_u8(),
+            mode: 0o644,
+            uid,
+            gid,
+            rdev: Default::default(),
+            time_ns,
+        },
+        LogRecord::WriteManifest {
+            ino: file,
+            base_manifest: None,
+            manifest: Manifest::empty(1 << 20).encode(),
+            size: 0,
+            time_ns: 3,
+            mtime_ns: 3,
+        },
+        LogRecord::SnapCreate {
+            id: s("s1"),
+            path: s("/"),
+            name: s("one"),
+            root_hash: s("00"),
+            created_unix_ms: 1,
+        },
+        LogRecord::SnapDelete {
+            id: s("s1"),
+            path: s("/"),
+            name: s("one"),
+        },
+        LogRecord::SetQuota {
+            max_logical_bytes: Some(1 << 40),
         },
         LogRecord::Rename {
             parent,
@@ -211,6 +249,11 @@ fn every_record_that_marks_a_key_dirty_counts_as_a_change() {
             parent,
             name: s("s"),
             time_ns: 7,
+        },
+        LogRecord::Unlink {
+            parent,
+            name: s("p"),
+            time_ns: 8,
         },
         LogRecord::Rmdir {
             parent: ROOT_INO,
