@@ -113,6 +113,8 @@ pub use gate::{
     fault_caller_scope, gate_totals, priority_writes, FaultCallerScope, GateTotals, PriorityStats,
 };
 #[cfg(test)]
+mod changed_seq_tests;
+#[cfg(test)]
 mod clear_dirty_tests;
 #[cfg(test)]
 mod close_tests;
@@ -246,6 +248,12 @@ pub(crate) const KV_MOUNT_RECENT: &str = "mount_nonce_recent";
 /// it is confirmed ([`Meta::pending_retirement`]).
 pub(crate) const KV_RETIRE_AFTER_REENROLL: &str = "retire_after_reenroll";
 pub(crate) const KV_APPLIED_SEQ: &str = "applied_seq";
+/// `changed:applied`: the log position of the last segment that may have
+/// changed an entry of the namespace, and the applied position it was noted
+/// at. Without it, or once [`KV_APPLIED_SEQ`] is no longer `applied` (moved by
+/// a program that does not know the row), the applied position itself stands
+/// for it ([`Meta::changed_seq_at`]).
+pub(crate) const KV_CHANGED_SEQ: &str = "changed_seq";
 /// The journal position (`epoch:jseq`) the last applied or shipped
 /// segment reached (`SessionState::advance`'s `through`), so a restarted
 /// replica's session knows what it already holds (EC2 campaign 7 B-2: a
@@ -3228,9 +3236,17 @@ impl Meta {
 
     pub fn set_applied_seq(&self, seq: u64) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        kv_set_tx(&mut tx, &self.local, KV_APPLIED_SEQ, &seq.to_string());
+        note_applied_seq_tx(&mut tx, &self.local, seq, true)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// A log position from which on this replica applied no segment that may
+    /// have changed an entry of the namespace: the log's tree at any position
+    /// from here to the applied one is the same. Never above the applied
+    /// position, and equal to it when nothing better is known.
+    pub fn changed_seq_at(&self, r: &impl Readable) -> Result<u64, MetaError> {
+        changed_seq_at(r, &self.local)
     }
 
     /// The journal position the last applied or shipped segment reached
@@ -3602,6 +3618,42 @@ fn prefix_of(r: &impl Readable, local: &SingleWriterTxKeyspace) -> Result<u64, M
 
 fn applied_seq_at(r: &impl Readable, local: &SingleWriterTxKeyspace) -> Result<u64, MetaError> {
     Ok(kv_get_u64(r, local, KV_APPLIED_SEQ)?.unwrap_or(0))
+}
+
+fn changed_seq_at(r: &impl Readable, local: &SingleWriterTxKeyspace) -> Result<u64, MetaError> {
+    let applied = applied_seq_at(r, local)?;
+    let Some(raw) = kv_get_tx(r, local, KV_CHANGED_SEQ)? else {
+        return Ok(applied);
+    };
+    let (changed, at) = raw
+        .split_once(':')
+        .and_then(|(changed, at)| Some((changed.parse::<u64>().ok()?, at.parse::<u64>().ok()?)))
+        .ok_or_else(|| MetaError::Invalid(format!("{KV_CHANGED_SEQ} is not a pair: {raw:?}")))?;
+    Ok(if at == applied {
+        changed.min(applied)
+    } else {
+        applied
+    })
+}
+
+/// Move the applied position to the segment at `seq`, which may have changed
+/// an entry (`changes`) or holds nothing that could.
+pub(crate) fn note_applied_seq_tx(
+    tx: &mut SingleWriterWriteTx,
+    local: &SingleWriterTxKeyspace,
+    seq: u64,
+    changes: bool,
+) -> Result<(), MetaError> {
+    // Nothing is known of a segment between the two positions.
+    let next = applied_seq_at(&*tx, local)?.checked_add(1) == Some(seq);
+    if next && !changes {
+        let changed = changed_seq_at(&*tx, local)?;
+        kv_set_tx(tx, local, KV_CHANGED_SEQ, &format!("{changed}:{seq}"));
+    } else if tx.get(local, KV_CHANGED_SEQ)?.is_some() {
+        tx.remove(local, KV_CHANGED_SEQ);
+    }
+    kv_set_tx(tx, local, KV_APPLIED_SEQ, &seq.to_string());
+    Ok(())
 }
 
 /// Decode an `ino_alloc` cursor value: `block_start(8 BE) ++ used(4 BE)`.

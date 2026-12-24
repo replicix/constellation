@@ -441,9 +441,9 @@ by itself, and the drop turns an acknowledged write into a refusal.
 Only the lease holder publishes metadata commits: on its segment cadence,
 on its idle timer, and at clean unmount. Every other node runs the idle
 timer too, but only probes the chain head; once the head commit covers
-its applied position (and it has nothing speculative or journaled) it
-clears the dirty marks that commit already reflects. An explicit
-snapshot still publishes on any node. See
+the last segment here that may have changed an entry (and it has nothing
+speculative or journaled) it clears the dirty marks that commit already
+reflects. An explicit snapshot still publishes on any node. See
 [Configuration → Publish cadence](../configuration.md#publish-cadence).
 
 ### Peer paths (`status.p2p.peers[].paths`)

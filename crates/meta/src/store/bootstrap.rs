@@ -25,7 +25,8 @@ use crate::store::local::{DELEG_LOG_IDX_PREFIX, DELEG_VOID_CUT_PREFIX};
 use crate::store::primaries::PrimaryRow;
 use crate::store::store_fault::FaultRow;
 use crate::store::{
-    kv_set_tx, misc, ns, Meta, KV_APPLIED_SEQ, KV_BOOTSTRAPPING, KV_USAGE_BYTES, KV_USAGE_FILES,
+    kv_get_u64, kv_set_tx, misc, ns, Meta, KV_APPLIED_SEQ, KV_BOOTSTRAPPING, KV_USAGE_BYTES,
+    KV_USAGE_FILES,
 };
 use constellation_fs_core::Ino;
 use constellation_mtree::keys;
@@ -815,9 +816,13 @@ impl Meta {
         crate::store::floor::carry_floors_tx(&mut tx, self, &side_snap, side)?;
         self.carry_trims_tx(&mut tx, &side_snap, side)?;
         crate::store::facts::adopt_rebuilt_facts_tx(&mut tx, self, &side_snap, side)?;
-        if let Some(v) = side_snap.get(&side.local, KV_APPLIED_SEQ.as_bytes())? {
-            tx.insert(&self.local, KV_APPLIED_SEQ.as_bytes().to_vec(), v.to_vec());
-        }
+        let adopted = match kv_get_u64(&side_snap, &side.local, KV_APPLIED_SEQ)? {
+            Some(at) => at,
+            None => crate::store::applied_seq_at(&tx, &self.local)?,
+        };
+        // (May have changed an entry: what was known of the log this store
+        // applied itself says nothing of the position it adopts.)
+        crate::store::note_applied_seq_tx(&mut tx, &self.local, adopted, true)?;
         if let Some(v) = side_snap.get(&side.local, crate::store::KV_APPLIED_POS.as_bytes())? {
             tx.insert(
                 &self.local,

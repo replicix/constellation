@@ -116,6 +116,7 @@ impl Meta {
         tx: &mut fjall::SingleWriterWriteTx,
         journal_seqs: &[u64],
         applied_seq: u64,
+        changes: bool,
     ) -> Result<(), MetaError> {
         use crate::store::spec::{retire_local_tx, retire_tx, Shipped};
         // WP6.2b: the root's own end of a released stream (ADR-55) is in the
@@ -179,6 +180,7 @@ impl Meta {
             &self.local,
             journal_seqs,
             applied_seq,
+            changes,
         )
     }
 
@@ -228,7 +230,11 @@ impl Meta {
         // Under the write lock: a row this transaction does not see is
         // committed after it, and noted after that (`clear_unshipped_since`).
         let gen = self.unshipped_gen();
-        self.ack_rows_tx(&mut tx, journal_seqs, applied_seq)?;
+        // Whether rows change an entry would take reading them. A marker
+        // counts as at a replica that applies it.
+        let changes = !journal_seqs.is_empty()
+            || own_marker.is_none_or(|m| m.iter().any(LogRecord::changes_an_entry));
+        self.ack_rows_tx(&mut tx, journal_seqs, applied_seq, changes)?;
         if let Some(pos) = pos {
             if let Some(records) = own_marker {
                 crate::store::spec::keep_own_marker_tx(&mut tx, self, applied_seq, pos, records)?;

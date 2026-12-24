@@ -783,9 +783,10 @@ publish, and grew with the node count. The cadence, on the holder, is:
 
 A node that does not hold the lease runs the idle timer too, but instead
 of publishing it probes the chain head: once the head commit's `applied`
-position covers its own applied position, and it has nothing speculative
-outstanding and nothing of its own journaled, it clears the dirty marks
-the head already reflects (so its dirty set does not grow without bound,
+position covers the last segment here that may have changed an entry (a
+segment that holds only a requester's floor changes none), and it has
+nothing speculative outstanding and nothing of its own journaled, it
+clears the dirty marks the head already reflects (so its dirty set does not grow without bound,
 and it can publish the moment it becomes the holder). An explicit
 publish — a snapshot — still publishes on any node.
 

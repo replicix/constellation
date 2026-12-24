@@ -12,7 +12,7 @@
 use crate::error::MetaError;
 use crate::record::LogRecord;
 use crate::rid::Rid;
-use crate::store::{kv_set_tx, Meta, KV_NEXT_JOURNAL_SEQ};
+use crate::store::{Meta, KV_NEXT_JOURNAL_SEQ};
 use fjall::{Readable, SingleWriterTxKeyspace, SingleWriterWriteTx};
 
 pub(crate) fn seq_key(seq: u64) -> Vec<u8> {
@@ -1283,12 +1283,16 @@ pub(crate) fn ack_upto(
 /// [`watermark_after`] states: just below the oldest row still here, so
 /// every journal scan (which starts past the watermark) keeps seeing it;
 /// with no row left, the last seq handed out. One seek per ack.
+///
+/// `changes`: whether the segment may have changed an entry of the namespace
+/// ([`LogRecord::changes_an_entry`]).
 pub(crate) fn ack_rows_at(
     tx: &mut SingleWriterWriteTx,
     journal: &SingleWriterTxKeyspace,
     local: &SingleWriterTxKeyspace,
     seqs: &[u64],
     applied_seq: u64,
+    changes: bool,
 ) -> Result<(), MetaError> {
     for seq in seqs {
         tx.remove(journal, seq_key(*seq));
@@ -1297,13 +1301,7 @@ pub(crate) fn ack_rows_at(
         let upto = watermark_after(&*tx, journal, local, |_| false)?;
         note_acked_tx(tx, local, upto)?;
     }
-    kv_set_tx(
-        tx,
-        local,
-        crate::store::KV_APPLIED_SEQ,
-        &applied_seq.to_string(),
-    );
-    Ok(())
+    crate::store::note_applied_seq_tx(tx, local, applied_seq, changes)
 }
 
 /// The acked watermark once the rows `leaving` names are gone: every row

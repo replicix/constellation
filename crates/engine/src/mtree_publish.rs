@@ -465,10 +465,13 @@ impl TreePublisher {
     /// cost each of them the condemned-list reads, the head discovery and
     /// the planning of every publish, and grew with the node count (L8) —
     /// so a follower's dirty set would otherwise only grow. Once the head
-    /// commit's `applied` covers this replica's applied position, and the
-    /// replica is exactly that log prefix (no speculation, nothing of its
-    /// own journaled), every key it has dirty is reflected in the head
-    /// tree: the dirty marks observed in that same snapshot are cleared.
+    /// commit's `applied` covers the last segment here that may have changed
+    /// an entry (`Meta::changed_seq_at`), and the replica is exactly its log
+    /// prefix (no speculation, nothing of its own journaled), every key it
+    /// has dirty is reflected in the head tree: the dirty marks observed in
+    /// that same snapshot are cleared. Not the applied position: the holder
+    /// may ship a segment that changes no entry (a requester's floor) after
+    /// its last commit, and has nothing to publish for it.
     /// A key re-dirtied since keeps its mark (`Meta::clear_dirty_upto`).
     ///
     /// Costs one head probe (the same GET-next probe a publish makes) per
@@ -501,8 +504,8 @@ impl TreePublisher {
         let meta = Arc::clone(&self.meta);
         type DirtySnapshot = Vec<(Vec<u8>, u64)>;
         let observed = meta.read_consistent(|snap| -> Result<Option<DirtySnapshot>> {
-            let mine = meta.applied_seq_at(snap)?;
-            if !vector_covers(commit.applied, mine) || !meta.is_log_prefix_at(snap)? {
+            let changed = meta.changed_seq_at(snap)?;
+            if !vector_covers(commit.applied, changed) || !meta.is_log_prefix_at(snap)? {
                 return Ok(None);
             }
             Ok(Some(meta.dirty_snapshot(snap)?))
@@ -1572,6 +1575,91 @@ mod tests {
         meta.create(ROOT_INO, "mine", 0o644, 0, 0).unwrap();
         assert_eq!(follower.follow_head().await.unwrap(), 0);
         assert!(meta.has_dirty());
+    }
+
+    /// The idle red of `snapshot-takeover-idle` (2026-12-24): the holder's
+    /// last commit reflects position 5, then it ships one more segment that
+    /// holds only a requester's floor and publishes nothing, since nothing is
+    /// dirty. Returns the fixture and the publisher of a follower that applied
+    /// everything up to that segment, whose records are `last`.
+    async fn follower_past_the_last_commit(last: &[LogRecord]) -> (Fixture, TreePublisher) {
+        let mut f = Fixture::new();
+        seed(&f.meta, 3);
+        f.meta.set_applied_seq(5).unwrap();
+        let mut holder = f.publisher(1);
+        let commit = publish(&mut holder).await.expect("a commit");
+        assert_eq!(commit.applied, 5);
+        let records: Vec<LogRecord> = f
+            .meta
+            .peek_journal_after(0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        let meta = Arc::new(crate::mtree_publish::test_meta());
+        meta.set_node_prefix(2).unwrap();
+        meta.apply_records(&records).unwrap();
+        meta.set_applied_seq(5).unwrap();
+        meta.apply_segment_rows(6, 1, 6, &[], &[], last, &Default::default())
+            .unwrap();
+        assert_eq!(meta.applied_seq().unwrap(), 6);
+        assert!(meta.has_dirty());
+        let store = Arc::clone(&f.store);
+        let follower = f.publisher_over(meta, store, 2);
+        (f, follower)
+    }
+
+    fn requester_floor() -> LogRecord {
+        LogRecord::RequesterFloor {
+            node: 2,
+            incarnation: 1,
+            floor: 12,
+            pins: Vec::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_segment_that_changes_no_entry_does_not_keep_a_follower_dirty() {
+        let (f, mut follower) = follower_past_the_last_commit(&[requester_floor()]).await;
+        assert!(
+            follower.follow_head().await.unwrap() > 0,
+            "the head holds every entry this replica holds"
+        );
+        assert!(!follower.meta.has_dirty());
+        let chain = CommitChain::new(Arc::clone(&f.store));
+        assert_eq!(
+            chain.discover_head(0).await.unwrap(),
+            Some(1),
+            "no commit is written for it"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_segment_that_changes_an_entry_beside_a_floor_keeps_a_follower_dirty() {
+        let change = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "later".into(),
+            ino: 1 << 33,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        for last in [
+            vec![requester_floor(), change.clone()],
+            vec![change, requester_floor()],
+        ] {
+            let (_f, mut follower) = follower_past_the_last_commit(&last).await;
+            assert_eq!(follower.follow_head().await.unwrap(), 0);
+            assert!(follower.meta.has_dirty(), "the head misses the directory");
+            // Nor does a floor in a segment of its own hide the change.
+            follower
+                .meta
+                .apply_segment_rows(7, 1, 7, &[], &[], &[requester_floor()], &Default::default())
+                .unwrap();
+            assert_eq!(follower.follow_head().await.unwrap(), 0);
+            assert!(follower.meta.has_dirty());
+        }
     }
 
     /// The state of the 2026-10-16 `snapsched` failure (`a: auto-…T230130Z

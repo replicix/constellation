@@ -525,6 +525,54 @@ pub struct NamedManifest<'a> {
 }
 
 impl LogRecord {
+    /// Whether applying this record may change what the metadata tree is
+    /// built from. `false` only for a kind whose apply is known to mark no
+    /// key dirty (`Meta::changed_seq_at` rests on it): in doubt it is `true`,
+    /// which costs a follower a wait for the next commit and nothing else.
+    /// (No wildcard: a new record must say so.)
+    pub fn changes_an_entry(&self) -> bool {
+        match self {
+            // Written into this replica's own floor table alone (ADR-88).
+            LogRecord::RequesterFloor { .. } => false,
+            LogRecord::Mkdir { .. }
+            | LogRecord::Create { .. }
+            | LogRecord::Symlink { .. }
+            | LogRecord::Mknod { .. }
+            | LogRecord::Link { .. }
+            | LogRecord::Unlink { .. }
+            | LogRecord::Rmdir { .. }
+            | LogRecord::Rename { .. }
+            | LogRecord::Setattr { .. }
+            | LogRecord::WriteManifest { .. }
+            | LogRecord::SetXattr { .. }
+            | LogRecord::RemoveXattr { .. }
+            | LogRecord::SnapCreate { .. }
+            | LogRecord::SnapDelete { .. }
+            | LogRecord::Clone { .. }
+            | LogRecord::SetQuota { .. }
+            | LogRecord::Atime { .. }
+            | LogRecord::Completed { .. }
+            | LogRecord::Refused { .. }
+            | LogRecord::InboxAck { .. }
+            | LogRecord::TailFollows { .. }
+            | LogRecord::Exchange { .. }
+            | LogRecord::SnapCreate2 { .. }
+            | LogRecord::SnapHold { .. }
+            | LogRecord::GroupAbandoned { .. }
+            | LogRecord::TailOf { .. }
+            | LogRecord::TailFollowsThrough { .. }
+            | LogRecord::DropHeld { .. }
+            | LogRecord::DelegateNode { .. }
+            | LogRecord::SubtreeReleased { .. }
+            | LogRecord::StreamReleased { .. }
+            | LogRecord::DelegateNodeGroup { .. }
+            | LogRecord::DelegateNodeEnded { .. }
+            | LogRecord::ReleaseCut { .. }
+            | LogRecord::NodeLeaving { .. }
+            | LogRecord::Unvouched { .. } => true,
+        }
+    }
+
     /// Every manifest this record writes: the one place that says which
     /// records name chunks. What enrols, defers, holds or judges a record by
     /// its chunks reads them here. (No wildcard: a new record must say

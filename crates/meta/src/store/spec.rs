@@ -122,9 +122,9 @@ use crate::store::read_faults;
 use crate::store::store_fault::FaultRow;
 use crate::store::{
     adjust_usage_tx, counter_add_tx, counter_get, counter_set_tx, kv_get_tx, kv_set_tx, misc, ns,
-    Meta, UsageTracker, KV_APPLIED_SEQ, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ,
-    KV_NODE_PREFIX, KV_PENDING_REPLAY_COUNT, KV_PENDING_REPLAY_GEN, KV_SPEC_FLOOR,
-    KV_SPEC_LIVE_COUNT, KV_UNCAPTURED_TX_COUNT, KV_UNDECIDED_REPLAY_COUNT,
+    Meta, UsageTracker, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ, KV_NODE_PREFIX,
+    KV_PENDING_REPLAY_COUNT, KV_PENDING_REPLAY_GEN, KV_SPEC_FLOOR, KV_SPEC_LIVE_COUNT,
+    KV_UNCAPTURED_TX_COUNT, KV_UNDECIDED_REPLAY_COUNT,
 };
 use constellation_fs_core::Ino;
 use constellation_mtree::keys;
@@ -6880,7 +6880,8 @@ impl Meta {
         };
         let from = journal_from(&tx, self)?;
         compact_tx(&mut tx, self, from)?;
-        kv_set_tx(&mut tx, &self.local, KV_APPLIED_SEQ, &seq.to_string());
+        let changes = records.iter().any(LogRecord::changes_an_entry);
+        crate::store::note_applied_seq_tx(&mut tx, &self.local, seq, changes)?;
         crate::store::note_applied_pos_tx(&mut tx, &self.local, seg_pos)?;
         let (bytes, files) = staged.raw_delta();
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
@@ -7623,7 +7624,7 @@ impl Meta {
             .collect();
         own_seqs.sort_unstable();
         if !own_seqs.is_empty() {
-            self.ack_rows_tx(tx, &own_seqs, seq)?;
+            self.ack_rows_tx(tx, &own_seqs, seq, true)?;
             self.ship_holds_stale
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             retired += own_txs.len();
