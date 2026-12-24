@@ -3182,6 +3182,7 @@ impl Driver {
         sync_rx: mpsc::UnboundedReceiver<SyncRequest>,
     ) -> Self {
         constellation_store_s3::adapters::install();
+        deps.meta.note_served();
         let urgent_rx = deps.urgent_rx.take();
         let node_id = deps.config.node_id;
         let core = daemon_core(deps.config.clone(), &deps.off_core);
@@ -8956,18 +8957,45 @@ pub struct Standalone {
 
 #[allow(dead_code)] // the tools' and tests' driver; not every entry point has a caller yet
 impl Standalone {
+    /// For a store that no node serves: a core's start ends the tenure that the store
+    /// names, and the node's own core would not learn of it.
+    pub fn open(
+        meta: Arc<Meta>,
+        store: Arc<dyn object_store::ObjectStore>,
+        node_id: u64,
+        lease_mode: LeaseMode,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            !meta.is_served(),
+            "this file system is mounted and its node uses this metadata store: run the command against the mounted node, or unmount it first"
+        );
+        Ok(Self::start(meta, store, node_id, lease_mode, None))
+    }
+
+    #[cfg(test)]
     pub fn new(
         meta: Arc<Meta>,
         store: Arc<dyn object_store::ObjectStore>,
         node_id: u64,
         lease_mode: LeaseMode,
     ) -> Self {
-        Self::with_publisher(meta, store, node_id, lease_mode, None)
+        Self::start(meta, store, node_id, lease_mode, None)
     }
 
     /// As [`Self::new`], with a tree publisher (tests of the publish and
     /// bootstrap paths).
+    #[cfg(test)]
     pub fn with_publisher(
+        meta: Arc<Meta>,
+        store: Arc<dyn object_store::ObjectStore>,
+        node_id: u64,
+        lease_mode: LeaseMode,
+        publisher: Option<crate::mtree_publish::TreePublisher>,
+    ) -> Self {
+        Self::start(meta, store, node_id, lease_mode, publisher)
+    }
+
+    fn start(
         meta: Arc<Meta>,
         store: Arc<dyn object_store::ObjectStore>,
         node_id: u64,

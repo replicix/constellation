@@ -889,6 +889,8 @@ pub struct Meta {
     /// install a forward reply accepted at a lower epoch (the op is
     /// queued for replay instead).
     pub(crate) holder_epoch: Arc<AtomicU64>,
+    /// A node's driver runs on this store ([`Self::note_served`]).
+    served: AtomicBool,
     /// Plan 43 C3: at least the last journal seq of any delegation row this
     /// node journaled as a root (`appended`: a root's append, a takeover gate's
     /// re-applied tail or re-append), 0 when it never did since the open
@@ -1962,6 +1964,7 @@ impl Meta {
             adopted_own: Default::default(),
             recent_over_cap: AtomicU64::new(0),
             holder_epoch: Arc::new(AtomicU64::new(0)),
+            served: AtomicBool::new(false),
             holder_append_tip: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             premise_refused_once: std::sync::atomic::AtomicBool::new(false),
@@ -2656,6 +2659,15 @@ impl Meta {
     #[cfg(any(test, feature = "test-util"))]
     pub fn note_unshipped_ino_for_tests(&self, ino: u64) {
         self.note_unshipped_ino(ino);
+    }
+
+    /// A node serves this store from now on: no other authority core may start on it.
+    pub fn note_served(&self) {
+        self.served.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_served(&self) -> bool {
+        self.served.load(Ordering::SeqCst)
     }
 
     /// The epoch this node executes under as holder, 0 when it holds none.

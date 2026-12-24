@@ -4038,10 +4038,22 @@ async fn run_gc_cli(
     if !db.exists() {
         shipper::bootstrap(&db, &logs).await?;
     }
-    let meta = std::sync::Arc::new(Meta::open(db)?);
+    let meta = std::sync::Arc::new(open_unmounted(db)?);
     let mode = lease_mode(&chunks).await?;
     let tail = gc::GcTail::standalone(logs, &meta)?;
     gc::run(backend, chunks, meta, mode, verify_only, None, &tail).await
+}
+
+/// The metadata store of a file system that no daemon answered for. Only one process can
+/// open it, so this fails while a daemon that does not answer still has it.
+fn open_unmounted(db: PathBuf) -> Result<Meta> {
+    let shown = db.display().to_string();
+    Meta::open(db).with_context(|| {
+        format!(
+            "opening {shown}: if the file system is still mounted, its daemon does not answer; \
+             try again once it does, or unmount it first"
+        )
+    })
 }
 
 async fn run_fsck_cli(
@@ -4098,7 +4110,8 @@ async fn run_fsck_cli(
     if !db.exists() {
         shipper::bootstrap(&db, &logs).await?;
     }
-    let meta = std::sync::Arc::new(Meta::open(db)?);
+    let meta = std::sync::Arc::new(open_unmounted(db)?);
+    let tail = gc::GcTail::standalone(logs.clone(), &meta)?;
     let caps = chunks.probe_conditional_writes().await?;
     let mode = if caps.etag_cas {
         replicix_objcas::LeaseMode::Cas
@@ -4119,6 +4132,7 @@ async fn run_fsck_cli(
         mode,
         repair,
         force_release,
+        &tail,
     )
     .await
 }

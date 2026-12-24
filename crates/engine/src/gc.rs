@@ -44,16 +44,24 @@ pub enum GcTail {
     /// ask the live sync task — which owns the real `Shipper`, with its
     /// lease and partition state — to tail every partition, through the
     /// same channel pattern every other cross-thread daemon call uses.
-    Daemon(tokio::sync::mpsc::UnboundedSender<crate::sync::SyncRequest>),
+    Daemon {
+        sync: tokio::sync::mpsc::UnboundedSender<crate::sync::SyncRequest>,
+        /// Give up once the replica's place in the log has not moved for this long
+        /// (a bucket that does not answer).
+        stalled_after: Option<std::time::Duration>,
+    },
     /// GC is running standalone (`constellation gc` with no daemon
-    /// holding this state dir, or the periodic in-daemon task before a
-    /// sync channel exists): attach a throwaway tail-only `Shipper`
+    /// holding this state dir): attach a throwaway tail-only `Shipper`
     /// straight to the `LogStore` and `Meta` this round already has, and
     /// tail it. It ships nothing and holds no lease — a GC round never
     /// authors segments — so this is safe even for a read-only member or
-    /// mid-reintegration.
+    /// mid-reintegration. Never on the store of a running node
+    /// (`Standalone::open` refuses it).
     Standalone { logs: LogStore, node_id: u64 },
 }
+
+/// [`GcTail::Daemon`]'s `stalled_after` for a check that a person waits for.
+pub const FSCK_STALLED_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl GcTail {
     /// A standalone tailer for `meta`'s own state dir: reads the node id
@@ -73,22 +81,38 @@ impl GcTail {
 
     async fn tail_to_head(&self, meta: &Arc<Meta>, lease_mode: LeaseMode) -> Result<()> {
         match self {
-            GcTail::Daemon(tx) => {
-                let (reply, receive) = tokio::sync::oneshot::channel();
-                tx.send(crate::sync::SyncRequest::TailToHead { reply })
+            GcTail::Daemon {
+                sync,
+                stalled_after,
+            } => {
+                let (reply, mut receive) = tokio::sync::oneshot::channel();
+                sync.send(crate::sync::SyncRequest::TailToHead { reply })
                     .map_err(|_| anyhow::anyhow!("sync task is not running"))?;
-                receive
-                    .await
+                let answer = match stalled_after {
+                    None => receive.await,
+                    Some(limit) => loop {
+                        let before = meta.applied_seq()?;
+                        match tokio::time::timeout(*limit, &mut receive).await {
+                            Ok(answer) => break answer,
+                            Err(_) if meta.applied_seq()? != before => {}
+                            Err(_) => anyhow::bail!(
+                                "the mounted node has made no progress with reading the log for {} s; see `constellation status` and try again",
+                                limit.as_secs()
+                            ),
+                        }
+                    },
+                };
+                answer
                     .context("sync task stopped before replying")?
                     .map_err(|message| anyhow::anyhow!(message))
             }
             GcTail::Standalone { logs, node_id } => {
-                let mut driver = crate::authority_driver::Standalone::new(
+                let mut driver = crate::authority_driver::Standalone::open(
                     meta.clone(),
                     logs.inner(),
                     *node_id,
                     lease_mode,
-                );
+                )?;
                 driver.tail_to_head().await
             }
         }
@@ -2897,6 +2921,7 @@ mod tests {
             LeaseMode::Cas,
             true,
             None,
+            &GcTail::standalone(LogStore::new(fx.store.clone()), &fx.meta).unwrap(),
         )
         .await
         .unwrap();
@@ -2927,6 +2952,83 @@ mod tests {
         manager.delete("/vol", "s1", false).await.unwrap();
         assert!(manager.refs(&fx.id).await.is_err());
         assert_eq!(keys().await.len(), 2);
+    }
+
+    /// The running node, which holds the lease, checks its own replica (`fsck` on a
+    /// mounted file system): its tenure goes on, so what it writes next is journaled
+    /// under its epoch, and a takeover can roll it back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_of_a_mounted_replica_leaves_the_nodes_tenure_alone() {
+        let fx = snap_fixture().await;
+        fx.meta.set_holder_epoch(5);
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let sync_task = tokio::spawn(async move {
+            let mut tails = 0;
+            while let Some(request) = requests.recv().await {
+                let crate::sync::SyncRequest::TailToHead { reply } = request else {
+                    panic!("nothing but a tail");
+                };
+                tails += 1;
+                reply.send(Ok(())).unwrap();
+            }
+            tails
+        });
+        crate::fsck::run(
+            fx.store.clone(),
+            fx.chunks.clone(),
+            &LogStore::new(fx.store.clone()),
+            fx.meta.clone(),
+            None,
+            replicix_chunkfmt::CompressionSetting::RAW,
+            LeaseMode::Cas,
+            false,
+            None,
+            &GcTail::Daemon {
+                sync: tx,
+                stalled_after: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fx.meta.holder_epoch(), 5);
+        assert!(sync_task.await.unwrap() > 0);
+    }
+
+    /// A check goes on while the node reads the log, however long that takes, and ends
+    /// once that stands still.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_ends_when_the_node_stops_reading_the_log() {
+        let fx = snap_fixture().await;
+        let (sync, _requests) = tokio::sync::mpsc::unbounded_channel();
+        let reading = fx.meta.clone();
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            let from = reading.applied_seq().unwrap();
+            for seq in 1..=5 {
+                tokio::time::sleep(FSCK_STALLED_AFTER * 9 / 10).await;
+                reading.set_applied_seq(from + seq).unwrap();
+            }
+        });
+        let tail = GcTail::Daemon {
+            sync,
+            stalled_after: Some(FSCK_STALLED_AFTER),
+        };
+        let stuck = tail.tail_to_head(&fx.meta, LeaseMode::Cas).await;
+        assert!(stuck.unwrap_err().to_string().contains("try again"));
+        assert!(started.elapsed() > FSCK_STALLED_AFTER * 9 / 2);
+    }
+
+    /// A core of its own on the store of a running node is refused, and the node's
+    /// tenure goes on.
+    #[tokio::test]
+    async fn a_store_that_a_node_serves_starts_no_second_core() {
+        let fx = snap_fixture().await;
+        fx.meta.note_served();
+        fx.meta.set_holder_epoch(5);
+        let tail = GcTail::standalone(LogStore::new(fx.store.clone()), &fx.meta).unwrap();
+        let refused = tail.tail_to_head(&fx.meta, LeaseMode::Cas).await;
+        assert!(refused.unwrap_err().to_string().contains("mounted"));
+        assert_eq!(fx.meta.holder_epoch(), 5);
     }
 
     fn rules(report: &GcReport) -> Vec<(&str, &str)> {
@@ -3231,7 +3333,10 @@ mod tests {
             }
             tails
         });
-        let tail = GcTail::Daemon(tx);
+        let tail = GcTail::Daemon {
+            sync: tx,
+            stalled_after: None,
+        };
         let mut lease = gc_lease(&fx.store, 60_000).await;
         let found = reconcile_snapshots(
             &fx.store,

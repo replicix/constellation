@@ -2353,7 +2353,10 @@ impl EngineControl {
         let meta = self.meta.clone();
         let lease_mode = self.lease_mode;
         let peers = self.peers.clone();
-        let tail = gc::GcTail::Daemon(self.sync_tx.clone());
+        let tail = gc::GcTail::Daemon {
+            sync: self.sync_tx.clone(),
+            stalled_after: None,
+        };
         let report = tokio::task::block_in_place(|| {
             self.rt.block_on(gc::run(
                 store,
@@ -2381,6 +2384,10 @@ impl EngineControl {
         let state_dir = self.state_dir.clone();
         let compression = self.compression;
         let force_release = force_release.map(str::to_string);
+        let tail = gc::GcTail::Daemon {
+            sync: self.sync_tx.clone(),
+            stalled_after: Some(gc::FSCK_STALLED_AFTER),
+        };
         let report = tokio::task::block_in_place(|| {
             self.rt.block_on(async move {
                 let logs = match chunks.e2e_keys() {
@@ -2399,6 +2406,7 @@ impl EngineControl {
                     lease_mode,
                     repair,
                     force_release.as_deref(),
+                    &tail,
                 )
                 .await
             })

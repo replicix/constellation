@@ -71,6 +71,8 @@ impl FsckReport {
     }
 }
 
+/// `tail`: how the orphan check catches `meta` up with the log; the node that serves it
+/// has its sync task do that ([`gc::GcTail::Daemon`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     store: Arc<dyn ObjectStore>,
@@ -82,6 +84,7 @@ pub async fn run(
     lease_mode: LeaseMode,
     repair: bool,
     force_release: Option<&str>,
+    tail: &gc::GcTail,
 ) -> Result<FsckReport> {
     let mut issues = Vec::new();
     check_manifest_refs(
@@ -101,8 +104,7 @@ pub async fn run(
     check_gc_journal(&store, &meta, &mut issues).await?;
 
     check_quarantine(&store, logs, &mut issues).await?;
-    let tail = gc::GcTail::standalone(logs.clone(), &meta)?;
-    let orphan_report = match gc::run(store, chunks, meta, lease_mode, !repair, None, &tail).await {
+    let orphan_report = match gc::run(store, chunks, meta, lease_mode, !repair, None, tail).await {
         Ok(report) => report,
         // The orphan pass replays the log, so a segment reported above can
         // stop it. The report must still reach the operator.
@@ -966,6 +968,7 @@ mod tests {
             .unwrap();
         let chunks = Arc::new(constellation_store_s3::ChunkStore::new(store.clone()));
         let meta = Arc::new(Meta::open_in_memory().unwrap());
+        let tail = gc::GcTail::standalone(logs.clone(), &meta).unwrap();
         let report = run(
             store.clone(),
             chunks,
@@ -976,6 +979,7 @@ mod tests {
             LeaseMode::Cas,
             true,
             None,
+            &tail,
         )
         .await
         .unwrap();

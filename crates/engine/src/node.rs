@@ -1067,7 +1067,10 @@ impl Engine {
                 loop {
                     timer.tick().await;
                     background.wait_active().await;
-                    let tail = crate::gc::GcTail::Daemon(gc_sync_tx.clone());
+                    let tail = crate::gc::GcTail::Daemon {
+                        sync: gc_sync_tx.clone(),
+                        stalled_after: None,
+                    };
                     if let Err(error) = crate::gc::run(
                         object_store.clone(),
                         chunks.clone(),
