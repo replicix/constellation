@@ -104,6 +104,16 @@ fn now_unix() -> i64 {
 /// registry stem — including retired tombstones — so a middle-id leave
 /// never recycles a hole onto a different host.
 pub async fn claim_node_id(store: Arc<dyn ObjectStore>) -> Result<u64, StoreError> {
+    claim_node_id_as(store, false).await
+}
+
+/// [`claim_node_id`] for a node that is a read-only member (`read_only`) or
+/// not. The id is registered in that mode from its first write on, and
+/// nothing changes it.
+pub async fn claim_node_id_as(
+    store: Arc<dyn ObjectStore>,
+    read_only: bool,
+) -> Result<u64, StoreError> {
     let prefix = object_store::path::Path::from("nodes");
     let taken: Vec<u64> = store
         .list(Some(&prefix))
@@ -126,7 +136,7 @@ pub async fn claim_node_id(store: Arc<dyn ObjectStore>) -> Result<u64, StoreErro
             p2p_addr: None,
             p2p_updated_unix: None,
             version: None,
-            ro: false,
+            ro: read_only,
             retired: false,
             retired_unix: None,
             claim: Some(claim.clone()),
@@ -280,18 +290,6 @@ async fn replace_record(
         }
         Err(e) => Err(e.into()),
     }
-}
-
-/// Write `next` where no record is. `false`: there is one now.
-async fn create_record(
-    store: &dyn ObjectStore,
-    key: &object_store::path::Path,
-    next: &NodeInfo,
-) -> Result<bool, StoreError> {
-    use replicix_objcas::cas::{put_conditional, CasPut, Verify};
-    let body = serde_json::to_vec(next)?.into();
-    let put = put_conditional(store, key, body, PutMode::Create, Verify::Body).await?;
-    Ok(matches!(put, CasPut::Won(_)))
 }
 
 fn tombstone(existing: NodeInfo) -> NodeInfo {
@@ -597,65 +595,6 @@ pub async fn publish_p2p(
     }
 }
 
-/// Mark this node read-only in the registry (or clear the flag), over the
-/// version read, as [`publish_p2p`].
-pub async fn publish_ro(
-    store: Arc<dyn ObjectStore>,
-    node_id: u64,
-    ro: bool,
-) -> Result<(), StoreError> {
-    let key = node_key(node_id);
-    loop {
-        // A torn read is re-read (`crate::control`). A record that is missing
-        // or stays unparseable is replaced by a new one, as long as there is
-        // still none, or that one.
-        let (existing, over) = match read_record(store.as_ref(), &key).await {
-            Ok(Some((info, meta))) => (Some(info), Some(meta)),
-            Ok(None) => (None, None),
-            // (Read again under the version it is replaced over: what landed
-            // since the first read may be a tombstone.)
-            Err(StoreError::Json(_)) => {
-                let meta = store.head(&key).await?;
-                match read_record(store.as_ref(), &key).await {
-                    Err(StoreError::Json(_)) => (None, Some(meta)),
-                    Err(e) => return Err(e),
-                    Ok(_) => continue,
-                }
-            }
-            Err(e) => return Err(e),
-        };
-        if existing.as_ref().is_some_and(|i| i.retired) {
-            return Err(StoreError::Registry(format!(
-                "node {node_id} is retired; cannot change membership flags"
-            )));
-        }
-        let info = NodeInfo {
-            ro,
-            ..existing.unwrap_or_else(|| NodeInfo {
-                node_id,
-                hostname: hostname(),
-                created_unix: now_unix(),
-                pubkey: None,
-                p2p_addr: None,
-                p2p_updated_unix: None,
-                version: None,
-                ro,
-                retired: false,
-                retired_unix: None,
-                claim: None,
-                settled: None,
-            })
-        };
-        let written = match &over {
-            Some(meta) => replace_record(store.as_ref(), &key, meta, &info).await?,
-            None => create_record(store.as_ref(), &key, &info).await?,
-        };
-        if written {
-            return Ok(());
-        }
-    }
-}
-
 /// This host's name for the node record (`uname -n`, from the host's
 /// `Process::hostname`), or `unknown`.
 fn hostname() -> String {
@@ -925,8 +864,7 @@ mod tests {
     async fn an_incomplete_scan_still_lists_the_nodes_it_read() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let writer = claim_node_id(store.clone()).await.unwrap();
-        let reader = claim_node_id(store.clone()).await.unwrap();
-        publish_ro(store.clone(), reader, true).await.unwrap();
+        let reader = claim_node_id_as(store.clone(), true).await.unwrap();
         let complete = registry_scan(store.as_ref()).await.unwrap().roster_read();
         assert_eq!(
             complete,
@@ -968,16 +906,14 @@ mod tests {
     async fn roster_excludes_read_only_members() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let writer = claim_node_id(store.clone()).await.unwrap();
-        let reader = claim_node_id(store.clone()).await.unwrap();
-        publish_ro(store.clone(), reader, true).await.unwrap();
+        claim_node_id_as(store.clone(), true).await.unwrap();
         assert_eq!(write_eligible_roster(store).await.unwrap(), [writer]);
     }
 
     #[tokio::test]
-    async fn publish_ro_is_sticky_across_p2p_refresh() {
+    async fn the_read_only_mode_is_sticky_across_p2p_refresh() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let id = claim_node_id(store.clone()).await.unwrap();
-        publish_ro(store.clone(), id, true).await.unwrap();
+        let id = claim_node_id_as(store.clone(), true).await.unwrap();
         publish_p2p(
             store.clone(),
             id,
@@ -1064,63 +1000,34 @@ mod tests {
         assert!(matches!(err, StoreError::Registry(_)), "{err}");
     }
 
-    /// A record that doesn't parse is replaced, but not a tombstone that lands
-    /// after it was read.
-    #[tokio::test]
-    async fn an_unparseable_record_is_replaced_and_a_tombstone_after_it_is_not() {
-        use crate::faulty::{FaultyStore, OpKind};
-        for retired in [false, true] {
-            let faulty = FaultyStore::new();
-            let store: Arc<dyn ObjectStore> = faulty.clone();
-            let id = claim_node_id(store.clone()).await.unwrap();
-            let gone = tombstone(get_node(store.clone(), id).await.unwrap().unwrap());
-            let torn = PutPayload::from_static(b"{");
-            faulty.inner().put(&node_key(id), torn).await.unwrap();
-            if retired {
-                let body = serde_json::to_vec(&gone).unwrap();
-                faulty.land_before(OpKind::Head, node_key(id), body.into());
-            }
-            let done = publish_ro(store.clone(), id, true).await;
-            assert_eq!(done.is_err(), retired, "{done:?}");
-            let now = get_node(store, id).await.unwrap().unwrap();
-            assert_eq!((now.retired, now.ro), (retired, !retired));
-        }
-    }
-
     /// The record changes between a refresh's read and its write. A tombstone
     /// ends the refresh, and stays; another change is kept, with the refresh
     /// on top.
     #[tokio::test]
     async fn a_refresh_never_writes_over_what_it_did_not_read() {
         use crate::faulty::{FaultyStore, OpKind};
-        for flags in [false, true] {
-            for retired in [true, false] {
-                let faulty = FaultyStore::new();
-                let store: Arc<dyn ObjectStore> = faulty.clone();
-                let id = claim_node_id(store.clone()).await.unwrap();
-                let read = get_node(store.clone(), id).await.unwrap().unwrap();
-                let landing = if retired {
-                    tombstone(read)
-                } else {
-                    NodeInfo {
-                        settled: Some("other".into()),
-                        ..read
-                    }
-                };
-                let body = serde_json::to_vec(&landing).unwrap();
-                faulty.land_before(OpKind::Put, node_key(id), body.into());
-                let done = if flags {
-                    publish_ro(store.clone(), id, true).await
-                } else {
-                    publish_p2p(store.clone(), id, "aa", serde_json::json!({}), "t").await
-                };
-                let now = get_node(store, id).await.unwrap().unwrap();
-                assert_eq!(now.retired, retired, "flags {flags}: {done:?}");
-                assert_eq!(done.is_err(), retired, "flags {flags}: {done:?}");
-                if !retired {
-                    assert_eq!(now.settled.as_deref(), Some("other"));
-                    assert_eq!((now.ro, now.pubkey.is_some()), (flags, !flags));
+        for retired in [true, false] {
+            let faulty = FaultyStore::new();
+            let store: Arc<dyn ObjectStore> = faulty.clone();
+            let id = claim_node_id(store.clone()).await.unwrap();
+            let read = get_node(store.clone(), id).await.unwrap().unwrap();
+            let landing = if retired {
+                tombstone(read)
+            } else {
+                NodeInfo {
+                    settled: Some("other".into()),
+                    ..read
                 }
+            };
+            let body = serde_json::to_vec(&landing).unwrap();
+            faulty.land_before(OpKind::Put, node_key(id), body.into());
+            let done = publish_p2p(store.clone(), id, "aa", serde_json::json!({}), "t").await;
+            let now = get_node(store, id).await.unwrap().unwrap();
+            assert_eq!(now.retired, retired, "{done:?}");
+            assert_eq!(done.is_err(), retired, "{done:?}");
+            if !retired {
+                assert_eq!(now.settled.as_deref(), Some("other"));
+                assert!(now.pubkey.is_some());
             }
         }
     }

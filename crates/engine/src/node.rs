@@ -698,7 +698,10 @@ impl Engine {
             Some(v) => v.parse().context("corrupt node_id in state dir")?,
             None => {
                 let id = rt
-                    .block_on(constellation_store_s3::claim_node_id(store.inner().clone()))
+                    .block_on(constellation_store_s3::claim_node_id_as(
+                        store.inner().clone(),
+                        read_only_member,
+                    ))
                     .context("claiming node id")?;
                 meta.kv_set("node_id", &id.to_string())?;
                 id
@@ -750,14 +753,13 @@ impl Engine {
             }
             Some(info) => info.ro,
         };
-        // The mode is recorded here after the registry has it. A first mount
-        // that ended in between is finished in the registry's mode only:
-        // whoever has read an id as read-only takes it for no peer, whatever
-        // it sends, so it must never become a writer.
+        // The registry has the mode since the id was claimed; it is recorded
+        // here after that. A first mount that ended in between is finished in
+        // the registry's mode only: whoever has read an id as read-only takes
+        // it for no peer, whatever it sends, so it must never become a writer.
         let recorded = meta.kv_get("read_only_member")?;
         let mode = match recorded.as_deref() {
             Some(mode) => mode == "1",
-            None if first_mount => read_only_member,
             None => registered_read_only,
         };
         if recorded.is_none() && mode {
@@ -785,12 +787,6 @@ impl Engine {
             );
         }
         if recorded.is_none() {
-            rt.block_on(constellation_store_s3::publish_ro(
-                store.inner().clone(),
-                node_id,
-                read_only_member,
-            ))
-            .context("publishing read-only membership")?;
             meta.kv_set("read_only_member", if read_only_member { "1" } else { "0" })?;
         }
         meta.set_node_prefix(node_id)?;

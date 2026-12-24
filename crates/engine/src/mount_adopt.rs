@@ -131,7 +131,7 @@ fn install_extender(
 ///
 /// Refused (nothing changes) while the directory holds work under `old`:
 /// the mount cannot flush it, and a new id would strand it. Otherwise: claim
-/// the new id, publish its membership, move the directory to it in one synced
+/// the new id in the directory's mode, move the directory to it in one synced
 /// transaction (which records the old id as still to retire), then tombstone
 /// the old id. A crash anywhere leaves the directory on a registered id, and
 /// [`finish_retirement`] completes the tombstone at the next mount.
@@ -142,12 +142,9 @@ pub(crate) async fn reenroll(
     read_only_member: bool,
 ) -> Result<u64> {
     meta.check_can_reenroll(old)?;
-    let new = constellation_store_s3::claim_node_id(store.clone())
+    let new = constellation_store_s3::claim_node_id_as(store.clone(), read_only_member)
         .await
         .context("claiming a new node id")?;
-    constellation_store_s3::publish_ro(store.clone(), new, read_only_member)
-        .await
-        .context("publishing the new node id's membership")?;
     meta.reenroll_as(old, new)
         .context("moving the state directory to the new node id")?;
     tracing::warn!(
@@ -183,14 +180,13 @@ mod tests {
     use constellation_authority::mount::mount_params;
     use constellation_meta::INO_BLOCK_SIZE;
     use constellation_store_s3::mount::{adopt_mount, LocalNonces, MountHooks, MountParams};
-    use constellation_store_s3::{claim_node_id, get_node, publish_ro};
+    use constellation_store_s3::{claim_node_id, get_node};
     use object_store::memory::InMemory;
 
     /// A state directory enrolled as node `id` of `store`, whose mounts stand
     /// at `incarnation` (the registry's record and the directory's counter).
     async fn enrolled_at(store: &Arc<dyn ObjectStore>, incarnation: u32) -> (Meta, u64) {
         let id = claim_node_id(store.clone()).await.unwrap();
-        publish_ro(store.clone(), id, false).await.unwrap();
         let meta = Meta::open_in_memory().unwrap();
         meta.kv_set("node_id", &id.to_string()).unwrap();
         meta.set_node_prefix(id).unwrap();

@@ -62,14 +62,24 @@ impl Fixture {
         dir: &str,
         read_only_member: bool,
     ) -> anyhow::Result<Engine> {
+        self.start_with(rt, dir, |cfg| cfg.read_only_member = read_only_member)
+    }
+
+    fn start_with(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        dir: &str,
+        set: impl FnOnce(&mut EngineConfig),
+    ) -> anyhow::Result<Engine> {
+        let mut cfg = EngineConfig {
+            state_dir: Some(self.dir(dir)),
+            cache_size: 64 * 1024 * 1024,
+            runtime: Some(rt.handle().clone()),
+            ..EngineConfig::new(self.url())
+        };
+        set(&mut cfg);
         Engine::start(
-            EngineConfig {
-                read_only_member,
-                state_dir: Some(self.dir(dir)),
-                cache_size: 64 * 1024 * 1024,
-                runtime: Some(rt.handle().clone()),
-                ..EngineConfig::new(self.url())
-            },
+            cfg,
             HostServices::native(),
             EngineProfile {
                 p2p: P2pMode::Off,
@@ -147,13 +157,11 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// The first mount of `dir` ended after the registry had its mode and before
-/// the directory did (a crash, or the answer to the write was lost).
+/// the directory did (a crash).
 /// Returns the node id.
 fn interrupted_first_mount(f: &Fixture, dir: &str, read_only: bool) -> u64 {
-    let claim = constellation_store_s3::claim_node_id(f.store());
+    let claim = constellation_store_s3::claim_node_id_as(f.store(), read_only);
     let id = f.rt.block_on(claim).unwrap();
-    let publish = constellation_store_s3::publish_ro(f.store(), id, read_only);
-    f.rt.block_on(publish).unwrap();
     std::fs::create_dir_all(f.dir(dir)).unwrap();
     let meta = Meta::open(f.dir(dir).join("meta.db")).unwrap();
     meta.kv_set("node_id", &id.to_string()).unwrap();
@@ -187,6 +195,42 @@ fn an_interrupted_first_mount_is_finished_in_its_own_mode() {
         assert_eq!(recorded.as_deref(), Some(if read_only { "1" } else { "0" }));
         let info = constellation_store_s3::get_node(f.store(), id);
         assert_eq!(f.rt.block_on(info).unwrap().unwrap().ro, read_only);
+    }
+}
+
+/// A first mount that ends right after it claimed its id is finished by the
+/// next one in the same mode. (Fails before for a read-only member: the
+/// registry had it as a writer until a second write, so it was refused from
+/// then on and stayed listed as a writer that never answers.)
+#[test]
+fn a_first_mount_that_ended_after_the_claim_is_finished() {
+    for read_only_member in [true, false] {
+        let f = Fixture::new();
+        let rt = runtime();
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.start_with(&rt, "a", |cfg| {
+                cfg.read_only_member = read_only_member;
+                cfg.on_phase = Some(std::sync::Arc::new(|phase: &str| {
+                    assert!(!phase.contains("leave whose outcome"), "ended");
+                }));
+            })
+            .map(|_| ())
+        }));
+        assert!(ended.is_err(), "premise: it ended ({ended:?})");
+        rt.shutdown_timeout(Duration::from_secs(10));
+        let meta = f.closed("a");
+        assert!(meta.kv_get("node_id").unwrap().is_some(), "premise");
+        assert_eq!(meta.kv_get("read_only_member").unwrap(), None, "premise");
+        drop(meta);
+
+        let rt = runtime();
+        let engine = f.start_as(&rt, "a", read_only_member).unwrap();
+        engine.shutdown().unwrap();
+        drop(engine);
+        rt.shutdown_timeout(Duration::from_secs(10));
+        let info = constellation_store_s3::get_node(f.store(), f.node_id("a"));
+        let info = f.rt.block_on(info).unwrap().unwrap();
+        assert_eq!(info.ro, read_only_member);
     }
 }
 
