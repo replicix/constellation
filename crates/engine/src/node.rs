@@ -2930,9 +2930,6 @@ impl Engine {
                 held.held_for_others
             ));
         }
-        if copies {
-            left.extend(self.delegations_kept());
-        }
         let lost = self.meta.held_summary();
         if lost.transactions > 0 {
             left.push(format!(
@@ -2944,32 +2941,6 @@ impl Engine {
             ));
         }
         (!left.is_empty()).then(|| left.join("; "))
-    }
-
-    /// The delegations the unmount could not hand back, which stay this node's.
-    /// (A designation is meant to. A mark that a stream was released whole
-    /// says that this node gave it up, not that a root heard of it.)
-    fn delegations_kept(&self) -> Option<String> {
-        let kept: Vec<String> = self
-            .meta
-            .delegation_table()
-            .streams()
-            .filter(|s| s.node == self.node_id)
-            .flat_map(|s| s.subtrees)
-            .filter(|(_, kind)| *kind != constellation_meta::SubtreeKind::Designated)
-            .map(|(dir, _)| {
-                self.meta
-                    .path_of(dir)
-                    .unwrap_or_else(|_| format!("inode {dir}"))
-            })
-            .collect();
-        (!kept.is_empty()).then(|| {
-            format!(
-                "the delegation of {} could not be handed back; other nodes may have to wait \
-                 there until this node is back",
-                kept.join(", ")
-            )
-        })
     }
 
     fn drain_for_shutdown(&self, withdraw_holds: bool) -> Result<()> {
@@ -3016,8 +2987,8 @@ impl Engine {
                      (run `constellation status --state-dir ...` after remounting to drain it)",
                 );
             }
-            // Plan 46 M1.3 step 7: a clean unmount releases the subtrees
-            // delegated to this node before anything else leaves: the
+            // Plan 46 M1.3 step 7: a clean unmount releases the sticky
+            // subtrees this node holds before anything else leaves: the
             // holder's own decision, bounded by `Deadlines::leave_wait` (a
             // holder that cannot reach the root never hangs the exit). Not
             // for a handover: its successor carries the grants on.
@@ -4303,48 +4274,6 @@ mod tests {
                 && said.contains("Keep the state directory"),
             "{said}"
         );
-    }
-
-    /// A delegation that could not be handed back is named; not to a successor
-    /// image, which goes on with it, and not a designation, which is to stay.
-    #[test]
-    fn a_shutdown_names_the_delegations_it_keeps() {
-        use constellation_meta::{LogRecord, MetaStore, SubtreeGrant, SubtreeKind};
-        let root = tempfile::tempdir().unwrap();
-        let backend = format!("file://{}/backend", root.path().display());
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        create_fs(&rt, &backend);
-        let engine = Engine::start(
-            config(&rt, &backend, root.path().join("state")),
-            HostServices::native(),
-            offline(),
-        )
-        .expect("Engine::start");
-        let grants = [
-            ("mine", SubtreeKind::Placed),
-            ("offline", SubtreeKind::Designated),
-        ];
-        for (gen, (name, kind)) in (1u64..).zip(grants) {
-            let dir = engine.meta().mkdir(ROOT_INO, name, 0o755, 0, 0).unwrap();
-            let grant = LogRecord::DelegateNode {
-                node: engine.node_id(),
-                gen,
-                dirs: vec![SubtreeGrant { dir: dir.ino, kind }],
-            };
-            engine.meta().apply_records(&[grant]).unwrap();
-        }
-        let kept = engine.delegations_kept().expect("nothing named");
-        assert!(kept.contains("the delegation of /mine could"), "{kept}");
-        // (Given back, but the log has no end of it.)
-        engine.meta().mark_released_whole(1).unwrap();
-        assert_eq!(engine.delegations_kept(), Some(kept.clone()));
-        assert!(engine.left_unshipped(true).unwrap().contains(&kept));
-        assert!(!engine.left_unshipped(false).unwrap().contains(&kept));
-        let _ = engine.shutdown();
     }
 
     /// An engine whose view `/` has a file `/f` that a failed last close left:

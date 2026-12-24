@@ -1005,17 +1005,7 @@ command, with the drain and the row above):
   the command can be run again. The NetworkManager dispatcher script
   (`packaging/networkmanager/50-constellation-release`) calls it before a
   planned network change;
-- a clean unmount. It hands back placed grants as well: nobody renews them
-  once the node is gone, and if the root goes too, its successor can end them
-  only with that root's word. From its start on, the node takes no new grant (one
-  that still arrives is given back unused), and as the root it makes none. A
-  designation stays: only `constellation online` ends it. The release is done
-  once the log has it, rows that were still here first. If the root has left,
-  the node takes the released lease itself to write the end, which can make the
-  unmount longer: the takeover of the lease has to finish first (up to 40 s if
-  it hangs; then the lease runs out by itself, and another node waits for that).
-  If nobody takes the release in time, the unmount goes on, is not a clean one,
-  names the directories and asks to keep the state directory;
+- a clean unmount;
 - a suspension or a shutdown: the node takes a delay inhibitor from
   systemd-logind and holds it until its suspension sequence has released the
   grants (within logind's `InhibitDelayMaxSec`; `packaging/systemd` raises

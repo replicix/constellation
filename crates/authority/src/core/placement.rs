@@ -1034,9 +1034,8 @@ impl Core {
                 }
                 // ADR-61: not a leaving root: it takes nothing back (its
                 // grant would be refused when the row frees the subtree, and
-                // the holder released for nothing). Nor one that unmounts: it
-                // grants nobody anything.
-                if self.dl.unmounting || (to == me && self.dl.leave_self) {
+                // the holder released for nothing).
+                if to == me && self.dl.leave_self {
                     self.stats.place_handover_ineligible += 1;
                     continue;
                 }

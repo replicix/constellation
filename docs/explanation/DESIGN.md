@@ -1421,8 +1421,7 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   forwarded (final, at the round trip) meanwhile
   ([ADR-56](DECISIONS.md#adr-56-a-sticky-grant-changes-hands-only-by-its-holders-release-asked-for-a-dominant-writer)).
   A holder also releases a subtree its own ops have not touched for the idle
-  release time (60 s), on `constellation release`, at an unmount (which hands
-  back placed grants too, and after which the node takes and makes none) and before a
+  release time (60 s), on `constellation release`, at an unmount and before a
   suspension; its claim of the lease is its release, and ends its stream after
   the stream's rows
   ([ADR-60](DECISIONS.md#adr-60-a-claim-of-the-lease-by-a-non-stealable-holder-is-its-release-and-ends-its-stream-after-the-streams-rows)).
