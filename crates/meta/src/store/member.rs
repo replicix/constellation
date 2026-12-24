@@ -926,10 +926,18 @@ impl Meta {
             .store(any, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Recompute the flag from the store (open, after a drop).
+    /// Recompute the flag from the store (open, after a drop). No transaction of the
+    /// caller's may be open.
     pub(crate) fn refresh_member_copy_flag(&self) -> Result<(), MetaError> {
-        let any = !self.member_copy_epochs()?.is_empty();
-        self.note_member_copies(any);
+        if !self.member_copy_epochs()?.is_empty() {
+            self.note_member_copies(true);
+            return Ok(());
+        }
+        super::read_faults::check("member copy flag")?;
+        // A put raises the flag in its transaction. So it is lowered only where none is
+        // open: under the write lock, on what is there then.
+        let tx = self.db.write_tx();
+        self.note_member_copies(!epochs_in(&tx, self)?.is_empty());
         Ok(())
     }
 
@@ -2859,6 +2867,24 @@ impl Meta {
 mod release_tests {
     use super::*;
     use crate::ReadKey;
+
+    /// A copy comes after the flag's refresh found none and before it is lowered. With
+    /// the flag down, no segment would look at the copy.
+    #[test]
+    fn a_copy_that_comes_while_the_flag_is_refreshed_is_seen() {
+        let meta = std::sync::Arc::new(Meta::open_in_memory().unwrap());
+        meta.member_copy_put_rows(8, 1, &[row(1)]).unwrap();
+        let late = meta.clone();
+        crate::run_before_read_on_this_thread_for_tests(
+            "member copy flag",
+            Box::new(move || late.member_copy_put_rows(9, 1, &[row(1)]).unwrap()),
+        );
+        meta.member_copy_drop(8).unwrap();
+        assert_eq!(meta.member_copy_epochs().unwrap(), [9], "premise");
+        assert!(meta.has_member_copies());
+        meta.member_copy_drop(9).unwrap();
+        assert!(!meta.has_member_copies());
+    }
 
     fn row(first: u64) -> MemberTx {
         MemberTx {

@@ -1403,6 +1403,69 @@ fn a_tail_row_a_drop_held_of_the_log_retired_is_not_reshipped() {
     );
 }
 
+/// A member's copy still has rows that the log has settled: the member has not applied
+/// those segments, or kept the rows after them. Shipped by its own epoch, rolled back by a
+/// drop, or re-shipped by a takeover, no such row gets into the log again. The claimant
+/// ships the one that the log does not know.
+#[test]
+fn a_copy_with_rows_that_the_log_settled_ships_only_the_others() {
+    let row = |n: u64, name: &str| {
+        let records = vec![
+            create(ROOT_INO, name, ino(n)),
+            LogRecord::Completed { rid: rid(2, n) },
+        ];
+        tx(2 * n - 1, 2 * n, records)
+    };
+    let rows = [
+        row(1, "ship"),
+        row(2, "drop"),
+        row(3, "tail"),
+        row(4, "live"),
+    ];
+    let member = Meta::open_in_memory().unwrap();
+    member.member_copy_put(EPOCH_PREV, 1, &rows).unwrap();
+
+    let meta = Meta::open_in_memory().unwrap();
+    let apply = |seq, epoch, through, seqs: &[u64], records: &[LogRecord]| {
+        let origins = vec![(0, 0); seqs.len()];
+        meta.apply_segment_rows(
+            seq,
+            epoch,
+            through,
+            seqs,
+            &origins,
+            records,
+            &Default::default(),
+        )
+        .unwrap();
+    };
+    apply(1, EPOCH_PREV, 2, &[1, 2], &rows[0].records);
+    apply(2, EPOCH_PREV, 2, &[9], &[drop_held(&[(EPOCH_PREV, 3)])]);
+    let mut again = vec![LogRecord::TailOf {
+        epoch: EPOCH_PREV,
+        jseq: 5,
+        last: 6,
+    }];
+    again.extend(rows[2].records.clone());
+    apply(3, EPOCH_PREV + 1, 0, &[], &again);
+
+    let (_, served) = member.member_copy(EPOCH_PREV).unwrap().unwrap();
+    assert_eq!(served, rows, "premise");
+    meta.backup_append(EPOCH_PREV, &served).unwrap();
+    let args = constellation_meta::TailArgs {
+        epoch: EPOCH_PREV,
+        through: 8,
+        config_version: 3,
+        class: None,
+    };
+    let report = meta.reship_at_takeover(None, Some(args)).unwrap();
+    assert_eq!(report.tail_applied, 1, "{report:?}");
+    let journal = meta.journal_txs_from(1, 1000).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert!(journal[0].records.contains(&rows[3].records[0]));
+    assert!(meta.lookup(ROOT_INO, "drop").unwrap().is_none());
+}
+
 /// B3 (ii) (D1, D2): the dropper's record shipped and it died before the
 /// apply. The log carries the `DropHeld`: this node's member copy of the
 /// seed is a hole (no live row), and the successor's gate re-ships no row of the seed, each other row once.

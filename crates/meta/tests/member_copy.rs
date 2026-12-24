@@ -842,6 +842,38 @@ fn an_abandon_strands_a_committed_entry() {
     assert_eq!(meta.pending_replays().unwrap().len(), 1);
 }
 
+/// The copy came while the flag for member copies was being refreshed, and the operator
+/// abandons its group: its row is queued like any other copy's. This node can have the
+/// last copy of it.
+#[test]
+fn an_abandon_queues_a_row_whose_copy_came_with_the_flags_refresh() {
+    let meta = std::sync::Arc::new(Meta::open_in_memory().unwrap());
+    let row = |name: &str, n| {
+        let records = vec![create(name, ino(n), 10), completed(rid(n))];
+        mtx(1, 2, RowCommit::ROOT_GROUP, records)
+    };
+    meta.member_copy_put_rows(8, 1, &[row("old", 1)]).unwrap();
+    let late = meta.clone();
+    let last = row("last", 2);
+    constellation_meta::run_before_read_on_this_thread_for_tests(
+        "member copy flag",
+        Box::new(move || late.member_copy_put_rows(9, 1, &[last]).unwrap()),
+    );
+    meta.member_copy_drop(8).unwrap();
+    assert_eq!(meta.member_copy_epochs().unwrap(), [9], "premise");
+
+    let marker = [LogRecord::GroupAbandoned {
+        epoch: 9,
+        gen: 0,
+        through_known: 0,
+    }];
+    apply_rows(&meta, 1, 10, 0, &[], &marker);
+    let queued = meta.pending_replays().unwrap();
+    let queued: Vec<Rid> = queued.iter().map(|q| q.rid).collect();
+    assert_eq!(queued, [rid(2)]);
+    assert!(meta.member_copy_epochs().unwrap().is_empty());
+}
+
 /// The takeover gate takes its own committed entries out without queueing
 /// them (the tail it re-applies carries the rows) — unless the group was
 /// abandoned. A committed streamed transaction that no tail names (plan 46
