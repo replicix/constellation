@@ -117,7 +117,7 @@ use std::sync::{Arc, OnceLock};
 pub use daemon::{Daemon, Detached};
 pub use dirs::Dirs;
 pub use lifecycle::{LifecycleEvent, LifecycleSource, ManualLifecycle, Subscription};
-pub use mounts::{MountEntry, MountOpts, MountTable, UnmountMode};
+pub use mounts::{HeldMount, MountEntry, MountOpts, MountTable, UnmountMode};
 pub use process::{Lineage, Process, ProcessFacts, TaskFacts, ThreadRef};
 pub use secrets::{
     Credential, CredentialSource, EphemeralSecretStore, FileSecretStore, Secret, SecretStore,

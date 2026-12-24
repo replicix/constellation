@@ -263,6 +263,31 @@ a daemon that answers; a holder that does not answer is classified from
   lock on that inode), the stale `control.sock` and `daemon.pid` are
   removed, and the mount becomes the daemon on a fresh lock.
 
+A daemon records each of its mounts in `<state-dir>/mounts`: the place, the
+process that made it (pid, boot and start time) and the FUSE connection (its
+number, and the inode number and change time of its file in
+`/sys/fs/fuse/connections`). What the daemon's reaper, or the next daemon of
+the state directory, finds at such a place is treated so:
+
+- it is the recorded connection, and the recorded process is still there,
+  dead: the connection is aborted, which frees the process;
+- it is the recorded connection, or a daemon was killed while it mounted there,
+  and the mount says that nobody serves it (`ENOTCONN`, `ECONNREFUSED`): it is
+  unmounted;
+- anything else is left alone: names, paths and connection numbers can be
+  another daemon's by then.
+
+Right before such an unmount the daemon looks at what is on top there, and leaves
+it alone if that is another mount. The kernel offers no way to do both in one
+step: a mount made on top of the dead one between the two would go with it.
+
+Where `/sys/fs/fuse/connections` is not mounted, as in many containers, no
+connection is recorded: the reaper then leaves every mount alone and starts no
+daemon again. Unmount a dead one by hand.
+
+A `mount` onto a dead mount of the same file system name replaces it. Onto any
+other FUSE mount it is refused: `<mountpoint> is taken`, with what is there.
+
 `constellation status` is bounded by the same control timeout. The
 daemon logs each startup phase with its duration, and a
 `startup-watchdog` thread warns every `CONSTELLATION_STARTUP_WARN_S`

@@ -41,6 +41,31 @@ impl MountEntry {
     }
 }
 
+/// A mount that [`MountTable::hold`] found.
+#[derive(Debug)]
+pub struct HeldMount {
+    pub entry: MountEntry,
+    /// Its root, opened without asking the mounted file system. While it is open, the
+    /// mount's id and device are given to no other.
+    #[cfg(target_os = "linux")]
+    pub(crate) root: std::fs::File,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl HeldMount {
+    /// Ask the mounted file system for its root's attributes. Waits for as long as it
+    /// doesn't answer.
+    pub fn ask(&self) -> io::Result<()> {
+        std::fs::metadata(&self.entry.mountpoint).map(drop)
+    }
+
+    /// Unmount it lazily.
+    pub fn detach(&self) -> io::Result<()> {
+        let mounts = &crate::native().mounts;
+        mounts.unmount(&self.entry.mountpoint, UnmountMode::Lazy)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmountMode {
     /// Fail while busy.
@@ -108,6 +133,34 @@ pub trait MountTable: Send + Sync {
     /// connection files belong to the user who mounted, so the daemon's
     /// own user may.
     fn abort_fuse(&self, connection: u32) -> io::Result<()>;
+
+    /// A name of FUSE connection `connection` that no other one ever gets: the number
+    /// itself is given out again as soon as it is free. `None`: it can't be told.
+    fn fuse_key(&self, _connection: u32) -> Option<String> {
+        None
+    }
+
+    /// [`Self::abort_fuse`] on the connection with this [`Self::fuse_key`], and on no
+    /// other: an error if it is gone.
+    fn abort_fuse_key(&self, _key: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// The mount on top at `path` (without symbolic links), held: what is asked of it
+    /// and done to it is about this very mount, whatever is mounted there meanwhile.
+    /// `None`: `path` is no mountpoint. A file system on the way to `path` that hangs
+    /// hangs this, too.
+    #[cfg(target_os = "linux")]
+    fn hold(&self, _path: &Path) -> io::Result<Option<HeldMount>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// (Here not held: it is whatever is mounted at `path` each time.)
+    #[cfg(not(target_os = "linux"))]
+    fn hold(&self, path: &Path) -> io::Result<Option<HeldMount>> {
+        let top = self.list()?.into_iter().rfind(|m| m.mountpoint == path);
+        Ok(top.map(|entry| HeldMount { entry }))
+    }
 }
 
 /// A FUSE mount, for `linux::fuse_mount_fd`. The kernel options it turns

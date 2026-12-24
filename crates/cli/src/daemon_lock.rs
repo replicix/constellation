@@ -31,7 +31,7 @@
 //! takeover is of a process the kernel has already killed.
 
 use anyhow::{bail, Context, Result};
-use constellation_platform::{native, MountEntry, ProcessFacts, UnmountMode};
+use constellation_platform::{native, HeldMount, MountEntry, ProcessFacts};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -464,12 +464,26 @@ fn takeover_mutex(state_dir: &Path) -> Result<replicix_platform_lite::LockGuard>
 /// connections (`abort_stale_mounts`).
 pub const MOUNTS_DIR: &str = "mounts";
 
-/// Note that this daemon mounted `fs_name` at `mountpoint`.
-pub fn record_mount(state_dir: &Path, id: u64, mountpoint: &Path, fs_name: &str) -> Result<()> {
+/// Note that this daemon mounted `fs_name` at `mountpoint`, as FUSE connection
+/// `connection`. (`None`: not known. Such a mount is nobody's to abort or unmount later.)
+///
+/// The record says which process this is and which connection, both by names that never
+/// come twice: a path, a file system's name and a connection's number can by then be
+/// another daemon's.
+pub fn record_mount(
+    state_dir: &Path,
+    id: u64,
+    mountpoint: &Path,
+    fs_name: &str,
+    connection: Option<u32>,
+) -> Result<()> {
+    let made_by = identity(std::process::id()).unwrap_or_default();
+    let key = connection.and_then(|n| native().mounts.fuse_key(n));
+    let key = key.unwrap_or_default();
     write_record(
         state_dir,
         id,
-        format!("{}\n{fs_name}\n", mountpoint.display()),
+        format!("{}\n{fs_name}\n{made_by}\n{key}\n", mountpoint.display()),
     )
 }
 
@@ -497,16 +511,33 @@ fn write_record(state_dir: &Path, id: u64, text: String) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// Whether the FUSE mount at `mountpoint` says that nobody serves it any more. `None`:
-/// it says nothing for 2 s, and may still have its daemon.
-fn mount_is_dead(mountpoint: &Path) -> Option<bool> {
+/// What the mount on top at a place says when it is asked.
+pub enum Asked {
+    /// There is none, or not one of those that were asked for.
+    NotThere,
+    Served,
+    /// Nobody serves it any more, and nobody ever will again.
+    Dead(HeldMount),
+    /// It says nothing for 2 s, and may still have its daemon.
+    Silent,
+}
+
+/// Ask the mount on top at `place`, if it is one that `ours` takes.
+pub fn ask_mount(place: &Path, ours: impl Fn(&MountEntry) -> bool + Send + 'static) -> Asked {
     let (tx, rx) = std::sync::mpsc::channel();
-    let path = mountpoint.to_path_buf();
+    let path = place.to_path_buf();
     std::thread::spawn(move || {
-        let _ = tx.send(std::fs::metadata(path));
+        let found = native().mounts.hold(&path).ok().flatten();
+        let _ = tx.send(match found.filter(|held| ours(&held.entry)) {
+            None => Asked::NotThere,
+            Some(held) => match held.ask() {
+                Err(e) if nobody_serves(&e) => Asked::Dead(held),
+                _ => Asked::Served,
+            },
+        });
     });
-    let answer = rx.recv_timeout(Duration::from_secs(2)).ok()?;
-    Some(matches!(answer, Err(e) if nobody_serves(&e)))
+    rx.recv_timeout(Duration::from_secs(2))
+        .unwrap_or(Asked::Silent)
 }
 
 /// Whether `error` is a FUSE mount's own answer that its daemon is gone: `ENOTCONN`, or
@@ -583,37 +614,35 @@ pub struct StaleMount {
     /// That connection's `waiting` count before the abort: requests
     /// nobody will ever answer.
     pub waiting: Option<u64>,
-    /// `Ok` once the connection was aborted, the error otherwise.
+    /// `Ok` once nobody serves the connection any more, else why it was left alone.
     pub aborted: Option<std::result::Result<(), String>>,
-    /// From a [`record_mounting`]: the mount is that daemon's only while nobody serves it.
-    pub mounting: bool,
+    /// It had ended by itself: nothing had to be aborted.
+    pub ended: bool,
 }
 
 impl std::fmt::Display for StaleMount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} ({})", self.mountpoint.display(), self.fs_name)?;
         match (&self.connection, &self.aborted) {
+            (None, Some(Err(e))) => write!(f, ": {e}"),
             (None, _) => write!(f, ": not mounted any more"),
-            (Some(n), Some(Ok(()))) if self.mounting => {
+            (Some(n), Some(Ok(()))) if self.ended => {
                 write!(f, ": nobody serves FUSE connection {n} any more")
-            }
-            (Some(n), Some(Err(e))) if self.mounting => {
-                write!(f, ": FUSE connection {n} left alone: {e}")
             }
             (Some(n), Some(Ok(()))) => write!(
                 f,
                 ": FUSE connection {n} aborted ({} request(s) were waiting for the dead daemon)",
                 self.waiting.unwrap_or(0)
             ),
-            (Some(n), Some(Err(e))) => write!(f, ": aborting FUSE connection {n} failed: {e}"),
+            (Some(n), Some(Err(e))) => write!(f, ": FUSE connection {n} left alone: {e}"),
             (Some(n), None) => write!(f, ": FUSE connection {n}"),
         }
     }
 }
 
 /// Abort the FUSE connections of the mounts recorded in `state_dir` by a
-/// previous daemon, and drop the records (a probe's stays if its abort fails, so that
-/// it is still named). A probe's mount
+/// previous daemon, and drop the records (one stays while its mount is left alone, so
+/// that it is still named). A probe's mount
 /// ([`record_probe_mount`]) is also unmounted and its directory removed.
 /// Only for a caller that holds `daemon.lock` (and see [`takeover_mutex`]): the records
 /// then belong to a daemon that is gone, and its mounts serve nothing any more — at best
@@ -623,6 +652,10 @@ impl std::fmt::Display for StaleMount {
 /// in the kernel forever with the daemon's whole file table, and block
 /// `umount` too. The abort ends the requests the dead daemon can never
 /// answer, which releases the wedged thread, which lets the zombie go.
+///
+/// Only the very connection of the record is aborted, and only while the very process
+/// that made it is still there, dead. If that is gone, the kernel has ended the
+/// connection. Any other mount found there is another daemon's.
 pub fn abort_stale_mounts(state_dir: &Path) -> Vec<StaleMount> {
     match takeover_mutex(state_dir) {
         Ok(_mutex) => abort_records(state_dir, None),
@@ -662,8 +695,7 @@ fn abort_records(state_dir: &Path, no_mutex: Option<&str>) -> Vec<StaleMount> {
             .to_string_lossy()
             .starts_with(PROBE_RECORD_PREFIX);
         let stale = abort_recorded(&text, is_probe, no_mutex);
-        // (A probe's stays while its mount does, and one of a mount that doesn't answer.)
-        let stays = |s: &StaleMount| (is_probe || s.mounting) && matches!(s.aborted, Some(Err(_)));
+        let stays = |s: &StaleMount| s.connection.is_some() && matches!(s.aborted, Some(Err(_)));
         if !stale.as_ref().is_some_and(stays) && no_mutex.is_none() {
             let _ = std::fs::remove_file(&path);
         }
@@ -672,57 +704,115 @@ fn abort_records(state_dir: &Path, no_mutex: Option<&str>) -> Vec<StaleMount> {
     out
 }
 
-/// Abort the connection of the mount that the record `text` names, if it is still
-/// mounted. `None`: not a record. The caller has the takeover mutex: another process
-/// that aborts and unmounts the same mount frees its connection's number, and the next
-/// FUSE mount of the host, anybody's, can get it. Without it (`no_mutex` says why),
-/// nothing is aborted.
+/// The FUSE mount on top at `place`, if one is.
+fn fuse_at(place: &Path) -> Option<MountEntry> {
+    let mounts = native().mounts.list().unwrap_or_default();
+    // Mountinfo lists a stacked mount after the one it covers.
+    let top = mounts.into_iter().rfind(|m| m.mountpoint == place);
+    top.filter(|m| m.fuse_connection().is_some())
+}
+
+/// What became of the process that made a mount.
+enum Maker {
+    /// It is still there, dead: its connection may never end by itself.
+    Dead,
+    Gone,
+    /// It lives, or it can't be told.
+    Unknown,
+}
+
+fn maker(made_by: &str) -> Maker {
+    let pid = made_by.split(' ').next().and_then(|pid| pid.parse().ok());
+    let Some(pid) = pid else {
+        return Maker::Unknown;
+    };
+    // (Its state before its identity: a pid that is reused in between fails the second.)
+    let dead = matches!(classify_pid(pid), Holder::Wedged { .. });
+    match identity(pid) {
+        Some(is) if is != made_by => Maker::Gone,
+        Some(_) if dead => Maker::Dead,
+        None if !native().process.is_alive(pid) => Maker::Gone,
+        _ => Maker::Unknown,
+    }
+}
+
+/// End the connection of the mount that the record `text` names, if it is still
+/// mounted there. `None`: not a record. The caller has the takeover mutex: another
+/// process that aborts and unmounts the same mount frees its connection's number, and
+/// the next FUSE mount of the host, anybody's, can get it. Without it (`no_mutex` says
+/// why), nothing is aborted.
 fn abort_recorded(text: &str, is_probe: bool, no_mutex: Option<&str>) -> Option<StaleMount> {
     let table = &native().mounts;
     let mut lines = text.lines();
-    let (mountpoint, fs_name) = (lines.next()?, lines.next()?);
+    let (place, fs_name) = (PathBuf::from(lines.next()?), lines.next()?.to_string());
+    let made_by = lines.next().unwrap_or_default();
+    let key = lines.next().unwrap_or_default();
     let mut stale = StaleMount {
-        mountpoint: PathBuf::from(mountpoint),
-        fs_name: fs_name.to_string(),
+        mountpoint: place.clone(),
+        fs_name: fs_name.clone(),
         connection: None,
         waiting: None,
         aborted: None,
-        mounting: !is_probe && lines.next() == Some(MOUNTING),
+        ended: false,
     };
-    // While this file is open the number stays this mount's, whoever unmounts it. (A
-    // probe's directory gets only the one mount. A view's path can lead through a dead
-    // mount and hang.)
-    let pin = is_probe.then(|| open_path(&stale.mountpoint));
-    let mounts = native().mounts.list().unwrap_or_default();
-    if stale.mounting {
-        // The one on top, which is the one that answers. (Its connection ended with the
-        // daemon; there is nothing to abort.)
-        let top = mounts.iter().rfind(|m| m.mountpoint == stale.mountpoint);
-        let ours = top.filter(|m| m.fstype == "fuse" && m.source == fs_name);
-        if let Some(connection) = ours.and_then(|m| m.fuse_connection()) {
-            stale.aborted = match mount_is_dead(&stale.mountpoint) {
-                Some(true) => Some(Ok(())),
-                Some(false) => None,
-                None => Some(Err(
-                    "it doesn't answer, and may be another daemon's".to_string()
-                )),
-            };
-            stale.connection = stale.aborted.is_some().then_some(connection);
-        }
-        return Some(stale);
-    }
-    if let Some(connection) = recorded_connection(&mounts, &stale.mountpoint, fs_name) {
+    // Killed while it mounted, it left no more than the place and the name.
+    let mounting = !is_probe && made_by == MOUNTING;
+    let named = !(is_probe || mounting);
+    let its_key = key.to_string();
+    let ours = move |m: &MountEntry| {
+        let same = || {
+            m.fuse_connection()
+                .and_then(|n| native().mounts.fuse_key(n))
+        };
+        m.fstype == "fuse"
+            && m.source == fs_name
+            && (!named || same().is_some_and(|k| k == its_key))
+    };
+    // The one on top, which is the one that answers.
+    let on_top = || {
+        fuse_at(&place)
+            .filter(&ours)
+            .and_then(|m| m.fuse_connection())
+    };
+    if let Some(connection) = on_top() {
         stale.connection = Some(connection);
         stale.waiting = table.fuse_waiting(connection).ok();
-        // The fusectl files belong to the user who mounted, so the
-        // daemon's own user may abort.
-        stale.aborted = Some(match (no_mutex, &pin) {
-            (Some(why), _) => Err(why.to_string()),
-            (None, Some(Err(e))) => Err(format!("opening the mountpoint: {e}")),
-            _ => table.abort_fuse(connection).map_err(|e| e.to_string()),
-        });
+        // The fusectl files belong to the user who mounted, so the daemon's own user
+        // may abort.
+        stale.aborted = match (no_mutex, maker(made_by)) {
+            (Some(why), _) => Some(Err(why.to_string())),
+            (None, Maker::Dead) => {
+                // (A probe's directory gets only the one mount. If that is there after
+                // its connection's key was read, the key is its own.)
+                let probes = || {
+                    table
+                        .fuse_key(connection)
+                        .filter(|_| on_top() == Some(connection))
+                };
+                let key = if named { Some(key.into()) } else { probes() };
+                let aborted = table.abort_fuse_key(&key.unwrap_or_default());
+                Some(aborted.map_err(|e| format!("aborting it failed: {e}")))
+            }
+            (None, _) => match ask_mount(&place, ours.clone()) {
+                Asked::Dead(_) => {
+                    stale.ended = true;
+                    Some(Ok(()))
+                }
+                Asked::Silent => Some(Err(
+                    "it doesn't answer, and may be another daemon's".to_string()
+                )),
+                Asked::Served if named => Some(Err("it is still served".to_string())),
+                Asked::Served | Asked::NotThere => None,
+            },
+        };
+        if stale.aborted.is_none() {
+            stale.connection = None;
+        }
+    } else if named && key.is_empty() && fuse_at(&place).is_some_and(|m| m.source == stale.fs_name)
+    {
+        let why = "whether the mount there is this one was not recorded, so it is left alone";
+        stale.aborted = Some(Err(why.to_string()));
     }
-    drop(pin);
     if is_probe && no_mutex.is_none() && !matches!(stale.aborted, Some(Err(_))) {
         // The probe's mount is a directory of its own that nothing else
         // is ever mounted on, so the dead connection goes at once
@@ -734,29 +824,15 @@ fn abort_recorded(text: &str, is_probe: bool, no_mutex: Option<&str>) -> Option<
     Some(stale)
 }
 
-/// `path` itself, opened without asking its file system.
-fn open_path(path: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-            .open(path)
-    }
-    #[cfg(not(target_os = "linux"))]
-    std::fs::File::open(path)
-}
-
-/// Which process `pid` is, whoever had the number before or gets it after: the boot and
-/// the process's start. `None`: it can't be told.
+/// Which process `pid` is, whoever had the number before or gets it after: the number,
+/// the boot and the process's start. `None`: it can't be told.
 fn identity(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let start = constellation_platform::linux::parse_start_time(&stat)?;
         let boot = constellation_platform::clock::boot_id();
-        (boot != 0).then(|| format!("{boot:x} {start}"))
+        (boot != 0).then(|| format!("{pid} {boot:x} {start}"))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -828,7 +904,7 @@ pub fn abort_dead_probes(state_dir: &Path) -> Vec<(u32, StaleMount)> {
                 connection: Some(connection),
                 waiting: None,
                 aborted: None,
-                mounting: false,
+                ended: false,
             })
         };
         let Some(stale) = stale.filter(|s| s.connection.is_some()) else {
@@ -1100,27 +1176,17 @@ fn try_take_lock_in_place(state_dir: &Path) -> Option<replicix_platform_lite::Lo
 }
 
 /// Lazily unmount `s`'s mountpoint if the mount on top there is still the
-/// FUSE connection that was aborted (a dead FUSE mount answers `ENOTCONN`
+/// FUSE connection that ended (a dead FUSE mount answers `ENOTCONN`
 /// for good until someone drops it); whatever was mounted there since is
-/// left alone. `None` when nothing was aborted or it is no longer there.
+/// left alone. `None` when it was left alone or is no longer there.
 fn lazy_unmount_connection(s: &StaleMount) -> Option<Result<(), String>> {
-    let connection = s.connection?;
-    // (Somebody can have mounted there anew since it was looked at.)
-    if s.mounting && mount_is_dead(&s.mountpoint) != Some(true) {
-        return None;
+    let connection = s.connection.filter(|_| s.aborted == Some(Ok(())))?;
+    match ask_mount(&s.mountpoint, move |m| {
+        m.fuse_connection() == Some(connection)
+    }) {
+        Asked::Dead(held) => Some(held.detach().map_err(|e| e.to_string())),
+        _ => None,
     }
-    let table = &native().mounts;
-    // Mountinfo lists a stacked mount after the one it covers.
-    let top = table
-        .list()
-        .ok()?
-        .into_iter()
-        .rfind(|m| m.mountpoint == s.mountpoint)?;
-    (top.fuse_connection() == Some(connection)).then(|| {
-        table
-            .unmount(&s.mountpoint, UnmountMode::Lazy)
-            .map_err(|e| e.to_string())
-    })
 }
 
 /// The daemon `parent` is gone: abort and lazily unmount every mount it
@@ -1189,9 +1255,10 @@ mod tests {
             7,
             Path::new("/nonexistent/mountpoint"),
             "constellation-test",
+            None,
         )
         .unwrap();
-        record_mount(state, 8, Path::new("/another"), "constellation-test").unwrap();
+        record_mount(state, 8, Path::new("/another"), "constellation-test", None).unwrap();
         forget_mount(state, 8);
         std::fs::write(state.join(MOUNTS_DIR).join("9"), "").unwrap();
         let got = abort_stale_mounts(state);
@@ -1203,7 +1270,7 @@ mod tests {
                 connection: None,
                 waiting: None,
                 aborted: None,
-                mounting: false,
+                ended: false,
             }]
         );
         assert_eq!(
@@ -1464,7 +1531,8 @@ mod tests {
         let mut dead = leave_a_dead_daemon(dir.path());
         let me = std::process::id();
         let (mine, its) = (identity(me).unwrap(), identity(dead.id()).unwrap());
-        let (boot, start) = its.split_once(' ').unwrap();
+        let (pid_boot, start) = its.rsplit_once(' ').unwrap();
+        let (pid, boot) = pid_boot.split_once(' ').unwrap();
         std::fs::create_dir(dir.path().join(MOUNTS_DIR)).unwrap();
         // The directory goes with the probe's mount.
         let left = |pid: u32, of: u32, made_by: &str| {
@@ -1482,8 +1550,8 @@ mod tests {
         let found = [
             left(me, me, &mine),
             left(dead.id(), dead.id(), &mine),
-            left(dead.id(), dead.id(), &format!("1{boot} {start}")),
-            left(dead.id(), dead.id(), &format!("{boot} 1{start}")),
+            left(dead.id(), dead.id(), &format!("{pid} 1{boot} {start}")),
+            left(dead.id(), dead.id(), &format!("{pid} {boot} 1{start}")),
             left(dead.id(), dead.id(), ""),
             left(dead.id(), me, &its),
         ];
@@ -1536,6 +1604,117 @@ mod tests {
         ];
         let _ = dead.wait();
         assert_eq!(found, [(true, false), (true, true), (true, false)]);
+    }
+
+    /// A left view record: only its own connection is ended, and only for a dead maker.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs FUSE"]
+    fn only_the_recorded_connection_of_a_dead_process_is_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dead = leave_a_dead_daemon(dir.path());
+        let place = dir.path().canonicalize().unwrap().join("mnt");
+        std::fs::create_dir(&place).unwrap();
+        let mounts = &native().mounts;
+        let number = || {
+            let table = mounts.list().unwrap();
+            let top = table.iter().rfind(|m| m.mountpoint == place)?;
+            top.fuse_connection()
+        };
+        let mount = || {
+            let opts = constellation_platform::MountOpts::new("recorded");
+            let mount = constellation_platform::linux::fuse_mount(&place, &opts).unwrap();
+            (mount, mounts.fuse_key(number().unwrap()).unwrap())
+        };
+        let (served, key) = mount();
+        let me = identity(std::process::id()).unwrap();
+        let its = identity(dead.id()).unwrap();
+        let gone = format!("{its}1");
+        let (n, rest) = key.split_once(' ').unwrap();
+        let end = |by: &str, key: &str| {
+            let text = format!("{}\nrecorded\n{by}\n{key}\n", place.display());
+            let s = abort_recorded(&text, false, None).unwrap();
+            let unmounted = lazy_unmount_connection(&s);
+            (
+                s.connection.is_some(),
+                s.aborted.map(|a| a.is_ok()),
+                unmounted,
+            )
+        };
+        let left = (true, Some(false), None);
+        let not_its = (false, None, None);
+        // (Nobody answers here: like a hung daemon's.)
+        let found = [
+            end(&me, &key),
+            end(&gone, &key),
+            end("", &key),
+            end(MOUNTING, ""),
+            end(&its, &format!("{n} 1{rest}")),
+            end(&its, &format!("{key}1")),
+            end(&its, ""),
+        ];
+        let still = number();
+        let by_a_dead_one = end(&its, &key);
+        drop(served);
+        let then = number();
+        // The process is gone, and its connection with it.
+        let (served, key) = mount();
+        drop(served);
+        let by_a_gone_one = end(&gone, &key);
+        let at_last = number();
+        let _ = dead.wait();
+        assert_eq!(
+            found,
+            [
+                left.clone(),
+                left.clone(),
+                left.clone(),
+                left,
+                not_its.clone(),
+                not_its,
+                (false, Some(false), None),
+            ]
+        );
+        assert!(still.is_some());
+        let ended = (true, Some(true), Some(Ok(())));
+        assert_eq!((by_a_dead_one, then), (ended.clone(), None));
+        assert_eq!((by_a_gone_one, at_last), (ended, None));
+    }
+
+    /// An abort that failed leaves the mount where it is, even a dead one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs FUSE"]
+    fn a_mount_that_was_not_ended_is_not_unmounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().canonicalize().unwrap();
+        let opts = constellation_platform::MountOpts::new("left");
+        drop(constellation_platform::linux::fuse_mount(&place, &opts).unwrap());
+        let at = || {
+            let table = native().mounts.list().unwrap();
+            let top = table.iter().rfind(|m| m.mountpoint == place)?;
+            top.fuse_connection()
+        };
+        let mut stale = StaleMount {
+            mountpoint: place.clone(),
+            fs_name: "left".into(),
+            connection: at(),
+            waiting: None,
+            aborted: Some(Err("no".into())),
+            ended: false,
+        };
+        let failed = (lazy_unmount_connection(&stale), at().is_some());
+        stale.aborted = Some(Ok(()));
+        let ended = (lazy_unmount_connection(&stale), at().is_some());
+        assert_eq!(failed, (None, true));
+        assert_eq!(ended, (Some(Ok(())), false));
+    }
+
+    #[test]
+    fn a_process_without_facts_is_not_alive_unless_it_is_there() {
+        assert!(native().process.facts(u32::MAX).is_err());
+        assert!(!alive(u32::MAX));
+        assert!(alive(std::process::id()));
     }
 
     /// Killed after the record and before the mount: the record names nothing and goes.

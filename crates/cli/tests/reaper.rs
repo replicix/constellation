@@ -12,6 +12,7 @@
 //!
 //!   cargo test -p constellation --test reaper -- --ignored
 
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -833,6 +834,89 @@ fn a_record_without_its_mount_leaves_another_daemons_alone() {
     });
     let good = (false, Some(b"kept".to_vec()));
     assert_eq!((by_start, by_reaper), (good.clone(), good));
+}
+
+/// `kill -9` of a daemon and its reaper leaves the record of a finished mount. By the
+/// next start another file system's daemon has its mount there, with a file open: that
+/// goes on, and a mount on top of it is refused.
+#[test]
+#[ignore = "needs FUSE"]
+fn a_left_record_cuts_off_no_other_daemons_mount_at_its_place() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let place = two.path().join("mnt");
+    std::fs::create_dir(&place).unwrap();
+    std::os::unix::fs::symlink(&place, one.path().join("mnt")).unwrap();
+    let records = one.path().join("state/mounts");
+    let final_record = || {
+        let entries = std::fs::read_dir(&records).into_iter().flatten().flatten();
+        let mut views = entries.filter(|e| !e.file_name().to_string_lossy().starts_with("probe"));
+        views.any(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| !t.contains("\nmounting\n")))
+    };
+    let (mut first, _, state) = spawn_mount(one.path(), "mnt", false);
+    assert!(first.wait().unwrap().success());
+    wait_until("the record", Duration::from_secs(30), final_record);
+    let pid = daemon_pid(one.path());
+    reapers(&state).into_iter().for_each(sigkill);
+    sigkill(pid);
+    wait_until("the end", Duration::from_secs(30), || {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    });
+    let gone = Command::new("fusermount3").arg("-uz").arg(&place).status();
+    assert!(gone.unwrap().success() && final_record());
+
+    let (mut other, mnt, _) = spawn_mount(two.path(), "mnt", true);
+    wait_until("the other mount", Duration::from_secs(60), || mounted(&mnt));
+    let mut open = std::fs::File::create(mnt.join("f")).unwrap();
+    open.write_all(b"one").unwrap();
+
+    let at_its_place = spawn_mount(one.path(), "mnt", false).0.wait().unwrap();
+    let written = open.write_all(b" two").and_then(|()| open.sync_all());
+    let read = std::fs::read(mnt.join("f"));
+    // Elsewhere it starts.
+    let (mut next, mnt2, _) = spawn_mount(one.path(), "mnt2", false);
+    let elsewhere = next.wait().unwrap().success() && mounted(&mnt2);
+    if elsewhere {
+        let pid = daemon_pid(one.path());
+        sigkill(pid);
+        wait_until("the second mount's end", Duration::from_secs(60), || {
+            !mounted(&mnt2)
+        });
+    }
+    let after = std::fs::read(mnt.join("f"));
+    drop(open);
+    let _ = other.kill();
+    let _ = other.wait();
+    wait_until("the mount's end", Duration::from_secs(30), || {
+        !mounted(&mnt)
+    });
+    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(read.unwrap(), b"one two");
+    assert!(!at_its_place.success() && elsewhere);
+    assert_eq!(after.unwrap(), b"one two");
+}
+
+/// The kernel still knows a dead mount's attributes for a while: that is no sign of life.
+#[test]
+#[ignore = "needs FUSE"]
+fn a_dead_mount_with_attributes_in_the_cache_is_cleared() {
+    for attempt in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mount, mnt, state) = spawn_mount(dir.path(), "mnt", false);
+        assert!(mount.wait().unwrap().success());
+        let pid = daemon_pid(dir.path());
+        reapers(&state).into_iter().for_each(sigkill);
+        std::fs::metadata(&mnt).unwrap();
+        sigkill(pid);
+        let (mut next, _, _) = spawn_mount(dir.path(), "mnt", false);
+        let ok = next.wait().unwrap().success() && std::fs::write(mnt.join("f"), "x").is_ok();
+        if ok {
+            let pid = daemon_pid(dir.path());
+            sigkill(pid);
+            nothing_is_left_of(&mut next, dir.path(), &state, pid);
+        }
+        let _ = Command::new("fusermount3").arg("-uz").arg(&mnt).status();
+        assert!(ok, "attempt {attempt}: not mounted again");
+    }
 }
 
 /// Aborts every FUSE connection mounted under `dir` or by the probe of `pid`,

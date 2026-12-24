@@ -20,7 +20,7 @@ use std::sync::Arc;
 use constellation_types::Rdev;
 
 use crate::lifecycle::ManualLifecycle;
-use crate::mounts::{MountEntry, MountOpts, MountTable, UnmountMode};
+use crate::mounts::{HeldMount, MountEntry, MountOpts, MountTable, UnmountMode};
 use crate::process::{Process, ProcessFacts, TaskFacts, ThreadRef};
 use crate::secrets::FileSecretStore;
 use crate::unix::{ForkDaemon, XdgDirs};
@@ -630,6 +630,59 @@ fn umount2(path: &Path, flags: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
+/// The connection's number and its `abort` file in fusectl: that is made with the
+/// connection, and its inode number and change time don't come twice. (A chmod of it, or
+/// fusectl mounted anew, changes them: the connection is then not known any more.)
+fn fuse_key(connection: u32, abort: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let (ino, s, ns) = (abort.ino(), abort.ctime(), abort.ctime_nsec());
+    format!("{connection} {ino} {s}.{ns:09}")
+}
+
+impl HeldMount {
+    /// Ask the mounted file system for its root's attributes, never the kernel's cache.
+    /// Waits for as long as it doesn't answer.
+    pub fn ask(&self) -> io::Result<()> {
+        // SAFETY: an all-zero `statx` is a valid value.
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        // SAFETY: an open descriptor, an empty path, and a `statx` for the call to fill.
+        let rc = unsafe {
+            libc::statx(
+                self.root.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
+                libc::STATX_BASIC_STATS,
+                &raw mut stat,
+            )
+        };
+        match rc {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Unmount it lazily, unless something else is on top at its place.
+    ///
+    /// The kernel can't be told to leave alone what is on top: also by the descriptor it
+    /// goes to that, so the look comes immediately before. What is left is a mount made on
+    /// top between the two. One that came after this one was unmounted is safe by the
+    /// descriptor, but not without the privilege: `fusermount3` takes a path (and only a
+    /// mount of the same user).
+    pub fn detach(&self) -> io::Result<()> {
+        let place = &self.entry.mountpoint;
+        let top = LinuxMounts.hold(place)?;
+        if top.is_none_or(|top| top.entry.id != self.entry.id) {
+            return Err(io::Error::other("something else is mounted there now"));
+        }
+        let root = PathBuf::from(format!("/proc/self/fd/{}", self.root.as_raw_fd()));
+        match umount2(&root, libc::MNT_DETACH) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            done => return done,
+        }
+        LinuxMounts.unmount(place, UnmountMode::Lazy)
+    }
+}
+
 impl MountTable for LinuxMounts {
     fn list(&self) -> io::Result<Vec<MountEntry>> {
         Ok(parse_mountinfo(&std::fs::read("/proc/self/mountinfo")?))
@@ -747,6 +800,44 @@ impl MountTable for LinuxMounts {
     fn abort_fuse(&self, connection: u32) -> io::Result<()> {
         // `echo 1 > /sys/fs/fuse/connections/<n>/abort`.
         std::fs::write(fusectl(connection, "abort"), "1\n")
+    }
+
+    fn fuse_key(&self, connection: u32) -> Option<String> {
+        let abort = std::fs::metadata(fusectl(connection, "abort")).ok()?;
+        Some(fuse_key(connection, &abort))
+    }
+
+    fn abort_fuse_key(&self, key: &str) -> io::Result<()> {
+        let connection = key.split(' ').next().and_then(|n| n.parse().ok());
+        let connection = connection.ok_or(io::ErrorKind::InvalidInput)?;
+        // (Its connection's only, for as long as it is open: once that is gone, a write
+        // to it does nothing.)
+        let mut abort = std::fs::OpenOptions::new()
+            .write(true)
+            .open(fusectl(connection, "abort"))?;
+        if fuse_key(connection, &abort.metadata()?) != key {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the connection is gone, and its number is another's",
+            ));
+        }
+        io::Write::write_all(&mut abort, b"1\n")
+    }
+
+    fn hold(&self, path: &Path) -> io::Result<Option<HeldMount>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(path)?;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", root.as_raw_fd()))?;
+        let id = info.lines().find_map(|l| l.strip_prefix("mnt_id:"));
+        let id: Option<u64> = id.and_then(|id| id.trim().parse().ok());
+        let id = id.ok_or(io::ErrorKind::InvalidData)?;
+        let entry = self.list()?.into_iter().find(|m| m.id == Some(id));
+        // (Else it is the mount that `path` is a directory of.)
+        let entry = entry.filter(|m| m.mountpoint == path);
+        Ok(entry.map(|entry| HeldMount { entry, root }))
     }
 }
 
@@ -1736,6 +1827,81 @@ garbage line without the separator
             .unwrap()
             .iter()
             .any(|m| m.mountpoint == target));
+    }
+
+    /// The kernel gives a connection's number out again at once: the key says which one
+    /// is meant. And what was held is what is unmounted, not what is mounted there now.
+    #[test]
+    #[ignore = "needs FUSE"]
+    fn a_connection_and_a_mount_are_not_mistaken_for_later_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().canonicalize().unwrap();
+        let number = || {
+            let held = LinuxMounts.hold(&place).unwrap();
+            held.and_then(|held| held.entry.fuse_connection())
+        };
+        assert_eq!(number(), None, "a directory of another mount");
+        let mount = || fuse_mount(&place, &MountOpts::new("held")).unwrap();
+        let first = mount();
+        let n = number().unwrap();
+        let old = LinuxMounts.fuse_key(n).unwrap();
+        drop(first);
+        LinuxMounts.unmount(&place, UnmountMode::Lazy).unwrap();
+        // (Others mount here, too: until it gets the same number.)
+        let second = (0..1000).find_map(|_| {
+            let second = mount();
+            if number() == Some(n) {
+                return Some(second);
+            }
+            drop(second);
+            LinuxMounts.unmount(&place, UnmountMode::Lazy).unwrap();
+            None
+        });
+        let second = second.expect("the number came again");
+        let new = LinuxMounts.fuse_key(n).unwrap();
+        assert_ne!(old, new);
+        assert!(LinuxMounts.abort_fuse_key(&old).is_err());
+        assert!(LinuxMounts.fuse_waiting(n).is_ok(), "it goes on");
+        LinuxMounts.abort_fuse_key(&new).unwrap();
+        let held = LinuxMounts.hold(&place).unwrap().unwrap();
+        let error = held.ask().unwrap_err();
+        // (Nobody had answered its first request.)
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+
+        // It goes, and another one comes.
+        LinuxMounts.unmount(&place, UnmountMode::Lazy).unwrap();
+        let third = mount();
+        let on_top = number();
+        assert!(on_top.is_some());
+        assert!(held.detach().is_err());
+        assert_eq!(number(), on_top);
+        drop((second, third));
+        LinuxMounts.unmount(&place, UnmountMode::Lazy).unwrap();
+        assert_eq!(number(), None);
+    }
+
+    /// The kernel takes a descriptor of a covered mount for the one on top of it.
+    #[test]
+    #[ignore = "needs root and FUSE"]
+    fn a_mount_on_top_of_the_held_one_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().canonicalize().unwrap();
+        drop(fuse_mount(&place, &MountOpts::new("held")).unwrap());
+        let held = LinuxMounts.hold(&place).unwrap().unwrap();
+        let (tmpfs, at) = (c"tmpfs", cstring(&place).unwrap());
+        // SAFETY: valid strings, and no data.
+        let rc = unsafe {
+            let (source, kind) = (tmpfs.as_ptr(), tmpfs.as_ptr());
+            libc::mount(source, at.as_ptr(), kind, 0, std::ptr::null())
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        let done = held.detach();
+        let top = LinuxMounts.hold(&place).unwrap().map(|m| m.entry.fstype);
+        while LinuxMounts.hold(&place).unwrap().is_some() {
+            umount2(&place, libc::MNT_DETACH).unwrap();
+        }
+        assert_eq!(top.as_deref(), Some("tmpfs"));
+        assert!(done.is_err());
     }
 
     /// `suspend`/`resume`/`kill` against a real child: `/proc` shows the

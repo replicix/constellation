@@ -79,59 +79,50 @@ fn with_logind(host: HostServices) -> HostServices {
     host
 }
 
-/// Detach a stale FUSE mount left behind by a previous daemon that exited
-/// without unmounting (crash, `kill`, or an orphaned view). Such a
-/// mountpoint answers `stat` with `ENOTCONN` (or `ECONNREFUSED`,
-/// `daemon_lock::nobody_serves`); if we don't clear it first,
-/// building a fresh FUSE session over it fails with the same "Transport
-/// endpoint is not connected". Best-effort and quiet on the common case
-/// (no stale mount): only acts when the path actually reports one of the two.
+/// Make sure that no FUSE mount is at `mountpoint`. One that a previous daemon left behind
+/// (crash, `kill`, or an orphaned view), named `fs_name` and served by nobody any more, is
+/// detached: a FUSE session over it would fail with its "Transport endpoint is not
+/// connected". Over any other the new mount would hide it, or fail like that: refused.
 ///
-/// On Linux, only a FUSE mount named `fs_name`: a network file system whose server is
-/// away can answer the same errors, and it isn't ours to detach. The new mount then
-/// fails and says why.
-fn clear_stale_mount(host: &HostServices, mountpoint: &std::path::Path, fs_name: &str) {
-    match std::fs::metadata(mountpoint) {
-        // A live FUSE mount or an ordinary directory stats fine — leave it.
-        Ok(_) => return,
-        Err(e) if crate::daemon_lock::nobody_serves(&e) => {}
-        // Anything else (NotFound, permission, …) is not ours to fix here.
-        Err(_) => return,
-    }
+/// (A network file system whose server is away can answer the same error, and it isn't
+/// ours to detach.)
+fn clear_stale_mount(
+    host: &HostServices,
+    mountpoint: &std::path::Path,
+    fs_name: &str,
+) -> Result<()> {
+    use crate::daemon_lock::{ask_mount, Asked};
     // (Neither the mount table nor the unmount takes a symbolic link here.)
     let place = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.into());
-    if cfg!(target_os = "linux") {
-        let table = host.mounts.list().unwrap_or_default();
-        // The one on top, which is the one that answers.
-        let top = table.iter().rfind(|m| m.mountpoint == place);
-        if !top.is_some_and(|m| m.fstype == "fuse" && m.source == fs_name) {
-            tracing::warn!(
-                ?mountpoint,
-                there = top.map(|m| format!("{} ({})", m.source, m.fstype)),
-                "what is mounted here is not served, but it is no mount of this file \
-                 system's: leaving it alone"
-            );
-            return;
+    let at = place.display();
+    let name = fs_name.to_string();
+    let ours = move |m: &constellation_platform::MountEntry| m.fstype == "fuse" && m.source == name;
+    let what = loop {
+        match ask_mount(&place, ours.clone()) {
+            // (There can be another one below it.)
+            Asked::Dead(held) => {
+                tracing::warn!(
+                    ?mountpoint,
+                    "detaching stale FUSE mount from a previous daemon before remounting"
+                );
+                held.detach()
+                    .with_context(|| format!("detaching the dead mount at {at}"))?;
+            }
+            Asked::Silent => break " (it doesn't answer)",
+            Asked::Served | Asked::NotThere => break "",
         }
-    }
-    tracing::warn!(
-        ?mountpoint,
-        "detaching stale FUSE mount from a previous daemon before remounting"
-    );
-    // A lazy unmount (`fusermount3 -uz` on Linux, falling back to
-    // `fusermount` for older systems) is the portable way to drop a dead
-    // FUSE mount from userspace.
-    if let Err(error) = host
-        .mounts
-        .unmount(&place, constellation_platform::UnmountMode::Lazy)
-    {
-        tracing::warn!(
-            ?mountpoint,
-            %error,
-            "could not detach stale mount automatically; \
-             run `fusermount3 -uz <mountpoint>` if the remount fails"
+    };
+    let table = host.mounts.list().unwrap_or_default();
+    let top = table.iter().rfind(|m| m.mountpoint == place);
+    if let Some(m) = top.filter(|m| m.fuse_connection().is_some()) {
+        bail!(
+            "{at} is taken: {} ({}) is mounted there{what}; unmount it or choose another \
+             mountpoint",
+            m.source,
+            m.fstype
         );
     }
+    Ok(())
 }
 
 /// What `add_mount`/`remove_mount` answer during an in-place upgrade (the
@@ -848,14 +839,11 @@ impl NodeRuntime {
         self.ensure_status(&fs);
 
         let mount_record_name = fs_name.clone();
-        // Self-heal a stale mountpoint left by a previous daemon that
-        // exited without unmounting (crash, kill, or an orphaned view
-        // attached during shutdown). Such a mountpoint answers stat with
-        // `ENOTCONN`; a fresh `Session::new` on it fails with the same
-        // "Transport endpoint is not connected". Lazily detach it first so
-        // the remount just works instead of surfacing os error 107.
         if preopened.is_none() {
-            clear_stale_mount(&self.host, &mountpoint, &fs_name);
+            if let Err(error) = clear_stale_mount(&self.host, &mountpoint, &fs_name) {
+                self.engine.close_view(&fs);
+                return Err(error);
+            }
         }
         let engine = &self.engine;
         tracing::info!(?mountpoint, state_dir = ?engine.state_dir(), fs = %engine.fsmeta().uuid, "mounting");
@@ -1011,13 +999,14 @@ impl NodeRuntime {
         // So that a takeover after a kill can abort this mount's
         // connection if it is left wedged (`daemon_lock::abort_stale_mounts`,
         // which looks for the path in the mount table).
-        let place = match session.control().owner() {
-            MountOwner::Us(own) => own.mountpoint().to_path_buf(),
-            MountOwner::Other => mountpoint.clone(),
+        let (place, connection) = match session.control().owner() {
+            MountOwner::Us(own) => (own.mountpoint().to_path_buf(), own.fuse_connection()),
+            // (Which mount that is only its maker knows.)
+            MountOwner::Other => (mountpoint.clone(), None),
         };
-        if let Err(e) =
-            crate::daemon_lock::record_mount(self.engine.state_dir(), id.0, &place, &fs_name)
-        {
+        let dir = self.engine.state_dir();
+        let recorded = crate::daemon_lock::record_mount(dir, id.0, &place, &fs_name, connection);
+        if let Err(e) = recorded {
             tracing::warn!(error = %e, "recording the mount in the state dir failed");
         }
         let ended = Arc::new(ViewEnd::default());
@@ -1994,9 +1983,9 @@ pub(crate) mod tests {
         let link = root.path().join("stale-link");
         std::os::unix::fs::symlink(&place, &link).unwrap();
         // (But not one of another name.)
-        clear_stale_mount(&node.host, &link, "constellation-test");
+        assert!(clear_stale_mount(&node.host, &link, "constellation-test").is_err());
         assert_eq!(at(&place), ["stale"], "a foreign mount is detached");
-        clear_stale_mount(&node.host, &link, "stale");
+        clear_stale_mount(&node.host, &link, "stale").unwrap();
         assert!(at(&place).is_empty(), "a stale mount is not cleared");
 
         // Nor one of another type: sshfs says `fuse.sshfs`.
@@ -2007,7 +1996,11 @@ pub(crate) mod tests {
         drop(mount.fd);
         let error = std::fs::metadata(&place).unwrap_err();
         assert!(crate::daemon_lock::nobody_serves(&error), "{error}");
-        clear_stale_mount(&node.host, &place, "stale");
+        let refused = clear_stale_mount(&node.host, &place, "stale").unwrap_err();
+        assert!(
+            refused.to_string().contains("stale (fuse.sshfs)"),
+            "{refused}"
+        );
         assert_eq!(at(&place), ["stale"], "an sshfs mount is detached");
         mounts.unmount(&place, lazy).expect("unmount");
 

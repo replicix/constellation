@@ -103,6 +103,12 @@ impl OwnMount {
         &self.mountpoint
     }
 
+    /// Its FUSE connection's number, which another can get once the session has ended.
+    pub fn fuse_connection(&self) -> Option<u32> {
+        let (_, device) = self.key?;
+        (device.major == 0).then_some(device.minor)
+    }
+
     /// By `table`, just read from `mounts`.
     fn state(&self, mounts: &dyn MountTable, table: &[MountEntry]) -> io::Result<MountState> {
         // (Asked after the table was read: if it is there now, its id and
