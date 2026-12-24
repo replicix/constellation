@@ -776,6 +776,7 @@ pub const SKIPPED: &[(&str, Skip)] = &[
     ("kernel-race-open-repair-dev-fuse", Skip::Local(&[KERNEL_RACE, TRANSPORT])),
     ("kernel-race-open-repair-delay", Skip::Local(&[KERNEL_RACE])),
     ("kernel-race-open-repair-delay-dev-fuse", Skip::Local(&[KERNEL_RACE, TRANSPORT])),
+    ("kernel-race-repair-queue", Skip::Local(&[KERNEL_RACE])),
     ("kernel-race-notify", Skip::Local(&[KERNEL_RACE])),
     ("kernel-race-notify-dev-fuse", Skip::Local(&[KERNEL_RACE, TRANSPORT])),
     ("kernel-race-notify-foreign", Skip::Local(&[KERNEL_RACE])),

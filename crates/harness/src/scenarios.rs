@@ -2298,6 +2298,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: kernel_races::open_repair_delay_dev_fuse,
     },
     Scenario {
+        name: "kernel-race-repair-queue",
+        desc: "every repair thread is held up for 4 s: queued writes of other files are answered without them, never before their stale pages are gone, and the next writes of these files end",
+        requires: &[],
+        caps: &[],
+        run: kernel_races::repair_queue,
+    },
+    Scenario {
         name: "kernel-race-notify",
         desc: "plan 42 — race 1 through lock-grant data notifications (two nodes taking turns): 0 stale",
         requires: &[],

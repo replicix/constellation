@@ -47,8 +47,15 @@
 //! and the inode is marked S5 (its next open drops the pages, today's
 //! bound). What the count cannot see is a request the kernel has queued
 //! that no worker has read yet: the queueing delay, which the bound
-//! covers. A queued job is answered early only when every lane thread is
-//! inside a job whose clock has run out.
+//! covers.
+//!
+//! A queued job is never answered before a thread has taken it: its stale
+//! pages are all there still, and the program would read them after its own
+//! successful write. It need not wait for the job in front either, which may
+//! itself be waiting for it (an answered write's notification, for the page
+//! of the file's next write) or for a slow `READ`: while every lane thread is
+//! inside a job for longer than the grace, the watchdog starts one more, up
+//! to [`MAX_LANE_THREADS`]. Where it cannot, the queue waits.
 //!
 //! The lane writes through the session's [`NotifyGate`]: a detach waits
 //! for repairs under way like for any notification, and a job that finds
@@ -63,12 +70,20 @@ use crate::pagecache::{Mark, PageCacheTable};
 use constellation_vfs::Ino;
 use fuser::INodeNo;
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Lane threads per session.
 const LANE_THREADS: usize = 2;
+
+/// The most lane threads while others wait in the kernel, for a slow `READ` or for a
+/// later write of the job's own file that is still queued. Only the second kind needs
+/// one more thread to end, and takes an answered write whose page the file's next
+/// write locked again before the notification got it: rare, so that this many at once
+/// are not expected. Past the limit the queue waits, with a warning. A waiting thread
+/// costs its stack.
+const MAX_LANE_THREADS: usize = 64;
 
 /// The watchdog's tick.
 const TICK: Duration = Duration::from_millis(10);
@@ -102,7 +117,8 @@ pub const DEFAULT_WAIT: Duration = Duration::from_millis(1000);
 /// its writes (plan 42 §8).
 const TAIL_GRACE: Duration = Duration::from_millis(10);
 
-/// A late repair is logged at most this often per inode.
+/// A late repair is logged at most this often per inode, a missing lane thread at
+/// most this often per session.
 const LATE_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// A reply the lane writes once the repair is done (or the watchdog, at
@@ -126,6 +142,8 @@ struct Clock {
     tail_since: Option<Instant>,
     /// The write was answered early on its last page.
     released: bool,
+    /// Since when the watchdog has seen a lane thread inside the job.
+    active_since: Option<Instant>,
 }
 
 impl Clock {
@@ -158,13 +176,24 @@ struct State {
     queue: VecDeque<Arc<Job>>,
     /// The jobs lane threads are inside.
     active: Vec<Arc<Job>>,
+    /// The lane threads that run.
     threads: usize,
     /// The watchdog thread is running (it ends with the lane).
     watching: bool,
     closed: bool,
     /// When a late repair of an inode was last logged.
     late_logged: std::collections::HashMap<Ino, Instant>,
+    /// When a missing lane thread was last logged.
+    short_logged: Option<Instant>,
 }
+
+enum Thread {
+    Lane(Arc<Inner>),
+    Watchdog(Weak<Inner>),
+}
+
+/// Starts a thread.
+type Spawn = Box<dyn Fn(Thread) -> std::io::Result<()> + Send + Sync>;
 
 struct Inner {
     state: Mutex<State>,
@@ -175,6 +204,9 @@ struct Inner {
     gate: Arc<OnceLock<Arc<NotifyGate>>>,
     deferred: Arc<Deferred>,
     bound: Duration,
+    spawn: Spawn,
+    /// The jobs still to be slowed (`fault::repair_delay`).
+    slowed: AtomicUsize,
 }
 
 /// One session's repair lane (see the module doc). Its threads start with
@@ -197,6 +229,26 @@ impl RepairLane {
         deferred: Arc<Deferred>,
         bound: Duration,
     ) -> Arc<Self> {
+        let spawn = |thread| {
+            let builder = |name: &str| std::thread::Builder::new().name(name.into());
+            let thread = match thread {
+                Thread::Lane(inner) => builder("fuse-repair").spawn(move || lane(inner)),
+                Thread::Watchdog(inner) => {
+                    builder("fuse-repair-watch").spawn(move || watchdog(inner))
+                }
+            };
+            thread.map(drop)
+        };
+        Self::with_spawn(pc, gate, deferred, bound, Box::new(spawn))
+    }
+
+    fn with_spawn(
+        pc: Arc<PageCacheTable>,
+        gate: Arc<OnceLock<Arc<NotifyGate>>>,
+        deferred: Arc<Deferred>,
+        bound: Duration,
+        spawn: Spawn,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(Inner {
                 state: Mutex::default(),
@@ -206,6 +258,8 @@ impl RepairLane {
                 gate,
                 deferred,
                 bound,
+                spawn,
+                slowed: AtomicUsize::new(LANE_THREADS),
             }),
         })
     }
@@ -237,12 +291,10 @@ impl RepairLane {
             return;
         }
         st.queue.push_back(job);
-        if st.threads == 0 {
-            st.threads = LANE_THREADS;
-            drop(st);
+        let started = st.watching && st.threads >= LANE_THREADS;
+        drop(st);
+        if !started {
             self.start();
-        } else {
-            drop(st);
         }
         self.inner.work.notify_one();
     }
@@ -250,50 +302,26 @@ impl RepairLane {
     fn start(&self) {
         // The watchdog first: without it a repair blocked on the writer's
         // own page would never be answered, so no lane runs without it.
-        let mut watching = self.inner.state.lock().unwrap().watching;
-        if !watching {
-            let weak = Arc::downgrade(&self.inner);
-            match std::thread::Builder::new()
-                .name("fuse-repair-watch".into())
-                .spawn(move || watchdog(weak))
-            {
-                Ok(_) => {
-                    watching = true;
-                    self.inner.state.lock().unwrap().watching = true;
+        // (Started under the lock: nobody sees it watching before it does.)
+        let mut st = self.inner.state.lock().unwrap();
+        if !st.watching {
+            let watchdog = Thread::Watchdog(Arc::downgrade(&self.inner));
+            if let Err(error) = (self.inner.spawn)(watchdog) {
+                // (A load condition, so never a hang: answer them unrepaired, S5, and
+                // try again with the next job.)
+                let jobs: Vec<_> = st.queue.drain(..).collect();
+                drop(st);
+                tracing::warn!(%error, "could not start the FUSE write-repair watchdog");
+                for job in jobs {
+                    self.answer_unrepaired(&job);
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "could not start the FUSE write-repair watchdog")
-                }
+                return;
             }
+            st.watching = true;
         }
-        let mut lanes = 0;
-        for i in 0..LANE_THREADS {
-            if !watching {
-                break;
-            }
-            let inner = self.inner.clone();
-            match std::thread::Builder::new()
-                .name(format!("fuse-repair-{i}"))
-                .spawn(move || lane(inner))
-            {
-                Ok(_) => lanes += 1,
-                Err(error) => {
-                    tracing::warn!(%error, "could not start a FUSE write-repair thread")
-                }
-            }
-        }
-        if lanes == 0 {
-            // Nothing would ever take a queued job (a thread could not be
-            // created: a load condition, so never a hang): answer them
-            // unrepaired, S5, and try again with the next job.
-            let jobs: Vec<_> = {
-                let mut st = self.inner.state.lock().unwrap();
-                st.threads = 0;
-                st.queue.drain(..).collect()
-            };
-            for job in jobs {
-                self.answer_unrepaired(&job);
-            }
+        drop(st);
+        for _ in 0..LANE_THREADS {
+            add_thread(&self.inner, LANE_THREADS, Instant::now());
         }
     }
 
@@ -312,6 +340,35 @@ fn answer_unrepaired(inner: &Inner, job: &Job) {
     }
 }
 
+/// Start one more lane thread unless `most` run. If it cannot be started, the queued
+/// jobs wait: the watchdog comes back.
+fn add_thread(inner: &Arc<Inner>, most: usize, now: Instant) {
+    let mut st = inner.state.lock().unwrap();
+    let error = if st.threads < most {
+        st.threads += 1;
+        drop(st);
+        let Err(error) = (inner.spawn)(Thread::Lane(inner.clone())) else {
+            return;
+        };
+        st = inner.state.lock().unwrap();
+        st.threads -= 1;
+        error.to_string()
+    } else if most == MAX_LANE_THREADS {
+        format!("{most} threads wait in the kernel already")
+    } else {
+        return;
+    };
+    let due = st
+        .short_logged
+        .is_none_or(|at| now.duration_since(at) >= LATE_LOG_EVERY);
+    if due {
+        st.short_logged = Some(now);
+        let queued = st.queue.len();
+        drop(st);
+        tracing::warn!(%error, queued, "no more FUSE write-repair threads: writes wait");
+    }
+}
+
 fn lane(inner: Arc<Inner>) {
     loop {
         let job = {
@@ -321,7 +378,8 @@ fn lane(inner: Arc<Inner>) {
                     st.active.push(job.clone());
                     break job;
                 }
-                if st.closed {
+                if st.closed || st.threads > LANE_THREADS {
+                    st.threads -= 1;
                     return;
                 }
                 st = inner.work.wait(st).unwrap();
@@ -350,6 +408,12 @@ fn repair(inner: &Inner, job: &Job) {
         }
     };
     job.clock.lock().unwrap().entered = true;
+    if let Some(delay) = crate::fault::repair_delay() {
+        let left = |n: usize| n.checked_sub(1);
+        if inner.slowed.fetch_update(Relaxed, Relaxed, left).is_ok() {
+            std::thread::sleep(delay);
+        }
+    }
     let seq = inner.pc.arm_drop(job.ino, true, false);
     let mut pages = 0;
     for &(start, end) in &job.ranges {
@@ -462,24 +526,27 @@ fn next_tick(inner: &Inner) -> Duration {
 
 /// One pass of the watchdog at `now`; `false` once the lane is closed and
 /// idle.
-fn tick(inner: &Inner, now: Instant) -> bool {
+fn tick(inner: &Arc<Inner>, now: Instant) -> bool {
     {
-        let (active, queued, closed) = {
+        let (active, threads, queued, closed) = {
             let st = inner.state.lock().unwrap();
             (
                 st.active.clone(),
-                st.queue.iter().cloned().collect::<Vec<_>>(),
+                st.threads,
+                !st.queue.is_empty(),
                 st.closed,
             )
         };
-        if closed && active.is_empty() && queued.is_empty() {
+        if closed && active.is_empty() && !queued {
             return false;
         }
-        let mut stuck = 0;
+        let mut waiting = 0;
         for job in &active {
             let ops = inner.pc.ops_in_flight(job.ino);
             let (expired, release) = {
                 let mut c = job.clock.lock().unwrap();
+                let since = *c.active_since.get_or_insert(now);
+                waiting += usize::from(now - since >= TAIL_GRACE);
                 if !c.entered {
                     (false, false)
                 } else {
@@ -524,7 +591,6 @@ fn tick(inner: &Inner, now: Instant) -> bool {
                     answer();
                 }
             } else if expired {
-                stuck += 1;
                 if let Some(answer) = job.take() {
                     // Before the reply: an open answered once the write is
                     // answered must not keep the pages the repair has not
@@ -535,16 +601,9 @@ fn tick(inner: &Inner, now: Instant) -> bool {
                 }
             }
         }
-        // Every lane thread inside a job past its bound: the queued jobs'
-        // writes are answered now (their repairs follow when a thread
-        // frees up, late).
-        if stuck >= LANE_THREADS && !queued.is_empty() {
-            for job in &queued {
-                if let Some(answer) = job.take() {
-                    inner.pc.mark(job.ino, Mark::S5);
-                    answer();
-                }
-            }
+        // Every lane thread waits: the queued jobs get one of their own.
+        if queued && waiting >= threads {
+            add_thread(inner, MAX_LANE_THREADS, now);
         }
     }
     true
@@ -670,6 +729,168 @@ mod tests {
         assert_eq!(pc.counts().repairs_released, 1);
         pc.with_entry(7, |e| assert_ne!(e.unwrap().marks, 0, "S5"));
         assert_eq!(next_tick(&lane.inner), TICK, "nothing left to release");
+    }
+
+    /// A lane whose threads are only counted: `starts` says whether one can be started.
+    fn counted_lane(
+        starts: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> (Arc<RepairLane>, Arc<PageCacheTable>) {
+        let pc = PageCacheTable::with_page_size(PageCacheConfig::default(), 4096);
+        let spawn = move |thread| match thread {
+            Thread::Lane(_) if !starts() => Err(std::io::Error::other("no thread")),
+            _ => Ok(()), // (The tests tick.)
+        };
+        let (gate, bound) = (Arc::default(), Duration::from_millis(100));
+        let lane = RepairLane::with_spawn(pc.clone(), gate, Arc::default(), bound, Box::new(spawn));
+        (lane, pc)
+    }
+
+    fn threads(lane: &RepairLane) -> usize {
+        lane.inner.state.lock().unwrap().threads
+    }
+
+    /// A thread takes the next job and waits in the kernel.
+    fn take_and_wait(lane: &RepairLane) {
+        let mut st = lane.inner.state.lock().unwrap();
+        let job = st.queue.pop_front().unwrap();
+        job.clock.lock().unwrap().entered = true;
+        st.active.push(job);
+    }
+
+    /// Every lane thread waits in the kernel, for the page of a write whose own job is
+    /// queued or for a slow read (`is_read`), whether their own writes were answered or
+    /// not. The queued writes, of this file and of others, get a thread; none of them is
+    /// answered with its stale pages still there. (The first hung, the others were
+    /// answered.)
+    #[test]
+    fn a_queued_write_gets_a_thread_and_no_early_answer() {
+        for (is_read, is_answered) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (lane, pc) = counted_lane(|| true);
+            assert!(pc.write_begin(7, 1, false));
+            if !is_read {
+                pc.op_done(7);
+            }
+            for _ in 0..LANE_THREADS {
+                lane.submit(7, vec![(0, 1)], None, Box::new(|| ()));
+                take_and_wait(&lane);
+            }
+            if is_answered {
+                for job in &lane.inner.state.lock().unwrap().active {
+                    job.take().unwrap()();
+                }
+            }
+            let answered = Arc::new(AtomicU64::new(0));
+            for ino in [7, 8, 9] {
+                let a = answered.clone();
+                let answer = move || {
+                    a.fetch_add(1, Relaxed);
+                };
+                lane.submit(ino, vec![(0, 1)], Some(1), Box::new(answer));
+            }
+            let start = Instant::now();
+            let case = format!("read: {is_read}, answered: {is_answered}");
+            let tick_at = |ms| assert!(tick(&lane.inner, start + Duration::from_millis(ms)));
+            // (The last one: a thread is free by then.)
+            let seen = [0, 10, 1000].map(|ms| {
+                tick_at(ms);
+                (answered.load(Relaxed), threads(&lane) - LANE_THREADS)
+            });
+            assert_eq!(seen, [(0, 0), (0, 1), (0, 1)], "{case}");
+        }
+    }
+
+    /// Where no thread can be started, at first or later, the writes wait, and get
+    /// theirs as soon as one can.
+    #[test]
+    fn a_queued_write_waits_while_no_thread_can_be_started() {
+        let can_start = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let can = can_start.clone();
+        let (lane, _pc) = counted_lane(move || can.load(Relaxed));
+        let answered = Arc::new(AtomicU64::new(0));
+        let a = answered.clone();
+        let answer = move || {
+            a.fetch_add(1, Relaxed);
+        };
+        lane.submit(7, vec![(0, 1)], None, Box::new(answer));
+        let start = Instant::now();
+        assert!(tick(&lane.inner, start));
+        assert!(tick(&lane.inner, start + Duration::from_secs(60)));
+        assert_eq!((threads(&lane), answered.load(Relaxed)), (0, 0));
+        can_start.store(true, Relaxed);
+        assert!(tick(&lane.inner, start + Duration::from_secs(61)));
+        assert_eq!((threads(&lane), answered.load(Relaxed)), (1, 0));
+        lane.submit(8, vec![(0, 1)], None, Box::new(|| ()));
+        assert_eq!(threads(&lane), LANE_THREADS, "the missing one");
+    }
+
+    /// No lane thread runs without the watchdog: while it cannot be started, writes are
+    /// answered with S5, and the next one tries again.
+    #[test]
+    fn no_lane_thread_runs_without_the_watchdog() {
+        let can_watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let can = can_watch.clone();
+        let spawn = move |thread| match thread {
+            Thread::Watchdog(_) if !can.load(Relaxed) => Err(std::io::Error::other("no thread")),
+            _ => Ok(()),
+        };
+        let pc = PageCacheTable::with_page_size(PageCacheConfig::default(), 4096);
+        let bound = Duration::from_secs(60);
+        let (gate, deferred) = (Arc::default(), Arc::default());
+        let lane = RepairLane::with_spawn(pc.clone(), gate, deferred, bound, Box::new(spawn));
+        let answered = Arc::new(AtomicU64::new(0));
+        let submit = |ino| {
+            let a = answered.clone();
+            let answer = move || {
+                a.fetch_add(1, Relaxed);
+            };
+            pc.write_begin(ino, 1, false);
+            lane.submit(ino, vec![(0, 1)], None, Box::new(answer));
+            let watching = lane.inner.state.lock().unwrap().watching;
+            (watching, threads(&lane), answered.load(Relaxed))
+        };
+        assert_eq!(submit(7), (false, 0, 1));
+        pc.with_entry(7, |e| assert_ne!(e.unwrap().marks, 0, "S5"));
+        assert_eq!(submit(8), (false, 0, 2));
+        can_watch.store(true, Relaxed);
+        assert_eq!(submit(9), (true, LANE_THREADS, 2));
+    }
+
+    #[test]
+    fn the_lane_has_at_most_so_many_threads() {
+        let (lane, _pc) = counted_lane(|| true);
+        for ino in 0..=MAX_LANE_THREADS as u64 {
+            lane.submit(ino, vec![(0, 1)], None, Box::new(|| ()));
+        }
+        let start = Instant::now();
+        for ms in 0..MAX_LANE_THREADS as u64 {
+            let waiting = lane.inner.state.lock().unwrap().active.len();
+            for _ in waiting..threads(&lane) {
+                take_and_wait(&lane);
+            }
+            assert!(tick(&lane.inner, start + 10 * Duration::from_millis(ms)));
+            assert!(tick(
+                &lane.inner,
+                start + 10 * Duration::from_millis(ms + 1)
+            ));
+        }
+        assert_eq!(threads(&lane), MAX_LANE_THREADS);
+    }
+
+    /// The extra threads end once the queue is empty.
+    #[test]
+    fn extra_threads_end() {
+        let (lane, _pc) = lane_without_gate(Duration::from_secs(60));
+        lane.submit(7, vec![(0, 1)], None, Box::new(|| ()));
+        for _ in 0..3 {
+            add_thread(&lane.inner, MAX_LANE_THREADS, Instant::now());
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while threads(&lane) > LANE_THREADS && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(threads(&lane), LANE_THREADS);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(threads(&lane), LANE_THREADS, "these stay");
     }
 
     /// The clock (module doc): it runs only while the job is entered and

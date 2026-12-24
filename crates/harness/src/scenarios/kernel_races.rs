@@ -2,7 +2,7 @@
 //! real mount — the workloads of `crate::kernel_races`, the fault points
 //! that widen their windows (`CONSTELLATION_FAULT_FUSE_WRITE_DELAY_US`,
 //! `…_VIEW_WRITE_DELAY_US`, `…_DIR_GETATTR_DELAY_MS`,
-//! `…_GETATTR_DELAY_INO`, `…_COMMIT_FAIL`), and what each workaround must
+//! `…_GETATTR_DELAY_INO`, `…_FUSE_REPAIR_DELAY_MS`, `…_COMMIT_FAIL`), and what each workaround must
 //! leave of them.
 //!
 //! Each scenario asserts the plan's "after" column: a scenario of a race
@@ -29,10 +29,12 @@ use crate::kernel_races::{
 };
 use crate::s3env::{S3Env, BUCKET};
 use anyhow::{ensure, Context, Result};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How a scenario's mounts reach the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1110,3 +1112,143 @@ fn race_repair_stall(name: &str, wire: Wire) -> Result<()> {
 twice!(repair_stall, repair_stall_dev_fuse, |n: &str, w| {
     race_repair_stall(&name(n), w)
 });
+
+const PAGE: usize = 4096;
+
+/// A file and two of its descriptors, for writes that lose race 1 for sure.
+struct RacedFile {
+    path: std::path::PathBuf,
+    write: std::fs::File,
+    read: std::fs::File,
+}
+
+type Written = std::thread::JoinHandle<std::io::Result<Duration>>;
+
+impl RacedFile {
+    fn new(path: std::path::PathBuf) -> Result<Self> {
+        std::fs::write(&path, [b'a'; 4 * PAGE])?;
+        let read = std::fs::File::open(&path)?;
+        // SAFETY: a call on an open descriptor.
+        let rc = unsafe { libc::posix_fadvise(read.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        ensure!(rc == 0, "posix_fadvise: {rc}");
+        let write = std::fs::File::options().write(true).open(&path)?;
+        // (These opens dropped the pages. Half a page written into one that the kernel
+        // does not have stays locked until the answer.)
+        read.read_exact_at(&mut [0; 4 * PAGE], 0)?;
+        Ok(Self { path, write, read })
+    }
+
+    fn byte_of_page(&self, page: usize) -> std::io::Result<u8> {
+        let mut byte = [0];
+        self.read.read_exact_at(&mut byte, (page * PAGE) as u64)?;
+        Ok(byte[0])
+    }
+
+    /// Write `data` from the start of `page` on. While the daemon has not applied it,
+    /// drop the file's pages (an open) and read `page` again: the kernel keeps the old
+    /// bytes, and the daemon has to drop the page before it answers the write.
+    fn raced_write(&self, page: usize, data: Vec<u8>) -> Result<Written> {
+        let write = self.write.try_clone()?;
+        let written = std::thread::spawn(move || {
+            let start = Instant::now();
+            write.write_all_at(&data, (page * PAGE) as u64)?;
+            Ok(start.elapsed())
+        });
+        std::thread::sleep(APPLY_DELAY / 3);
+        let path = self.path.clone();
+        // (On its own: it waits for a page that the writer keeps locked.)
+        std::thread::spawn(move || std::fs::File::open(path));
+        std::thread::sleep(APPLY_DELAY / 6);
+        self.byte_of_page(page)?;
+        Ok(written)
+    }
+}
+
+/// How long the daemon takes to apply a write.
+const APPLY_DELAY: Duration = Duration::from_secs(1);
+
+/// How long the first repairs hold the two threads up.
+const REPAIR_DELAY: Duration = Duration::from_secs(4);
+
+/// Both repair threads are held up, by the raced writes of two files. A raced write of
+/// two others is queued behind them. It was answered after the bound of the first ones,
+/// 1 s, with its stale page still there. The threads then came to its job, and waited
+/// for its page if the next write of the file had locked it by then; that write waited
+/// for a thread: for ever.
+pub fn repair_queue(_seed: u64) -> Result<()> {
+    let name = "kernel-race-repair-queue";
+    let delay = APPLY_DELAY.as_micros().to_string();
+    let repair_delay = REPAIR_DELAY.as_millis().to_string();
+    let env = [
+        ("CONSTELLATION_FUSE_KEEP_CACHE", "off"),
+        ("CONSTELLATION_FAULT_VIEW_WRITE_DELAY_US", delay.as_str()),
+        (
+            "CONSTELLATION_FAULT_FUSE_REPAIR_DELAY_MS",
+            repair_delay.as_str(),
+        ),
+    ];
+    let (_env, _root, mut c) = one_node(name, Wire::Auto, &env, &[])?;
+    let connection = libc::minor(std::fs::metadata(&c.mnt)?.dev());
+    let r = (|| -> Result<()> {
+        let file = |n: &str| RacedFile::new(c.mnt.join(n));
+        let first = [file("first-0")?, file("first-1")?];
+        let queued = [file("queued-0")?, file("queued-1")?];
+        let half = || vec![b'b'; PAGE / 2];
+        let start = Instant::now();
+        let mut held = Vec::new();
+        for f in &first {
+            held.push(f.raced_write(2, half())?);
+        }
+        std::thread::sleep(APPLY_DELAY);
+        let mut writes = Vec::new();
+        for f in &queued {
+            writes.push(f.raced_write(2, half())?);
+        }
+        let mut stale = 0;
+        let mut waited = Duration::ZERO;
+        for (f, w) in queued.iter().zip(writes) {
+            waited = waited.max(ended(w, "a queued write")?);
+            stale += usize::from(f.byte_of_page(2)? != b'b');
+        }
+        // The next write of each file: a page whole, and the start of page 2, which the
+        // kernel does not have by then and keeps locked until the answer. It is under
+        // way when a held-up thread is free again.
+        let first_free = APPLY_DELAY + REPAIR_DELAY;
+        std::thread::sleep((first_free - APPLY_DELAY / 3).saturating_sub(start.elapsed()));
+        let mut writes = Vec::new();
+        for f in &queued {
+            drop(std::fs::File::open(&f.path)?);
+            writes.push(f.raced_write(1, vec![b'c'; PAGE + 100])?);
+        }
+        for w in writes.into_iter().chain(held) {
+            ended(w, "a write")?;
+        }
+        let m = mount_status(&c, None)?;
+        let line = format!("stale={stale} queued_write_ms={}", waited.as_millis());
+        result(name, &format!("{line} {}", counters_line(&m)));
+        ensure!(stale == 0, "{stale} of 2 acknowledged writes read back old");
+        ensure!(counter(&m, "repairs") > 0, "no write was repaired");
+        for f in &queued {
+            let got = [f.byte_of_page(1)?, f.byte_of_page(2)?, f.byte_of_page(3)?];
+            ensure!(got == *b"cca", "{} has {got:?}", f.path.display());
+        }
+        Ok(())
+    })();
+    if r.is_err() {
+        // (Hung programs end with it only.)
+        let abort = format!("/sys/fs/fuse/connections/{connection}/abort");
+        let _ = std::fs::write(abort, "1");
+    }
+    let _ = c.unmount();
+    r
+}
+
+/// How long the write took, if it ended within 20 s.
+fn ended(write: Written, what: &str) -> Result<Duration> {
+    eventually(what, Duration::from_secs(20), || {
+        ensure!(write.is_finished(), "still not answered");
+        Ok(())
+    })?;
+    let took = write.join().map_err(|_| anyhow::anyhow!("a writer died"))?;
+    took.with_context(|| what.to_string())
+}

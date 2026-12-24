@@ -12,10 +12,21 @@ use std::time::Duration;
 pub(crate) fn write_delay() -> Option<Duration> {
     static DELAY: OnceLock<Option<Duration>> = OnceLock::new();
     *DELAY.get_or_init(|| {
-        std::env::var("CONSTELLATION_FAULT_FUSE_WRITE_DELAY_US")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|us| *us > 0)
-            .map(Duration::from_micros)
+        amount("CONSTELLATION_FAULT_FUSE_WRITE_DELAY_US").map(Duration::from_micros)
     })
+}
+
+/// `CONSTELLATION_FAULT_FUSE_REPAIR_DELAY_MS=N`: as many of a session's first write
+/// repairs as it has lane threads (`crate::repair`) take `N` ms longer, as with
+/// notifications that wait in the kernel.
+pub(crate) fn repair_delay() -> Option<Duration> {
+    static DELAY: OnceLock<Option<Duration>> = OnceLock::new();
+    *DELAY.get_or_init(|| {
+        amount("CONSTELLATION_FAULT_FUSE_REPAIR_DELAY_MS").map(Duration::from_millis)
+    })
+}
+
+fn amount(name: &str) -> Option<u64> {
+    let value = std::env::var(name).ok()?;
+    value.trim().parse().ok().filter(|n| *n > 0)
 }
