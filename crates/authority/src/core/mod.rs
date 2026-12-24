@@ -4533,6 +4533,7 @@ impl Core {
         self.clk = now;
         replica.set_ownership_wait(self.ownership_wait());
         let step = constellation_meta::StepWaits::begin(self.ownership_wait(), now.wait.0);
+        replica.note_core_started();
         self.clear_holder_epoch(replica);
         // ADR-47's must-fail controls break the rules the append's stop
         // rests on; their oracles need the row in the log.
@@ -6399,12 +6400,13 @@ impl Core {
             // wrote its mark is not known here, so it is its own.
             self.ack.mark_own = lease.granted_delegations;
             self.ack.mark_inherited = false;
-            // Brehold: not an open lease unless its takeover gate had
-            // completed: a gate pending at the close (the durable fact
-            // names this lease's epoch) comes back as a fence, and the
-            // re-claim after this epoch's close redoes the gate's work.
-            let gate = self.owed_gate_fence(lease.epoch, replica);
-            self.lease.adopt(now, lease, tag, gate);
+            // Fenced until its hold is adopted below, which gives the
+            // replica its epoch: the close cleared that, and a write before
+            // would get a row of no tenure. The adoption may fail for now
+            // (its record is not written) or for good (`ack=s3`); then the
+            // re-claim after this epoch's close opens the lease.
+            let gate = lease::PendingGate::fence_only(lease.epoch);
+            self.lease.adopt(now, lease, tag, Some(gate));
             self.sync_cfg_spans(replica);
         }
         self.skip_ship = true;

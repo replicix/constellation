@@ -518,8 +518,10 @@ fn a_row_over_a_base_another_node_replaced_is_not_exempt() {
     let (ino, bytes) = uploaded_file(&e, "both", 1);
     ship_and_release(&e, 1, &e.meta);
     // Away: an append whose row names the old chunk and a new one.
+    let before = e.meta.before_the_core_for_tests(); // (The turn above started one.)
     e.fs.do_write(ino, u64::from(CHUNK), &chunk(b'z')).unwrap();
     e.fs.flush_inode(ino, false).unwrap();
+    drop(before);
     e.upload_round();
 
     e.rt.block_on(other.peer.driver(&e).tail_to_head()).unwrap();
@@ -538,6 +540,7 @@ fn a_row_over_a_base_another_node_replaced_is_not_exempt() {
         ChunkHash::of,
     );
     assert!(spilled.is_none());
+    let before = other.peer.meta.before_the_core_for_tests(); // (The tail above started one.)
     other
         .peer
         .meta
@@ -550,6 +553,7 @@ fn a_row_over_a_base_another_node_replaced_is_not_exempt() {
             None,
         )
         .unwrap();
+    drop(before);
     assert!(other.rounds(&e));
     e.rt.block_on(async { other.peer.driver(&e).flush_release().await })
         .unwrap();
@@ -1769,8 +1773,10 @@ fn a_streamed_row_over_a_base_the_root_does_not_hold_is_not_exempt() {
     assert!(root.rounds(&e));
     assert!(root.peer.meta.manifest(ino).unwrap().is_some());
 
+    let before = e.meta.before_the_core_for_tests(); // (The turn above started one.)
     e.fs.do_write(ino, u64::from(CHUNK), &chunk(b'z')).unwrap();
     e.fs.flush_inode(ino, false).unwrap();
+    drop(before);
     e.upload_round();
     let lost = ChunkHash::of(&chunk(b'L'));
     let encoded = |hashes: Vec<ChunkHash>| {

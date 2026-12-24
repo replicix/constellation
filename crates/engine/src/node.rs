@@ -3903,7 +3903,9 @@ mod tests {
 
         let old_rt = runtime();
         let old = start(&old_rt, "node");
+        let before = old.meta().before_the_core_for_tests();
         old.meta().mkdir(ROOT_INO, "mine", 0o755, 0, 0).unwrap();
+        drop(before);
         let left = old.meta().unshipped().unwrap();
         assert!(left.journal > 0);
         old.shutdown_for_handover()

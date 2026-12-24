@@ -326,15 +326,19 @@ fn a_chunk_another_node_deleted_and_collected_is_uploaded_again() {
     ship_and_release(&e, 1, &e.meta);
 
     e.rt.block_on(other.driver(&e).tail_to_head()).unwrap();
+    let before = other.meta.before_the_core_for_tests(); // (The tail above started one.)
     other.meta.unlink(ROOT_INO, "old").unwrap();
     other.meta.reap_orphan(old).unwrap();
+    drop(before);
     ship_and_release(&e, 2, &other.meta);
     assert_eq!(other.gc(&e, 8 * DAY).len(), 1, "unreferenced and old");
     assert!(!e.in_s3(&ChunkHash::of(&bytes)));
     assert!(e.cache.contains(&ChunkHash::of(&bytes)), "still cached");
     time_passes(&e, 8 * DAY);
 
+    let before = e.meta.before_the_core_for_tests(); // (The turn above started one.)
     uploaded_file(&e, "new", 1);
+    drop(before);
     ship_and_release(&e, 1, &e.meta);
     other.assert_the_log_names_only_chunks_in_s3(&e, 1);
 }

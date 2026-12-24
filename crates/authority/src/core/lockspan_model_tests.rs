@@ -438,6 +438,7 @@ impl World {
         hold_long(&mut holder);
         // Names for files 7, 8 and 10 at node 2 (its replica as the log
         // left it): a rename over one of them mutates both inodes.
+        let before = r.meta.before_the_core_for_tests();
         for ino in [7u64, 8, 10] {
             constellation_meta::mutate::execute(
                 &r.meta,
@@ -453,6 +454,7 @@ impl World {
             )
             .expect("a name for the file");
         }
+        drop(before);
         holder
             .core
             .locks_start(holder.clk(), &holder.meta, &mut Vec::new());

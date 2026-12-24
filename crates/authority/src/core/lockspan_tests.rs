@@ -5744,7 +5744,9 @@ fn an_op_asked_before_never_runs_when_its_outcome_cannot_be_read() {
     const ROW: &str = "completed_outcome";
     for s3_stalls in [false, true] {
         let (mut r, cell, tag) = xf_lapsed();
+        let before = r.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&r.meta, &xf_file("f", 8), None).unwrap();
+        drop(before);
         r.archive_lands();
         let rid = r.rid(1);
         r.core.note_in_doubt(rid);

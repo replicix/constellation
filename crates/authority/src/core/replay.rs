@@ -1974,7 +1974,11 @@ impl Core {
             }
             // (Left to the drain, which has it refused and, once the log says
             // so, takes it aside. The later entries on its keys wait with it.)
-            Err(constellation_meta::MetaError::OutcomeTrimmed) => held.hold(),
+            // Likewise one the store refused unwritten, which is no outcome.
+            Err(
+                constellation_meta::MetaError::OutcomeTrimmed
+                | constellation_meta::MetaError::NotAdmitted,
+            ) => held.hold(),
             Err(error) => {
                 // A refusal here is final (the replay is satisfied, or
                 // becomes a conflict copy), so it is the rid's outcome,
@@ -1988,11 +1992,7 @@ impl Core {
                 // kept out (load campaign seed 61: the conflict-copied
                 // commit landed in the file anyway).
                 let code = refusal_code(&error);
-                // (`NotAdmitted` is no outcome: nothing ran, and it never
-                // answers anyone.)
-                if !matches!(error, constellation_meta::MetaError::NotAdmitted) {
-                    self.record_refusal(queued.rid, code, Some(&queued.op), asker, replica);
-                }
+                self.record_refusal(queued.rid, code, Some(&queued.op), asker, replica);
                 if folded || queued.foreign || refusal_is_satisfied(&queued.op, error.code()) {
                     self.note_unacked_refused(queued);
                     self.stats.stranded_replayed += 1;

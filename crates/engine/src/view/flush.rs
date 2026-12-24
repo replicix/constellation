@@ -1777,6 +1777,7 @@ impl View {
             let rid = self.sync.as_ref().map(|h| h.own_rid(h.new_rid()));
             let floor = ws.floor;
             constellation_meta::clear_last_journaled();
+            let under = admitted.as_ref().zip(view.as_ref());
             let committed = self.commit_manifest_local(
                 rid.as_ref().map(|own| own.rid),
                 ino,
@@ -1784,12 +1785,13 @@ impl View {
                 base,
                 manifest_bytes,
                 dirty_hashes,
+                || under.map(|(admitted, view)| admitted.admission(view)),
             );
             // (A rebase dropped it. The session's own base needs it as long as
             // the commit is in doubt: that may be the file's again.)
             ws.floor = floor;
             let target = match (&committed, &self.sync) {
-                (Ok(_), Some(h)) => self.fast_ack_target(h),
+                (Ok(Some(_)), Some(h)) => self.fast_ack_target(h),
                 _ => super::write_gate::FastAck::Now,
             };
             drop(owned);
@@ -1803,39 +1805,49 @@ impl View {
                     });
                 }
             };
-            let waited = match (&self.sync, target) {
-                (None, _) | (_, super::write_gate::FastAck::Now) => Ok(true),
-                (Some(h), super::write_gate::FastAck::Wait(target)) => {
-                    self.local_ack_durable(h, target)
-                }
-                // ADR-52: the lease ran out under the commit: in doubt.
-                (Some(_), super::write_gate::FastAck::InDoubt) => {
-                    self.meta.session().count_fast_ack_stale_lease();
-                    Ok(false)
+            let done = match commit {
+                // The lease ended while the commit waited for the store: nothing was
+                // written.
+                None => self.commit_anew(ino, &mut ws),
+                Some(commit) => {
+                    let waited = match (&self.sync, target) {
+                        (None, _) | (_, super::write_gate::FastAck::Now) => Ok(true),
+                        (Some(h), super::write_gate::FastAck::Wait(target)) => {
+                            self.local_ack_durable(h, target)
+                        }
+                        // ADR-52: the lease ran out under the commit: in doubt.
+                        (Some(_), super::write_gate::FastAck::InDoubt) => {
+                            self.meta.session().count_fast_ack_stale_lease();
+                            Ok(false)
+                        }
+                    };
+                    match (rid, waited) {
+                        (None, _) | (_, Ok(true)) => Ok(()),
+                        (Some(rid), waited) => {
+                            // In doubt: the row may be rolled back, or reach the log
+                            // and be written over by another node.
+                            ws.in_doubt(rid, commit);
+                            let settled = match waited {
+                                Ok(_) => self.settle_open_commit(ino, &mut ws),
+                                // Plan 43 C1-2 (D4): the gate went off and the row
+                                // could not be re-tagged `Lone`: not acknowledged; the
+                                // caller retries.
+                                Err(_) => Err(Code::Io),
+                            };
+                            match settled {
+                                Ok(Some(Settled::NeverRan)) => self.commit_anew(ino, &mut ws),
+                                Ok(Some(Settled::Landed { .. }) | None) => Ok(()),
+                                Err(errno) => Err(errno),
+                            }
+                        }
+                    }
                 }
             };
-            if let (Some(rid), Ok(false) | Err(_)) = (rid, &waited) {
-                // In doubt: the row may be rolled back, or reach the log and
-                // be written over by another node.
-                ws.in_doubt(rid, commit);
-                let settled = match waited {
-                    Ok(_) => self.settle_open_commit(ino, &mut ws),
-                    // Plan 43 C1-2 (D4): the gate went off and the row could
-                    // not be re-tagged `Lone`: not acknowledged; the caller
-                    // retries.
-                    Err(_) => Err(Code::Io),
-                };
-                let again = match settled {
-                    Ok(Some(Settled::NeverRan)) => self.commit_anew(ino, &mut ws),
-                    Ok(Some(Settled::Landed { .. }) | None) => Ok(()),
-                    Err(errno) => Err(errno),
-                };
-                if let Err(errno) = again {
-                    return Err(FlushFail {
-                        errno,
-                        ws: Some(Box::new(ws)),
-                    });
-                }
+            if let Err(errno) = done {
+                return Err(FlushFail {
+                    errno,
+                    ws: Some(Box::new(ws)),
+                });
             }
             self.recall_after_own_commit(ino);
         } else if let Err(errno) = self.commit_manifest_forwarded(
@@ -1889,8 +1901,8 @@ impl View {
         }
     }
 
-    /// Commit the session through the core: its commit as the lease holder
-    /// was rolled back.
+    /// Commit the session through the core: its commit as the lease holder was
+    /// refused, or rolled back.
     fn commit_anew(&self, ino: Ino, ws: &mut WriteState) -> Result<(), Code> {
         let base = match &ws.base {
             Some(base) => base.clone(),
@@ -1911,6 +1923,11 @@ impl View {
     /// lost update purely locally, with no forwarding involved: this
     /// node would overwrite whatever the tailed record wrote for the
     /// same inode with an image that never saw it.
+    ///
+    /// `admission`: what admitted each attempt (`None`: no core leads this store).
+    /// `Ok(None)`: it was over once the commit held the store's writer lock. Nothing is
+    /// written, and the commit is the core's.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_manifest_local(
         &self,
         rid: Option<constellation_meta::Rid>,
@@ -1919,9 +1936,11 @@ impl View {
         base: Manifest,
         manifest_bytes: Vec<u8>,
         dirty_hashes: Vec<ChunkHash>,
-    ) -> Result<Commit, Code> {
+        admission: impl Fn() -> Option<constellation_meta::WriteAdmission>,
+    ) -> Result<Option<Commit>, Code> {
         let (mtime_ns, ctime_ns) = (ws.mtime_ns, ws.commit_ctime());
-        self.commit_manifest_with_rebase(
+        let mut refused = false;
+        let committed = self.commit_manifest_with_rebase(
             ino,
             ws,
             base,
@@ -1936,8 +1955,8 @@ impl View {
                         Code::Intr => MutateFail::Errno(Code::Intr),
                         _ => MutateFail::LockLapsed,
                     })?;
-                self.meta
-                    .with_lock_tag(&tag, crate::locks::now(), || {
+                let write = || {
+                    self.meta.with_lock_tag(&tag, crate::locks::now(), || {
                         self.meta.set_manifest_dirty_as(
                             rid,
                             ino,
@@ -1949,14 +1968,24 @@ impl View {
                             dirty_hashes,
                         )
                     })
-                    .map_err(|e| {
-                        if matches!(e, MetaError::LockLapsed) {
-                            self.meta.locks().note_owner_fenced_op();
-                        }
-                        mutate_fail(e)
-                    })
+                };
+                let written = match admission() {
+                    Some(admission) => constellation_meta::with_admission(admission, write),
+                    None => write(),
+                };
+                written.map_err(|e| {
+                    if matches!(e, MetaError::LockLapsed) {
+                        self.meta.locks().note_owner_fenced_op();
+                    }
+                    refused = matches!(e, MetaError::NotAdmitted);
+                    mutate_fail(e)
+                })
             },
-        )
+        );
+        if refused {
+            return Ok(None);
+        }
+        committed.map(Some)
     }
 
     /// Whether a non-owner's close of `ino` forwards its manifest before

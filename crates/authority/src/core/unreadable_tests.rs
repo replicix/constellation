@@ -439,7 +439,9 @@ fn the_ports_persisted_facts_are_not_forgotten() {
 #[test]
 fn a_streams_rows_do_not_vanish() {
     let h = Harness::new(3);
+    let before = h.meta.before_the_core_for_tests();
     let dir = h.meta.mkdir(ROOT_INO, "a", 0o755, 0, 0).unwrap().ino;
+    drop(before);
     constellation_meta::MetaStore::ack_journal(&h.meta, h.meta.journal_tip().unwrap()).unwrap();
     let grant = [LogRecord::DelegateNode {
         node: 3,
@@ -873,9 +875,11 @@ fn inherited_previous_roots_survive_an_unreadable_row() {
 #[test]
 fn the_journals_bounds_are_not_zero_on_an_unreadable_row() {
     let h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     h.meta
         .journal_refusal(rid_of(1, 1), crate::ABANDONED_CODE, None)
         .unwrap();
+    drop(before);
     let m = &h.meta;
     let tip = with_fault("journal_tip", || Replica::journal_tip(m));
     assert!(tip > 0);
@@ -982,7 +986,9 @@ fn the_gates_replay_does_not_run_an_op_over_an_unreadable_outcome() {
 #[test]
 fn a_folded_truncate_with_an_unreadable_outcome_holds_its_commit() {
     let mut h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+    drop(before);
     let truncate = MutateOp::Setattr {
         ino: file.ino,
         mode: None,
@@ -1142,9 +1148,11 @@ fn a_deadline_over_an_unreadable_outcome_is_extended() {
 fn a_deadline_lookup_reports_an_unreadable_origin() {
     let mut h = Harness::new(1);
     let rid = rid_of(1, 1);
+    let before = h.meta.before_the_core_for_tests();
     h.meta
         .journal_refusal(rid, crate::ABANDONED_CODE, None)
         .unwrap();
+    drop(before);
     h.core.lease.lost = true;
     assert_eq!(h.core.settled_outcome(rid, &h.meta).unwrap(), None);
     let got = with_fault("outcome_from_log", || h.core.settled_outcome(rid, &h.meta));

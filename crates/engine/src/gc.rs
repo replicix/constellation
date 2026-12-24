@@ -2448,6 +2448,7 @@ mod tests {
             .unwrap();
 
         // 1. A creates `old` referencing the chunk and ships it; B tails.
+        let before = meta_a.before_the_core_for_tests();
         let old = meta_a.create(ROOT_INO, "old", 0o644, 0, 0).unwrap();
         meta_a
             .set_manifest(
@@ -2456,6 +2457,7 @@ mod tests {
                 content.len() as u64,
             )
             .unwrap();
+        drop(before);
         assert!(ship_a.acquire().await.unwrap());
         ship_a.sync().await.unwrap();
         ship_b.tail_to_head().await.unwrap();
@@ -2861,6 +2863,9 @@ mod tests {
         /// its two steps.
         fn orphan_the_object(&self) {
             use constellation_meta::MetaStore;
+            // (A round before has started a core here, which leads nothing. The daemon
+            // deletes a row only as the lease holder.)
+            self.meta.set_holder_epoch(1);
             assert!(self.meta.delete_snapshot_by_id(&self.id).unwrap());
             let rows = self.meta.take_journal(usize::MAX).unwrap();
             let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
@@ -2944,11 +2949,15 @@ mod tests {
         assert!(fx.chunks.has_chunk(&fx.frozen).await.unwrap());
 
         // Taken again and deleted, the old object still beside it.
+        let before = fx.meta.before_the_core_for_tests();
         manager.create("/vol", "s1").await.unwrap();
+        drop(before);
         assert_eq!(manager.refs(&fx.id).await.unwrap(), [fx.live.to_hex()]);
         quiet(fx.round(&config, false).await);
         assert_eq!(keys().await.len(), 2);
+        let before = fx.meta.before_the_core_for_tests(); // (The round started one.)
         manager.delete("/vol", "s1", false).await.unwrap();
+        drop(before);
         assert!(manager.refs(&fx.id).await.is_err());
         assert_eq!(keys().await.len(), 2);
     }

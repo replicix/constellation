@@ -208,6 +208,14 @@ impl Harness {
         }
     }
 
+    /// The core's start, for its timers, in the middle of a tenure. (A daemon's core
+    /// starts once, before any tenure, and clears the store's epoch.)
+    fn start_and_lead_on(&mut self, out: &mut Vec<Action>) {
+        let epoch = self.meta.holder_epoch();
+        self.core.start(self.clk(), &self.meta, out);
+        self.meta.set_holder_epoch(epoch);
+    }
+
     /// No echo is minted for a forward: it reaches the core as the test
     /// built it.
     fn echo_off(&mut self) -> &mut Self {
@@ -1784,7 +1792,7 @@ fn a_holders_handoff_queues_behind_the_round_then_flushes_and_releases() {
     h.hold(1, None);
     // The poll fires: a round starts with the upload pass.
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let out = h.step(Event::Timer { id: poll });
     let upload = out
@@ -4003,7 +4011,7 @@ fn a_renewal_due_mid_ship_goes_out_between_two_segments() {
     };
     submit(&mut h, 1, "a");
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let out = h.step(Event::Timer { id: poll });
     let upload = out
@@ -4120,7 +4128,7 @@ fn a_backlog_that_cannot_ship_does_not_spin_the_rounds() {
     assert!(h.core.lease.wants_handoff(h.clk(), h.core.config()));
 
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let mut poll = timers(&out, TimerKind::Poll)[0];
     let mut delayed = None;
     for round in 0..6 {
@@ -4197,7 +4205,7 @@ fn a_backlog_that_cannot_ship_does_not_spin_the_rounds() {
 fn a_holder_with_a_held_backlog_keeps_admitting_own_ops_while_wanted() {
     fn round(h: &mut Harness) {
         let mut out = Vec::new();
-        h.core.start(h.clk(), &h.meta, &mut out);
+        h.start_and_lead_on(&mut out);
         let poll = timers(&out, TimerKind::Poll)[0];
         let mut acts = h.step(Event::Timer { id: poll });
         for _ in 0..20 {
@@ -4281,7 +4289,7 @@ fn an_own_op_on_a_lease_expired_by_its_own_clock_renews_instead_of_acquiring() {
     let mut h = Harness::new(1);
     h.hold(1, None);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     h.advance(60_000);
     assert!(
@@ -5514,7 +5522,7 @@ fn a_queued_handoff_that_meets_the_takeover_floor_is_declined() {
     let mut h = Harness::new(1);
     h.hold(1, None);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let round = h.step(Event::Timer { id: poll });
     assert_eq!(h.core.job(), Some(JobKind::Round));
@@ -5919,7 +5927,7 @@ fn a_release_decision_read_error_does_not_fail_the_rounds_waiters() {
     h.hold(1, None);
     h.meta.create(ROOT_INO, "acked", 0o644, 0, 0).unwrap();
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     h.step(Event::Timer { id: poll });
     assert_eq!(h.core.job(), Some(JobKind::Round));
@@ -6346,7 +6354,9 @@ fn a_handoff_is_declined_when_the_journal_cannot_be_read() {
 #[test]
 fn an_op_from_a_node_whose_journal_cannot_be_read_takes_the_lease_path() {
     let mut h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     h.meta.mkdir(ROOT_INO, "clone", 0o755, 0, 0).unwrap();
+    drop(before);
     h.core.lease.cached_holder = Some(2);
     h.meta.fail_journal_emptiness_reads_for_tests(1);
     let out = h.step(Event::Submit {
@@ -6403,7 +6413,7 @@ fn a_handoff_request_that_waited_past_its_timeout_is_declined() {
     let mut h = Harness::new(1);
     h.hold(1, None);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let out = h.step(Event::Timer { id: poll });
     let upload = out
@@ -6505,7 +6515,7 @@ fn lose_renewal_with_a_create_of_class(
     // Past half-TTL the round renews; the CAS is lost to a takeover.
     h.advance(6_000);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let out = h.step(Event::Timer { id: poll });
     let upload = out
@@ -6652,7 +6662,9 @@ fn a_deposition_rebuild_moves_the_cursor_to_the_rebuilt_position() {
     let mut h = Harness::new(1);
     // A write journaled outside speculation (no holder epoch yet, nothing
     // outstanding): no before-images, so no strand can roll it back.
+    let before = h.meta.before_the_core_for_tests();
     h.meta.create(ROOT_INO, "uncaptured", 0o644, 0, 0).unwrap();
+    drop(before);
     assert_eq!(h.meta.uncaptured_tx_count().unwrap(), 1);
     let out = lose_renewal_with_an_unshipped_create(&mut h);
     assert!(h.core.lease().lost);
@@ -7414,15 +7426,16 @@ fn a_reply_base_is_the_last_shipped_touch_not_the_head() {
     assert_eq!(ask(&mut h, "b", 3), Some(2));
 }
 
-/// Plan 30 M5 round 3: a node whose own journal is unshipped (an
-/// ephemeral clone made at mount, `snapshot-mount`) must not forward:
-/// the holder has none of those records and would refuse `ENOENT`.
-/// Such an op takes the lease path.
+/// Plan 30 M5 round 3: a node whose own journal is unshipped (from before its
+/// mount) must not forward: the holder has none of those records and would
+/// refuse `ENOENT`. Such an op takes the lease path.
 #[test]
 fn an_op_from_a_node_with_an_unshipped_journal_takes_the_lease_path() {
     let mut h = Harness::new(1);
-    // A local write without the lease, as `eager_clone` does at mount.
+    // A row that was in its journal at the mount.
+    let before = h.meta.before_the_core_for_tests();
     h.meta.mkdir(ROOT_INO, "clone", 0o755, 0, 0).unwrap();
+    drop(before);
     assert!(MetaStore::journal_len(&h.meta).unwrap() > 0);
     h.core.lease.cached_holder = Some(2);
     let out = h.step(Event::Submit {
@@ -8475,6 +8488,7 @@ fn the_takeover_gates_local_replay_folds_a_truncate_into_its_manifest_commit() {
     use constellation_fs_core::Manifest;
     use replicix_chunkfmt::ChunkHash;
     let mut h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "same", 0o644, 0, 0).unwrap();
     let manifest = |bytes: &[u8]| {
         let chunks = [(0u64, ChunkHash::of(bytes))].into_iter().collect();
@@ -8495,6 +8509,7 @@ fn the_takeover_gates_local_replay_folds_a_truncate_into_its_manifest_commit() {
     // B's winner, in the log before A comes back.
     constellation_meta::execute_mutate(&h.meta, &set(Some(base.clone()), b"winner-from-b"), None)
         .unwrap();
+    drop(before);
     // A's stranded `O_TRUNC` + write, queued for replay by rid.
     let a = |seq| Rid {
         node: 2,
@@ -8674,10 +8689,12 @@ fn replay_copy_at(h: &mut Harness, from: NodeId, rid: Rid, op: MutateOp) -> Muta
 #[test]
 fn a_folded_truncates_rid_is_settled_so_a_queued_copy_never_empties_the_file() {
     let mut h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "f1", 0o644, 0, 0).unwrap();
     let old = manifest_of(b"payload-1");
     constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"payload-1"), None)
         .unwrap();
+    drop(before);
     let a = |seq| Rid {
         node: 1,
         incarnation: 1,
@@ -8850,9 +8867,11 @@ fn a_truncate_the_tail_carried_leaves_its_commit_on_the_cut_base() {
     // copy instead (`member_copy` tests).
     let _lone = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
     let mut h = Harness::new(2);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "f7", 0o644, 0, 0).unwrap();
     constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"payload-1"), None)
         .unwrap();
+    drop(before);
     // Everything so far is in the log.
     let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
     let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
@@ -8878,6 +8897,7 @@ fn a_truncate_the_tail_carried_leaves_its_commit_on_the_cut_base() {
     h.meta.strand_below_epoch(2).unwrap();
     assert_eq!(h.meta.pending_replays().unwrap().len(), 2);
     // The tail's copy of the truncate, re-journaled by the gate.
+    h.meta.set_holder_epoch(3);
     crate::replica::Replica::apply_backup_tx_journaled(&h.meta, &truncated, Some(a(1)), (0, 0))
         .unwrap();
     h.hold(3, None);
@@ -8912,9 +8932,11 @@ fn a_folded_truncate_replays_as_the_base_checked_cut() {
     // copy instead (`member_copy` tests).
     let _lone = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
     let stranded = |h: &mut Harness| {
+        let before = h.meta.before_the_core_for_tests();
         let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
         constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"payload-1"), None)
             .unwrap();
+        drop(before);
         let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
         let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
         h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
@@ -8960,12 +8982,14 @@ fn a_folded_truncate_replays_as_the_base_checked_cut() {
     // Another node wrote it since (in the log before this node's gate).
     let mut h = Harness::new(2);
     let (ino, _) = stranded(&mut h);
+    let before = h.meta.before_the_core_for_tests();
     constellation_meta::execute_mutate(
         &h.meta,
         &commit_of(ino, Some(manifest_of(b"payload-1")), b"winner-from-c"),
         None,
     )
     .unwrap();
+    drop(before);
     h.hold(3, None);
     let mut out = Vec::new();
     h.core
@@ -9018,6 +9042,7 @@ fn a_folded_truncate_replays_as_the_base_checked_cut() {
 fn a_delegates_own_write_between_the_takeovers_strand_and_its_replay_lands_after_it() {
     use constellation_meta::MetaError;
     let mut h = Harness::new(2);
+    let before = h.meta.before_the_core_for_tests();
     let dir = h
         .meta
         .mkdir_at(
@@ -9030,6 +9055,7 @@ fn a_delegates_own_write_between_the_takeovers_strand_and_its_replay_lands_after
         )
         .unwrap()
         .ino;
+    drop(before);
     // Everything so far is in the log.
     let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
     let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
@@ -9151,9 +9177,11 @@ fn a_no_op_completion_is_not_the_truncates_effect() {
     // copy instead (`member_copy` tests).
     let _lone = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
     let mut h = Harness::new(2);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "f7", 0o644, 0, 0).unwrap();
     constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"payload-1"), None)
         .unwrap();
+    drop(before);
     let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
     let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
     h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
@@ -9169,6 +9197,7 @@ fn a_no_op_completion_is_not_the_truncates_effect() {
     h.meta.set_holder_epoch(0);
     h.meta.strand_below_epoch(2).unwrap();
     // The log's no-op completion of T (another node's fold), tailed here.
+    let before = h.meta.before_the_core_for_tests();
     crate::replica::Replica::apply_backup_tx_journaled(
         &h.meta,
         &[LogRecord::Completed { rid: a2(1) }],
@@ -9176,6 +9205,7 @@ fn a_no_op_completion_is_not_the_truncates_effect() {
         (0, 0),
     )
     .unwrap();
+    drop(before);
     assert_eq!(
         content(&h.meta, file.ino),
         (Some(manifest_of(b"payload-1")), 9)
@@ -9205,9 +9235,11 @@ fn two_folded_truncates_and_their_commit_all_land() {
     // copy instead (`member_copy` tests).
     let _lone = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
     let mut h = Harness::new(2);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
     constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"payload-1"), None)
         .unwrap();
+    drop(before);
     let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
     let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
     h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
@@ -9258,6 +9290,7 @@ fn the_drain_leaves_a_folded_truncates_row_as_it_was() {
     // copy instead (`member_copy` tests).
     let _lone = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
     let (_holder, mut requester) = pair();
+    let before = requester.meta.before_the_core_for_tests();
     let file = requester.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
     constellation_meta::execute_mutate(
         &requester.meta,
@@ -9265,6 +9298,7 @@ fn the_drain_leaves_a_folded_truncates_row_as_it_was() {
         None,
     )
     .unwrap();
+    drop(before);
     let rows = MetaStore::take_journal(&requester.meta, usize::MAX).unwrap();
     let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
     requester.meta.ack_journal_rows_at(&seqs, 1).unwrap();
@@ -9407,6 +9441,7 @@ fn a_remote_refusal_of_a_replay_is_its_rids_outcome() {
 #[test]
 fn a_delegates_refusal_of_a_stale_commit_is_the_rids_outcome() {
     let (mut h, dir) = streaming_delegate();
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(dir, "f", 0o644, 0, 0).unwrap();
     let base = manifest_of(b"baseline");
     constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"baseline"), None)
@@ -9417,6 +9452,7 @@ fn a_delegates_refusal_of_a_stale_commit_is_the_rids_outcome() {
         None,
     )
     .unwrap();
+    drop(before);
     let stale = commit_of(file.ino, Some(base), b"loser-from-b");
     let first = replay_copy_at(&mut h, 2, a2(21), stale.clone());
     assert!(matches!(first, MutateOutcome::Conflict { .. }), "{first:?}");
@@ -9454,6 +9490,7 @@ fn a_delegates_refusal_of_a_stale_commit_is_the_rids_outcome() {
 #[test]
 fn a_folded_truncate_refused_elsewhere_leaves_without_a_copy() {
     let mut h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
     constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"payload-1"), None)
         .unwrap();
@@ -9470,6 +9507,7 @@ fn a_folded_truncate_refused_elsewhere_leaves_without_a_copy() {
     h.meta
         .journal_refusal(a2(1), constellation_types::Code::Stale, None)
         .unwrap();
+    drop(before);
     h.hold(2, None);
     let mut out = Vec::new();
     h.core
@@ -9497,6 +9535,7 @@ fn a_folded_truncate_refused_elsewhere_leaves_without_a_copy() {
 #[test]
 fn the_gates_refused_replay_is_the_rids_outcome_for_every_copy() {
     let mut h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "same", 0o644, 0, 0).unwrap();
     let base = manifest_of(b"baseline");
     constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"baseline"), None)
@@ -9507,6 +9546,7 @@ fn the_gates_refused_replay_is_the_rids_outcome_for_every_copy() {
         None,
     )
     .unwrap();
+    drop(before);
     let a = |seq| Rid {
         node: 1,
         incarnation: 1,
@@ -9559,6 +9599,7 @@ fn the_gates_refused_replay_is_the_rids_outcome_for_every_copy() {
 #[test]
 fn a_holders_drain_journals_a_refused_replay() {
     let mut h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "same", 0o644, 0, 0).unwrap();
     let base = manifest_of(b"baseline");
     constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"baseline"), None)
@@ -9569,6 +9610,7 @@ fn a_holders_drain_journals_a_refused_replay() {
         None,
     )
     .unwrap();
+    drop(before);
     let a = |seq| Rid {
         node: 2,
         incarnation: 1,
@@ -9613,7 +9655,9 @@ fn a_deposed_holders_adopted_manifest_commit_is_not_replayed() {
     use constellation_fs_core::Manifest;
     use replicix_chunkfmt::ChunkHash;
     let mut h = Harness::new(1);
+    let before = h.meta.before_the_core_for_tests();
     let file = h.meta.create(ROOT_INO, "same", 0o644, 0, 0).unwrap();
+    drop(before);
     // Everything so far is in the log.
     let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
     let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
@@ -14103,7 +14147,9 @@ mod cto {
             uid: 0,
             gid: 0,
         };
+        let before = h.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+        drop(before);
         let outcome = ask_in(
             &mut h,
             2,
@@ -14680,7 +14726,9 @@ mod cto {
         let MutateOp::Create { ino, .. } = create else {
             unreachable!()
         };
+        let before = h.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h.meta, &create, None).unwrap();
+        drop(before);
         let rows = MetaStore::take_journal(&h.meta, 100).unwrap();
         MetaStore::ack_journal(&h.meta, rows.last().unwrap().0).unwrap();
         let link = crate::event::PeerLink {
@@ -14810,7 +14858,9 @@ mod cto {
         let MutateOp::Create { ino, .. } = create else {
             unreachable!()
         };
+        let before = h.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h.meta, &create, None).unwrap();
+        drop(before);
         h.hold(1, None);
         grant_of(&ask(&mut h, 2, 7, ino));
         let before = mode_of(&h, ino);
@@ -15718,7 +15768,9 @@ mod cto {
                 name: "hl".into(),
             },
         ] {
+            let before = h.meta.before_the_core_for_tests();
             constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            drop(before);
         }
         let unlink = MutateOp::Unlink {
             parent: dir,
@@ -16318,7 +16370,9 @@ mod cto {
                 name: "hl".into(),
             },
         ] {
+            let before = h.meta.before_the_core_for_tests();
             constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            drop(before);
         }
         let records = MutateOp::Records {
             records: vec![LogRecord::Unlink {
@@ -26683,7 +26737,7 @@ mod locks {
         });
         // A round runs to its release decision, which waits for the recall.
         let mut out = Vec::new();
-        h.core.start(h.clk(), &h.meta, &mut out);
+        h.start_and_lead_on(&mut out);
         let poll = timers(&out, TimerKind::Poll)[0];
         let out = h.step(Event::Timer { id: poll });
         let d = drive_job(&mut h, out);
@@ -31100,7 +31154,9 @@ mod locks {
         // The backup takes over with that mirror.
         let mut h2 = Harness::new(2);
         let op = h2.create("f");
+        let before = h2.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h2.meta, &op, None).unwrap();
+        drop(before);
         let MutateOp::Create { ino: ino2, .. } = op else {
             unreachable!()
         };
@@ -36790,7 +36846,9 @@ mod locks {
         let MutateOp::Create { ino, .. } = op else {
             unreachable!()
         };
+        let before = h.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+        drop(before);
         let prev = released_marked(&h);
         let grace = h.core.lock_ttl_ms() + 2 * h.core.lock_margin_ms();
         let claimed_at = h.clk().wait;
@@ -36874,7 +36932,9 @@ mod locks {
         let MutateOp::Create { ino, .. } = op else {
             unreachable!()
         };
+        let before = h.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+        drop(before);
         let prev = released_marked(&h);
         let grace = h.core.lock_ttl_ms() + 2 * h.core.lock_margin_ms();
         let claimed_at = h.clk().wait;
@@ -37757,7 +37817,9 @@ mod locks {
                 noreplace: false,
             },
         ] {
+            let before = h.meta.before_the_core_for_tests();
             constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            drop(before);
         }
         crate::replica::Replica::apply_segment(
             &h.meta,
@@ -40903,7 +40965,7 @@ mod locks {
     fn holder_with_grants_in_an_epoch() -> (Harness, Ino, Ino, GrantId, Lease) {
         let (mut h, ino) = holder_with_file();
         h.core.cfg.p2p = true;
-        h.core.start(h.clk(), &h.meta, &mut Vec::new());
+        h.start_and_lead_on(&mut Vec::new());
         let op = h.create("peer");
         let MutateOp::Create { ino: peer_ino, .. } = op else {
             unreachable!()
@@ -42953,7 +43015,9 @@ mod locks {
             if resolved {
                 // Its outcome arrives: executed (here, as if from the log).
                 let op = r.create("landed");
+                let before = r.meta.before_the_core_for_tests();
                 constellation_meta::execute_mutate(&r.meta, &op, Some(rid)).unwrap();
+                drop(before);
             }
             r.now = Ms(r.meta.locks().held(42).unwrap().until.0);
             let out = r.step(Event::Timer { id: wait });
@@ -43776,8 +43840,11 @@ mod locks {
 
         // Another tenure intervened (node 2 held the lease in between):
         // the kept table is dropped, and the token, past its window, is
-        // refused.
+        // refused. (The files are in the log: that tenure takes nothing of them back.)
         let (mut h, _ino, peer_ino, peer_grant, object) = holder_with_grants_in_an_epoch();
+        let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
+        let seqs = Vec::from_iter(rows.iter().map(|(seq, _)| *seq));
+        h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
         let peer_tag = token(peer_grant, h.now.0 + 100);
         h.advance(500);
         let carried = h.core.pr.carried;
@@ -44161,7 +44228,9 @@ mod locks {
         let mut h = Harness::new(4);
         h.core.cfg.inbox = true;
         let op = h.create("f");
+        let before = h.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+        drop(before);
         let MutateOp::Create { ino, .. } = op else {
             unreachable!()
         };
@@ -45843,7 +45912,9 @@ mod locks {
             let mut h = Harness::new(2);
             h.core.cfg.lock_ttl_ms = 5_000;
             let op = h.create("f");
+            let before = h.meta.before_the_core_for_tests();
             constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            drop(before);
             let MutateOp::Create { ino, .. } = op else {
                 unreachable!()
             };
@@ -49795,7 +49866,9 @@ mod locks {
         ] {
             let mut h = Harness::new(2);
             let op = h.create("f");
+            let before = h.meta.before_the_core_for_tests();
             constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            drop(before);
             let MutateOp::Create { ino, .. } = op else {
                 unreachable!()
             };
@@ -49841,7 +49914,9 @@ mod locks {
         for (final_for, expect_ok) in [(Some(key), true), (None, false)] {
             let mut h = Harness::new(2);
             let op = h.create("f");
+            let before = h.meta.before_the_core_for_tests();
             constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            drop(before);
             let MutateOp::Create { ino, .. } = op else {
                 unreachable!()
             };
@@ -51756,7 +51831,7 @@ mod s3_no_loops {
         // lease went into a release.
         fn round_releases(h: &mut Harness) -> bool {
             let mut out = Vec::new();
-            h.core.start(h.clk(), &h.meta, &mut out);
+            h.start_and_lead_on(&mut out);
             let poll = timers(&out, TimerKind::Poll)[0];
             let mut acts = h.step(Event::Timer { id: poll });
             let mut released = h.core.lease.releasing;
@@ -51857,7 +51932,7 @@ mod s3_no_loops {
     /// lease went into a release.
     fn round_that_releases(h: &mut Harness) -> bool {
         let mut out = Vec::new();
-        h.core.start(h.clk(), &h.meta, &mut out);
+        h.start_and_lead_on(&mut out);
         let poll = timers(&out, TimerKind::Poll)[0];
         let mut acts = h.step(Event::Timer { id: poll });
         let mut released = h.core.lease.releasing;
@@ -52932,7 +53007,7 @@ fn a_holder_with_drain_leftovers_is_not_idle_released() {
     // CAS was sent.
     fn releases(h: &mut Harness) -> bool {
         let mut out = Vec::new();
-        h.core.start(h.clk(), &h.meta, &mut out);
+        h.start_and_lead_on(&mut out);
         let poll = timers(&out, TimerKind::Poll)[0];
         let mut acts = h.step(Event::Timer { id: poll });
         let mut released = h.core.lease.releasing;
@@ -53042,7 +53117,7 @@ fn drain_leftovers_hold_the_lease_only_for_a_bound() {
     h.core.lease.held_since = Some(long_ago);
     h.core.lease.last_write = long_ago;
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let mut acts = h.step(Event::Timer { id: poll });
     let mut released = h.core.lease.releasing;
@@ -53109,7 +53184,7 @@ fn a_gate_drain_wait_rearms_the_renewal_while_the_own_cas_is_out() {
     assert!(h.core.ack.marking.is_some(), "the mark CAS is out");
     h.core.ship.renew_now = true;
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let mut acts = h.step(Event::Timer { id: poll });
     if let Some(op) = acts.iter().find_map(|a| match a {
@@ -53504,7 +53579,7 @@ fn a_promised_member_closes_for_an_outside_holder_only() {
         }
         h.step(state("2-1", false));
         let mut out = Vec::new();
-        h.core.start(h.clk(), &h.meta, &mut out);
+        h.start_and_lead_on(&mut out);
         let poll = timers(&out, TimerKind::Poll)[0];
         let out = h.step(Event::Timer { id: poll });
         let probe = |out: &[Action], what: fn(&S3Op) -> bool| {
@@ -53629,7 +53704,7 @@ fn a_hold_owner_with_nothing_to_flush_reclaims_the_carried_lease_at_the_close() 
     h.step(state(true, true, false));
     assert!(h.core.lease.epoch_held());
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let (mut closed, mut reclaimed) = (false, None);
     for _ in 0..200 {
         if reclaimed.is_some() {
@@ -53737,7 +53812,7 @@ fn an_epoch_carrying_a_lease_being_released_is_closed_and_reclaimed_by_its_carri
     h.step(state(true, true, false, false));
     assert!(!h.core.lease.epoch_held(), "the given-up lease re-adopted");
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let (mut closed, mut reclaimed) = (false, None);
     for _ in 0..200 {
         if reclaimed.is_some() {
@@ -54559,7 +54634,7 @@ fn a_member_closes_once_the_carried_lease_has_moved_and_uploads_meanwhile() {
             });
             assert!(!h.core.lease.epoch_held(), "node 1 carries the epoch");
             let mut out = Vec::new();
-            h.core.start(h.clk(), &h.meta, &mut out);
+            h.start_and_lead_on(&mut out);
             let poll = timers(&out, TimerKind::Poll)[0];
             let out = h.step(Event::Timer { id: poll });
             let probe = s3_ops(&out)
@@ -56951,10 +57026,12 @@ fn a_barrier_behind_a_held_back_row_fails_after_bounded_rounds() {
 #[test]
 fn a_barrier_on_a_non_holder_with_a_journal_says_it_does_not_hold() {
     let mut h = Harness::new(1);
-    // Journal a row directly, as an S3-only node does before it acquires.
+    // A row that was in its journal at the mount.
+    let before = h.meta.before_the_core_for_tests();
     h.meta
         .create(ROOT_INO, "x", 0o644, 0, 0)
         .expect("journal a row locally");
+    drop(before);
     assert!(Replica::journal_len(&h.meta).unwrap() > 0);
     let barrier = OpId(1 << 50);
     let first = h.step(Event::Control {
@@ -57013,7 +57090,7 @@ fn a_barrier_around_a_deposition_waits_for_the_replay_not_the_strand() {
     // The round renews past half-TTL and loses the CAS to a takeover.
     h.advance(6_000);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let out = h.step(Event::Timer { id: poll });
     let upload = out
@@ -62658,6 +62735,7 @@ fn the_gate_forgets_a_replay_the_log_already_settled_whatever_its_deps() {
 /// List generation `gen` (a delegation of `dir` to node 3) in the table
 /// this replica holds from the log, as a `DelegateNode` record applied.
 fn list_generation(h: &Harness, dir: u64, gen: u64) {
+    let before = h.meta.before_the_core_for_tests();
     h.meta
         .apply_records_journaled(&[LogRecord::delegate_one(
             3,
@@ -62666,6 +62744,7 @@ fn list_generation(h: &Harness, dir: u64, gen: u64) {
             constellation_meta::SubtreeKind::Placed,
         )])
         .unwrap();
+    drop(before);
 }
 
 /// `p/x`, a second name of `d/f`, with `d` delegated to node 3
@@ -63383,6 +63462,7 @@ fn a_deposed_nodes_own_op_keeps_the_live_rows_its_queue_entry_recorded() {
     // An ended generation's rows are not owed.
     crate::replica::Replica::void_stream(&h.meta, 4, 0);
     h.core.clients.get_mut(&rx).unwrap().deps.streams = constellation_meta::Streams::NONE;
+    let before = h.meta.before_the_core_for_tests();
     h.meta
         .apply_records_journaled(&[LogRecord::DelegateNodeEnded {
             node: 3,
@@ -63390,6 +63470,7 @@ fn a_deposed_nodes_own_op_keeps_the_live_rows_its_queue_entry_recorded() {
             through: 0,
         }])
         .unwrap();
+    drop(before);
     let mut out = Vec::new();
     assert!(!h.core.hold_for_lost_deps(h.clk(), rx, &h.meta, &mut out));
     assert_eq!(kept_deps(&h, rx), Vec::<(u64, u64)>::new());
@@ -76901,6 +76982,7 @@ mod c1_member_copy {
         }
         let hold = h.meta.backup_acked(1).unwrap();
         assert_eq!(hold, if gap { txs[0].last } else { txs[2].last });
+        h.meta.set_holder_epoch(2);
         (h, txs, hold)
     }
 
@@ -77340,6 +77422,7 @@ mod c1_member_copy {
         );
         let mut h = Harness::new(3);
         assert!(crate::Replica::backup_append(&h.meta, 2, &txs));
+        h.meta.set_holder_epoch(3);
         h.core.bk.tail_through = txs[0].last;
         h.core.apply_backup_tail(2, &h.meta).unwrap();
         let journal = h.meta.journal_txs_from(1, 1000).unwrap();
@@ -77652,7 +77735,7 @@ fn a_due_renewal_waits_for_the_holders_own_reconfiguration_cas() {
     // Half the TTL gone: due. The round does not renew beside the CAS.
     h.advance(6_000);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let mut out = h.step(Event::Timer { id: poll });
     if let Some(op) = out.iter().find_map(|a| match a {
@@ -77723,7 +77806,7 @@ fn a_renewal_waiting_for_a_cas_that_never_lands_goes_at_the_guard() {
     );
     h.advance(6_000);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let left = |h: &Harness| {
         h.core
             .lease
@@ -82700,7 +82783,7 @@ mod c2g_settle {
             .read_delegations()
             .set_quarantine(h.clk().wait.plus(3_000));
         let mut out = Vec::new();
-        h.core.start(h.clk(), &h.meta, &mut out);
+        h.start_and_lead_on(&mut out);
         let poll = timers(&out, TimerKind::Poll)[0];
         let mut acts = h.step(Event::Timer { id: poll });
         let mut answered = Vec::new();
@@ -82826,7 +82909,9 @@ mod c2g_settle {
             position: constellation_meta::Position::ZERO,
         };
         h.core.ship.max_epoch = 2;
+        let before = h.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h.meta, &op, Some(rid)).unwrap();
+        drop(before);
         let mut out = Vec::new();
         h.core.reroute_ended_epoch_waits(h.clk(), &h.meta, &mut out);
         assert!(
@@ -82856,7 +82941,9 @@ mod c2g_settle {
             op: op.clone(),
             tag: Default::default(),
         });
+        let before = h.meta.before_the_core_for_tests();
         constellation_meta::execute_mutate(&h.meta, &op, Some(rid)).unwrap();
+        drop(before);
         let mut out = Vec::new();
         h.core.inbox_enqueue(h.clk(), rid, 1, &h.meta, &mut out);
         assert!(
@@ -86079,6 +86166,7 @@ mod await_retry {
     fn node_with_a_manifest_in_flight() -> (Harness, Ino, ChunkHash, Rid, Vec<u8>, OpId) {
         let mut h = Harness::new(1);
         h.core.lease.cached_holder = Some(2);
+        let before = h.meta.before_the_core_for_tests();
         let file = h.meta.create(ROOT_INO, "file", 0o644, 0, 0).unwrap().ino;
         let rows = MetaStore::take_journal(&h.meta, usize::MAX).unwrap();
         let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
@@ -86091,6 +86179,7 @@ mod await_retry {
         }
         .encode();
         h.meta.add_pending_upload(&lost, file).unwrap();
+        drop(before);
         h.meta
             .note_unrecoverable_chunks(&[(lost, file)], true)
             .unwrap();
@@ -86148,6 +86237,7 @@ mod await_retry {
 
         // The op executes (this node takes the lease, the op runs): its
         // manifest is held, not shipped.
+        h.meta.set_holder_epoch(1);
         h.meta
             .set_manifest_with_base(file, None, &manifest, 19, None, None)
             .unwrap();
@@ -88571,7 +88661,7 @@ mod m11_step5 {
                 ..Store::default()
             };
             let mut out = Vec::new();
-            h.core.start(h.clk(), &h.meta, &mut out);
+            h.start_and_lead_on(&mut out);
             store.settle(&mut h, out);
             store.run(&mut h, false, 1_000, None);
             assert!(h.core.singleton_now(), "premise: alone");
@@ -88896,6 +88986,7 @@ mod m11_step5 {
         // test, ADR-50, so the retry waits for the archive by the row's
         // rule and by the configuration's alike. Once a read lists no peer,
         // only the row's rule holds it: the emission gate's backstop.)
+        h.meta.set_holder_epoch(lease.epoch);
         h.core.lease.adopt(h.clk(), lease, tag(), None);
         r1
     }
@@ -107737,6 +107828,7 @@ mod step5_sticky_release {
     /// the seed's index in the stream.
     fn remnant_behind_a_held_seed() -> (Harness, constellation_fs_core::Ino, u64) {
         let (mut h, _dirs) = sticky_holder(&["a"]);
+        let before = h.meta.before_the_core_for_tests();
         let broken = h.meta.create(ROOT_INO, "broken", 0o644, 0, 0).unwrap().ino;
         let seqs: Vec<u64> = MetaStore::take_journal(&h.meta, usize::MAX)
             .unwrap()
@@ -107772,6 +107864,7 @@ mod step5_sticky_release {
         // it stays in the journal. The release row (as a claim journals it)
         // lands behind it.
         h.meta.add_pending_upload(&lost, broken).unwrap();
+        drop(before);
         h.meta
             .note_unrecoverable_chunks(&[(lost, broken)], false)
             .unwrap();
@@ -113982,7 +114075,9 @@ mod route_fence_executor {
         assert_eq!(h.core.dl.mine[&7].parked.len(), 1, "parked");
         assert!(!ran(&h, 2, 1));
         // The drain decides `x` first.
+        let before = h.meta.before_the_core_for_tests();
         crate::replica::Replica::journal_refusal(&h.meta, rid, Code::ReadOnly, Some(&op)).unwrap();
+        drop(before);
         // Its dependencies arrive; the park is released.
         h.core
             .dl
@@ -126424,6 +126519,7 @@ mod root_own_sticky {
         use constellation_fs_core::{ChunkInfo, Manifest};
         use replicix_chunkfmt::{ChunkHash, ChunkLayout};
         let (mut h, _dirs, gen, _record) = restarted_root_with_own_stream();
+        let before = h.meta.before_the_core_for_tests();
         let broken = h.meta.create(ROOT_INO, "broken", 0o644, 0, 0).unwrap().ino;
         let seqs: Vec<u64> = MetaStore::take_journal(&h.meta, usize::MAX)
             .unwrap()
@@ -126463,6 +126559,7 @@ mod root_own_sticky {
             )
             .unwrap();
         h.meta.add_pending_upload(&lost, broken).unwrap();
+        drop(before);
         h.meta
             .note_unrecoverable_chunks(&[(lost, broken)], false)
             .unwrap();
@@ -131233,7 +131330,7 @@ mod readopt_after_deposition {
             let mut start = epoch_report(&mut h, false, 2);
             let own = lease_of(2, 1, h.now.plus(30_000).0);
             let mut puts = Vec::new();
-            h.core.start(h.clk(), &h.meta, &mut start);
+            h.start_and_lead_on(&mut start);
             for _ in 0..6 {
                 if !h.core.lease.lost {
                     break;
@@ -131278,6 +131375,7 @@ mod readopt_after_deposition {
                 pins: Vec::new(),
             };
             let of = batch.ops[0].rid;
+            let before = h.meta.before_the_core_for_tests();
             match floor {
                 "of a forward" => {
                     h.meta
@@ -131299,6 +131397,7 @@ mod readopt_after_deposition {
                 }
                 _ => {}
             }
+            drop(before);
             let dead = Rid {
                 node: of.node,
                 incarnation: of.incarnation,
@@ -132254,21 +132353,30 @@ mod readopt_after_deposition {
 
     /// Nothing answered is missing from the rows kept at the hold's end: the
     /// node stops answering before it reads them, also for a change that a
-    /// client's thread writes past the core at that moment. That change, not
-    /// answered, is kept all the same, and the next claim ships it once.
+    /// client's thread wrote past the core and has not answered yet. That
+    /// change is kept all the same, and the next claim ships it once. One that
+    /// comes while the rows are read is refused, unwritten.
     #[test]
     fn a_change_written_while_a_sealed_hold_ends_is_kept_once_and_not_answered() {
         let mut h = lone_epoch_holder(true);
-        let (now, rid, op) = (h.clk(), h.rid(9), h.create("late"));
+        let now = h.clk();
+        let (rid, op) = (h.rid(9), h.create("late"));
+        let (after_rid, after) = (h.rid(10), h.create("after"));
         let empty = constellation_meta::Meta::open_in_memory().unwrap();
         let meta = std::sync::Arc::new(std::mem::replace(&mut h.meta, empty));
         assert!(meta.session().durable_lone_ok(), "the hold answers");
+        Replica::execute(&*meta, &op, Some(rid), &Default::default(), now).unwrap();
         let seen = std::rc::Rc::new(std::cell::Cell::new(None));
         let (at_read, beside) = (seen.clone(), meta.clone());
         constellation_meta::run_before_read_on_this_thread_for_tests(
             "journal_txs_from",
             Box::new(move || {
-                Replica::execute(&*beside, &op, Some(rid), &Default::default(), now).unwrap();
+                let written =
+                    Replica::execute(&*beside, &after, Some(after_rid), &Default::default(), now);
+                assert!(
+                    matches!(written, Err(constellation_meta::MetaError::NotAdmitted)),
+                    "{written:?}"
+                );
                 at_read.set(Some(beside.session().durable_lone_ok()));
             }),
         );
@@ -132288,6 +132396,7 @@ mod readopt_after_deposition {
             let shipped = d.puts.iter().flatten().filter(creates).count();
             assert_eq!(shipped, 1, "{name}: {:?}", d.puts);
         }
+        assert!(!format!("{:?}", d.puts).contains("after"));
     }
 
     /// The rows of a sealed hold could not be copied: no claimant hears that
@@ -135680,3 +135789,163 @@ mod leavehold;
 
 #[path = "lockwait_tests.rs"]
 mod lockwait;
+
+/// A write of the FUSE fast path in the instant this node learns that another one has
+/// the lease: the fast path's view of the lease is a step behind the core's.
+mod late_fast_path_tests {
+    use super::*;
+    use constellation_fs_core::{Ino, Manifest};
+    use constellation_meta::{with_admission, CompletedOutcome, MetaError, WriteAdmission};
+    use replicix_chunkfmt::ChunkHash;
+
+    fn manifest_of(bytes: &[u8]) -> Vec<u8> {
+        let chunks = [(0u64, ChunkHash::of(bytes))].into_iter().collect();
+        Manifest::from_sparse_chunks(4096, bytes.len() as u64, chunks, 64, ChunkHash::of)
+            .0
+            .encode()
+    }
+
+    fn write(ino: Ino, base: Option<&[u8]>, bytes: &[u8]) -> LogRecord {
+        LogRecord::WriteManifest {
+            ino,
+            base_manifest: base.map(manifest_of),
+            manifest: manifest_of(bytes),
+            size: bytes.len() as u64,
+            time_ns: 1,
+            mtime_ns: 1,
+        }
+    }
+
+    /// Node 1 leads with `file` in the log and an unshipped row, and is deposed. Then
+    /// `late` runs on its fast path. The next root's segment has `theirs`, confirmed to
+    /// a client there, and node 1 takes the lease again. Returns node 1 and whether
+    /// `late` counts as done, which is what its client is told.
+    fn deposed_then_leading_again(
+        file: Ino,
+        late: impl FnOnce(&Harness) -> MutateOp,
+        theirs: LogRecord,
+    ) -> (Harness, bool) {
+        let mut h = Harness::new(1);
+        let mut out = Vec::new();
+        let create = |name: &str, ino| LogRecord::Create {
+            parent: ROOT_INO,
+            name: name.into(),
+            ino,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let segment = |h: &Harness, seq, epoch, records: &[LogRecord]| {
+            let rows: Vec<u64> = (1..=records.len() as u64).collect();
+            let origins = vec![(0, 0); records.len()];
+            let pending = Default::default();
+            h.meta
+                .apply_segment_rows(
+                    seq,
+                    epoch,
+                    rows.len() as u64,
+                    &rows,
+                    &origins,
+                    records,
+                    &pending,
+                )
+                .unwrap();
+        };
+        segment(&h, 1, 1, &[create("file", file), write(file, None, b"old")]);
+        h.hold(2, None);
+        let unshipped = h.create("unshipped");
+        constellation_meta::execute_mutate(&h.meta, &unshipped, Some(h.rid(1))).unwrap();
+
+        h.core.deposed(h.clk(), 2, 3, 2, &h.meta, &mut out);
+        let rid = h.rid(2);
+        let op = late(&h);
+        let ran = constellation_meta::execute_admitted(
+            &h.meta,
+            &op,
+            Some(rid),
+            &Default::default(),
+            constellation_types::clock::Now::same(h.now.0),
+            WriteAdmission::lease(2, Box::new(|| true)),
+        );
+        assert!(
+            matches!(ran, Ok(_) | Err(MetaError::NotAdmitted)),
+            "{ran:?}"
+        );
+
+        h.meta.strand_deposed(3).unwrap();
+        let done = LogRecord::Completed {
+            rid: Rid {
+                node: 2,
+                incarnation: 1,
+                seq: 1,
+            },
+        };
+        segment(&h, 2, 3, &[theirs, done]);
+        h.meta.strand_for_takeover(4, &[], None).unwrap();
+        let outcome = h.meta.completed_outcome(rid).unwrap();
+        let told_done = matches!(outcome, Some(CompletedOutcome::Executed { .. }));
+        (h, told_done)
+    }
+
+    const FILE: Ino = (3 << 40) | 1;
+
+    /// Both create the same name. The late one has to run anew, if at all, and find the
+    /// name taken.
+    #[test]
+    fn a_late_create_does_not_replace_the_next_roots_file() {
+        let theirs = (2 << 40) | 1;
+        let create = LogRecord::Create {
+            parent: ROOT_INO,
+            name: "f".into(),
+            ino: theirs,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let (h, told_done) = deposed_then_leading_again(FILE, |h| h.create("f"), create);
+        let f = h.meta.lookup(ROOT_INO, "f").unwrap().expect("f is there");
+        assert_eq!((f.ino == theirs, told_done), (true, false));
+    }
+
+    /// Both write the same file. The late one has to run anew, if at all, and find that
+    /// the content it changes is no longer there.
+    #[test]
+    fn a_late_write_does_not_replace_the_next_roots_content() {
+        let late = |_: &Harness| MutateOp::SetManifest {
+            ino: FILE,
+            base_manifest: Some(manifest_of(b"old")),
+            manifest: manifest_of(b"late"),
+            size: 4,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let theirs = write(FILE, Some(b"old"), b"theirs");
+        let (h, told_done) = deposed_then_leading_again(FILE, late, theirs);
+        let content = MetaStore::manifest(&h.meta, FILE).unwrap();
+        let kept = content.as_deref() == Some(&manifest_of(b"theirs")[..]);
+        assert_eq!((kept, told_done), (true, false));
+    }
+
+    /// The lease goes to another node and comes back while the write waits for the
+    /// store: the tenure that admitted it is over, and the new one has not.
+    #[test]
+    fn a_write_that_an_earlier_tenure_admitted_is_refused() {
+        let mut h = Harness::new(1);
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        h.hold(2, None);
+        let run = |h: &Harness, epoch| {
+            let admission = WriteAdmission::lease(epoch, Box::new(|| true));
+            let op = h.create("f");
+            with_admission(admission, || {
+                constellation_meta::execute_mutate(&h.meta, &op, Some(h.rid(1)))
+            })
+        };
+        assert!(matches!(run(&h, 1), Err(MetaError::NotAdmitted)));
+        assert!(MetaStore::journal_is_empty(&h.meta).unwrap());
+        assert_eq!(h.meta.session().stats().refused_at_write, 1);
+        run(&h, 2).unwrap();
+    }
+}

@@ -371,10 +371,15 @@ mod tests {
     }
 
     impl Node {
+        /// Take the lease, which a write of an application does before it is journaled.
+        async fn lead(&mut self) {
+            assert!(self.driver.acquire().await.unwrap());
+        }
+
         /// What the daemon's sync task does per round: take authority if
         /// it is available, then tail + ship.
         async fn sync(&mut self) {
-            assert!(self.driver.acquire().await.unwrap());
+            self.lead().await;
             self.driver.sync().await.unwrap();
         }
     }
@@ -636,6 +641,7 @@ mod tests {
         let inbox = constellation_store_s3::inbox::InboxStore::new(backend.clone());
         let mut a = node_on(backend.clone(), 1);
         let mut b = node_on(backend.clone(), 2);
+        a.lead().await;
         a.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
         a.sync().await;
         b.driver.tail_to_head().await.unwrap();
@@ -771,6 +777,7 @@ mod tests {
         let backend: StdArc<dyn ObjectStore> = StdArc::new(InMemory::new());
         let mut a = node_on(backend.clone(), 1);
         let mut b = node_on(backend.clone(), 2);
+        a.lead().await;
         a.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
         a.sync().await;
         b.driver.tail_to_head().await.unwrap();
@@ -856,6 +863,7 @@ mod tests {
         let mut r;
         if shadow {
             r = node_on(backend.clone(), REQUESTER);
+            a.lead().await;
             a.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
             a.sync().await;
             r.driver.tail_to_head().await.unwrap();
@@ -876,6 +884,7 @@ mod tests {
             let db = dirs.path().join("r");
             let meta = Arc::new(Meta::open(&db).unwrap());
             let mut first = node_with(meta, backend.clone(), REQUESTER);
+            first.lead().await;
             first.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
             first.sync().await;
             first
@@ -986,6 +995,7 @@ mod tests {
         let mut a = node(&store, 1);
         let backend = store.clone() as StdArc<dyn ObjectStore>;
 
+        a.lead().await;
         let d = a.meta.mkdir(1, "d", 0o755, 0, 0).unwrap();
         a.meta.create(d.ino, "f", 0o644, 0, 0).unwrap();
         a.sync().await;
@@ -1018,6 +1028,7 @@ mod tests {
         let store = StdArc::new(InMemory::new());
         let mut a = node(&store, 1);
 
+        a.lead().await;
         let d = a.meta.mkdir(1, "d", 0o755, 0, 0).unwrap();
         let f = a.meta.create(d.ino, "f", 0o644, 7, 8).unwrap();
         a.meta
@@ -1105,6 +1116,7 @@ mod tests {
         let mut c = node(&store, 3);
         let dir_d = tempfile::TempDir::new().unwrap();
         let db_d = dir_d.path().join("d.db");
+        a.lead().await;
         a.meta.mkdir(1, "d0", 0o755, 0, 0).unwrap();
         a.sync().await;
         b.driver.tail_to_head().await.unwrap();
@@ -1293,6 +1305,7 @@ mod tests {
             chunks: ChunkInfo::Inline([(0u64, hash)].into_iter().collect()),
         }
         .encode();
+        a.lead().await;
         let open = a.meta.create(1, "open", 0o644, 0, 0).unwrap();
         a.meta
             .set_manifest(open.ino, &manifest, content.len() as u64)
@@ -1414,6 +1427,7 @@ mod tests {
     async fn replay_refuses_a_base_the_log_was_pruned_past() {
         let store = StdArc::new(InMemory::new());
         let mut a = node(&store, 1);
+        a.lead().await;
         for i in 0..4 {
             a.meta.mkdir(1, &format!("d{i}"), 0o755, 0, 0).unwrap();
             a.sync().await;
@@ -1501,12 +1515,14 @@ mod tests {
             time_ns: 0,
         };
         let mut a = node(&store, 1);
+        a.lead().await;
         a.meta.mkdir(1, "old", 0o755, 0, 0).unwrap();
         a.sync().await;
         let old = a.meta.applied_pos().unwrap().unwrap();
         a.driver.shutdown().await.unwrap();
         let mut b = node(&store, 2);
         b.driver.tail_to_head().await.unwrap();
+        b.lead().await;
         b.meta.mkdir(1, "new", 0o755, 0, 0).unwrap();
         b.sync().await;
         b.driver.publish().await.unwrap();
@@ -1554,6 +1570,7 @@ mod tests {
         let backend: StdArc<dyn ObjectStore> = StdArc::new(InMemory::new());
         let log = LogStore::new(backend.clone());
         let mut a = node_on(backend.clone(), 1);
+        a.lead().await;
         run_batch(&a.meta, &batch(0, "one"));
         a.sync().await;
         a.driver.publish().await.unwrap();
@@ -1567,6 +1584,7 @@ mod tests {
             let mut n = node_with(Arc::new(Meta::open(&db).unwrap()), backend.clone(), id);
             assert!(!n.meta.log_facts_whole().unwrap(), "node {id}");
             // It answers a request, claims, ships and publishes.
+            n.lead().await;
             n.meta.mkdir(1, &format!("d{id}"), 0o755, 0, 0).unwrap();
             run_batch(&n.meta, &batch(id, "more"));
             n.sync().await;
@@ -1579,6 +1597,7 @@ mod tests {
         let mut old = node_on(backend.clone(), 9);
         old.driver.tail_to_head().await.unwrap();
         old.meta.kv_del("log_facts").unwrap();
+        old.lead().await;
         old.meta.mkdir(1, "old", 0o755, 0, 0).unwrap();
         old.sync().await;
         old.driver.publish().await.unwrap();
@@ -1595,6 +1614,7 @@ mod tests {
         let store = StdArc::new(InMemory::new());
         let log = LogStore::new(store.clone());
         let mut a = node(&store, 1);
+        a.lead().await;
         a.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
         a.sync().await;
         a.driver.publish().await.unwrap();
@@ -1657,6 +1677,7 @@ mod tests {
         let store = StdArc::new(InMemory::new());
         let mut a = node(&store, 1);
         let mut c = node(&store, 3);
+        a.lead().await;
         for n in 0..3 {
             run_batch(&a.meta, &batch(n, "a"));
             a.sync().await;
@@ -1673,6 +1694,7 @@ mod tests {
             floor: 2,
             pins: vec![(1, 1)],
         };
+        b.lead().await;
         b.meta.journal_requester_floor(9, 4, &floor).unwrap();
         let none = constellation_meta::locks::LockTag::NONE;
         for seq in 3..6 {
@@ -1718,6 +1740,7 @@ mod tests {
         let chain = CommitChain::new(backend.clone());
         let mut a = node(&store, 1);
         let mut commits = Vec::new();
+        a.lead().await;
         for (n, value) in [(0, "one"), (1, "two")] {
             run_batch(&a.meta, &batch(n, value));
             a.sync().await;
@@ -1813,6 +1836,7 @@ mod tests {
         let mut a = node(&store, 1);
         let chain = CommitChain::new(backend.clone());
         let mut commits = Vec::new();
+        a.lead().await;
         for n in 0..2 {
             run_batch(&a.meta, &batch(n, "v"));
             a.sync().await;

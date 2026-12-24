@@ -6,7 +6,7 @@
 use super::*;
 use crate::core::hold::Adopt;
 use crate::core::{HoldRecord, Reclaim};
-use crate::event::{Carrier, HoldOffer, OfferKind, XferNo};
+use crate::event::{Carrier, HoldOffer, OfferKind, S3Failure, XferNo};
 use crate::replica::{hold_faults, GateFact};
 use constellation_meta::BackupTx;
 
@@ -1235,6 +1235,124 @@ fn a_closed_carried_rehold_whose_write_fails_is_retried_at_the_same_number() {
         c.node(1).core.pr.adopt_retry.is_none(),
         "cleared at the activation"
     );
+}
+
+/// The epoch carries the lease that its close let go, and the hold of it is not
+/// adopted: for now (its record cannot be written) or at all (`ack=s3`). The replica is
+/// no tenure's until then, so a write gets no row, and no answer; it runs once the hold
+/// is adopted.
+#[test]
+fn a_write_waits_for_the_hold_of_a_closed_carried_lease() {
+    let _faults = Faults;
+    for ack_s3 in [false, true] {
+        let mut c = Cluster::new(&[1, 2]);
+        let rec = c.ended(3, Reclaim::Owed);
+        close_the_epoch_with(&mut c, rec);
+        c.node(1).core.cfg.ack_s3 = ack_s3;
+        // (The closing round, whose request nobody answers here.)
+        c.node(1).core.job = None;
+        c.node(1).core.queued_jobs.clear();
+        Faults::write(!ack_s3);
+        c.report(1, true, true, false);
+        let h = c.node(1);
+        assert!(h.core.lease.held.is_some(), "vacuous: no lease");
+        assert!(!h.core.lease.epoch_held(), "vacuous: the hold is adopted");
+        assert!(h.core.lease.usable(h.clk(), &h.core.cfg), "vacuous: over");
+
+        let rid = h.rid(71);
+        let op = h.create("early");
+        let mut out = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        let theirs = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 72,
+        };
+        let op = h.create("theirs");
+        out.extend(h.step(forward(972, theirs, op, false)));
+        let answered = |out: &[Action]| {
+            out.iter().find_map(|a| match a {
+                Action::Reply { rid: r, reply, .. } if *r == rid => Some(reply.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(answered(&out), None);
+        for name in ["early", "theirs"] {
+            assert!(h.meta.lookup(ROOT_INO, name).unwrap().is_none(), "{name}");
+        }
+        assert_eq!(
+            h.meta.session().stats().refused_at_write,
+            0,
+            "sent too early"
+        );
+        if ack_s3 {
+            continue;
+        }
+
+        Faults::write(false);
+        c.report(1, true, true, false);
+        let h = c.node(1);
+        assert!(h.core.lease.epoch_held(), "not held again");
+        assert!(!h.core.lease.fenced(), "the fence outlives the adoption");
+        // S3 is still away; node 2 acknowledges what it is sent.
+        let away = || S3Failure("away".into());
+        let failed = |req: &S3Op| match req {
+            S3Op::LeaseGet => S3Result::LeaseGet(Err(away())),
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Err(away().into())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Err(away())),
+            S3Op::HeartbeatRead => S3Result::Heartbeats(Err(away())),
+            other => panic!("no write of S3 is expected: {other:?}"),
+        };
+        let mut seen = 0;
+        for _ in 0..50 {
+            while seen < out.len() {
+                let answer = match &out[seen] {
+                    Action::S3 { op, req } => Some(Event::S3 {
+                        op: *op,
+                        result: failed(req),
+                    }),
+                    Action::Send {
+                        to: 2,
+                        msg: PeerMsg::StreamAhead { epoch, txs, .. },
+                    } => txs.last().map(|tx| Event::Peer {
+                        from: 2,
+                        msg: PeerMsg::StreamAheadAck {
+                            epoch: *epoch,
+                            through: tx.last,
+                        },
+                    }),
+                    _ => None,
+                };
+                out.extend(answer.into_iter().flat_map(|event| h.step(event)));
+                seen += 1;
+            }
+            h.advance(200);
+            let now = h.clk().wait;
+            let due: Vec<TimerId> = h
+                .core
+                .timers
+                .iter()
+                .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in due {
+                out.extend(h.step(Event::Timer { id }));
+            }
+        }
+        assert!(h.meta.lookup(ROOT_INO, "early").unwrap().is_some());
+        let reply = answered(&out);
+        assert!(
+            matches!(
+                reply,
+                Some(ClientReply::Outcome(MutateOutcome::Accepted { .. }))
+            ),
+            "{reply:?}"
+        );
+    }
 }
 
 /// F1 (recheck 2): the `Held` write of a closed-carried re-hold fails after

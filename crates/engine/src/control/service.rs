@@ -2081,7 +2081,7 @@ impl EngineControl {
         tokio::task::block_in_place(|| {
             // (`block_on` polls on this thread, and the clone's one
             // transaction is the last thing it does.)
-            let (result, waits) = ack.journal(|| {
+            let (result, waits) = ack.journal(self.lease.admit(), || {
                 self.rt
                     .block_on(snapshots.clone_to(&path, &name, &destination))
             });
@@ -2334,14 +2334,11 @@ impl EngineControl {
         // And the lease is asked for only where it is not held: the core
         // takes it up after the round it is in, which an S3 that does not
         // answer keeps open for good.
-        let mut admitted = self.lease.admit();
-        if admitted.is_none() {
-            self.acquire_write_lease()?;
-            admitted = self.lease.admit();
-        }
+        let admitted = tokio::task::block_in_place(|| {
+            self.rt.block_on(self.lease.admit_command(&self.sync_tx))
+        })?;
         let ack = self.control_ack();
-        let (set, waits) = ack.journal(|| self.meta.set_quota(max_bytes));
-        drop(admitted);
+        let (set, waits) = ack.journal(Some(admitted), || self.meta.set_quota(max_bytes));
         set.map_err(|e| format!("{e:#}"))?;
         // Node-level cap, but each mounted view caches its own read of it
         // (`View`'s `QUOTA_CACHE_TTL`) — invalidate every view, not just

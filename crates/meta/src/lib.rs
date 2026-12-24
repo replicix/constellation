@@ -90,6 +90,7 @@ pub use store::journal::{
     clear_last_journaled, rows_from_session_on_this_thread, take_last_journaled, JournaledRow,
     PendingClass, PendingClassGuard,
 };
+pub use store::journal::{with_admission, WriteAdmission};
 #[cfg(any(test, feature = "test-util"))]
 pub use store::local::AuditRow;
 #[cfg(any(test, feature = "test-util"))]

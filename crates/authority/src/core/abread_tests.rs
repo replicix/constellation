@@ -3044,6 +3044,7 @@ fn no_failed_read_hides_a_held_back_row() {
     use replicix_chunkfmt::{ChunkHash, ChunkLayout};
     let (h, dir, _renew) = holder(SubtreeKind::Sticky);
     // Two levels down, so that the walk reads too.
+    let before = h.meta.before_the_core_for_tests();
     let sub = h.meta.mkdir(dir, "deep", 0o755, 0, 0).unwrap().ino;
     let f = h.meta.create(sub, "f", 0o644, 0, 0).unwrap().ino;
     let hash = ChunkHash::of(b"still uploading");
@@ -3056,6 +3057,7 @@ fn no_failed_read_hides_a_held_back_row() {
     h.meta
         .set_manifest_dirty(f, None, &manifest, 15, None, None, &[hash])
         .unwrap();
+    drop(before);
     assert!(!h.meta.journal_held_back().unwrap().is_empty());
     assert!(h.core.root_rows_unshipped_under(dir, &h.meta));
     let mut reads = 0;

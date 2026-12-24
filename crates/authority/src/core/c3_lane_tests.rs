@@ -58,7 +58,7 @@ fn lose_after(h: &mut Harness, rows: u64, ms: u64) -> (OpId, Vec<Action>) {
     }
     h.advance(ms);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let poll = timers(&out, TimerKind::Poll)[0];
     let mut out = h.step(Event::Timer { id: poll });
     if let Some(op) = upload_in(&out) {
@@ -426,7 +426,7 @@ fn no_gate_step_runs_beside_the_lane() {
     // The lease is renewed at half its TTL; the swap loses.
     h.advance(6_000);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let mut out = round(&mut h, &out);
     let (swap, _) = swap_in(&out).unwrap_or_else(|| panic!("no renewal in {out:?}"));
     out = h.step(Event::S3 {
@@ -481,7 +481,7 @@ fn no_idle_release_beside_the_lane() {
     assert!(h.core.lease.wants_handoff(h.clk(), h.core.config()));
     h.advance(6_000);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let out = round(&mut h, &out);
     let (swap, _) = swap_in(&out).expect("the renewal swap");
     let mut out = h.step(Event::S3 {
@@ -544,7 +544,7 @@ fn the_retry_swap_is_the_next_op_and_the_final_probe_ends_the_chain() {
     // segment starts beside the lane, so the row (and its park) stays.
     h.advance(7_600);
     let mut out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut out);
+    h.start_and_lead_on(&mut out);
     let out = round(&mut h, &out);
     let (swap, _) = swap_in(&out).expect("the renewal");
     let out = h.step(Event::S3 {

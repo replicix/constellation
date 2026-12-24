@@ -10,7 +10,7 @@
 //! this node's journal and may still reach the log, or be lost with the node.
 //! The caller is told so, and how to check ([`OutcomeUnknown`]).
 
-use crate::lease::LeaseView;
+use crate::lease::{AdmitGuard, LeaseView};
 use crate::sync::SyncRequest;
 use crate::view::{AckPath, FastAck};
 use constellation_meta::Meta;
@@ -94,19 +94,31 @@ impl ControlAck {
     /// transaction or, if it journaled nothing ("exists already", "no such
     /// snapshot"), everything journaled so far, since the row it found may
     /// itself not be safe yet. Without the lease nothing vouches for that row.
-    pub(crate) fn journal<T>(&self, write: impl FnOnce() -> T) -> (T, FastAck) {
+    /// `admitted`: what admitted the write (`None`: it journals nothing).
+    pub(crate) fn journal<T>(
+        &self,
+        admitted: Option<AdmitGuard<'_>>,
+        write: impl FnOnce() -> T,
+    ) -> (T, FastAck) {
         constellation_meta::clear_last_journaled();
-        let result = write();
+        let result = match &admitted {
+            Some(admitted) => {
+                constellation_meta::with_admission(admitted.admission(&self.lease), write)
+            }
+            None => write(),
+        };
+        // (Before a release that waits for this write can go on.)
         let waits = match self.path().fast_ack_target() {
             FastAck::Now if !self.lease.usable() => FastAck::InDoubt,
             waits => waits,
         };
+        drop(admitted);
         (result, waits)
     }
 
     /// As [`Self::journal`] for an answer that rests on what is there.
     pub(crate) fn so_far(&self) -> FastAck {
-        self.journal(|| ()).1
+        self.journal(None, || ()).1
     }
 
     /// Put everything journaled so far on this node's disk. A commit alone
@@ -255,7 +267,7 @@ mod tests {
     #[test]
     fn a_role_lost_during_the_wait_is_an_unknown_outcome() {
         let (ack, _rx) = holder();
-        let ((), waits) = ack.journal(|| change(&ack));
+        let ((), waits) = ack.journal(ack.lease.admit(), || change(&ack));
         assert!(matches!(waits, FastAck::Wait(_)));
         std::thread::scope(|scope| {
             let answer = scope.spawn(|| ack.wait(waits, "x"));
@@ -303,7 +315,7 @@ mod tests {
     fn a_stopped_core_is_an_unknown_outcome() {
         let (ack, rx) = holder();
         drop(rx);
-        let ((), waits) = ack.journal(|| change(&ack));
+        let ((), waits) = ack.journal(ack.lease.admit(), || change(&ack));
         assert_eq!(ack.wait(waits, "x"), UNKNOWN);
     }
 }

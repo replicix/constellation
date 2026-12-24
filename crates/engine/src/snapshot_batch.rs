@@ -116,6 +116,17 @@ fn lease_lost() -> ItemResult {
     }
 }
 
+/// What an item's write to the store answered. One whose lease ended while it waited
+/// for the store's lock wrote nothing: the retry must run.
+fn write_failed(error: constellation_meta::MetaError) -> ItemResult {
+    match error {
+        constellation_meta::MetaError::NotAdmitted => lease_lost(),
+        error => ItemResult::Refused {
+            reason: format!("{error:#}"),
+        },
+    }
+}
+
 fn is_lease_lost(result: &ItemResult) -> bool {
     matches!(result, ItemResult::Refused { reason } if reason.starts_with(LEASE_LOST))
 }
@@ -142,11 +153,6 @@ const CHECK: &str = "constellation snapshot ls <name>";
 /// How many batch results an executing node remembers by rid. A batch's
 /// retries come within seconds; this only has to outlast them.
 const RECENT_BATCHES: usize = 1024;
-
-/// How long the executor waits for its lease view to open for new
-/// mutations (a takeover gate right after an acquisition, a handoff
-/// pause) before it gives up on the batch.
-const ADMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a requester waits before routing a batch again after its
 /// holder answered that it no longer holds the root lease (the lease is
@@ -427,7 +433,7 @@ pub fn rid_from_wire(rid: (u64, u32, u64)) -> Rid {
 /// daemon, the lease view's [`crate::lease::AdmitGuard`], so a release's
 /// final flush cannot miss the row. Hold it across the metadata write
 /// and no longer.
-pub struct Admission<'a>(#[allow(dead_code)] Option<crate::lease::AdmitGuard<'a>>);
+pub struct Admission<'a>(pub(crate) Option<crate::lease::AdmitGuard<'a>>);
 
 impl Admission<'_> {
     /// An admission with no lease view behind it (tests, whose hosts
@@ -964,7 +970,7 @@ impl SnapshotBatcher {
     /// Wait (bounded) for the lease view to admit new mutations: right
     /// after an acquisition its takeover gate may still be pending.
     async fn wait_admissible(&self) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + ADMIT_WAIT;
+        let deadline = tokio::time::Instant::now() + crate::lease::ADMIT_WAIT;
         loop {
             if self.host.admit().is_some() {
                 return Ok(());
@@ -1036,20 +1042,21 @@ impl SnapshotBatcher {
                 }
             }
         };
-        let Some(_admitted) = self.host.admit() else {
-            // The object is written and the row is not: an orphan, the
-            // failure direction plan 32 §0.3's reconciliation repairs. A
-            // retry under the same name writes its own object and row.
-            return ItemResult::Refused {
-                reason: format!(
-                    "{LEASE_LOST} after writing snaps/ object {}; \
-                     its row was not recorded",
-                    row.id
-                ),
-            };
+        // The object is written and the row is not: an orphan, the
+        // failure direction plan 32 §0.3's reconciliation repairs. A
+        // retry under the same name writes its own object and row.
+        let unrecorded = || ItemResult::Refused {
+            reason: format!(
+                "{LEASE_LOST} after writing snaps/ object {}; \
+                 its row was not recorded",
+                row.id
+            ),
+        };
+        let Some(admitted) = self.host.admit() else {
+            return unrecorded();
         };
         let ack = self.host.ack();
-        let (recorded, waits) = ack.journal(|| self.meta.record_new_snapshot(&row));
+        let (recorded, waits) = ack.journal(admitted.0, || self.meta.record_new_snapshot(&row));
         if recorded.is_ok() {
             acks.push(waits);
         }
@@ -1064,9 +1071,8 @@ impl SnapshotBatcher {
                     row: row_to_wire(&row),
                 }
             }
-            Err(error) => ItemResult::Refused {
-                reason: format!("{error:#}"),
-            },
+            Err(constellation_meta::MetaError::NotAdmitted) => unrecorded(),
+            Err(error) => write_failed(error),
         }
     }
 
@@ -1097,22 +1103,18 @@ impl SnapshotBatcher {
             };
         }
         {
-            let Some(_admitted) = self.host.admit() else {
+            let Some(admitted) = self.host.admit() else {
                 return lease_lost();
             };
             let ack = self.host.ack();
-            let (deleted, waits) = ack.journal(|| self.meta.delete_snapshot_by_id(id));
+            let (deleted, waits) = ack.journal(admitted.0, || self.meta.delete_snapshot_by_id(id));
             if deleted.is_ok() {
                 acks.push(waits);
             }
             match deleted {
                 Ok(true) => *wrote = true,
                 Ok(false) => return ItemResult::NotFound,
-                Err(error) => {
-                    return ItemResult::Refused {
-                        reason: format!("{error:#}"),
-                    }
-                }
+                Err(error) => return write_failed(error),
             }
         }
         // The row alone: the object stays for GC, which deletes none
@@ -1137,13 +1139,15 @@ impl SnapshotBatcher {
                 };
             }
         }
-        let Some(_admitted) = self.host.admit() else {
+        let Some(admitted) = self.host.admit() else {
             return lease_lost();
         };
         // The owner rule is `set_snapshot_hold`'s, inside its write
         // transaction (see `SnapshotManager::hold`).
         let ack = self.host.ack();
-        let (set, waits) = ack.journal(|| self.meta.set_snapshot_hold(id, held, by, force));
+        let (set, waits) = ack.journal(admitted.0, || {
+            self.meta.set_snapshot_hold(id, held, by, force)
+        });
         if set.is_ok() {
             acks.push(waits);
         }
@@ -1155,9 +1159,7 @@ impl SnapshotBatcher {
                 }
             }
             Ok(None) => ItemResult::NotFound,
-            Err(error) => ItemResult::Refused {
-                reason: format!("{error:#}"),
-            },
+            Err(error) => write_failed(error),
         }
     }
 }
@@ -2301,8 +2303,20 @@ pub(crate) mod tests {
         no_answer(third, hold("user:three")).await;
         let unconfirmed = tip();
         b.meta.set_holder_epoch(b.meta.holder_epoch() + 1);
+        // While the lease view is still at the old epoch, nothing is written, and that
+        // is not kept as the batch's answer.
+        let driver = b.driver.lock().await; // (It would mirror its own lease again.)
+        let SnapshotBatchOutcome::Done(refused) =
+            b.batcher.execute(third, &hold("user:three")).await
+        else {
+            panic!("refused as an item");
+        };
+        assert!(is_lease_lost(&refused[0]), "{refused:?}");
+        assert_eq!(tip(), unconfirmed);
+        b.host.view.next_epoch_for_tests();
         no_answer(third, hold("user:three")).await;
         assert!(tip() > unconfirmed, "the retry in a new epoch ran");
+        drop(driver);
     }
 
     /// A batch ran in an epoch that ended before its rows were confirmed, and its retry
@@ -2383,7 +2397,10 @@ pub(crate) mod tests {
         let store = Arc::new(InMemory::new());
         let net = Arc::new(Net::default());
         let a = node(&store, &net, 1);
+        // (Of an earlier tenure.)
+        a.meta.set_holder_epoch(1);
         a.meta.mkdir(1, "data", 0o755, 0, 0).unwrap();
+        a.meta.set_holder_epoch(0);
         let report = a
             .batcher
             .run(a.batcher.next_rid(), vec![create("/data", "solo", 1)])

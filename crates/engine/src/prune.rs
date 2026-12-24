@@ -735,13 +735,19 @@ async fn unlink_now(deps: &PruneDeps, v: &VictimRef, nlink: u32) -> UnlinkResult
     // local mutation, so a release's final flush cannot miss it.
     // Plan 30 §M12: and only for a name the root owns; one a delegation
     // owns goes through the core below (`Meta::root_fast_path`).
-    if let Some(_admitted) = deps.lease.admit() {
+    if let Some(admitted) = deps.lease.admit() {
         if let Some(_owned) = deps.meta.root_fast_path(&op) {
-            match constellation_meta::execute_mutate(&deps.meta, &op, Some(rid)) {
+            let admission = admitted.admission(&deps.lease);
+            let ran = constellation_meta::with_admission(admission, || {
+                constellation_meta::execute_mutate(&deps.meta, &op, Some(rid))
+            });
+            match ran {
                 Ok(_) => {
                     let _ = deps.sync_tx.send(crate::sync::SyncRequest::Nudge);
                     return UnlinkResult::Done { freed };
                 }
+                // Nothing ran: the core's, below.
+                Err(constellation_meta::MetaError::NotAdmitted) => {}
                 Err(_) => return UnlinkResult::SkippedForward,
             }
         }

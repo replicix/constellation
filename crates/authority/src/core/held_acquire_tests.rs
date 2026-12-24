@@ -68,7 +68,7 @@ fn a_holder_with_a_usable_lease_acquires_without_reading_it() {
         tag: Default::default(),
     });
     let mut poll_out = Vec::new();
-    h.core.start(h.clk(), &h.meta, &mut poll_out);
+    h.start_and_lead_on(&mut poll_out);
     let poll = timers(&poll_out, TimerKind::Poll)[0];
     acts.extend(h.step(Event::Timer { id: poll }));
     let d = drive_job(&mut h, acts);

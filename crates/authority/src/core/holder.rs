@@ -2054,6 +2054,8 @@ impl Core {
                 let inos = constellation_meta::recall_inos_executed(&records);
                 return (MutateOutcome::Accepted { epoch, records }, Some(inos));
             }
+            // Nothing ran and nothing was written: no outcome.
+            Err(MetaError::NotAdmitted) => return (MutateOutcome::Busy, None),
             // A stale manifest base, or (below) an ended grant, is a
             // definitive answer: a client rebases or reissues under a
             // fresh rid, a replay makes its conflict copy. So it is the

@@ -58,7 +58,7 @@ pub enum MetaError {
     /// store's writer lock (`mutate::execute_admitted`). Nothing was
     /// journaled; the caller sends the op through the authority core, as
     /// one refused at admission. Never an answer to an application.
-    #[error("the fast path's admission ran out before the write")]
+    #[error("the lease or delegation ended before the write; nothing was written")]
     NotAdmitted,
 
     /// ADR-88: a replay whose rid may have run already: its requester's floor

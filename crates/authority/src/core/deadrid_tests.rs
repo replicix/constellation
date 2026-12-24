@@ -597,7 +597,8 @@ enum Row {
 /// goes down with its tenure and is replayed at a node that took over.
 fn a_held_row_is_pinned(row: Row) {
     let mut h = Harness::new(2);
-    if !matches!(row, Row::Uncaptured) {
+    let captured = !matches!(row, Row::Uncaptured);
+    if captured {
         h.hold(1, None);
         h.meta.set_holder_epoch(1);
     }
@@ -618,6 +619,7 @@ fn a_held_row_is_pinned(row: Row) {
             )
             .unwrap();
         } else {
+            let _before = (!captured).then(|| h.meta.before_the_core_for_tests());
             constellation_meta::execute_mutate(&h.meta, &op, Some(rid)).unwrap();
         }
         journaled.push(h.meta.journal_tip().unwrap());
@@ -636,8 +638,10 @@ fn a_held_row_is_pinned(row: Row) {
     let next = Harness::new(1);
     next.meta.begin_bootstrap().unwrap();
     next.meta.finish_bootstrap().unwrap();
+    let before = next.meta.before_the_core_for_tests();
     next.meta.journal_requester_floor(2, 1, &floor).unwrap();
     constellation_meta::execute_mutate(&next.meta, &set("4"), Some(h.rid(4))).unwrap();
+    drop(before);
     assert_eq!(value(&next), "4", "{case}");
 }
 

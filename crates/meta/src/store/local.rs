@@ -957,8 +957,21 @@ impl Meta {
         // core), then its fencing token on this node's clock now (refused,
         // `LockLapsed`). Nothing is written yet, so a refusal drops the
         // transaction unwritten.
+        #[cfg(any(test, feature = "test-util"))]
+        if !journal::write_check_hook::fire(journal::write_check_hook::At::Locked) {
+            return Err(MetaError::NotAdmitted);
+        }
         self.check_fence()?;
-        journal::PendingAdmission::check_at_write()?;
+        // One read of the epoch, for the judgement and for the row. The core clears it
+        // before the engine's view of the lease follows: a row of epoch 0 belongs to no
+        // tenure, so no takeover rolls it back, and shipped later it would replace what
+        // the next root has confirmed. Only a store that no core leads has such rows (a
+        // mount without a bucket, the offline commands, tests).
+        let epoch = self.holder_epoch.load(Ordering::SeqCst);
+        let own_row = journal::PendingDelegate::peek().is_none();
+        let led = own_row && self.core_started.load(Ordering::SeqCst);
+        journal::PendingAdmission::check_at_write(led.then_some(epoch))
+            .inspect_err(|_| self.session().count_refused_at_write())?;
         // This node's own execution as the delegate of a generation its
         // takeover gate ended (`Meta::strand_for_takeover` marks every own
         // generation in the strand's transaction, under this writer lock):
@@ -998,7 +1011,6 @@ impl Meta {
             Some(_) => None,
             None => Some(spec::replay_rid_for(tx, self, start)?),
         });
-        let epoch = self.holder_epoch.load(Ordering::SeqCst);
         // A holder always captures; a non-holder only while speculation
         // exists — answered from two counters, not a scan of `spec`.
         // Plan 30 §M11: a delegate's transactions are speculation like a
@@ -1314,7 +1326,8 @@ impl Meta {
         now: constellation_types::clock::Now,
         still_admitted: Box<dyn Fn() -> bool>,
     ) -> Result<(Vec<LogRecord>, u64), MetaError> {
-        let _admission = journal::PendingAdmission::set(still_admitted);
+        let admission = journal::WriteAdmission::delegation(still_admitted);
+        let _admission = journal::PendingAdmission::set(admission);
         let _class = journal::ClassAtJournal::set();
         let _appends = super::premise::AppendGuardScope::any();
         self.delegate_execute(op, rid, gen, deps, tag, now)

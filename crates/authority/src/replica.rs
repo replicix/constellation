@@ -1266,6 +1266,8 @@ pub trait Replica {
     /// `Meta::holder_epoch`: written the instant a CAS makes this node the
     /// holder, cleared when it stops holding.
     fn set_holder_epoch(&self, epoch: Epoch);
+    /// `Meta::note_core_started`.
+    fn note_core_started(&self);
     /// The persisted deposition flag (`local["lease_lost"]`).
     fn lost_persisted(&self) -> bool;
     fn persist_lost(&self, lost: bool) -> Result<(), MetaError>;
@@ -3069,6 +3071,10 @@ impl Replica for Meta {
 
     fn set_holder_epoch(&self, epoch: Epoch) {
         Meta::set_holder_epoch(self, epoch)
+    }
+
+    fn note_core_started(&self) {
+        Meta::note_core_started(self)
     }
 
     fn lost_persisted(&self) -> bool {

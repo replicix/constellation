@@ -6370,6 +6370,10 @@ impl Core {
                     let wait = self.recall_needed(now, &inos, None, replica, out);
                     (MutateOutcome::Accepted { epoch, records }, wait)
                 }
+                // Nothing ran and nothing was written: no outcome.
+                Err(MetaError::NotAdmitted) => {
+                    return self.own_answer_unrecorded(now, rid, out);
+                }
                 // A stale base or an ended grant is a definitive answer (a
                 // client rebases or reissues under a fresh rid; a replay makes
                 // its conflict copy): the rid's outcome, journaled like any

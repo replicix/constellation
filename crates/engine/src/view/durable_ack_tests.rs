@@ -1203,28 +1203,96 @@ fn an_ungated_answer_on_a_lease_that_ran_out_in_the_retag_is_in_doubt() {
 /// close failed with `EIO` and no forward was sent.
 #[test]
 fn a_stalled_lone_close_recommits_through_the_core() {
-    use constellation_meta::RowCommit;
+    let stats = close_whose_lease_ends(None);
+    assert_eq!(stats.fast_acks_stale_lease, 1);
+}
+
+/// The lease ends while the close's commit waits for the store's writer lock: nothing
+/// is written here, and the core gets the whole content.
+#[test]
+fn a_close_whose_lease_ends_before_the_write_goes_through_the_core() {
+    let stats = close_whose_lease_ends(Some(1));
+    assert_eq!(
+        (stats.refused_at_write, stats.fast_acks_stale_lease),
+        (1, 0)
+    );
+}
+
+/// The same after a first attempt that met another node's newer content: what the core
+/// gets is the session's own content on its own base, not the refused attempt's.
+#[test]
+fn a_close_whose_lease_ends_after_a_rebase_goes_through_the_core() {
+    let stats = close_whose_lease_ends(Some(2));
+    assert_eq!(
+        (stats.refused_at_write, stats.fast_acks_stale_lease),
+        (1, 0)
+    );
+}
+
+/// A close on a lone holder. Its lease ends once the attempt `at_lock` of its commit has
+/// the store's writer lock (attempts before that meet a newer manifest), or right after
+/// the commit is written (`None`). The core gets it once, with its data.
+fn close_whose_lease_ends(at_lock: Option<u32>) -> constellation_meta::SessionStats {
+    use constellation_meta::{write_check_hook, RowCommit};
+    use replicix_chunkfmt::ChunkHash;
     let meta = Arc::new(Meta::open_in_memory().unwrap());
     let file = meta.create(ROOT_INO, "a", 0o644, 0, 0).unwrap();
     let session = meta.session();
     session.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
     let (fs, _dir, mut core) = holder_fs(meta.clone(), false);
     let lease = fs.sync.as_ref().unwrap().lease.clone();
+    let mut there = None;
+    if at_lock == Some(2) {
+        fs.do_write(file.ino, 0, b"first").unwrap();
+        fs.flush_inode(file.ino, false).unwrap();
+        there = meta.manifest(file.ino).unwrap();
+        assert!(there.is_some());
+    }
     fs.do_write(file.ino, 0, b"hello").unwrap();
+    let base = there.clone();
+    if base.is_some() {
+        // Another node's: nothing but zeros, and longer.
+        let theirs = constellation_fs_core::Manifest::from_sparse_chunks(
+            fs.chunk_size,
+            14,
+            Default::default(),
+            64,
+            ChunkHash::of,
+        )
+        .0
+        .encode();
+        meta.set_manifest(file.ino, &theirs, 14).unwrap();
+        there = Some(theirs);
+    }
     let mut forwards = 0;
     let closed = std::thread::scope(|scope| {
         let close = scope.spawn(|| {
             // (A thread-local hook: set on the thread that closes.)
-            constellation_meta::set_after_write_hook_for_tests(Some(Box::new(move || {
+            let expire = move || {
                 lease.mirror(
                     &LeaseState::default(),
                     Now::same(now_unix_ms()),
                     &Config::defaults(1, 1),
                     false,
                 );
-            })));
+            };
+            if let Some(at_lock) = at_lock {
+                let mut attempts = 0;
+                write_check_hook::set(Some(Box::new(move |at| {
+                    if at == write_check_hook::At::Locked {
+                        attempts += 1;
+                        if attempts == at_lock {
+                            expire();
+                        }
+                    }
+                    true
+                })));
+            } else {
+                constellation_meta::set_after_write_hook_for_tests(Some(Box::new(expire)));
+            }
             let r = fs.flush_inode(file.ino, false);
             constellation_meta::set_after_write_hook_for_tests(None);
+            write_check_hook::set(None);
             r
         });
         let started = std::time::Instant::now();
@@ -1232,10 +1300,30 @@ fn a_stalled_lone_close_recommits_through_the_core() {
             match core.try_recv() {
                 Ok(SyncRequest::DrainInode { reply, .. }) => reply.send(Ok(())).unwrap(),
                 Ok(SyncRequest::Submit { op, reply, .. }) => {
-                    assert!(matches!(
-                        op,
-                        constellation_meta::MutateOp::SetManifest { .. }
-                    ));
+                    let constellation_meta::MutateOp::SetManifest {
+                        size,
+                        manifest,
+                        base_manifest,
+                        ..
+                    } = op
+                    else {
+                        panic!("{op:?}")
+                    };
+                    assert_eq!(size, 5);
+                    if base.is_some() {
+                        assert_eq!(base_manifest, base, "the session's own base");
+                    }
+                    let sent = constellation_fs_core::Manifest::decode(&manifest).unwrap();
+                    let constellation_fs_core::ChunkInfo::Inline(chunks) = &sent.chunks else {
+                        panic!("{sent:?}")
+                    };
+                    assert_eq!(chunks.len(), 1, "with its data");
+                    let here = meta.manifest(file.ino).unwrap();
+                    if at_lock.is_some() {
+                        assert_eq!(here, there, "written here");
+                    } else {
+                        assert!(here.is_some(), "not written here");
+                    }
                     forwards += 1;
                     reply
                         .send(constellation_authority::ClientReply::Outcome(
@@ -1261,7 +1349,7 @@ fn a_stalled_lone_close_recommits_through_the_core() {
     });
     assert_eq!(closed, Ok(()), "the close fails instead of re-committing");
     assert_eq!(forwards, 1, "re-committed once through the core");
-    assert_eq!(session.stats().fast_acks_stale_lease, 1);
+    session.stats()
 }
 
 /// I1 class 2: a root resumed from a process freeze runs its FUSE threads

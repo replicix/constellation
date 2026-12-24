@@ -407,6 +407,8 @@ pub mod write_check_hook {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum At {
+        /// The transaction has the lock, and nothing is judged yet.
+        Locked,
         Check,
         Pinned,
     }
@@ -435,36 +437,70 @@ pub mod write_check_hook {
     }
 }
 
+/// What admitted a write that this node journals without its authority core: the
+/// lease of one tenure, or a delegation. The write may wait for the store's writer lock
+/// long enough for that to end, so it is judged again under the lock
+/// ([`Meta::begin_local`]): refused there (`MetaError::NotAdmitted`, nothing written),
+/// it goes through the core, as one refused at admission does.
+pub struct WriteAdmission {
+    /// The lease's epoch. A later tenure of this node did not admit the write.
+    epoch: Option<u64>,
+    still: Box<dyn Fn() -> bool>,
+}
+
+impl WriteAdmission {
+    pub fn lease(epoch: u64, still: Box<dyn Fn() -> bool>) -> WriteAdmission {
+        let epoch = Some(epoch);
+        WriteAdmission { epoch, still }
+    }
+
+    /// (A generation is one tenure's already: `Meta::begin_local` asks whether it ended.)
+    pub fn delegation(still: Box<dyn Fn() -> bool>) -> WriteAdmission {
+        WriteAdmission { epoch: None, still }
+    }
+}
+
 thread_local! {
-    static PENDING_ADMISSION: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> =
+    static PENDING_ADMISSION: std::cell::RefCell<Option<WriteAdmission>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// F1 (and F9): the fast path's admission of the op it executes — the
-/// lease, or the delegation, it was admitted under — re-checked once the
-/// op's transaction holds the store's writer lock
-/// ([`Self::check_at_write`]). The op may have waited for that lock long
-/// enough for its admission to run out; refused there
-/// (`MetaError::NotAdmitted`, nothing written), the op goes through the
-/// authority core instead, as one refused at admission does, rather than
-/// journaling a row a takeover would strand. Set by
-/// [`crate::mutate::execute_admitted`].
+/// The [`WriteAdmission`] of the write that this thread executes.
 pub(crate) struct PendingAdmission;
 
 impl PendingAdmission {
-    pub(crate) fn set(still: Box<dyn Fn() -> bool>) -> PendingAdmissionGuard {
-        PENDING_ADMISSION.with(|c| *c.borrow_mut() = Some(still));
+    pub(crate) fn set(admission: WriteAdmission) -> PendingAdmissionGuard {
+        PENDING_ADMISSION.with(|c| *c.borrow_mut() = Some(admission));
         PendingAdmissionGuard
     }
 
-    pub(crate) fn check_at_write() -> Result<(), MetaError> {
-        let admitted = PENDING_ADMISSION.with(|c| c.borrow().as_ref().is_none_or(|still| still()));
+    /// Under the writer lock, for a write that gets a row of `epoch` (`None`: a
+    /// delegation's row, or a store that no core leads).
+    pub(crate) fn check_at_write(epoch: Option<u64>) -> Result<(), MetaError> {
+        let admitted = PENDING_ADMISSION.with(|c| {
+            let admission = c.borrow();
+            if epoch == Some(0) && admission.is_none() {
+                tracing::warn!("refused a write that nothing admitted: this node has no lease");
+            }
+            let of_tenure =
+                |a: &WriteAdmission| epoch.is_none() || a.epoch.is_none_or(|e| epoch == Some(e));
+            epoch != Some(0)
+                && admission
+                    .as_ref()
+                    .is_none_or(|a| (a.still)() && of_tenure(a))
+        });
         if admitted {
             Ok(())
         } else {
             Err(MetaError::NotAdmitted)
         }
     }
+}
+
+/// Run `write`, which journals on this thread, under `admission`.
+pub fn with_admission<T>(admission: WriteAdmission, write: impl FnOnce() -> T) -> T {
+    let _admission = PendingAdmission::set(admission);
+    write()
 }
 
 pub(crate) struct PendingAdmissionGuard;

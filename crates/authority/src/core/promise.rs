@@ -1524,9 +1524,11 @@ impl Core {
         // Brehold: a hold of a lease whose takeover gate is still owed comes
         // fenced, whichever way it comes (a re-hold after a close, a
         // restart, a late adoption). A gate the lease already carries (the
-        // first epoch of the tenure) is kept as it is.
-        if self.lease.gate.is_none() {
+        // first epoch of the tenure) is kept as it is. (One that only fences,
+        // of a re-held closed lease, stood in for this decision.)
+        if self.lease.gate.is_none_or(|g| g.fence_only) {
             if let Some(lease_epoch) = self.own_hold_lease_epoch() {
+                self.lease.gate = None;
                 if self.takeover_gate_owed(lease_epoch, replica) {
                     self.lease.gate = Some(super::lease::PendingGate::fence_only(lease_epoch));
                     self.stats.epoch_holds_fenced += 1;
@@ -1583,17 +1585,6 @@ impl Core {
                 true
             }
         }
-    }
-
-    /// Brehold: the gate a hold of this node's own lease at `lease_epoch`
-    /// starts with while its takeover gate is owed (`None`: nothing owed).
-    pub(crate) fn owed_gate_fence(
-        &self,
-        lease_epoch: Epoch,
-        replica: &dyn Replica,
-    ) -> Option<super::lease::PendingGate> {
-        self.takeover_gate_owed(lease_epoch, replica)
-            .then(|| super::lease::PendingGate::fence_only(lease_epoch))
     }
 
     /// Brehold: write (or clear, `None`) the "takeover gate pending" fact and

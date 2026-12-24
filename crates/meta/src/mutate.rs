@@ -6,6 +6,7 @@
 
 use crate::error::MetaError;
 use crate::record::LogRecord;
+use crate::store::journal::{with_admission, WriteAdmission};
 use crate::store::Meta;
 use crate::{MetaStore, SetXattrMode};
 use constellation_fs_core::{Ino, InodeKind};
@@ -784,23 +785,17 @@ pub(crate) fn note_landed(tag: &crate::locks::LockTag) {
     }
 }
 
-/// [`execute_tagged`] on a FUSE fast path: `still_admitted` says whether
-/// what admitted the op there (the lease, a delegation) still does, and is
-/// asked again once the op's transaction holds the store's writer lock —
-/// `false` then refuses the op with [`MetaError::NotAdmitted`], nothing
-/// journaled, and the caller sends it through the authority core (F1,
-/// F9: an op that waited for the lock past its lease's expiry journaled a
-/// row a takeover strands and replays).
+/// [`execute_tagged`] on a fast path, under the lease that admitted the op there
+/// ([`WriteAdmission`]).
 pub fn execute_admitted(
     meta: &Meta,
     op: &MutateOp,
     rid: Option<crate::rid::Rid>,
     tag: &crate::locks::LockTag,
     now: constellation_types::clock::Now,
-    still_admitted: Box<dyn Fn() -> bool>,
+    admission: WriteAdmission,
 ) -> Result<Vec<LogRecord>, MetaError> {
-    let _admission = crate::store::journal::PendingAdmission::set(still_admitted);
-    execute_tagged(meta, op, rid, tag, now)
+    with_admission(admission, || execute_tagged(meta, op, rid, tag, now))
 }
 
 /// Tests only (`test-util`; the simulation's `WriterLockHold`, F1): a hook this thread
@@ -2049,7 +2044,7 @@ mod tests {
             None,
             &crate::locks::LockTag::NONE,
             Now::same(0),
-            Box::new(move || u.load(Ordering::SeqCst)),
+            WriteAdmission::lease(1, Box::new(move || u.load(Ordering::SeqCst))),
         );
         window_hook::set(None);
         assert!(matches!(r, Err(MetaError::NotAdmitted)), "{r:?}");
@@ -2065,7 +2060,7 @@ mod tests {
             None,
             &crate::locks::LockTag::NONE,
             Now::same(0),
-            Box::new(move || u.load(Ordering::SeqCst)),
+            WriteAdmission::lease(1, Box::new(move || u.load(Ordering::SeqCst))),
         )
         .unwrap();
         usable.store(false, Ordering::SeqCst);

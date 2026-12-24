@@ -767,6 +767,17 @@ fn ns_options() -> KeyspaceCreateOptions {
 pub(crate) type HorizonWriteHook =
     std::sync::Arc<dyn Fn(&'static str, constellation_types::clock::WaitMs) + Send + Sync>;
 
+/// [`Meta::before_the_core_for_tests`].
+#[cfg(any(test, feature = "test-util"))]
+pub struct BeforeTheCore<'a>(&'a Meta);
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for BeforeTheCore<'_> {
+    fn drop(&mut self) {
+        self.0.note_core_started();
+    }
+}
+
 /// fjall-backed [`crate::MetaStore`].
 pub struct Meta {
     pub(crate) db: gate::GatedDb,
@@ -891,6 +902,8 @@ pub struct Meta {
     pub(crate) holder_epoch: Arc<AtomicU64>,
     /// A node's driver runs on this store ([`Self::note_served`]).
     served: AtomicBool,
+    /// An authority core leads this store ([`Self::note_core_started`]).
+    pub(crate) core_started: AtomicBool,
     /// Plan 43 C3: at least the last journal seq of any delegation row this
     /// node journaled as a root (`appended`: a root's append, a takeover gate's
     /// re-applied tail or re-append), 0 when it never did since the open
@@ -2004,6 +2017,7 @@ impl Meta {
             recent_over_cap: AtomicU64::new(0),
             holder_epoch: Arc::new(AtomicU64::new(0)),
             served: AtomicBool::new(false),
+            core_started: AtomicBool::new(false),
             holder_append_tip: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             premise_refused_once: std::sync::atomic::AtomicBool::new(false),
@@ -2733,6 +2747,21 @@ impl Meta {
     pub fn set_holder_epoch(&self, epoch: u64) {
         self.journaled_acks().clear();
         self.holder_epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    /// From here on this node journals a row of its own only while it holds a lease
+    /// ([`Self::holder_epoch`]).
+    pub fn note_core_started(&self) {
+        self.core_started.store(true, Ordering::SeqCst);
+    }
+
+    /// For tests that write what their node has from before its core started (a journal
+    /// that is on disk at the start), or in place of what another node would have sent:
+    /// until the guard is dropped.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn before_the_core_for_tests(&self) -> BeforeTheCore<'_> {
+        self.core_started.store(false, Ordering::SeqCst);
+        BeforeTheCore(self)
     }
 
     /// For unit tests of the tree publisher, which publish local writes

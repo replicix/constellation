@@ -26,6 +26,7 @@ use constellation_authority::core::LeaseState;
 use constellation_authority::{Config, HonourMs, Now, WaitMs};
 use constellation_platform::clock::protocol;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub use replicix_objcas::lease::lease_ttl_ms;
@@ -33,6 +34,10 @@ pub use replicix_objcas::lease::lease_ttl_ms;
 /// Bound on [`LeaseView::wait_quiescent`]: a FUSE mutation that stays
 /// admitted this long is stuck in the metadata store, not in flight.
 const QUIESCE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a control command or a snapshot batch waits for the lease view to open for
+/// new mutations (a takeover gate right after an acquisition, a handoff pause).
+pub(crate) const ADMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Default for `CONSTELLATION_LEASE_IDLE_RELEASE_MS`.
 pub const DEFAULT_IDLE_RELEASE_MS: u64 = 30_000;
@@ -124,11 +129,24 @@ pub enum ReleaseHold {
 /// A new mutation admitted through [`LeaseView::admit`]: counted in
 /// flight until dropped, so a release that raised its flag after the
 /// admission waits for this mutation's journal row before its CAS.
-pub struct AdmitGuard<'a>(&'a LeaseView);
+pub struct AdmitGuard<'a> {
+    view: &'a LeaseView,
+    /// The tenure that admitted it.
+    epoch: u64,
+}
+
+impl AdmitGuard<'_> {
+    /// For the write itself, which is judged again once it holds the store's writer
+    /// lock. `view` is the one that admitted it.
+    pub fn admission(&self, view: &Arc<LeaseView>) -> constellation_meta::WriteAdmission {
+        let view = view.clone();
+        constellation_meta::WriteAdmission::lease(self.epoch, Box::new(move || view.usable()))
+    }
+}
 
 impl Drop for AdmitGuard<'_> {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+        self.view.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -147,7 +165,7 @@ impl LeaseView {
         if lease.epoch_held() {
             self.holder.store(cfg.node_id, Ordering::Relaxed);
             self.epoch
-                .store(lease.epoch().unwrap_or(1), Ordering::Relaxed);
+                .store(lease.epoch().unwrap_or(1), Ordering::Release);
             self.valid_until_honour
                 .store(now.honour.plus(365 * 24 * 3600 * 1000).0, Ordering::Relaxed);
             self.epoch_held.store(true, Ordering::Release);
@@ -156,7 +174,7 @@ impl LeaseView {
             match &lease.held {
                 Some((held, _)) if !lease.lost => {
                     self.holder.store(held.holder, Ordering::Relaxed);
-                    self.epoch.store(held.epoch, Ordering::Relaxed);
+                    self.epoch.store(held.epoch, Ordering::Release);
                     self.valid_until_honour.store(
                         lease.honour_until(cfg).map_or(0, |h| h.0),
                         Ordering::Release,
@@ -175,6 +193,11 @@ impl LeaseView {
         }
         // Last: the flag the fast path checks first.
         self.releasing.store(lease.releasing, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_epoch_for_tests(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Usable right now, with enough margin to finish an op. Blind to the
@@ -294,11 +317,45 @@ impl LeaseView {
         // commits here does not pass `View`'s wait at the gate first. The
         // close then goes the way that waits there.
         self.inflight.fetch_add(1, Ordering::SeqCst);
+        // Before the flags: once the epoch of a new tenure is seen here, its takeover
+        // gate is too (`Self::mirror` stores the gate first).
+        let epoch = self.epoch.load(Ordering::Acquire);
         if !self.leave_gate.is_shut() && self.open_for_new_mutation_at(now) {
-            Some(AdmitGuard(self))
+            Some(AdmitGuard { view: self, epoch })
         } else {
             self.inflight.fetch_sub(1, Ordering::SeqCst);
             None
+        }
+    }
+
+    /// [`Self::admit`] for a control command that journals its change here: take the
+    /// lease if it is not held, and wait (at most [`ADMIT_WAIT`]) until it is open for
+    /// new writes, which a takeover gate or a handoff can delay.
+    pub(crate) async fn admit_command(
+        &self,
+        sync: &tokio::sync::mpsc::UnboundedSender<crate::sync::SyncRequest>,
+    ) -> Result<AdmitGuard<'_>, String> {
+        if let Some(admitted) = self.admit() {
+            return Ok(admitted);
+        }
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        sync.send(crate::sync::SyncRequest::Acquire { reply })
+            .map_err(|_| "sync task is not running".to_string())?;
+        let progress = receive
+            .await
+            .map_err(|_| "lease acquisition stopped".to_string())??;
+        if !progress.acquired {
+            return Err("subtree write lease is held by another node".into());
+        }
+        let deadline = tokio::time::Instant::now() + ADMIT_WAIT;
+        loop {
+            if let Some(admitted) = self.admit() {
+                return Ok(admitted);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the write lease is not open for changes yet; try again".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 

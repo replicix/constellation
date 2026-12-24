@@ -743,7 +743,6 @@ impl View {
             // that waited for the lock past its lease's expiry goes
             // through the core instead of journaling a row a takeover
             // would strand.
-            let lease = h.lease.clone();
             constellation_meta::clear_last_journaled();
             let result = constellation_meta::execute_admitted(
                 &self.meta,
@@ -751,7 +750,7 @@ impl View {
                 Some(rid),
                 &tag,
                 now,
-                Box::new(move || lease.usable()),
+                admitted.admission(&h.lease),
             );
             if matches!(result, Err(MetaError::NotAdmitted)) {
                 drop(admitted);

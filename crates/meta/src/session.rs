@@ -580,6 +580,9 @@ pub struct SessionStats {
     /// unusable at the acknowledgement (a commit that stalled past it):
     /// resubmitted in doubt through the core, which dedups the rid.
     pub fast_acks_stale_lease: u64,
+    /// Writes refused unwritten under the writer lock because what had admitted them
+    /// was over (`store::journal::WriteAdmission`): each went through the core.
+    pub refused_at_write: u64,
     /// Plan 43 C1-2 (D4): fast-path answers given with the gate off whose
     /// rows were re-tagged `Lone`.
     pub fast_acks_downgraded: u64,
@@ -1348,6 +1351,10 @@ impl SessionState {
         if n > 0 {
             self.stats.lock().unwrap().floor_truncated += n;
         }
+    }
+
+    pub fn count_refused_at_write(&self) {
+        self.stats.lock().unwrap().refused_at_write += 1;
     }
 
     pub fn count_fast_ack_stale_lease(&self) {
