@@ -267,6 +267,18 @@ mod tests {
         assert_eq!(ino >> INO_PREFIX_SHIFT, adopted.node_id);
     }
 
+    /// The new id is registered in the directory's mode from the start.
+    #[tokio::test]
+    async fn a_re_enrolled_node_keeps_its_mode() {
+        for read_only in [true, false] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let (meta, id) = enrolled_at(&store, 0).await;
+            let new = reenroll(store.clone(), &meta, id, read_only).await.unwrap();
+            assert_ne!(new, id);
+            assert_eq!(get_node(store, new).await.unwrap().unwrap().ro, read_only);
+        }
+    }
+
     /// A directory that still holds this node's unshipped work is not moved
     /// to another id by a mount: it refuses, and nothing in the registry
     /// changes.
