@@ -8,7 +8,7 @@ use crate::backend::{BackendInfo, BackendKind};
 use anyhow::{bail, Context, Result};
 use constellation_meta::Meta;
 use constellation_store_s3::mount::{Backend, MountRecord};
-use constellation_store_s3::StoreError;
+use constellation_store_s3::{ChunkStore, FsMeta, StoreError};
 use object_store::ObjectStore;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +23,18 @@ pub(crate) fn arbitration(kind: BackendKind) -> Backend {
     }
 }
 
+/// The key, in a node's store, of the file system it mounted.
+const FS_UUID: &str = "fs_uuid";
+
+/// Note that `meta` is a node's store in the file system `fs`, for [`check`]'s message.
+pub(crate) fn note_file_system(meta: &Meta, fs: &FsMeta) -> Result<()> {
+    let fs = fs.uuid.to_string();
+    if meta.kv_get(FS_UUID)?.as_deref() != Some(&fs) {
+        meta.kv_set_durable(FS_UUID, &fs)?;
+    }
+    Ok(())
+}
+
 /// Whether `meta`, the store in `state_dir`, is the one that its node last ran on in
 /// the file system of `store`. Comes before anything changes either of them by what
 /// the other one says: the nodes of two file systems have the same ids, and with a
@@ -35,6 +47,24 @@ pub(crate) async fn check(
     meta: &Meta,
     state_dir: &Path,
 ) -> Result<()> {
+    let Err(error) = check_record(store.clone(), meta, state_dir).await else {
+        return Ok(());
+    };
+    // The record decides. This only says it better where the store knows.
+    let (own, here) = (meta.kv_get(FS_UUID), ChunkStore::new(store).load_fs().await);
+    match (own, here) {
+        (Ok(Some(own)), Ok(here)) if own != here.uuid.to_string() => bail!(
+            "{} belongs to the file system {own}, and this is {}. Nothing was changed in the \
+             directory or in the bucket. Do not delete it: put the right one there (in \
+             Kubernetes: attach the right volume)",
+            state_dir.display(),
+            here.uuid
+        ),
+        _ => Err(error),
+    }
+}
+
+async fn check_record(store: Arc<dyn ObjectStore>, meta: &Meta, state_dir: &Path) -> Result<()> {
     let Some(node) = meta.kv_get("node_id")? else {
         // A bootstrap that no node claimed. (A mount loads one that holds nothing of its
         // own again: [`crate::shipper::open_existing_replica`].)

@@ -826,6 +826,7 @@ impl Engine {
         let incarnation = adopted.incarnation;
         let first_mount = first_mount || adopted.reenrolled;
         tracing::info!(node_id, incarnation, "node incarnation");
+        crate::mount_record::note_file_system(&meta, &fsmeta)?;
         let registry = store.inner().clone();
         rt.block_on(crate::mount_record::scope_trims(
             registry,

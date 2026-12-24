@@ -34,6 +34,11 @@ impl Fixture {
         f
     }
 
+    fn uuid(&self) -> String {
+        let store = ChunkStore::new(self.store());
+        self.rt.block_on(store.load_fs()).unwrap().uuid.to_string()
+    }
+
     fn url(&self) -> String {
         format!("file://{}", self.bucket().display())
     }
@@ -407,11 +412,22 @@ fn another_file_systems_directory_is_refused_untouched() {
             // (Node 2 is the fresh one.)
             a.closed(dir).kv_set_durable(note, "2").unwrap();
         }
+        // The store of a version that didn't note its file system yet.
+        let old = note == Some(RETIRE);
+        if old {
+            a.closed(dir).kv_del("fs_uuid").unwrap();
+        }
         let before = held(&a.closed(dir));
         assert_eq!(before.0, ["pending", "shipped"], "premise");
         assert!(before.1.is_some(), "premise: unshipped work");
         let err = a.refused(dir);
-        assert!(err.contains("may belong to another file system"), "{err}");
+        let both = err.contains(&a.uuid()) && err.contains(&b.uuid());
+        assert_eq!(both, !old, "{err}");
+        assert_eq!(
+            err.contains("may belong to another file system"),
+            old,
+            "{err}"
+        );
         assert_eq!(held(&a.closed(dir)), before, "{note:?}: the store changed");
     }
 
@@ -650,7 +666,7 @@ fn a_command_without_a_daemon_brings_only_its_own_store_up_to_the_log() {
     copy_dir(&b.dir("state"), &a.dir("other"));
     let before = held(&a.closed("other"));
     let err = open("other").err().expect("refused");
-    assert!(err.contains("may belong to another file system"), "{err}");
+    assert!(err.contains(&a.uuid()) && err.contains(&b.uuid()), "{err}");
     assert_eq!(held(&a.closed("other")), before);
     // Its own, and none yet.
     assert!(!open("state").unwrap().1);
