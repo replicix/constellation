@@ -4741,6 +4741,8 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             let back = cluster.env.clock.wall().0 + restart_ms as i64;
             cluster.note_takedown(node, Some(back), fault.at_ms).await;
             let meta = cluster.crash(node);
+            let since = cluster.env.clock.elapsed_ms();
+            cluster.failovers.lock().unwrap().push((since, None));
             tokio::time::sleep(Duration::from_millis(restart_ms)).await;
             cluster.host_resumed(node).await;
             cluster.restart(node, Some(meta));

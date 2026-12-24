@@ -33185,6 +33185,61 @@ fn an_unmount_with_rows_the_log_lacks_is_not_clean() {
     }
 }
 
+/// A delegate and the root unmount at about the same time, or the root gives
+/// the lease away meanwhile: the delegation ends with them. The third node
+/// writes and locks there long before either is back.
+#[test]
+fn a_delegation_ends_with_an_unmount_beside_the_roots() {
+    const BACK_MS: u64 = 60_000;
+    type RootGoes = fn() -> FaultKind;
+    let roots: [(&str, RootGoes); 2] = [
+        ("unmounts", || FaultKind::ShutdownNode {
+            node: 1,
+            restart_ms: BACK_MS,
+        }),
+        ("gives the lease away", || FaultKind::FlushHolder),
+    ];
+    for (name, root_goes) in roots {
+        for (root_at, seed) in [3_800, 3_990, 4_000, 4_010, 4_050, 4_300, 5_000]
+            .into_iter()
+            .flat_map(|at| (0..5u64).map(move |seed| (at, seed)))
+        {
+            let config = SimConfig {
+                ops_per_client: 0,
+                shared_dir: true,
+                dirs: vec!["d1".into()],
+                delegations: vec![("d1".into(), 2)],
+                cross_ratio: 0.0,
+                writer_phases: vec![(2, 500, 4_000), (3, 6_000, 9_000)],
+                lock_files: 2,
+                lock_ratio: 0.3,
+                lock_dir: Some("d1".into()),
+                faults: vec![
+                    ScheduledFault {
+                        at_ms: 4_000,
+                        kind: FaultKind::ShutdownNode {
+                            node: 2,
+                            restart_ms: BACK_MS,
+                        },
+                    },
+                    ScheduledFault {
+                        at_ms: root_at,
+                        kind: root_goes(),
+                    },
+                ],
+                ..delegated_config()
+            };
+            let what = format!("the root {name} at {root_at}, seed {seed}");
+            let report = run_seed(seed, config).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let waited = report.failover_ms.iter().max();
+            assert!(
+                waited.is_some_and(|ms| *ms < BACK_MS / 2),
+                "{what}: written there after {waited:?} ms"
+            );
+        }
+    }
+}
+
 /// A node is unmounted while its disk has a copy of what is not in the log: an
 /// operation the holder answered it, or a row it backs the holder up with. In
 /// an ordinary shutdown, and when the holder's S3 comes back, the log gets it
