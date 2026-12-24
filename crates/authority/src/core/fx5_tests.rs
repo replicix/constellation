@@ -1910,6 +1910,33 @@ fn an_offer_is_refused_by_a_node_that_cannot_take_it() {
     assert_eq!(c.node(2).core.stats.epoch_hold_offers_refused_record, 1);
 }
 
+/// A node that sealed the epoch of an offered hold, or cannot read whether it
+/// did, takes no offer: a claimant may have been given what it would journal.
+#[test]
+fn an_offer_of_a_sealed_epoch_is_refused() {
+    let unread = constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests;
+    for sealed in [true, false] {
+        let mut c = Cluster::new(&[1, 2]);
+        let req = waiting(&mut c, 2, 1);
+        let rec = c.rec(2);
+        assert_eq!(c.node(2).core.epoch_hold_epoch_for(0), 2);
+        if sealed {
+            c.node(2).core.bk.sealed = 2;
+        } else {
+            c.node(2).core.bk.sealed_unread = true;
+            unread(u32::MAX);
+        }
+        let offer = HandoffAnswer::Hold(c.offer(1, OfferKind::Transfer));
+        c.hear(2, 1, req, offer);
+        unread(0);
+        let stats = &c.node(2).core.stats;
+        assert_eq!(stats.epoch_hold_offers_refused_unfit, 1, "{sealed}");
+        assert_eq!(stats.hold_sealed_ended, 0, "never taken: {sealed}");
+        assert!(!c.node(2).core.lease.epoch_held(), "{sealed}");
+        assert_eq!(c.rec(2), rec, "a refusal changes no record");
+    }
+}
+
 /// A carrier whose adoption's record fails to write holds nothing and tries
 /// again at its next round.
 #[test]

@@ -356,7 +356,11 @@ impl Core {
             return Some((txs, acked));
         }
         // 3. A member copy of `epoch` (a sealed holder's, or one a later
-        // claimant is told again): idempotent.
+        // claimant is told again): idempotent. Never while this node holds
+        // that epoch: the copy lacks what it has answered since.
+        if self.lease.epoch_hold() == Some(epoch) {
+            return None;
+        }
         // (A read error is no answer at all, not "nothing held".)
         match replica.member_copy_held(epoch) {
             None => {

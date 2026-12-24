@@ -40273,6 +40273,23 @@ mod locks {
         assert!(h.core.owes_carried_move());
     }
 
+    /// The same while the seal cannot be read: it may be one of that epoch.
+    #[test]
+    fn a_closed_lease_is_not_held_again_while_the_seal_cannot_be_read() {
+        let (mut h, _ino, _peer_ino, _peer_grant, _object) = holder_with_grants_in_an_epoch();
+        let carrier = h.core.pr.carried;
+        h.step(epoch_report(false, false, false, &[1, 2], carrier));
+        h.step(epoch_report(true, false, false, &[1, 2], carrier));
+        h.core.bk.sealed_unread = true;
+        constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(u32::MAX);
+        h.step(epoch_report(true, true, false, &[1, 2], carrier));
+        constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(0);
+        assert!(!h.core.lease.epoch_held(), "not held again");
+        assert!(h.core.lease.held.is_none(), "nor the lease adopted");
+        assert_eq!(h.core.stats.epoch_closed_leases_reheld, 0);
+        assert!(h.core.owes_carried_move());
+    }
+
     /// The refusing side: a CAS in doubt of the kept tenure wrote another
     /// lease epoch, so the object may be one no claim covers. Carried
     /// only by an epoch of this node alone; activated with others
@@ -127973,6 +127990,32 @@ mod readopt_after_deposition {
         assert_eq!(h.core.stats.epoch_hold_sealed_refused, 0);
     }
 
+    /// While the seal cannot be read it may be one of that epoch: the
+    /// activation adopts nothing, and is tried again once it can be read.
+    #[test]
+    fn an_epoch_hold_is_not_adopted_while_the_seal_cannot_be_read() {
+        let unread = constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests;
+        for sealed in [true, false] {
+            let mut h = Harness::new(1);
+            h.hold(1, None);
+            if sealed {
+                h.meta.backup_seal(1).unwrap();
+            }
+            h.core.bk.sealed_unread = true;
+            unread(u32::MAX);
+            let ev = carried_epoch(&h, true);
+            h.step(ev);
+            unread(0);
+            assert!(!h.core.lease.epoch_held(), "{sealed}: adopted unread");
+            assert!(h.core.pr.adopt_retry.is_some(), "{sealed}: given up");
+            let ev = carried_epoch(&h, true);
+            h.step(ev);
+            assert_eq!(h.core.lease.epoch_held(), !sealed, "{sealed}");
+            let refused = h.core.stats.epoch_hold_sealed_refused;
+            assert_eq!(refused, u64::from(sealed), "{sealed}");
+        }
+    }
+
     /// Review S1: a self-sealed claim of this node's own lease whose epoch
     /// hold it gave away is checked like any taker's (a live transferee
     /// journals under the epoch the claim would land at); without the seal,
@@ -128162,6 +128205,83 @@ mod readopt_after_deposition {
         assert_eq!(seal_answer(&mut d.h), Some((true, false, 1)));
     }
 
+    /// The node sealed its hold for a claimant and died before the hold's end
+    /// was on its disk. While it cannot read the seal it does not hold the
+    /// epoch again: it would answer writes that the claimant never gets.
+    #[test]
+    fn a_hold_is_not_restored_while_the_seal_cannot_be_read() {
+        let mut h = lone_epoch_holder(true);
+        h.meta.backup_seal(1).unwrap();
+        Replica::member_copy_put_journal(&h.meta, 1, 1, 1).unwrap();
+        let report = alone_in_epoch(&h);
+        constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(u32::MAX);
+        h.core = Core::new(h.core.cfg.clone());
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        assert!(h.core.bk.sealed_unread, "setup");
+        out.extend(h.step(report));
+        assert!(!h.core.lease.epoch_held());
+        assert!(!submit(&mut h, 2, "b"), "not answered");
+
+        constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(0);
+        let poll = *timers(&out, TimerKind::Poll).last().expect("a round");
+        h.advance(6_000);
+        h.step(Event::Timer { id: poll });
+        assert!(!h.core.lease.epoch_held(), "its own seal ended it");
+        assert_eq!(h.core.stats.epoch_hold_sealed_refused, 1);
+        assert_eq!(h.core.pr.owes_move.map(|(e, _)| e), Some(1));
+    }
+
+    /// The same failure without a seal: the hold is back with the first round
+    /// after the store can be read, without another report of the epoch.
+    #[test]
+    fn a_hold_is_restored_once_the_seal_can_be_read() {
+        let mut h = lone_epoch_holder(true);
+        let report = alone_in_epoch(&h);
+        constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(u32::MAX);
+        h.core = Core::new(h.core.cfg.clone());
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        out.extend(h.step(report));
+        assert!(!h.core.lease.epoch_held());
+        constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(0);
+        let poll = *timers(&out, TimerKind::Poll).last().expect("a round");
+        h.advance(6_000);
+        h.step(Event::Timer { id: poll });
+        assert!(h.core.lease.epoch_held());
+        assert!(submit(&mut h, 2, "b"), "the hold answers again");
+    }
+
+    /// A restore that waited is over once the node holds the epoch: a hold
+    /// that ends later without a deposition stays ended.
+    #[test]
+    fn a_hold_that_ended_is_not_restored_by_an_older_wait() {
+        let mut h = lone_epoch_holder(false);
+        h.core.pr.restore_pending = true;
+        h.core.on_poll(h.clk(), &h.meta, &mut Vec::new());
+        assert!(h.core.lease.epoch_held());
+        h.core.lease.release_local();
+        h.core.on_poll(h.clk(), &h.meta, &mut Vec::new());
+        assert!(!h.core.lease.epoch_held(), "restored");
+        h.core
+            .promise_after_event(h.clk(), &h.meta, &mut Vec::new());
+        let rec = h.meta.epoch_hold_record().unwrap();
+        assert!(
+            matches!(rec, Some(crate::core::HoldRecord::Ended { .. })),
+            "{rec:?}"
+        );
+    }
+
+    /// A node that holds an epoch gives nobody an older copy of it.
+    #[test]
+    fn a_held_epoch_is_not_answered_from_an_older_copy() {
+        let mut h = lone_epoch_holder(true);
+        Replica::member_copy_put_journal(&h.meta, 1, 1, 1).unwrap();
+        assert!(submit(&mut h, 2, "b"));
+        assert_eq!(seal_answer(&mut h), Some((false, false, 0)));
+        assert!(h.core.lease.epoch_held());
+    }
+
     /// A node whose sealed hold ended, restarted with S3 back: recovered.
     fn recovered(mut h: Harness) -> Deposed {
         let own = lease_of(1, 1, h.now.plus(30_000).0);
@@ -128258,24 +128378,27 @@ mod readopt_after_deposition {
         })
     }
 
+    /// The report of an epoch that carries this node's lease, with this node
+    /// as its only member.
+    fn alone_in_epoch(h: &Harness) -> Event {
+        let mut ev = carried_epoch(h, true);
+        if let Event::Control {
+            req: Control::Epoch { members, .. },
+            ..
+        } = &mut ev
+        {
+            *members = vec![1];
+        }
+        ev
+    }
+
     /// Node 1, the only member of the continuation epoch that carries its
     /// lease, with one change journaled and answered under the hold. Restarted
     /// since: the hold is back, the lease is not (`lease.held`).
     fn lone_epoch_holder(restarted: bool) -> Harness {
         let mut h = Harness::new(1);
         h.hold(1, None);
-        let alone = |h: &Harness| {
-            let mut ev = carried_epoch(h, true);
-            if let Event::Control {
-                req: Control::Epoch { members, .. },
-                ..
-            } = &mut ev
-            {
-                *members = vec![1];
-            }
-            ev
-        };
-        let ev = alone(&h);
+        let ev = alone_in_epoch(&h);
         h.step(ev);
         assert!(submit(&mut h, 1, "a"), "the hold answers");
         assert!(h.meta.journal_has_epoch_rows(1).unwrap());
@@ -128283,7 +128406,7 @@ mod readopt_after_deposition {
             h.core = Core::new(h.core.cfg.clone());
             let mut out = Vec::new();
             h.core.start(h.clk(), &h.meta, &mut out);
-            let ev = alone(&h);
+            let ev = alone_in_epoch(&h);
             h.step(ev);
             assert!(h.core.lease.held.is_none());
         }

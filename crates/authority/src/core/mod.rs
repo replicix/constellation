@@ -6280,7 +6280,12 @@ impl Core {
         // node's own seal: a deposition that kept the tenure's committed
         // rows as a member copy sealed it, and `deposed()` keeps the
         // closed claim. No hold; the epoch's move is owed.
+        // (A strand that failed after its commit may have sealed it unseen.)
         let mut sealed_carried = false;
+        if closed_carried.is_some() && !self.backup_sealed_known(replica) {
+            closed_carried = None;
+            sealed_carried = true;
+        }
         if closed_carried
             .as_ref()
             .is_some_and(|(l, _)| l.epoch <= self.bk.sealed)
@@ -6327,7 +6332,7 @@ impl Core {
             // as for a lease it was releasing at the activation.
             self.owe_epoch_move(replica);
         } else if record_unknown || sealed_carried {
-            // The record cannot be read: fail closed. No hold and no
+            // The record or the seal cannot be read: fail closed. No hold and no
             // lease; this node owes the epoch's close and the lease's
             // re-claim, as in the doubt above.
             self.owe_epoch_move(replica);
@@ -6634,6 +6639,10 @@ impl Core {
             // by the way it was first tried.
             self.adopt_reaffirm(now, replica, via);
             self.adopt_late(now, replica);
+        }
+        if self.epoch.open {
+            // A restore that waits for a read of the store.
+            self.restore_epoch_hold(now, replica);
         }
         if self.job.is_some() {
             self.nudged = true;

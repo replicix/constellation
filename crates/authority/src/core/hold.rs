@@ -593,6 +593,10 @@ impl Core {
         // the tenure sealed it (`recover_deposed`); a hold over it would
         // journal and ship over that copy. The epoch's move is owed instead
         // (its close, the lease's re-claim above the seal).
+        if !self.backup_sealed_known(replica) {
+            self.pr.adopt_retry = Some(via);
+            return false;
+        }
         if epoch <= self.bk.sealed {
             self.stats.epoch_hold_sealed_refused += 1;
             tracing::warn!(

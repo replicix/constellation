@@ -7875,6 +7875,12 @@ impl Core {
             refuse(self, out, |s| s.epoch_hold_offers_refused_record += 1);
             return;
         }
+        // Never at or below this node's own seal, nor while it cannot be read:
+        // a claimant may have been given what is journaled there.
+        if !self.backup_sealed_known(replica) || self.epoch_hold_epoch_for(0) <= self.bk.sealed {
+            refuse(self, out, |s| s.epoch_hold_offers_refused_unfit += 1);
+            return;
+        }
         // T7 (ADR-87): never under `ack=s3`: the offered hold would answer
         // from the group's copy. Refused before any record is written; the
         // giver's record stays `Given`, and this node ignores its nudges.

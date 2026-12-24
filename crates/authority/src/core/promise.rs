@@ -1696,6 +1696,13 @@ impl Core {
             return;
         }
         if self.lease.epoch_held() {
+            // (Taken since, with a record of its own: nothing to restore.)
+            self.pr.restore_pending = false;
+            return;
+        }
+        // The seal may be one of this very hold, its rows handed to a
+        // claimant: restored only once it is read (`on_poll` tries again).
+        if !self.backup_sealed_known(replica) {
             return;
         }
         self.pr.restore_pending = false;
