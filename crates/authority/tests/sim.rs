@@ -1465,6 +1465,25 @@ fn regression_every_inbox_batch_of_a_rid_is_withdrawn() {
     }
 }
 
+/// A new root asks the one before it for its copy of a sticky stream, and the
+/// stream's holder, back from a crash, picks that very node as its backup. It is
+/// refused as sealed, and the holder used to stop for good, with nobody to end the
+/// stream (ADR-133).
+#[test]
+fn a_holder_goes_on_when_its_backup_was_sealed_by_a_takeover() {
+    for seed in [16, 181] {
+        let report = run_seed(seed, reclaimed_before_the_ship_config())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let lifted: u64 = report
+            .stats
+            .values()
+            .map(|s| s.deleg_seal_holds_lifted)
+            .sum();
+        assert!(lifted >= 1, "seed {seed} seals no holder's backup any more");
+        assert!(report.converged_checked, "seed {seed} did not converge");
+    }
+}
+
 /// Late-landing U1(a) (MUST-3): the requester's S3 path is cut across the
 /// settle's first window, so its tombstone cannot be written and the settle
 /// goes on by P2P alone; the `EIO` it ends in (and any later landing of the

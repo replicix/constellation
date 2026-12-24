@@ -133051,6 +133051,8 @@ mod coldcopy;
 mod lockspan_model;
 #[path = "notholder_tests.rs"]
 mod notholder;
+#[path = "sealedbackup_tests.rs"]
+mod sealedbackup;
 #[path = "stale_root_tests.rs"]
 mod stale_root;
 #[path = "stickyleave_tests.rs"]

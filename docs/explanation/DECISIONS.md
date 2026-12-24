@@ -12795,3 +12795,68 @@ deleted too, nothing keeps the new directory out, and only that stop is left.
 
 **Rejected**: asking several times before a 404 counts. A missing bucket gives the
 same answer for hours.
+
+## ADR-133: A holder whose backup was sealed goes on once the root confirms it
+
+**Status**: decided on 2026-12-24.
+
+**Context**: a member that sealed its copy of a stream takes no further row. The
+holder heard "sealed" and stopped for good, since the root was draining the
+stream and would end it. That is so for a placed grant: a stopped one is not
+renewed, and the root reclaims it. A sticky or designated stream never lapses.
+A root that takes over asks the root before it for its copy, which seals it, and
+then goes on with the stream. If the holder had picked that very node as its
+backup, it stopped, nobody ended the stream, and its directories took no write
+from any node. But the holder can't just go on: whoever asked the backup for its
+copy may be ending the stream, for an operator who abandons it, and "sealed"
+does not say which.
+
+**Decision**, for sticky and designated streams:
+
+- On "sealed" the holder drops that node as its backup, never picks it again for
+  this generation, and is *held*: it runs nothing more. What arrives waits, and so
+  does what waited for the log or the root.
+- It asks the root at once. The hold ends with the grant of a renewal that was
+  sent after "sealed", also if the answer is later than the request timeout. The
+  answer to an earlier renewal does not count.
+- The grant must come from a node that was the root when it answered. A deposed
+  one that does not know it yet may still grant, while its successor abandons the
+  stream. So the lease must name that node, at the same epoch, before the renewal
+  goes out and in a read sent after the answer came (`deleg_root_vouched`).
+- A refusal that ends the generation stops the holder, as before. A root refuses
+  so while an abandon of the stream waits. Any other refusal and a lost answer leave
+  the stream held, and the holder asks again.
+- This also holds for a stream that the holder granted itself as a root. It may
+  have been deposed since. If it is still the root, it asks itself, and its own
+  lease has to be read and named like any other root's.
+- If nobody holds the lease, the holder takes it: only a root can confirm the
+  stream. Reads of the lease that don't get a held stream further back off, up to 2 s.
+- Then the holder picks another backup, or has none. The group record follows by
+  the rules for any change of the group.
+- A release goes through while the stream is held: the waiting operations have
+  not run, and go to the root with it.
+
+A placed grant stops as before. `status` shows both:
+`status.delegation.sticky.streams[].awaits_root` and `.sealed_backups`, and the
+counters `backups_sealed`, `seal_holds_lifted` and `sealed_backups_replaced`.
+
+**Consequences**: a renewal and a read of the lease for each sealed backup.
+Without the store the lease can't be read, so a held stream stays held until S3
+is back, and in a continuation epoch.
+
+**Limits**, as before this change:
+
+- A holder that is cut off and has not heard "sealed" goes on answering its own
+  clients from its disk, also after a forced abandon.
+- An abandon that is given up after the root refused the holder a renewal has
+  stopped a holder that is alive. It stays stopped until the stream is released at
+  the root's request or abandoned.
+
+**Rejected**:
+
+- The root ends the stream when it finds the holder stopped: that is a recall of
+  every directory of the stream, for a backup that was only asked for its copy.
+- The holder goes on at once: an abandoned stream would answer clients for rows
+  that the log never gets.
+- A usable root as the only condition: it may be deposed for
+  `backup_takeover_ms` before it stops granting.

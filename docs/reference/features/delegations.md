@@ -1274,6 +1274,18 @@ it by rid (its own retry; nothing is replayed by a server).
   usually a dead one. A recorded backup that holds nothing of the generation
   (chosen before the delegate appended anything) answers so, and the
   generation ends at the root's cursor.
+- **The holder is alive and its backup was sealed**: that node takes no further
+  row of the stream. A placed grant stops, and the root reclaims it. A sticky or
+  designated stream never lapses, so its holder is held instead
+  ([ADR-133](../../explanation/DECISIONS.md#adr-133-a-holder-whose-backup-was-sealed-goes-on-once-the-root-confirms-it)):
+  it runs nothing more until the root has granted a renewal sent after that, and
+  a read of the lease shows that this node was still the root when it did. Then
+  it goes on with another backup, or with none. If the root is ending the stream
+  (`repair abandon`), it says so and the holder stops. While S3 is away the lease
+  can't be read, and the stream stays held. `status` on the holder shows it
+  (`status.delegation.sticky.streams[].awaits_root`, `.sealed_backups`). A holder
+  that is cut off and has not heard that its backup was sealed goes on answering
+  its own clients.
 - **Delegate reboots or dies with its strict backup (a double fault)**: a
   delegate that went down after its strict backup went silent, or before it
   could have noticed, leaves the operations on its generation unsettled: the

@@ -1256,7 +1256,12 @@ pub(crate) struct DelegateState {
     pub backup_acked: u64,
     pub backup_sent_through: u64,
     pub backup_inflight: Option<(OpId, u64)>,
-    pub backup_sealed: bool,
+    /// The nodes that answered an append with "sealed": none of them takes a row
+    /// of this generation any more, so none is chosen as its backup again.
+    pub sealed_by: BTreeSet<NodeId>,
+    /// A non-stealable stream whose backup is sealed: nothing executes until the
+    /// root has confirmed that the stream goes on ([`Core::deleg_seal_progress`]).
+    pub seal_hold: Option<SealHold>,
     pub backup_failures: u32,
     /// The next append is not before this: the backup answered short of
     /// rows this delegate has already retired (they are in the log, the
@@ -1336,6 +1341,37 @@ pub(crate) struct DelegateState {
     /// reached the log ([`Core::deleg_find_row_lost`]): the root takes no row
     /// above it, so the stream is over and is released below it.
     pub row_lost: bool,
+}
+
+/// The longest wait between two lease reads for a held stream ([`SealHold`]).
+const SEAL_READ_MAX_MS: u64 = 2_000;
+
+/// How far the root's confirmation has come of a non-stealable stream whose
+/// backup answered "sealed". Its member cannot say whether a new root only asked
+/// for its copy (the stream goes on), or an operator abandons the stream.
+///
+/// A root that was deposed and does not know it yet may still grant a renewal
+/// (`Core::renew_fresh` allows it for `backup_takeover_ms`), while its successor
+/// abandons the stream. So the grant counts only if the lease named that root,
+/// at the same epoch, both before the renewal went out and after its answer came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealHold {
+    /// The last lease seen does not name the root this node knows.
+    Rootless,
+    /// Waits for the grant of a renewal sent at `since` or later. The lease had
+    /// named the holder before that. `sent`: one was sent.
+    Asked {
+        since: HonourMs,
+        root: NodeId,
+        epoch: u64,
+        sent: bool,
+    },
+    /// Granted. The lease is to be read, at `since` or later.
+    Granted {
+        since: HonourMs,
+        root: NodeId,
+        epoch: u64,
+    },
 }
 
 impl DelegateState {
@@ -1989,6 +2025,8 @@ pub(crate) struct DelegationState {
     root_read_after: Option<WaitMs>,
     /// The lease is read for an fsync ([`Core::fsync_seeks_root`]).
     root_read_waited: bool,
+    /// Until when no held stream reads the lease again, and the wait that set it.
+    seal_read: Option<(WaitMs, u64)>,
     /// The lease read [`Core::deleg_learn_root`] has out and when it went
     /// (one at a time: a slow answer would otherwise find several in
     /// flight, landing out of order), until its answer or error, or twice
@@ -2237,6 +2275,12 @@ pub struct StickyStreamView {
     pub mine: bool,
     /// This node holds it and lost this row of it ([`DelegateState::row_lost`]).
     pub lost_row: Option<u64>,
+    /// This node holds it and these nodes take no copy of its rows any more
+    /// ([`DelegateState::sealed_by`]).
+    pub sealed_backups: Vec<NodeId>,
+    /// This node holds it and executes nothing until the root confirms it
+    /// ([`SealHold`]).
+    pub awaits_root: bool,
 }
 
 /// Path B: an install of a generation that waits for an ended
@@ -2419,6 +2463,8 @@ impl Core {
                 age_ms: self.clk.wait.since(g.granted).max(0) as u64,
                 mine: g.node == me,
                 lost_row: self.dl.mine.get(gen).and_then(DelegateState::lost_row),
+                sealed_backups: self.deleg_sealed_backups(*gen),
+                awaits_root: self.deleg_seal_waits(*gen),
             });
         }
         for (gen, d) in &self.dl.mine {
@@ -2441,6 +2487,8 @@ impl Core {
                 age_ms: self.clk.honour.since(d.installed).max(0) as u64,
                 mine: true,
                 lost_row,
+                sealed_backups: self.deleg_sealed_backups(*gen),
+                awaits_root: self.deleg_seal_waits(*gen),
             });
         }
         view.leave_waits_on = self.dl.leave_waits_on.clone();
@@ -3379,10 +3427,14 @@ impl Core {
     }
 
     /// R-H: whether the root's own stream `gen` is honoured. A stream that
-    /// is not one of the root's own always is. Its ops park (the stream's
+    /// is not one of the root's own always is, unless it is held for a sealed
+    /// backup ([`Self::deleg_seal_held`]). Its ops park (the stream's
     /// `commit_waiting`), the fast path does not admit under it and nothing
     /// is journaled in it until then.
     pub(crate) fn own_honoured(&self, gen: u64) -> bool {
+        if self.deleg_seal_held(gen) {
+            return false;
+        }
         self.dl.own_grants.get(&gen).is_none_or(|g| g.honoured)
     }
 
@@ -4274,7 +4326,8 @@ impl Core {
                     backup_acked: 0,
                     backup_sent_through: 0,
                     backup_inflight: None,
-                    backup_sealed: false,
+                    sealed_by: BTreeSet::new(),
+                    seal_hold: None,
                     backup_failures: 0,
                     backup_after: None,
                     renew_backup: None,
@@ -7665,7 +7718,7 @@ impl Core {
                 constellation_meta::DelegDurable {
                     commit: self.deleg_row_commit(d.gen, rule),
                     through,
-                    lost: d.stopped || d.lapsed || d.backup_sealed,
+                    lost: d.stopped || d.lapsed,
                 },
             );
         }
@@ -7881,7 +7934,7 @@ impl Core {
             return;
         }
         let mut backed = self.dl.mine.values().filter(|d| d.backup.is_some()).count();
-        let wanted = |d: &DelegateState| d.backup.is_none() && !d.backup_sealed && !d.stopped;
+        let wanted = |d: &DelegateState| d.backup.is_none() && d.seal_hold.is_none() && !d.stopped;
         if backed >= self.cfg.delegation_backed_gens_max || !self.dl.mine.values().any(wanted) {
             return;
         }
@@ -7896,8 +7949,15 @@ impl Core {
             if backed >= self.cfg.delegation_backed_gens_max {
                 continue;
             }
-            if let Some(b) = candidates.iter().find(|n| Some(**n) != root).copied() {
+            if let Some(b) = candidates
+                .iter()
+                .find(|n| Some(**n) != root && !d.sealed_by.contains(n))
+                .copied()
+            {
                 backed += 1;
+                if !d.sealed_by.is_empty() {
+                    self.stats.deleg_sealed_backups_replaced += 1;
+                }
                 d.backup = Some(b);
                 d.backup_acked = 0;
                 d.backup_sent_through = 0;
@@ -8021,19 +8081,33 @@ impl Core {
         self.stats.deleg_backup_acks += 1;
         let inflight = d.backup_inflight.take();
         if sealed {
-            // The backup sealed the generation: the root is draining it
-            // and will end it. Nothing more is acknowledged here; what
-            // waited retries by rid (the root has it, or refuses it).
+            // It takes no row of this generation any more. A stealable grant
+            // stops here: it is not renewed, so the root ends it. What waited
+            // retries by rid (the root has it, or refuses it).
+            //
+            // Nothing ends a non-stealable one: a root that took over seals
+            // the copy of the root before it, and goes on with the stream. It
+            // is held until the root confirms it (an operator may be abandoning
+            // it instead), and then goes on without this backup. What waited
+            // for the log or the root still does.
             tracing::warn!(
                 node = self.cfg.node_id,
                 gen = %constellation_meta::delegation::GenLabel::of(gen),
                 backup = from,
                 "the backup sealed this delegation"
             );
-            d.backup_sealed = true;
+            self.stats.deleg_backups_sealed += 1;
+            d.sealed_by.insert(from);
             d.backup = None;
-            d.stopped = true;
-            self.deleg_abort_stream_parks(now, gen, replica, out);
+            d.backup_failures = 0;
+            if d.non_stealable {
+                let hold = self.deleg_seal_ask(now);
+                self.deleg_seal_set(gen, Some(hold));
+                self.arm_stream_at(now.wait.plus(1), out);
+            } else {
+                d.stopped = true;
+                self.deleg_abort_stream_parks(now, gen, replica, out);
+            }
             return;
         }
         d.backup_failures = 0;
@@ -8079,6 +8153,206 @@ impl Core {
         self.deleg_group_maintain(now, replica, out);
         self.complete_ready(now, replica, out);
         self.deleg_backup_stream(now, replica, out);
+    }
+
+    /// Whether `gen` executes nothing here because its backup was sealed and no
+    /// root has confirmed the stream since ([`SealHold`]). Also a stream that this
+    /// node granted itself: it may have been deposed since. If it is the root, it
+    /// asks itself, and its lease has to be proven like any other root's.
+    pub(crate) fn deleg_seal_held(&self, gen: u64) -> bool {
+        self.dl
+            .mine
+            .get(&gen)
+            .is_some_and(|d| d.seal_hold.is_some())
+    }
+
+    /// [`Self::deleg_seal_held`], and it can still go on (`status`).
+    fn deleg_seal_waits(&self, gen: u64) -> bool {
+        self.deleg_seal_held(gen) && self.dl.mine.get(&gen).is_some_and(|d| !d.stopped)
+    }
+
+    fn deleg_sealed_backups(&self, gen: u64) -> Vec<NodeId> {
+        let sealed = self.dl.mine.get(&gen).map(|d| &d.sealed_by);
+        sealed.into_iter().flatten().copied().collect()
+    }
+
+    /// The epoch at which the last lease seen names `root`.
+    fn deleg_root_epoch(&self, root: NodeId) -> Option<u64> {
+        self.lease
+            .last_seen
+            .as_ref()
+            .filter(|l| l.holder == root && !l.released)
+            .map(|l| l.epoch)
+    }
+
+    /// Whether `root` has held the lease at `epoch` without a break from when
+    /// this node saw it there until `since` at least: a read sent at `since` or
+    /// later still names both. Whatever it answered in between, it answered as
+    /// the root, also if it had been cut off from the store. (Never inside a
+    /// continuation epoch: the lease object does not say who holds the hold.)
+    fn deleg_root_vouched(&self, root: NodeId, epoch: u64, since: HonourMs) -> bool {
+        !self.dl.epoch_active
+            && !self.epoch.open
+            && self.deleg_root_read_since(root, Some(since))
+            && self.deleg_root_epoch(root) == Some(epoch)
+    }
+
+    /// A hold that starts, or starts over at another root. (From the next
+    /// millisecond on: a renewal sent before this step may have the same time.)
+    fn deleg_seal_ask(&self, now: Now) -> SealHold {
+        let named = self
+            .holder_root()
+            .and_then(|root| self.deleg_root_epoch(root).map(|epoch| (root, epoch)));
+        match named {
+            Some((root, epoch)) => SealHold::Asked {
+                since: now.honour.plus(1),
+                root,
+                epoch,
+                sent: false,
+            },
+            None => SealHold::Rootless,
+        }
+    }
+
+    /// A renewal of `gen` sent at `sent` was granted, in time or late.
+    fn deleg_seal_granted(&mut self, now: Now, gen: u64, sent: HonourMs, out: &mut Vec<Action>) {
+        let current = self.holder_root();
+        let Some(d) = self.dl.mine.get_mut(&gen) else {
+            return;
+        };
+        if let Some(SealHold::Asked {
+            since, root, epoch, ..
+        }) = d.seal_hold
+        {
+            if sent >= since && current == Some(root) {
+                d.seal_hold = Some(SealHold::Granted {
+                    since: now.honour.plus(1),
+                    root,
+                    epoch,
+                });
+                self.arm_stream_at(now.wait.plus(1), out);
+            }
+        }
+    }
+
+    /// Every event and stream tick: ask the root about the streams held for a
+    /// sealed backup, and let the confirmed ones go on. An answer that is lost,
+    /// late or refused for now leaves them held; the renewal's own timers ask
+    /// again.
+    fn deleg_seal_progress(&mut self, now: Now, out: &mut Vec<Action>) {
+        let held: Vec<u64> = self
+            .dl
+            .mine
+            .iter()
+            .filter(|(_, d)| d.seal_hold.is_some() && !d.stopped)
+            .map(|(gen, _)| *gen)
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        for gen in held {
+            let Some((hold, idle)) = self.dl.mine.get(&gen).and_then(|d| {
+                let idle = d.renew.is_none() && d.renew_timer.is_none();
+                d.seal_hold.map(|hold| (hold, idle))
+            }) else {
+                continue;
+            };
+            let moved = |root: NodeId, epoch: u64| {
+                self.holder_root() != Some(root) || self.deleg_root_epoch(root) != Some(epoch)
+            };
+            let next = match hold {
+                SealHold::Rootless => {
+                    let ask = self.deleg_seal_ask(now);
+                    if ask == SealHold::Rootless {
+                        self.deleg_seal_read(now, out);
+                    }
+                    Some(ask)
+                }
+                SealHold::Asked { root, epoch, .. } | SealHold::Granted { root, epoch, .. }
+                    if moved(root, epoch) =>
+                {
+                    Some(self.deleg_seal_ask(now))
+                }
+                SealHold::Asked {
+                    since,
+                    root,
+                    epoch,
+                    sent,
+                } => {
+                    // (The root may be dead, or have left.)
+                    let due = self.lease.claim_due(&self.cfg);
+                    if self.lease.held.is_none() && due.is_none_or(|due| now.wait >= due) {
+                        self.deleg_seal_read(now, out);
+                    }
+                    if now.honour < since || (sent && !idle) {
+                        continue;
+                    }
+                    // (Nothing while one is in flight: an earlier one does not
+                    // count, and is answered or given up first.)
+                    self.deleg_renew_now(now, gen, out);
+                    let sent = self
+                        .dl
+                        .mine
+                        .get(&gen)
+                        .and_then(|d| d.renew)
+                        .is_some_and(|(_, at)| at >= since);
+                    Some(SealHold::Asked {
+                        since,
+                        root,
+                        epoch,
+                        sent,
+                    })
+                }
+                SealHold::Granted { since, root, epoch } => {
+                    if !self.deleg_root_vouched(root, epoch, since) {
+                        if now.honour >= since {
+                            self.deleg_seal_read(now, out);
+                        }
+                        continue;
+                    }
+                    self.stats.deleg_seal_holds_lifted += 1;
+                    tracing::info!(
+                        node = self.me(),
+                        gen = %constellation_meta::delegation::GenLabel::of(gen),
+                        root,
+                        epoch,
+                        "the root confirmed the delegation: it goes on without the sealed backup"
+                    );
+                    None
+                }
+            };
+            self.deleg_seal_set(gen, next);
+        }
+        if self.dl.mine.values().any(|d| d.seal_hold.is_some()) {
+            self.arm_stream_tick(now, out);
+        }
+    }
+
+    fn deleg_seal_set(&mut self, gen: u64, hold: Option<SealHold>) {
+        let kind = |h: &Option<SealHold>| h.as_ref().map(std::mem::discriminant);
+        if let Some(d) = self.dl.mine.get_mut(&gen) {
+            if kind(&d.seal_hold) != kind(&hold) {
+                self.dl.seal_read = None;
+            }
+            d.seal_hold = hold;
+        }
+    }
+
+    /// Read the lease for a held stream. Each read that does not get it further
+    /// doubles the wait, up to 2 s. A lease that nobody holds is taken
+    /// ([`Self::deleg_rootless_acquire`]): only a root can confirm the stream,
+    /// and nothing else here may need one.
+    fn deleg_seal_read(&mut self, now: Now, out: &mut Vec<Action>) {
+        let last = self.dl.seal_read;
+        if self.acquiring() || last.is_some_and(|(until, _)| now.wait < until) {
+            return;
+        }
+        if self.deleg_learn_root(now, out) {
+            let tick = self.cfg.delegation_stream_tick_ms.max(1);
+            let wait = last.map_or(tick, |(_, wait)| wait.saturating_mul(2));
+            let wait = wait.min(SEAL_READ_MAX_MS.max(tick));
+            self.dl.seal_read = Some((now.wait.plus(wait), wait));
+        }
     }
 
     /// Phase 2b: what waited for the backup of `gen` cannot be
@@ -8692,6 +8966,7 @@ impl Core {
         }
         self.deleg_forget_ended(now, replica);
         self.own_honour_progress(now, replica, out);
+        self.deleg_seal_progress(now, out);
         self.deleg_leave_progress(now, replica, out);
         self.handover_progress(now, replica, out);
         self.claim_end_progress(now, replica, out);
@@ -9357,7 +9632,8 @@ impl Core {
     /// gate inherits the generations as for any other new root. Level
     /// triggered: every read that finds the lease free and the rows still
     /// unacknowledged asks again (an acquisition running or queued absorbs
-    /// the request, `enqueue_job`).
+    /// the request, `enqueue_job`). So does a stream held for a sealed backup, all
+    /// its rows acknowledged or not: only a root can confirm it ([`SealHold`]).
     pub(crate) fn deleg_rootless_acquire(
         &mut self,
         now: Now,
@@ -9367,11 +9643,10 @@ impl Core {
         let waited_for = std::mem::take(&mut self.dl.root_read_waited);
         if !self.lease.claimable_observed(now, &self.cfg)
             || !(waited_for
-                || self
-                    .dl
-                    .mine
-                    .iter()
-                    .any(|(gen, d)| d.strands_rows(replica.delegate_idx(*gen))))
+                || self.dl.mine.iter().any(|(gen, d)| {
+                    d.strands_rows(replica.delegate_idx(*gen))
+                        || (d.seal_hold.is_some() && !d.stopped)
+                }))
         {
             return;
         }
@@ -11877,6 +12152,8 @@ impl Core {
         d.last_renew_sent = d.last_renew_sent.max(sent);
         d.answered_sent = d.answered_sent.max(sent);
         let d_non_stealable = d.non_stealable;
+        self.deleg_seal_granted(now, gen, sent, out);
+        let d = self.dl.mine.get_mut(&gen).expect("present");
         if d.lapsed && now.honour < d.until {
             // The link came back before the root reclaimed: the grant is
             // honoured again.
@@ -12109,6 +12386,7 @@ impl Core {
             return;
         }
         self.deleg_reopen_locks(now, arrived, gen, sent, replica);
+        self.deleg_seal_granted(now, gen, sent, out);
         let Some(d) = self.dl.mine.get_mut(&gen) else {
             return;
         };

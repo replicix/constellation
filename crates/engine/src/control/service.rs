@@ -875,6 +875,9 @@ impl EngineControl {
                     restreams: stats.deleg_restreams,
                     backup_appends: stats.deleg_backup_appends,
                     backup_acks: stats.deleg_backup_acks,
+                    backups_sealed: stats.deleg_backups_sealed,
+                    seal_holds_lifted: stats.deleg_seal_holds_lifted,
+                    sealed_backups_replaced: stats.deleg_sealed_backups_replaced,
                     acks_parked: stats.deleg_acks_parked,
                     lost_deps_stopped: stats.deleg_lost_deps_stopped,
                     append_deps_lost: stats.deleg_append_deps_lost,
@@ -2748,6 +2751,8 @@ fn sticky_status(
                 age_ms: s.age_ms,
                 mine: s.mine,
                 lost_row: s.lost_row,
+                sealed_backups: s.sealed_backups.clone(),
+                awaits_root: s.awaits_root,
             })
             .collect(),
         ended: constellation_authority::StickyEnd::ALL
@@ -2795,6 +2800,8 @@ mod sticky_status_tests {
                 age_ms: 12_000,
                 mine: false,
                 lost_row: Some(3),
+                sealed_backups: vec![4],
+                awaits_root: true,
             }],
             last_sticky_end: Some(("command".to_string(), 6, vec![4], 3_000)),
             ..DelegView::default()
@@ -2811,6 +2818,7 @@ mod sticky_status_tests {
         assert_eq!(s.paths, ["/d5", "/d6"]);
         assert!(!s.mine);
         assert_eq!(s.lost_row, Some(3));
+        assert_eq!((s.sealed_backups.clone(), s.awaits_root), (vec![4], true));
         let names: Vec<&str> = st.ended.iter().map(|(n, _)| n.as_str()).collect();
         let want: Vec<&str> = StickyEnd::ALL.iter().map(|e| e.name()).collect();
         assert_eq!(names, want);

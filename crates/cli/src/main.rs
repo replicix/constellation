@@ -4260,7 +4260,7 @@ fn render_sticky(sticky: &api::StickyStatus) -> Vec<String> {
         .streams
         .iter()
         .map(|s| {
-            let line = format!(
+            let mut line = format!(
                 "{} node {} gen {} age {}s: {}",
                 s.kind,
                 s.node,
@@ -4268,6 +4268,16 @@ fn render_sticky(sticky: &api::StickyStatus) -> Vec<String> {
                 s.age_ms / 1000,
                 s.paths.join(", ")
             );
+            if !s.sealed_backups.is_empty() {
+                let nodes: Vec<String> = s.sealed_backups.iter().map(u64::to_string).collect();
+                line += &format!(
+                    " (no copy of its rows any more on node(s) {})",
+                    nodes.join(", ")
+                );
+            }
+            if s.awaits_root {
+                line += " (held: nothing runs here until the root confirms it)";
+            }
             match s.lost_row {
                 Some(row) => format!(
                     "{line} (row {row} was lost in a rebuild of this node's replica: the \
@@ -5349,6 +5359,8 @@ mod parse_byte_size_tests {
             age_ms: 12_500,
             mine: false,
             lost_row: None,
+            sealed_backups: Vec::new(),
+            awaits_root: false,
         });
         st.last_end = Some(api::StickyEndStatus {
             reason: "command".into(),
@@ -5362,6 +5374,12 @@ mod parse_byte_size_tests {
         assert!(lines[0].ends_with("age 12s: /a, /b"), "{}", lines[0]);
         st.streams[0].lost_row = Some(4);
         assert!(render_sticky(&st)[0].contains("/a, /b (row 4 was lost"));
+        st.streams[0].lost_row = None;
+        st.streams[0].sealed_backups = vec![4];
+        st.streams[0].awaits_root = true;
+        let line = &render_sticky(&st)[0];
+        assert!(line.contains("no copy of its rows any more on node(s) 4"));
+        assert!(line.contains("until the root confirms it"), "{line}");
         assert!(lines[1].contains("command"), "{}", lines[1]);
     }
 

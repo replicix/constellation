@@ -2121,6 +2121,12 @@ pub struct Stats {
     pub deleg_root_resyncs: u64,
     pub deleg_backup_appends: u64,
     pub deleg_backup_acks: u64,
+    /// Delegate: backups that answered "sealed" and were dropped for their
+    /// generation; streams held for that which the root confirmed; and another
+    /// backup chosen for such a stream.
+    pub deleg_backups_sealed: u64,
+    pub deleg_seal_holds_lifted: u64,
+    pub deleg_sealed_backups_replaced: u64,
     pub deleg_acks_parked: u64,
     /// Plan 43 C2 (D7): parked delegate acknowledgements aborted because
     /// their row left the journal without the log carrying it.

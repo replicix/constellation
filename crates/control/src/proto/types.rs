@@ -272,6 +272,15 @@ pub struct StickyStreamStatus {
     /// row, and what this node answered after it runs again after the end.
     #[serde(default)]
     pub lost_row: Option<u64>,
+    /// This node holds it, and these nodes take no copy of its rows any more: a
+    /// root had asked them for what they had. Another node becomes the backup,
+    /// if there is one.
+    #[serde(default)]
+    pub sealed_backups: Vec<u64>,
+    /// This node holds it and runs nothing under it until the root has confirmed
+    /// it, because its backup was sealed.
+    #[serde(default)]
+    pub awaits_root: bool,
 }
 
 /// Plan 46 M1.3 step 17: the last non-stealable subtrees to leave their
@@ -614,6 +623,15 @@ pub struct DelegationReport {
     pub restreams: u64,
     pub backup_appends: u64,
     pub backup_acks: u64,
+    /// Backups that take no copy of a delegation's rows any more and were
+    /// dropped for it; delegations held for that which the root confirmed;
+    /// another backup chosen for one.
+    #[serde(default)]
+    pub backups_sealed: u64,
+    #[serde(default)]
+    pub seal_holds_lifted: u64,
+    #[serde(default)]
+    pub sealed_backups_replaced: u64,
     pub acks_parked: u64,
     /// Generations stopped before a row whose dependency was lost with
     /// another generation; rows the root did not append for such a

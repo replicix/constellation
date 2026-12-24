@@ -1831,6 +1831,13 @@
           },
           "type": "array"
         },
+        "backups_sealed": {
+          "default": 0,
+          "description": "Backups that take no copy of a delegation's rows any more and were\ndropped for it; delegations held for that which the root confirmed;\nanother backup chosen for one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "cross_subtree": {
           "format": "uint64",
           "minimum": 0,
@@ -2411,6 +2418,18 @@
           "type": "integer"
         },
         "root_probes_withheld": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seal_holds_lifted": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sealed_backups_replaced": {
           "default": 0,
           "format": "uint64",
           "minimum": 0,
@@ -11261,6 +11280,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "awaits_root": {
+          "default": false,
+          "description": "This node holds it and runs nothing under it until the root has confirmed\nit, because its backup was sealed.",
+          "type": "boolean"
+        },
         "dirs": {
           "description": "The subtrees the stream holds, by directory and path.",
           "items": {
@@ -11301,6 +11325,16 @@
         "paths": {
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "sealed_backups": {
+          "default": [],
+          "description": "This node holds it, and these nodes take no copy of its rows any more: a\nroot had asked them for what they had. Another node becomes the backup,\nif there is one.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "type": "array"
         }

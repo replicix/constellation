@@ -2491,6 +2491,10 @@ answered is replayed by rid; a sticky grant is never reclaimed by TTL (built,
 M1.3: its holder releases, or the operator abandons); the `Held` wait on an acknowledged-but-unappended
 dependency goes with the replay. This text changes with the code.*
 
+- **The backup of a sticky or designated stream was sealed** (a new root asked
+  that node for its copy, and may be ending the stream): the holder runs
+  nothing more until the root has confirmed the stream, then it goes on without
+  that backup ([ADR-133](DECISIONS.md#adr-133-a-holder-whose-backup-was-sealed-goes-on-once-the-root-confirms-it)).
 - **A sticky or designated holder crashes**: nothing reclaims its grant.
   Writes under its subtrees fail (`EROFS`, and `EXDEV` across the boundary)
   until it returns, releases, or the operator ends the stream
