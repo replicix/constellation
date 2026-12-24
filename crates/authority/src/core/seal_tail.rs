@@ -111,6 +111,11 @@ pub struct WaitingForGroup {
     pub refused_by: Vec<NodeId>,
     /// What to do about it ([`GroupWait::advice`]).
     pub advice: String,
+    /// Whether something on this node still needs the claim. `false`: this is
+    /// what its last claim ended with.
+    pub asking: bool,
+    /// How long ago the last attempt was, ms.
+    pub asked_ms_ago: u64,
 }
 
 /// The persistent part of a wait across attempts.
@@ -123,10 +128,14 @@ pub(crate) struct GroupWait {
     pub sources: Vec<NodeId>,
     /// The last WARN (once a minute).
     pub warned: WaitMs,
-    /// The last attempt to fetch (the ops behind the claim retry it): a wait
-    /// nobody retries any more (the lease was taken meanwhile, no op waits
-    /// for it) is no longer reported.
+    /// The last attempt to fetch (the ops behind the claim retry it): its
+    /// begin while it is out, then its end.
     pub last_attempt: WaitMs,
+    /// When this node last asked the group, or stopped to wait for its answers:
+    /// not every attempt gets there (the lease cannot be read).
+    pub asked_at: WaitMs,
+    /// Since when attempts have followed each other without a long pause.
+    pub asking_since: WaitMs,
     /// The lease the wait is for, as the claimant watches it: a read that
     /// shows another key (a renewal, another claim) ends the wait.
     pub key: replicix_objcas::lease::RenewalKey,
@@ -140,8 +149,7 @@ pub(crate) struct GroupWait {
     /// The nodes that refused in any attempt of this wait and have not handed
     /// their rows over since: they may hold some.
     /// (Only a kept fetch takes a node out again. One that answers a tail
-    /// fetch with its tail stays until the wait ends: no abandon is offered
-    /// for longer than needed.)
+    /// fetch with its tail stays until the wait ends.)
     pub refused_by: Vec<NodeId>,
 }
 
@@ -154,7 +162,54 @@ impl GroupWait {
             sources: self.without_answered(&self.sources),
             refused_by: self.refused_by.clone(),
             advice: self.advice(),
+            asking: true,
+            asked_ms_ago: now.wait.since(self.asked_at).max(0) as u64,
         }
+    }
+
+    /// The wait as `status` shows it while nobody asks. `back`: the silent
+    /// nodes heard from since. `needed`: an op here waits all the same.
+    fn shown_idle(&self, now: Now, back: &[NodeId], needed: bool) -> WaitingForGroup {
+        let list = |nodes: &[NodeId]| {
+            let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
+            nodes.join(", ")
+        };
+        let mut missing = self.without_answered(&self.silent);
+        missing.retain(|n| !back.contains(n));
+        let mut shown = self.shown(now);
+        let mut advice = format!(
+            "nobody held the lease when this node last asked, {} s ago ({}): ",
+            shown.asked_ms_ago / 1000,
+            if needed {
+                "it has not come to ask again since"
+            } else {
+                "nothing here has needed it since"
+            }
+        );
+        if !self.refused_by.is_empty() {
+            advice += &format!("{}; ", shown.advice);
+        } else if !missing.is_empty() {
+            advice += &format!(
+                "start node(s) {}, each with its own data folder, and delete no data folder; if \
+                 they never come back, the changes only they had are lost; ",
+                list(&missing)
+            );
+        }
+        if !back.is_empty() {
+            advice += &format!(
+                "node(s) {} are back and may hold it again or hand their rows over; ",
+                list(back)
+            );
+        }
+        if !needed {
+            advice += "write something on this node, it asks again; if that waits too, read this \
+                       status again meanwhile";
+        } else {
+            advice += "see this node's log for why";
+        }
+        shown.advice = advice;
+        shown.asking = false;
+        shown
     }
 
     fn without_answered(&self, nodes: &[NodeId]) -> Vec<NodeId> {
@@ -163,9 +218,8 @@ impl GroupWait {
     }
 
     /// What the claim waits for and what to do about it, for the log line,
-    /// `status` and a refused leave. An abandon gives up the rows of whoever
-    /// has not handed them over: it is offered for nodes that say nothing,
-    /// never once a node refused, though that node is silent now.
+    /// `status` and a refused leave. It offers no `repair abandon`: that gives
+    /// up the rows of a node that comes back unseen, too.
     pub(crate) fn advice(&self) -> String {
         let list = |nodes: &[NodeId]| {
             let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
@@ -186,11 +240,17 @@ impl GroupWait {
             );
         }
         if silent.is_empty() {
-            return format!("asked node(s) {}", list(&self.sources));
+            return format!(
+                "asked node(s) {} for the rows of epoch {}; if it stays so, see the errors in this \
+                 node's log",
+                list(&self.sources),
+                self.epoch
+            );
         }
         format!(
-            "no answer from node(s) {}: start them first; only if they are gone for good, \
-             run constellation repair abandon --epoch {} on this node (rows only they had are lost)",
+            "no answer from node(s) {0} for the rows of epoch {1}: start them, each with its own \
+             data folder, and delete no data folder; report it before you give anything up; if \
+             they never come back, the changes only they had are lost",
             list(&silent),
             self.epoch
         )
@@ -1080,6 +1140,7 @@ impl Core {
         self.bk.tf_round = None;
         if let Some(w) = self.bk.group_wait.as_mut() {
             w.silent = w.without_answered(&w.sources);
+            w.asked_at = now.wait;
             let waited = now.wait.since(w.since).max(0) as u64;
             if now.wait.since(w.warned) >= WARN_EVERY_MS as i64 || w.warned == w.since {
                 w.warned = now.wait;
@@ -1268,7 +1329,9 @@ impl Core {
             Err(format!("not waiting for epoch {epoch}'s group"))
         } else {
             Ok(crate::action::ControlOk::Text(format!(
-                "abandoning the group of epoch {epoch}: the waiting claim goes on without its tail; \
+                "abandoning the group of epoch {epoch} (this can give up acknowledged changes of \
+                 nodes that come back: look at `status` on all nodes before you do it anywhere \
+                 else): the waiting claim goes on without its tail; \
                  changes only its members had, answered ones too, are lost (those that a node still \
                  has run again as new changes; until then a program reads without them, under a \
                  file lock too)"
@@ -1700,7 +1763,7 @@ impl Core {
 
     /// The wait of a claim for `prev`'s group (`status.lease.waiting_for_group`)
     /// as this attempt sees it: kept across the attempts for the same lease,
-    /// unless nobody tried for so long that it was not reported any more.
+    /// however long nobody tried (the group stood still all the time).
     pub(super) fn open_group_wait(&mut self, now: Now, prev: &Lease, sources: Vec<NodeId>) {
         let fresh = || GroupWait {
             epoch: prev.epoch,
@@ -1708,6 +1771,8 @@ impl Core {
             sources: Vec::new(),
             warned: now.wait,
             last_attempt: now.wait,
+            asked_at: now.wait,
+            asking_since: now.wait,
             key: prev.renewal_key(),
             kept: None,
             answered: Vec::new(),
@@ -1718,14 +1783,16 @@ impl Core {
         let wait = self.bk.group_wait.get_or_insert_with(fresh);
         if wait.key != prev.renewal_key() {
             *wait = fresh();
-        } else if now.wait.since(wait.last_attempt) > stale_after {
-            // (Whoever refused may still hold rows of this lease.)
-            let refused_by = std::mem::take(&mut wait.refused_by);
-            *wait = GroupWait {
-                refused_by,
-                ..fresh()
-            };
+        } else {
+            if now.wait.since(wait.last_attempt) > stale_after {
+                wait.asking_since = now.wait;
+            }
+            if now.wait.since(wait.asked_at) > stale_after {
+                // (Whoever said nothing then may be back.)
+                wait.silent.clear();
+            }
         }
+        wait.asked_at = now.wait;
         wait.last_attempt = now.wait;
         wait.sources = sources;
         wait.answered.clear();
@@ -1741,29 +1808,54 @@ impl Core {
         }
     }
 
-    /// How long after its last attempt a wait is over, ms.
-    fn group_wait_stale_after(&self) -> i64 {
-        (4 * self.cfg.backup_takeover_ms).max(10_000) as i64
-    }
-
-    /// The report of a waiting claim, for `status`.
-    pub fn waiting_for_group(&self, now: Now) -> Option<WaitingForGroup> {
-        let stale_after = self.group_wait_stale_after();
-        // Waiting means somebody needs the claim: an attempt is out, or an op
-        // of this node waits for the lease (or retries for it).
-        let needed = self.bk.tf.is_some()
+    /// Whether something on this node needs the claim: an attempt is out, or an
+    /// op of this node waits for the lease (or retries for it).
+    fn group_wait_needed(&self) -> bool {
+        self.bk.tf.is_some()
             || self.bk.kept.is_some()
             || self.clients.values().any(|c| {
                 matches!(
                     c.phase,
                     super::client::Phase::WaitingLease | super::client::Phase::AcquireRetry
                 )
-            });
-        self.bk
-            .group_wait
-            .as_ref()
-            .filter(|w| needed && now.wait.since(w.last_attempt) <= stale_after)
-            .map(|w| w.shown(now))
+            })
+    }
+
+    /// How long after its last attempt a claim is still taken to ask, ms.
+    fn group_wait_stale_after(&self) -> i64 {
+        (4 * self.cfg.backup_takeover_ms).max(10_000) as i64
+    }
+
+    /// The wait of the last claim for the group of a lease, for `status` and
+    /// a refused leave: also when nobody asks any more, as the group stands
+    /// still all the same. It ends when this node learns that the lease moved
+    /// on (a lease read, the applied log): nothing is asked for the report.
+    pub fn waiting_for_group(&self, now: Now) -> Option<WaitingForGroup> {
+        let w = self.bk.group_wait.as_ref()?;
+        let seen = self.lease.last_seen.as_ref();
+        if self.ship.max_epoch > w.epoch || seen.is_some_and(|l| l.renewal_key() != w.key) {
+            return None;
+        }
+        let needed = self.group_wait_needed();
+        let asks = self.bk.tf.is_some()
+            || self.bk.kept.is_some()
+            || now.wait.since(w.asked_at) <= self.group_wait_stale_after();
+        if needed && asks {
+            return Some(w.shown(now));
+        }
+        let mut back = w.without_answered(&w.silent);
+        back.retain(|n| self.link_heard(*n).is_some_and(|at| at > w.asked_at));
+        Some(w.shown_idle(now, &back, needed))
+    }
+
+    /// The wait of a claim that asks now, with how long it has asked.
+    pub(crate) fn asking_group(&self, now: Now) -> Option<WaitingForGroup> {
+        let w = self.bk.group_wait.as_ref()?;
+        let late = now.wait.since(w.last_attempt) > self.group_wait_stale_after();
+        (self.group_wait_needed() && !late).then(|| WaitingForGroup {
+            waited_ms: now.wait.since(w.asking_since).max(0) as u64,
+            ..w.shown(now)
+        })
     }
 
     /// A lease read: the wait for a group ends when the lease moved on

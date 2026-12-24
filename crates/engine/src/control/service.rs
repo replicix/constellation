@@ -283,7 +283,7 @@ impl EngineControl {
         let mut p0_lease = self.lease.status();
         p0_lease.waiting_for_group =
             core.ack
-                .waiting_for_group
+                .last_group_wait
                 .as_ref()
                 .map(|w| api::WaitingForGroupStatus {
                     epoch: w.epoch,
@@ -291,6 +291,8 @@ impl EngineControl {
                     sources: w.sources.clone(),
                     refused_by: w.refused_by.clone(),
                     advice: w.advice.clone(),
+                    asking: w.asking,
+                    asked_ms_ago: w.asked_ms_ago,
                 });
         let designations = self.list_designations();
         let mut epoch = self.epochs.status();

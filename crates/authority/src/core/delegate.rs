@@ -16686,7 +16686,7 @@ impl Core {
     /// When this root last heard from `node`: a message from it, or a
     /// successful exchange on its link (the driver's directory, which forgets
     /// it once the link drops; this table does not).
-    fn link_heard(&self, node: NodeId) -> Option<WaitMs> {
+    pub(crate) fn link_heard(&self, node: NodeId) -> Option<WaitMs> {
         self.peer_heard
             .get(&node)
             .copied()
@@ -20532,7 +20532,14 @@ impl Core {
                      be the only copy of changes that were acknowledged ({}). Write something \
                      here once it can go on, then run the leave again",
                     wait.key.holder,
-                    wait.advice()
+                    self.waiting_for_group(now).map_or_else(
+                        || {
+                            "the lease has moved on: write something here, so that this node \
+                             reads it"
+                                .into()
+                        },
+                        |w| w.advice
+                    )
                 ))
             } else {
                 Ok(ControlOk::Text(format!("node {node} holds no delegation")))
@@ -20563,16 +20570,16 @@ impl Core {
             {
                 let held = self.non_stealable_table_dirs_of(node, replica);
                 let released = self.lease.last_seen.as_ref().is_some_and(|l| l.released);
-                let result = if let Some(wait) =
-                    self.bk.group_wait.as_ref().filter(|w| w.key.holder == node)
-                {
+                let waits = self.bk.group_wait.as_ref();
+                let waits = waits.is_some_and(|w| w.key.holder == node);
+                let result = if let Some(wait) = self.waiting_for_group(now).filter(|_| waits) {
                     // (Nobody takes over while the group's members are gone
                     // too: "once one has" would be never.)
                     Err(format!(
                         "node {node} is the root, and taking over from it waits for the rows of \
                          its group ({}). Run the leave of each here again once a node has taken \
                          over",
-                        wait.advice()
+                        wait.advice
                     ))
                 } else if held.is_empty() {
                     Err(format!(
@@ -21238,20 +21245,20 @@ impl Core {
                                      yet, and may be lost with it; it stays a member; run the \
                                      leave again once their owners have shipped them (if an \
                                      owner is gone, a write on this node has it take over and \
-                                     ship them; `status` names a claim that waits for a node: if \
-                                     that node is gone for good, `repair abandon` first, then \
-                                     the leave)"
+                                     ship them; `status` names a claim that waits for a node: \
+                                     start that node, or report it before you give \
+                                     anything up)"
                                 )
                             })
                         })
                         .or_else(|| {
                             // (No root to give the grants back to.)
+                            let shown = self.waiting_for_group(now)?;
                             self.bk.group_wait.as_ref().map(|wait| {
                                 format!(
                                     "no node has taken over from node {} yet: this node waits for \
                                      the rows of its group ({}). Run the leave again once one has",
-                                    wait.key.holder,
-                                    wait.advice()
+                                    wait.key.holder, shown.advice
                                 )
                             })
                         })

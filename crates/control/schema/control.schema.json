@@ -682,7 +682,7 @@
       "type": "object"
     },
     "AwaitedHolder": {
-      "description": "A node whose changes a lock waits for (`LockStatus::awaited_holders`). While\nthat node runs they come by themselves; if they don't, look at its connection\nto the store and at this node's. If it is off, start it with its data\ndirectory. Only if it is gone for good: `constellation repair abandon`, which\ngives up for good what it had not uploaded.",
+      "description": "A node whose changes a lock waits for (`LockStatus::awaited_holders`). While\nthat node runs they come by themselves; if they don't, look at its connection\nto the store and at this node's. If it is off, start it with its data\ndirectory. Only if it is gone for good: `constellation repair abandon --node N`,\nwhich gives up for good what it had not uploaded.",
       "properties": {
         "connected": {
           "description": "This node has a connection to it now: it runs.",
@@ -5138,7 +5138,7 @@
             }
           ],
           "default": null,
-          "description": "A claim of the lease waits for the tail of an old group (plan 43\nC1-3); `null` when nothing waits."
+          "description": "The last claim of the lease this node made waits for the tail of an\nold group (plan 43 C1-3), or ended waiting; `null` otherwise."
         }
       },
       "required": [
@@ -11895,8 +11895,18 @@
       "description": "`status.lease.waiting_for_group`: the claim waits for the tail of\n`epoch`'s group.",
       "properties": {
         "advice": {
-          "description": "What to do about the wait. It names `constellation repair abandon`\nonly when no node refused.",
+          "description": "What to do about the wait.",
           "type": "string"
+        },
+        "asked_ms_ago": {
+          "description": "How long ago the last attempt was (ms).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "asking": {
+          "description": "Whether something on this node still needs the lease. `false`: this is\nwhat its last claim ended with.",
+          "type": "boolean"
         },
         "epoch": {
           "description": "The epoch of the lease whose group's tail is awaited.",
@@ -11934,7 +11944,9 @@
         "waited_ms",
         "sources",
         "refused_by",
-        "advice"
+        "advice",
+        "asking",
+        "asked_ms_ago"
       ],
       "type": "object"
     },

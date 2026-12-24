@@ -1103,8 +1103,8 @@ every grant it holds
   acknowledgement, which waits for it).
   A member that acknowledged nothing can leave while the hold's owner is gone
   and nobody has taken over. The other members still name it, so a takeover
-  waits for its answer, which never comes: nothing is lost, and
-  `repair abandon --epoch E` on the node that waits ends it;
+  waits for its answer, which never comes, also if it is started again. Nothing is
+  lost, but no safe command to end that wait exists yet: the wait stays, report it;
   An epoch the node promised to and never heard of again counts as open until
   another member says what became of it
   ([ADR-99](../../explanation/DECISIONS.md#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer)):
@@ -1143,10 +1143,9 @@ every grant it holds
   leaves the epoch without retiring it (it answers "fenced, not retired
   yet"), and the leave is then run on the root that takes over;
 - when the root and its listed backups are all gone for good, nobody can take
-  over: the claim waits for rows only they had. The leave of the root is
-  refused naming the way out, on any survivor: `repair abandon --epoch E`
-  (those rows are lost), then, once that node is the root,
-  `leave --node-id N` for each of them;
+  over: the claim waits for rows only they had, and the leave of the root is
+  refused on any survivor. No safe command to end that wait exists yet: the wait
+  stays, report it;
 - `leave --node-id N` also waits until neither the root's lease nor a
   delegate's group names the node. Whichever node runs it reads the lease in S3
   just before the retirement and refuses, with `--force` too, while that names

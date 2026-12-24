@@ -72643,7 +72643,8 @@ mod c1_tail_fetch {
             let refused_by: &[NodeId] = if empty { &[] } else { &[2] };
             assert_eq!(wait.refused_by, refused_by);
             assert_eq!(wait.sources, [1, 2], "as asked");
-            assert_eq!(advice.contains("abandon"), empty, "{advice}");
+            assert!(advice.contains("data folder"), "{advice}");
+            assert!(!advice.contains("abandon"), "{advice}");
             assert!(advice.contains("no answer from node(s) 1"), "{advice}");
             leave_of_node_2_waits(&mut h);
         }
@@ -72680,10 +72681,10 @@ mod c1_tail_fetch {
         let wait = h.core.bk.group_wait.as_ref().expect("it waits");
         let advice = wait.advice();
         assert!(
-            advice.starts_with("no answer from node(s) 1, 2: start them first"),
+            advice.starts_with("no answer from node(s) 1, 2 for the rows of epoch 1: start them"),
             "{advice}"
         );
-        assert!(advice.contains("abandon --epoch 1"), "{advice}");
+        assert!(!advice.contains("abandon"), "{advice}");
         // (Between attempts the wait is reported while an op of this node
         // waits for the lease; none does here.)
         // The acquisition retries (the ops behind it), and asks again, and
@@ -72928,10 +72929,9 @@ mod c1_tail_fetch {
     }
 
     /// The report of a wait ends when the lease moved on (a renewal, another
-    /// claim: another key than the one the claim was for), and while no op of
-    /// this node needs the claim. Fails on a report that outlived its claim
-    /// (`long-backup` seed 50126 ended "waiting" after node 1 re-took its
-    /// lease).
+    /// claim: another key than the one the claim was for). Fails on a report
+    /// that outlived its claim (`long-backup` seed 50126 ended "waiting" after
+    /// node 1 re-took its lease).
     #[test]
     fn a_wait_for_a_group_ends_when_the_lease_moves_on() {
         let h0 = Harness::new(3);
@@ -89677,9 +89677,129 @@ mod kept_fetch {
         shown(h)
     }
 
-    /// An abandon gives up the rows of whoever has not handed them over: log
-    /// and `status` (one text) name the silent nodes and offer it for them,
-    /// never when a node refused, nor when that node is silent afterwards.
+    /// The clients gave up, and the group still stands still: `status` goes
+    /// on to say for whom, since when and what helps. Fails on a report that
+    /// ends with the last op that needs the claim.
+    #[test]
+    fn a_wait_for_a_group_is_shown_while_nobody_asks() {
+        let (mut h, out) = start(3, &fenced(), &[1, 2, 3], 1, false);
+        let since = h.clk().wait;
+        wait_after(&mut h, &out, None);
+        for _ in 0..3 {
+            h.advance(60_000);
+            let w = h.core.waiting_for_group(h.clk()).expect("it waits");
+            assert_eq!((w.epoch, w.sources), (2, vec![2]));
+            assert_eq!(w.waited_ms, h.clk().wait.since(since) as u64);
+            assert!(w.advice.contains("node(s) 2"), "{}", w.advice);
+        }
+        // Asked again: the same wait. Then node 2 answers, and the claim is made.
+        let out = acquire(&mut h, &fenced());
+        let w = h.core.waiting_for_group(h.clk()).expect("it waits");
+        assert_eq!(w.waited_ms, h.clk().wait.since(since) as u64);
+        let a = asks(&out);
+        let out = win(&mut h, out, &fenced());
+        assert!(cas(&out).is_none(), "not before the member answered");
+        let out = answer_all(&mut h, &a, 2, 1, rows(2), vec![vec![1, 2]]);
+        assert!(finish(&mut h, out, &fenced()).is_some());
+        assert!(h.core.waiting_for_group(h.clk()).is_none());
+    }
+
+    /// While nobody asks, `status` never offers the abandon (a node may be
+    /// back), and names one that is back. That one is up is no holder: the
+    /// wait stays until this node learns that the lease moved on.
+    #[test]
+    fn an_idle_wait_offers_no_abandon_and_ends_with_a_new_holder() {
+        use crate::event::SealRefusal;
+        for refused in [false, true] {
+            let (mut h, out) = start(3, &fenced(), &[1, 2, 3, 4], 1, false);
+            let answer = refused.then_some(Some(SealRefusal::StaleKey));
+            wait_after(&mut h, &out, answer);
+            h.advance(60_000);
+            h.core.clk = h.clk();
+            let view = h.core.backup_view();
+            assert!(view.waiting_for_group.is_none(), "nobody asks now");
+            let w = view.last_group_wait.expect("still shown");
+            assert!(!w.asking && w.asked_ms_ago >= 60_000, "{w:?}");
+            assert!(!w.advice.contains("abandon"), "{}", w.advice);
+            assert_eq!(w.advice.contains("start node(s) 2, 4"), !refused);
+            assert_eq!(w.advice.contains("node(s) 2 refused"), refused);
+            for (back, start) in [(4, "start node(s) 2, each"), (2, "start node(s)")] {
+                h.core.note_peer_heard(back, h.clk().wait);
+                let w = h.core.waiting_for_group(h.clk()).expect("no holder");
+                assert!(!w.advice.contains("abandon"), "{}", w.advice);
+                assert!(w.advice.contains("may hold it again"), "{}", w.advice);
+                let says = !refused && back == 4;
+                assert_eq!(w.advice.contains(start), says, "{}", w.advice);
+            }
+            if refused {
+                // A read by another path than the claim's shows a renewal.
+                let mut renewed = fenced();
+                renewed.holder_wait_ms += 1;
+                h.core.lease.last_seen = Some(renewed);
+            } else {
+                h.core.ship.max_epoch = 2;
+                assert!(h.core.waiting_for_group(h.clk()).is_some());
+                h.core.ship.max_epoch = 3;
+            }
+            assert!(h.core.waiting_for_group(h.clk()).is_none());
+        }
+    }
+
+    /// An op waits for the lease, but no attempt follows (the bucket is away),
+    /// or the lease has moved on: `status` does not say that the claim asks.
+    #[test]
+    fn a_wait_of_an_op_that_does_not_ask_is_not_shown_as_asking() {
+        let (mut h, out) = start(3, &fenced(), &[1, 2, 3], 1, false);
+        wait_after(&mut h, &out, None);
+        assert!(!h.core.waiting_for_group(h.clk()).expect("it waits").asking);
+        create_nowait(&mut h, 1, "a");
+        let shown = |h: &mut Harness| {
+            let op = h.core.clients.values_mut().next().expect("the op");
+            op.phase = crate::core::client::Phase::AcquireRetry;
+            h.core.waiting_for_group(h.clk()).expect("it waits")
+        };
+        let w = shown(&mut h);
+        assert!(w.asking, "{w:?}");
+        h.advance(60_000);
+        let w = shown(&mut h);
+        assert!(!w.asking && w.asked_ms_ago >= 60_000, "{w:?}");
+        assert!(w.advice.contains("not come to ask again"), "{}", w.advice);
+        // Nor do attempts that do not get to the group: the lease is not read.
+        for n in 0..4 {
+            h.advance(9_000);
+            let out = h.step(Event::Control {
+                op: OpId(710 + n),
+                req: Control::Acquire,
+            });
+            for (op, _) in s3_ops(&out)
+                .into_iter()
+                .filter(|(_, r)| matches!(r, S3Op::LeaseGet))
+            {
+                h.step(Event::S3 {
+                    op,
+                    result: S3Result::LeaseGet(Err(crate::event::S3Failure("away".into()))),
+                });
+            }
+        }
+        let w = shown(&mut h);
+        assert!(!w.asking && w.asked_ms_ago >= 96_000, "{w:?}");
+        // The next that does says nothing of those silent before the pause.
+        acquire(&mut h, &fenced());
+        let w = shown(&mut h);
+        assert!(w.asking && !w.advice.contains("no answer"), "{w:?}");
+        // However long that attempt takes, it asks.
+        h.advance(60_000);
+        let w = shown(&mut h);
+        assert!(w.asking && w.asked_ms_ago >= 60_000, "{w:?}");
+        let mut renewed = fenced();
+        renewed.holder_wait_ms += 1;
+        h.core.lease.last_seen = Some(renewed);
+        assert!(h.core.waiting_for_group(h.clk()).is_none());
+    }
+
+    /// An abandon gives up the rows of whoever has not handed them over, also
+    /// of a node that comes back: log and `status` (one text) name the nodes to
+    /// start, and never offer it.
     #[test]
     fn a_refused_claim_is_not_offered_an_abandon() {
         use crate::event::SealRefusal;
@@ -89706,15 +89826,17 @@ mod kept_fetch {
             out = acquire(&mut h, &fenced());
             let w = wait_after(&mut h, &out, Some(None));
             assert!(w.refused_by.is_empty(), "{:?}", w.refused_by);
-            assert!(w.advice.contains("abandon --epoch 2"), "{}", w.advice);
+            assert!(!w.advice.contains("abandon"), "{}", w.advice);
+            assert!(w.advice.contains("report it"), "{}", w.advice);
         }
         for (answer, silent) in [(Some(None), "4"), (None, "2, 4")] {
             let (mut h, out) = claim();
             let w = wait_after(&mut h, &out, answer);
             assert!(w.refused_by.is_empty());
-            let says = format!("no answer from node(s) {silent}: start them first");
+            let says = format!("no answer from node(s) {silent} for the rows of epoch 2");
             assert!(w.advice.starts_with(&says), "{}", w.advice);
-            assert!(w.advice.contains("abandon --epoch 2"), "{}", w.advice);
+            assert!(!w.advice.contains("abandon"), "{}", w.advice);
+            assert!(w.advice.contains("report it"), "{}", w.advice);
         }
     }
 
@@ -89727,7 +89849,7 @@ mod kept_fetch {
         let w = wait_after(&mut h, &out, Some(None));
         assert_eq!(w.sources, [1]);
         assert!(
-            w.advice.starts_with("no answer from node(s) 1:"),
+            w.advice.starts_with("no answer from node(s) 1 for"),
             "{}",
             w.advice
         );
@@ -91028,11 +91150,11 @@ mod kept_fetch {
         }
     }
 
-    /// A wait nobody goes on with ends: whoever claims the same lease again an
-    /// hour later has not waited for an hour (before: `status` said so at
-    /// once). One long attempt is no pause.
+    /// The group stands still since the first claim that waited for it. How
+    /// long this node has asked begins anew after a pause (the claim of an
+    /// hour later has not asked for an hour). One long attempt is no pause.
     #[test]
-    fn a_wait_nobody_goes_on_with_begins_anew() {
+    fn asking_begins_anew_after_a_pause() {
         for (idle, during) in [(3_600_000, false), (3_600_000, true), (1_000, false)] {
             let (mut h, out) = start(3, &fenced(), &[1, 2, 3], 1, false);
             let since = h.core.bk.group_wait.as_ref().expect("it waits").since;
@@ -91046,7 +91168,14 @@ mod kept_fetch {
             acquire(&mut h, &fenced());
             let wait = h.core.bk.group_wait.as_ref().expect("it waits");
             let anew = idle > 1_000 && !during;
-            assert_eq!(wait.since != since, anew, "{idle} {during}");
+            assert_eq!(wait.since, since);
+            assert_eq!(wait.asking_since != since, anew, "{idle} {during}");
+            let asking = h.core.backup_view().waiting_for_group.expect("it asks");
+            assert_eq!(asking.waited_ms == 0, anew, "{idle} {during}");
+            // Node 2, silent then, may be back: this attempt says nothing of
+            // it before its window ends.
+            let names = asking.advice.contains("no answer from");
+            assert_eq!(names, !anew, "{idle} {during}: {}", asking.advice);
         }
     }
 

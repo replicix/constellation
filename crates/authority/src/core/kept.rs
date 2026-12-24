@@ -1055,8 +1055,8 @@ impl Core {
                                     epoch = e,
                                     first = tx.first,
                                     "two sources kept different transactions at the same journal \
-                                     seq: the claim does not complete (operator: `repair abandon \
-                                     --epoch --force` takes the longest)"
+                                     seq: the claim does not complete (operator: keep every \
+                                     node and its data folder, and report it)"
                                 );
                                 self.bk.kept_force_wanted = Some(u.targets[0].tenure.1);
                                 self.end_tail_fetch_attempt(now, replica, out);

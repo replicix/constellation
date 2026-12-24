@@ -149,7 +149,7 @@ impl fmt::Display for LeaveError {
                 epoch,
             } => write!(
                 f,
-                "the lease of node {holder} names node {node_id} as a backup: it may have the only copy of rows that were acknowledged and are not in the log; it was not retired. If node {node_id} can come back, start it and run `leave` there. While node {holder} runs, it drops node {node_id} once the log has them: run this again then. If node {holder} is gone, a write on this node has it take over; if `status` then shows it waiting for the group and nobody of it comes back, `repair abandon --epoch {epoch}` here (rows only they had are lost), then the leave again"
+                "the lease of node {holder} names node {node_id} as a backup: it may have the only copy of rows that were acknowledged and are not in the log; it was not retired. If node {node_id} can come back, start it and run `leave` there. While node {holder} runs, it drops node {node_id} once the log has them: run this again then. If node {holder} is gone, a write on this node has it take over; if `status` then shows it waiting for the group of epoch {epoch}, start those nodes, and report it before you give anything up"
             ),
             Self::FencedEpochKept {
                 node_id,
@@ -2122,7 +2122,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(e, LeaveError::InGroup { epoch: 3, .. }), "{e}");
-            assert!(e.to_string().contains("repair abandon --epoch 3"), "{e}");
+            assert!(e.to_string().contains("group of epoch 3"), "{e}");
+            assert!(!e.to_string().contains("abandon"), "{e}");
             assert!(
                 !get_node(store.clone(), node)
                     .await

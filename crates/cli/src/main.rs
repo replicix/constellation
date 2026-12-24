@@ -618,7 +618,9 @@ enum RepairCommand {
     /// End what the cluster cannot end by itself: a lease claim's wait for a
     /// lost group (--epoch), a generation waiting for its lost group or a
     /// sticky/designated stream whose holder is gone (--gen, on the root),
-    /// or every such stream of a node (--node, on the root). Rows only that
+    /// or every such stream of a node (--node, on the root). It can give up
+    /// acknowledged changes of nodes that come back: look at `status` on all
+    /// nodes first. Rows only that
     /// group or holder held may be lost to the log; a returned holder
     /// replays its copies by rid (refused ones become conflict copies). Until
     /// then programs read the files without them, also under a file lock whose
@@ -4373,12 +4375,22 @@ fn ctl<M: constellation_control::Method>(
 /// group (plan 43 C1-3), or `None` when nothing waits.
 fn render_waiting_for_group(lease: &api::LeaseStatus) -> Option<String> {
     let w = lease.waiting_for_group.as_ref()?;
-    Some(format!(
-        "lease claim waits for the tail of epoch {}'s group ({} s so far): {}",
-        w.epoch,
-        w.waited_ms / 1000,
-        w.advice
-    ))
+    Some(if w.asking {
+        format!(
+            "lease claim waits for the tail of epoch {}'s group ({} s so far): {}",
+            w.epoch,
+            w.waited_ms / 1000,
+            w.advice
+        )
+    } else {
+        format!(
+            "the last lease claim ended waiting for the tail of epoch {}'s group, last asked \
+             {} s ago: {}",
+            w.epoch,
+            w.asked_ms_ago / 1000,
+            w.advice
+        )
+    })
 }
 
 /// The `status` lines for the non-stealable streams (plan 46 M1.3 step 17):
@@ -5434,20 +5446,26 @@ mod parse_byte_size_tests {
             waited_ms: 12_000,
             sources: vec![2, 3],
             refused_by: vec![],
-            advice: "no answer from node(s) 2, 3: run repair abandon --epoch 4".into(),
+            advice: "no answer from node(s) 2, 3".into(),
+            asking: true,
+            asked_ms_ago: 0,
         });
         let line = render_waiting_for_group(&lease).unwrap();
         assert!(line.contains("epoch 4"), "{line}");
         assert!(line.contains("2, 3"), "{line}");
         assert!(line.contains("12 s"), "{line}");
-        assert!(line.contains("abandon --epoch 4"), "{line}");
 
         let w = lease.waiting_for_group.as_mut().unwrap();
         w.refused_by = vec![2];
         w.advice = "node(s) 2 refused".into();
         let line = render_waiting_for_group(&lease).unwrap();
         assert!(line.contains("node(s) 2 refused"), "{line}");
-        assert!(!line.contains("abandon"), "{line}");
+
+        let w = lease.waiting_for_group.as_mut().unwrap();
+        (w.asking, w.asked_ms_ago) = (false, 90_000);
+        let line = render_waiting_for_group(&lease).unwrap();
+        assert!(line.contains("ended waiting"), "{line}");
+        assert!(line.contains("last asked 90 s ago"), "{line}");
     }
 
     #[test]

@@ -2542,8 +2542,8 @@ pub struct LockLaneStatus {
 /// A node whose changes a lock waits for (`LockStatus::awaited_holders`). While
 /// that node runs they come by themselves; if they don't, look at its connection
 /// to the store and at this node's. If it is off, start it with its data
-/// directory. Only if it is gone for good: `constellation repair abandon`, which
-/// gives up for good what it had not uploaded.
+/// directory. Only if it is gone for good: `constellation repair abandon --node N`,
+/// which gives up for good what it had not uploaded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AwaitedHolder {
     pub node: u64,
@@ -3108,8 +3108,8 @@ pub struct LeaseStatus {
     /// This node was deposed: it refuses to ship and its unshipped
     /// journal is stranded pending reintegration.
     pub lost: bool,
-    /// A claim of the lease waits for the tail of an old group (plan 43
-    /// C1-3); `null` when nothing waits.
+    /// The last claim of the lease this node made waits for the tail of an
+    /// old group (plan 43 C1-3), or ended waiting; `null` otherwise.
     #[serde(default)]
     pub waiting_for_group: Option<WaitingForGroupStatus>,
 }
@@ -3127,9 +3127,13 @@ pub struct WaitingForGroupStatus {
     /// The nodes that refused in this wait and have not handed their rows
     /// over since: they may hold some.
     pub refused_by: Vec<u64>,
-    /// What to do about the wait. It names `constellation repair abandon`
-    /// only when no node refused.
+    /// What to do about the wait.
     pub advice: String,
+    /// Whether something on this node still needs the lease. `false`: this is
+    /// what its last claim ended with.
+    pub asking: bool,
+    /// How long ago the last attempt was (ms).
+    pub asked_ms_ago: u64,
 }
 
 /// Spool observability (DESIGN.md §12): outstanding unflushed metadata.

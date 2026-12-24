@@ -28724,26 +28724,27 @@ fn a_node_that_leaves_ends_its_grants_first() {
 }
 
 /// A root and its backup that are both gone for good do not keep each other on
-/// the roster: the refusal names the abandon, and after it both leave.
+/// the roster: the refusal says what may be lost, and after the operator's
+/// abandon both leave.
 #[test]
 fn a_dead_root_and_its_dead_backup_can_both_be_retired() {
-    let (mut refused, mut both) = (0, 0);
+    let (mut told, mut both) = (0, 0);
     for seed in 0..12 {
         // (A leave that does not complete fails the seed. A random fault may
         // start one of the two again: that one is not retired.)
         let r = run_seed(seed, leave_holds_both_gone_config())
             .unwrap_or_else(|e| panic!("leave-holds-both-gone seed {seed}: {e}"));
         both += u64::from(r.leave_driver.admin == 2);
-        refused += r.leave_driver.refused;
+        told += r.leave_driver.told_loss;
     }
     assert!(both > 0, "in no seed did both leave");
-    assert!(refused > 0, "no refusal named the abandon");
+    assert!(told > 0, "no refusal said what may be lost");
 }
 
 /// S3 is away from a root that dies with its one backup, and node 3, which
 /// follows the root's stream, is down until then: the two had the only copies of
 /// what they answered last. The loss is real, and shows as one; the operator has
-/// read that it comes with the abandon before running it.
+/// read of it before the abandon, and reads it again in the abandon's answer.
 #[test]
 fn an_abandon_that_loses_answered_changes_is_announced() {
     let mut lost = 0;
@@ -28769,9 +28770,19 @@ fn an_abandon_that_loses_answered_changes_is_announced() {
             e.contains("returned success but completed 0 times in the log"),
             "seed {seed}: {e}"
         );
-        let told = e.find("(rows only they had are lost)");
+        let told = e.find(sim::run::GROUP_LOSS);
         let done = e.find(": repair abandon --epoch 1");
         assert!(told.is_some() && told < done, "seed {seed}: {e}");
+        // The command's own answer says it as well.
+        let answer = e.find("the abandon of epoch 1 answered Ok(");
+        let answer = &e[answer.unwrap_or_else(|| panic!("seed {seed}: no answer: {e}"))..];
+        let answer = answer
+            .split_once("\", \"")
+            .map_or(answer, |(first, _)| first);
+        assert!(
+            answer.contains("answered ones too, are lost"),
+            "seed {seed}: {answer}"
+        );
         lost += 1;
     }
     assert!(lost > 0, "in no seed was anything lost");

@@ -2167,7 +2167,7 @@ impl Core {
                     last,
                     why,
                     repeats,
-                    "the predecessor's sealed tail does not apply: the takeover gate stays closed and changes nothing (operator: stop this node so another claimant takes over, or abandon the group)"
+                    "the predecessor's sealed tail does not apply: the takeover gate stays closed and changes nothing (operator: keep this node's data folder and stop it, so that another node takes over)"
                 );
             } else if let Some((_, n)) = self.bk.tail_diverged_logged.as_mut() {
                 *n += 1;

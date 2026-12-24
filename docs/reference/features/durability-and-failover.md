@@ -361,10 +361,11 @@ succeeds.
 
 **If no member answers, the claim waits** rather than claim without the
 tail (`status.lease.waiting_for_group`; a warning once a minute; the
-writes behind it wait for the lease). An operator who knows the group is
-gone for good ends the wait with `constellation repair abandon
---epoch E`: the claim goes on without the tail and its marker carries
-`GroupAbandoned`. The rows that group acknowledged are then lost. A
+writes behind it wait for the lease). Start the group's nodes
+([A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail)).
+(`repair abandon --epoch E` makes the claim go on without the tail, with
+`GroupAbandoned` in its marker; the rows that group acknowledged are then lost.
+Report the wait before you use it.) A
 generation of a delegation whose delegate and recorded backup are both gone
 waits the same way, and ends only by a member's tail or by
 `abandon --gen G` on the root (see [Delegations](delegations.md#failures)).
@@ -1210,7 +1211,7 @@ output of `constellation status`:
 | Metric (`constellation_...`) | What happened, and what to do |
 |---|---|
 | `delegation_append_skipped_total` | A delegate's change is in the log but could not be applied on this node, so the nodes' copies may differ: keep the state directories of this node and the delegate. |
-| `reship_tail_diverged_total` | This node holds the lease, but its takeover waits on a tail that does not apply, so it takes no new changes: keep its state directory and stop it, so that another node can fetch the tail and take the lease. `repair abandon` also ends the wait, but can lose the tail's changes. |
+| `reship_tail_diverged_total` | This node holds the lease, but its takeover waits on a tail that does not apply, so it takes no new changes: keep its state directory and stop it, so that another node can fetch the tail and take the lease. |
 | `delegation_reads_errors_total` | Reads of the node's own store failed (`delegation.reads.last_error` in `status`): check the disk of the state directory. |
 
 ### When to use `--write-mode back`
@@ -1492,10 +1493,10 @@ Operational rules:
   tell whether it still holds the hold.
 - A takeover of a tenure that an epoch's hold carried waits for the members
   the epoch rows name (`status.lease.waiting_for_group`). A member that is
-  down holds the claim; the operator either abandons the epoch
-  (`repair abandon --epoch`, accepted after partial answers: what the member
-  kept above the recorded cut replays by rid when it returns) or retires the
-  member, which loses the rows only it kept.
+  down holds the claim: start it. (`repair abandon --epoch` is accepted after
+  partial answers; what the member kept above the recorded cut replays by rid when
+  it returns. Report the wait before you use it, or retire the member: both can
+  lose the rows only it kept.)
 - An epoch carries a lease only if the holder's claim was usable
   (outside the lease margin) when it acked. With the default half-TTL
   renewal, an outage that starts just before a renewal leaves the holder
@@ -1862,9 +1863,11 @@ See [Configuration](../configuration.md) for parsing rules.
   write), resubmitted in doubt;
 - `lease`: `held`, `holder`, `epoch`, `expires_in_ms`, `lost`, and
   `waiting_for_group` (`epoch`, `waited_ms`, `sources`, `refused_by`,
-  `advice`; `null` when nothing waits): a claim of the lease is waiting for
-  the tail of `epoch`'s group from the nodes in `sources`; `refused_by` are
-  the nodes that refused in this wait, `advice` what to do (see
+  `advice`, `asking`, `asked_ms_ago`; `null` when nothing waits): this node's
+  last claim of the lease waits, or ended waiting, for the tail of `epoch`'s
+  group from the nodes in `sources`; `refused_by` are the nodes that refused in
+  this wait, `advice` what to do, `asking` whether something on this node
+  still needs the lease, `asked_ms_ago` when it asked last (see
   [A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail));
 - `epoch`: `epoch_slack`, `carrier`, `promise_until_ms`,
   `promise_puts`, `promise_requests_answered`,
@@ -1890,17 +1893,31 @@ backups, and this node, claiming it, has not yet heard from any of them
 goes on by itself as soon as one answers. Start every one of them that may
 come back.
 
+When the programs that needed the lease give up, nobody asks any more, but the
+group still has no holder: the entry stays, with `asking` false. `advice` then
+says how long ago the last attempt was, which nodes to start and which were
+heard from since, and to write something on this node, which asks again. The
+entry goes away when this node reads that the lease moved on or applies a log
+segment of a later epoch; it makes no request to find out, so the entry can be
+out of date: a holder that came back may hold the lease again. Only a node that
+tried to claim shows it, and not after a restart until it tries again. It can
+also go away though nobody holds the lease: when a read shows the lease as busy
+again, or when a claim got the rows and failed later. The next claim shows it
+again.
+
 If `refused_by` names a node, that node refused, now or earlier in the
 wait, and may hold acknowledged rows: keep every node and its data folder, start the nodes that are down,
-and look at `status` on all of them. Do not abandon the group then: it
-drops the rows that node holds, and in this state it can queue acknowledged
-operations for a second run. The log line, `status` and a refused `leave` offer an
-abandon only when no node refused, and name the nodes that have not
-answered.
+and look at `status` on all of them.
 
-If those members are gone for
-good, `constellation repair abandon myfs --epoch E` (admin) lets
-the claim go on without the tail. Rows that group acknowledged and no
+The log line, `status` and a refused `leave` name the nodes that have not
+answered. Start each with its own data folder, delete no data folder, and report
+it before you give anything up. If they never come back, the changes only they
+had are lost.
+
+`constellation repair abandon myfs --epoch E` (admin) lets the claim go on
+without the tail. Do not use it to end this wait without a report: it can also
+give up acknowledged rows of a node that is back by then, or of one that refused,
+and nothing says so beforehand. Rows that group acknowledged and no
 other copy holds are lost; the command refuses unless a claim waits for
 exactly that epoch's group. What a node still has of them (a delegate, a member
 that comes back) runs again as new changes. Until then programs read the files
@@ -1937,17 +1954,16 @@ availability, so while it lasts such a volume can have no holder.
 What works:
 
 - A claim that fetched the gapped answer (the log line is on that node, and
-  `status.lease.waiting_for_group` names the epoch, while an op waits and for
-  a while after the last attempt): `constellation repair
-  abandon myfs --epoch E` on that node lets its next attempt claim without the
-  tail. The rows of that epoch's group are then lost or replayed as for any
-  abandon (see above): rows only the gapped copy held are gone.
+  `status.lease.waiting_for_group` names the epoch) goes on once another node
+  of the group hands over a tail without the gap: start them all, delete no data
+  folder, and report it. (An abandon of the epoch would give up the whole copy,
+  the rows below the gap too.)
 - A self-sealed holder whose own member copy has the gap (the log line is on
   the node that held the epoch): `repair abandon --epoch E` is refused
   ("not waiting for epoch E's group"), because this claim path opens no
   group wait, and there is no other command. Its claims fail at every
   attempt. Another node can claim the lease once it expires (it fetches the
-  copy, ends the same way, and then the abandon above is accepted there).
+  copy and ends the same way).
   Beyond that nothing is built: a scoped abandon of the gapped epoch
   (take the contiguous prefix, drop the named rows, with an audit) does not
   exist yet, and a lone node with this gap stays without a holder.

@@ -1531,9 +1531,12 @@ pub struct AckView {
     /// `ACK_COUNTERS`).
     pub classes: Vec<(&'static str, u64)>,
     /// Plan 43 C1-3: a claim of the lease waits for the tail of an old
-    /// group (`status.lease.waiting_for_group`), and the member copies this
-    /// node keeps of epochs it sealed.
+    /// group: this node asks for it now (`waited_ms`: how long it has).
     pub waiting_for_group: Option<super::seal_tail::WaitingForGroup>,
+    /// The same, also when nobody has asked since
+    /// (`status.lease.waiting_for_group`).
+    pub last_group_wait: Option<super::seal_tail::WaitingForGroup>,
+    /// The member copies this node keeps of epochs it sealed.
     pub member_copies: usize,
     /// The persisted seal could not be read since the start: `sealed_epoch`
     /// is not known, and nothing is acknowledged or answered as a backup
@@ -1649,7 +1652,8 @@ impl Core {
                 .copied()
                 .zip(self.stats.ack_classes)
                 .collect(),
-            waiting_for_group: self.waiting_for_group(self.clk),
+            waiting_for_group: self.asking_group(self.clk),
+            last_group_wait: self.waiting_for_group(self.clk),
             member_copies: self.bk.member_epochs.len(),
             sealed_unread: self.bk.sealed_unread,
             lone: self.root_lone() || self.dl.reported.values().any(|r| r.commit.is_singleton()),

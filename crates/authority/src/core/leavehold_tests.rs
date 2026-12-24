@@ -383,7 +383,7 @@ fn a_root_and_its_backup_can_leave_together() {
 /// The root is gone and so is its group: no node can take over, and the leave
 /// of the root names the command that ends the wait, not only the wait.
 #[test]
-fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
+fn the_leave_of_a_root_whose_group_is_gone_names_whom_to_start() {
     let mut h = Harness::new(3);
     h.core.cfg.delegation = true;
     h.core.cfg.p2p = true;
@@ -408,13 +408,15 @@ fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
         sources: vec![1, 2],
         warned: now.wait,
         last_attempt: now.wait,
+        asked_at: now.wait,
+        asking_since: now.wait,
         key: lease.renewal_key(),
         kept: None,
         answered: Vec::new(),
         silent: vec![1, 2],
         refused_by: Vec::new(),
     });
-    // Node 2 refused: it may hold the rows, so no leave names the abandon, also
+    // Node 2 refused: it may hold the rows, so the leave says so, also
     // when node 2 is silent now.
     for refused in [false, true] {
         if refused {
@@ -424,11 +426,11 @@ fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
             let what = if refused {
                 "node(s) 2 refused and may hold acknowledged rows"
             } else {
-                "no answer from node(s) 1, 2"
+                "start node(s) 1, 2, each with its own data folder"
             };
             assert!(why.contains(what), "{why}");
-            assert_eq!(why.contains("repair abandon --epoch 4"), !refused, "{why}");
-            let cost = "repair abandon --epoch 4 on this node (rows only they had are lost)";
+            assert!(!why.contains("abandon"), "{why}");
+            let cost = "if they never come back, the changes only they had are lost";
             assert_eq!(why.contains(cost), !refused, "{why}");
         };
         h.core.cfg.delegation = true;
@@ -1291,6 +1293,8 @@ fn an_abandoned_groups_answer_says_what_is_lost() {
         sources: vec![1, 2],
         warned: now.wait,
         last_attempt: now.wait,
+        asked_at: now.wait,
+        asking_since: now.wait,
         key,
         kept: None,
         answered: Vec::new(),

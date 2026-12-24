@@ -30,6 +30,9 @@ use std::time::Duration;
 pub struct LeaveDriver {
     /// Admin leaves refused at once naming the abandon.
     pub refused: u64,
+    /// Admin leaves refused while a claim waits for a lost group, saying what
+    /// is lost if its nodes never come back ([`GROUP_LOSS`]).
+    pub told_loss: u64,
     /// Abandons the operator ran for a leave.
     pub abandons: u64,
     /// Nodes retired by their own leave.
@@ -40,6 +43,10 @@ pub struct LeaveDriver {
     /// filled from the cores at the end of the run).
     pub acquires: u64,
 }
+
+/// What the refused leave of a node says that a claim waits for: the operator
+/// reads it before any abandon.
+pub const GROUP_LOSS: &str = "if they never come back, the changes only they had are lost";
 
 /// A fault the plan schedules at a simulated time.
 #[derive(Debug, Clone)]
@@ -5253,9 +5260,14 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                                 ));
                             }
                         }
-                        other => ask_note(format!(
-                            "leave --node-id {node} on {target}: {other:?} (asking again)"
-                        )),
+                        other => {
+                            if matches!(&other, Ok(Ok(Err(e))) if e.contains(GROUP_LOSS)) {
+                                cluster.leave_driver.lock().unwrap().told_loss += 1;
+                            }
+                            ask_note(format!(
+                                "leave --node-id {node} on {target}: {other:?} (asking again)"
+                            ));
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -7947,6 +7959,11 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         let operator_failures = operator_failures.clone();
         tokio::spawn(async move {
             let mut done: BTreeSet<(NodeId, u64)> = BTreeSet::new();
+            // The epoch abandons not answered yet. (Looked at in this loop, not
+            // awaited: the operator goes on.)
+            type Answer =
+                tokio::sync::oneshot::Receiver<Result<constellation_authority::ControlOk, String>>;
+            let mut unanswered: Vec<(NodeId, u64, Answer)> = Vec::new();
             // The generations the operator saw waiting on the root, and
             // since when (C2e).
             let mut gen_since: BTreeMap<(NodeId, u64), u64> = BTreeMap::new();
@@ -7959,6 +7976,16 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             let mut refused_ns: BTreeSet<(NodeId, u64)> = BTreeSet::new();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                unanswered.retain_mut(|(id, epoch, answer)| {
+                    let Ok(said) = answer.try_recv() else {
+                        return true;
+                    };
+                    fault_log.lock().unwrap().push(format!(
+                        "t={} node {id}: the abandon of epoch {epoch} answered {said:?}",
+                        cluster.env.clock.elapsed_ms()
+                    ));
+                    false
+                });
                 for id in cluster.ids() {
                     let n = cluster.get(id);
                     if !n.alive() {
@@ -7977,10 +8004,11 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                                 "t={now_ms} node {id}: repair abandon --epoch {}",
                                 w.epoch
                             ));
-                            drop(n.control(constellation_authority::Control::Abandon {
+                            let answer = n.control(constellation_authority::Control::Abandon {
                                 target: constellation_authority::AbandonTarget::Epoch(w.epoch),
                                 force: false,
-                            }));
+                            });
+                            unanswered.push((id, w.epoch, answer));
                         }
                     }
                     let gens: Vec<(NodeId, u64)> = view

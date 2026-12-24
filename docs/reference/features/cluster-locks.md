@@ -1703,8 +1703,8 @@ refused request needs them, with their directories, and says whether this node i
   nodes reach the object store.
 - It is off: start it again, with its data directory. The lock is given once its
   changes are uploaded.
-- Only if it is gone for good: `constellation repair abandon` (see its `--help`)
-  ends the wait, and `undelegate` does for a sticky directory. **Both give up for
+- Only if it is gone for good: `constellation repair abandon --node N` (see its
+  `--help`) ends the wait, and `undelegate` does for a sticky directory. **Both give up for
   good what that node had not uploaded**, so never use them on a node that is
   only slow or cut off. Programs then read the files without these changes, also
   under a lock whose previous holder had seen them.
