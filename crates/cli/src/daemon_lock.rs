@@ -660,7 +660,7 @@ extern "C" fn on_keep_mounts(_: libc::c_int) {
 }
 
 /// Tell the reaper `pid`, right before the abort of a store fault, to leave the
-/// dead mounts in place: they fail every call. Without them the programs would go
+/// dead mounts in place: they answer with an error. Without them the programs would go
 /// on in the directory below, and what they write there would seem to be stored
 /// until the next mount hides it. (A signal: the disk may take no file. Its
 /// default is to be ignored.)

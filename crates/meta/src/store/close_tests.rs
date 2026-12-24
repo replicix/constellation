@@ -386,6 +386,24 @@ fn a_start_that_cannot_move_the_journal_refuses_and_keeps_it() {
     assert_all_there(&meta, 1_000);
 }
 
+/// Before an upgrade the rows go into tables while the store serves; a disk
+/// without the room for it refuses the upgrade, and nothing was written.
+#[test]
+fn an_upgrade_needs_the_room_for_the_rows_in_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Meta::open(dir.path().join("m.db")).unwrap();
+    fill(&meta, 1_000);
+    let rows = meta.db.write_buffer_size();
+    assert!(rows > 0);
+    let refused = meta.flush_before_upgrade(2 * rows - 1).unwrap_err();
+    assert!(refused.contains("Free space"), "{refused}");
+    assert_eq!(meta.db.write_buffer_size(), rows, "nothing was flushed");
+    meta.flush_before_upgrade(2 * rows).unwrap();
+    assert_eq!(meta.db.write_buffer_size(), 0);
+    assert_all_there(&meta, 1_000);
+    meta.create(ROOT_INO, "g", 0o644, 0, 0).unwrap();
+}
+
 /// What an open costs, by what the last process left, in the store
 /// `CLOSE_TEST_DIR`, after `CLOSE_TEST_CREATES` creates.
 #[test]

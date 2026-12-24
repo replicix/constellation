@@ -1673,6 +1673,41 @@ impl Meta {
         self.syncs.load(Ordering::Relaxed)
     }
 
+    /// Writes the rows that only the journals hold into tables, while the store
+    /// serves: the open after an upgrade must do that before anything else
+    /// (`begin_new_journal`), and by then nobody can refuse the upgrade.
+    /// `free` is the space left on the store's file system.
+    ///
+    /// # Errors
+    /// Too little space, with nothing written, so that the store does not run
+    /// into a full disk here; or a table that could not be written.
+    pub fn flush_before_upgrade(&self, free: u64) -> Result<(), String> {
+        self.room_for_upgrade(free)?;
+        self.db.inner().flush_memtables().map_err(|failed| {
+            store_fault::unwritable(&failed.text, store_fault::is_full(failed.kind)).to_string()
+        })
+    }
+
+    /// Whether `free` bytes are enough for the next open to write the rows that only
+    /// the journals hold now.
+    ///
+    /// # Errors
+    /// What to tell the user when they are not.
+    pub fn room_for_upgrade(&self, free: u64) -> Result<(), String> {
+        // The tables, and once more for the compaction they may start.
+        let needed = self.db.write_buffer_size().saturating_mul(2);
+        if free < needed {
+            return Err(format!(
+                "the disk of the state directory has {} KB left, and the new daemon may need {} KB \
+                 to open the metadata store. Nothing was changed, and the mounts go on as before. \
+                 Free space on that disk, then upgrade again",
+                free / 1024,
+                needed.div_ceil(1024)
+            ));
+        }
+        Ok(())
+    }
+
     /// Flush every keyspace's memtable and let go of the journals that
     /// flushed past, then sync: what an orderly shutdown does so the next
     /// [`Meta::open`] has (almost) no journal to replay.

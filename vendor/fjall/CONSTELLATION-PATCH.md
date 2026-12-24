@@ -641,7 +641,9 @@ deletes every sealed one (`JournalManager::delete_all_sealed`). It does not use
 `maintenance`: that keeps a journal when a compaction dropped a keyspace's newest
 deletes, since the keyspace's highest seqno is below the watermark then. The
 folder is synced after each deletion, oldest journal first. The wait for the
-flushes has no limit, and ends when one fails (the database is poisoned).
+flushes has no limit, and ends when one fails (the database is poisoned). An
+upgrade in place runs that part, `Database::flush_memtables`, while the old
+process still serves.
 
 The tests: `journal::rotation_test::a_new_journal_leaves_no_old_one`, and in
 `crates/meta/src/store/close_tests.rs`

@@ -24,7 +24,9 @@
 //!    handover is not already running; the new binary runs and speaks this
 //!    handover's version (`daemon --handover-abi`); an E2E filesystem's
 //!    passphrase is in the environment (the new image unlocks the keyring
-//!    again, with no terminal); no view holds a cluster lock or an unlinked
+//!    again, with no terminal); the state directory's disk has room for what
+//!    the metadata store's journals hold, which goes into tables now, with
+//!    the views still served (`Meta::flush_before_upgrade`); no view holds a cluster lock or an unlinked
 //!    file's unpublished writes, and no blocking lock wait is in flight
 //!    (none survives a restart of the node: `View::handover_blockers`,
 //!    `SessionControl::deferred_replies`; the session asks the view again
@@ -1078,13 +1080,15 @@ pub fn upgrade(node: &Arc<NodeRuntime>, binary: Option<&Path>) -> Result<String,
     // which must be the last wait before the detach (a gate or floor that
     // began during this drain is then waited out too).
     drain_log_before_detach(crate::log_buffer::drain_process);
+    // After every refusal that needs no space.
+    if let Err(why) = check(node, &binary).and_then(|_| flush_store(node)) {
+        return Err(state.fail(why));
+    }
     // Plan 43 C7-H2: the drain that follows releases the lease, which a
     // node inside its takeover gate or floor holds back until they end. The
     // wait is here, before the sessions detach: the views keep serving
     // through it, and only the short drain stalls the applications.
-    if let Err(why) = preflight(&binary).map(|()| wait_out_takeover_floor(node)) {
-        return Err(state.fail(why));
-    }
+    wait_out_takeover_floor(node);
     let detached = match prepare(node, &binary) {
         Ok(detached) => detached,
         Err(why) => return Err(state.fail(why)),
@@ -1107,6 +1111,17 @@ pub fn upgrade(node: &Arc<NodeRuntime>, binary: Option<&Path>) -> Result<String,
     }
     tracing::info!("{message}");
     Ok(message)
+}
+
+/// Makes sure that the next image can open the metadata store: it writes what the
+/// journals hold into tables first, and when that fails the mounts are gone.
+fn flush_store(node: &NodeRuntime) -> Result<(), String> {
+    node.engine().meta().flush_before_upgrade(free_space(node)?)
+}
+
+fn free_space(node: &NodeRuntime) -> Result<u64, String> {
+    let dir = node.engine().state_dir();
+    crate::control::free_bytes(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// How long a fast takeover's pending gate is waited for before the upgrade
@@ -1149,6 +1164,14 @@ fn wait_out_takeover_floor(node: &Arc<NodeRuntime>) {
 
 /// Steps 1-2: preflight, then detach every view (undoing on failure).
 fn prepare(node: &Arc<NodeRuntime>, binary: &Path) -> Result<Vec<Detached>, String> {
+    let targets = check(node, binary)?;
+    // Again: rows have come, and space may have gone, since `flush_store`.
+    node.engine().meta().room_for_upgrade(free_space(node)?)?;
+    detach_targets(node, targets, None)
+}
+
+/// The views to hand over to `binary`, or why that is refused.
+fn check(node: &Arc<NodeRuntime>, binary: &Path) -> Result<Vec<Target>, String> {
     preflight(binary)?;
     let engine = node.engine();
     if engine.fsmeta().e2e && std::env::var_os("CONSTELLATION_PASSPHRASE").is_none() {
@@ -1160,7 +1183,7 @@ fn prepare(node: &Arc<NodeRuntime>, binary: &Path) -> Result<Vec<Detached>, Stri
     }
     let targets = targets(node, &[])?;
     check_targets(&targets, "upgrade")?;
-    detach_targets(node, targets, None)
+    Ok(targets)
 }
 
 /// The mounted views to hand over: `ids`, or every one when empty.

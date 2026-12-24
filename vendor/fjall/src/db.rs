@@ -354,6 +354,26 @@ impl Database {
     /// not deleted. No row is lost then, and the next open does it all again.
     #[doc(hidden)]
     pub fn begin_new_journal(&self) -> Result<(), crate::WriteFailure> {
+        self.flush_memtables()?;
+        crate::journal::rotation::rotate_now(&self.supervisor).map_err(|e| self.failure(&e))?;
+        #[expect(clippy::expect_used)]
+        self.supervisor
+            .journal_manager
+            .write()
+            .expect("lock is poisoned")
+            .delete_all_sealed(&self.config.path)
+            .map_err(|e| self.failure(&e))
+    }
+
+    /// Moves what the journals hold into tables, and waits for it.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 14).
+    ///
+    /// # Errors
+    ///
+    /// Returns error, if a table could not be written.
+    #[doc(hidden)]
+    pub fn flush_memtables(&self) -> Result<(), crate::WriteFailure> {
         #[expect(clippy::expect_used)]
         let keyspaces: Vec<_> = {
             let keyspaces = self.supervisor.keyspaces.read().expect("lock is poisoned");
@@ -376,14 +396,7 @@ impl Database {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        crate::journal::rotation::rotate_now(&self.supervisor).map_err(|e| self.failure(&e))?;
-        #[expect(clippy::expect_used)]
-        self.supervisor
-            .journal_manager
-            .write()
-            .expect("lock is poisoned")
-            .delete_all_sealed(&self.config.path)
-            .map_err(|e| self.failure(&e))
+        Ok(())
     }
 
     /// `error`, or what poisoned the database before it.
