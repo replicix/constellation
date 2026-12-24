@@ -2898,6 +2898,44 @@ fn a_deposed_nodes_write_goes_through_the_core_not_eio() {
     assert_eq!(submitted, 1, "the op went through the core once");
 }
 
+/// A change of the file is refused while an `fsync` waits for the log, and the barrier
+/// has told another description: this one is `EIO` all the same, once.
+#[test]
+fn an_fsync_reports_what_was_lost_while_it_waited() {
+    use constellation_vfs::{Blocking, Caller, Durability, OpCtx, OpKind, Vfs};
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    let ino = meta.create(ROOT_INO, "a", 0o644, 0, 0).unwrap().ino;
+    let (fs, _dir, mut core) = holder_fs(meta.clone(), false);
+    let fh = fs.any_handle(ino);
+    let caller = Caller::root();
+    let results = std::thread::scope(|scope| {
+        let fsyncs = scope.spawn(|| {
+            [(); 2].map(|()| {
+                let cx = OpCtx::new(OpKind::Fsync, &caller);
+                Blocking::run(|r| fs.fsync(&cx, ino, fh, Durability::Durable, r))
+                    .map_err(|e| e.code())
+            })
+        });
+        let started = std::time::Instant::now();
+        let mut lost = false;
+        while !fsyncs.is_finished() {
+            assert!(started.elapsed() < LIVENESS_DEADLINE, "stuck");
+            match core.try_recv() {
+                Ok(SyncRequest::Barrier { reply, .. }) => {
+                    if !std::mem::replace(&mut lost, true) {
+                        meta.locks().note_discard(ino);
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        fsyncs.join().unwrap()
+    });
+    assert_eq!(results, [Err(Code::Io), Ok(())]);
+}
+
 /// The same refusal met by the commit an `fsync` flushes: the manifest
 /// commit of a deposed node is submitted to the core (which forwards it),
 /// and the `fsync` returns once the core answers it.

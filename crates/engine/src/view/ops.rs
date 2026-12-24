@@ -2114,7 +2114,6 @@ impl Vfs for View {
         };
         let cancel = cx.cancel.cloned();
         let finish = move |view: &View| match view.fsync_durable(ino, level, cancel) {
-            Ok(()) if owed => Err(Code::Io),
             // This `EIO` is the report of every discard on the file this
             // description has not reported yet — the one its own
             // publication just raised (a commit refused for an ended
@@ -2124,6 +2123,9 @@ impl Vfs for View {
                 view.lock_errors_reported(ino, fh);
                 Err(Code::Io)
             }
+            // (Looked at again: what the call waited for may have been refused
+            // meanwhile. The barrier reports that to one description only.)
+            _ if owed || view.takes_error(ino, fh) => Err(Code::Io),
             result => result,
         };
         // Plan 39 §3.3: the wait may last an S3 outage, so it runs on the

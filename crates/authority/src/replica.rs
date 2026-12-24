@@ -180,6 +180,9 @@ pub trait Replica {
     /// ADR-87: a replay of an acknowledged write settled refused or as a
     /// conflict copy (`Meta::note_fwd_diverged`).
     fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError>;
+    /// The files `inos` lost an acknowledged change: whoever has one open hears of
+    /// it at its next `fsync` or close, once, in every `--fsync-mode`.
+    fn note_error_on_open_files(&self, inos: &[Ino]);
     /// ADR-87: take the first unreported divergence naming `ino` or one of
     /// `rids` (`Meta::take_fwd_diverged`).
     fn take_fwd_diverged(&self, ino: Option<Ino>, rids: &[Rid]) -> Result<Option<Rid>, MetaError>;
@@ -1466,6 +1469,12 @@ impl Replica for Meta {
 
     fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError> {
         Meta::note_fwd_diverged(self, rid, inos)
+    }
+
+    fn note_error_on_open_files(&self, inos: &[Ino]) {
+        for ino in inos {
+            self.locks().note_discard(*ino);
+        }
     }
 
     fn take_fwd_diverged(&self, ino: Option<Ino>, rids: &[Rid]) -> Result<Option<Rid>, MetaError> {

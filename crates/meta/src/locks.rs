@@ -6936,7 +6936,8 @@ impl LockTables {
         }
     }
 
-    /// Dirty data of `ino` was discarded: an error event every open file
+    /// Dirty data of `ino` was discarded, or an acknowledged change of it is refused
+    /// for good when it is replayed: an error event every open file
     /// description of it reports once (see the module doc). Returns the
     /// event's sequence number (what a description that is told now
     /// records as seen).

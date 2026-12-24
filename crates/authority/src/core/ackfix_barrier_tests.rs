@@ -450,6 +450,131 @@ fn u8c2_a_divergence_settled_before_admission_is_reported_once() {
     );
 }
 
+/// The directory that [`stranded_own`] makes.
+const MADE: u64 = (2 << 40) | 1;
+
+/// A row that node 2 ran alone as the holder, stranded by the next tenure: its entry in
+/// the replay queue. Its reply never left unless `answered`.
+fn stranded_own(answered: bool) -> (Harness, Rid, u64) {
+    let h = Harness::new(2);
+    h.meta.set_holder_epoch(1);
+    let rid = Rid {
+        node: 2,
+        incarnation: 1,
+        seq: 1,
+    };
+    let op = MutateOp::Mkdir {
+        parent: ROOT_INO,
+        name: "a".into(),
+        ino: MADE,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+    };
+    // (A row that a holder with peers was told is committed is kept as a copy.)
+    let class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+    constellation_meta::execute_mutate(&h.meta, &op, Some(rid)).unwrap();
+    drop(class);
+    h.meta.set_holder_epoch(0);
+    let stranded = Replica::strand_below_epoch(&h.meta, 2).unwrap();
+    assert_eq!(stranded.locals, 1);
+    let queued = h.meta.pending_replays().unwrap()[0].queue_seq;
+    if !answered {
+        h.meta.mark_replay_unacked(queued).unwrap();
+    }
+    (h, rid, queued)
+}
+
+/// U8c3: the same for an op that this node answered itself, as the holder, and whose
+/// row its tenure did not ship: refused while a barrier waits for it, or before. One
+/// whose reply never left is nobody's to hear of.
+#[test]
+fn u8c3_a_refused_replay_of_an_own_answer_fails_the_barrier_once() {
+    for (waiting, answered) in [(true, true), (false, true), (true, false), (false, false)] {
+        let case = format!("waiting {waiting}, answered {answered}");
+        let (mut h, rid, queued) = stranded_own(answered);
+        let mut d = Drive::default();
+        if waiting {
+            d.step(&mut h, forwarded_barrier(BARRIER, Some(ROOT_INO)));
+            assert!(d.answer(BARRIER).is_none(), "{case}");
+        }
+        let mut out = Vec::new();
+        let refused = Some(MutateOutcome::Errno(Code::Exists));
+        h.core
+            .on_replay_outcome(h.clk(), queued, rid, refused, &h.meta, &mut out);
+        h.core
+            .on_conflict_copy_done(h.clk(), queued, true, &h.meta, &mut out);
+        d.absorb(&out);
+        // (For whoever has it open, in every `--fsync-mode`.)
+        for ino in [ROOT_INO, MADE] {
+            let told = h.meta.locks().error_seq(ino) > 0;
+            assert_eq!(told, answered, "{case}, inode {ino}");
+        }
+        if !waiting {
+            d.step(&mut h, forwarded_barrier(BARRIER, Some(ROOT_INO)));
+        }
+        d.run(&mut h, 300);
+        let first = d.answer(BARRIER).expect("the barrier ends");
+        match first {
+            Ok(_) => assert!(!answered, "{case}"),
+            Err(error) => assert!(answered && error.starts_with(P1), "{case}: {error}"),
+        }
+        let second = OpId(BARRIER.0 + 1);
+        d.step(&mut h, forwarded_barrier(second, Some(ROOT_INO)));
+        d.run(&mut h, 300);
+        assert!(is_done(&d, second), "{case}: {:?}", d.answer(second));
+    }
+}
+
+/// U8c4: a refusal for a lock grant that had ended makes a conflict copy, whoever heard
+/// of the op. Only one who was told that it is done is told that it was lost.
+#[test]
+fn u8c4_an_op_nobody_was_answered_for_is_not_reported_lost() {
+    for answered in [true, false] {
+        let (mut h, rid, _) = stranded_own(answered);
+        let refused = [LogRecord::Refused {
+            rid,
+            code: super::super::client::LAPSED_CODE,
+        }];
+        Replica::apply_segment(&h.meta, 1, 2, 0, &[], &[], &refused).unwrap();
+        let mut out = Vec::new();
+        h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+        assert!(
+            out.iter().any(|a| matches!(a, Action::ConflictCopy { .. })),
+            "premise, answered {answered}: {out:?}"
+        );
+        let told = h.meta.locks().error_seq(ROOT_INO) > 0;
+        assert_eq!(told, answered);
+        let recorded = h.meta.take_fwd_diverged(Some(ROOT_INO), &[]).unwrap();
+        assert_eq!(recorded, answered.then_some(rid));
+    }
+}
+
+/// U8c5: an op whose reply never left runs again when its client asks once more, and
+/// that client is told that it is done. Taken back a second time, it is reported.
+#[test]
+fn u8c5_an_op_answered_at_its_second_run_is_reported_lost() {
+    let (mut h, rid, first) = stranded_own(false);
+    let queued = h.meta.pending_replays().unwrap().remove(0);
+    assert!(queued.foreign, "premise: marked as not answered");
+    h.meta.set_holder_epoch(2);
+    let class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+    constellation_meta::execute_mutate(&h.meta, &queued.op, Some(rid)).unwrap();
+    drop(class);
+    h.meta.set_holder_epoch(0);
+    let stranded = Replica::strand_below_epoch(&h.meta, 3).unwrap();
+    assert_eq!(stranded.locals, 1);
+    let queue = h.meta.pending_replays().unwrap();
+    assert_eq!((queue.len(), queue[0].queue_seq), (1, first));
+    let refused = Some(MutateOutcome::Errno(Code::Exists));
+    let mut out = Vec::new();
+    h.core
+        .on_replay_outcome(h.clk(), first, rid, refused, &h.meta, &mut out);
+    assert!(h.meta.locks().error_seq(MADE) > 0);
+    let recorded = h.meta.take_fwd_diverged(Some(MADE), &[]).unwrap();
+    assert_eq!(recorded, Some(rid));
+}
+
 /// U8d: a hint whose rid the log executed fails P1; with its refusal the
 /// barrier is done.
 #[test]

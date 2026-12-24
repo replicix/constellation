@@ -643,9 +643,14 @@ impl View {
                 }
             }
         }
-        let current = self.meta.locks().error_seq(ino);
-        let discarded = current != 0 && self.handles.take_error(fh, ino, current);
+        let discarded = self.takes_error(ino, fh);
         Ok(discarded || self.lost_writes.lock().unwrap().contains(&ino))
+    }
+
+    /// Whether `fh` owes its program an error on `ino`, which it reports now.
+    pub(super) fn takes_error(&self, ino: Ino, fh: constellation_vfs::Fh) -> bool {
+        let current = self.meta.locks().error_seq(ino);
+        current != 0 && self.handles.take_error(fh, ino, current)
     }
 
     /// `fh` reports an `EIO` for another reason (the owner fence, or its

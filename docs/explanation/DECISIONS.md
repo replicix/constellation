@@ -10163,6 +10163,10 @@ were done were lost with it. Then:
   - A write that was replayed as a conflict copy or refused is reported
     by the next fsync of the inode: the divergence is recorded with the
     write's rid (`fwd_diverged`) and survives a restart.
+    So is one that this node answered itself as the holder and whose row
+    its tenure did not ship; one whose reply never left is not. Whoever has the
+    file open when the node learns of the refusal gets `EIO` at the next fsync or
+    close as well, in both modes.
   - The snapshot is fixed when the fsync starts.
   - A refused or conflicted write fails the fsync with a permanent error.
 - `repair abandon` of a sticky or designated stream needs `--force`.

@@ -1319,16 +1319,19 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        // ADR-87: the client of an acknowledged write was told it is
-        // committed; its replay settling refused or as a conflict copy is
-        // what the next `fsync` of the inodes it touched must report. On
-        // record before the refusal is, so a refusal never settles unseen: if
+        // ADR-87: the client of an acknowledged write (by this node's own answer
+        // too) was told it is committed; its replay settling refused or as a
+        // conflict copy is what the next `fsync` of the inodes it touched must
+        // report. On record before the refusal is, so a refusal never settles unseen: if
         // the record cannot be written the entry stays queued and the drain
         // settles it again.
-        if queued.acked && !self.note_fwd_diverged(queued, replica) {
+        if self.was_answered(queued) && !self.note_fwd_diverged(queued, replica) {
             return;
         }
-        let _ = replica.mark_replay_refused(queued.queue_seq, reason.clone());
+        let marked = replica.mark_replay_refused(queued.queue_seq, reason.clone());
+        if marked.is_ok() && self.was_answered(queued) {
+            replica.note_error_on_open_files(&inodes_of(queued, replica));
+        }
         tracing::error!(
             node = self.cfg.node_id,
             rid = ?queued.rid,
@@ -1338,6 +1341,12 @@ impl Core {
         );
         self.stats.replay_conflicts += 1;
         self.try_copy(now, queued, reason, replica, out);
+    }
+
+    /// Whether the client of `queued` was told that it is done, by whichever node:
+    /// not one of another node, nor one whose reply never left.
+    fn was_answered(&self, queued: &StrandedOp) -> bool {
+        queued.acked || !queued.foreign && !self.replay.unacked.contains(&queued.rid)
     }
 
     /// ADR-88: the log says that `queued` is not run again
@@ -1368,7 +1377,7 @@ impl Core {
             self.refuse_replay(now, queued, reason, replica, out);
             return;
         }
-        if queued.acked && !self.note_fwd_diverged(queued, replica) {
+        if self.was_answered(queued) && !self.note_fwd_diverged(queued, replica) {
             return;
         }
         match replica.set_replay_aside(queued.queue_seq, reason) {
@@ -1381,6 +1390,7 @@ impl Core {
                      kept: it is not run, and is kept aside (`status`)"
                 );
                 self.stats.replays_set_aside += 1;
+                replica.note_error_on_open_files(&inodes_of(queued, replica));
             }
             Err(error) => tracing::warn!(
                 node = self.cfg.node_id,
@@ -1395,17 +1405,7 @@ impl Core {
     /// that it settled differently (`Replica::note_fwd_diverged`). `false`:
     /// the record could not be written.
     fn note_fwd_diverged(&mut self, queued: &StrandedOp, replica: &dyn Replica) -> bool {
-        let keys = super::holder::keys_of_op_in(&queued.op, replica);
-        let mut inos: Vec<constellation_fs_core::Ino> = keys
-            .inos
-            .iter()
-            .chain(keys.shared.iter())
-            .copied()
-            .chain(keys.dentries.iter().map(|(parent, _)| *parent))
-            .collect();
-        inos.sort_unstable();
-        inos.dedup();
-        match replica.note_fwd_diverged(queued.rid, &inos) {
+        match replica.note_fwd_diverged(queued.rid, &inodes_of(queued, replica)) {
             Ok(()) => true,
             Err(error) => {
                 tracing::error!(
@@ -2004,6 +2004,20 @@ impl Core {
         }
         Ok(())
     }
+}
+
+/// The inodes that the op of `queued` makes or changes, the directories of its names
+/// included.
+fn inodes_of(queued: &StrandedOp, replica: &dyn Replica) -> Vec<constellation_fs_core::Ino> {
+    let keys = super::holder::keys_of_op_in(&queued.op, replica);
+    let mut inos: Vec<_> = (keys.inos.iter().chain(&keys.shared))
+        .copied()
+        .chain(keys.dentries.iter().map(|(parent, _)| *parent))
+        .chain(created_ino(&queued.op))
+        .collect();
+    inos.sort_unstable();
+    inos.dedup();
+    inos
 }
 
 /// The code a refused mutation is journaled under: its rid's outcome.

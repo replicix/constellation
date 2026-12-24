@@ -1059,10 +1059,24 @@ These are older, per-mount knobs that combine with the policies above:
   answered for by another sequencer (a sticky or designated holder, a placed
   delegate, the root, its backup group included) is in the log it applied,
   as acknowledged. It is the per-call form of Layer C: `--fsync-mode s3` is
-  `ack=s3` for the calls that use it. A forwarded write that was refused or
-  became a conflict copy after it was acknowledged fails the fsync with
-  `EIO`. The fsync waits as long as that write's sequencer cannot reach the
-  bucket.
+  `ack=s3` for the calls that use it. A write that was refused or became a
+  conflict copy after it was acknowledged, by another sequencer or by this node
+  itself as the holder of the lease, fails the fsync with `EIO`. The fsync waits
+  as long as that write's sequencer cannot reach the bucket.
+- In both modes a change that was acknowledged can still be refused later. This
+  does not happen in normal operation: a lease that is released or handed over
+  ships everything first. It takes a crash, a long pause or an outage in which
+  another node took over before the change was in the bucket, and then normally
+  another node that changed the same thing meanwhile. The change is then undone,
+  what was written is kept as a conflict copy, and the node logs an error. Each
+  description that had the file open when the node learned of it gets `EIO` at its
+  next `fsync()` or `close()`, once; for a create or a hard link, that is the new or
+  the linked file as well. A program that closed the file before is not told, nor
+  one that opened it after under `local`. Under `s3` the loss is also on record
+  until an `fsync()` has reported it, across a restart: the first `fsync()` of the
+  file by any program fails, also of one that opened it later, and a description
+  that heard of it at its `close()` can hear of it again there. An `fsync()` of a
+  directory reports a name lost in it only under `s3`.
 - Before plan 39b the two modes were asymmetric: under `local`, an
   `fsync` only uploaded the chunks of writes it published itself, so
   `open` + `fsync` of a file closed under `back` (a PostgreSQL

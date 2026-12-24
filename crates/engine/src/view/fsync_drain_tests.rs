@@ -480,6 +480,103 @@ fn fsync_waiting_for_remote_rows_times_out_eio() {
     node.engine.meta().ack_remote_chunks(&[hash]).unwrap();
 }
 
+/// An acknowledged change that is refused when the node replays it is `EIO` at the next
+/// `fsync` or close of each description that was open then, once, in the default mode
+/// too: whoever answered it.
+#[test]
+fn fsync_local_and_close_report_a_change_that_its_replay_lost() {
+    let node = node(false, crate::writeback::WriteMode::Back);
+    let (v, caller) = (view(&node), Caller::root());
+    let ino = write_and_close(&v, &caller, "f", b"data");
+    write_and_close(&v, &caller, "taken", b"another");
+    let open = || {
+        let cx = cx(OpKind::Open, &caller);
+        Blocking::run(|r| v.open(&cx, ino, OpenFlags::READ, OpenOwner::NONE, r))
+            .unwrap()
+            .fh
+    };
+    let fsync = |fh| {
+        let cx = cx(OpKind::Fsync, &caller);
+        Blocking::run(|r| v.fsync(&cx, ino, fh, Durability::Configured, r)).map_err(|e| e.code())
+    };
+    let close = |fh| {
+        let cx = cx(OpKind::Flush, &caller);
+        let owner = constellation_vfs::LockOwner(0);
+        Blocking::run(|r| v.flush(&cx, ino, fh, owner, r)).map_err(|e| e.code())
+    };
+    let (synced, closed) = (open(), open());
+    let op = constellation_meta::MutateOp::Link {
+        ino,
+        parent: v.view_root(),
+        name: "taken".into(),
+    };
+    let rid = constellation_meta::Rid {
+        node: node.engine.node_id(),
+        incarnation: 1,
+        seq: 1 << 30,
+    };
+    let meta = node.engine.meta();
+    let tag = constellation_meta::locks::LockTag::NONE;
+    meta.queue_replay(rid, &op, &tag).unwrap();
+    super::foreign_file_restart_tests::wait_for("the refusal", || meta.locks().error_seq(ino) > 0);
+    let (lost, late) = (Err(constellation_types::Code::Io), open());
+    assert_eq!((fsync(synced), fsync(synced)), (lost, Ok(())));
+    assert_eq!((close(closed), close(closed)), (lost, Ok(())));
+    assert_eq!(fsync(late), Ok(()), "opened after the refusal");
+}
+
+/// The same for a create: the program that made the file and has it open, still empty,
+/// is told that it is gone.
+#[test]
+fn fsync_and_close_report_a_create_that_its_replay_lost() {
+    let node = node(false, crate::writeback::WriteMode::Back);
+    let (v, caller) = (view(&node), Caller::root());
+    write_and_close(&v, &caller, "taken", b"another");
+    let create = |name| {
+        let flags = OpenFlags::READ | OpenFlags::WRITE;
+        let (cx, none) = (cx(OpKind::Create, &caller), OpenOwner::NONE);
+        let root = v.view_root();
+        let (entry, opened) =
+            Blocking::run(|r| v.create(&cx, root, Name::new(name), 0o100644, flags, none, r))
+                .unwrap();
+        (entry.attr.ino, opened.fh)
+    };
+    let (synced, closed) = (create("synced"), create("closed"));
+    let meta = node.engine.meta();
+    for (n, (ino, _)) in [synced, closed].into_iter().enumerate() {
+        let op = constellation_meta::MutateOp::Create {
+            parent: v.view_root(),
+            name: "taken".into(),
+            ino,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let rid = constellation_meta::Rid {
+            node: node.engine.node_id(),
+            incarnation: 1,
+            seq: (1 << 30) + n as u64,
+        };
+        let tag = constellation_meta::locks::LockTag::NONE;
+        meta.queue_replay(rid, &op, &tag).unwrap();
+        super::foreign_file_restart_tests::wait_for("the refusal", || {
+            meta.locks().error_seq(ino) > 0
+        });
+    }
+    let fsync = |(ino, fh)| {
+        let cx = cx(OpKind::Fsync, &caller);
+        Blocking::run(|r| v.fsync(&cx, ino, fh, Durability::Configured, r)).map_err(|e| e.code())
+    };
+    let close = |(ino, fh)| {
+        let cx = cx(OpKind::Flush, &caller);
+        let owner = constellation_vfs::LockOwner(0);
+        Blocking::run(|r| v.flush(&cx, ino, fh, owner, r)).map_err(|e| e.code())
+    };
+    let lost = Err(constellation_types::Code::Io);
+    assert_eq!((fsync(synced), fsync(synced)), (lost, Ok(())));
+    assert_eq!((close(closed), close(closed)), (lost, Ok(())));
+}
+
 /// Plan 39b's measurement (run by hand: `cargo test --release -p
 /// constellation-engine --lib -- --ignored --nocapture
 /// fsync_with_nothing_pending_cost`): an `fsync` of a file with nothing
