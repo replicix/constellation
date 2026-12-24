@@ -121,8 +121,8 @@ use crate::store::local::{self, GroupOn, LogPrefixView, RowCommit};
 use crate::store::read_faults;
 use crate::store::store_fault::FaultRow;
 use crate::store::{
-    adjust_usage_tx, counter_add_tx, counter_get, counter_set_tx, kv_get_tx, kv_set_tx, misc, ns,
-    Meta, UsageTracker, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ, KV_NODE_PREFIX,
+    adjust_usage_tx, counter_add_tx, counter_get, counter_set_tx, kv_get_tx, misc, ns, Meta,
+    UsageTracker, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ, KV_NODE_PREFIX,
     KV_PENDING_REPLAY_COUNT, KV_PENDING_REPLAY_GEN, KV_SPEC_FLOOR, KV_SPEC_LIVE_COUNT,
     KV_UNCAPTURED_TX_COUNT, KV_UNDECIDED_REPLAY_COUNT,
 };
@@ -9624,7 +9624,7 @@ impl Meta {
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
         for gen in &gens {
             let back = synced.get(gen).copied().unwrap_or(0);
-            kv_set_tx(
+            crate::store::kv_set_tx(
                 &mut tx,
                 &self.local,
                 &local::deleg_idx_key(*gen),
