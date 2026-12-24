@@ -4,6 +4,8 @@
 
 use super::backup_crash::backup_lease;
 use super::c1_counted::{holder, reconfigure};
+use super::kept::{KeptAnswer, KeptUnion, Target};
+use super::seal_tail::{FetchedTail, KeptSeal};
 use super::*;
 use constellation_meta::BackupTx;
 
@@ -1234,6 +1236,29 @@ fn a_backup_with_two_copies_that_differ_does_not_answer() {
     assert_eq!(stored(&d.b), [4, 5]);
 }
 
+/// What the backup itself hands to a claim, its own or another node's.
+fn hands_over(d: &mut Died) -> KeptSeal {
+    let of = (d.theirs.config_version, &d.theirs.renewal_key());
+    d.b.core.seal_kept_hold((1, 1), 1, of, false, &d.b.meta)
+}
+
+/// The same before any other node's copy is looked at: it hands nothing over, not one
+/// of the two.
+#[test]
+fn two_copies_that_differ_are_not_handed_over() {
+    for differ in [false, true] {
+        let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+        let records = row(if differ { 40 } else { 4 }).records;
+        let n = &d.b.meta;
+        n.install_streamed_committed(1, 1, 4, 4, &records, true, (0, 0))
+            .unwrap();
+        let answer = hands_over(&mut d);
+        let unreadable = matches!(answer, KeptSeal::Unreadable);
+        let diverged = d.b.core.stats.kept_diverged;
+        assert_eq!((unreadable, diverged), (differ, u64::from(differ)));
+    }
+}
+
 /// Change 4 as the journal has it, a file's create, and a copy of it without its outcome,
 /// as one can be that a node made from the reply to its own request.
 fn with_and_without_outcome() -> [BackupTx; 2] {
@@ -1289,6 +1314,65 @@ fn a_copy_without_the_outcome_is_of_the_same_change() {
             assert_eq!(shipped(&d.b, &put).0, [3, 4, 5], "{which}");
             assert_eq!(d.b.core.stats.kept_diverged, 0, "{which}");
         }
+    }
+}
+
+/// A backup with a copy that lacks the outcome and one that has it hands the latter over,
+/// whichever of them it stored as the backup.
+#[test]
+fn a_backup_hands_the_copy_with_the_outcome_over() {
+    let [whole, part] = with_and_without_outcome();
+    for (tail, copy) in [(&whole, &part), (&part, &whole)] {
+        let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+        let role = d.b.core.bk.role.expect("a backup");
+        d.b.meta.backup_clear().unwrap();
+        d.b.meta.backup_append(1, &[tail.clone(), row(5)]).unwrap();
+        d.b.meta.set_backup_role(role).unwrap();
+        d.b.meta
+            .install_streamed_committed(1, 1, 4, 4, &copy.records, true, copy.origin)
+            .unwrap();
+        let KeptSeal::Held { txs, .. } = hands_over(&mut d) else {
+            panic!("no answer");
+        };
+        let of_4 = txs.iter().find(|t| t.first == 4).expect("row 4");
+        assert_eq!(of_4.records, whole.records);
+    }
+}
+
+/// The claim fetched the group's tail before, and this node stored it: copies of the same
+/// rows above a gap hold nothing up. They do if one of them is not stored here.
+#[test]
+fn copies_above_a_gap_that_the_fetched_tail_has_hold_nothing_up() {
+    for (stored, goes_on) in [(&[4, 5][..], true), (&[4], false)] {
+        let mut d = Died::new([stored, &[4, 5]], 0);
+        d.b.core.bk.fetched.push(FetchedTail {
+            epoch: 1,
+            config_version: 2,
+            members: vec![2, 4],
+            through: 5,
+            kept_owner: None,
+        });
+        let answer = KeptAnswer {
+            txs: vec![row(4), row(5)],
+            through: 5,
+            done: true,
+            ..KeptAnswer::default()
+        };
+        d.b.core.bk.kept_union = Some(KeptUnion {
+            prev: d.theirs.clone(),
+            targets: vec![Target {
+                tenure: (1, 1),
+                union: None,
+                own: false,
+            }],
+            answers: [((0, 4, 1), answer)].into(),
+            partial: false,
+            force: false,
+        });
+        let now = d.b.clk();
+        let on = d.b.core.kept_install(now, &d.b.meta, &mut Vec::new());
+        let waits = d.b.core.stats.kept_gap_waits;
+        assert_eq!((on, waits), (goes_on, u64::from(!goes_on)), "{stored:?}");
     }
 }
 
