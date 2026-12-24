@@ -452,6 +452,8 @@ pub struct Engine {
     /// By view, the files whose writes it could not publish when it closed
     /// ([`Self::close_view`]): lost, so the shutdown is not a clean one.
     unpublished: Mutex<BTreeMap<u64, Vec<String>>>,
+    /// [`Self::begin_stop`].
+    stopping: Arc<AtomicBool>,
     /// Plan 31 C8: the host's lifecycle events, applied.
     lifecycle: Arc<crate::lifecycle::Lifecycle>,
 }
@@ -2096,6 +2098,7 @@ impl Engine {
             drop_sessions_deferred: AtomicU64::new(0),
             shutdown_error: Mutex::new(None),
             unpublished: Mutex::default(),
+            stopping: Arc::default(),
         })
     }
 
@@ -2201,18 +2204,12 @@ impl Engine {
                     tx: self.sync_tx.clone(),
                     lease: self.lease.clone(),
                 };
-                let forwards = self.core_status.lock().unwrap().authority.forwards();
-                let lease_wait = if forwards {
-                    Duration::ZERO
-                } else {
-                    crate::control_ack::CLONE_LEASE_WAIT
-                };
                 ack.clone_snapshot(
                     &self.rt,
                     &self.snapshots,
                     (source_path, snapshot_name),
                     &destination,
-                    lease_wait,
+                    &self.clone_lease_wait(),
                 )
                 .map_err(|error| {
                     if spec.ephemeral && crate::control_ack::is_unknown(&error) {
@@ -2585,6 +2582,36 @@ impl Engine {
 
     pub fn drop_sessions_deferred(&self) -> u64 {
         self.drop_sessions_deferred.load(Ordering::Relaxed)
+    }
+
+    /// How a clone made here waits for the write lease.
+    pub(crate) fn clone_lease_wait(&self) -> crate::control_ack::LeaseWait {
+        let forwards = self.core_status.lock().unwrap().authority.forwards();
+        crate::control_ack::LeaseWait {
+            longest: if forwards {
+                Duration::ZERO
+            } else {
+                crate::control_ack::CLONE_LEASE_WAIT
+            },
+            stopping: self.stopping.clone(),
+        }
+    }
+
+    /// The node is to end, before [`Self::shutdown`]: a view that is being opened
+    /// waits for no other node any more.
+    pub fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// The node goes on after all: its host could not end it.
+    pub fn cancel_stop(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the node is to end ([`Self::begin_stop`]) or [`Self::shutdown`] was called:
+    /// a host takes no new view.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst) || self.is_shutting_down()
     }
 
     /// Whether [`Self::shutdown`] has begun (new views are refused).

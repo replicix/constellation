@@ -136179,6 +136179,29 @@ mod late_fast_path_tests {
         }
     }
 
+    /// The rule needs no caller's help: without the lease no row of this node's own is
+    /// written, also by a write that names nothing that admitted it.
+    #[test]
+    fn a_write_that_nothing_admitted_needs_the_lease() {
+        let mut h = Harness::new(1);
+        h.core.start(h.clk(), &h.meta, &mut Vec::new());
+        let run = |h: &Harness, seq| {
+            constellation_meta::execute_mutate(&h.meta, &h.create("f"), Some(h.rid(seq)))
+        };
+        let refused = run(&h, 1);
+        assert!(
+            matches!(refused, Err(MetaError::NotAdmitted)),
+            "{refused:?}"
+        );
+        assert_eq!(
+            constellation_meta::MetaStore::journal_len(&h.meta).unwrap(),
+            0
+        );
+        assert_eq!(h.meta.session().stats().refused_at_write, 1);
+        h.hold(1, None);
+        run(&h, 2).unwrap();
+    }
+
     /// Node 1 leads with `file` in the log and an unshipped row, and is deposed. Then
     /// `late` runs on its fast path. The next root's segment has `theirs`, confirmed to
     /// a client there, and node 1 takes the lease again. Returns node 1 and whether

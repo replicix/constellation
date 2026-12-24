@@ -126,6 +126,17 @@ pub enum ReleaseHold {
     Floor(std::time::Duration),
 }
 
+/// Why [`LeaseView::admit_command`] admitted nothing.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NoLease {
+    /// Not now; a later request may get it.
+    #[error("{0}")]
+    Refused(String),
+    /// Never again in this process.
+    #[error("the sync task has stopped")]
+    Stopped,
+}
+
 /// A new mutation admitted through [`LeaseView::admit`]: counted in
 /// flight until dropped, so a release that raised its flag after the
 /// admission waits for this mutation's journal row before its CAS.
@@ -334,21 +345,25 @@ impl LeaseView {
     pub(crate) async fn admit_command(
         &self,
         sync: &tokio::sync::mpsc::UnboundedSender<crate::sync::SyncRequest>,
-    ) -> Result<AdmitGuard<'_>, String> {
+    ) -> Result<AdmitGuard<'_>, NoLease> {
         if let Some(admitted) = self.admit() {
             return Ok(admitted);
         }
         let (reply, receive) = tokio::sync::oneshot::channel();
         sync.send(crate::sync::SyncRequest::Acquire { reply })
-            .map_err(|_| "sync task is not running".to_string())?;
+            .map_err(|_| NoLease::Stopped)?;
         let progress = receive
             .await
-            .map_err(|_| "lease acquisition stopped".to_string())??;
+            .map_err(|_| NoLease::Stopped)?
+            .map_err(NoLease::Refused)?;
         if !progress.acquired {
-            return Err(format!(
-                "subtree write lease is held by another node (node {})",
-                progress.holder
-            ));
+            let holder = match progress.holder {
+                0 => String::new(),
+                node => format!(" (node {node})"),
+            };
+            return Err(NoLease::Refused(format!(
+                "subtree write lease is held by another node{holder}"
+            )));
         }
         let deadline = tokio::time::Instant::now() + ADMIT_WAIT;
         loop {
@@ -356,7 +371,9 @@ impl LeaseView {
                 return Ok(admitted);
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("the write lease is not open for changes yet; try again".into());
+                return Err(NoLease::Refused(
+                    "the write lease is not open for changes yet; try again".into(),
+                ));
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

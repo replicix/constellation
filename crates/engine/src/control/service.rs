@@ -199,21 +199,19 @@ impl EngineControl {
         }
     }
 
-    /// `clone.create` is a namespace mutation: take the root write lease
-    /// (the clone's inodes are written here, under it) and force the
-    /// subtree's pending data + journal through before reading the source.
-    /// (`quota.set` takes only the lease, [`Self::acquire_write_lease`].)
+    /// Force the subtree's pending data and journal through before a clone
+    /// reads its source, under the root write lease that the caller has
+    /// taken. (`quota.set` takes only the lease.)
     /// Snapshot rows do *not* come through here — they execute at
     /// whichever node holds the lease ([`Self::snapshot_batch`], plan 32
     /// Step 0.1), so taking, deleting or holding a snapshot never moves
     /// it.
-    pub(crate) fn acquire_namespace_barrier(&self, path: &str) -> std::result::Result<(), String> {
+    pub(crate) fn namespace_barrier(&self, path: &str) -> std::result::Result<(), String> {
         let ino = self
             .meta
             .resolve_path(path)
             .map_err(|error| error.to_string())?
             .unwrap_or(constellation_fs_core::types::ROOT_INO);
-        self.acquire_write_lease()?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         self.sync_tx
             .send(sync::SyncRequest::Barrier {
@@ -225,24 +223,6 @@ impl EngineControl {
         tokio::task::block_in_place(|| self.rt.block_on(receive))
             .map_err(|_| "snapshot barrier stopped".to_string())?
             .map_err(String::from)
-    }
-
-    /// Take the write lease for a control-plane metadata mutation that is
-    /// journaled like any other (`quota.set`), without
-    /// [`Self::acquire_namespace_barrier`]'s drain: holding the lease is
-    /// what makes the local journal record shippable, and nothing is
-    /// observed or published that pending writes would need to be part of.
-    pub(crate) fn acquire_write_lease(&self) -> std::result::Result<(), String> {
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        self.sync_tx
-            .send(sync::SyncRequest::Acquire { reply })
-            .map_err(|_| "sync task is not running".to_string())?;
-        let progress = tokio::task::block_in_place(|| self.rt.block_on(receive))
-            .map_err(|_| "lease acquisition stopped".to_string())??;
-        if !progress.acquired {
-            return Err("subtree write lease is held by another node".into());
-        }
-        Ok(())
     }
 
     /// What the answer of a call that journals its rows here waits with.
@@ -2077,15 +2057,12 @@ impl EngineControl {
         destination: &str,
     ) -> std::result::Result<String, String> {
         let (path, name) = snapshot::split_selector(selector).map_err(|error| error.to_string())?;
-        self.acquire_namespace_barrier(&path)?;
+        let (ack, wait) = (self.control_ack(), self.engine.clone_lease_wait());
+        let source = (path.as_str(), name.as_str());
         tokio::task::block_in_place(|| {
-            self.control_ack().clone_snapshot(
-                &self.rt,
-                &self.snapshots,
-                (&path, &name),
-                destination,
-                crate::control_ack::CLONE_LEASE_WAIT,
-            )
+            drop(ack.lease_for_clone(&self.rt, source, &wait)?);
+            self.namespace_barrier(&path)?;
+            ack.clone_snapshot(&self.rt, &self.snapshots, source, destination, &wait)
         })
     }
 
@@ -2303,7 +2280,7 @@ impl EngineControl {
     pub(crate) fn set_quota(&self, max_bytes: Option<u64>) -> std::result::Result<String, String> {
         use constellation_meta::MetaStore;
         // The lease, not a barrier. This used to run `snapshot_barrier("/")`
-        // (since renamed `acquire_namespace_barrier`) first, which then
+        // (since renamed `namespace_barrier`) first, which then
         // waited for the node's *whole* journal backlog to reach zero
         // within one sync round and failed the call ("journal not
         // shipped: no lease") whenever concurrent writes kept it nonzero —
@@ -2323,7 +2300,8 @@ impl EngineControl {
         // answer keeps open for good.
         let admitted = tokio::task::block_in_place(|| {
             self.rt.block_on(self.lease.admit_command(&self.sync_tx))
-        })?;
+        })
+        .map_err(|why| why.to_string())?;
         let ack = self.control_ack();
         let (set, waits) = ack.journal(Some(admitted), || self.meta.set_quota(max_bytes));
         set.map_err(|e| format!("{e:#}"))?;

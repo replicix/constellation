@@ -10,16 +10,25 @@
 //! this node's journal and may still reach the log, or be lost with the node.
 //! The caller is told so, and how to check ([`OutcomeUnknown`]).
 
-use crate::lease::{AdmitGuard, LeaseView};
+use crate::lease::{AdmitGuard, LeaseView, NoLease};
 use crate::snapshot::SnapshotManager;
 use crate::sync::SyncRequest;
 use crate::view::{AckPath, FastAck};
 use constellation_meta::{Meta, MetaError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a clone waits for the write lease.
 pub(crate) const CLONE_LEASE_WAIT: Duration = Duration::from_secs(30);
+
+/// How a clone waits for the write lease.
+pub(crate) struct LeaseWait {
+    /// None at a node that no other one hands the lease to.
+    pub(crate) longest: Duration,
+    /// The node ends: the wait does too.
+    pub(crate) stopping: Arc<AtomicBool>,
+}
 
 /// How long it waits for its name while another node may still write there.
 const CLONE_NAME_WAIT: Duration = Duration::from_secs(30);
@@ -129,29 +138,21 @@ impl ControlAck {
     }
 
     /// Clone a snapshot to `destination` under the write lease, and answer once the
-    /// clone is as safe as an acknowledged mutation. Blocks the thread. `lease_wait`:
-    /// none at a node that no other one hands the lease to.
+    /// clone is as safe as an acknowledged mutation. Blocks the thread.
     pub(crate) fn clone_snapshot(
         &self,
         rt: &tokio::runtime::Handle,
         snapshots: &SnapshotManager,
         (path, name): (&str, &str),
         destination: &str,
-        lease_wait: Duration,
+        lease_wait: &LeaseWait,
     ) -> Result<String, String> {
         let source = rt
             .block_on(snapshots.read_clone(path, name))
             .map_err(|error| format!("{error:#}"))?;
-        let lease_by = Instant::now() + lease_wait;
         let name_by = Instant::now() + CLONE_NAME_WAIT;
         let (result, waits) = loop {
-            let admitted = rt.block_on(self.lease_for_clone(lease_by)).map_err(|why| {
-                format!(
-                    "nothing was cloned: {why}. If another node has the write lease, run \
-                     `constellation clone <filesystem>:{path}@{name} <destination>` there, \
-                     then mount <destination> here"
-                )
-            })?;
+            let admitted = self.lease_for_clone(rt, (path, name), lease_wait)?;
             let (result, waits) = self.journal(Some(admitted), || {
                 snapshots.write_clone(&source, destination)
             });
@@ -177,17 +178,35 @@ impl ControlAck {
         result.map_err(|error| format!("{error:#}"))
     }
 
-    /// The write lease, asked for until `deadline`: another node that holds it hands it
-    /// over once it has heard of the request, which without P2P is later than its answer.
-    async fn lease_for_clone(&self, deadline: Instant) -> Result<AdmitGuard<'_>, String> {
-        loop {
-            match self.lease.admit_command(&self.tx).await {
-                Err(_) if Instant::now() < deadline => {
-                    tokio::time::sleep(CLONE_LEASE_RETRY).await;
+    /// The write lease for a clone of the snapshot `path@name`. Blocks the thread. Another
+    /// node that holds it hands it over once it has heard of the request, which without
+    /// P2P is later than its answer: asked for again until `wait` ends.
+    pub(crate) fn lease_for_clone(
+        &self,
+        rt: &tokio::runtime::Handle,
+        (path, name): (&str, &str),
+        wait: &LeaseWait,
+    ) -> Result<AdmitGuard<'_>, String> {
+        let deadline = Instant::now() + wait.longest;
+        let admitted = rt.block_on(async {
+            loop {
+                let refused = match self.lease.admit_command(&self.tx).await {
+                    Err(NoLease::Refused(why)) => NoLease::Refused(why),
+                    decided => return decided,
+                };
+                if wait.stopping.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    return Err(refused);
                 }
-                admitted => return admitted,
+                tokio::time::sleep(CLONE_LEASE_RETRY).await;
             }
-        }
+        });
+        admitted.map_err(|why| {
+            format!(
+                "nothing was cloned: {why}. If another node has the write lease, run \
+                 `constellation clone <filesystem>:{path}@{name} <destination>` there, \
+                 then mount <destination> here"
+            )
+        })
     }
 
     /// Wait until no other node answers from a read delegation that `destination` is not
@@ -470,5 +489,36 @@ pub(crate) mod tests {
         let (ack, _requests) = holder();
         let ((), waits) = ack.journal(None, || ack.meta.set_holder_epoch(3));
         assert!(matches!(waits, FastAck::InDoubt), "{waits:?}");
+    }
+
+    /// A clone waits for the lease only while somebody can hand it over: not when the sync
+    /// task is gone, and not when the node ends.
+    #[test]
+    fn a_node_that_ends_does_not_wait_for_the_lease() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for sync_task_gone in [true, false] {
+            let (ack, mut requests) = holder();
+            depose(&ack);
+            let wait = LeaseWait {
+                longest: CLONE_LEASE_WAIT,
+                stopping: Arc::new(AtomicBool::new(false)),
+            };
+            let stopping = wait.stopping.clone();
+            let core = std::thread::spawn(move || {
+                while let (false, Some(request)) = (sync_task_gone, requests.blocking_recv()) {
+                    if let SyncRequest::Acquire { reply } = request {
+                        let _ = reply.send(Ok(crate::sync::AcquireProgress::busy(0, 1)));
+                        stopping.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+            let asked = Instant::now();
+            let refused = ack.lease_for_clone(rt.handle(), ("/", "s"), &wait);
+            let why = refused.err().expect("a lease");
+            assert!(asked.elapsed() < CLONE_LEASE_WAIT / 2, "it waited: {why}");
+            assert!(!why.contains("node 0"), "{why}");
+            drop(ack);
+            core.join().unwrap();
+        }
     }
 }

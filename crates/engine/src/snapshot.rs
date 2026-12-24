@@ -1602,7 +1602,12 @@ mod tests {
         assert!(manager.hold("/vol@nope", true, None, false).await.is_err());
     }
 
-    const WAIT: std::time::Duration = crate::control_ack::CLONE_LEASE_WAIT;
+    fn wait() -> crate::control_ack::LeaseWait {
+        crate::control_ack::LeaseWait {
+            longest: crate::control_ack::CLONE_LEASE_WAIT,
+            stopping: Arc::default(),
+        }
+    }
 
     /// Another node writes where the clone goes, under a delegation. The clone takes
     /// that back first: what the node has confirmed there keeps its name. If the
@@ -1675,7 +1680,7 @@ mod tests {
                 &manager,
                 ("/source", "before"),
                 "/d/copy",
-                WAIT,
+                &wait(),
             );
             drop(ack);
             assert_eq!(core.join().unwrap(), 1);
@@ -1727,8 +1732,13 @@ mod tests {
                 asked
             }
         });
-        let cloned =
-            ack.clone_snapshot(rt.handle(), &manager, ("/source", "before"), "/copy", WAIT);
+        let cloned = ack.clone_snapshot(
+            rt.handle(),
+            &manager,
+            ("/source", "before"),
+            "/copy",
+            &wait(),
+        );
         drop(ack);
         assert!(cloned.is_ok(), "{cloned:?}");
         assert_eq!(core.join().unwrap(), 2);
@@ -1783,7 +1793,7 @@ mod tests {
                 &manager,
                 ("/source", "before"),
                 "/d/copy/",
-                WAIT,
+                &wait(),
             );
             assert_eq!(cloned.is_ok(), made, "{cloned:?}");
             assert!(!meta.read_delegations().has_live_grant(now()));

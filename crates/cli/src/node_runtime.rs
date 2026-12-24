@@ -705,34 +705,7 @@ impl NodeRuntime {
                         );
                     }
                     let drain = node.clone();
-                    std::thread::spawn(move || {
-                        // Every view is asked first, then waited for: a
-                        // view still in use (a file open on it) ends only
-                        // when that is closed, and must not keep the
-                        // others mounted meanwhile.
-                        let ends: Vec<_> = drain
-                            .mount_ids()
-                            .into_iter()
-                            .filter_map(|id| match drain.request_detach(id) {
-                                Ok(ended) => Some(ended),
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "signal-triggered unmount failed");
-                                    None
-                                }
-                            })
-                            .collect();
-                        let mut closing = false;
-                        for ended in ends {
-                            closing |= ended.wait(None).unwrap_or(false);
-                        }
-                        // A persistent node outlives its last view, so the
-                        // signal itself is what ends it.
-                        if drain.persistent {
-                            let _ = drain.shutdown();
-                        } else if closing {
-                            drain.wait_stopped();
-                        }
-                    });
+                    std::thread::spawn(move || drain.unmount_all_and_end());
                     // A second signal during the post-unmount drain aborts immediately
                     // so a hung ship/upload cannot trap the process forever.
                     tokio::select! {
@@ -817,7 +790,7 @@ impl NodeRuntime {
         // thread starting that shutdown: a view admitted here keeps the
         // node up, one refused finds a successor daemon.
         let _slot = self.admit_view()?;
-        if self.shutdown_started.load(Ordering::SeqCst) || self.engine.is_shutting_down() {
+        if self.shutdown_started.load(Ordering::SeqCst) || self.engine.is_stopping() {
             bail!("{SHUTTING_DOWN}");
         }
         let ViewConfig {
@@ -926,7 +899,7 @@ impl NodeRuntime {
                 forget: Box::new(move || crate::daemon_lock::forget_probe_mount(&forget_dir)),
             },
         );
-        Ok(self.serve_session(
+        let id = self.serve_session(
             session,
             fs,
             SessionInfo {
@@ -941,7 +914,16 @@ impl NodeRuntime {
                 qos,
                 confine_links,
             },
-        ))
+        );
+        // A signal unmounts the views it finds. It came before this one was among them,
+        // or found it too.
+        if self.engine.is_stopping() {
+            let removed = self.remove_mount(id);
+            if removed.is_ok() || !self.stays_up_with(id) {
+                bail!("{SHUTTING_DOWN}");
+            }
+        }
+        Ok(id)
     }
 
     /// Admits a view to be added, or refuses it once the node is closing.
@@ -1256,6 +1238,47 @@ impl NodeRuntime {
                 "unmount request failed, but the view is unmounted or ending anyway");
         }
         Ok(ended)
+    }
+
+    /// What a signal asks for: every view is unmounted, and the node ends with the last
+    /// one (a persistent node ends in any case).
+    fn unmount_all_and_end(&self) {
+        // Before the views are looked up: one that is still being added ends itself
+        // (`add_mount_from`).
+        self.engine.begin_stop();
+        // Every view is asked first, then waited for: a view still in use (a file open
+        // on it) ends only when that is closed, and must not keep the others mounted
+        // meanwhile.
+        let mut ends = Vec::new();
+        for id in self.mount_ids() {
+            match self.request_detach(id) {
+                Ok(ended) => ends.push(ended),
+                Err(e) => {
+                    tracing::warn!(error = %e, "signal-triggered unmount failed");
+                    self.stays_up_with(id);
+                }
+            }
+        }
+        let mut closing = false;
+        for ended in ends {
+            closing |= ended.wait(None).unwrap_or(false);
+        }
+        // A persistent node outlives its last view, so the signal itself is what ends it.
+        if self.persistent {
+            let _ = self.shutdown();
+        } else if closing {
+            self.wait_stopped();
+        }
+    }
+
+    /// The unmount of view `id` failed while the node was to end. If the view is still
+    /// served, so is the node, and it takes new views again: whether that is so.
+    fn stays_up_with(&self, id: MountId) -> bool {
+        let stays = !self.persistent && self.mounts.lock().unwrap().contains_key(&id);
+        if stays {
+            self.engine.cancel_stop();
+        }
+        stays
     }
 
     /// [`Self::detach_view`], then, if that was the last view, wait for
@@ -2162,6 +2185,92 @@ pub(crate) mod tests {
         );
         node.wait_stopped();
         waiter.join().unwrap();
+    }
+
+    /// A signal that comes while the node's first view is still being added finds none
+    /// to unmount. The view must not come up afterwards and stay.
+    #[test]
+    fn a_signal_during_the_first_mount_ends_the_node() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let store = ChunkStore::new(
+                rt.block_on(crate::backend::open_backend(&backend))
+                    .expect("open backend"),
+            );
+            rt.block_on(store.create_fs(&FsMeta::new(1024 * 1024, "raw")))
+                .expect("create_fs");
+        }
+        let mnt = root.path().join("mnt");
+        std::fs::create_dir_all(&mnt).unwrap();
+        let node = start_node(rt.handle(), &backend, root.path().join("state"));
+        // Holds the mount up right after its view is open.
+        let status = node.status.lock().unwrap();
+        let daemon = {
+            let (node, mnt) = (node.clone(), mnt.clone());
+            // As `mount` does.
+            std::thread::spawn(move || {
+                if node.add_mount(view("/", mnt)).is_err() {
+                    let _ = node.shutdown();
+                }
+            })
+        };
+        assert!(eventually(Duration::from_secs(20), || {
+            node.gate.lock().unwrap().adding == 1
+        }));
+        node.deliver_signal(SIGINT);
+        std::thread::sleep(Duration::from_millis(500));
+        drop(status);
+        daemon.join().unwrap();
+        let ended = eventually(Duration::from_secs(20), || *node.stopped.0.lock().unwrap());
+        let mounts: Vec<MountId> = node.mounts.lock().unwrap().keys().copied().collect();
+        for id in mounts {
+            let _ = node.remove_mount(id);
+        }
+        assert!(ended, "the node went on serving after the signal");
+    }
+
+    /// A signal whose unmount is refused (here: an upgrade is under way, which then
+    /// fails) leaves the view served. The node must take new views as before.
+    #[test]
+    fn a_node_that_a_signal_could_not_end_takes_new_views() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let store = ChunkStore::new(
+                rt.block_on(crate::backend::open_backend(&backend))
+                    .expect("open backend"),
+            );
+            rt.block_on(store.create_fs(&FsMeta::new(1024 * 1024, "raw")))
+                .expect("create_fs");
+        }
+        let (first, second) = (root.path().join("first"), root.path().join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let node = start_node(rt.handle(), &backend, root.path().join("state"));
+        let first = node.add_mount(view("/", first)).expect("mount");
+        assert!(node.handover.begin());
+        node.unmount_all_and_end();
+        node.handover.finish(None);
+        assert_eq!(node.mount_ids(), [first], "the view stays");
+        let second = node.add_mount(view("/", second));
+        if let Ok(id) = second {
+            node.remove_mount(id).unwrap();
+        }
+        // The next signal ends it.
+        node.unmount_all_and_end();
+        assert!(*node.stopped.0.lock().unwrap());
+        second.expect("a new view");
     }
 
     /// The storm-hang follow-up: a final flush that cannot ship what the
