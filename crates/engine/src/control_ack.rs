@@ -97,7 +97,7 @@ impl ControlAck {
             return FastAck::InDoubt;
         }
         constellation_meta::clear_last_journaled();
-        self.path().fast_ack_target()
+        self.path().fast_ack_target(self.meta.holder_epoch())
     }
 
     /// Run `write`, which journals at most one transaction and does so on
@@ -112,6 +112,7 @@ impl ControlAck {
         write: impl FnOnce() -> T,
     ) -> (T, FastAck) {
         constellation_meta::clear_last_journaled();
+        let epoch = self.meta.holder_epoch();
         let result = match &admitted {
             Some(admitted) => {
                 constellation_meta::with_admission(admitted.admission(&self.lease), write)
@@ -119,7 +120,7 @@ impl ControlAck {
             None => write(),
         };
         // (Before a release that waits for this write can go on.)
-        let waits = match self.path().fast_ack_target() {
+        let waits = match self.path().fast_ack_target(epoch) {
             FastAck::Now if !self.lease.usable() => FastAck::InDoubt,
             waits => waits,
         };
@@ -461,5 +462,13 @@ pub(crate) mod tests {
         drop(rx);
         let ((), waits) = ack.journal(ack.lease.admit(), || change(&ack));
         assert_eq!(ack.wait(waits, "x"), UNKNOWN);
+    }
+
+    /// A command that changed nothing rests on what it found, in the tenure it ran in.
+    #[test]
+    fn what_was_found_in_an_earlier_tenure_is_in_doubt() {
+        let (ack, _requests) = holder();
+        let ((), waits) = ack.journal(None, || ack.meta.set_holder_epoch(3));
+        assert!(matches!(waits, FastAck::InDoubt), "{waits:?}");
     }
 }

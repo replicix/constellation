@@ -1777,6 +1777,7 @@ impl View {
             let rid = self.sync.as_ref().map(|h| h.own_rid(h.new_rid()));
             let floor = ws.floor;
             constellation_meta::clear_last_journaled();
+            let epoch = self.meta.holder_epoch();
             let under = admitted.as_ref().zip(view.as_ref());
             let committed = self.commit_manifest_local(
                 rid.as_ref().map(|own| own.rid),
@@ -1791,7 +1792,7 @@ impl View {
             // the commit is in doubt: that may be the file's again.)
             ws.floor = floor;
             let target = match (&committed, &self.sync) {
-                (Ok(Some(_)), Some(h)) => self.fast_ack_target(h),
+                (Ok(Some(_)), Some(h)) => self.fast_ack_target(h, epoch),
                 _ => super::write_gate::FastAck::Now,
             };
             drop(owned);

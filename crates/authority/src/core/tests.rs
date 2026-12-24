@@ -65379,6 +65379,148 @@ mod persisted_floor {
     }
 }
 
+/// The FUSE fast path of the holder of epoch 1 journaled the create of `/a` as an
+/// `Archive` row and has not answered it. Returns its rid and the op.
+fn unanswered_archive_create() -> (Harness, Rid, MutateOp) {
+    use constellation_meta::{GroupOn, RowCommit};
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let archive = RowCommit::group(1, GroupOn::Archive);
+    h.meta.session().set_durable(true, 0, false, archive, false);
+    let (rid, op) = (h.rid(1), h.create("a"));
+    constellation_meta::execute_mutate(&h.meta, &op, Some(rid)).unwrap();
+    let class = h.meta.journal_classes_of_rid(rid).unwrap();
+    assert_eq!(class, vec![archive]);
+    h.core.lease.released();
+    (h, rid, op)
+}
+
+/// Node 1 claims the lease that `holder` let run out in `epoch`: a new tenure, for its
+/// own lease too, which it had sealed. The op of `rid` comes to the core in doubt while
+/// the claim's gate is still open. What it is answered.
+fn in_doubt_across_a_claim(
+    h: &mut Harness,
+    (holder, epoch): (NodeId, Epoch),
+    rid: Rid,
+    op: MutateOp,
+) -> Vec<ClientReply> {
+    let mut prev = locks::backup_lease_of(holder, epoch, h.now.0 - 1, Vec::new());
+    prev.ack_policy = replicix_objcas::AckPolicy::Local;
+    if holder == 1 {
+        h.core.bk.sealed = epoch;
+    }
+    let (claimed, mut out) = locks::claim_over_with(h, &prev, false, false);
+    assert_eq!((claimed.holder, claimed.epoch), (1, epoch + 1));
+    h.core.note_in_doubt(rid);
+    let submitted = h.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    assert!(replies(&submitted).is_empty(), "{submitted:?}");
+    out.extend(submitted);
+
+    let mut answers = Vec::new();
+    for _ in 0..16 {
+        let own = replies(&out).into_iter().filter(|(r, _)| *r == rid);
+        answers.extend(own.map(|(_, reply)| reply.clone()));
+        let Some((op, req)) = s3_ops(&out)
+            .into_iter()
+            .find(|(_, r)| !matches!(r, S3Op::HeartbeatRead))
+            .map(|(op, r)| (op, r.clone()))
+        else {
+            return answers;
+        };
+        let result = match req {
+            S3Op::SegmentPut { .. } => S3Result::SegmentPut(Ok(())),
+            S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+            S3Op::InboxDrain { .. } => S3Result::InboxDrain(Ok(Vec::new())),
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+            other => panic!("unexpected request: {other:?}"),
+        };
+        out = h.step(Event::S3 { op, result });
+    }
+    panic!("the gate never finished: {out:?}");
+}
+
+/// Nobody else led since, and the log lacks the row: the claim's gate drops it. The op
+/// runs once more and is answered then.
+#[test]
+fn an_archive_row_in_doubt_across_the_nodes_own_claim_is_run_again_and_answered() {
+    let (mut h, rid, op) = unanswered_archive_create();
+    let answers = in_doubt_across_a_claim(&mut h, (1, 1), rid, op);
+    assert_eq!(h.core.stats.archive_dropped, 1, "the gate dropped the row");
+    assert!(
+        matches!(
+            answers[..],
+            [ClientReply::Outcome(MutateOutcome::Accepted {
+                epoch: 2,
+                ..
+            })]
+        ),
+        "{answers:?}"
+    );
+    assert!(h.meta.child_ino(ROOT_INO, "a").unwrap().is_some());
+}
+
+/// The row did reach the log, which the node learns only now, and node 2 has deleted the
+/// file since. The op is answered from its first run: run again it would bring the file
+/// back.
+#[test]
+fn an_archive_row_in_doubt_that_is_in_the_log_is_answered_and_not_run_again() {
+    let (mut h, rid, op) = unanswered_archive_create();
+    let segment = |meta: &Meta, node, epoch| {
+        let batch = Replica::take_journal(meta, 100).unwrap();
+        let seqs: Vec<u64> = batch.iter().map(|(seq, _)| *seq).collect();
+        let origins = Replica::journal_origins(meta, &seqs);
+        let records: Vec<_> = batch.into_iter().map(|(_, record)| record).collect();
+        crate::segment::encode(
+            node,
+            epoch,
+            *seqs.last().unwrap(),
+            &seqs,
+            &origins,
+            &records,
+        )
+        .unwrap()
+    };
+    let apply = |h: &mut Harness, seq, payload: &[u8]| {
+        h.core.ship.next_seq = seq;
+        h.core
+            .apply_incoming(h.clk(), seq, payload, &h.meta, &mut Vec::new())
+            .unwrap();
+    };
+    let created = segment(&h.meta, 1, 1);
+    let mut other = Harness::new(2);
+    apply(&mut other, 1, &created);
+    other.hold(2, None);
+    let unlink = MutateOp::Unlink {
+        parent: ROOT_INO,
+        name: "a".into(),
+    };
+    constellation_meta::execute_mutate(&other.meta, &unlink, None).unwrap();
+    let deleted = segment(&other.meta, 2, 2);
+    apply(&mut h, 1, &created);
+    apply(&mut h, 2, &deleted);
+    assert!(h.meta.child_ino(ROOT_INO, "a").unwrap().is_none());
+
+    let answers = in_doubt_across_a_claim(&mut h, (2, 2), rid, op);
+    assert!(
+        matches!(
+            answers[..],
+            [ClientReply::Outcome(MutateOutcome::Accepted { .. })]
+        ),
+        "{answers:?}"
+    );
+    assert!(
+        h.meta.child_ino(ROOT_INO, "a").unwrap().is_none(),
+        "run twice"
+    );
+    assert_eq!(h.core.stats.archive_dropped, 0);
+}
+
 /// Plan 43 C2a: who decided each answer a client hears, and the count of
 /// the sequenced ones by class.
 mod answer_sources {

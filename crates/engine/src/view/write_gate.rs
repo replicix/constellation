@@ -29,8 +29,8 @@ pub(crate) enum FastAck {
     /// Answered once the row is durable.
     Wait(AckTarget),
     /// ADR-52: a singleton row whose lease a fresh reading finds unusable
-    /// (the commit stalled past it): not answered; resubmitted in doubt
-    /// through the core, which dedups the rid.
+    /// (the commit stalled past it), or an op of a tenure that is over: not
+    /// answered; resubmitted in doubt through the core, which dedups the rid.
     InDoubt,
 }
 
@@ -744,6 +744,7 @@ impl View {
             // through the core instead of journaling a row a takeover
             // would strand.
             constellation_meta::clear_last_journaled();
+            let epoch = self.meta.holder_epoch();
             let result = constellation_meta::execute_admitted(
                 &self.meta,
                 op,
@@ -764,7 +765,7 @@ impl View {
             // and the gate as it stands after the execution: what the row
             // is tagged with and what the answer waits for must agree.
             let ack = if result.is_ok() {
-                self.fast_ack_target(h)
+                self.fast_ack_target(h, epoch)
             } else {
                 FastAck::Now
             };
@@ -863,8 +864,31 @@ impl View {
     }
 
     /// [`AckPath::fast_ack_target`] of this view's node.
-    pub(super) fn fast_ack_target(&self, h: &SyncHandle) -> FastAck {
-        self.ack_path(h).fast_ack_target()
+    pub(super) fn fast_ack_target(&self, h: &SyncHandle, epoch: u64) -> FastAck {
+        self.ack_path(h).fast_ack_target(epoch)
+    }
+}
+
+/// A test's hook on its own thread, called once: the row is journaled, its admission
+/// is over, and the wait for its answer has not begun.
+#[cfg(test)]
+pub(super) mod before_wait {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(hook: Hook) {
+        HOOK.with(|h| *h.borrow_mut() = Some(hook));
+    }
+
+    pub(super) fn fire() {
+        if let Some(hook) = HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
     }
 }
 
@@ -884,6 +908,8 @@ impl AckPath<'_> {
     /// waited for it in `Meta::durability_pending` instead).
     pub(crate) fn local_ack_durable(&self, target: AckTarget) -> Result<bool, MetaError> {
         let h = self;
+        #[cfg(test)]
+        before_wait::fire();
         // An `Archive` row (no backup listed, ADR-50's interim cost) is
         // committed only by a ship, which `Journaled` does not start: the
         // answer waited for the next poll round, one sync interval (200 ms
@@ -930,6 +956,14 @@ impl AckPath<'_> {
             // that fails
             // leaves the row gated-class: no answer is given on it.
             constellation_meta::DurableWait::Ungated => {
+                // That is the present tenure's. The takeover gate of a later
+                // tenure than the row's may have dropped the row already
+                // (`Archive`, not in the log), or do it next: the core knows,
+                // by the rid.
+                if self.meta.holder_epoch() != target.epoch {
+                    session.count_fast_ack_in_doubt();
+                    return Ok(false);
+                }
                 // Plan 46 M1.1 review (SHOULD-1, ADR-33 step 5): a row of a
                 // configuration a change has replaced is not re-tagged: the
                 // gate is off only once that configuration's own rule has
@@ -937,21 +971,8 @@ impl AckPath<'_> {
                 // and its strand follows the group. Only an epoch's hold
                 // (the published rule is `Final`) re-tags it whatever the
                 // version: the answer there rests on this disk alone.
-                //
-                // Not so for a row of an older epoch: the configuration's
-                // spans end with the epoch (`sync_cfg_spans` clears them at
-                // a new tenure), so nothing but the archive could have
-                // committed an `Archive` row of the epoch before, and the
-                // takeover gate drops such a row the log does not carry
-                // (plan 46 M1.2 step 15, `ArchiveDropped`). It is re-tagged
-                // as an answer given alone must be, and the gate then
-                // queues it.
-                //
-                // (The epoch is read now: a newer one only re-tags more, and
-                // the check after the re-tag refuses the answer.)
                 let published = seen.class;
                 let replaced = !published.is_final()
-                    && !(target.archive && target.epoch != self.meta.holder_epoch())
                     && matches!(
                         (target.version, published.config_version()),
                         (Some(row), Some(now)) if row < now
@@ -985,7 +1006,9 @@ impl AckPath<'_> {
                 }
                 // The lease may be usable as a later tenure's: a loss or a
                 // release since the verdict leaves the row in doubt.
-                if session.durable_state().doubts != seen.doubts {
+                if session.durable_state().doubts != seen.doubts
+                    || self.meta.holder_epoch() != target.epoch
+                {
                     session.count_fast_ack_in_doubt();
                     return Ok(false);
                 }
@@ -1020,8 +1043,15 @@ impl AckPath<'_> {
     /// `execute_admitted` precedes the commit; a commit that stalled (an
     /// fsync, a slow writer) is after it, and the lease may have been taken
     /// over meanwhile: the row is then in doubt.
-    pub(crate) fn fast_ack_target(&self) -> FastAck {
+    ///
+    /// `epoch`: the holder epoch before the op ran. In another one by now, what
+    /// the op wrote or found may have been rolled back, and the replay of its row
+    /// refused.
+    pub(crate) fn fast_ack_target(&self, epoch: u64) -> FastAck {
         let h = self;
+        if self.meta.holder_epoch() != epoch {
+            return FastAck::InDoubt;
+        }
         match constellation_meta::take_last_journaled() {
             // Plan 43 C2f review (D5): a row journaled `Lone` or
             // non-stealable is answered at once only while the core says the
@@ -1057,7 +1087,7 @@ impl AckPath<'_> {
                         first: tip,
                         last: tip,
                         version: None,
-                        epoch: self.meta.holder_epoch(),
+                        epoch,
                         archive: false,
                     })
                 } else {

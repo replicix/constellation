@@ -372,25 +372,9 @@ fn a_gated_holders_close_returns_once_its_manifest_row_is_durable() {
 fn close_with_the_gate_going_off(
     published: constellation_meta::RowCommit,
 ) -> (constellation_meta::RowCommit, u64) {
-    close_with_the_gate_going_off_across(
-        published,
-        constellation_meta::RowCommit::group(5, constellation_meta::GroupOn::Root),
-        0,
-        0,
-    )
-}
-
-/// [`close_with_the_gate_going_off`] with the holder epoch the row is
-/// journaled in and the one the gate goes off in.
-fn close_with_the_gate_going_off_across(
-    published: constellation_meta::RowCommit,
-    group: constellation_meta::RowCommit,
-    journaled_in: u64,
-    off_in: u64,
-) -> (constellation_meta::RowCommit, u64) {
-    use constellation_meta::RowCommit;
+    use constellation_meta::{GroupOn, RowCommit};
+    let group = RowCommit::group(5, GroupOn::Root);
     let meta = Arc::new(Meta::open_in_memory().unwrap());
-    meta.set_holder_epoch(journaled_in);
     let file = meta.create(ROOT_INO, "a", 0o644, 0, 0).unwrap();
     let session = meta.session();
     session.set_durable(true, meta.journal_tip().unwrap(), false, group, false);
@@ -413,7 +397,6 @@ fn close_with_the_gate_going_off_across(
         std::thread::sleep(Duration::from_millis(100));
         assert!(!close.is_finished(), "the close waits for the group");
         // The gate goes off, the lease still this node's.
-        meta.set_holder_epoch(off_in);
         session.set_durable(false, u64::MAX, false, published, true);
         assert_eq!(close.join().unwrap(), Ok(()));
         after = meta.journal_tx_class(tip).unwrap().unwrap();
@@ -454,24 +437,243 @@ fn ungated_fast_path_answer_of_a_replaced_configuration_keeps_its_rule() {
     assert_eq!(downgraded, 0);
 }
 
-/// Plan 46 M1.2 step 15 review (SHOULD-2): an `Archive` row of an older epoch
-/// is not a row of a replaced configuration. A self-claim's new tenure clears the
-/// configuration spans, and the gate is off at once when its lease is a
-/// singleton's: the answer rests on this disk alone, so the row is
-/// re-tagged (the takeover gate drops an `Archive` row the log lacks, and
-/// queues a `Singleton` one). Fails on the parent: the row kept its
-/// `Archive` rule and was answered.
-#[test]
-fn ungated_fast_path_answer_of_an_older_epoch_is_retagged() {
-    use constellation_meta::{GroupOn, RowCommit};
-    let (after, downgraded) = close_with_the_gate_going_off_across(
-        RowCommit::Singleton { config_version: 6 },
+/// The node's tenure ends, another node leads epoch 2, and this node leads epoch 3 alone,
+/// its takeover gate done.
+fn leads_epoch_3_alone(meta: &Meta) -> constellation_meta::Stranded {
+    use constellation_meta::RowCommit;
+    let session = meta.session();
+    session.set_durable(false, 0, true, RowCommit::LONE, false);
+    meta.set_holder_epoch(0);
+    meta.set_holder_epoch(3);
+    let stranded = meta.strand_for_takeover(3, &[], None).unwrap();
+    session.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
+    stranded
+}
+
+/// A holder journals an op in epoch 1 as an `Archive` row (a peer is listed, no backup).
+/// Before the wait for its answer begins, the tenure ends, another node leads epoch 2,
+/// and this node leads epoch 3 alone: its takeover gate drops the row, which the log
+/// lacks. Runs `op` on `/a` with `hello` written to it and returns its answer and the
+/// ops the core was asked for by then. Whoever answers success without asking the core
+/// has confirmed a write that is gone.
+fn answered_after_the_row_was_dropped<T: Send>(
+    op: impl FnOnce(&View, Ino) -> T + Send,
+) -> (T, Vec<constellation_meta::MutateOp>) {
+    use constellation_meta::{GroupOn, MutateOutcome, RowCommit};
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    let file = meta.create(ROOT_INO, "a", 0o644, 0, 0).unwrap();
+    meta.set_holder_epoch(1);
+    meta.session().set_durable(
+        true,
+        meta.journal_tip().unwrap(),
+        false,
         RowCommit::group(5, GroupOn::Archive),
-        1,
-        2,
+        false,
     );
-    assert_eq!(after, RowCommit::Singleton { config_version: 5 });
-    assert_eq!(downgraded, 1);
+    let (fs, _dir, mut core) = holder_fs(meta.clone(), true);
+    fs.do_write(file.ino, 0, b"hello").unwrap();
+    let mut asked = Vec::new();
+    let answer = std::thread::scope(|scope| {
+        let there = meta.clone();
+        let caller = scope.spawn(|| {
+            crate::view::write_gate::before_wait::set(Box::new(move || {
+                let stranded = leads_epoch_3_alone(&there);
+                assert_eq!(stranded.archive_dropped, 1, "setup: the row is dropped");
+            }));
+            op(&fs, file.ino)
+        });
+        let started = std::time::Instant::now();
+        while !caller.is_finished() {
+            match core.try_recv() {
+                Ok(SyncRequest::DrainInode { reply, .. }) => reply.send(Ok(())).unwrap(),
+                Ok(SyncRequest::Submit {
+                    op,
+                    in_doubt,
+                    reply,
+                    ..
+                }) => {
+                    assert!(in_doubt, "it may have run");
+                    asked.push(op);
+                    let outcome = MutateOutcome::Accepted {
+                        epoch: 3,
+                        records: Vec::new(),
+                    };
+                    let _ = reply.send(constellation_authority::ClientReply::Outcome(outcome));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    assert!(started.elapsed() < LIVENESS_DEADLINE, "the op is stuck");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        caller.join().unwrap()
+    });
+    assert_eq!(meta.session().stats().fast_acks_downgraded, 0);
+    (answer, asked)
+}
+
+/// Fails on the parent: the `fsync` answered 0 with its write dropped, and nobody was
+/// asked.
+#[test]
+fn an_fsync_whose_row_a_takeover_dropped_asks_the_core() {
+    let (answer, asked) = answered_after_the_row_was_dropped(|fs, ino| {
+        fs.fsync_durable(ino, constellation_vfs::Durability::Configured, None)
+    });
+    assert_eq!(answer, Ok(()));
+    assert!(
+        matches!(
+            asked[..],
+            [constellation_meta::MutateOp::SetManifest { size: 5, .. }]
+        ),
+        "{asked:?}"
+    );
+}
+
+/// The same for the flush of a lock's release. Fails on the parent: the release told
+/// the next holder that the writes are published.
+#[test]
+fn a_lock_release_whose_row_a_takeover_dropped_asks_the_core() {
+    use crate::locks::LockFlush;
+    let grant = constellation_meta::locks::GrantId { node: 1, seq: 1 };
+    let (flushed, asked) =
+        answered_after_the_row_was_dropped(|fs, ino| fs.flush_for_lock(ino, grant).ok);
+    assert!(flushed);
+    assert!(
+        matches!(
+            asked[..],
+            [constellation_meta::MutateOp::SetManifest { size: 5, .. }]
+        ),
+        "{asked:?}"
+    );
+}
+
+/// The same for a namespace op. Fails on the parent: `mkdir` answered 0 with no such
+/// directory anywhere.
+#[test]
+fn a_mkdir_whose_row_a_takeover_dropped_asks_the_core() {
+    let (answer, asked) = answered_after_the_row_was_dropped(|fs, _| {
+        let ino = fs.meta.allocate_ino(ROOT_INO).unwrap();
+        fs.mutate_op(
+            ROOT_INO,
+            constellation_meta::MutateOp::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+    });
+    assert!(answer.is_ok(), "{answer:?}");
+    assert!(
+        matches!(asked[..], [constellation_meta::MutateOp::Mkdir { .. }]),
+        "{asked:?}"
+    );
+}
+
+/// The row of a node that leads alone needs no wait. A takeover does not drop it, it runs
+/// the op again, and what the other node did in between can refuse it. Written in a tenure
+/// that is over, it is no answer either. Fails on the parent: answered at once.
+#[test]
+fn a_mkdir_of_a_lone_nodes_earlier_tenure_asks_the_core() {
+    use constellation_meta::{MutateOp, MutateOutcome, RowCommit};
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    meta.set_holder_epoch(1);
+    let session = meta.session();
+    session.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
+    let (fs, _dir, mut core) = holder_fs(meta.clone(), false);
+    let ino = meta.allocate_ino(ROOT_INO).unwrap();
+    let there = meta.clone();
+    let (answer, asked) = std::thread::scope(|scope| {
+        let caller = scope.spawn(|| {
+            constellation_meta::set_after_write_hook_for_tests(Some(Box::new(move || {
+                if there.holder_epoch() == 1 {
+                    let stranded = leads_epoch_3_alone(&there);
+                    assert_eq!(stranded.locals, 1, "setup: queued to run again");
+                }
+            })));
+            let mkdir = MutateOp::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            };
+            let answer = fs.mutate_op(ROOT_INO, mkdir);
+            constellation_meta::set_after_write_hook_for_tests(None);
+            answer
+        });
+        let mut asked = None;
+        while !caller.is_finished() {
+            match core.try_recv() {
+                Ok(SyncRequest::Submit {
+                    in_doubt, reply, ..
+                }) => {
+                    asked = Some(in_doubt);
+                    let exists = MutateOutcome::Errno(Code::Exists);
+                    let _ = reply.send(constellation_authority::ClientReply::Outcome(exists));
+                }
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        (caller.join().unwrap(), asked)
+    });
+    assert_eq!(asked, Some(true), "in doubt");
+    assert_eq!(answer.unwrap_err(), Code::Exists);
+}
+
+/// The node leads again at once, with no other tenure between, while a close waits for
+/// its `Archive` row: the gate goes off, and the row, still here, is one the new
+/// tenure's takeover gate drops next. The close is not answered on it: the core is
+/// asked, by the rid, and the row keeps its rule.
+#[test]
+fn a_close_that_waits_across_the_nodes_own_new_tenure_asks_the_core() {
+    use constellation_meta::{GroupOn, MutateOutcome, RowCommit};
+    let archive = RowCommit::group(5, GroupOn::Archive);
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    meta.set_holder_epoch(1);
+    let file = meta.create(ROOT_INO, "a", 0o644, 0, 0).unwrap();
+    let session = meta.session();
+    session.set_durable(true, meta.journal_tip().unwrap(), false, archive, false);
+    let (fs, _dir, mut core) = holder_fs(meta.clone(), true);
+    fs.do_write(file.ino, 0, b"hello").unwrap();
+    std::thread::scope(|scope| {
+        let close = scope.spawn(|| fs.flush_inode(file.ino, false));
+        let tip = journaled_past_durable(&meta);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!close.is_finished(), "the close waits for the log");
+        meta.set_holder_epoch(2);
+        session.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
+        let started = std::time::Instant::now();
+        let reply = loop {
+            match core.try_recv() {
+                Ok(SyncRequest::Submit {
+                    in_doubt, reply, ..
+                }) => {
+                    assert!(in_doubt);
+                    break reply;
+                }
+                Ok(SyncRequest::DrainInode { reply, .. }) => reply.send(Ok(())).unwrap(),
+                Ok(_) => {}
+                Err(_) => {
+                    assert!(!close.is_finished(), "answered without asking");
+                    assert!(started.elapsed() < LIVENESS_DEADLINE, "never asked");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        assert_eq!(meta.journal_tx_class(tip).unwrap(), Some(archive));
+        let outcome = MutateOutcome::Accepted {
+            epoch: 2,
+            records: Vec::new(),
+        };
+        let _ = reply.send(constellation_authority::ClientReply::Outcome(outcome));
+        assert_eq!(close.join().unwrap(), Ok(()));
+    });
+    assert_eq!(session.stats().fast_acks_downgraded, 0);
 }
 
 /// Waits until something journaled past the durable watermark; returns
@@ -1114,6 +1316,23 @@ fn a_singleton_row_whose_lease_ran_out_under_the_commit_is_in_doubt() {
 /// (what a deposition does with it matches what the core will answer) and
 /// the op is still in doubt. Fails on the parent: answered `Ok`.
 fn ungated_wait_with_a_lease_that_ran_out(after_retag: bool) {
+    let stats = ungated_wait_in_doubt(after_retag, |_, lease| {
+        lease.mirror(
+            &LeaseState::default(),
+            Now::same(now_unix_ms()),
+            &Config::defaults(1, 1),
+            false,
+        );
+    });
+    assert_eq!(stats.fast_acks_stale_lease, 1);
+}
+
+/// `change` happens while a fast-path op waits, just before the gate goes off on a lone
+/// node, or with `after_retag` inside the re-tag of its row. The op is not answered here.
+fn ungated_wait_in_doubt(
+    after_retag: bool,
+    change: fn(&Meta, &crate::lease::LeaseView),
+) -> constellation_meta::SessionStats {
     use constellation_meta::RowCommit;
     use std::sync::atomic::{AtomicBool, Ordering};
     let meta = Arc::new(Meta::open_in_memory().unwrap());
@@ -1127,23 +1346,17 @@ fn ungated_wait_with_a_lease_that_ran_out(after_retag: bool) {
     );
     let (fs, _dir, mut core) = holder_fs(meta.clone(), true);
     let lease = fs.sync.as_ref().unwrap().lease.clone();
-    let expire = move || {
-        lease.mirror(
-            &LeaseState::default(),
-            Now::same(now_unix_ms()),
-            &Config::defaults(1, 1),
-            false,
-        );
-    };
+    let there = meta.clone();
+    let change = move || change(&there, &lease);
     let ino = meta.allocate_ino(ROOT_INO).unwrap();
     let fs = &fs;
     let (stop, submitted) = (AtomicBool::new(false), Mutex::new(Vec::new()));
     let (result, tip) = std::thread::scope(|scope| {
         let responder = scope.spawn(|| core_answering_in_doubt(&mut core, &stop, &submitted));
-        let expire_in_op = expire.clone();
+        let change_in_op = change.clone();
         let op = scope.spawn(move || {
             if after_retag {
-                constellation_meta::set_after_reclass_hook_for_tests(Some(Box::new(expire_in_op)));
+                constellation_meta::set_after_reclass_hook_for_tests(Some(Box::new(change_in_op)));
             }
             let r = fs.mutate_op(
                 ROOT_INO,
@@ -1163,7 +1376,7 @@ fn ungated_wait_with_a_lease_that_ran_out(after_retag: bool) {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!op.is_finished(), "the op waits for the group");
         if !after_retag {
-            expire();
+            change();
         }
         session.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
         let result = op.join().unwrap();
@@ -1183,7 +1396,7 @@ fn ungated_wait_with_a_lease_that_ran_out(after_retag: bool) {
     let submitted = submitted.lock().unwrap();
     assert_eq!(submitted.len(), 1, "resubmitted once: {submitted:?}");
     assert!(submitted[0].1, "in doubt");
-    assert_eq!(session.stats().fast_acks_stale_lease, 1);
+    session.stats()
 }
 
 #[test]
@@ -1194,6 +1407,15 @@ fn an_ungated_answer_on_a_lease_that_ran_out_in_the_wait_is_in_doubt() {
 #[test]
 fn an_ungated_answer_on_a_lease_that_ran_out_in_the_retag_is_in_doubt() {
     ungated_wait_with_a_lease_that_ran_out(true);
+}
+
+/// The node leads a later tenure by the time the re-tag is written, its lease usable: the
+/// answer would be the new tenure's for a row of the old one. Fails without the second look
+/// at the epoch.
+#[test]
+fn an_ungated_answer_whose_tenure_ends_in_the_retag_is_in_doubt() {
+    let stats = ungated_wait_in_doubt(true, |meta, _| meta.set_holder_epoch(3));
+    assert_eq!(stats.fast_acks_stale_lease, 0);
 }
 
 /// ADR-52 (review SHOULD-1): a lone holder's close whose manifest commit
