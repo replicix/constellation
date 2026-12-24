@@ -120,6 +120,20 @@ impl World {
         self.hear(out);
     }
 
+    /// The holder's process starts again over its store.
+    fn restart(&mut self) {
+        self.h.core = Core::new(self.h.core.config().clone());
+        self.timers.clear();
+        self.wire.clear();
+        self.h.core.lease.cached_holder = Some(1);
+        self.h.core.lease.last_seen = Some(lease_of(1, 1, self.h.now.0 + 30_000));
+        let mut out = Vec::new();
+        self.h
+            .core
+            .delegation_sync(self.h.clk(), &self.h.meta, &mut out);
+        self.hear(out);
+    }
+
     /// [`Self::new`], with the backup node 4 sealed: the holder has heard so.
     fn sealed(kind: SubtreeKind, peers: &[NodeId]) -> World {
         let mut w = World::new(kind, peers);
@@ -741,4 +755,36 @@ fn another_nodes_op_after_the_seal_waits_for_the_log() {
     w.hear(out);
     w.run(10);
     assert_eq!(w.accepted, [OpId(50)], "{}", w.state());
+}
+
+/// A new process does not know what the one before it answered: any row it gave
+/// out may have been. A backup is recorded once it has them all.
+fn after_a_restart_a_backup_is_recorded_once_it_has_every_row(kind: SubtreeKind) {
+    let mut w = World::new(kind, &[]);
+    w.create(1);
+    w.run(20);
+    assert_eq!(w.h.meta.delegate_idx(7).unwrap(), 1, "setup: one row");
+    w.mute.insert(4);
+    w.restart();
+    w.reach(&[4]);
+    w.run(100);
+    assert_eq!(w.mine().backup, Some(4), "{kind:?}: setup");
+    assert_eq!(
+        w.mine().group_requested,
+        None,
+        "{kind:?}: a backup without the first row is to be recorded"
+    );
+    w.mute.clear();
+    w.run(10_000);
+    assert_eq!(w.mine().group_requested, Some(vec![4]), "{kind:?}");
+}
+
+#[test]
+fn after_a_restart_a_sticky_streams_backup_has_every_row_first() {
+    after_a_restart_a_backup_is_recorded_once_it_has_every_row(SubtreeKind::Sticky);
+}
+
+#[test]
+fn after_a_restart_a_placed_grants_backup_has_every_row_first() {
+    after_a_restart_a_backup_is_recorded_once_it_has_every_row(SubtreeKind::Placed);
 }

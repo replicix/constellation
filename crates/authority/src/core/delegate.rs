@@ -1322,7 +1322,8 @@ pub(crate) struct DelegateState {
     /// answered before that group's own members hold its end (or the log
     /// carries it).
     pub group_spans: Vec<GroupSpan>,
-    /// The highest index answered under a group (`removal_safe`'s bound).
+    /// The highest index answered (`removal_safe`'s bound). After a start: the
+    /// highest given out.
     pub acked_max: u64,
     /// Plan 43 C2e follow-up: this process recorded, synced, that it holds a
     /// grant of the generation on this boot (`Replica::deleg_note_held`).
@@ -4341,7 +4342,9 @@ impl Core {
                     group_backups: group.map(|g| g.backups).unwrap_or_default(),
                     group_requested: None,
                     group_spans: Vec::new(),
-                    acked_max: 0,
+                    // (What an earlier process answered is not known: any row
+                    // given out so far.)
+                    acked_max: replica.delegate_idx(d.gen),
                     held_noted: false,
                     synced_through: 0,
                     sync_inflight: None,
