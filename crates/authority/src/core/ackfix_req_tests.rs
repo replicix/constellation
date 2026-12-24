@@ -2136,6 +2136,9 @@ fn root_with_peer(rtt_ms: Option<u64>) -> (Harness, Vec<Ino>) {
         }],
         lapses: 0,
     });
+    if rtt_ms.is_some_and(|rtt| rtt >= h.core.cfg.placement_far_rtt_ms) {
+        super::root_own_sticky::peer_2_is_far(&mut h);
+    }
     (h, dirs)
 }
 

@@ -2395,6 +2395,7 @@
             "granted": 0,
             "holds": 0,
             "inbox_refusals": 0,
+            "released_backup": 0,
             "released_by_dwell": 0,
             "released_for_cross_forwarded": 0,
             "released_for_cross_own": 0,
@@ -2402,6 +2403,7 @@
             "resumed_rows": 0,
             "self_sends": 0,
             "skipped": 0,
+            "skipped_backup": 0,
             "skipped_no_peer": 0
           },
           "description": "Plan 46 M1.3 step 9 (ADR-55): the root's own sticky grants. Streams\nthis node granted itself as the root (placement), the ops it answered\nin them (`final`, local speed), the ops its root path held instead of\nrefusing them, the releases an op across a boundary asked for, the\nlongest the first ops waited for the record's archive (ms), the rows\nit streamed to a later root after its deposition, and the messages to\nitself the core delivered inline. The streams themselves are the rows\nof `mine` and `gens` whose node is this one."
@@ -8180,6 +8182,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "released_backup": {
+          "default": 0,
+          "description": "Releases of an own stream that its holder began because a backup had\ncome up (one that ran out of time is begun again).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "released_by_dwell": {
           "format": "uint64",
           "minimum": 0,
@@ -8213,6 +8222,13 @@
           "type": "integer"
         },
         "skipped": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped_backup": {
+          "default": 0,
+          "description": "Of `skipped`, candidates refused because a peer could be the root's\nbackup (ADR-132).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -11160,7 +11176,7 @@
           "type": "integer"
         },
         "reason": {
-          "description": "Why (`idle`, `unmount`, `suspend`, `command`, `handover`, `leave`,\n`claim`, `cross-own`, `dwell`, `singleton`, `unhonoured`, `abandon`,\n`undelegate`, `epoch`, `leave-operator`, `deposed`).",
+          "description": "Why (`idle`, `unmount`, `suspend`, `command`, `handover`, `leave`,\n`claim`, `cross-own`, `dwell`, `singleton`, `unhonoured`, `abandon`,\n`undelegate`, `epoch`, `leave-operator`, `deposed`, `backup`).",
           "type": "string"
         }
       },
@@ -11341,6 +11357,11 @@
             "type": "integer"
           },
           "type": "array"
+        },
+        "disk_only": {
+          "default": false,
+          "description": "This node holds it and confirms its own programs' changes in it once\nthey are on its own disk: until they are in the bucket no other\nmachine is sure to have them.",
+          "type": "boolean"
         },
         "gen": {
           "format": "uint64",

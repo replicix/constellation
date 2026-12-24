@@ -51,7 +51,7 @@ use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::Ino;
 use constellation_meta::delegation::Namespace;
 use constellation_meta::TouchSet;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// One tick's counts.
 #[derive(Debug, Default)]
@@ -77,6 +77,14 @@ pub(crate) struct PlacementState {
     /// Plan 46 M1.3 step 7: the links whose every sample since `since` was
     /// at least the far round trip (see [`Core::note_rtt_samples`]).
     pub(crate) far: BTreeMap<NodeId, FarTrack>,
+    /// ADR-132: the linked peers whose every sample since then was beyond the
+    /// backups' round-trip budget.
+    pub(crate) beyond: BTreeMap<NodeId, WaitMs>,
+    /// ADR-132: the peers that were beyond it for a whole far dwell and have
+    /// shown no sample within it since. A break keeps the verdict: it is what
+    /// a peer that is down measured when last heard
+    /// ([`Core::no_backup_in_reach`]).
+    pub(crate) was_beyond: BTreeSet<NodeId>,
     /// Plan 46 M1.3 step 7 (D-e): a sticky subtree its holder released on
     /// its own, `dir -> (holder, until)`: the window still counts the
     /// holder's earlier ops, so the holder is not granted it again before
@@ -274,6 +282,8 @@ impl Core {
             // Not the root any more: the counts are meaningless.
             self.pl.buckets.clear();
             self.pl.far.clear();
+            self.pl.beyond.clear();
+            self.pl.was_beyond.clear();
             self.handover_drop_all(out);
             self.pl.hands.clear();
             return;
@@ -411,8 +421,30 @@ impl Core {
                     }
                 }
             }
+            self.pl
+                .beyond
+                .retain(|n, _| links.iter().any(|l| l.node == *n && l.connected));
+            for l in links {
+                match (l.connected, l.rtt_ms) {
+                    (true, Some(r)) if r > self.cfg.backup_rtt_budget_ms => {
+                        let since = *self.pl.beyond.entry(l.node).or_insert(at);
+                        if at.since(since) >= self.cfg.placement_far_dwell_ms as i64 {
+                            self.pl.was_beyond.insert(l.node);
+                        }
+                    }
+                    (true, Some(_)) => {
+                        self.pl.beyond.remove(&l.node);
+                        self.pl.was_beyond.remove(&l.node);
+                    }
+                    _ => {
+                        self.pl.beyond.remove(&l.node);
+                    }
+                }
+            }
         } else {
             self.pl.far.clear();
+            self.pl.beyond.clear();
+            self.pl.was_beyond.clear();
         }
         self.rtt_recent
             .retain(|n, _| links.iter().any(|l| l.node == *n && l.connected));
@@ -556,6 +588,13 @@ impl Core {
         // a lapse outlives it and turns the ownership check on for every op.
         if !self.root_peer_evident() {
             self.stats.place_skipped_root_own_no_peer += 1;
+            return skip(self);
+        }
+        // ADR-132: nor while a peer could back this root. A gap between two
+        // backups is short and its writes wait for the archive; a grant taken
+        // in it would outlive it.
+        if self.backup_in_play() || !self.no_backup_in_reach(now) {
+            self.stats.place_skipped_root_own_backup += 1;
             return skip(self);
         }
         let ns = replica.namespace();

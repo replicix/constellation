@@ -50,7 +50,8 @@ sliding window (30 s by default) it:
   placement never recalls. A node in between is forwarded;
 - grants the root itself a sticky subtree while its own ops would otherwise
   wait for the archive (a write-eligible peer is evident and it has no
-  backup);
+  backup) and no peer could be its backup
+  ([ADR-132](../../explanation/DECISIONS.md#adr-132-a-root-that-a-peer-could-back-takes-no-sticky-grant-of-its-own));
 - recalls a placed delegation when the delegate's share stays below 50%, or
   the subtree's rate below half the floor, for a 5-minute dwell, and keeps the
   directory in a 30 s cool-down;

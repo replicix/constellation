@@ -411,6 +411,8 @@ pub mod write_check_hook {
         Locked,
         Check,
         Pinned,
+        /// A delegate's row has its commit rule and is not committed yet.
+        Classed,
     }
 
     /// `false` abandons the transaction unwritten (`NotAdmitted`): its

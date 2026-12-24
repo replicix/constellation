@@ -1126,6 +1126,10 @@ impl Meta {
                     .session()
                     .deleg_commit_at_journal(d.gen, version)
                     .ok_or(MetaError::NotAdmitted)?;
+                #[cfg(any(test, feature = "test-util"))]
+                if !journal::write_check_hook::fire(journal::write_check_hook::At::Classed) {
+                    return Err(MetaError::NotAdmitted);
+                }
                 Some(commit)
             }
             _ => None,
@@ -1620,6 +1624,24 @@ impl Meta {
         let mut tx = self.db.write_tx();
         mark_deleg_claim_replayed_tx(&mut tx, &self.local, gen);
         tx.commit().unwrap();
+    }
+
+    /// ADR-132: this node's own stream `gen` had a backup in play while this
+    /// node was the root: nothing in it is confirmed on this disk alone again,
+    /// whoever is the root. An unreadable mark is the caller's to take as set.
+    pub fn deleg_backed(&self, gen: u64) -> Result<bool, MetaError> {
+        let r = self.db.read_tx();
+        Ok(kv_get_tx(&r, &self.local, &deleg_backed_key(gen))?.is_some())
+    }
+
+    /// Set the mark of [`Self::deleg_backed`]. Synced before this returns: no
+    /// backup is listed before. Never cleared (generations are not reused,
+    /// ADR-43).
+    pub fn mark_deleg_backed(&self, gen: u64) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        kv_set_tx(&mut tx, &self.local, &deleg_backed_key(gen), "1");
+        tx.commit()?;
+        self.sync()
     }
 
     /// Plan 43 C2e follow-up: this node, the delegate of `gen`, holds a grant
@@ -6103,6 +6125,12 @@ pub(crate) fn note_deleg_streamed_tx(
 /// granted it ([`Meta::deleg_note_held`]).
 fn deleg_held_key(gen: u64) -> String {
     format!("deleg_held_boot:{gen}")
+}
+
+/// `local` kv: a backup was in play over this node's own stream `gen`
+/// ([`Meta::deleg_backed`]).
+fn deleg_backed_key(gen: u64) -> String {
+    format!("deleg_backed:{gen}")
 }
 
 /// `local` kv: this node's takeover gate ended its own generation `gen`

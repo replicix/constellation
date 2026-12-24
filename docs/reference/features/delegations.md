@@ -850,7 +850,9 @@ and node, and evaluates it every tenth of the window:
 - **Grant the root itself a sticky subtree** ([ADR-55](../../explanation/DECISIONS.md#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant)): while the
   root's own ops commit by the archive (it has an evident write-eligible peer,
   listed, heard or linked, never only a lapse or an unread roster, and no
-  backup), the same rule proposes the root for a subtree it dominates, never
+  backup) and no peer could back it (every one has measured beyond the backup RTT budget for a far dwell, now or when last heard, or the
+  configuration selects no backup;
+  [ADR-132](../../explanation/DECISIONS.md#adr-132-a-root-that-a-peer-could-back-takes-no-sticky-grant-of-its-own)), the same rule proposes the root for a subtree it dominates, never
   `/`. The root is then the holder of its own stream: its ops in the subtree
   are answered `Final` at local speed after one archive wait for the grant
   record (the first op parks for it; `status.ack.classes.final` counts the
@@ -861,7 +863,8 @@ and node, and evaluates it every tenth of the window:
   at their deadline without having run), and its messages to itself are delivered in the same step. Ops in `/`
   and in other nodes' subtrees still wait for the archive. The root releases
   its own grant only as the holder: after the long dwell below the floor, as soon
-  as it is a singleton again, at an
+  as it is a singleton again, once it brings up a backup (from then on a change in
+  the stream is confirmed only when it is in the bucket, until the release), at an
   unmount or suspension, by `undelegate`, `repair abandon` or an op across its
   boundary (which releases it and runs on the root's keys instead of `EXDEV`).
   `CONSTELLATION_DELEGATION_ROOT_STICKY=off` keeps the archive wait. A root
@@ -1673,7 +1676,7 @@ dies: no acknowledged write is lost) and the causal-cut oracle.
 | `CONSTELLATION_DELEGATION_LEAVE` | `50` | percent below which a placed delegation is recalled |
 | `CONSTELLATION_DELEGATION_DWELL_MS` | `300000` | recall dwell |
 | `CONSTELLATION_DELEGATION_STICKY_PLACEMENT` | on | a dominant far writer is granted a sticky subtree |
-| `CONSTELLATION_DELEGATION_ROOT_STICKY` | on | the root itself is granted a sticky subtree it dominates while its own ops commit by the archive and a peer is evident, and releases it once it is a singleton again ([ADR-55](../../explanation/DECISIONS.md#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant)); off: its own ops wait for the archive. Needs sticky placement |
+| `CONSTELLATION_DELEGATION_ROOT_STICKY` | on | the root itself is granted a sticky subtree it dominates while its own ops commit by the archive, a peer is evident and none could be its backup, and releases it once it is a singleton again or brings up a backup ([ADR-55](../../explanation/DECISIONS.md#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant)); off: its own ops wait for the archive. Needs sticky placement |
 | `CONSTELLATION_STICKY_HANDOVER_TENURE_MS` | `30000` | a sticky grant is handed to a dominant writer only after it has been with its holder this long |
 | `CONSTELLATION_STICKY_HANDOVER_GRACE_MS` | `5000` | a holder asked to hand a subtree over releases it at once when none of its own ops is in flight there, else once they have been idle this long (`0`: only when nothing is in flight) |
 | `CONSTELLATION_STICKY_IDLE_RELEASE_MS` | `60000` | a holder releases a sticky subtree its own ops have not touched for this long (`0`: never; the root's own streams too) |
@@ -1747,9 +1750,10 @@ the archive),
 `commit_waits` and the longest in `commit_wait_ms_max`, `resumed_rows` streamed
 to a later root after a deposition, `self_sends` delivered inline, `skipped`
 candidates (of which `skipped_no_peer`: no peer was evident, only a lapse, an
-incomplete read or no read), `released_singleton` (streams the root released as
-their holder because it is a singleton again, also counted in
-`released_by_dwell`) and `inbox_refusals`), and the
+incomplete read or no read; `skipped_backup`: a peer could back the root),
+`released_singleton` (streams the root released as their holder because it is a
+singleton again, also counted in `released_by_dwell`), `released_backup`
+(releases of an own stream that its holder began because a backup had come up) and `inbox_refusals`), and the
 placement's `place_evaluations`, `place_delegated`, `place_recalled`,
 `place_skipped_cooldown`,
 `place_skipped_unreachable` and `place_skipped_designated` (a node that holds
@@ -1759,14 +1763,16 @@ Each `table` row says the grant's `kind`: `placed`, `sticky` or `designated`.
 `delegation.sticky` (plan 46 M1.3 step 17) shows the non-stealable streams:
 `streams` (the root lists every live one it granted, a holder the ones it
 holds: `node`, `gen`, `dirs`, `paths`, `kind`, `age_ms` since the grant or the
-install, and `mine`), `ended` (how many times each reason ended a stream part,
+install, `mine`, and `disk_only`: this node holds it and confirms its own
+programs' changes there on its own disk, before they are in the bucket), `ended` (how many times each reason ended a stream part,
 every reason listed in a fixed order, zeros included) and `last_end` (`reason`,
 `gen`, `dirs`, `ago_ms`). The reasons, recorded by the holder when its release
 row is journaled: `idle` (the idle release), `unmount`, `suspend`, `command`
 (`sticky.release`, also the network dispatcher's), `handover` (ADR-56),
 `leave` (the holder's own leave), `claim` (ADR-60), `cross-own` (the root's own
 grant released for an op across its boundary), `dwell` (the placement's release
-of it), `singleton` (the root is a singleton again) `unhonoured` (the
+of it), `singleton` (the root is a singleton again), `backup` (the root brought up a
+backup, ADR-132), `unhonoured` (the
 root's own grant was never honoured) and `deposed` (the holder was deposed before
 its takeover gate opened and released the stream the gate stopped, ADR-47); and by the root when it ends the
 generation: `abandon` (`repair abandon`), `undelegate`, `epoch` (a

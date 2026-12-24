@@ -4278,6 +4278,12 @@ fn render_sticky(sticky: &api::StickyStatus) -> Vec<String> {
             if s.awaits_root {
                 line += " (held: nothing runs here until the root confirms it)";
             }
+            if s.disk_only {
+                line.push_str(
+                    " (this node's changes there are confirmed on this machine's disk only, \
+                     before they are in the bucket)",
+                );
+            }
             match s.lost_row {
                 Some(row) => format!(
                     "{line} (row {row} was lost in a rebuild of this node's replica: the \
@@ -5361,6 +5367,7 @@ mod parse_byte_size_tests {
             lost_row: None,
             sealed_backups: Vec::new(),
             awaits_root: false,
+            disk_only: false,
         });
         st.last_end = Some(api::StickyEndStatus {
             reason: "command".into(),
@@ -5380,6 +5387,8 @@ mod parse_byte_size_tests {
         let line = &render_sticky(&st)[0];
         assert!(line.contains("no copy of its rows any more on node(s) 4"));
         assert!(line.contains("until the root confirms it"), "{line}");
+        st.streams[0].disk_only = true;
+        assert!(render_sticky(&st)[0].contains("confirmed on this machine's disk only"));
         assert!(lines[1].contains("command"), "{}", lines[1]);
     }
 

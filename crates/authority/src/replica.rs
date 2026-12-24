@@ -766,6 +766,11 @@ pub trait Replica {
     /// stream its gate stopped), where the fail-open cost model of the gate
     /// (a generation ended early) does not hold.
     fn deleg_ended_at_gate_known(&self, gen: u64) -> bool;
+    /// ADR-132: the mark that a backup was in play over this node's own
+    /// stream `gen` (`Meta::deleg_backed`). An unreadable one counts as set.
+    fn deleg_backed(&self, gen: u64) -> bool;
+    /// Set that mark, synced; `false`: it is not on the disk yet.
+    fn mark_deleg_backed(&self, gen: u64) -> bool;
     /// The takeover gate left own rows of `gen` to the replay by rid
     /// (`Meta::deleg_claim_replayed`, durable): the claim journals no release
     /// row for it.
@@ -2504,6 +2509,21 @@ impl Replica for Meta {
             tracing::warn!(gen = %constellation_meta::delegation::GenLabel::of(gen), error = %e, "gate-ended mark unreadable; taking it as set");
             true
         })
+    }
+
+    fn deleg_backed(&self, gen: u64) -> bool {
+        Meta::deleg_backed(self, gen).unwrap_or_else(|e| {
+            tracing::warn!(gen = %constellation_meta::delegation::GenLabel::of(gen), error = %e, "backed mark unreadable; taking it as set");
+            true
+        })
+    }
+
+    fn mark_deleg_backed(&self, gen: u64) -> bool {
+        Meta::mark_deleg_backed(self, gen)
+            .inspect_err(|e| {
+                tracing::warn!(gen = %constellation_meta::delegation::GenLabel::of(gen), error = %e, "backed mark not written; no backup is listed before it is");
+            })
+            .is_ok()
     }
 
     fn deleg_claim_replayed(&self, gen: u64) -> bool {

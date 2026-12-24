@@ -2390,8 +2390,9 @@ forwarded) covers that. A holder with a
 write-eligible peer never answers another node from its disk alone, whether
 or not a backup is being brought up: those acknowledgements wait for S3 or
 for the backup. Its own clients' writes under its own sticky or designated
-grants are final on its disk ([ADR-54](DECISIONS.md#adr-54-placement-grants-a-far-dominant-writer-a-sticky-subtree-and-recalls-placed-grants-only-after-a-long-dwell),
-[ADR-55](DECISIONS.md#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant)),
+grants are final on its disk, until it brings up a backup ([ADR-54](DECISIONS.md#adr-54-placement-grants-a-far-dominant-writer-a-sticky-subtree-and-recalls-placed-grants-only-after-a-long-dwell),
+[ADR-55](DECISIONS.md#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant),
+[ADR-132](DECISIONS.md#adr-132-a-root-that-a-peer-could-back-takes-no-sticky-grant-of-its-own)),
 the accepted cost of `ack=local` ([ADR-50](DECISIONS.md#adr-50-a-root-answers-alone-only-when-one-roster-object-lists-no-write-eligible-peer)).
 
 ### Seal-based failover

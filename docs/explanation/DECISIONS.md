@@ -5136,7 +5136,8 @@ smooths a burst); judging a link by its last sample (load inflates it).
 
 **Status**: decided by the maintainer on 2026-11-11 (plan 46 M1.3 step 9, D3(b);
 the order 7, 9, 8). Amended by [ADR-87](#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group): a peer's forward under the stream is not
-answered at local speed. The numbering follows the landing order (ADR-54 is step 7,
+answered at local speed. Amended by [ADR-132](#adr-132-a-root-that-a-peer-could-back-takes-no-sticky-grant-of-its-own):
+only a root that no peer can back takes the grant. The numbering follows the landing order (ADR-54 is step 7,
 ADR-56 step 8).
 
 **Context**: after [ADR-50](#adr-50-a-root-answers-alone-only-when-one-roster-object-lists-no-write-eligible-peer)
@@ -5148,7 +5149,8 @@ every op; its own subtrees are exactly the ones a sticky grant makes local.
 
 - **Placement proposes the root.** The walk that proposes a sticky subtree to a
   far dominant writer also considers the root itself, by the same dominance
-  rule, and only while the root's own ops commit by the archive
+  rule, and only while no peer could be its backup ([ADR-132](#adr-132-a-root-that-a-peer-could-back-takes-no-sticky-grant-of-its-own))
+  and the root's own ops commit by the archive
   (`Core::root_commits_by_archive`: it holds the lease, its roster lists a
   write-eligible peer, the lease lists no backup, no epoch or takeover gate is
   open, the ack policy is not `s3`). Never `/` (R-I1: `delegate_dir` refuses any
@@ -5362,7 +5364,7 @@ row of the same tenure `(e, R)` journaled above `a`; an op the successor
 sequenced before it appended `A` still fails, and the excuse is pairwise (not
 in `witness_order`). See ADR-59 part B.
 
-**Consequences**: the root's own ops in its subtrees run at local speed after one
+**Consequences** (until a backup comes up, [ADR-132](#adr-132-a-root-that-a-peer-could-back-takes-no-sticky-grant-of-its-own)): the root's own ops in its subtrees run at local speed after one
 archive wait per grant (the record); ops in `/` and in other nodes' subtrees
 still wait for the archive; a root's death blocks its own sticky subtrees (they
 are no longer rolled back as replays); inbox-only writers into them get `EROFS`;
@@ -12800,6 +12802,91 @@ deleted too, nothing keeps the new directory out, and only that stop is left.
 
 **Rejected**: asking several times before a 404 counts. A missing bucket gives the
 same answer for hours.
+
+## ADR-132: A root that a peer could back takes no sticky grant of its own
+
+**Status**: accepted on 2026-12-25 (chunk rootsticky), with the cost under
+"Consequences". Amends
+[ADR-55](#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant).
+
+**Context**: ADR-55 is about a root whose peers are too far away to back it. Its
+condition was wider: no backup is listed at this moment. That is also so for the
+few seconds between a backup's removal and its return. The placement runs every
+3 s, so a busy root could take a grant in such a gap, and nothing took it back
+when the backup was listed again. The root then confirmed its programs' changes
+in that subtree on its own disk alone, for as long as it stayed busy there, with
+a healthy backup beside it and `status` saying `backup`. If the root died, the
+changes it had confirmed last were missing until it came back.
+
+**Decision**:
+
+- The root takes a grant of its own only if no peer can be its backup: its
+  configuration selects none (`CONSTELLATION_BACKUPS=0`, an RTT budget of 0, no
+  P2P), or every peer it knows of has measured beyond the budget that decides on
+  backups (`CONSTELLATION_BACKUP_RTT_BUDGET_MS`) for a whole far dwell (30 s). A
+  peer that is linked has to measure so now, one that is down when it was last
+  heard. A peer that was not measured so, or that no complete registry read speaks
+  for, counts as near. In a gap between two backups the root's changes wait for the
+  bucket.
+- A peer that is down keeps its verdict. That is safe because it can't become a
+  backup while it is down: it has to be linked and within the budget first, and
+  the next rule covers that. When it comes back it is measured anew.
+- A peer can come near while the root holds such a grant. In the event in which
+  the root brings up a backup, before it lists it, the stream is marked. From then
+  on its changes are confirmed only once they are in the bucket, a retry of an
+  earlier change too, and the holder releases the grant (reason `backup`) and
+  tries again when a release runs out of time. After that a change waits for the
+  backup, as anywhere else.
+- The mark is never taken back. It isn't derived from the state of the backup,
+  because that can be forgotten while the backup may still be listed: the lease
+  runs out with the change under way, the candidate times out, a continuation
+  epoch opens, another node takes the lease. The mark is on the disk before the
+  lease lists a backup, so a restarted holder finds it, also when another node is
+  the root by then. A mark that can't be read counts as set; one that can't be
+  written keeps the backup from being listed.
+- So a listed backup never lacks a change that was confirmed on the root's disk.
+  All of those were journaled before the mark, and a backup is listed only once
+  it holds the journal up to a later point. The fast path journals outside the
+  core: it reads the rule again after its commit, before it answers. If the rule
+  is still the old one there, the change was journaled before the mark.
+- `status` names each stream whose holder confirms changes on its own disk only.
+
+**Consequences**: the changes of a root whose near backup is switched off wait for
+the bucket until it is back or has left, and so do those of a new root whose far
+peer was down before it could measure it, and those within 30 s of a far peer's
+return. A root whose peers are all beyond the budget confirms on its own disk as
+before (ADR-55), also between the budget (5 ms) and the threshold for another
+node's sticky grant (20 ms). An existing grant isn't given up when a peer
+becomes unlinked or unmeasured, only when a backup comes into play.
+
+Measured on two nodes near each other, S3 at 50 ms: the backup stopped for some
+seconds and back, then the root cut off and killed 0.4 s later. Before, the new
+root lacked about 2,500 to 3,600 confirmed directories in three runs of three;
+after, none in three.
+
+The accepted cost, on the same nodes: nothing measurable while the backup is
+there. While it is away without having left, each change on the root waits for
+the bucket: a new directory takes 53 ms instead of 0.08 ms, 8 writers make 18
+small files per second instead of 49, and a checkout of 100 files takes 17.3 s
+instead of 13.7 s. When the backup returns, one change takes about 0.5 s.
+
+In the simulator, 100 seeds per row: the root of a busy group has short breaks to
+its peers, is then cut off from them and the bucket, and dies for good 0.4 s
+later. "Lost": a change confirmed while a backup was listed is in no log and on no
+living node. The other failing seeds wait without end.
+
+| Cut at | Changes per client | Before: failing | of these lost | After: failing |
+|---|---|---|---|---|
+| 6.5 s | 60 | 74 | 0 | 0 |
+| 8.6 s | 60 | 83 | 30 | 0 |
+| 8.6 s | 150 | 87 | 25 | 0 |
+| 9.6 s | 60 | 81 | 25 | 0 |
+| 9.6 s | 150 | 88 | 34 | 0 |
+
+**Rejected**: answering by the backup's rule under the grant. It would be a second
+way to confirm a stream's rows, for the seconds until the release. Refusing the
+grant for every peer below 20 ms: one between 5 and 20 ms never becomes a backup,
+so its root would wait for the bucket for good and gain nothing by it.
 
 ## ADR-133: A holder whose backup was sealed goes on once the root confirms it
 

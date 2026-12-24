@@ -375,6 +375,7 @@ fn replay_seed() {
         Ok("far-root-writes-paused") => far_root_writes_paused_config(),
         Ok("far-root-own-appends") => far_root_own_appends_config(),
         Ok("far-root-own-appends-dark") => far_root_own_appends_dark_config(),
+        Ok("root-busy-backup-gap") => root_busy_backup_gap_config(),
         Ok("far-root-writes-shared") => far_root_writes_shared_config(),
         Ok("far-root-writes-shared-designee-runs") => far_root_writes_shared_designee_runs_config(),
         Ok("far-root-writes-cross") => far_root_writes_cross_config(),
@@ -2283,6 +2284,38 @@ fn far_root_own_appends_dark_config() -> SimConfig {
             })
             .collect(),
         ..far_root_own_appends_config()
+    }
+}
+
+/// ADR-132: `far-root-writes` with every peer near. The root writes `d1`
+/// dominantly while its links to both peers break for a moment again and
+/// again, so that it is without a backup when the placement runs, and has one
+/// again soon after. Then it dies and comes back.
+fn root_busy_backup_gap_config() -> SimConfig {
+    let mut faults: Vec<ScheduledFault> = (0..6)
+        .flat_map(|i| {
+            [2, 3].map(|b| ScheduledFault {
+                at_ms: 1_500 + i * 1_100,
+                kind: FaultKind::Partition {
+                    a: 1,
+                    b,
+                    for_ms: 700,
+                },
+            })
+        })
+        .collect();
+    faults.push(ScheduledFault {
+        at_ms: 10_000,
+        kind: FaultKind::CrashHolder {
+            restart_ms: Some(8_000),
+            keep_journal: true,
+        },
+    });
+    SimConfig {
+        ops_per_client: 60,
+        rtts: Vec::new(),
+        faults,
+        ..far_root_writes_config()
     }
 }
 
@@ -10157,6 +10190,7 @@ fn base_config(label: &str) -> SimConfig {
         "far-root-writes-paused" => far_root_writes_paused_config(),
         "far-root-own-appends" => far_root_own_appends_config(),
         "far-root-own-appends-dark" => far_root_own_appends_dark_config(),
+        "root-busy-backup-gap" => root_busy_backup_gap_config(),
         "far-root-writes-shared" => far_root_writes_shared_config(),
         "far-root-writes-shared-designee-runs" => far_root_writes_shared_designee_runs_config(),
         "far-root-writes-cross" => far_root_writes_cross_config(),
@@ -13225,7 +13259,7 @@ struct OracleTotals {
     sticky: [u64; 4],
     sticky_core: [u64; 16],
     claim_core: [u64; 7],
-    root_own_core: [u64; 15],
+    root_own_core: [u64; 16],
     /// `Report::observed_tentative` and `own_stream_observed_rolled_back`, summed over the seeds that passed (the
     /// second is always 0 there: under strict gating a non-zero count fails the seed).
     observed_own: (usize, usize, usize),
@@ -14527,7 +14561,7 @@ impl OracleTotals {
             "ROOT-OWN-TOTALS {label} seeds {}/{seeds}: the root's own grants made {}, answers in its own stream {}, held by its root path {}, \
              longest commit wait {} ms, messages to itself delivered inline {} (cut off {}), candidates skipped for the root {}, released by its dwell {}, rows streamed after its deposition {}, inbox-only forwards refused in its stream {}, \
              released by an op across its boundary (own client {}, forwarded {}), root-path answers that waited for the archive meanwhile {}, \
-             R-H (b): longest wait of an own stream for a root row after its record was archived {} ms (`root_own_honour_wait_ms_max`), grants released unhonoured {}",
+             R-H (b): longest wait of an own stream for a root row after its record was archived {} ms (`root_own_honour_wait_ms_max`), grants released unhonoured {}, answers on its disk alone beside a backup {}",
             self.seeds,
             self.root_own_core[0],
             self.root_own_core[1],
@@ -14543,7 +14577,8 @@ impl OracleTotals {
             self.root_own_core[11],
             self.root_own_core[12],
             self.root_own_core[13],
-            self.root_own_core[14]
+            self.root_own_core[14],
+            self.root_own_core[15]
         );
         eprintln!(
             "OWN-OBSERVED-TOTALS {label} seeds {}/{seeds}: observed_tentative {}, own_stream_observed_rolled_back {}, own_observed_operator_cost {}",
@@ -28484,6 +28519,22 @@ fn the_root_takes_its_own_grants_and_keeps_them_across_a_deposition() {
     assert!(granted > 0, "the root was granted nothing");
     assert!(answers > 0, "the root answered nothing in its own stream");
     assert!(resumed > 0, "no deposed root streamed its own stream");
+}
+
+/// ADR-132: a root that loses its backup for a moment while it is busy takes
+/// no grant of its own, and confirms nothing on its disk alone beside a backup.
+/// Fails on the parent, where it does both.
+#[test]
+fn a_busy_root_confirms_nothing_on_its_disk_alone_beside_a_backup() {
+    let mut skipped = 0;
+    for seed in 0..40 {
+        let r = run_seed(seed, root_busy_backup_gap_config()).unwrap_or_else(|e| {
+            panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG=root-busy-backup-gap")
+        });
+        assert_eq!(r.root_own_core[15], 0, "seed {seed}");
+        skipped += r.root_own_core[5];
+    }
+    assert!(skipped > 0, "the placement never met a gap");
 }
 
 /// ADR-55 amended: the root's own stream answers no op that rests on another

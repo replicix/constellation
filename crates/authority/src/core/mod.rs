@@ -2193,6 +2193,11 @@ pub struct Stats {
     /// `place_root_own_released`, which counts every own release).
     pub place_skipped_root_own_no_peer: u64,
     pub place_root_own_released_singleton: u64,
+    /// ADR-132: candidates refused because a peer could be this root's
+    /// backup, and releases of an own stream its holder started because a
+    /// backup had come up.
+    pub place_skipped_root_own_backup: u64,
+    pub root_own_released_backup: u64,
     /// ADR-55: ops of the root's own stream its root path held (`Held`)
     /// instead of refusing or executing them.
     pub root_own_holds: u64,
@@ -2224,6 +2229,10 @@ pub struct Stats {
     /// speed); the grants whose record the archive carried since, and the
     /// longest the first ops waited for that.
     pub root_own_answers: u64,
+    /// ADR-132: of those, the ones confirmed on this disk alone while a
+    /// backup was in play. Must stay 0. (The ops the core ran: the engine's
+    /// fast path isn't in it.)
+    pub root_own_final_beside_backup: u64,
     pub root_own_commit_waits: u64,
     pub root_own_commit_wait_ms_max: u64,
     /// ADR-55 (R-H): the longest from the archive's carrying a grant's record
@@ -5030,6 +5039,7 @@ impl Core {
         self.inbox_after_event(now, out);
         self.stream_after_event(now, out);
         self.backup_after_event(now, replica, out);
+        self.note_backed_streams(replica);
         self.root_stream_push(now, replica, out);
         self.renew_after_own_cas(now, out);
         self.promise_after_event(now, replica, out);

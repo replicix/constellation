@@ -774,6 +774,8 @@ impl EngineControl {
                         skipped: stats.place_skipped_root_own,
                         skipped_no_peer: stats.place_skipped_root_own_no_peer,
                         released_singleton: stats.place_root_own_released_singleton,
+                        skipped_backup: stats.place_skipped_root_own_backup,
+                        released_backup: stats.root_own_released_backup,
                         commit_waits: stats.root_own_commit_waits,
                         commit_wait_ms_max: stats.root_own_commit_wait_ms_max,
                         resumed_rows: stats.root_own_resumed,
@@ -2774,6 +2776,7 @@ fn sticky_status(
                 lost_row: s.lost_row,
                 sealed_backups: s.sealed_backups.clone(),
                 awaits_root: s.awaits_root,
+                disk_only: s.disk_only,
             })
             .collect(),
         ended: constellation_authority::StickyEnd::ALL
@@ -2823,6 +2826,7 @@ mod sticky_status_tests {
                 lost_row: Some(3),
                 sealed_backups: vec![4],
                 awaits_root: true,
+                disk_only: true,
             }],
             last_sticky_end: Some(("command".to_string(), 6, vec![4], 3_000)),
             ..DelegView::default()
@@ -2840,6 +2844,7 @@ mod sticky_status_tests {
         assert!(!s.mine);
         assert_eq!(s.lost_row, Some(3));
         assert_eq!((s.sealed_backups.clone(), s.awaits_root), (vec![4], true));
+        assert!(s.disk_only);
         let names: Vec<&str> = st.ended.iter().map(|(n, _)| n.as_str()).collect();
         let want: Vec<&str> = StickyEnd::ALL.iter().map(|e| e.name()).collect();
         assert_eq!(names, want);

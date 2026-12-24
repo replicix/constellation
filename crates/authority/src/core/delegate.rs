@@ -195,11 +195,13 @@ pub enum StickyEnd {
     /// The holder was deposed before its takeover gate opened and released
     /// the stream its gate had stopped.
     Deposed,
+    /// The root has a backup again and released its own grant (ADR-132).
+    Backup,
 }
 
 impl StickyEnd {
     /// Every reason, in the order status lists them.
-    pub const ALL: [StickyEnd; 16] = [
+    pub const ALL: [StickyEnd; 17] = [
         StickyEnd::Idle,
         StickyEnd::Unmount,
         StickyEnd::Suspend,
@@ -216,6 +218,7 @@ impl StickyEnd {
         StickyEnd::Epoch,
         StickyEnd::LeaveOperator,
         StickyEnd::Deposed,
+        StickyEnd::Backup,
     ];
 
     /// The number of reasons ([`Stats::sticky_ended`]'s length).
@@ -245,6 +248,7 @@ impl StickyEnd {
             StickyEnd::Epoch => "epoch",
             StickyEnd::LeaveOperator => "leave-operator",
             StickyEnd::Deposed => "deposed",
+            StickyEnd::Backup => "backup",
         }
     }
 }
@@ -260,6 +264,16 @@ pub enum RecallPhase {
     /// Phase 2b: the delegate is silent; its backup was asked to seal
     /// and drain.
     Sealing,
+}
+
+/// Whether a backup has been in play over a non-stealable stream this node
+/// holds (ADR-132).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Backed {
+    Never,
+    /// It has, and the mark that a restart reads is not on the disk yet.
+    Unmarked,
+    Marked,
 }
 
 /// Who asks for a grant (plan 46 M1.3 step 9, ADR-55): the root's own
@@ -1131,6 +1145,10 @@ pub(crate) struct DelegateState {
     /// ([`Core::abandon_floor`]).
     pub read_until: HonourMs,
     pub stopped: bool,
+    /// ADR-132: a backup has been in play over the stream
+    /// ([`Core::note_backed_streams`]). One way: nothing in it is confirmed on
+    /// this disk alone again, and the holder releases it.
+    pub backed: Backed,
     /// Installed on a boot after the one that held the stream (it never
     /// re-streams): its rowless release may sit below rows the group
     /// acknowledged (`ReleaseNote::seal`).
@@ -2314,6 +2332,9 @@ pub struct StickyStreamView {
     /// This node holds it and executes nothing until the root confirms it
     /// ([`SealHold`]).
     pub awaits_root: bool,
+    /// This node holds it and confirms its own programs' changes in it on
+    /// its own disk alone (ADR-132).
+    pub disk_only: bool,
 }
 
 /// Path B: an install of a generation that waits for an ended
@@ -2511,6 +2532,7 @@ impl Core {
                 lost_row: self.dl.mine.get(gen).and_then(DelegateState::lost_row),
                 sealed_backups: self.deleg_sealed_backups(*gen),
                 awaits_root: self.deleg_seal_waits(*gen),
+                disk_only: self.disk_only(*gen),
             });
         }
         for (gen, d) in &self.dl.mine {
@@ -2535,6 +2557,7 @@ impl Core {
                 lost_row,
                 sealed_backups: self.deleg_sealed_backups(*gen),
                 awaits_root: self.deleg_seal_waits(*gen),
+                disk_only: self.disk_only(*gen),
             });
         }
         view.leave_waits_on = self.dl.leave_waits_on.clone();
@@ -2613,6 +2636,12 @@ impl Core {
             .values()
             .filter_map(|d| d.backup.map(|b| (d.gen, b, d.backup_acked)))
             .collect();
+    }
+
+    /// Whether this node holds `gen` and confirms its own programs' changes in
+    /// it on its own disk alone.
+    fn disk_only(&self, gen: u64) -> bool {
+        self.dl.mine.contains_key(&gen) && self.deleg_rule(gen, Asker::Own) == CommitRule::Final
     }
 
     /// How many generations the root knows, ended ones included (the
@@ -4308,6 +4337,7 @@ impl Core {
             if restart_q.is_some() {
                 self.dl.restarted_holder = true;
             }
+            let in_play = self.lease.held.is_some() && self.backup_in_play();
             self.dl.mine.insert(
                 d.gen,
                 DelegateState {
@@ -4351,6 +4381,18 @@ impl Core {
                         || rebooted
                         || remnant
                         || (!own_cut.is_empty() && st.subtrees.is_empty()),
+                    // (On the disk at once: the backup may be listed already.)
+                    backed: if !ns {
+                        Backed::Never
+                    } else if replica.deleg_backed(d.gen)
+                        || (in_play && replica.mark_deleg_backed(d.gen))
+                    {
+                        Backed::Marked
+                    } else if in_play {
+                        Backed::Unmarked
+                    } else {
+                        Backed::Never
+                    },
                     rebooted,
                     restart_q,
                     stream_after: None,
@@ -6719,6 +6761,9 @@ impl Core {
                         .is_some_and(|g| g.node == self.cfg.node_id)
                     {
                         self.stats.root_own_answers += 1;
+                        if matches!(rule, CommitRule::Final) && self.backup_in_play() {
+                            self.stats.root_own_final_beside_backup += 1;
+                        }
                         // (The root's own op the core ran in its own stream:
                         // the self-append does not count it.)
                         if from == 0 && self.cfg.placement {
@@ -7150,7 +7195,8 @@ impl Core {
     /// node (ADR-87, `ns_rows_wait_for_root`); otherwise the generation's group at its applied `DelegateNodeGroup`
     /// version. Plan 46 M1.2 step 13: no delegate answers on its disk alone
     /// (the root grants only to a node whose group is within budget, or a
-    /// non-stealable grant); only the negative control
+    /// non-stealable grant), and the root's own sticky stream does not once a
+    /// backup has been in play (ADR-132, one way); only the negative control
     /// (`Config::lone_delegate`) does.
     pub fn deleg_rule(&self, gen: u64, asker: Asker) -> CommitRule {
         let archive = CommitRule::Group {
@@ -7163,7 +7209,7 @@ impl Core {
         }
         match self.dl.mine.get(&gen) {
             Some(d) if d.non_stealable => {
-                if self.ns_rows_wait_for_root(asker) {
+                if self.ns_rows_wait_for_root(asker) || d.backed != Backed::Never {
                     archive
                 } else {
                     CommitRule::Final
@@ -7219,7 +7265,8 @@ impl Core {
             Some(r) if r.gen != 0 => {
                 if class.is_final() {
                     (class, None)
-                } else if r.class.gated() || from != 0 || r.gen != gen {
+                } else if r.class.gated() || from != 0 || r.gen != gen || self.stream_backed(r.gen)
+                {
                     let committed = constellation_meta::RowCommit::group(
                         r.class.config_version().unwrap_or(0),
                         self.dedup_on(r.gen, from),
@@ -7234,6 +7281,76 @@ impl Core {
         }
     }
 
+    /// ADR-132: `gen` is held here and a backup has been in play over it.
+    fn stream_backed(&self, gen: u64) -> bool {
+        self.dl
+            .mine
+            .get(&gen)
+            .is_some_and(|d| d.backed != Backed::Never)
+    }
+
+    /// ADR-132, every event, between the backup's bookkeeping and everything
+    /// that executes or publishes a rule: while a backup is in play
+    /// ([`Self::backup_in_play`]), every non-stealable stream this root holds
+    /// (its own) is marked; what this node holds under another root is not this
+    /// lease's to back. From here on [`Self::deleg_rule`] answers from the
+    /// bucket in it, whatever becomes of the backup, the lease or the process
+    /// (the mark is on the disk before a backup is listed,
+    /// [`Self::backup_promote`]), and the holder releases it
+    /// ([`Self::release_backed_streams`]).
+    pub(crate) fn note_backed_streams(&mut self, replica: &dyn Replica) {
+        let in_play = self.lease.held.is_some() && self.backup_in_play();
+        for (gen, d) in &mut self.dl.mine {
+            if in_play && d.non_stealable && d.backed == Backed::Never {
+                d.backed = Backed::Unmarked;
+            }
+            if d.backed == Backed::Unmarked && replica.mark_deleg_backed(*gen) {
+                d.backed = Backed::Marked;
+            }
+        }
+    }
+
+    /// ADR-132: every stream held here that a backup was in play over has its
+    /// mark on the disk.
+    pub(crate) fn backed_streams_marked(&self) -> bool {
+        self.dl.mine.values().all(|d| d.backed != Backed::Unmarked)
+    }
+
+    /// ADR-132: the holder gives up a stream a backup was in play over, whoever
+    /// is the root now. Level-triggered: a release that ran out of time is made
+    /// again.
+    fn release_backed_streams(&mut self, now: Now) {
+        let parts: BTreeMap<u64, BTreeSet<Ino>> = self
+            .dl
+            .mine
+            .iter()
+            .filter(|(_, d)| d.backed != Backed::Never && !d.stopped && !d.dirs.is_empty())
+            .filter(|(gen, d)| {
+                !self.dl.sticky_cmds.iter().any(|c| {
+                    c.parts
+                        .get(gen)
+                        .is_some_and(|asked| d.dirs.is_subset(asked))
+                })
+            })
+            .map(|(gen, d)| (*gen, d.dirs.clone()))
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        self.stats.root_own_released_backup += parts.len() as u64;
+        self.dl.sticky_cmds.push(StickyReleaseCmd {
+            op: None,
+            started: now.wait,
+            deadline: now.wait.plus(self.leave_wait_ms() as u64),
+            parts,
+            handover: false,
+            root: 0,
+            made_at: self.dl.step,
+            idle: 0,
+            why: StickyEnd::Backup,
+        });
+    }
+
     /// What a retry's answer from the row of generation `row_gen` waits on
     /// ([`Self::deleg_dedup_wait`]): the archive under `ack=s3`, and for
     /// another node's retry of a non-stealable row (ADR-87) too; otherwise
@@ -7242,7 +7359,7 @@ impl Core {
         let ns_remote = from != 0
             && self.dl.mine.get(&row_gen).is_some_and(|d| d.non_stealable)
             && self.ns_rows_wait_for_root(Asker::Remote);
-        if self.cfg.ack_s3 || ns_remote {
+        if self.cfg.ack_s3 || ns_remote || self.stream_backed(row_gen) {
             GroupOn::Archive
         } else {
             GroupOn::Delegate
@@ -20339,6 +20456,7 @@ impl Core {
     ) {
         self.deleg_release_over(now, replica);
         let open = self.unmount_release_rest(now, false, replica, out);
+        self.release_backed_streams(now);
         if self.dl.sticky_cmds.is_empty() {
             return;
         }

@@ -2126,7 +2126,7 @@ pub struct Report {
     /// stream, holds by its root path, the longest commit wait of a grant
     /// (ms), self-delivered messages, candidates the walk skipped for the
     /// root, the root's own long-dwell releases, deliveries cut off.
-    pub root_own_core: [u64; 15],
+    pub root_own_core: [u64; 16],
     /// Late-landing cores' counters, summed over the nodes (`SWEEP-LL-STATS`):
     /// settles withdrawn first, ops resubmitted by a tombstone, stale reads
     /// discarded, stale relists, stale parks dropped, unacked replay settles,
@@ -10522,6 +10522,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         report.root_own_core[12] += s.root_own_archive_waits_elsewhere;
         report.root_own_core[13] = report.root_own_core[13].max(s.root_own_honour_wait_ms_max);
         report.root_own_core[14] += s.root_own_released_unhonoured;
+        report.root_own_core[15] += s.root_own_final_beside_backup;
         report.sticky_core[0] += s.deleg_sticky;
         report.sticky_core[1] += s.deleg_sticky_ended_released;
         report.sticky_core[2] += s.deleg_sticky_ended_abandoned;
@@ -11036,6 +11037,15 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
              over a release row of the root's own stream still in its journal\n  {counters}\n  \
              faults: {:?}",
             report.faults
+        ));
+    }
+    // ADR-132: the root's own stream confirms nothing on its disk alone while a
+    // backup is in play.
+    if report.root_own_core[15] > 0 {
+        return Err(format!(
+            "I1 root_own_final_beside_backup: the root answered {} op(s) of its own stream on \
+             its disk alone while a backup was in play\n  {counters}\n  faults: {:?}",
+            report.root_own_core[15], report.faults
         ));
     }
     if cfg.strict_commit && report.ungated_shadows > 0 {

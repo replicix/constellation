@@ -71045,6 +71045,34 @@ mod c1_counted {
         })
     }
 
+    /// ADR-132: a listing under way whose candidate is gone is kept while the
+    /// lease is held but inside its expiry margin (a slow renewal), and its
+    /// answer is adopted. Fails if every holder that isn't usable forgets it:
+    /// the lease body that landed, and its tag, would be unknown here.
+    #[test]
+    fn a_listing_under_way_is_not_forgotten_inside_the_expiry_margin() {
+        let mut h = holder(1);
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
+        let op = swap_op(&out);
+        h.core.ack.peers.clear();
+        h.core.ack.candidate = None;
+        let end = h.now.plus(h.core.cfg.expiry_margin_ms / 2);
+        h.set_lease_end(end);
+        assert_eq!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg), None);
+        assert!(h.core.lease.held.is_some(), "premise: held");
+        assert!(h.core.lease.holds_unexpired(h.clk(), &h.core.cfg));
+        let now = h.clk();
+        h.core.backup_after_event(now, &h.meta, &mut out);
+        assert!(h.core.ack.reconfig.is_some(), "forgotten in the margin");
+        h.step(Event::S3 {
+            op,
+            result: S3Result::LeasePut(Ok(tag())),
+        });
+        assert_eq!(h.core.lease.backups(), &[2], "its answer is adopted");
+    }
+
     /// 892: the candidate acknowledged rows at the version before its
     /// listing; the listing lands; the acknowledgements given under the
     /// old version count for nothing. Fails on the parent: `ack_need` was
@@ -99258,10 +99286,11 @@ mod step9_one_stream_per_node {
                 E::Epoch => 13,
                 E::LeaveOperator => 14,
                 E::Deposed => 15,
+                E::Backup => 16,
             }
         };
         assert_eq!(E::ALL.len(), E::COUNT);
-        assert_eq!(E::COUNT, place(E::Deposed) + 1);
+        assert_eq!(E::COUNT, place(E::Backup) + 1);
         for (i, e) in E::ALL.iter().enumerate() {
             assert_eq!(e.index(), i, "{e:?}");
             assert_eq!(place(*e), i, "{e:?}");
@@ -121066,6 +121095,24 @@ mod root_own_sticky {
             }],
             lapses: 0,
         });
+        if rtt_ms.is_some_and(|rtt| rtt > h.core.cfg.backup_rtt_budget_ms) {
+            peer_2_is_far(h);
+        }
+    }
+
+    /// Node 2's link has measured beyond the backup budget for a whole far
+    /// dwell.
+    pub(super) fn peer_2_is_far(h: &mut Harness) {
+        let since = w(h.now).minus(h.core.cfg.placement_far_dwell_ms);
+        h.core.pl.beyond.insert(2, since);
+    }
+
+    /// Nodes 2 and 3 were far when last heard (ADR-132: the root takes no
+    /// grant of its own while one of them could be its backup).
+    pub(super) fn peers_were_far(h: &mut Harness) {
+        let since = w(h.now).minus(h.core.cfg.placement_far_dwell_ms);
+        h.core.pl.beyond.extend([(2, since), (3, since)]);
+        h.core.pl.was_beyond.extend([2, 3]);
     }
 
     fn tick(h: &mut Harness) -> Vec<Action> {
@@ -121142,6 +121189,272 @@ mod root_own_sticky {
         assert_eq!(d.dir, dirs[0]);
         assert!(own_grant_of(&h, dirs[1]).is_none());
         assert!(h.meta.delegation_table().get(ROOT_INO).is_none());
+    }
+
+    /// ADR-132: the root takes no grant of its own while a peer could be its
+    /// backup: within the backup budget, not measured, not linked and never
+    /// measured, or beyond the budget for less than the far dwell. It takes one
+    /// when every peer is beyond it, or its configuration selects no backup.
+    #[test]
+    fn the_root_takes_no_grant_of_its_own_while_a_peer_could_be_its_backup() {
+        for rtt in [Some(1), Some(5), None] {
+            let (mut h, dirs) = root_with_peer(rtt);
+            root_dominates(&mut h, dirs[0]);
+            assert!(own_grant_of(&h, dirs[0]).is_none(), "rtt {rtt:?}");
+            assert!(h.core.stats.place_skipped_root_own_backup > 0);
+        }
+        for rtt in [6, 10, 500] {
+            let (mut h, dirs) = root_with_peer(Some(rtt));
+            root_dominates(&mut h, dirs[0]);
+            assert!(own_grant_of(&h, dirs[0]).is_some(), "rtt {rtt}");
+        }
+        let (mut h, dirs) = root_with_peer(Some(500));
+        let now = w(h.now);
+        h.core.pl.beyond.insert(2, now);
+        // (Its verdict of before a break doesn't count while it is linked.)
+        h.core.pl.was_beyond.insert(2);
+        root_dominates(&mut h, dirs[0]);
+        assert!(own_grant_of(&h, dirs[0]).is_none(), "beyond since now");
+        let (mut h, dirs) = root_with_peer(Some(500));
+        h.step(Event::Peers {
+            registry_complete: true,
+            links: Vec::new(),
+            lapses: 0,
+        });
+        h.core.pl.beyond.clear();
+        root_dominates(&mut h, dirs[0]);
+        assert!(own_grant_of(&h, dirs[0]).is_none(), "no link to node 2");
+        let (mut h, dirs) = root_with_peer(Some(1));
+        h.core.cfg.backups_max = 0;
+        root_dominates(&mut h, dirs[0]);
+        assert!(own_grant_of(&h, dirs[0]).is_some(), "no backup is wanted");
+    }
+
+    /// The root holds its own grant on `/w1`, honoured, and has answered an op
+    /// in it on this disk alone; then a backup is brought up.
+    fn own_grant_with_a_backup_in_play() -> (Harness, Vec<Ino>) {
+        let (mut h, dirs) = root_with_peer(Some(500));
+        root_dominates(&mut h, dirs[0]);
+        archive_and_step(&mut h);
+        let (alone, out) = submit_in(&mut h, 1, dirs[0], "alone");
+        assert!(accepted(&out, alone), "premise: no backup in play: {out:?}");
+        assert!(h.core.deleg_view().sticky[0].disk_only);
+        h.core.ack.candidate = Some(2);
+        // (The end of the event that brings it up.)
+        h.core.note_backed_streams(&h.meta);
+        assert!(own_grant_of(&h, dirs[0]).is_some(), "premise: the grant");
+        (h, dirs)
+    }
+
+    /// An op in `/w1` is not confirmed on this disk alone, although nothing
+    /// says any more that a backup is in play.
+    fn still_waits(mut h: Harness, dirs: &[Ino]) {
+        assert!(!h.core.backup_in_play(), "premise: no backup in play now");
+        assert!(own_grant_of(&h, dirs[0]).is_some(), "premise: the grant");
+        let (rid, out) = submit_in(&mut h, 2, dirs[0], "f");
+        assert!(!accepted(&out, rid), "answered on this disk alone: {out:?}");
+        let gen = own_grant_of(&h, dirs[0]).map(|d| d.gen);
+        if let Some(gen) = gen.filter(|g| h.core.dl.mine.contains_key(g)) {
+            assert_ne!(h.core.deleg_rule(gen, Asker::Own), CommitRule::Final);
+        }
+    }
+
+    /// ADR-132: from a backup's bring-up on, the root's own stream answers
+    /// from the archive, and the holder releases it. Fails on the parent: the
+    /// create is answered on this disk alone, and the grant stays.
+    #[test]
+    fn the_roots_own_grant_ends_when_a_backup_comes_up() {
+        let (mut h, dirs) = own_grant_with_a_backup_in_play();
+        assert!(!h.core.deleg_view().sticky[0].disk_only);
+        let (rid, out) = submit_in(&mut h, 2, dirs[0], "f");
+        assert!(!accepted(&out, rid), "answered on this disk alone: {out:?}");
+        h.ns_log_carries();
+        archive_and_step(&mut h);
+        archive_and_step(&mut h);
+        assert!(own_grant_of(&h, dirs[0]).is_none(), "the grant stays");
+        let ended = h.core.stats.sticky_ended;
+        assert_eq!(ended[crate::StickyEnd::Backup.index()], 1);
+    }
+
+    /// ADR-132, one way: the candidate timed out before the grant ended.
+    #[test]
+    fn an_own_stream_waits_on_after_its_backup_candidate_timed_out() {
+        let (mut h, dirs) = own_grant_with_a_backup_in_play();
+        h.core.ack.candidate = None;
+        still_waits(h, &dirs);
+    }
+
+    /// ADR-132, one way: the lease ran out while the change that lists the
+    /// backup was under way (it may still land).
+    #[test]
+    fn an_own_stream_waits_on_after_the_lease_ran_out_with_the_listing_under_way() {
+        let (mut h, dirs) = own_grant_with_a_backup_in_play();
+        let mut out = Vec::new();
+        h.advance(400);
+        h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
+        assert!(h.core.ack.reconfig.is_some(), "premise: under way: {out:?}");
+        h.advance(20_000);
+        let now = h.clk();
+        h.core.backup_after_event(now, &h.meta, &mut out);
+        still_waits(h, &dirs);
+    }
+
+    /// ADR-132, one way: another node took the lease.
+    #[test]
+    fn an_own_stream_waits_on_after_another_node_took_the_lease() {
+        let (mut h, dirs) = own_grant_with_a_backup_in_play();
+        let mut out = Vec::new();
+        h.core.lease.mark_lost(2, 2, 1);
+        let now = h.clk();
+        h.core.backup_after_event(now, &h.meta, &mut out);
+        still_waits(h, &dirs);
+    }
+
+    /// ADR-132, one way: S3 is gone and a continuation epoch opened.
+    #[test]
+    fn an_own_stream_waits_on_in_a_continuation_epoch() {
+        let (mut h, dirs) = own_grant_with_a_backup_in_play();
+        let mut out = Vec::new();
+        let now = h.clk();
+        h.adopt_hold_at(now, 1);
+        assert!(h.core.lease.epoch_held(), "premise: the hold");
+        h.core.backup_after_event(now, &h.meta, &mut out);
+        still_waits(h, &dirs);
+    }
+
+    /// ADR-132, one way: the process restarted, and another node is the root
+    /// by then, so that no claim ends the grant.
+    #[test]
+    fn an_own_stream_waits_on_after_a_restart_under_another_root() {
+        let (mut h, dirs) = own_grant_with_a_backup_in_play();
+        let gen = own_grant_of(&h, dirs[0]).expect("the grant").gen;
+        restarted(&mut h);
+        h.step(roster_ev(vec![1, 2], WaitMs(i64::MAX)));
+        let mut out = Vec::new();
+        let now = h.clk();
+        h.core.delegation_sync(now, &h.meta, &mut out);
+        assert!(
+            h.core.dl.mine.contains_key(&gen),
+            "premise: the stream is installed again"
+        );
+        assert_eq!(h.core.lease.held, None, "premise: not the root");
+        still_waits(h, &dirs);
+    }
+
+    /// ADR-132: a listing that was still wanted when the lease went is not a
+    /// backup in play for what this node holds under the next root. Fails with
+    /// the wish kept (first half), and with the mark not tied to the lease
+    /// (second half): the stream is given up.
+    #[test]
+    fn a_stream_held_under_another_root_is_not_given_up_for_a_stale_listing() {
+        let (mut h, dirs) = root_with_peer(Some(500));
+        root_dominates(&mut h, dirs[0]);
+        archive_and_step(&mut h);
+        let gen = own_grant_of(&h, dirs[0]).expect("the grant").gen;
+        restarted(&mut h);
+        h.step(roster_ev(vec![1, 2], WaitMs(i64::MAX)));
+        assert_eq!(h.core.lease.held, None, "premise: not the root");
+        h.core.ack.reconfig_wanted = Some(vec![2]);
+        let mut out = Vec::new();
+        let now = h.clk();
+        h.core.backup_after_event(now, &h.meta, &mut out);
+        assert!(!h.core.backup_in_play(), "the wish outlived the lease");
+
+        h.core.ack.reconfig_wanted = Some(vec![2]);
+        h.core.delegation_sync(now, &h.meta, &mut out);
+        h.core.note_backed_streams(&h.meta);
+        let held = h.core.dl.mine.get(&gen).expect("premise: installed");
+        assert_eq!(held.backed, crate::core::delegate::Backed::Never);
+        assert!(!h.meta.deleg_backed(gen).unwrap());
+    }
+
+    /// ADR-132: a stream taken up while the backup is listed already has its
+    /// mark on the disk before the event ends.
+    #[test]
+    fn a_stream_installed_beside_a_listed_backup_is_marked_at_once() {
+        let (mut h, dirs) = root_with_peer(Some(500));
+        root_dominates(&mut h, dirs[0]);
+        archive_and_step(&mut h);
+        let gen = own_grant_of(&h, dirs[0]).expect("the grant").gen;
+        h.core.dl.mine.remove(&gen);
+        h.core.dl.installed_gens.remove(&gen);
+        h.core.ack.candidate = Some(2);
+        let mut out = Vec::new();
+        let now = h.clk();
+        h.core.delegation_sync(now, &h.meta, &mut out);
+        let held = h.core.dl.mine.get(&gen).expect("premise: installed");
+        assert_eq!(held.backed, crate::core::delegate::Backed::Marked);
+        assert!(h.meta.deleg_backed(gen).unwrap());
+    }
+
+    /// ADR-132: a retry of an op that the stream had answered on this disk alone
+    /// is answered once the archive has its row, not at once.
+    #[test]
+    fn a_retry_in_an_own_stream_waits_once_a_backup_came_up() {
+        let (mut h, dirs) = own_grant_with_a_backup_in_play();
+        let op = create_in(&h, dirs[0], "alone");
+        let rid = h.rid(1);
+        let out = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        assert!(!accepted(&out, rid), "answered on this disk alone: {out:?}");
+    }
+
+    /// ADR-132: a peer that was far when last heard stays far while it is
+    /// down, until a low sample; one that was near does not become far by going
+    /// down.
+    #[test]
+    fn a_far_peer_that_is_down_does_not_keep_the_root_from_its_own_grant() {
+        let link = |h: &mut Harness, connected: bool, rtt: u64| {
+            let links = vec![crate::event::PeerLink {
+                node: 2,
+                connected,
+                last_seen: Some(w(h.now)),
+                rtt_ms: connected.then_some(rtt),
+                since: Some(w(h.now)),
+            }];
+            h.core.note_rtt_samples(w(h.now), &links);
+            h.step(Event::Peers {
+                registry_complete: true,
+                links,
+                lapses: 0,
+            });
+        };
+        for (back, granted) in [
+            (None, true),
+            (Some(500), true),
+            (Some(6), true),
+            (Some(5), false),
+        ] {
+            let (mut h, dirs) = root_with_peer(Some(500));
+            h.core.pl.beyond.clear();
+            h.core.pl.timer = Some(TimerId(u64::MAX));
+            link(&mut h, true, 500);
+            h.advance(h.core.cfg.placement_far_dwell_ms);
+            link(&mut h, true, 500);
+            link(&mut h, false, 0);
+            assert!(h.core.pl.beyond.is_empty(), "premise: the link is down");
+            if let Some(rtt) = back {
+                link(&mut h, true, rtt);
+                link(&mut h, false, 0);
+            }
+            assert_eq!(h.core.pl.was_beyond.contains(&2), granted, "{back:?}");
+            // (The lease of the set-up ran out meanwhile.)
+            h.hold(1, None);
+            root_dominates(&mut h, dirs[0]);
+            assert_eq!(
+                own_grant_of(&h, dirs[0]).is_some(),
+                granted,
+                "{back:?}: in play {} in reach {} by archive {} evident {}",
+                h.core.backup_in_play(),
+                !h.core.no_backup_in_reach(h.clk()),
+                h.core.root_commits_by_archive(),
+                h.core.root_peer_evident()
+            );
+        }
     }
 
     /// `stress-ng-fs`, single node: the root holds its own stream (ADR-55),
@@ -121670,6 +121983,10 @@ mod root_own_sticky {
         h.core.note_heard(clk, 2, &h.meta);
         assert!(!h.core.singleton_now());
         assert!(h.core.root_peer_evident());
+        root_dominates(&mut h, dirs[0]);
+        assert!(own_grant_of(&h, dirs[0]).is_none(), "heard, never measured");
+        // (Without a link the verdict of when it was last measured counts.)
+        h.core.pl.was_beyond.insert(2);
         root_dominates(&mut h, dirs[0]);
         assert!(own_grant_of(&h, dirs[0]).is_some(), "heard");
     }
@@ -123185,6 +123502,7 @@ mod root_own_sticky {
             assert_eq!(runs_of(&h, rid), 1, "premise ({from_inbox})");
             assert!(!h.meta.pending_replays().unwrap().is_empty(), "premise");
             h.hold(2, None);
+            peers_were_far(&mut h);
             root_dominates(&mut h, dirs[0]);
             assert!(own_grant_of(&h, dirs[0]).is_some(), "premise: granted");
             drain_for(&mut h, 20);
@@ -125803,6 +126121,7 @@ mod root_own_sticky {
         for _ in 0..3 {
             h.advance(h.core.cfg.placement_cooldown_ms + 1_000);
             h.hold(1, None);
+            peers_were_far(h);
             for _ in 0..40 {
                 h.core.place_note(1, [dir]);
             }
@@ -126058,6 +126377,7 @@ mod root_own_sticky {
         for _ in 0..3 {
             h.advance(100);
             h.hold(1, None);
+            peers_were_far(&mut h);
             for _ in 0..40 {
                 h.core.place_note(1, [dirs[1]]);
             }
@@ -126321,6 +126641,7 @@ mod root_own_sticky {
         for _ in 0..20 {
             h.advance(500);
             h.hold(1, None);
+            peers_were_far(&mut h);
             for _ in 0..40 {
                 h.core.place_note(1, [dirs[1]]);
             }

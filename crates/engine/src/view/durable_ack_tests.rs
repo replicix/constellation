@@ -3271,6 +3271,57 @@ fn the_delegates_fast_path_answers_a_final_row_and_a_committed_row_at_once() {
     assert_eq!(h.delegates.executed(), 2);
 }
 
+/// ADR-132: a row is stamped `Final`, and before it is committed the core
+/// begins to wait (a backup is brought up). The answer waits too: the backup may
+/// have been listed at a journal tip without the row. Fails on the parent: the
+/// write is answered at once.
+#[test]
+fn a_final_row_committed_after_the_rule_changed_waits() {
+    use constellation_meta::{write_check_hook, DelegDurable, RowCommit};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (fs, meta, dir, _tmp, mut core) = delegate_fs(RowCommit::FINAL, 0);
+    let h = fs.sync.as_ref().unwrap();
+    let publish = |through| {
+        Some(DelegDurable {
+            commit: RowCommit::group(0, constellation_meta::GroupOn::Archive),
+            through,
+            lost: false,
+        })
+    };
+    let (op, rid) = delegate_create(dir, 1);
+    let (stop, submitted) = (AtomicBool::new(false), Mutex::new(Vec::new()));
+    let waited = std::thread::scope(|scope| {
+        let responder = scope.spawn(|| core_answering_in_doubt(&mut core, &stop, &submitted));
+        let stamped = meta.clone();
+        let write = scope.spawn(|| {
+            // (A thread-local hook.)
+            write_check_hook::set(Some(Box::new(move |at| {
+                if at == write_check_hook::At::Classed {
+                    stamped.session().set_deleg_durable(DELEG_GEN, publish(0));
+                }
+                true
+            })));
+            let r = fs.mutate_op_rebasable_with_rid(h, dir, &op, rid);
+            write_check_hook::set(None);
+            r
+        });
+        journaled_stream_row(&meta, 1);
+        std::thread::sleep(Duration::from_millis(100));
+        let waited = !write.is_finished();
+        meta.session().set_deleg_durable(DELEG_GEN, publish(1));
+        assert!(write.join().unwrap().is_ok());
+        stop.store(true, Ordering::Relaxed);
+        responder.join().unwrap();
+        waited
+    });
+    assert_eq!(
+        meta.journal_tx_class(meta.journal_tip().unwrap()).unwrap(),
+        Some(RowCommit::FINAL),
+        "premise: stamped before the change"
+    );
+    assert!(waited, "answered before the archive had the row");
+}
+
 /// A generation the core stops publishing (ended here), or one it marks
 /// lost, is not an answer: the op is in doubt and goes back through the
 /// core under its rid, which answers from the row's commit.

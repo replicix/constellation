@@ -2161,6 +2161,49 @@ impl Core {
             || self.roster.peer_evident(self.cfg.node_id)
     }
 
+    /// ADR-132: whether a backup holds this root's journal or may come to: one
+    /// is being brought up, listed, in doubt, or named by a change of the
+    /// lease that is wanted or under way. True from the bring-up on, without a
+    /// break to the listing. It marks the root's own sticky streams for good
+    /// ([`Self::note_backed_streams`]). So whatever such a stream answered on
+    /// this disk alone was journaled before the bring-up, and a candidate is
+    /// listed only once it holds the journal through a later tip
+    /// ([`Self::backup_promote`]).
+    pub(crate) fn backup_in_play(&self) -> bool {
+        self.ack.candidate.is_some()
+            || !self.lease.backups().is_empty()
+            || self.doubted_backups().next().is_some()
+            || self
+                .ack
+                .reconfig
+                .as_ref()
+                .is_some_and(|r| !r.lease.backups.is_empty())
+            || self
+                .ack
+                .reconfig_wanted
+                .as_ref()
+                .is_some_and(|b| !b.is_empty())
+    }
+
+    /// ADR-132: whether no peer can be this root's backup, now or when it
+    /// comes back: this configuration selects none, or every peer the root
+    /// knows of has measured beyond the backups' own round-trip budget for a
+    /// whole far dwell: a linked one now, one that is down when it was last
+    /// heard (if it comes back near, its bring-up ends the grant). A peer
+    /// that has not measured so, or just came back, may be near, and unknown
+    /// peers may be anyone.
+    pub(crate) fn no_backup_in_reach(&self, now: Now) -> bool {
+        let dwell = self.cfg.placement_far_dwell_ms as i64;
+        let linked = |n: &NodeId| self.roster.links().get(n).is_some_and(|l| l.connected);
+        let out_of_reach = |n: NodeId| match linked(&n) {
+            true => (self.pl.beyond.get(&n)).is_some_and(|since| now.wait.since(*since) >= dwell),
+            false => self.pl.was_beyond.contains(&n),
+        };
+        !self.backups_possible()
+            || (!self.roster.peers_unknown()
+                && self.roster.known_peers(self.cfg.node_id).all(out_of_reach))
+    }
+
     /// ADR-50: after a lapse of its own, a node that would otherwise be a
     /// singleton asks for a registry read at once
     /// (`Action::RefreshRoster`) instead of waiting for the periodic poll:
@@ -4793,7 +4836,15 @@ impl Core {
             return;
         }
         if !holding {
-            if !self.ack.peers.is_empty() || self.ack.candidate.is_some() {
+            // (Without a lease also a listing that is wanted or under way
+            // with neither: this node isn't the root, so no backup is in play,
+            // ADR-132. While the lease is held, in its margin or behind a
+            // gate, that listing may have landed: its answer is awaited.)
+            if !self.ack.peers.is_empty()
+                || self.ack.candidate.is_some()
+                || (self.lease.held.is_none()
+                    && (self.ack.reconfig.is_some() || self.ack.reconfig_wanted.is_some()))
+            {
                 self.ack.peers.clear();
                 self.ack.candidate = None;
                 self.ack.reconfig = None;
@@ -5482,7 +5533,11 @@ impl Core {
         let Some(n) = self.ack.candidate else {
             return;
         };
-        if self.ack.reconfig.is_some() || self.ack.reconfig_wanted.is_some() {
+        // (ADR-132: a restart must find the mark once a lease lists a backup.)
+        if self.ack.reconfig.is_some()
+            || self.ack.reconfig_wanted.is_some()
+            || !self.backed_streams_marked()
+        {
             return;
         }
         let tip = replica.journal_tip();

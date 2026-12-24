@@ -433,6 +433,18 @@ impl Roster {
             || self.links.values().any(|l| self.link_is_peer(me, l))
     }
 
+    /// The peers [`Self::peer_evident`] finds, by name (one may come twice).
+    pub(crate) fn known_peers(&self, me: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.write_peers(me)
+            .chain(self.heard.keys().copied())
+            .chain(
+                self.links
+                    .values()
+                    .filter(move |l| self.link_is_peer(me, l))
+                    .map(|l| l.node),
+            )
+    }
+
     /// Whether to ask for a registry read now (`Action::RefreshRoster`): a
     /// lapse of this node's own, newer than the installed read, is all that
     /// keeps `me` from being a singleton, and no such read was asked for in

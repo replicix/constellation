@@ -26,6 +26,8 @@ struct Pair {
     second: Option<Harness>,
     /// The rids the holder answered to its clients as accepted.
     answered: Vec<Rid>,
+    /// The lease changes the holder issued.
+    swaps: Vec<OpId>,
     /// The holder's first row: `(last journal seq, records)`, in the log.
     logged: (u64, Vec<LogRecord>),
 }
@@ -41,6 +43,7 @@ impl Pair {
             b,
             second: None,
             answered: Vec::new(),
+            swaps: Vec::new(),
             logged: (0, Vec::new()),
         };
         let out = p.submit(1);
@@ -70,6 +73,12 @@ impl Pair {
     }
 
     fn note(&mut self, out: &[Action]) {
+        self.swaps.extend(
+            s3_ops(out)
+                .into_iter()
+                .filter(|(_, r)| matches!(r, S3Op::LeaseSwap { .. }))
+                .map(|(op, _)| op),
+        );
         for (rid, reply) in replies(out) {
             if matches!(reply, ClientReply::Outcome(MutateOutcome::Accepted { .. })) {
                 self.answered.push(rid);
@@ -136,7 +145,11 @@ impl Pair {
     /// and runs its gate to the end over a log that carries the first row.
     fn fail_over(&mut self, watch: TimerId) {
         self.b.advance(5_000);
-        let theirs = backup_lease(1, 1, self.b.now.0 - 1, vec![2]);
+        let theirs = Lease {
+            // (What the backup last heard; an older one is a stale read to it.)
+            config_version: self.b.core.bk.role.as_ref().unwrap().config_version,
+            ..backup_lease(1, 1, self.b.now.0 - 1, vec![2])
+        };
         let segment = crate::segment::encode(
             1,
             1,
@@ -1820,6 +1833,7 @@ fn a_new_tenures_backup_knows_its_tail_is_whole_before_the_first_segment() {
         second: None,
         answered: Vec::new(),
         logged: (tip, records),
+        swaps: Vec::new(),
     };
     let out = p.submit(1);
     p.exchange(out);
@@ -2027,6 +2041,7 @@ fn a_late_segment_of_the_tenure_before_does_not_trim_the_new_tenures_stream() {
             b,
             second,
             answered: Vec::new(),
+            swaps: Vec::new(),
             logged: (tip, Vec::new()),
         };
         let out = reconfigure(&mut p.h, backups, Ok(()));
@@ -2134,4 +2149,263 @@ fn a_late_segment_of_the_tenure_before_does_not_trim_the_new_tenures_stream() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// ADR-132: a busy root in the few seconds between a backup's removal and
+/// its return. The root dominates `/w1`, its peer is near and eligible.
+/// Whatever it answered to a client is there after it dies and the backup
+/// took over. Fails on the parent: the placement gives the root a sticky
+/// grant on `/w1` in the gap, the grant outlives the gap, and the create
+/// answered on the root's disk alone, a listed backup beside it, is gone.
+#[test]
+fn an_answered_op_survives_a_root_that_was_busy_while_its_backup_was_away() {
+    busy_root_in_a_backup_gap(false);
+}
+
+/// The same with a peer that measured far when the placement ran, so the root
+/// has its grant (ADR-55), and came near after. Fails on the parent as above,
+/// and with the grant refused for a near peer alone.
+#[test]
+fn an_answered_op_survives_a_root_that_holds_its_own_grant_when_a_backup_comes() {
+    busy_root_in_a_backup_gap(true);
+}
+
+fn busy_root_in_a_backup_gap(far_in_gap: bool) {
+    use super::root_own_sticky::{archive_and_step, create_in, own_grant_of, root_dominates};
+    use constellation_fs_core::Ino;
+
+    fn submit_in(p: &mut Pair, seq: u64, dir: Ino, name: &str) -> Vec<Action> {
+        let op = create_in(&p.h, dir, name);
+        let out = p.h.step(Event::Submit {
+            policy: Policy::Client,
+            rid: p.h.rid(seq),
+            op,
+            tag: Default::default(),
+        });
+        p.note(&out);
+        out
+    }
+
+    let mut p = Pair::new();
+    p.h.core.cfg.delegation = true;
+    p.h.core.cfg.p2p = true;
+    p.h.core.cfg.placement = true;
+    p.h.core.cfg.placement_min_ops = 20;
+    p.h.step(roster_ev(vec![1, 2], WaitMs(i64::MAX)));
+    let since = w(p.h.now);
+    p.h.step(Event::Peers {
+        registry_complete: true,
+        links: vec![crate::event::PeerLink {
+            node: 2,
+            connected: true,
+            last_seen: Some(since),
+            rtt_ms: Some(1),
+            since: Some(since),
+        }],
+        lapses: 0,
+    });
+    let w1 = p.h.meta.allocate_ino(ROOT_INO).unwrap();
+    let out = p.h.step(Event::Submit {
+        policy: Policy::Client,
+        rid: p.h.rid(2),
+        op: MutateOp::Mkdir {
+            parent: ROOT_INO,
+            name: "w1".into(),
+            ino: w1,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+        tag: Default::default(),
+    });
+    p.note(&out);
+    p.exchange(out);
+    assert!(p.answered.contains(&p.h.rid(2)), "premise: /w1 is there");
+
+    // The gap: the backup is removed, its rows are in the archive.
+    p.h.archive_lands();
+    let out = reconfigure(&mut p.h, Vec::new(), Ok(()));
+    p.exchange(out);
+    assert!(p.h.core.lease.backups().is_empty(), "premise: the gap");
+    // The placement's tick falls into it.
+    if far_in_gap {
+        let since = w(p.h.now).minus(p.h.core.cfg.placement_far_dwell_ms);
+        p.h.core.pl.beyond.insert(2, since);
+    }
+    root_dominates(&mut p.h, w1);
+    let txs = p.h.meta.journal_txs_from(1, usize::MAX).unwrap();
+    let tip = txs.last().expect("rows").last;
+    p.logged = (tip, txs.into_iter().flat_map(|t| t.records).collect());
+    archive_and_step(&mut p.h);
+    let in_gap = own_grant_of(&p.h, w1).is_some();
+    if far_in_gap {
+        assert!(in_gap, "premise: the root has its own grant on /w1");
+    }
+
+    // The backup is brought up and listed again, by the holder's own rules.
+    p.swaps.clear();
+    let mut candidate = false;
+    if let Some((lease, _)) = p.h.core.lease.held.as_mut() {
+        // (No renewal is driven here.)
+        lease.expires_unix_ms += 60_000;
+        lease.holder_expires_ms += 60_000;
+        lease.holder_wait_ms += 60_000;
+    }
+    for _ in 0..200 {
+        // (Shorter than a heartbeat: a candidate with one under way isn't listed.)
+        p.h.advance(60);
+        let out = p.h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: Vec::new(),
+        });
+        p.note(&out);
+        p.exchange(out);
+        candidate |= p.h.core.ack.candidate == Some(2);
+        for op in std::mem::take(&mut p.swaps) {
+            let out = p.h.step(Event::S3 {
+                op,
+                result: S3Result::LeasePut(Ok(tag())),
+            });
+            p.note(&out);
+            p.exchange(out);
+        }
+        if p.h.core.lease.backups() == [2] {
+            break;
+        }
+    }
+    assert!(candidate, "premise: brought up");
+    assert_eq!(
+        p.h.core.lease.backups(),
+        &[2],
+        "premise: listed again: held {} candidate {:?} change {:?} wanted {:?} peer {:?} tip {}",
+        p.h.core.lease.held.is_some(),
+        p.h.core.ack.candidate,
+        p.h.core.ack.reconfig.is_some(),
+        p.h.core.ack.reconfig_wanted,
+        p.h.core
+            .ack
+            .peers
+            .get(&2)
+            .map(|x| (x.acked, x.sent_through, x.inflight.len())),
+        p.h.meta.journal_tip().unwrap()
+    );
+
+    // A create in /w1: its append is lost with the root.
+    let _lost = submit_in(&mut p, 3, w1, "f3");
+    let answered = p.answered.contains(&p.h.rid(3));
+    let watch = p.restart_backup();
+    p.fail_over(watch);
+    let there = p.b.meta.lookup(w1, "f3").unwrap().is_some();
+    assert!(
+        !answered || there,
+        "f3 was answered as accepted and is gone after the failover (grant taken in the gap: {in_gap})"
+    );
+}
+
+/// A peer whose round trip hovers around the backup budget (4 and 6 ms by
+/// turns, for three minutes). It was beyond it for long, so the root has its own
+/// grant on `/w1` and keeps writing there. The peer becomes the backup once, the
+/// grant ends once and doesn't come back, and no change is confirmed on the
+/// root's disk alone once the bring-up began.
+#[test]
+fn a_peer_hovering_around_the_backup_budget_ends_the_roots_own_grant_once() {
+    use super::root_own_sticky::{archive_and_step, create_in, own_grant_of, root_dominates};
+
+    let mut p = Pair::new();
+    p.h.core.cfg.delegation = true;
+    p.h.core.cfg.p2p = true;
+    p.h.core.cfg.placement = true;
+    p.h.core.cfg.placement_min_ops = 20;
+    p.h.core.pl.timer = Some(TimerId(u64::MAX));
+    p.h.step(roster_ev(vec![1, 2], WaitMs(i64::MAX)));
+    let up = w(p.h.now);
+    let mut seq = 2;
+    let w1 = p.h.meta.allocate_ino(ROOT_INO).unwrap();
+    let mkdir = MutateOp::Mkdir {
+        parent: ROOT_INO,
+        name: "w1".into(),
+        ino: w1,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+    };
+    let rid = p.h.rid(seq);
+    let out = p.h.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: mkdir,
+        tag: Default::default(),
+    });
+    p.exchange(out);
+    p.h.archive_lands();
+    let out = reconfigure(&mut p.h, Vec::new(), Ok(()));
+    p.exchange(out);
+    assert!(p.h.core.lease.backups().is_empty(), "premise: no backup");
+
+    let (mut had, mut grants, mut listings, mut alone) = (false, 0, 0, 0);
+    let mut listed = Vec::new();
+    // 40 s beyond the budget, then three minutes around it.
+    for turn in 0..1_100u64 {
+        p.h.advance(200);
+        if let Some((lease, _)) = p.h.core.lease.held.as_mut() {
+            // (No renewal is driven here.)
+            lease.expires_unix_ms += 200;
+            lease.holder_expires_ms += 200;
+            lease.holder_wait_ms += 200;
+        }
+        let rtt = if turn < 200 || turn % 2 == 0 { 6 } else { 4 };
+        let out = p.h.step(Event::Peers {
+            registry_complete: true,
+            links: vec![crate::event::PeerLink {
+                node: 2,
+                connected: true,
+                last_seen: Some(w(p.h.now)),
+                rtt_ms: Some(rtt),
+                since: Some(up),
+            }],
+            lapses: 0,
+        });
+        p.note(&out);
+        p.exchange(out);
+        for op in std::mem::take(&mut p.swaps) {
+            let result = S3Result::LeasePut(Ok(tag()));
+            let out = p.h.step(Event::S3 { op, result });
+            p.note(&out);
+            p.exchange(out);
+        }
+        if turn % 5 == 0 {
+            root_dominates(&mut p.h, w1);
+        }
+        seq += 1;
+        let in_play = p.h.core.backup_in_play();
+        let (rid, op) = (p.h.rid(seq), create_in(&p.h, w1, &format!("f{seq}")));
+        p.answered.clear();
+        let out = p.h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        p.note(&out);
+        if p.answered.contains(&rid) {
+            assert!(!in_play, "turn {turn}: confirmed beside a backup");
+            alone += 1;
+        }
+        p.exchange(out);
+        p.h.ns_log_carries();
+        let out = archive_and_step(&mut p.h);
+        p.note(&out);
+        p.exchange(out);
+        let has = own_grant_of(&p.h, w1).is_some();
+        grants += u32::from(has && !had);
+        had = has;
+        if p.h.core.lease.backups() != listed {
+            listed = p.h.core.lease.backups().to_vec();
+            listings += 1;
+        }
+    }
+    assert!(alone > 0, "premise: the grant answered on this disk alone");
+    assert_eq!((grants, had), (1, false), "one grant, and it ended");
+    assert_eq!((listings, listed), (1, vec![2]), "listed once, for good");
+    assert_eq!(p.h.core.stats.root_own_final_beside_backup, 0);
 }

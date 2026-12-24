@@ -696,8 +696,18 @@ impl View {
                         // changed) answers on the stream as it stands, by
                         // the rule published now; a generation withdrawn
                         // meanwhile is in doubt.
-                        let commit = row.or_else(|| session.deleg_row_class(gen));
-                        if commit.is_none_or(|c| c.gated()) {
+                        //
+                        // ADR-132: the published rule is read after the
+                        // commit also for a row that waits for nothing. The
+                        // core may have begun to wait for a backup between
+                        // the row's stamp and its commit, and may have listed
+                        // one at a journal tip without the row. If the rule
+                        // is still the old one here, the row was committed
+                        // before any such change.
+                        let published = session.deleg_row_class(gen);
+                        let waits =
+                            |c: Option<constellation_meta::RowCommit>| c.is_none_or(|c| c.gated());
+                        if waits(published) || waits(row.or(published)) {
                             match session.wait_deleg_durable(gen, idx, DURABLE_WAIT_BUDGET) {
                                 constellation_meta::DurableWait::Durable(waited) => {
                                     session.count_fast_ack(waited);

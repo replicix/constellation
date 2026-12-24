@@ -4970,8 +4970,16 @@ impl Driver {
         idx: Option<u64>,
         class: constellation_meta::RowCommit,
     ) -> Vec<Action> {
+        // (ADR-132: the published rule is read again after the commit, as in the
+        // engine.)
+        let waits = class.gated()
+            || self
+                .meta
+                .session()
+                .deleg_row_class(gen)
+                .is_none_or(|c| c.gated());
         match idx {
-            Some(idx) if class.gated() && matches!(outcome, MutateOutcome::Accepted { .. }) => {
+            Some(idx) if waits && matches!(outcome, MutateOutcome::Accepted { .. }) => {
                 self.shared.fast_waited.fetch_add(1, Ordering::Relaxed);
                 self.fast_waits.push(FastWait {
                     rid,

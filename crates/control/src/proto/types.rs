@@ -281,6 +281,11 @@ pub struct StickyStreamStatus {
     /// it, because its backup was sealed.
     #[serde(default)]
     pub awaits_root: bool,
+    /// This node holds it and confirms its own programs' changes in it once
+    /// they are on its own disk: until they are in the bucket no other
+    /// machine is sure to have them.
+    #[serde(default)]
+    pub disk_only: bool,
 }
 
 /// Plan 46 M1.3 step 17: the last non-stealable subtrees to leave their
@@ -289,7 +294,7 @@ pub struct StickyStreamStatus {
 pub struct StickyEndStatus {
     /// Why (`idle`, `unmount`, `suspend`, `command`, `handover`, `leave`,
     /// `claim`, `cross-own`, `dwell`, `singleton`, `unhonoured`, `abandon`,
-    /// `undelegate`, `epoch`, `leave-operator`, `deposed`).
+    /// `undelegate`, `epoch`, `leave-operator`, `deposed`, `backup`).
     pub reason: String,
     pub gen: u64,
     pub dirs: Vec<u64>,
@@ -421,6 +426,14 @@ pub struct RootOwnStatus {
     /// singleton again (they also count in `released_by_dwell`, which counts
     /// every release the root decided itself).
     pub released_singleton: u64,
+    /// Of `skipped`, candidates refused because a peer could be the root's
+    /// backup (ADR-132).
+    #[serde(default)]
+    pub skipped_backup: u64,
+    /// Releases of an own stream that its holder began because a backup had
+    /// come up (one that ran out of time is begun again).
+    #[serde(default)]
+    pub released_backup: u64,
     pub commit_waits: u64,
     pub commit_wait_ms_max: u64,
     pub resumed_rows: u64,
