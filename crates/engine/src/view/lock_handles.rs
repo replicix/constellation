@@ -381,10 +381,13 @@ mod tests {
         let held = Arc::new(Mutex::new(vec![0xa_u64]));
         t.note(1, 7, 0xa, Duration::ZERO, later(), || false);
         t.closed(1);
+        let (asked, waits) = std::sync::mpsc::channel();
         let releaser = std::thread::spawn({
             let (t, held) = (t.clone(), held.clone());
             move || {
-                std::thread::sleep(Duration::from_millis(20));
+                // Asked under the table's mutex, which the release takes too:
+                // it can only come once the request waits.
+                waits.recv().unwrap();
                 t.release(1, None, |_, owner| {
                     held.lock().unwrap().retain(|o| *o != owner);
                     ((), true)
@@ -393,6 +396,7 @@ mod tests {
         });
         let started = Instant::now();
         let waited = t.await_closing(7, Duration::from_secs(10), later(), 0, || {
+            let _ = asked.send(());
             held.lock().unwrap().clone()
         });
         releaser.join().unwrap();
