@@ -673,7 +673,18 @@ fn count_under_flock(created_before: bool) -> Result<()> {
     for c in clients.iter_mut().rev() {
         let _ = c.unmount();
     }
-    result
+    // Each cluster's logs by themselves: the two number their inodes and
+    // grants alike, and read together a grant of the first cluster seems to
+    // let an op of the second through.
+    let checked = if crate::verify::enabled() {
+        crate::verify::check_logs(&clients.iter().collect::<Vec<_>>()).map(|_| ())
+    } else {
+        Ok(())
+    };
+    match (result, checked) {
+        (Err(e), Err(logs)) => Err(e.context(format!("and in the logs: {logs:#}"))),
+        (result, checked) => result.and(checked),
+    }
 }
 
 // ------------------------------------------------------------------ sqlite-two-nodes
