@@ -4049,6 +4049,62 @@ fn a_shutdown_behind_an_epoch_holders_release_sends_it_once() {
     assert_eq!(h.core.stats.release_unresolved_again, 0);
 }
 
+/// Outside an epoch a shutdown's release that met a conflict is sent again over
+/// the lease read, three times at most: another node registered in it, perhaps to
+/// follow this one. One without an answer is not, nor is one over another change.
+#[test]
+fn a_shutdown_sends_its_release_again_after_a_conflict() {
+    for (conflict, names_only) in [(true, true), (false, true), (true, false)] {
+        let what = format!("conflict {conflict}, names only {names_only}");
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let mine = h.core.lease.held.as_ref().unwrap().0.clone();
+        let mut release = handoff_release_in_flight(&mut h);
+        h.step(Event::Control {
+            op: OpId(905),
+            req: Control::Shutdown,
+        });
+        let again = if conflict && names_only { 3 } else { 0 };
+        for sent in 0..=again {
+            assert!(h.core.lease.held.is_some(), "{what}: given up at {sent}");
+            let failure = if conflict {
+                CasFailure::Conflict
+            } else {
+                CasFailure::Failed("timed out".into())
+            };
+            let out = h.step(Event::S3 {
+                op: release,
+                result: S3Result::LeasePut(Err(failure)),
+            });
+            assert!(h.core.lease.releasing, "{what}: serves as the root again");
+            let mut read = mine.wanting(3 + sent);
+            if !names_only {
+                read.singleton = false;
+            }
+            let out = h.step(Event::S3 {
+                op: s3_ops(&out)[0].0,
+                result: S3Result::LeaseGet(Ok(Some((read, tag2())))),
+            });
+            let swap = s3_ops(&out).into_iter().find_map(|(op, r)| match r {
+                S3Op::LeaseSwap { lease, tag } => Some((op, lease.clone(), tag.clone())),
+                _ => None,
+            });
+            match swap {
+                Some((op, lease, tag)) => {
+                    assert!(sent < again && lease.released, "{what}: {sent} {lease:?}");
+                    assert_eq!(tag, tag2(), "{what}: not over the lease read");
+                    assert!(h.core.lease.releasing, "{what}: serves as the root again");
+                    release = op;
+                }
+                None => assert_eq!(sent, again, "{what}: not sent again"),
+            }
+        }
+        assert!(h.core.lease.held.is_none(), "{what}: still held");
+        assert_eq!(h.core.stats.release_unresolved_again, again, "{what}");
+        assert_eq!(h.core.stats.release_unresolved_gave_up, 1, "{what}");
+    }
+}
+
 /// An own re-read handled after the held lease's honour end, before the
 /// timer, gives up as the timer does: no fence is lifted on a verdict read
 /// before the expiry.

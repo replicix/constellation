@@ -38,11 +38,12 @@
 //! changes the object's version, so the failed PUT can never apply after it,
 //! and the fence is lifted only when it lands: only the node's own CAS lifts
 //! the fence. Where the node may not wait (a shutdown, an epoch hold, no
-//! honour left) it gives the lease up instead of keeping it. Except in a
-//! shutdown it first sends the release again, over the lease read: that
-//! changes the object's version just as well as a renewal would. Whichever
-//! of the two lands, the lease is released; and no later tenure or renewal has
-//! the body the first one names (`Lease::renewal_key`).
+//! honour left) it gives the lease up instead of keeping it. First it sends the
+//! release again, over the lease read: that changes the object's version just
+//! as well as a renewal would. Whichever of the two lands, the lease is
+//! released; and no later tenure or renewal has the body the first one names
+//! (`Lease::renewal_key`). A shutdown does so only where S3 answered, with a
+//! conflict, and not in an epoch: the process waits for the end of this.
 //!
 //! A release that failed with a conflict is no less in doubt. The store's
 //! client sends a request again after a server error, and the conflict answers
@@ -435,7 +436,7 @@ impl Core {
     /// | the same in a continuation epoch, the held body but for its names | released again; over when that lands |
     /// | the same in a continuation epoch, any other body | still fenced, until the next look |
     /// | the same after a conflict, no wait began, not the body released | kept (`renewed`) |
-    /// | the same, no wait began and none allowed, no shutdown, the held body but for its names | released again |
+    /// | the same, no wait began and none allowed, the held body but for its names | released again; in a shutdown only after a conflict outside an epoch |
     /// | the same, a peer's read | inconclusive: still fenced (`release_unresolved_kept_by_peer`) |
     /// | this node, an older epoch, a peer's read | inconclusive |
     /// | another holder, a later epoch, or no object | deposed |
@@ -463,6 +464,7 @@ impl Core {
             .as_ref()
             .map(|st| st.mine)
             .unwrap_or((mine.epoch, mine.expires_unix_ms, mine.holder_expires_ms));
+        let unanswered = matches!(&read, DoubtRead::Own { in_doubt: true, .. });
         let read_in_doubt = match &read {
             DoubtRead::Own {
                 object: Some((cur, _)),
@@ -526,7 +528,7 @@ impl Core {
         if own_in_doubt_kept && self.release_unresolved.is_none() {
             if !self.may_wait_unresolved(now) {
                 if let Decision::KeptOwn(cur, tag) = &decision {
-                    if self.may_release_again() && only_names_differ(cur, &mine) {
+                    if self.may_release_again(unanswered) && only_names_differ(cur, &mine) {
                         self.release_in_doubt_again(now, cur, tag.clone(), out);
                         return;
                     }
@@ -599,11 +601,15 @@ impl Core {
 
     /// For a node that may not wait for a renewal ([`Core::may_wait_unresolved`]):
     /// it holds an epoch, or its lease is within its expiry margin or past its
-    /// end, or has no known end. Not while a shutdown waits for the release's end.
-    fn may_release_again(&self) -> bool {
-        !self.job_is_stop_flush()
-            && !self.stop_flush_queued()
-            && self.release_again < RELEASE_AGAIN_MAX
+    /// end, or has no known end. While a shutdown waits for the release's end, only
+    /// if S3 answered the last one, and with no epoch open. Another node that
+    /// registers in the lease just then is common there, as it may wait for this very
+    /// release: given up, the lease would have to run out before anyone holds it, and
+    /// a node that unmounts at the same time could not hand its delegation back.
+    fn may_release_again(&self, unanswered: bool) -> bool {
+        let shutdown = self.job_is_stop_flush() || self.stop_flush_queued();
+        self.release_again < RELEASE_AGAIN_MAX
+            && !(shutdown && (unanswered || self.epoch.open || self.lease.epoch_held()))
     }
 
     /// Release the lease read, `cur`: the held one but for the nodes it names

@@ -1976,6 +1976,11 @@ the lease up. The body read becomes the held one first, so the next read is judg
 against the body the last release replaces. Of several releases under way only
 one can land: a released lease is no version any of them names.
 
+So does a shutdown outside an epoch whose release met a conflict, as S3 has just
+answered: another node registered in the lease, perhaps to follow this one. Given
+up there, the lease would have to run out first. After a release that got no
+answer a shutdown still gives up at once.
+
 A node whose release is in doubt when an epoch opens, and which doesn't hold that
 epoch, can't renew either. As long as it reaches S3 it ends the doubt the same
 way: at each look (after 250 ms, then 500 ms at the default forward timeout) it
