@@ -669,6 +669,7 @@ impl Engine {
             Some(meta) => meta,
             None => Meta::open(&db_path)?,
         });
+        meta.serve_a_node()?;
         meta.scratch_purge_all()?;
         if existing_replica {
             // A replica the log was pruned past while this node was

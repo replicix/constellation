@@ -18,6 +18,7 @@ fn answers_of_a_poisoned_node() -> ! {
         println!("{what}: {did}");
         std::io::stdout().flush().unwrap();
     };
+    meta.serve_a_node().unwrap();
     meta.poison_for_tests();
     let change = LogRecord::Setattr {
         ino: file,

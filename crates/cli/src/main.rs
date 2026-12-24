@@ -3106,6 +3106,7 @@ fn take_state_dir_lock(
             std::mem::forget(guard);
             constellation_control::transport::forget_socket(state_dir);
             let _ = std::fs::remove_file(state_dir.join("daemon.pid"));
+            constellation_engine::shipper::delete_leftover_rebuild(state_dir);
             Ok(LockOutcome::BecomeDaemon)
         }
         None => Ok(LockOutcome::Attach),
@@ -5193,6 +5194,38 @@ mod fmt_span_tests {
         assert_eq!(fmt_span_ms(525_601 * 60_000), "1y1m");
         assert_eq!(fmt_span_ms(4095 * 60_000 + 1500), "2d20h15m1s");
         assert_eq!(fmt_span_ms(999), "0s");
+    }
+}
+
+#[cfg(test)]
+mod state_dir_lock_tests {
+    use super::*;
+
+    /// What an unfinished rebuild left goes, by its exact names, before the store
+    /// opens, and only when no other process has the state directory.
+    #[test]
+    fn a_leftover_rebuild_goes_with_the_lock_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let left = [
+            ".replica-rebuild.db",
+            ".replica-rebuild.bootstrap-nodes",
+            "meta.bootstrap-nodes",
+        ];
+        let kept = ["meta.db", ".replica-rebuild.db.old", "cache"];
+        for name in left.iter().chain(&kept) {
+            std::fs::create_dir(state.join(name)).unwrap();
+            std::fs::write(state.join(name).join("file"), "x").unwrap();
+        }
+        let there = |name: &&str| state.join(name).join("file").exists();
+        let held = daemon_lock::try_lock(state).unwrap().expect("free");
+        let other = take_state_dir_lock(state, None).unwrap();
+        assert!(matches!(other, LockOutcome::Attach));
+        assert!(left.iter().all(there), "another process has the lock");
+        let ours = take_state_dir_lock(state, Some(held)).unwrap();
+        assert!(matches!(ours, LockOutcome::BecomeDaemon));
+        assert!(!left.iter().any(there));
+        assert!(kept.iter().all(there));
     }
 }
 

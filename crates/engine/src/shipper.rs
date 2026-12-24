@@ -43,7 +43,7 @@ pub fn publish_idle_interval() -> std::time::Duration {
 /// A half-written replica is removed on failure, so the fallback (or a
 /// retry) starts from nothing rather than from a partial load.
 async fn bootstrap_from_tree(db_path: &std::path::Path, log: &LogStore) -> Result<bool> {
-    let scratch = db_path.with_extension("bootstrap-nodes");
+    let scratch = db_path.with_extension(SCRATCH);
     let _ = std::fs::remove_dir_all(&scratch);
     let result = async {
         let reader = crate::mtree_read::ChainReader::for_log(log, &scratch)?;
@@ -111,6 +111,38 @@ pub fn open_existing_replica(db_path: &std::path::Path) -> Result<Option<Meta>> 
             Ok(None)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// The side store of a rebuild, in the state directory.
+pub(crate) const REBUILD_DB: &str = ".replica-rebuild.db";
+/// The extension of a bootstrap's scratch folder, beside the store it fills.
+const SCRATCH: &str = "bootstrap-nodes";
+
+/// Deletes what a rebuild or a bootstrap left in `state_dir` when its process died:
+/// it may be what fills the disk, and the store needs space to open.
+///
+/// Nothing in it is an only copy. The side store holds what the log and the registry
+/// in S3 say; a rebuild that reached the node's own store copied all of it in one
+/// transaction. The scratch folders cache tree nodes from S3.
+///
+/// Only for the process that holds the directory's lock: another one's rebuild may
+/// be running.
+pub fn delete_leftover_rebuild(state_dir: &std::path::Path) {
+    let side = state_dir.join(REBUILD_DB);
+    let own = state_dir.join("meta.db");
+    for left in [
+        side.with_extension(SCRATCH),
+        side,
+        own.with_extension(SCRATCH),
+    ] {
+        match std::fs::remove_dir_all(&left) {
+            Ok(()) => tracing::info!(path = %left.display(), "deleted an unfinished rebuild"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%error, path = %left.display(), "an unfinished rebuild stays")
+            }
+        }
     }
 }
 
@@ -1209,6 +1241,22 @@ mod tests {
             }
             assert_eq!(met, reads, "reads met, unlink applied: {applied}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_deletes_its_side_store() {
+        let store = StdArc::new(InMemory::new());
+        let b = node(&store, 2);
+        let state = tempfile::tempdir().unwrap();
+        let failed = crate::authority_driver::rebuild_replica(
+            &b.meta,
+            &LogStore::new(store.clone()),
+            state.path(),
+            &|| anyhow::bail!("the disk is full"),
+        )
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 0);
     }
 
     /// `applied`: B applies A's unlink before it falls behind. Returns

@@ -618,7 +618,12 @@ caller of `poison()` passes its error.
 it and under its locks (so it must not use the database). Until it returns,
 `is_poisoned()` waits, so no other thread gets an error meanwhile. Reads go on in a poisoned
 database; the metadata store stops the process instead (ADR-65).
-`poison_for_tests` poisons by hand. The tests:
+`poison_for_tests` poisons by hand.
+
+A write waits while too many memtables or tables of its keyspace are left to flush
+or compact (`Keyspace::local_backpressure`). The workers of a poisoned database do
+neither, so these waits end then, and the next write reports the error. The tests:
+`keyspace::poisoned_wait_test`,
 `crates/engine/src/view/poisoned_store_tests.rs` and the harness scenario
 `store-write-fails`.
 

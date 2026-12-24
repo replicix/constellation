@@ -8893,18 +8893,22 @@ pub(crate) async fn rebuild_replica(
           + Send
           + Sync),
 ) -> Result<()> {
-    let view_path = state_dir.join(".replica-rebuild.db");
+    let view_path = state_dir.join(crate::shipper::REBUILD_DB);
     let _ = std::fs::remove_dir_all(&view_path);
-    crate::shipper::bootstrap(&view_path, log)
-        .await
-        .context("bootstrapping the shared log for a deposition rebuild")?;
-    let side = Meta::open(&view_path)?;
-    crate::mount_record::scope_trims(log.inner().clone(), &side, None).await;
-    let keep = keep_orphans().context("listing the open orphans to keep")?;
-    meta.replace_ns_from_rebuilt(&side, &keep)?;
-    drop(side);
+    let rebuilt = async {
+        crate::shipper::bootstrap(&view_path, log)
+            .await
+            .context("bootstrapping the shared log for a deposition rebuild")?;
+        let side = Meta::open(&view_path)?;
+        crate::mount_record::scope_trims(log.inner().clone(), &side, None).await;
+        let keep = keep_orphans().context("listing the open orphans to keep")?;
+        meta.replace_ns_from_rebuilt(&side, &keep)?;
+        anyhow::Ok(())
+    }
+    .await;
+    // Also after a failure, which may be a full disk.
     let _ = std::fs::remove_dir_all(&view_path);
-    Ok(())
+    rebuilt
 }
 
 // ---------------------------------------------------------------------

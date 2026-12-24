@@ -1410,6 +1410,7 @@ mod tests {
             "store::store_fault::tests::a_failed_write_aborts_and_the_next_open_has_everything";
         if let Some(dir) = std::env::var_os(CHILD) {
             let meta = Meta::open(dir).unwrap();
+            meta.serve_a_node().unwrap();
             meta.create(ROOT_INO, "confirmed", 0o644, 0, 0).unwrap();
             meta.sync().unwrap();
             meta.poison_for_tests();
@@ -1428,6 +1429,12 @@ mod tests {
         assert!(!why.contains("Free space"), "not a full disk: {why}");
         let meta = Meta::open(dir.path()).expect("it can be written again");
         assert!(meta.lookup(ROOT_INO, "confirmed").unwrap().is_some());
+        assert_eq!(
+            standing_fault(dir.path()),
+            Some(why),
+            "only a tool was there"
+        );
+        meta.serve_a_node().unwrap();
         assert_eq!(standing_fault(dir.path()), None);
         let kept = record_in(dir.path());
         assert_eq!((kept.standing, kept.count), (false, 1));
@@ -1445,6 +1452,7 @@ mod tests {
         if let Some(dir) = std::env::var_os(CHILD) {
             let spare = spare_of(&Path::new(&dir).join(FAULT_FILE));
             let meta = std::sync::Arc::new(Meta::open(&dir).unwrap());
+            meta.serve_a_node().unwrap();
             // Recording the fault hangs until its bound: nobody reads this pipe.
             std::fs::remove_file(&spare).unwrap();
             let made = std::process::Command::new("mkfifo").arg(&spare).status();
@@ -1498,8 +1506,25 @@ mod tests {
         assert!(why.contains("cannot be written"), "{why}");
         assert!(standing_fault(dir.path()).is_some_and(|w| w.contains("no space")));
         let meta = Meta::open(dir.path()).unwrap();
+        meta.serve_a_node().unwrap();
         assert!(meta.lookup(ROOT_INO, "f").unwrap().is_some());
         assert_eq!(standing_fault(dir.path()), None);
+    }
+
+    /// The side store of a rebuild, or a tool's: its writes fail, and that is all.
+    #[test]
+    fn a_failed_write_of_another_store_only_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = Meta::open(dir.path().join("own")).unwrap();
+        own.serve_a_node().unwrap();
+        let side = Meta::open(dir.path().join("side")).unwrap();
+        side.poison_for_tests();
+        assert!(side.create(ROOT_INO, "f", 0o644, 0, 0).is_err());
+        assert!(!side.store_fenced());
+        drop(side);
+        assert_eq!(standing_fault(&dir.path().join("side")), None);
+        own.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+        own.sync().unwrap();
     }
 
     /// A record that cannot be read, or whose read the open cannot repeat,

@@ -2100,12 +2100,8 @@ impl Meta {
         };
         meta.check_format()?;
         // First: the reads below may meet the recorded row.
-        // (A failed write is settled below, by the writes that succeed.)
-        let (unwritable, unreadable) = match recorded {
-            Some(fault) if fault.is_a_write() => (Some(fault), None),
-            fault => (None, fault),
-        };
-        if let Some(fault) = unreadable {
+        // (A failed write is the node's to settle: `serve_a_node`.)
+        if let Some(fault) = recorded.filter(|fault| !fault.is_a_write()) {
             meta.settle_recorded_fault(fault)?;
         }
         if meta.path.is_some() {
@@ -2114,9 +2110,6 @@ impl Meta {
             meta.db.inner().begin_new_journal().map_err(|failed| {
                 store_fault::unwritable(&failed.text, store_fault::is_full(failed.kind))
             })?;
-        }
-        if let Some(fault) = unwritable {
-            meta.settle_recorded_fault(fault)?;
         }
         meta.init_trims()?;
         meta.init_root_tx_hint()?;
@@ -2140,9 +2133,26 @@ impl Meta {
         store_fault::reserve_record(&meta.dir).map_err(|e| {
             store_fault::unwritable(&e.to_string(), store_fault::is_full(Some(e.kind())))
         })?;
-        meta.stop_when_unwritable()?;
         meta.closed.store(false, Ordering::Release);
         Ok(meta)
+    }
+
+    /// Makes this the store that a node runs on, right after the open: the process
+    /// stops when it takes no more writes (ADR-65), and what an earlier run had
+    /// stopped on for that reason is cleared, since this open has written.
+    ///
+    /// Any other store, a tool's or the side store of a rebuild, reports the error to
+    /// its user, and leaves the record for the node.
+    ///
+    /// # Errors
+    /// The store cannot be written, or refuses a start for a while because its
+    /// faults repeat.
+    pub fn serve_a_node(&self) -> Result<(), MetaError> {
+        let recorded = Self::recorded_fault(&self.dir)?;
+        if let Some(fault) = recorded.filter(|fault| fault.is_a_write()) {
+            self.settle_recorded_fault(fault)?;
+        }
+        self.stop_when_unwritable()
     }
 
     /// Read into memory what the store's rows say of the log: the

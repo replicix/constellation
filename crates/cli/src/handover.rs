@@ -1487,6 +1487,9 @@ pub fn resume_main(
         .state_dir
         .clone()
         .context("the handoff names no state dir")?;
+    if handoff.lock_fd.is_some() {
+        constellation_engine::shipper::delete_leftover_rebuild(&state_dir);
+    }
     let node = match NodeRuntime::start(
         crate::node_runtime::NodeConfig {
             fs_id: constellation_engine::FsId::new(state_dir.display().to_string()),

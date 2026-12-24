@@ -7554,10 +7554,14 @@ at one place (`Database::on_poison`), whichever thread met it.
 - Until the process ends, whoever asks the store waits: a caller that got an
   error could go on without it. What is read meanwhile is what a node that
   crashed a moment later would have given.
-- The next open clears the record once it has begun a new journal. A start that
+- The next start clears the record once it has begun a new journal. A start that
   still cannot write is refused, and the record stays.
-- A side copy of the store (a rebuild) has the same rule: it is on the same disk.
-  Its record lies in its own directory, so only the log names that fault.
+- Only the store the node runs on has this rule (`Meta::serve_a_node`). Nobody is
+  served from the side store of a rebuild or from a tool's: the rebuild fails and
+  deletes its store, and the node tries again later. What a rebuild left when its
+  process died is deleted at the next start, before the store opens: it may be what
+  fills the disk, and all of it comes from S3. Only a node's start clears the
+  record, so that `status` goes on naming the reason after a tool has run.
 - A failure while the store is closed at the end of a shutdown is only
   reported: the node serves nothing any more, and the next open replays the rows.
 

@@ -13,6 +13,9 @@ mod test;
 #[cfg(test)]
 mod stale_gc_test;
 
+#[cfg(test)]
+mod poisoned_wait_test;
+
 /// Test-only: sleeps while a memtable rotation handles a keyspace's stale
 /// versions, for the keyspaces of one database folder.
 #[cfg(test)]
@@ -847,8 +850,10 @@ impl Keyspace {
         Ok(true)
     }
 
+    // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 13): the waits below end
+    // on a poisoned database, whose workers do no more; the next write reports it.
     fn check_write_halt(&self) {
-        while self.tree.l0_run_count() >= 30 {
+        while self.tree.l0_run_count() >= 30 && !self.is_poisoned.is_poisoned() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -864,7 +869,7 @@ impl Keyspace {
             throttled = true;
         }
 
-        while self.tree.sealed_memtable_count() >= 4 {
+        while self.tree.sealed_memtable_count() >= 4 && !self.is_poisoned.is_poisoned() {
             log::debug!(
                 "Halting writes because we have 4+ sealed memtables in {:?} queued up",
                 self.name,
