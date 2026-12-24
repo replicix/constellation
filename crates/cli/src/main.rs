@@ -9,6 +9,7 @@ mod handover;
 mod node_runtime;
 mod parallelism;
 mod policy_cli;
+mod restart;
 mod sched_cli;
 mod serve;
 mod snapshot_cli;
@@ -355,6 +356,9 @@ enum Command {
         parent: u32,
         #[arg(long)]
         state_dir: PathBuf,
+        /// Start the daemon again after a store fault.
+        #[arg(long)]
+        restart: bool,
     },
     /// Show filesystem information from the backend, or live daemon
     /// status (spool backlog, cache, every mounted view) from a
@@ -1882,7 +1886,11 @@ fn run() -> Result<()> {
         Command::Fs {
             command: FsCommand::List,
         } => cmd_fs_list(&rt),
-        Command::ZombieReaper { parent, state_dir } => daemon_lock::run_reaper(parent, &state_dir),
+        Command::ZombieReaper {
+            parent,
+            state_dir,
+            restart,
+        } => daemon_lock::run_reaper(parent, &state_dir, restart),
         Command::Daemon {
             target,
             state_dir,
@@ -1983,6 +1991,9 @@ fn run() -> Result<()> {
             // The human blocks go to stderr: stdout stays the JSON that
             // scripts and the harness parse.
             eprintln!("{}", api::pending_line(s.unshipped.as_ref()));
+            for line in restart::lost_views(&dir) {
+                eprintln!("{line}");
+            }
             if let Some(line) = render_waiting_for_group(&s.lease) {
                 eprintln!("{line}");
             }
@@ -2638,6 +2649,16 @@ impl ViewSpec {
         }
     }
 
+    /// The clone with a name that the stopped daemon made for this view is there: it is
+    /// opened, not made again.
+    fn open_its_clone(&mut self) {
+        let clone = self.clone_name.as_deref();
+        if let Some(clone) = restart::clone_to_open(&self.subtree, self.rw, clone) {
+            self.subtree = clone;
+            (self.rw, self.clone_name) = (false, None);
+        }
+    }
+
     /// `""` (root) in registry convention is `"/"` in `ViewConfig`'s
     /// `inner_path` convention — the one place these two spellings meet.
     fn inner_path(&self) -> String {
@@ -2824,6 +2845,17 @@ fn cmd_mount(
         }
     }
 
+    // Before the registry or a directory is written to: a start by the reaper is for
+    // the state directory of the daemon that stopped.
+    let again = restart::Again::from_env()?;
+    if let Some(again) = &again {
+        let named = match &resolved {
+            target::Target::Named { entry, .. } => Some(entry.state_dir.as_path()),
+            target::Target::Raw(_) => None,
+        };
+        again.check(state_dir.as_deref().or(named))?;
+    }
+
     // Build the plan: which views to bring up, the node-level config,
     // and (for a named target) the registry writes to make first.
     let mut registered_endpoint: Option<String> = None;
@@ -2972,6 +3004,16 @@ fn cmd_mount(
     let held = HeldStateDir::take(&state_dir)?;
     drop(reg); // release the registry's own advisory lock before forking
 
+    let mut views = views;
+    if let Some(again) = &again {
+        views.retain(|view| again.wants(&view.mountpoint));
+        if views.is_empty() {
+            bail!("this mount has none of the views that come back");
+        }
+        views.iter_mut().for_each(ViewSpec::open_its_clone);
+    }
+    let only_node = again.map(|again| again.node);
+
     // A view may enable allow_other from the registry rather than this
     // command line; validate the effective value too.
     for view in &views {
@@ -3053,6 +3095,7 @@ fn cmd_mount(
             mount_passphrase,
             pin_target,
             held.into_guard(),
+            only_node,
             None,
         ),
         daemonize::Outcome::Daemon(verdict) => {
@@ -3076,6 +3119,7 @@ fn cmd_mount(
                 mount_passphrase,
                 pin_target,
                 held.into_guard(),
+                only_node,
                 Some(verdict),
             );
             // `cmd_mount_body` already reported success/failure through
@@ -3195,6 +3239,7 @@ fn cmd_mount_body(
     passphrase: Option<Zeroizing<String>>,
     pin_target: e2e_pin::PinTarget,
     mut held: Option<replicix_platform_lite::LockGuard>,
+    only_node: Option<u64>,
     verdict: Option<daemonize::Verdict>,
 ) -> Result<()> {
     // After the daemonizer's fork (the writer thread must not exist at it).
@@ -3440,7 +3485,9 @@ fn cmd_mount_body(
             }
             // And should this daemon end the same way, its reaper does
             // the abort within seconds instead of at the next mount.
-            match daemon_lock::spawn_reaper(state_dir) {
+            // (A passphrase typed at the terminal cannot be asked for again.)
+            let restart = verdict.is_some() && passphrase.is_none();
+            match daemon_lock::spawn_reaper(state_dir, restart) {
                 Ok(pid) => {
                     handover::set_reaper_pid(pid);
                     tracing::info!(reaper_pid = pid, "zombie reaper started")
@@ -3454,6 +3501,7 @@ fn cmd_mount_body(
                     fs_id: constellation_engine::FsId::new(state_dir.display().to_string()),
                     engine: constellation_engine::EngineConfig {
                         state_dir: Some(state_dir.to_path_buf()),
+                        only_node,
                         cache_size,
                         fsync_s3,
                         fsync_timeout,
@@ -3533,6 +3581,7 @@ fn cmd_mount_body(
                 bail!(message);
             }
             startup::done("daemon serving");
+            restart::over(state_dir, only_node.is_none());
             if let Some(v) = verdict {
                 v.success_daemon()?;
             }

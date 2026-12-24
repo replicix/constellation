@@ -983,3 +983,486 @@ fn a_dead_daemons_file_on_its_own_mount_holds_nobody_up() {
         assert!(caught, "never caught a probe's write");
     }
 }
+
+fn synced(path: &Path) -> std::io::Result<()> {
+    std::fs::write(path, "x")?;
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// Runs `mount` so that its daemon can be stopped by [`stop_on_a_store_fault`].
+fn stoppable(mount: &mut Command) -> std::process::ExitStatus {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only signal(2): a write past the limit fails then, and does not end the
+    // daemon.
+    unsafe {
+        mount.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    mount.status().unwrap()
+}
+
+/// Lets the store of the daemon of `dir` take no more writes, until it stops.
+fn stop_on_a_store_fault(dir: &Path, mnt: &Path) {
+    stop_daemon_on_a_store_fault(daemon_pid(dir), mnt);
+}
+
+fn stop_daemon_on_a_store_fault(pid: u32, mnt: &Path) {
+    let limit = libc::rlimit {
+        rlim_cur: 4096,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    let of = i32::try_from(pid).unwrap();
+    // SAFETY: a valid limit, and no old one asked for.
+    let limited = unsafe { libc::prlimit(of, libc::RLIMIT_FSIZE, &limit, std::ptr::null_mut()) };
+    assert_eq!(limited, 0);
+    wait_until("the stop", Duration::from_secs(60), || {
+        let _ = synced(&mnt.join("lost"));
+        !Path::new(&format!("/proc/{pid}")).exists()
+    });
+}
+
+/// The node whose daemon has mounted something, from the record of that. (Not from the
+/// one of its kernel probe.)
+fn node_of(state: &Path) -> String {
+    let records = std::fs::read_dir(state.join("mounts")).unwrap();
+    let view = records
+        .map(|e| e.unwrap())
+        .find(|e| e.file_name().to_string_lossy().parse::<u64>().is_ok());
+    let record = std::fs::read_to_string(view.expect("a view's record").path()).unwrap();
+    record.lines().nth(4).unwrap().to_owned()
+}
+
+/// What a reaper tells the `mount` it repeats.
+fn again(attempt: u32, node: &str, state: &Path, places: &[&Path]) -> String {
+    let (state, places) = (state.display(), places.iter().map(|p| p.display()));
+    let places: Vec<String> = places.map(|p| format!("{:?}", p.to_string())).collect();
+    let places = places.join(",");
+    format!(
+        "{{\"attempt\":{attempt},\"node\":{node},\"state_dir\":\"{state}\",\"places\":[{places}]}}"
+    )
+}
+
+/// `status`, of what is said to a human.
+fn told(state: &Path) -> String {
+    let mut status = Command::new(bin());
+    status.args(["status", "/", "--state-dir"]).arg(state);
+    String::from_utf8(status.output().unwrap().stderr).unwrap()
+}
+
+fn unmount(mnt: &Path, state: &Path) {
+    let unmounted = Command::new("fusermount3").arg("-u").arg(mnt).status();
+    assert!(unmounted.unwrap().success());
+    wait_until("the daemon's end", Duration::from_secs(60), || {
+        reapers(state).is_empty()
+    });
+}
+
+/// The `mount` that a reaper repeats starts nothing, and makes no store, when the
+/// registry is lost, or when the state directory is away, empty, or another node's.
+#[test]
+#[ignore = "needs FUSE"]
+fn a_repeated_mount_never_makes_a_new_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = &dir.path().canonicalize().unwrap();
+    let (state, mnt, registry) = (
+        dir.join("state"),
+        dir.join("mnt"),
+        dir.join("registry.toml"),
+    );
+    // (Another node of the filesystem.)
+    assert!(background_mount(dir, "mnt").status().unwrap().success());
+    let other = node_of(&state);
+    unmount(&mnt, &state);
+    std::fs::rename(&state, dir.join("other")).unwrap();
+
+    let named = |args: &[&Path]| {
+        let mut mount = Command::new(bin());
+        mount.args(["mount", "restart-test"]).arg(&mnt);
+        mount.arg("--s3").arg(dir.join("s3")).args(args);
+        mount.env("CONSTELLATION_REGISTRY", &registry);
+        mount.env("XDG_DATA_HOME", dir.join("data"));
+        mount
+    };
+    let first = named(&[Path::new("--state-dir"), &state]).status();
+    assert!(first.unwrap().success());
+    let node = node_of(&state);
+    assert_ne!(node, other);
+    unmount(&mnt, &state);
+
+    let again = again(1, &node, &state, &[&mnt]);
+    let refused = |why: &str| {
+        let out = named(&[]).env("CONSTELLATION_RESTART", &again).output();
+        let out = out.unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains(why), "{said}");
+        assert!(!mounted(&mnt) && !dir.join("data").exists(), "{said}");
+    };
+    let aside = dir.join("aside");
+    std::fs::rename(&registry, &aside).unwrap();
+    refused("the registry no longer names it");
+    assert!(!registry.exists());
+    std::fs::rename(&aside, &registry).unwrap();
+
+    std::fs::rename(&state, &aside).unwrap();
+    refused("Nothing was started or created");
+    assert!(!state.exists());
+    std::fs::create_dir(&state).unwrap();
+    refused("its store is not there");
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::rename(dir.join("other"), &state).unwrap();
+    refused(&format!("does not hold the store of node {node}"));
+    std::fs::remove_dir_all(&state).unwrap();
+
+    // And the right one starts.
+    std::fs::rename(&aside, &state).unwrap();
+    let right = named(&[]).env("CONSTELLATION_RESTART", &again).status();
+    assert!(right.unwrap().success());
+    assert_eq!(node_of(&state), node);
+    unmount(&mnt, &state);
+}
+
+/// A daemon that stops again soon after the last try is not started any more, and
+/// `status` says so.
+#[test]
+#[ignore = "needs FUSE"]
+fn the_reaper_gives_up_after_the_last_try() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = &dir.path().canonicalize().unwrap();
+    let (state, mnt) = (dir.join("state"), dir.join("mnt"));
+    assert!(background_mount(dir, "mnt").status().unwrap().success());
+    let node = node_of(&state);
+    unmount(&mnt, &state);
+    let mut last = background_mount(dir, "mnt");
+    last.env("CONSTELLATION_RESTART", again(10, &node, &state, &[&mnt]));
+    assert!(stoppable(&mut last).success());
+    stop_on_a_store_fault(dir, &mnt);
+    wait_until("the reaper's end", Duration::from_secs(20), || {
+        reapers(&state).is_empty()
+    });
+    let said = told(&state);
+    assert!(said.contains("no more starts after 10 tries"), "{said}");
+    let unmounted = Command::new("fusermount3").arg("-uz").arg(&mnt).status();
+    assert!(unmounted.unwrap().success());
+}
+
+/// A daemon in the background whose store takes no more writes: its mounts stay,
+/// dead, and the reaper starts it again with all its views. Not while the state
+/// directory is away and an empty one is in its place: that stays empty. An ephemeral
+/// view does not come back, and `status` says so and where its clone is.
+#[test]
+#[ignore = "needs FUSE"]
+fn a_daemon_that_stopped_on_a_store_fault_is_started_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = &dir.path().canonicalize().unwrap();
+    let state = dir.join("state");
+    let mounts = [dir.join("mnt"), dir.join("second")];
+    // (By a link, and with the slash as a shell completes it.)
+    std::os::unix::fs::symlink(dir, dir.join("link")).unwrap();
+    for name in ["link/mnt/", "second"] {
+        assert!(stoppable(&mut background_mount(dir, name)).success());
+    }
+    std::fs::create_dir(mounts[0].join("d")).unwrap();
+    synced(&mounts[0].join("d/old")).unwrap();
+    let snapshot = Command::new(bin())
+        .args(["snapshot", "create", "/d@s", "--state-dir"])
+        .arg(&state)
+        .status();
+    assert!(snapshot.unwrap().success());
+    let gone = dir.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    let mut ephemeral = Command::new(bin());
+    ephemeral.args(["mount", "/d@s"]).arg(&gone);
+    ephemeral.args(["--rw", "--ephemeral", "--s3"]);
+    ephemeral.arg(dir.join("s3")).arg("--state-dir").arg(&state);
+    assert!(ephemeral.status().unwrap().success());
+    synced(&gone.join("new")).unwrap();
+    synced(&mounts[0].join("confirmed")).unwrap();
+    stop_on_a_store_fault(dir, &mounts[0]);
+    let log = || std::fs::read_to_string(state.join("reaper.log")).unwrap_or_default();
+    wait_until("the reaper's plan", Duration::from_secs(20), || {
+        log().contains("start 1 of the daemon follows")
+    });
+    let status = || told(&state);
+    let lost = format!("The view at {} was ephemeral", gone.display());
+    let said = status();
+    assert!(
+        said.contains(&lost) && said.contains("start 1 of"),
+        "{said}"
+    );
+
+    // The first start falls into this: 30 s after the stop.
+    let aside = dir.join("aside");
+    std::fs::rename(&state, &aside).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    std::thread::sleep(Duration::from_secs(40));
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+    for mnt in &mounts {
+        assert!(mounted(mnt) && std::fs::read_dir(mnt).is_err());
+    }
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::rename(&aside, &state).unwrap();
+
+    wait_until("the second start", Duration::from_secs(120), || {
+        mounts.iter().all(|m| m.join("confirmed").exists())
+    });
+    let log = log();
+    assert!(log.contains("start 2: the daemon serves again"), "{log}");
+    // Its own reaper goes on with the count.
+    let env = std::fs::read(format!("/proc/{}/environ", daemon_pid(dir))).unwrap();
+    assert!(String::from_utf8_lossy(&env).contains("CONSTELLATION_RESTART={\"attempt\":2,"));
+    synced(&mounts[1].join("after")).unwrap();
+    assert!(mounted(&gone) && std::fs::read_dir(&gone).is_err());
+    let said = status();
+    let (_, clone) = said.split_once("is left in /").expect("the clone's path");
+    let clone = mounts[0].join(clone.split(' ').next().unwrap());
+    assert!(said.contains(&lost) && clone.join("new").exists(), "{said}");
+    let unmounted = Command::new("fusermount3").arg("-uz").arg(&gone).status();
+    assert!(unmounted.unwrap().success());
+    // (Nor is another mount there the dead one.)
+    assert!(background_mount(dir, "gone").status().unwrap().success());
+    assert!(mounted(&gone) && !status().contains(&lost));
+    let unmounted = Command::new("fusermount3").arg("-u").arg(&gone).status();
+    assert!(unmounted.unwrap().success());
+    assert!(!status().contains(&lost));
+    // Nor when the command that is repeated had it.
+    let again = again(3, &node_of(&state), &state, &[]);
+    let out = ephemeral.env("CONSTELLATION_RESTART", again).output();
+    let said = String::from_utf8(out.unwrap().stderr).unwrap();
+    assert!(said.contains("none of the views that come back"), "{said}");
+    assert!(!mounted(&gone));
+    for mnt in &mounts {
+        let unmounted = Command::new("fusermount3").arg("-u").arg(mnt).status();
+        assert!(unmounted.unwrap().success());
+    }
+    wait_until("the daemon's end", Duration::from_secs(60), || {
+        reapers(&state).is_empty()
+    });
+}
+
+/// Runs `args`, which has to succeed.
+fn run(args: &[&str], paths: &[&Path], state: &Path) {
+    let mut command = Command::new(bin());
+    command.args(args).args(paths).arg("--state-dir").arg(state);
+    assert!(command.status().unwrap().success(), "{args:?}");
+}
+
+/// The command's own view was unmounted before the stop: it doesn't come back, and nothing
+/// is started. The other one, which no command would mount, is named.
+#[test]
+#[ignore = "needs FUSE"]
+fn what_the_user_unmounted_does_not_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = &dir.path().canonicalize().unwrap();
+    let (state, mnt, second) = (dir.join("state"), dir.join("mnt"), dir.join("second"));
+    for name in ["mnt", "second"] {
+        assert!(stoppable(&mut background_mount(dir, name)).success());
+    }
+    let unmounted = Command::new("fusermount3").arg("-u").arg(&mnt).status();
+    assert!(unmounted.unwrap().success());
+    wait_until("the view's end", Duration::from_secs(30), || !mounted(&mnt));
+    std::fs::write(mnt.join("below"), "x").unwrap();
+    stop_on_a_store_fault(dir, &second);
+    wait_until("the reaper's end", Duration::from_secs(60), || {
+        reapers(&state).is_empty()
+    });
+    let said = told(&state);
+    assert!(said.contains("none of the views is left"), "{said}");
+    assert!(!mounted(&mnt) && mnt.join("below").exists());
+    assert!(mounted(&second) && std::fs::read_dir(&second).is_err());
+    let unmounted = Command::new("fusermount3").arg("-uz").arg(&second).status();
+    assert!(unmounted.unwrap().success());
+}
+
+/// Views of clones with a name, one of the command and one of a later `mount`: both come
+/// back with what was written in them, and no other clone is made.
+#[test]
+#[ignore = "needs FUSE"]
+fn a_view_of_a_named_clone_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = &dir.path().canonicalize().unwrap();
+    let (state, mnt) = (dir.join("state"), dir.join("mnt"));
+    assert!(background_mount(dir, "mnt").status().unwrap().success());
+    std::fs::create_dir(mnt.join("d")).unwrap();
+    synced(&mnt.join("d/old")).unwrap();
+    run(&["snapshot", "create", "/d@s"], &[], &state);
+    unmount(&mnt, &state);
+    let places = [dir.join("one"), dir.join("two")];
+    for place in &places {
+        std::fs::create_dir(place).unwrap();
+        let mut mount = Command::new(bin());
+        mount.args(["mount", "/d@s"]).arg(place);
+        mount
+            .args(["--rw", "--clone-name"])
+            .arg(place.file_name().unwrap());
+        mount
+            .arg("--s3")
+            .arg(dir.join("s3"))
+            .arg("--state-dir")
+            .arg(&state);
+        assert!(stoppable(&mut mount).success());
+        synced(&place.join("new")).unwrap();
+    }
+    stop_on_a_store_fault(dir, &places[0]);
+    wait_until("the start", Duration::from_secs(120), || {
+        places.iter().all(|place| place.join("new").exists())
+    });
+    assert!(places.iter().all(|place| place.join("old").exists()));
+    assert!(background_mount(dir, "mnt").status().unwrap().success());
+    let mut names: Vec<_> = std::fs::read_dir(&mnt)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["d", "one", "two"]);
+    for place in &places {
+        let unmounted = Command::new("fusermount3").arg("-u").arg(place).status();
+        assert!(unmounted.unwrap().success());
+    }
+    unmount(&mnt, &state);
+}
+
+/// The first start mounts one view, fails with the other, and so unmounts both. That is not
+/// the user's wish: the next start brings them back.
+#[test]
+#[ignore = "needs FUSE"]
+fn a_start_that_fails_half_way_is_not_the_last_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = &dir.path().canonicalize().unwrap();
+    let (state, registry) = (dir.join("state"), dir.join("registry.toml"));
+    let places = [dir.join("one"), dir.join("two")];
+    let named = |args: &[&Path]| {
+        let mut mount = Command::new(bin());
+        mount.arg("mount").args(args);
+        mount.env("CONSTELLATION_REGISTRY", &registry);
+        mount.env("XDG_DATA_HOME", dir.join("data"));
+        mount
+    };
+    let s3 = dir.join("s3");
+    let created = Command::new(bin())
+        .args(["fs", "create", "reaper-test", "--s3"])
+        .arg(&s3)
+        .status();
+    assert!(created.unwrap().success());
+    places.iter().for_each(|p| std::fs::create_dir(p).unwrap());
+    let options = [Path::new("--s3"), &s3, Path::new("--state-dir"), &state];
+    let first = [&[Path::new("half-way"), &places[0]], &options[..]].concat();
+    assert!(named(&first).status().unwrap().success());
+    std::fs::create_dir(places[0].join("sub")).unwrap();
+    synced(&places[0].join("sub/kept")).unwrap();
+    let second = named(&[Path::new("half-way:/sub"), &places[1]]).status();
+    assert!(second.unwrap().success());
+    for place in places.iter().rev() {
+        let unmounted = Command::new("fusermount3").arg("-u").arg(place).status();
+        assert!(unmounted.unwrap().success());
+    }
+    wait_until("the daemon's end", Duration::from_secs(60), || {
+        reapers(&state).is_empty()
+    });
+    // (The directory below the mount, to be changed under it.)
+    let below = std::fs::File::open(&places[1]).unwrap();
+    let mode = |mode| below.set_permissions(std::fs::Permissions::from_mode(mode));
+    assert!(stoppable(&mut named(&[Path::new("half-way")])).success());
+    assert!(places.iter().all(|place| mounted(place)));
+    stop_on_a_store_fault(dir, &places[0]);
+    mode(0o555).unwrap();
+    wait_until("the failed start", Duration::from_secs(90), || {
+        told(&state).contains("start 1 failed")
+    });
+    let said = told(&state);
+    let bare = !places.iter().any(|place| mounted(place));
+    mode(0o755).unwrap();
+    assert!(bare && said.contains("start 2 of"), "{said}");
+    wait_until("the second start", Duration::from_secs(120), || {
+        places[0].join("sub/kept").exists() && places[1].join("kept").exists()
+    });
+    for place in places.iter().rev() {
+        let unmounted = Command::new("fusermount3").arg("-u").arg(place).status();
+        assert!(unmounted.unwrap().success());
+    }
+    wait_until("the daemon's end", Duration::from_secs(60), || {
+        reapers(&state).is_empty()
+    });
+}
+
+/// The first start stops on a store fault, too, with one view mounted and the other not
+/// yet. It leaves a dead mount of its own; the next start brings both views back.
+#[test]
+#[ignore = "needs FUSE"]
+fn a_start_that_stops_on_a_store_fault_is_not_the_last_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = &dir.path().canonicalize().unwrap();
+    let state = dir.join("state");
+    let (hold, helper) = (dir.join("hold"), dir.join("helper"));
+    // Holds the mount of the second view up, until its daemon is gone.
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *-u*) ;; */two*) while [ -e '{}' ]; do\n\
+         kill -0 $PPID || exit 1; sleep 0.1; done ;; esac\nexec fusermount3 \"$@\"\n",
+        hold.display()
+    );
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let registry = dir.join("registry.toml");
+    let named = |args: &[&Path]| {
+        let mut mount = Command::new(bin());
+        mount.arg("mount").args(args);
+        mount.env("CONSTELLATION_REGISTRY", &registry);
+        mount.env("XDG_DATA_HOME", dir.join("data"));
+        mount.env("FUSERMOUNT_PATH", &helper);
+        mount
+    };
+    let s3 = dir.join("s3");
+    let created = Command::new(bin())
+        .args(["fs", "create", "reaper-test", "--s3"])
+        .arg(&s3)
+        .status();
+    assert!(created.unwrap().success());
+    let places = [dir.join("one"), dir.join("two")];
+    places.iter().for_each(|p| std::fs::create_dir(p).unwrap());
+    let options = [Path::new("--s3"), &s3, Path::new("--state-dir"), &state];
+    let first = [&[Path::new("twice"), &places[0]], &options[..]].concat();
+    assert!(named(&first).status().unwrap().success());
+    std::fs::create_dir(places[0].join("sub")).unwrap();
+    synced(&places[0].join("sub/kept")).unwrap();
+    let second = named(&[Path::new("twice:/sub"), &places[1]]).status();
+    assert!(second.unwrap().success());
+    let unmount_both = || {
+        for place in places.iter().rev() {
+            let unmounted = Command::new("fusermount3").arg("-u").arg(place).status();
+            assert!(unmounted.unwrap().success());
+        }
+        wait_until("the daemon's end", Duration::from_secs(60), || {
+            reapers(&state).is_empty()
+        });
+    };
+    unmount_both();
+    assert!(stoppable(&mut named(&[Path::new("twice")])).success());
+    std::fs::write(&hold, "").unwrap();
+    let old = daemon_pid(dir);
+    stop_on_a_store_fault(dir, &places[0]);
+    wait_until("the first start's view", Duration::from_secs(90), || {
+        places[0].join("sub/kept").exists()
+    });
+    // (No `daemon.pid` names this one yet; its reaper does.)
+    let parents = reapers(&state).into_iter().filter_map(|reaper| {
+        let args = std::fs::read_to_string(format!("/proc/{reaper}/cmdline")).ok()?;
+        let mut args = args.split('\0').skip_while(|a| *a != "--parent");
+        args.nth(1)?.parse::<u32>().ok()
+    });
+    let new: Vec<u32> = parents.filter(|parent| *parent != old).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    stop_daemon_on_a_store_fault(new[0], &places[0]);
+    std::fs::remove_file(&hold).unwrap();
+    wait_until("the plan", Duration::from_secs(30), || {
+        told(&state).contains("start 2 of")
+    });
+    assert!(mounted(&places[0]) && std::fs::read_dir(&places[0]).is_err());
+    wait_until("the second start", Duration::from_secs(120), || {
+        places[0].join("sub/kept").exists() && places[1].join("kept").exists()
+    });
+    unmount_both();
+}

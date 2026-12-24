@@ -1547,14 +1547,28 @@ pub fn resume_main(
     }
     // The previous image's mount records go first, all of them: the new
     // image's view ids restart and may reuse an old one.
-    for m in &handoff.mounts {
-        crate::daemon_lock::forget_mount(&state_dir, m.old_id);
-    }
+    let params: Vec<_> = handoff
+        .mounts
+        .iter()
+        .map(|m| {
+            let params = crate::daemon_lock::mount_params(&state_dir, m.old_id);
+            crate::daemon_lock::forget_mount(&state_dir, m.old_id);
+            params
+        })
+        .collect();
     let mut served = 0;
-    for m in handoff.mounts {
+    for (m, params) in handoff.mounts.into_iter().zip(params) {
         let mountpoint = m.mountpoint.clone();
         match resume_mount(&node, m) {
-            Ok(_) => served += 1,
+            Ok(id) => {
+                served += 1;
+                let noted = params.map(|params| {
+                    crate::daemon_lock::record_mount_params(&state_dir, id.as_u64(), &params)
+                });
+                if let Some(Err(e)) = noted {
+                    tracing::warn!(error = %format!("{e:#}"), "noting how to mount a view again");
+                }
+            }
             Err(e) => tracing::error!(
                 ?mountpoint,
                 error = %format!("{e:#}"),

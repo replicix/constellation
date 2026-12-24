@@ -1816,9 +1816,24 @@ refused with an error; a program that writes through a mapping learns of it only
 from `msync` or `fsync`. That is so after every end of a daemon, also a crash or a
 `kill -9`.
 
-Free space on that disk, or repair it, and mount again with the same state
-directory. Delete nothing in the state directory: it holds the changes and file
-contents this node has not shipped. What an `fsync` had confirmed is there after
+Free space on that disk, or repair it. A daemon that `mount` put into the
+background is then started again by itself: its reaper repeats the `mount` 30 s
+after the stop, and after a failed start again, with pauses that double up to 10
+minutes. While less than 64 MB are free on that disk it only looks again, which
+counts as a try. After 10 tries, about an hour, it gives up and says so; a daemon
+that stops again within an hour of such a start goes on with that count.
+`constellation status` says how the last start went and when the next one follows,
+and `reaper.log` in the state directory has them all. Mounting by hand is
+possible at any time and ends the reaper's starts, and so does unmounting the
+dead mounts. The reaper never starts a daemon while the state directory is away
+or empty, nor on another one than before (when the registry was lost, say), and not
+when the passphrase was typed at the terminal or the daemon ran with `--foreground`.
+Then mount again with the same state directory. A view mounted with
+`--rw --ephemeral` does not come back: `status` says so, and where in the filesystem
+its clone is left. A view with `--rw --clone-name` opens its clone again (by its path, as any subtree). A view you have
+unmounted stays unmounted, and none is mounted over a directory that is no longer empty;
+`status` names every other view that did not come back, and why. Delete nothing in the state directory: it holds the changes and
+file contents this node has not shipped. What an `fsync` had confirmed is there after
 the start.
 
 ### The root lease never moves

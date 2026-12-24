@@ -85,6 +85,9 @@ pub struct EngineConfig {
     /// The node's local state (replica, caches, staging); `None`: the
     /// host's state dir for the filesystem's UUID ([`default_state_dir`]).
     pub state_dir: Option<PathBuf>,
+    /// Start only as this node, with the store it has in the state directory: never
+    /// make a new one, nor use another node's.
+    pub only_node: Option<u64>,
     /// Chunk-cache bytes (`--cache-size`), capped by the host's share.
     pub cache_size: u64,
     /// Staging bytes; `None`: `CONSTELLATION_STAGING_BUDGET`, else a
@@ -174,6 +177,7 @@ impl EngineConfig {
         Self {
             backend: backend.into(),
             state_dir: None,
+            only_node: None,
             cache_size: 10 * 1024 * 1024 * 1024,
             staging_budget: None,
             cache_verify: None,
@@ -540,6 +544,7 @@ impl Engine {
         let EngineConfig {
             backend: backend_url,
             state_dir,
+            only_node,
             cache_size,
             staging_budget,
             cache_verify,
@@ -653,16 +658,32 @@ impl Engine {
             None => ChunkStore::new(backend.clone()),
         });
         let state_dir = state_dir.unwrap_or_else(|| default_state_dir(&host, &fsmeta));
+        let db_path = state_dir.join("meta.db");
+        let not_its_own = |node: u64| {
+            anyhow::anyhow!(
+                "{} does not hold the store of node {node}: its disk may not be mounted, or \
+                 another one is mounted there. No new store was made",
+                state_dir.display()
+            )
+        };
+        if let Some(node) = only_node.filter(|_| !db_path.exists()) {
+            return Err(not_its_own(node));
+        }
         std::fs::create_dir_all(&state_dir)?;
         let log = match &e2e_keys {
             Some(keys) => constellation_store_s3::LogStore::new_e2e(backend, keys.clone()),
             None => constellation_store_s3::LogStore::new(backend),
         };
-        let db_path = state_dir.join("meta.db");
         // Fresh node: rebuild the replica from the commit chain plus log
         // replay (or, with no commit yet, a genesis replay of the whole log).
         // A replica a crash left half-loaded is removed and rebuilt too.
         let opened = shipper::open_existing_replica(&db_path)?;
+        if let Some(node) = only_node {
+            let found = opened.as_ref().map(|meta| meta.kv_get("node_id"));
+            if found.transpose()?.flatten() != Some(node.to_string()) {
+                return Err(not_its_own(node));
+            }
+        }
         let existing_replica = opened.is_some();
         if !existing_replica {
             phase(&on_phase, "bootstrapping the metadata replica from S3");
@@ -2190,15 +2211,7 @@ impl Engine {
                         .clone_name
                         .as_deref()
                         .context("--rw snapshot mounts require --clone-name or --ephemeral")?;
-                    if clone_name.starts_with('/') {
-                        snapshot::normalize_path(clone_name)
-                    } else {
-                        let parent = source_path
-                            .rsplit_once('/')
-                            .map(|pair| pair.0)
-                            .unwrap_or("");
-                        snapshot::normalize_path(&format!("{parent}/{clone_name}"))
-                    }
+                    snapshot::clone_path(source_path, clone_name)
                 };
                 let ack = crate::control_ack::ControlAck {
                     meta: self.meta.clone(),
@@ -2489,6 +2502,11 @@ impl Engine {
         };
         let unpublished = self.unpublished.lock().unwrap();
         unpublished.iter().map(|(v, f)| (*v, said(f))).collect()
+    }
+
+    /// The clone that the ephemeral view `id` serves; `None` for any other view.
+    pub fn ephemeral_clone(&self, id: u64) -> Option<String> {
+        self.views.lock().unwrap().get(&id)?.ephemeral_clone.clone()
     }
 
     /// The open views.

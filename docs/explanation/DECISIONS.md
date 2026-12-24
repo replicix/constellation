@@ -7662,6 +7662,34 @@ at one place (`Database::on_poison`), whichever thread met it.
   has to ask the daemon fails. To drop those pages before the abort can block on
   a page whose read or write waits for the stopping daemon, and would not help
   after a `kill -9`; it is left open for all ends of a daemon together.
+- *The reaper starts the daemon again*, with the pauses of a repeated fault (30 s,
+  doubled up to 10 minutes), until the store opens, somebody else starts it, or the
+  dead mounts are gone; after 10 tries it gives up and says so in its log and in
+  `status`. A daemon that stops again within an hour of such a start goes on with
+  that count, and none is started while less than 64 MB are free: a disk that stays
+  full or broken makes no loop. It repeats the command line of the `mount`, and mounts the
+  views again that `view.mount` had added. Only for a daemon in the background: one
+  in the foreground has a supervisor. It never starts one on a missing or empty
+  state directory (its disk is not mounted), where a new store would hide the
+  changes that are not shipped. The repeated `mount` checks that too, as the registry
+  may be lost or the disk go away in between: the reaper tells it the state directory
+  and the node id of the daemon that stopped, and it refuses any other directory
+  before it writes anything, and a store that is not that node's. Only
+  what was mounted at the stop comes back: a view that the user has unmounted, before
+  or since, does not, and the repeated `mount` learns which are left. A view returns onto
+  its own dead mount, known by its connection and not by its number, or, if a failed start
+  has unmounted it, into a directory that is empty and no mount point. Such a loss is
+  not the user's wish, so the starts go on. If only views of `view.mount` are left, nothing
+  is started, as no command mounts them. The view of a clone with a name
+  (`--rw --clone-name`) opens the clone that is there; making it again would fail at every
+  start. An ephemeral view (`--rw --ephemeral`) is not mounted again: it would come back as
+  a fresh clone, without what was written in it. `status` names each view that did not come
+  back, and why: until its dead mount is gone, or, without one, until a daemon that
+  somebody started by hand serves. The store opens before the first mount is touched, so
+  a start that fails on the store leaves the dead mounts in place.
+- A reaper that cannot see who holds `daemon.lock` (the daemon is in another pid
+  namespace, or its `/proc/<pid>/fdinfo` cannot be read) takes nothing over and starts
+  nothing: a dead mount then stays until `umount`.
 - Until the process ends, whoever asks the store waits: a caller that got an
   error could go on without it. What is read meanwhile is what a node that
   crashed a moment later would have given.

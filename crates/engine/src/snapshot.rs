@@ -965,6 +965,16 @@ fn path_depth(path: &str, directory: &str) -> Option<usize> {
     covers.then_some(depth)
 }
 
+/// Where the clone `clone_name` of a view of `path`'s snapshot is: beside `path`,
+/// unless it is a path itself.
+pub fn clone_path(path: &str, clone_name: &str) -> String {
+    if clone_name.starts_with('/') {
+        return normalize_path(clone_name);
+    }
+    let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+    normalize_path(&format!("{parent}/{clone_name}"))
+}
+
 pub fn normalize_path(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     format!("/{}", parts.join("/"))

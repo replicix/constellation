@@ -715,3 +715,52 @@ fn a_command_without_a_daemon_brings_only_its_own_store_up_to_the_log() {
     let err = open("state").err().expect("refused");
     assert!(err.contains("may belong to another one"), "{err}");
 }
+
+/// A start for one node takes that node's store and no other, and makes none.
+#[test]
+fn a_start_for_one_node_makes_no_store_and_takes_no_others() {
+    let f = Fixture::new();
+    f.run("ours");
+    f.run("other");
+    let (ours, other) = (f.node_id("ours"), f.node_id("other"));
+    let start = |rt: &tokio::runtime::Runtime, dir: &str| {
+        let config = EngineConfig {
+            state_dir: Some(f.dir(dir)),
+            only_node: Some(ours),
+            cache_size: 64 * 1024 * 1024,
+            runtime: Some(rt.handle().clone()),
+            ..EngineConfig::new(f.url())
+        };
+        let profile = EngineProfile {
+            p2p: P2pMode::Off,
+            ..EngineProfile::desktop()
+        };
+        Engine::start(config, HostServices::native(), profile)
+    };
+    let bucket = files(&f.bucket());
+    std::fs::create_dir(f.dir("empty")).unwrap();
+    for dir in ["missing", "empty", "other"] {
+        let refused = start(&f.rt, dir).err().expect(dir).to_string();
+        assert!(refused.contains("does not hold the store"), "{refused}");
+    }
+    assert!(!f.dir("missing").exists() && files(&f.dir("empty")).is_empty());
+    assert_eq!(files(&f.bucket()), bucket);
+    assert_eq!(f.node_id("other"), other);
+    // Another file system's node of the same id, its disk mounted there meanwhile.
+    let foreign = Fixture::new();
+    foreign.run("state");
+    assert_eq!(foreign.node_id("state"), ours, "premise");
+    copy_dir(&foreign.dir("state"), &f.dir("foreign"));
+    let before = held(&f.closed("foreign"));
+    let refused = start(&f.rt, "foreign").err().expect("foreign");
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.contains(&f.uuid()) && refused.contains(&foreign.uuid()),
+        "{refused}"
+    );
+    assert_eq!(held(&f.closed("foreign")), before);
+    assert_eq!(files(&f.bucket()), bucket);
+    let engine = start(&f.rt, "ours").unwrap();
+    assert_eq!(engine.node_id(), ours);
+    engine.shutdown().unwrap();
+}

@@ -91,14 +91,12 @@ fn clear_stale_mount(
     mountpoint: &std::path::Path,
     fs_name: &str,
 ) -> Result<()> {
-    use crate::daemon_lock::{ask_mount, Asked};
+    use crate::daemon_lock::{ask_ours, place_of, Asked};
     // (Neither the mount table nor the unmount takes a symbolic link here.)
-    let place = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.into());
+    let place = place_of(mountpoint);
     let at = place.display();
-    let name = fs_name.to_string();
-    let ours = move |m: &constellation_platform::MountEntry| m.fstype == "fuse" && m.source == name;
     let what = loop {
-        match ask_mount(&place, ours.clone()) {
+        match ask_ours(&place, fs_name) {
             // (There can be another one below it.)
             Asked::Dead(held) => {
                 tracing::warn!(
@@ -872,7 +870,7 @@ impl NodeRuntime {
         // Before the mount is there: a kill right after it would leave one that neither
         // the reaper nor the next daemon knows. (`serve_session` writes the final record.)
         if let constellation_frontend_fuse::MountSource::Path(at, _) = &source {
-            let place = std::fs::canonicalize(at).unwrap_or_else(|_| at.clone());
+            let place = crate::daemon_lock::place_of(at);
             let (dir, id) = (engine.state_dir(), fs.id());
             if let Err(e) = crate::daemon_lock::record_mounting(dir, id, &place, &mount_record_name)
             {
@@ -1004,8 +1002,15 @@ impl NodeRuntime {
             // (Which mount that is only its maker knows.)
             MountOwner::Other => (mountpoint.clone(), None),
         };
-        let dir = self.engine.state_dir();
-        let recorded = crate::daemon_lock::record_mount(dir, id.0, &place, &fs_name, connection);
+        let recorded = crate::daemon_lock::record_mount(
+            self.engine.state_dir(),
+            id.0,
+            &place,
+            &fs_name,
+            connection,
+            self.engine.node_id(),
+            self.engine.ephemeral_clone(id.0).as_deref(),
+        );
         if let Err(e) = recorded {
             tracing::warn!(error = %e, "recording the mount in the state dir failed");
         }

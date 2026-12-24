@@ -344,6 +344,20 @@ impl ControlHost for DaemonHost {
             .into_iter()
             .find(|m| m.id == id)
             .ok_or_else(|| ControlError::failed("the view ended as soon as it was mounted"))?;
+        if let MountSource::Path { .. } = p.source {
+            let noted = serde_json::to_string(p)
+                .map_err(Into::into)
+                .and_then(|params| {
+                    crate::daemon_lock::record_mount_params(
+                        node.engine().state_dir(),
+                        id.as_u64(),
+                        &params,
+                    )
+                });
+            if let Err(e) = noted {
+                tracing::warn!(error = %format!("{e:#}"), "noting how to mount the view again");
+            }
+        }
         Ok(ViewInfo {
             id: id.as_u64(),
             subtree: view.subtree,
@@ -503,7 +517,7 @@ impl ControlHost for DaemonHost {
 /// What to say when no daemon serves a state directory whose disk has only `free`
 /// bytes left: a daemon that stopped because of that may have had no room to
 /// record why (a file system that copies on write).
-fn nearly_full(state_dir: &Path, free: u64) -> Option<String> {
+pub(crate) fn nearly_full(state_dir: &Path, free: u64) -> Option<String> {
     const LOW: u64 = 64 << 20; // one journal of the metadata store
     (free < LOW).then(|| {
         format!(
@@ -531,10 +545,16 @@ pub(crate) fn free_bytes(dir: &Path) -> std::io::Result<u64> {
 /// A connection to the daemon serving `state_dir`.
 pub async fn connect(state_dir: &Path) -> Result<Client> {
     let fault = || {
-        constellation_meta::standing_fault(&state_dir.join("meta.db"))
-            .or_else(|| nearly_full(state_dir, free_bytes(state_dir).ok()?))
-            .map(|why| format!(" {why}"))
-            .unwrap_or_default()
+        let why = constellation_meta::standing_fault(&state_dir.join("meta.db"))
+            .or_else(|| nearly_full(state_dir, free_bytes(state_dir).ok()?));
+        let mut said = why.map(|why| format!(" {why}.")).unwrap_or_default();
+        if let Some(last) = crate::restart::last_word(state_dir) {
+            said += &format!(" Automatic restart: {last}.");
+        }
+        for lost in crate::restart::lost_views(state_dir) {
+            said += &format!(" {lost}.");
+        }
+        said
     };
     let Some(sock) = locate_socket(state_dir) else {
         bail!(

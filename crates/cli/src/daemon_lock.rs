@@ -30,6 +30,7 @@
 //! pid and its state. Safety never depends on a liveness guess: the only
 //! takeover is of a process the kernel has already killed.
 
+use crate::restart::Restart;
 use anyhow::{bail, Context, Result};
 use constellation_platform::{native, HeldMount, MountEntry, ProcessFacts};
 use std::path::{Path, PathBuf};
@@ -464,8 +465,9 @@ fn takeover_mutex(state_dir: &Path) -> Result<replicix_platform_lite::LockGuard>
 /// connections (`abort_stale_mounts`).
 pub const MOUNTS_DIR: &str = "mounts";
 
-/// Note that this daemon mounted `fs_name` at `mountpoint`, as FUSE connection
-/// `connection`. (`None`: not known. Such a mount is nobody's to abort or unmount later.)
+/// Note that this daemon, of the node `node`, mounted `fs_name` at `mountpoint`, as FUSE
+/// connection `connection`. (`None`: not known. Such a mount is nobody's to abort or
+/// unmount later.) `clone` is the path of an ephemeral view's clone.
 ///
 /// The record says which process this is and which connection, both by names that never
 /// come twice: a path, a file system's name and a connection's number can by then be
@@ -476,15 +478,15 @@ pub fn record_mount(
     mountpoint: &Path,
     fs_name: &str,
     connection: Option<u32>,
+    node: u64,
+    clone: Option<&str>,
 ) -> Result<()> {
     let made_by = identity(std::process::id()).unwrap_or_default();
     let key = connection.and_then(|n| native().mounts.fuse_key(n));
     let key = key.unwrap_or_default();
-    write_record(
-        state_dir,
-        id,
-        format!("{}\n{fs_name}\n{made_by}\n{key}\n", mountpoint.display()),
-    )
+    let (at, clone) = (mountpoint.display(), clone.unwrap_or_default());
+    let text = format!("{at}\n{fs_name}\n{made_by}\n{key}\n{node}\n{clone}\n");
+    write_record(state_dir, id, text)
 }
 
 /// The third line of a view's record while its mount is being made.
@@ -520,6 +522,19 @@ pub enum Asked {
     Dead(HeldMount),
     /// It says nothing for 2 s, and may still have its daemon.
     Silent,
+}
+
+/// `mountpoint` as the mount table has it, also when a dead mount is there. (Resolving a
+/// path with a slash at the end asks the mount itself.)
+pub fn place_of(mountpoint: &Path) -> PathBuf {
+    let bare: PathBuf = mountpoint.components().collect();
+    bare.canonicalize().unwrap_or(bare)
+}
+
+/// [`ask_mount`] for one of our mounts, by its file system's name.
+pub fn ask_ours(place: &Path, fs_name: &str) -> Asked {
+    let name = fs_name.to_string();
+    ask_mount(place, move |m| m.fstype == "fuse" && m.source == name)
 }
 
 /// Ask the mount on top at `place`, if it is one that `ours` takes.
@@ -585,6 +600,27 @@ pub fn forget_probe_mount(state_dir: &Path) {
 pub fn forget_mount(state_dir: &Path, id: u64) {
     let _ = std::fs::remove_file(state_dir.join(MOUNTS_DIR).join(id.to_string()));
     let _ = std::fs::remove_file(state_dir.join(MOUNTS_DIR).join(format!("{id}.new")));
+    // What was unmounted stays so, also after a crash of the machine.
+    let _ = std::fs::File::open(state_dir.join(MOUNTS_DIR)).and_then(|dir| dir.sync_all());
+}
+
+/// Notes how the view `id` can be mounted again (`crate::restart`): the parameters
+/// of its `view.mount`. The views of the daemon's own command line have none.
+pub fn record_mount_params(state_dir: &Path, id: u64, params: &str) -> Result<()> {
+    use std::io::Write;
+    let path = state_dir.join(MOUNTS_DIR).join(id.to_string());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| writeln!(file, "{params}"))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// What [`record_mount_params`] noted for the view `id`.
+pub fn mount_params(state_dir: &Path, id: u64) -> Option<String> {
+    let record = std::fs::read_to_string(state_dir.join(MOUNTS_DIR).join(id.to_string())).ok()?;
+    // (The line after those of [`record_mount`].)
+    record.lines().nth(6).map(str::to_owned)
 }
 
 /// [`forget_mount`], keeping the record for [`restore_mount`] should the
@@ -618,6 +654,14 @@ pub struct StaleMount {
     pub aborted: Option<std::result::Result<(), String>>,
     /// It had ended by itself: nothing had to be aborted.
     pub ended: bool,
+    /// Its connection's lasting name ([`constellation_platform::MountTable::fuse_key`]).
+    pub key: Option<String>,
+    /// The node whose daemon mounted it.
+    pub node: Option<u64>,
+    /// The clone it served, if it was an ephemeral view (`--rw --ephemeral`).
+    pub clone: Option<String>,
+    /// How to mount it again, where that was recorded ([`record_mount_params`]).
+    pub params: Option<String>,
 }
 
 impl std::fmt::Display for StaleMount {
@@ -705,7 +749,7 @@ fn abort_records(state_dir: &Path, no_mutex: Option<&str>) -> Vec<StaleMount> {
 }
 
 /// The FUSE mount on top at `place`, if one is.
-fn fuse_at(place: &Path) -> Option<MountEntry> {
+pub(crate) fn fuse_at(place: &Path) -> Option<MountEntry> {
     let mounts = native().mounts.list().unwrap_or_default();
     // Mountinfo lists a stacked mount after the one it covers.
     let top = mounts.into_iter().rfind(|m| m.mountpoint == place);
@@ -754,6 +798,10 @@ fn abort_recorded(text: &str, is_probe: bool, no_mutex: Option<&str>) -> Option<
         waiting: None,
         aborted: None,
         ended: false,
+        key: None,
+        node: lines.next().and_then(|n| n.parse().ok()),
+        clone: lines.next().filter(|c| !c.is_empty()).map(str::to_owned),
+        params: lines.next().map(str::to_owned),
     };
     // Killed while it mounted, it left no more than the place and the name.
     let mounting = !is_probe && made_by == MOUNTING;
@@ -777,6 +825,10 @@ fn abort_recorded(text: &str, is_probe: bool, no_mutex: Option<&str>) -> Option<
     if let Some(connection) = on_top() {
         stale.connection = Some(connection);
         stale.waiting = table.fuse_waiting(connection).ok();
+        stale.key = match named {
+            true => Some(key.to_string()),
+            false => table.fuse_key(connection),
+        };
         // The fusectl files belong to the user who mounted, so the daemon's own user
         // may abort.
         stale.aborted = match (no_mutex, maker(made_by)) {
@@ -905,6 +957,10 @@ pub fn abort_dead_probes(state_dir: &Path) -> Vec<(u32, StaleMount)> {
                 waiting: None,
                 aborted: None,
                 ended: false,
+                key: None,
+                node: None,
+                clone: None,
+                params: None,
             })
         };
         let Some(stale) = stale.filter(|s| s.connection.is_some()) else {
@@ -955,10 +1011,14 @@ const REAPER_RELEASED_POLLS: u32 = 3;
 /// Nothing inside the dead process can act; the next `mount` takes over
 /// (`abort_stale_mounts`), but that may be minutes or hours away. The
 /// reaper does the same abort within seconds of the kill.
-pub fn spawn_reaper(state_dir: &Path) -> Result<u32> {
+///
+/// `restart`: it also starts this daemon again after a store fault
+/// (`crate::restart`).
+pub fn spawn_reaper(state_dir: &Path, restart: bool) -> Result<u32> {
     let exe = std::env::current_exe().context("locating the constellation binary")?;
     let mut child = std::process::Command::new(exe)
         .arg("zombie-reaper")
+        .args(restart.then_some("--restart"))
         .arg("--parent")
         .arg(std::process::id().to_string())
         .arg("--state-dir")
@@ -998,11 +1058,19 @@ pub fn keep_mounts_of_this_daemon(pid: u32) {
 }
 
 /// `constellation zombie-reaper`: the process of [`spawn_reaper`].
-pub fn run_reaper(parent: u32, state_dir: &Path) -> Result<()> {
+pub fn run_reaper(parent: u32, state_dir: &Path, restart: bool) -> Result<()> {
+    let mut restart = restart.then(|| Restart::of(parent, state_dir)).flatten();
     let handler = on_keep_mounts as extern "C" fn(libc::c_int);
     // SAFETY: the handler only stores into an atomic.
     unsafe { libc::signal(libc::SIGURG, handler as libc::sighandler_t) };
-    reaper_main(parent, state_dir, &KEEP_MOUNTS)
+    let left = reaper_main(parent, state_dir, &KEEP_MOUNTS, &mut restart)?;
+    if let Some(restart) = &mut restart {
+        restart.ended(parent);
+    }
+    if let Some(restart) = restart.filter(|_| KEEP_MOUNTS.load(Ordering::SeqCst)) {
+        restart.until_it_serves(state_dir, &left);
+    }
+    Ok(())
 }
 
 /// `constellation zombie-reaper --parent <pid> --state-dir <dir>`: watch
@@ -1013,8 +1081,13 @@ pub fn run_reaper(parent: u32, state_dir: &Path) -> Result<()> {
 /// kernel). Then abort its recorded mounts' FUSE connections, which ends
 /// the requests its wedged thread waits behind, lets the zombie go, and
 /// with it the lock and the socket. Every step is logged to
-/// `<state_dir>/reaper.log`.
-fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Result<()> {
+/// `<state_dir>/reaper.log`. Returns the mounts it met.
+fn reaper_main(
+    parent: u32,
+    state_dir: &Path,
+    keep_mounts: &AtomicBool,
+    restart: &mut Option<Restart>,
+) -> Result<Vec<StaleMount>> {
     let lock = state_dir.join(LOCK_NAME);
     let mut wedged_since: Option<Instant> = None;
     let mut released_polls = 0u32;
@@ -1050,21 +1123,26 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
             }
             if parent_gone(parent) {
                 // Gone however it died: what it left mounted goes too.
-                reap_left_mounts(state_dir, parent, keep_mounts);
-                return Ok(());
+                if let Some(left) = reap_left_mounts(state_dir, parent, keep_mounts) {
+                    return Ok(left);
+                }
             }
             if released_polls >= REAPER_RELEASED_POLLS {
-                return Ok(());
+                return Ok(Vec::new());
             }
             continue;
         }
         released_polls = 0;
+        if let Some(restart) = restart.as_mut() {
+            restart.follow(parent);
+        }
         let holder = classify_pid(parent);
         let Holder::Wedged { why, .. } = holder else {
             wedged_since = None;
             if matches!(holder, Holder::Unknown { .. }) && parent_gone(parent) {
-                reap_left_mounts(state_dir, parent, keep_mounts);
-                return Ok(());
+                if let Some(left) = reap_left_mounts(state_dir, parent, keep_mounts) {
+                    return Ok(left);
+                }
             }
             continue;
         };
@@ -1126,7 +1204,7 @@ fn reaper_main(parent: u32, state_dir: &Path, keep_mounts: &AtomicBool) -> Resul
                 t.elapsed()
             ),
         );
-        return Ok(());
+        return Ok(stale);
     }
 }
 
@@ -1171,7 +1249,9 @@ fn try_take_lock(state_dir: &Path) -> Option<replicix_platform_lite::LockGuard> 
 }
 
 /// [`try_take_lock`], if the locked file is still `daemon.lock`.
-fn try_take_lock_in_place(state_dir: &Path) -> Option<replicix_platform_lite::LockGuard> {
+pub(crate) fn try_take_lock_in_place(
+    state_dir: &Path,
+) -> Option<replicix_platform_lite::LockGuard> {
     try_take_lock(state_dir).filter(|guard| locked_in_place(state_dir, guard).unwrap_or(false))
 }
 
@@ -1180,11 +1260,40 @@ fn try_take_lock_in_place(state_dir: &Path) -> Option<replicix_platform_lite::Lo
 /// for good until someone drops it); whatever was mounted there since is
 /// left alone. `None` when it was left alone or is no longer there.
 fn lazy_unmount_connection(s: &StaleMount) -> Option<Result<(), String>> {
-    let connection = s.connection.filter(|_| s.aborted == Some(Ok(())))?;
-    match ask_mount(&s.mountpoint, move |m| {
-        m.fuse_connection() == Some(connection)
-    }) {
+    let key = s.key.clone().filter(|_| s.aborted == Some(Ok(())))?;
+    match ask_mount(&s.mountpoint, move |m| has_key(m, &key)) {
         Asked::Dead(held) => Some(held.detach().map_err(|e| e.to_string())),
+        _ => None,
+    }
+}
+
+fn has_key(m: &MountEntry, key: &str) -> bool {
+    let its = m
+        .fuse_connection()
+        .and_then(|n| native().mounts.fuse_key(n));
+    its.is_some_and(|its| its == key)
+}
+
+/// Whether the mount on top at `place` is the FUSE connection with this
+/// [`StaleMount::key`], and not a later one with its number.
+pub(crate) fn is_on_top(place: &Path, key: &str) -> bool {
+    fuse_at(place).is_some_and(|m| has_key(&m, key))
+}
+
+/// Whether `s` is still mounted, and on top.
+pub(crate) fn is_still_mounted(s: &StaleMount) -> bool {
+    let key = s.key.as_deref();
+    key.is_some_and(|key| is_on_top(&s.mountpoint, key))
+}
+
+/// The key of the dead mount that is on top at `s`'s place: `s` itself, or what a later
+/// daemon left there that stopped, too. The next `mount` replaces either.
+pub(crate) fn dead_key(s: &StaleMount) -> Option<String> {
+    if is_still_mounted(s) {
+        return s.key.clone();
+    }
+    match ask_ours(&s.mountpoint, &s.fs_name) {
+        Asked::Dead(held) => native().mounts.fuse_key(held.entry.fuse_connection()?),
         _ => None,
     }
 }
@@ -1193,19 +1302,23 @@ fn lazy_unmount_connection(s: &StaleMount) -> Option<Result<(), String>> {
 /// recorded and never forgot (`forget_mount` is its clean-exit path, so a
 /// record still there means the daemon died with the mount up: `kill -9`,
 /// its harness dying, anything). Done holding `daemon.lock`
-/// (`try_take_lock`), and skipped when that cannot be had: another daemon
-/// holds it and the records are its own. Logged to `reaper.log`.
-fn reap_left_mounts(state_dir: &Path, parent: u32, keep_mounts: &AtomicBool) {
-    let Some(_guard) = try_take_lock_in_place(state_dir) else {
-        return;
-    };
+/// (`try_take_lock`), and skipped (`None`) when that cannot be had: another daemon
+/// holds it and the records are its own, or the last threads of `parent` still have it.
+/// Logged to `reaper.log`.
+fn reap_left_mounts(
+    state_dir: &Path,
+    parent: u32,
+    keep_mounts: &AtomicBool,
+) -> Option<Vec<StaleMount>> {
+    let _guard = try_take_lock_in_place(state_dir)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut log = String::new();
-    for s in abort_stale_mounts(state_dir) {
-        let unmounted = drop_left_mount(&s, keep_mounts);
+    let left = abort_stale_mounts(state_dir);
+    for s in &left {
+        let unmounted = drop_left_mount(s, keep_mounts);
         log.push_str(&format!(
             "{now} daemon {parent} is gone; {s}; lazy unmount: {}\n",
             match unmounted {
@@ -1220,6 +1333,7 @@ fn reap_left_mounts(state_dir: &Path, parent: u32, keep_mounts: &AtomicBool) {
         ));
     }
     append_reaper_log(state_dir, &log);
+    Some(left)
 }
 
 /// [`lazy_unmount_connection`], unless the daemon wants its dead mounts kept
@@ -1231,12 +1345,16 @@ fn drop_left_mount(s: &StaleMount, keep_mounts: &AtomicBool) -> Option<Result<()
     lazy_unmount_connection(s)
 }
 
-fn append_reaper_log(state_dir: &Path, text: &str) {
+pub(crate) fn append_reaper_log(state_dir: &Path, text: &str) {
     use std::io::Write;
+    let path = state_dir.join(REAPER_LOG);
+    // (A full disk can have cut the last line short.)
+    let torn = std::fs::read(&path).is_ok_and(|log| log.last().is_some_and(|b| *b != b'\n'));
+    let text = format!("{}{text}", if torn { "\n" } else { "" });
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(state_dir.join(REAPER_LOG))
+        .open(path)
     {
         let _ = f.write_all(text.as_bytes());
     }
@@ -1256,9 +1374,14 @@ mod tests {
             Path::new("/nonexistent/mountpoint"),
             "constellation-test",
             None,
+            3,
+            None,
         )
         .unwrap();
-        record_mount(state, 8, Path::new("/another"), "constellation-test", None).unwrap();
+        record_mount_params(state, 7, "{}").unwrap();
+        assert_eq!(mount_params(state, 7).as_deref(), Some("{}"));
+        let another = Path::new("/another");
+        record_mount(state, 8, another, "constellation-test", None, 3, None).unwrap();
         forget_mount(state, 8);
         std::fs::write(state.join(MOUNTS_DIR).join("9"), "").unwrap();
         let got = abort_stale_mounts(state);
@@ -1271,6 +1394,10 @@ mod tests {
                 waiting: None,
                 aborted: None,
                 ended: false,
+                key: None,
+                node: Some(3),
+                clone: None,
+                params: Some("{}".into()),
             }]
         );
         assert_eq!(
@@ -1702,6 +1829,10 @@ mod tests {
             waiting: None,
             aborted: Some(Err("no".into())),
             ended: false,
+            key: at().and_then(|n| native().mounts.fuse_key(n)),
+            node: None,
+            clone: None,
+            params: None,
         };
         let failed = (lazy_unmount_connection(&stale), at().is_some());
         stale.aborted = Some(Ok(()));
@@ -1976,8 +2107,15 @@ mod tests {
         let state = dir.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ =
-                tx.send(reaper_main(std::process::id(), &state, &AtomicBool::new(false)).is_ok());
+            let _ = tx.send(
+                reaper_main(
+                    std::process::id(),
+                    &state,
+                    &AtomicBool::new(false),
+                    &mut None,
+                )
+                .is_ok(),
+            );
         });
         assert!(
             rx.recv_timeout(REAPER_POLL * (REAPER_RELEASED_POLLS + 3))
@@ -2129,8 +2267,15 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let state = a.clone();
             std::thread::spawn(move || {
-                let _ = tx
-                    .send(reaper_main(std::process::id(), &state, &AtomicBool::new(false)).is_ok());
+                let _ = tx.send(
+                    reaper_main(
+                        std::process::id(),
+                        &state,
+                        &AtomicBool::new(false),
+                        &mut None,
+                    )
+                    .is_ok(),
+                );
             });
             assert!(
                 rx.recv_timeout(REAPER_POLL * (REAPER_RELEASED_POLLS + 3))
