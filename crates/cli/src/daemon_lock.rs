@@ -466,11 +466,54 @@ pub const MOUNTS_DIR: &str = "mounts";
 
 /// Note that this daemon mounted `fs_name` at `mountpoint`.
 pub fn record_mount(state_dir: &Path, id: u64, mountpoint: &Path, fs_name: &str) -> Result<()> {
+    write_record(
+        state_dir,
+        id,
+        format!("{}\n{fs_name}\n", mountpoint.display()),
+    )
+}
+
+/// The third line of a view's record while its mount is being made.
+const MOUNTING: &str = "mounting";
+
+/// Note that this daemon is about to mount `fs_name` at `mountpoint`; [`record_mount`]
+/// follows once it has. Killed in between, it may or may not have: a mount found there
+/// can be another daemon's by then, so it counts as this one's only if nobody serves it.
+pub fn record_mounting(state_dir: &Path, id: u64, mountpoint: &Path, fs_name: &str) -> Result<()> {
+    let text = format!("{}\n{fs_name}\n{MOUNTING}\n", mountpoint.display());
+    write_record(state_dir, id, text)
+}
+
+/// (By a rename: a kill in between leaves the old record or the new one.)
+fn write_record(state_dir: &Path, id: u64, text: String) -> Result<()> {
     let dir = state_dir.join(MOUNTS_DIR);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(id.to_string());
-    std::fs::write(&path, format!("{}\n{fs_name}\n", mountpoint.display()))
+    let (path, new) = (dir.join(id.to_string()), dir.join(format!("{id}.new")));
+    std::fs::write(&new, text)
+        .and_then(|()| std::fs::rename(&new, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })
         .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Whether the FUSE mount at `mountpoint` says that nobody serves it any more. `None`:
+/// it says nothing for 2 s, and may still have its daemon.
+fn mount_is_dead(mountpoint: &Path) -> Option<bool> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = mountpoint.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::metadata(path));
+    });
+    let answer = rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    Some(matches!(answer, Err(e) if nobody_serves(&e)))
+}
+
+/// Whether `error` is a FUSE mount's own answer that its daemon is gone: `ENOTCONN`, or
+/// `ECONNREFUSED` for good if it went before it had answered the kernel's first request.
+pub fn nobody_serves(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotConnected};
+    matches!(error.kind(), ConnectionRefused | NotConnected)
 }
 
 /// The name prefix of the record of a kernel-fix probe's mount
@@ -510,6 +553,7 @@ pub fn forget_probe_mount(state_dir: &Path) {
 /// The view `id` is unmounted: drop its record.
 pub fn forget_mount(state_dir: &Path, id: u64) {
     let _ = std::fs::remove_file(state_dir.join(MOUNTS_DIR).join(id.to_string()));
+    let _ = std::fs::remove_file(state_dir.join(MOUNTS_DIR).join(format!("{id}.new")));
 }
 
 /// [`forget_mount`], keeping the record for [`restore_mount`] should the
@@ -541,6 +585,8 @@ pub struct StaleMount {
     pub waiting: Option<u64>,
     /// `Ok` once the connection was aborted, the error otherwise.
     pub aborted: Option<std::result::Result<(), String>>,
+    /// From a [`record_mounting`]: the mount is that daemon's only while nobody serves it.
+    pub mounting: bool,
 }
 
 impl std::fmt::Display for StaleMount {
@@ -548,6 +594,12 @@ impl std::fmt::Display for StaleMount {
         write!(f, "{} ({})", self.mountpoint.display(), self.fs_name)?;
         match (&self.connection, &self.aborted) {
             (None, _) => write!(f, ": not mounted any more"),
+            (Some(n), Some(Ok(()))) if self.mounting => {
+                write!(f, ": nobody serves FUSE connection {n} any more")
+            }
+            (Some(n), Some(Err(e))) if self.mounting => {
+                write!(f, ": FUSE connection {n} left alone: {e}")
+            }
             (Some(n), Some(Ok(()))) => write!(
                 f,
                 ": FUSE connection {n} aborted ({} request(s) were waiting for the dead daemon)",
@@ -588,8 +640,20 @@ fn abort_records(state_dir: &Path, no_mutex: Option<&str>) -> Vec<StaleMount> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    // (The probes first: a dead daemon that waits for its own keeps its other mounts
+    // from ending, too.)
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| {
+        let name = e.file_name();
+        !name.to_string_lossy().starts_with(PROBE_RECORD_PREFIX)
+    });
+    for entry in entries {
         let path = entry.path();
+        // (Never finished; the record it was to replace is there.)
+        if path.extension().is_some_and(|e| e == "new") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -598,9 +662,9 @@ fn abort_records(state_dir: &Path, no_mutex: Option<&str>) -> Vec<StaleMount> {
             .to_string_lossy()
             .starts_with(PROBE_RECORD_PREFIX);
         let stale = abort_recorded(&text, is_probe, no_mutex);
-        // (A probe's stays while its mount does.)
-        let still_there = matches!(&stale, Some(s) if matches!(s.aborted, Some(Err(_))));
-        if !(is_probe && still_there) && no_mutex.is_none() {
+        // (A probe's stays while its mount does, and one of a mount that doesn't answer.)
+        let stays = |s: &StaleMount| (is_probe || s.mounting) && matches!(s.aborted, Some(Err(_)));
+        if !stale.as_ref().is_some_and(stays) && no_mutex.is_none() {
             let _ = std::fs::remove_file(&path);
         }
         out.extend(stale);
@@ -623,12 +687,30 @@ fn abort_recorded(text: &str, is_probe: bool, no_mutex: Option<&str>) -> Option<
         connection: None,
         waiting: None,
         aborted: None,
+        mounting: !is_probe && lines.next() == Some(MOUNTING),
     };
     // While this file is open the number stays this mount's, whoever unmounts it. (A
     // probe's directory gets only the one mount. A view's path can lead through a dead
     // mount and hang.)
     let pin = is_probe.then(|| open_path(&stale.mountpoint));
     let mounts = native().mounts.list().unwrap_or_default();
+    if stale.mounting {
+        // The one on top, which is the one that answers. (Its connection ended with the
+        // daemon; there is nothing to abort.)
+        let top = mounts.iter().rfind(|m| m.mountpoint == stale.mountpoint);
+        let ours = top.filter(|m| m.fstype == "fuse" && m.source == fs_name);
+        if let Some(connection) = ours.and_then(|m| m.fuse_connection()) {
+            stale.aborted = match mount_is_dead(&stale.mountpoint) {
+                Some(true) => Some(Ok(())),
+                Some(false) => None,
+                None => Some(Err(
+                    "it doesn't answer, and may be another daemon's".to_string()
+                )),
+            };
+            stale.connection = stale.aborted.is_some().then_some(connection);
+        }
+        return Some(stale);
+    }
     if let Some(connection) = recorded_connection(&mounts, &stale.mountpoint, fs_name) {
         stale.connection = Some(connection);
         stale.waiting = table.fuse_waiting(connection).ok();
@@ -746,6 +828,7 @@ pub fn abort_dead_probes(state_dir: &Path) -> Vec<(u32, StaleMount)> {
                 connection: Some(connection),
                 waiting: None,
                 aborted: None,
+                mounting: false,
             })
         };
         let Some(stale) = stale.filter(|s| s.connection.is_some()) else {
@@ -1022,6 +1105,10 @@ fn try_take_lock_in_place(state_dir: &Path) -> Option<replicix_platform_lite::Lo
 /// left alone. `None` when nothing was aborted or it is no longer there.
 fn lazy_unmount_connection(s: &StaleMount) -> Option<Result<(), String>> {
     let connection = s.connection?;
+    // (Somebody can have mounted there anew since it was looked at.)
+    if s.mounting && mount_is_dead(&s.mountpoint) != Some(true) {
+        return None;
+    }
     let table = &native().mounts;
     // Mountinfo lists a stacked mount after the one it covers.
     let top = table
@@ -1116,6 +1203,7 @@ mod tests {
                 connection: None,
                 waiting: None,
                 aborted: None,
+                mounting: false,
             }]
         );
         assert_eq!(
@@ -1448,6 +1536,23 @@ mod tests {
         ];
         let _ = dead.wait();
         assert_eq!(found, [(true, false), (true, true), (true, false)]);
+    }
+
+    /// Killed after the record and before the mount: the record names nothing and goes.
+    #[test]
+    fn a_record_of_a_mount_that_was_never_made_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mnt) = (dir.path(), dir.path().join("mnt"));
+        std::fs::create_dir(&mnt).unwrap();
+        record_mounting(state, 7, &mnt, "constellation-test").unwrap();
+        // (A rewrite cut off is no record.)
+        let cut = format!("{}\nconstellation-test\n", mnt.display());
+        std::fs::write(state.join(MOUNTS_DIR).join("7.new"), cut).unwrap();
+        let got = abort_stale_mounts(state);
+        assert_eq!((got.len(), got[0].connection), (1, None));
+        assert!(mnt.exists());
+        let left = std::fs::read_dir(state.join(MOUNTS_DIR)).unwrap().count();
+        assert_eq!(left, 0);
     }
 
     /// The mutex's file can't be made (a full disk, here a directory in its place):

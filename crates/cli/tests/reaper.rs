@@ -436,7 +436,10 @@ fn spawn_mount(
         dir.join(mountpoint),
         dir.join("state"),
     );
-    std::fs::create_dir_all(&mnt).unwrap();
+    // (A dead mount there is the new daemon's to clear.)
+    if !mounted(&mnt) {
+        std::fs::create_dir_all(&mnt).unwrap();
+    }
     std::fs::create_dir_all(&state).unwrap();
     if !Path::new(&s3).exists() {
         let st = Command::new(bin())
@@ -485,8 +488,11 @@ fn kill_mid_probe(
     let t = Instant::now();
     let view_recorded = || {
         std::fs::read_dir(state.join("mounts")).is_ok_and(|d| {
-            d.flatten()
-                .any(|e| e.file_name().to_string_lossy().parse::<u64>().is_ok())
+            d.flatten().any(|e| {
+                // (Its first record comes before its mount.)
+                e.file_name().to_string_lossy().parse::<u64>().is_ok()
+                    && std::fs::read_to_string(e.path()).is_ok_and(|r| !r.ends_with("mounting\n"))
+            })
         })
     };
     while !view_recorded() {
@@ -739,6 +745,94 @@ fn task_states(pid: u32) -> String {
         .collect();
     states.sort_unstable();
     states.into_iter().collect()
+}
+
+/// A daemon killed the moment its mount is there leaves none behind. (Fails before: the
+/// mount was recorded only a few ms later, and nobody cleared one without a record.)
+/// Without a reaper, the next `mount` at the same place replaces it. (Fails before: such a
+/// mount can answer `ECONNREFUSED`, and only `ENOTCONN` counted as dead.)
+#[test]
+#[ignore = "needs FUSE"]
+fn a_daemon_killed_as_it_mounts_leaves_no_mount() {
+    for attempt in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mount, mnt, state) = spawn_mount(dir.path(), "mnt", false);
+        // (`daemon.pid` comes too late; the reaper is told whose it is.)
+        let t = Instant::now();
+        let pid = loop {
+            assert!(t.elapsed() < Duration::from_secs(60), "no reaper");
+            let reaper = reapers(&state).first().copied();
+            let args = reaper.and_then(|r| std::fs::read(format!("/proc/{r}/cmdline")).ok());
+            let args = String::from_utf8(args.unwrap_or_default()).unwrap();
+            let mut args = args.split('\0').skip_while(|a| *a != "--parent");
+            if let Some(pid) = args.nth(1).and_then(|pid| pid.parse().ok()) {
+                break pid;
+            }
+        };
+        while !mounted(&mnt) {
+            assert!(t.elapsed() < Duration::from_secs(60), "never mounted");
+        }
+        let by_reaper = attempt % 2 == 0;
+        if !by_reaper {
+            reapers(&state).into_iter().for_each(sigkill);
+        }
+        sigkill(pid);
+        if by_reaper {
+            nothing_is_left_of(&mut mount, dir.path(), &state, pid);
+            let _ = mount.wait();
+            continue;
+        }
+        let _ = mount.wait();
+        let (mut next, _, _) = spawn_mount(dir.path(), "mnt", false);
+        let ok = next.wait().unwrap().success() && std::fs::write(mnt.join("f"), "x").is_ok();
+        if ok {
+            let pid = daemon_pid(dir.path());
+            sigkill(pid);
+            nothing_is_left_of(&mut next, dir.path(), &state, pid);
+        }
+        let _ = Command::new("fusermount3").arg("-uz").arg(&mnt).status();
+        assert!(ok, "attempt {attempt}: not mounted again");
+    }
+}
+
+/// A daemon killed between its record and its mount: by the next start another daemon
+/// has a mount of the same name there. The record goes, and that mount goes on.
+#[test]
+#[ignore = "needs FUSE"]
+fn a_record_without_its_mount_leaves_another_daemons_alone() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut other, mnt, _) = spawn_mount(one.path(), "mnt", true);
+    wait_until("the other mount", Duration::from_secs(60), || mounted(&mnt));
+    std::fs::write(mnt.join("f"), "kept").unwrap();
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let at = mnt.to_str().unwrap();
+    let line = table.lines().find(|l| l.split(' ').nth(4) == Some(at));
+    let (_, end) = line.unwrap().split_once(" - ").unwrap();
+    let name = end.split(' ').nth(1).unwrap();
+    let records = two.path().join("state/mounts");
+    std::fs::create_dir_all(&records).unwrap();
+    let record = records.join("999");
+    let write = || std::fs::write(&record, format!("{at}\n{name}\nmounting\n")).unwrap();
+    let kept = || (record.exists(), std::fs::read(mnt.join("f")).ok());
+
+    // The next start, and the reaper of a daemon that dies later.
+    write();
+    let (mut next, mnt2, state) = spawn_mount(two.path(), "mnt", false);
+    wait_until("the mount", Duration::from_secs(60), || mounted(&mnt2));
+    let by_start = kept();
+    write();
+    assert!(next.wait().unwrap().success());
+    let pid = daemon_pid(two.path());
+    sigkill(pid);
+    nothing_is_left_of(&mut next, two.path(), &state, pid);
+    let by_reaper = kept();
+    let _ = other.kill();
+    let _ = other.wait();
+    wait_until("the mount's end", Duration::from_secs(30), || {
+        !mounted(&mnt)
+    });
+    let good = (false, Some(b"kept".to_vec()));
+    assert_eq!((by_start, by_reaper), (good.clone(), good));
 }
 
 /// Aborts every FUSE connection mounted under `dir` or by the probe of `pid`,

@@ -13,7 +13,8 @@
 //! **Dead or alive.** A FUSE mount whose server is gone — an engine pod that
 //! crashed, taking the only descriptor of the connection with it — stays in
 //! the mount table and answers every access `ENOTCONN` (an aborted
-//! connection: `ECONNABORTED` for requests that were in flight). That is
+//! connection: `ECONNABORTED` for requests that were in flight; one that ended
+//! before its first answer: `ECONNREFUSED`). That is
 //! [`MountState::Dead`], the signal `NodePublishVolume` restages on (plan
 //! 37 settled decision 12). A mount that is in the table and answers `stat`
 //! is [`MountState::Alive`]; its device number tells a bind of the staging
@@ -138,10 +139,14 @@ fn cstring(path: &Path) -> io::Result<std::ffi::CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path contains a NUL byte"))
 }
 
-/// The kernel's answer for a FUSE mount whose connection is closed or aborted.
+/// The kernel's answer for a FUSE mount whose connection is closed or aborted, or
+/// (`ECONNREFUSED`, for good) ended before its server had answered the first request.
 /// Any other error may come from a server that is there.
 fn nobody_serves(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENOTCONN | libc::ECONNABORTED))
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTCONN | libc::ECONNABORTED | libc::ECONNREFUSED)
+    )
 }
 
 impl Mounter for LinuxMounter {
@@ -370,6 +375,8 @@ mod tests {
     fn only_a_closed_connection_is_a_dead_mount() {
         let dead = |errno| nobody_serves(&io::Error::from_raw_os_error(errno));
         assert!(dead(libc::ENOTCONN) && dead(libc::ECONNABORTED));
+        // (Fails before: a pod's mount stayed unusable, "does not answer".)
+        assert!(dead(libc::ECONNREFUSED));
         for alive in [libc::EIO, libc::ETIMEDOUT, libc::EACCES, libc::ENOENT] {
             assert!(!dead(alive), "{alive}");
         }

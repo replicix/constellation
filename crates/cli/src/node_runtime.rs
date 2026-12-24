@@ -40,7 +40,6 @@ use constellation_engine::{
     ViewSpec,
 };
 use constellation_platform::{EphemeralSecretStore, HostServices};
-use constellation_types::Code;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,12 +49,6 @@ use std::time::{Duration, Instant};
 use crate::log_buffer;
 use constellation_frontend_fuse::MountOwner;
 
-/// Detach a stale FUSE mount left behind by a previous daemon that exited
-/// without unmounting (crash, `kill`, or an orphaned view). Such a
-/// mountpoint answers `stat` with `ENOTCONN`; if we don't clear it first,
-/// building a fresh FUSE session over it fails with the same "Transport
-/// endpoint is not connected". Best-effort and quiet on the common case
-/// (no stale mount): only acts when the path actually reports `ENOTCONN`.
 /// Plan 46 M1.3 step 6: on Linux the node takes a delay inhibitor from
 /// systemd-logind, so a suspension or a shutdown waits for the node to hand
 /// its sticky grants back (the lifecycle's `Suspending` sequence), within
@@ -86,13 +79,40 @@ fn with_logind(host: HostServices) -> HostServices {
     host
 }
 
-fn clear_stale_mount(host: &HostServices, mountpoint: &std::path::Path) {
+/// Detach a stale FUSE mount left behind by a previous daemon that exited
+/// without unmounting (crash, `kill`, or an orphaned view). Such a
+/// mountpoint answers `stat` with `ENOTCONN` (or `ECONNREFUSED`,
+/// `daemon_lock::nobody_serves`); if we don't clear it first,
+/// building a fresh FUSE session over it fails with the same "Transport
+/// endpoint is not connected". Best-effort and quiet on the common case
+/// (no stale mount): only acts when the path actually reports one of the two.
+///
+/// On Linux, only a FUSE mount named `fs_name`: a network file system whose server is
+/// away can answer the same errors, and it isn't ours to detach. The new mount then
+/// fails and says why.
+fn clear_stale_mount(host: &HostServices, mountpoint: &std::path::Path, fs_name: &str) {
     match std::fs::metadata(mountpoint) {
         // A live FUSE mount or an ordinary directory stats fine — leave it.
         Ok(_) => return,
-        Err(e) if Code::from_io_error(&e) == Code::NotConnected => {}
+        Err(e) if crate::daemon_lock::nobody_serves(&e) => {}
         // Anything else (NotFound, permission, …) is not ours to fix here.
         Err(_) => return,
+    }
+    // (Neither the mount table nor the unmount takes a symbolic link here.)
+    let place = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.into());
+    if cfg!(target_os = "linux") {
+        let table = host.mounts.list().unwrap_or_default();
+        // The one on top, which is the one that answers.
+        let top = table.iter().rfind(|m| m.mountpoint == place);
+        if !top.is_some_and(|m| m.fstype == "fuse" && m.source == fs_name) {
+            tracing::warn!(
+                ?mountpoint,
+                there = top.map(|m| format!("{} ({})", m.source, m.fstype)),
+                "what is mounted here is not served, but it is no mount of this file \
+                 system's: leaving it alone"
+            );
+            return;
+        }
     }
     tracing::warn!(
         ?mountpoint,
@@ -101,8 +121,6 @@ fn clear_stale_mount(host: &HostServices, mountpoint: &std::path::Path) {
     // A lazy unmount (`fusermount3 -uz` on Linux, falling back to
     // `fusermount` for older systems) is the portable way to drop a dead
     // FUSE mount from userspace.
-    // (Which takes no symbolic link for its mountpoint.)
-    let place = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.into());
     if let Err(error) = host
         .mounts
         .unmount(&place, constellation_platform::UnmountMode::Lazy)
@@ -837,7 +855,7 @@ impl NodeRuntime {
         // "Transport endpoint is not connected". Lazily detach it first so
         // the remount just works instead of surfacing os error 107.
         if preopened.is_none() {
-            clear_stale_mount(&self.host, &mountpoint);
+            clear_stale_mount(&self.host, &mountpoint, &fs_name);
         }
         let engine = &self.engine;
         tracing::info!(?mountpoint, state_dir = ?engine.state_dir(), fs = %engine.fsmeta().uuid, "mounting");
@@ -863,6 +881,16 @@ impl NodeRuntime {
             Some(fd) => constellation_frontend_fuse::MountSource::PreopenedFd(fd),
             None => mount_options.source(&mountpoint),
         };
+        // Before the mount is there: a kill right after it would leave one that neither
+        // the reaper nor the next daemon knows. (`serve_session` writes the final record.)
+        if let constellation_frontend_fuse::MountSource::Path(at, _) = &source {
+            let place = std::fs::canonicalize(at).unwrap_or_else(|_| at.clone());
+            let (dir, id) = (engine.state_dir(), fs.id());
+            if let Err(e) = crate::daemon_lock::record_mounting(dir, id, &place, &mount_record_name)
+            {
+                tracing::warn!(error = %e, "recording the mount in the state dir failed");
+            }
+        }
         let session = match constellation_frontend_fuse::mount_source(
             fs.clone(),
             source,
@@ -871,6 +899,7 @@ impl NodeRuntime {
         ) {
             Ok(session) => session,
             Err(error) => {
+                crate::daemon_lock::forget_mount(engine.state_dir(), fs.id());
                 engine.close_view(&fs);
                 return Err(error).context("FUSE mount");
             }
@@ -1964,8 +1993,23 @@ pub(crate) mod tests {
         assert_eq!((ended, at(&place).len()), (Some(false), 1));
         let link = root.path().join("stale-link");
         std::os::unix::fs::symlink(&place, &link).unwrap();
-        clear_stale_mount(&node.host, &link);
+        // (But not one of another name.)
+        clear_stale_mount(&node.host, &link, "constellation-test");
+        assert_eq!(at(&place), ["stale"], "a foreign mount is detached");
+        clear_stale_mount(&node.host, &link, "stale");
         assert!(at(&place).is_empty(), "a stale mount is not cleared");
+
+        // Nor one of another type: sshfs says `fuse.sshfs`.
+        let place = dir("sshfs");
+        let mut opts = constellation_platform::MountOpts::new("stale");
+        opts.subtype = Some("sshfs".into());
+        let mount = constellation_platform::linux::fuse_mount(&place, &opts).expect("mount");
+        drop(mount.fd);
+        let error = std::fs::metadata(&place).unwrap_err();
+        assert!(crate::daemon_lock::nobody_serves(&error), "{error}");
+        clear_stale_mount(&node.host, &place, "stale");
+        assert_eq!(at(&place), ["stale"], "an sshfs mount is detached");
+        mounts.unmount(&place, lazy).expect("unmount");
 
         node.remove_mount(keeper).unwrap();
     }
