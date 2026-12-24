@@ -94,6 +94,26 @@ const SUSPEND_CHECK: Duration = Duration::from_secs(1);
 /// Between two attempts to insert into a cache full of held chunks.
 const FULL_RETRY: Duration = Duration::from_millis(20);
 
+/// Tests: stops on the thread that set them.
+#[cfg(test)]
+pub(crate) mod pause {
+    use std::cell::Cell;
+    type Hook = Cell<Option<Box<dyn FnOnce()>>>;
+
+    thread_local! {
+        /// The cache was full, and the holders are not counted yet.
+        pub(crate) static FULL: Hook = const { Cell::new(None) };
+        /// The holders are out of the map, and their pins are not dropped yet.
+        pub(crate) static LET_GO: Hook = const { Cell::new(None) };
+    }
+
+    pub(super) fn at(step: &'static std::thread::LocalKey<Hook>) {
+        if let Some(hook) = step.take() {
+            hook()
+        }
+    }
+}
+
 fn plus(at: HonourMs, ms: u64) -> HonourMs {
     HonourMs(at.0.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)))
 }
@@ -533,8 +553,13 @@ impl ShipGate for Gate {
     fn release(&self, holders: Vec<Holder>) {
         let mut st = self.state.lock().unwrap();
         let pins: Vec<_> = holders.iter().filter_map(|h| st.held.remove(h)).collect();
-        drop(st);
+        #[cfg(test)]
+        pause::at(&pause::LET_GO);
+        // Under the lock: whoever finds no holder ([`insert_dirty_within`]) also finds the
+        // chunks free. A pin's drop takes the cache's lock, so the order is this one first;
+        // the cache calls nothing under its own that takes this one.
         drop(pins);
+        drop(st);
     }
 
     fn overdue(&self) -> Vec<(Holder, Vec<(Ino, ChunkHash)>)> {
@@ -726,9 +751,10 @@ pub(crate) async fn look_at_rounds(gate: &dyn ShipGate, store: &ChunkStore) {
 /// Insert a written chunk as `Dirty`. If the cache is full while rows hold
 /// chunks in it, wait for a ship to let them go: they are up already, and
 /// before rows held anything they would have been evicted. The wait ends
-/// when nothing is held, or when a proof's life has passed without the
-/// number of holders falling: then the rows cannot leave (an outage), and a
-/// full cache is what it always was, `ENOSPC`.
+/// when nothing is held and one more try after that fails too, or when a
+/// proof's life has passed without the number of holders falling: then the
+/// rows cannot leave (an outage), and a full cache is what it always was,
+/// `ENOSPC`.
 pub(crate) fn insert_dirty(
     cache: &DiskCache,
     meta: &Meta,
@@ -749,6 +775,7 @@ pub(crate) fn insert_dirty_within(
     let patience = i64::try_from(patience_ms).unwrap_or(i64::MAX);
     let mut fewest = usize::MAX;
     let mut since = asked_now();
+    let mut unheld = false;
     loop {
         let full = match cache.insert(hash, data, ChunkState::Dirty) {
             Err(error @ CoreError::CacheFull { .. }) => error,
@@ -757,14 +784,21 @@ pub(crate) fn insert_dirty_within(
         let Some(gate) = meta.ship_gate() else {
             return Err(full);
         };
+        #[cfg(test)]
+        pause::at(&pause::FULL);
         let holders = gate.holders().len();
         if holders < fewest {
             fewest = holders;
             since = asked_now();
             gate.can_ship();
         }
-        if holders == 0 || asked_now().0.saturating_sub(since.0) >= patience {
+        if unheld && holders == 0 || asked_now().0.saturating_sub(since.0) >= patience {
             return Err(full);
+        }
+        // (The last one may have gone since the insert, and made room.)
+        unheld = holders == 0;
+        if unheld {
+            continue;
         }
         constellation_vfs::watch::stage("cache full of chunks whose rows have not shipped");
         std::thread::sleep(FULL_RETRY);

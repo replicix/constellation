@@ -1162,6 +1162,105 @@ fn a_write_into_a_cache_full_of_held_chunks_waits_for_the_ship() {
     assert!(cache.contains(&new_hash));
 }
 
+/// A gate over a cache of 100 bytes, 64 of them a clean chunk that a row holds.
+struct FullOfHeld {
+    e: Env,
+    cache: Arc<DiskCache>,
+    gate: Arc<Gate>,
+    held: ChunkHash,
+    _dir: TempDir,
+}
+
+const HELD_FOR: Holder = Holder::Row(1);
+
+impl FullOfHeld {
+    fn new() -> Self {
+        let e = writer();
+        let dir = TempDir::new().unwrap();
+        let cache = Arc::new(DiskCache::open(dir.path(), 100).unwrap());
+        let nudge = Box::new(|| ());
+        let gate = crate::ship_gate::install(&e.meta, cache.clone(), e.store.clone(), None, nudge);
+        let old = [1u8; 64];
+        let held = ChunkHash::of(&old);
+        cache.insert(&held, &old, ChunkState::Clean).unwrap();
+        let what = constellation_meta::store::ship_gate::ToHold {
+            chunks: vec![(1, held)],
+            ..Default::default()
+        };
+        gate.hold(HELD_FOR, what);
+        FullOfHeld {
+            e,
+            cache,
+            gate,
+            held,
+            _dir: dir,
+        }
+    }
+
+    /// A write of 64 bytes more, with a minute's patience.
+    fn write(&self) -> Result<(), constellation_fs_core::CoreError> {
+        let new = [2u8; 64];
+        let hash = ChunkHash::of(&new);
+        crate::ship_gate::insert_dirty_within(&self.cache, &self.e.meta, &hash, &new, 60_000)
+    }
+}
+
+/// The last holder goes after the write found the cache full, and before it counts the
+/// holders: there is room now, and the write gets it.
+#[test]
+fn a_write_whose_last_holder_goes_after_it_found_the_cache_full_succeeds() {
+    let f = FullOfHeld::new();
+    let gate = f.gate.clone();
+    crate::ship_gate::pause::FULL.set(Some(Box::new(move || gate.release(vec![HELD_FOR]))));
+    f.write().unwrap();
+    assert!(!f.cache.contains(&f.held));
+}
+
+/// A write that comes while the last holder is being released does not find it gone with
+/// its chunks still held.
+#[test]
+fn a_write_during_the_release_of_the_last_holder_succeeds() {
+    let f = FullOfHeld::new();
+    let (at_stop, stopped) = std::sync::mpsc::channel();
+    let (wrote, written) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let gate = f.gate.clone();
+        s.spawn(move || {
+            crate::ship_gate::pause::LET_GO.set(Some(Box::new(move || {
+                at_stop.send(()).unwrap();
+                // (The write may have to wait for the release: then this runs out.)
+                let _ = written.recv_timeout(Duration::from_millis(500));
+            })));
+            gate.release(vec![HELD_FOR]);
+        });
+        stopped.recv().unwrap();
+        let done = f.write();
+        let _ = wrote.send(());
+        done.unwrap();
+    });
+    assert!(!f.cache.contains(&f.held));
+}
+
+/// Full of what no row holds: refused, long before the patience with holders ends.
+#[test]
+fn a_write_into_a_cache_full_without_holders_is_refused_at_once() {
+    let f = FullOfHeld::new();
+    let open = f.cache.hold(&f.held);
+    f.gate.release(vec![HELD_FOR]);
+    let began = std::time::Instant::now();
+    let full = f.write();
+    assert!(
+        matches!(
+            full,
+            Err(constellation_fs_core::CoreError::CacheFull { .. })
+        ),
+        "{full:?}"
+    );
+    assert!(began.elapsed() < Duration::from_secs(30));
+    drop(open);
+    f.write().unwrap();
+}
+
 /// `status` names the file whose row waits, and no longer does once it left.
 #[test]
 fn status_names_a_file_that_waits_for_the_gate() {
