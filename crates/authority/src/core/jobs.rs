@@ -5641,6 +5641,13 @@ impl Core {
             !rewrites_sealed,
             "a node never writes its own sealed epoch again"
         );
+        // (This node's own tail is not whole: the others of the group first.)
+        if self.own_tail_short(prev, replica) {
+            let (prev, tag) = (prev.clone(), tag.clone());
+            let sources = super::lease::LeaseState::tail_sources(&prev, false);
+            self.begin_tail_fetch(now, prev, tag, sources, replica, out);
+            return;
+        }
         // Plan 43 C1-3: the claim's tail. A listed backup that claims at
         // expiry seals its role first, a self-sealed holder takes its own
         // member copy as the tail; whatever tail the claim re-ships is

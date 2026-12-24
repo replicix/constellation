@@ -554,6 +554,44 @@ impl LeaseState {
         }
     }
 
+    /// The nodes that may hold the tail of `prev`'s group, with the epoch and
+    /// the configuration version to ask each for.
+    pub(crate) fn tail_sources(prev: &Lease, sealed_own: bool) -> Vec<(NodeId, Epoch, u64)> {
+        let mut sources = vec![(prev.holder, prev.epoch, prev.config_version)];
+        // (This node has no row of the epoch that it sealed. Its "no row" is
+        // no answer for the older tail that its lease names.)
+        if sealed_own
+            && prev.backups.is_empty()
+            && prev
+                .inherited_tail
+                .as_ref()
+                .is_some_and(|t| t.epoch < prev.epoch)
+        {
+            sources.clear();
+        }
+        match &prev.inherited_tail {
+            Some(t) if prev.backups.is_empty() => {
+                // A tail of the lease's own epoch (a restart re-adoption,
+                // `Core::own_group_tail`): the holder may have brought its
+                // members up again since, at that epoch, and a member answers
+                // only a version at or above the one it backs (D8). Asked at
+                // the version this read saw, which is at least that.
+                let cv = if t.epoch == prev.epoch {
+                    prev.config_version.max(t.config_version)
+                } else {
+                    t.config_version
+                };
+                sources.extend(t.members.iter().map(|m| (*m, t.epoch, cv)));
+            }
+            _ => {
+                let backup = |b: &NodeId| (*b, prev.epoch, prev.config_version);
+                sources.extend(prev.backups.iter().map(backup));
+            }
+        }
+        sources.dedup();
+        sources
+    }
+
     /// `LeaseKeeper::classify` over an already-read lease object.
     /// `sealed_epoch`: the highest epoch this node sealed as a backup
     /// (plan 30 §M9), 0 when none.
@@ -707,41 +745,7 @@ impl LeaseState {
                     && self.tail_held.contains(&(prev.holder, prev.epoch))
             };
             if !has_own {
-                let mut sources: Vec<(NodeId, Epoch, u64)> =
-                    vec![(prev.holder, prev.epoch, prev.config_version)];
-                // (This node has no row of the epoch that it sealed. Its "no
-                // row" is no answer for the older tail that its lease names.)
-                if sealed_own
-                    && prev.backups.is_empty()
-                    && prev
-                        .inherited_tail
-                        .as_ref()
-                        .is_some_and(|t| t.epoch < prev.epoch)
-                {
-                    sources.clear();
-                }
-                match &prev.inherited_tail {
-                    Some(t) if prev.backups.is_empty() => {
-                        // A tail of the lease's own epoch (a restart
-                        // re-adoption, `Core::own_group_tail`): the holder
-                        // may have brought its members up again since, at
-                        // that epoch, and a member answers only a version
-                        // at or above the one it backs (D8). Asked at the
-                        // version this read saw, which is at least that.
-                        let cv = if t.epoch == prev.epoch {
-                            prev.config_version.max(t.config_version)
-                        } else {
-                            t.config_version
-                        };
-                        sources.extend(t.members.iter().map(|m| (*m, t.epoch, cv)));
-                    }
-                    _ => sources.extend(
-                        prev.backups
-                            .iter()
-                            .map(|b| (*b, prev.epoch, prev.config_version)),
-                    ),
-                }
-                sources.dedup();
+                let sources = Self::tail_sources(&prev, sealed_own);
                 return Plan::FetchTail { prev, tag, sources };
             }
         }

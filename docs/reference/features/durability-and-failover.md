@@ -122,7 +122,7 @@ survives before its segment is in the bucket:
 | Policy | Survives | Can be lost |
 |---|---|---|
 | `Local` | everything short of losing the bucket for a forwarded op (the holder answers it once its segment is in the bucket, plan 43 C2); a holder process crash for its own clients' writes | the holder's *own* clients' unshipped writes, if the holder machine loses power or its kernel crashes (they are lost together with the clients that wrote them) |
-| `Backup` | the rows: any failure of the holder (process, kernel, power), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | file content closed under `--write-mode back` and not uploaded yet, with the disk of the node that wrote it; and writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
+| `Backup` | the rows: any failure of the holder (process, kernel, power), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | file content closed under `--write-mode back` and not uploaded yet, with the disk of the node that wrote it; and writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. Also if the holder and **one** backup lose power together and that backup takes over while the others are silent, or answer late: it cannot tell that the end of its copy is missing, and the others drop their rows when its takeover is in the log. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
 | `S3` | everything short of losing the bucket | nothing |
 | `Final` (a sticky holder, a designee, the root's own stream; `ack=local`) | everything for another node's writes (answered from the bucket or an epoch group); a holder process crash for its own clients' writes | the holder's own clients' unshipped writes, if its machine loses power or its kernel crashes (they were answered from the OS buffers) |
 | `Hold` (a continuation epoch of two or more members) | the owner's failure (a member holds the row; not the content of a file it wrote since that file's last `fsync`, see [Known limits](#known-limits)) | the owner and the members losing power together (handled by backuploss: the write is reported lost, never wrong) |
@@ -1761,7 +1761,9 @@ promises cannot gate it. Epochs are kept away from such leases instead:
 
 - A power loss (or kernel crash) of the holder and every backup
   together can lose `Backup`-acknowledged writes of the last few
-  seconds; any single machine's failure cannot. Safety state (promises,
+  seconds; so can one of the holder and a single backup, if that backup
+  takes over before another one answers it. Any single machine's failure
+  cannot. Safety state (promises,
   seals, epoch state) is synced and survives it (see
   [What "on disk" means](#what-on-disk-means)).
 - One backup survives one failure. Two failures inside one backup's
@@ -1931,11 +1933,16 @@ If `refused_by` names a node, that node refused, now or earlier in the
 wait, and may hold acknowledged rows: keep every node and its data folder, start the nodes that are down,
 and look at `status` on all of them.
 
-If the advice says that nodes have acknowledged changes that follow a missing
-one, some answers came, but not every change below the ones they hold. Start the
-nodes it names, with their data folders: the claim goes on when one of them
-hands the missing change over. An abandon would give up the changes that are
-there as well.
+If the advice says that nodes have changes that follow a missing one, some
+answers came, but not every change below the ones they hold. Start the nodes it
+names, with their data folders: the claim goes on when one of them hands the
+missing change over. If such a machine is broken, move its data folder to another
+one and mount there, but never run two copies of a folder
+([Restore a node's state directory](../../how-to-guides/operations/restore-a-state-directory.md)).
+Nothing is lost while the claim waits. Writes wait, and reads go on; only a read
+that needs a confirmed change which is not back yet fails with `EIO`. If the advice says that all have answered and none has it, no node
+can end the wait: keep every node and its data folder, and report it. An abandon
+would give up the changes that are there as well.
 
 The log line, `status` and a refused `leave` name the nodes that have not
 answered. Start each with its own data folder, delete no data folder, and report
@@ -2001,14 +2008,21 @@ What works:
 The error log of a backup says "the stored backup tail has a gap the log does
 not carry". A backup stores only what continues the rows it has (a batch that
 arrives ahead of a lost one waits in memory), so this is a store written by an
-older version, which kept such batches: the rows between the log and the
-oldest stored row never arrived. The log line names them, and the rows above.
+older version, which kept such batches, or one that lost rows it had: then this
+node may have acknowledged them. The log line names them, and the rows above.
 
 The rows above the gap are kept, but the backup neither acknowledges them nor
-hands them to a claimant. The answer to a claimant has no field for the gap: it
-ends below it, and the backup logs "answering for a backup tail with a gap" with
-the rows that are not in the answer. While the holder lives it sends the
-missing rows again and the gap closes.
+hands them to a claimant. While the holder lives it sends the missing rows again
+and the gap closes.
+
+After the holder is gone, such a tail is not taken for the whole one. The backup
+tells a claimant that rows are missing, and the claimant asks the group's other nodes
+(`status` there lists the backup in `refused_by`). If the backup itself claims the lease, it asks them first and
+carries the tail of one that has no gap, or its own once the nodes that answered have
+every missing row between them (a node that was no backup can have it as well). It never
+leaves out the rows above the gap. Until the missing rows are there it waits
+([A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail)):
+start the nodes that `status` names.
 
 After a restart, a backup whose log has not caught up yet cannot tell. It
 answers no claimant from the tail until it can, and the claimant asks again.

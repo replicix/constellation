@@ -134,6 +134,10 @@ pub struct SealTailAnswer {
     pub members: Vec<Vec<u64>>,
     pub sealed: Vec<(u64, u64)>,
     pub refused: u8,
+    /// `PeerMsg::SealedTail::short`.
+    pub short: Option<u64>,
+    /// `PeerMsg::SealedTail::loose`.
+    pub loose: Vec<u64>,
 }
 
 /// A delegation backup's answer to a seal: `(sealed, tail, previous roots still

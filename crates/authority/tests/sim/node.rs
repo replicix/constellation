@@ -5350,6 +5350,7 @@ impl Driver {
                             members,
                             sealed,
                             refused,
+                            short,
                             ..
                         } if self.backup_acks_unpersisted
                             && self.core.lease().epoch() != Some(epoch) =>
@@ -5371,6 +5372,8 @@ impl Driver {
                                 members,
                                 sealed,
                                 refused,
+                                short,
+                                loose: Vec::new(),
                             }
                         }
                         msg => msg,

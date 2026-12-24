@@ -1783,6 +1783,8 @@ pub trait PeerService: Send + Sync + 'static {
                 members: Vec::new(),
                 sealed: Vec::new(),
                 refused: 0,
+                short: None,
+                loose: Vec::new(),
             }
         })
     }

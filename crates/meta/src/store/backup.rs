@@ -90,6 +90,50 @@ pub struct BackupTx {
     pub origin: (u64, u64),
 }
 
+impl BackupTx {
+    /// Whether `other` is a copy of the same change. A copy that a node made from the
+    /// reply to its own request can lack what that has no list of: the outcome, the inbox
+    /// position, access times. So the first may be missing in one copy, though what both
+    /// have must not differ, and the other two are not compared.
+    pub fn same_change(&self, other: &Self) -> bool {
+        let id = |t: &Self| {
+            (
+                t.first,
+                t.last,
+                t.origin,
+                super::member::tail_identity(&t.records),
+            )
+        };
+        let (ours, theirs) = (self.outcomes(), other.outcomes());
+        let (few, many) = match ours.len() <= theirs.len() {
+            true => (&ours, &theirs),
+            false => (&theirs, &ours),
+        };
+        let tells = |t: &Self| {
+            let rest =
+                |r: &LogRecord| !matches!(r, LogRecord::InboxAck { .. } | LogRecord::Atime { .. });
+            t.records.iter().filter(|r| rest(r)).count() > t.outcomes().len()
+        };
+        id(self) == id(other)
+            && super::spec::same_effect(&self.records, &other.records)
+            && few.iter().all(|r| many.contains(r))
+            // (Without any effect, only the outcome says which change it is.)
+            && (tells(self) || !few.is_empty() || self.records == other.records)
+    }
+
+    /// Whether this copy of a change says more about it than `other` does.
+    pub fn tells_more_than(&self, other: &Self) -> bool {
+        let told = |t: &Self| (t.outcomes().len(), t.records.len());
+        told(self) > told(other)
+    }
+
+    fn outcomes(&self) -> Vec<&LogRecord> {
+        let outcome =
+            |r: &&LogRecord| matches!(r, LogRecord::Completed { .. } | LogRecord::Refused { .. });
+        self.records.iter().filter(outcome).collect()
+    }
+}
+
 /// Plan 46 M0.2 follow-up (defect B): the backup-tail transactions of the
 /// identities `idents` (`LogRecord::RolledBack`: the holder's `repair
 /// drop-held` rolled them back) become holes, in the caller's transaction:
@@ -1346,6 +1390,74 @@ mod tests {
             }),
         )
         .unwrap();
+    }
+
+    /// Two copies are of one change if nothing that both of them tell differs. What a copy
+    /// made from a reply lacks is no difference; without any effect, the outcome has to
+    /// be there in both.
+    #[test]
+    fn copies_of_one_change_may_lack_its_outcome() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        create(&meta, "f", 1);
+        create(&meta, "g", 2);
+        let [f, g]: [BackupTx; 2] = meta.journal_txs_from(1, 10).unwrap().try_into().unwrap();
+        let rid = |seq| Rid {
+            node: 1,
+            incarnation: 1,
+            seq,
+        };
+        let done = |seq| LogRecord::Completed { rid: rid(seq) };
+        let refused = LogRecord::Refused {
+            rid: rid(1),
+            code: constellation_types::Code::Exists,
+        };
+        let mut effect = f.records.clone();
+        effect.retain(|r| *r != done(1));
+        let of = |parts: &[&[LogRecord]]| BackupTx {
+            records: parts.concat(),
+            ..f.clone()
+        };
+        let inbox = LogRecord::InboxAck {
+            epoch: 1,
+            node: 1,
+            n: 1,
+            i: 0,
+        };
+        let elsewhere = BackupTx {
+            last: f.last + 1,
+            ..f.clone()
+        };
+        let delegated = BackupTx {
+            origin: (7, 7),
+            ..f.clone()
+        };
+        let named = LogRecord::TailOf {
+            epoch: 1,
+            jseq: 9,
+            last: 9,
+        };
+        for (a, b, same) in [
+            (&f, &f.clone(), true),
+            (&f, &of(&[&effect]), true),
+            (&f, &of(&[&effect, std::slice::from_ref(&inbox)]), true),
+            (&f, &of(&[&effect, &[done(2)]]), false),
+            (&f, &of(&[&effect, std::slice::from_ref(&refused)]), false),
+            (&f, &of(&[&g.records]), false),
+            (&f, &elsewhere, false),
+            (&f, &delegated, false),
+            (&f, &of(&[&[named], &f.records]), false),
+            (&f, &of(&[]), false),
+            (&of(&[&[done(1)]]), &of(&[&[done(1), inbox.clone()]]), true),
+            (&of(&[&[done(1)]]), &of(&[&[refused]]), false),
+            (&of(&[&[done(1)]]), &of(&[&[inbox]]), false),
+            (&of(&[&[done(1)]]), &of(&[]), false),
+        ] {
+            assert_eq!(a.same_change(b), same, "{a:?} {b:?}");
+            assert_eq!(b.same_change(a), same, "{b:?} {a:?}");
+        }
+        let part = of(&[&effect]);
+        assert!(f.tells_more_than(&part) && !part.tells_more_than(&f));
     }
 
     /// ADR-43: a generation number is `epoch << 32 | n`, so a delegate's tail

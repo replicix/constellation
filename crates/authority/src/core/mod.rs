@@ -3083,6 +3083,10 @@ pub struct Stats {
     /// Claims that ended at such a gap: tried again, until a node hands the
     /// missing transaction over.
     pub kept_gap_waits: u64,
+    /// Claims' attempts that ended because a backup lost rows and no answer had them.
+    pub backup_gap_waits: u64,
+    /// Those of them to which every node asked had answered: no node can end the wait.
+    pub backup_gap_stuck: u64,
     /// Kept-row installs that ended because the log had reached the epoch the
     /// claim would write (another claimant won the lease meanwhile).
     pub kept_overtaken: u64,
@@ -5499,6 +5503,8 @@ impl Core {
                 members,
                 sealed,
                 refused,
+                short,
+                loose,
             } => {
                 // Plan 46 M0.3 (G): a member that answers is up. A restarted
                 // holder heard from here is reachable again for this node's
@@ -5515,6 +5521,8 @@ impl Core {
                         members,
                         sealed,
                         refused,
+                        short,
+                        loose,
                     },
                     replica,
                     out,

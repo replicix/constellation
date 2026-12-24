@@ -1507,6 +1507,13 @@ pub enum PeerMsg {
         members: Vec<Vec<NodeId>>,
         sealed: Vec<(Epoch, NodeId)>,
         refused: Option<SealRefusal>,
+        /// A kept request's answer, or a refusal: this node lost rows of the tail that
+        /// it stored as the tenure's backup. Its answer ends below them, and is not all
+        /// that the group acknowledged. The first number it lacks.
+        short: Option<u64>,
+        /// The first number of each of `txs` that this node stored above that one, and
+        /// has in no other copy: they count only if another answer has what it lost.
+        loose: Vec<u64>,
     },
     /// Plan 46 M1.4 step 1: an epoch member holds the hold owner's journal
     /// through `through` of `epoch` (its store transaction for the

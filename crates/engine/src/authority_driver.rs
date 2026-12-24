@@ -2092,6 +2092,8 @@ fn sealed_tail_event(
                 2 => Some(constellation_authority::event::SealRefusal::StaleKey),
                 _ => None,
             },
+            short: kept.short,
+            loose: kept.loose,
         },
     }
 }
@@ -2102,6 +2104,8 @@ struct SealedKept {
     members: Vec<Vec<NodeId>>,
     sealed: Vec<(u64, u64)>,
     refused: u8,
+    short: Option<u64>,
+    loose: Vec<u64>,
 }
 
 /// Plan 43 C2e: a delegation backup's `DelegSealed` answer to the root, as
@@ -5923,6 +5927,8 @@ impl Driver {
                 members,
                 sealed,
                 refused,
+                short,
+                loose,
                 ..
             } if self.seal_tail_replies.contains_key(&(to, req)) => {
                 if let Some(tx) = self.seal_tail_replies.remove(&(to, req)) {
@@ -5939,6 +5945,8 @@ impl Driver {
                             Some(constellation_authority::event::SealRefusal::EpochOpen) => 1,
                             Some(constellation_authority::event::SealRefusal::StaleKey) => 2,
                         },
+                        short,
+                        loose,
                     });
                 }
             }
@@ -6000,11 +6008,15 @@ impl Driver {
                             members,
                             sealed,
                             refused,
+                            short,
+                            loose,
                         })) if req_id == req.0 => {
                             let kept = SealedKept {
                                 members,
                                 sealed,
                                 refused,
+                                short,
+                                loose,
                             };
                             let _ = tx.send(Internal::Event(sealed_tail_event(
                                 to, req, epoch, held, empty, &txs, through, next, kept,

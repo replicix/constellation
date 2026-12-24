@@ -74231,6 +74231,8 @@ mod c1_tail_fetch {
                 members: Vec::new(),
                 sealed: Vec::new(),
                 refused: None,
+                short: None,
+                loose: Vec::new(),
             },
         }
     }
@@ -74499,6 +74501,8 @@ mod c1_tail_fetch {
                     members: Vec::new(),
                     sealed: Vec::new(),
                     refused: None,
+                    short: None,
+                    loose: Vec::new(),
                 },
             });
             // It answered, and the attempt goes on: the root may still need it.
@@ -75212,6 +75216,8 @@ mod c1_tail_fetch {
                 members: Vec::new(),
                 sealed: Vec::new(),
                 refused: None,
+                short: None,
+                loose: Vec::new(),
             },
         });
         let more = seal_tails(&out);
@@ -75235,6 +75241,8 @@ mod c1_tail_fetch {
                 members: Vec::new(),
                 sealed: Vec::new(),
                 refused: None,
+                short: None,
+                loose: Vec::new(),
             },
         });
         assert_eq!(c.core.stats.tail_fetches, 1);
@@ -75271,6 +75279,8 @@ mod c1_tail_fetch {
                 members: Vec::new(),
                 sealed: Vec::new(),
                 refused: None,
+                short: None,
+                loose: Vec::new(),
             },
         };
         // Each batch arrives late in its window, but within it; the window
@@ -76319,6 +76329,8 @@ mod c1_tail_fetch {
                 members: Vec::new(),
                 sealed: Vec::new(),
                 refused: None,
+                short: None,
+                loose: Vec::new(),
             },
         }
     }
@@ -91444,6 +91456,8 @@ mod kept_fetch {
                 members,
                 sealed: Vec::new(),
                 refused: None,
+                short: None,
+                loose: Vec::new(),
             },
         }
     }
@@ -91624,7 +91638,7 @@ mod kept_fetch {
         let advice = wait.advice();
         let missing = format!("follow change {} of epoch 1", txs[1].first - 1);
         assert!(advice.contains(&missing), "{advice}");
-        for part in ["node(s) 2 have acknowledged", "node(s) 1 may have it"] {
+        for part in ["node(s) 2 have changes that", "none of them has it"] {
             assert!(advice.contains(part), "{advice}");
         }
         assert!(!advice.contains("abandon"), "{advice}");
@@ -91885,6 +91899,8 @@ mod kept_fetch {
                         members: Vec::new(),
                         sealed: Vec::new(),
                         refused,
+                        short: None,
+                        loose: Vec::new(),
                     },
                 });
             }
@@ -93027,6 +93043,8 @@ mod kept_fetch {
                         members: Vec::new(),
                         sealed: Vec::new(),
                         refused: None,
+                        short: None,
+                        loose: Vec::new(),
                     },
                 });
             }
@@ -93113,6 +93131,8 @@ mod kept_fetch {
                     members: vec![vec![2, 3, 4]],
                     sealed,
                     refused: None,
+                    short: None,
+                    loose: Vec::new(),
                 },
             });
         }
@@ -129345,6 +129365,7 @@ mod tail_answer_gaps {
             chosen: None,
             timer: None,
             unproven: false,
+            short: Vec::new(),
         });
         let ch = Chosen {
             node: 3,

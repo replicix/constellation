@@ -72,10 +72,13 @@ pub(crate) struct TailFetch {
     /// While none did, a claim whose every source answered `empty` has the
     /// whole tail (nothing) and goes on without waiting out its window.
     pub unproven: bool,
+    /// The members whose tail has a gap, this node too, and the first change that each
+    /// lacks: the claim waits for the tail of a member without one.
+    pub short: Vec<(NodeId, Epoch, u64)>,
 }
 
 /// The member a tail is being pulled from.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Chosen {
     pub node: NodeId,
     pub epoch: Epoch,
@@ -154,6 +157,8 @@ pub(crate) struct GroupWait {
     pub refused_by: Vec<NodeId>,
     /// Some have changes that follow one nobody has handed over.
     pub gap: Option<GapWait>,
+    /// `gap` is what the attempt under way found: one that finds none takes it back.
+    pub gap_seen: bool,
 }
 
 /// What the answers of a group lack. No abandon is offered then: it would give up
@@ -166,6 +171,8 @@ pub(crate) struct GapWait {
     pub keepers: Vec<NodeId>,
     /// The nodes that have not answered, and so may have them.
     pub may_have: Vec<NodeId>,
+    /// The nodes that have answered, and do not have them.
+    pub answered: Vec<NodeId>,
 }
 
 impl GroupWait {
@@ -201,7 +208,7 @@ impl GroupWait {
                 "nothing here has needed it since"
             }
         );
-        if !self.refused_by.is_empty() {
+        if !self.refused_by.is_empty() || self.gap.is_some() {
             advice += &format!("{}; ", shown.advice);
         } else if !missing.is_empty() {
             advice += &format!(
@@ -227,6 +234,46 @@ impl GroupWait {
         shown
     }
 
+    /// Some answers lack a change that others follow: what to say of it. `me` is the
+    /// claimant, which claims `prev`.
+    pub(super) fn note_gap(
+        &mut self,
+        me: NodeId,
+        prev: &Lease,
+        lacking: Vec<(Epoch, u64)>,
+        keepers: Vec<NodeId>,
+    ) {
+        let mut may_have = self.without_answered(&self.sources);
+        if !may_have.contains(&prev.holder) && !self.answered.contains(&prev.holder) {
+            may_have.push(prev.holder);
+        }
+        // (A retired node is given up: nobody is told to start it.)
+        may_have.retain(|n| *n != me && !prev.retired.contains(n));
+        let mut answered = self.answered.clone();
+        answered.push(me);
+        answered.sort_unstable();
+        answered.dedup();
+        self.gap_seen = true;
+        self.gap = Some(GapWait {
+            lacking,
+            keepers,
+            may_have,
+            answered,
+        });
+    }
+
+    /// Whether a node refused to hand its rows over. (One that lacks a change is
+    /// listed as well: it answered, and says which.)
+    fn refused(&self) -> bool {
+        let keepers = self.gap.as_ref().map_or(&[][..], |g| &g.keepers);
+        self.refused_by.iter().any(|n| !keepers.contains(n))
+    }
+
+    /// Whether every node asked has answered, and none has the missing change.
+    fn gap_stuck(&self) -> bool {
+        !self.refused() && self.gap.as_ref().is_some_and(|g| g.may_have.is_empty())
+    }
+
     pub(super) fn without_answered(&self, nodes: &[NodeId]) -> Vec<NodeId> {
         let answered = |n: &NodeId| self.answered.contains(n);
         nodes.iter().copied().filter(|n| !answered(n)).collect()
@@ -242,7 +289,7 @@ impl GroupWait {
         };
         // (Not one that has answered the attempt under way.)
         let silent = self.without_answered(&self.silent);
-        if !self.refused_by.is_empty() {
+        if self.refused() {
             let missing = match silent.as_slice() {
                 [] => String::new(),
                 nodes => format!(" (no answer from node(s) {})", list(nodes)),
@@ -261,12 +308,20 @@ impl GroupWait {
                 .map(|(epoch, n)| format!("change {n} of epoch {epoch}"))
                 .collect();
             let who = match gap.may_have.as_slice() {
-                [] => "no node that answered has it".to_string(),
-                nodes => format!("node(s) {} may have it: start them", list(nodes)),
+                [] => format!(
+                    "node(s) {} have answered, and none of them has it",
+                    list(&gap.answered)
+                ),
+                nodes => format!(
+                    "node(s) {} may have it: start them, each with its data folder, or move that \
+                     folder to another machine and mount there",
+                    list(nodes)
+                ),
             };
             return format!(
-                "node(s) {} have acknowledged changes that follow {}, which is missing: {who}, and \
-                 keep every node and its data folder",
+                "node(s) {} have changes that follow {}, which is missing, and may have \
+                 acknowledged them: {who}; keep every node and its data folder: nothing is lost \
+                 while this waits, and reads go on, but one that needs a change not back yet fails",
                 list(&gap.keepers),
                 lacking.join(", ")
             );
@@ -295,6 +350,8 @@ pub(crate) struct KeptFields {
     pub(crate) members: Vec<Vec<NodeId>>,
     pub(crate) sealed: Vec<(Epoch, NodeId)>,
     pub(crate) refused: Option<SealRefusal>,
+    pub(crate) short: Option<u64>,
+    pub(crate) loose: Vec<u64>,
 }
 
 /// ADR-51: what [`Core::seal_kept_hold`] decided.
@@ -307,6 +364,9 @@ pub(super) enum KeptSeal {
         through: u64,
         members: Vec<Vec<NodeId>>,
         sealed: Vec<(Epoch, NodeId)>,
+        /// The first number of each of `txs` that this node stored as the backup above
+        /// a row it lost, and has in no other copy.
+        loose: Vec<u64>,
     },
 }
 
@@ -444,6 +504,10 @@ impl Core {
                 self.bk.seal_unreadable = true;
                 return None;
             };
+            // A claimant takes one tail as the whole: it asks another member.
+            if from != self.cfg.node_id && self.tail_short(epoch) {
+                return None;
+            }
             self.stats.seal_tail_backup += 1;
             return Some((txs, acked));
         }
@@ -626,8 +690,40 @@ impl Core {
             self.bk.seal_unreadable = true;
             return KeptSeal::Unreadable;
         }
+        let through = by_first.values().map(|t| t.last).max().unwrap_or(0);
+        // The stored rows above one that this node lost go along, marked: another
+        // node may have the lost one.
+        let mut loose: Vec<u64> = Vec::new();
+        if let Some(lacks) = self.tail_gap_of((holder, lease_epoch), epoch) {
+            let Some(stored) = replica.backup_tail(epoch) else {
+                self.bk.seal_unreadable = true;
+                return KeptSeal::Unreadable;
+            };
+            for t in stored.into_iter().filter(|t| t.first >= lacks) {
+                match by_first.get_mut(&t.first) {
+                    None => {
+                        loose.push(t.first);
+                        by_first.insert(t.first, t);
+                    }
+                    Some(old) if old.records.is_empty() || t.records.is_empty() => {}
+                    Some(old) if !old.same_change(&t) => {
+                        self.stats.kept_diverged += 1;
+                        tracing::error!(
+                            node = me,
+                            epoch,
+                            first = t.first,
+                            "this node has two different copies of one change: it does not answer \
+                             the claim (operator: keep this node and its data folder, and report it)"
+                        );
+                        self.bk.seal_unreadable = true;
+                        return KeptSeal::Unreadable;
+                    }
+                    Some(old) if t.tells_more_than(old) => *old = t,
+                    Some(_) => {}
+                }
+            }
+        }
         let txs: Vec<BackupTx> = by_first.into_values().collect();
-        let through = txs.iter().map(|t| t.last).max().unwrap_or(0);
         self.stats.seal_tail_kept += 1;
         let mut members = rows;
         members.iter_mut().for_each(|m| m.sort_unstable());
@@ -636,6 +732,7 @@ impl Core {
             through,
             members,
             sealed,
+            loose,
         }
     }
 
@@ -668,6 +765,8 @@ impl Core {
                 members,
                 sealed,
                 refused,
+                short,
+                loose,
             } = kept_fields;
             out.push(Action::Send {
                 to: from,
@@ -682,6 +781,8 @@ impl Core {
                     members,
                     sealed,
                     refused,
+                    short,
+                    loose,
                 },
             });
         };
@@ -715,8 +816,11 @@ impl Core {
                     through,
                     members,
                     sealed,
+                    mut loose,
                 } => {
                     let (batch, next) = batch_of(&txs, from_seq, self.cfg.backup_batch_rows.max(1));
+                    loose.retain(|n| batch.iter().any(|t| t.first == *n));
+                    let short = self.tail_gap_of(tenure, epoch);
                     reply(
                         true,
                         false,
@@ -727,6 +831,8 @@ impl Core {
                             members,
                             sealed,
                             refused: None,
+                            short,
+                            loose,
                         },
                         out,
                     );
@@ -770,6 +876,8 @@ impl Core {
             if empty {
                 self.stats.seal_tail_empty += 1;
             }
+            // (A claimant is told why it gets no tail from here.)
+            let short = self.tail_gap(epoch).filter(|_| !empty);
             reply(
                 false,
                 empty,
@@ -778,6 +886,7 @@ impl Core {
                 None,
                 KeptFields {
                     members,
+                    short,
                     ..Default::default()
                 },
                 out,
@@ -834,6 +943,7 @@ impl Core {
             chosen: None,
             timer: None,
             unproven: false,
+            short: Vec::new(),
         };
         let round = self.op_id();
         let at = now.wait.plus(self.cfg.backup_takeover_ms.max(1));
@@ -855,8 +965,16 @@ impl Core {
                         tf.unproven = true;
                     }
                 }
+                let short = self.tail_gap(epoch);
                 if let Some((txs, through)) = own {
+                    if let Some(w) = self.bk.group_wait.as_mut().filter(|_| short.is_some()) {
+                        w.answered.push(node);
+                    }
                     if let Some(tf) = self.bk.tf.as_mut() {
+                        if let Some(n) = short {
+                            tf.short.push((node, epoch, n));
+                            continue;
+                        }
                         tf.asked.clear();
                         tf.chosen = Some(Chosen {
                             node,
@@ -914,6 +1032,11 @@ impl Core {
             return;
         };
         if tf.chosen.is_some() || !tf.asked.is_empty() || tf.unproven {
+            return;
+        }
+        // Nobody else has a row, and this node has some above the one it lacks: it may
+        // have acknowledged them. The claim does not go on without them.
+        if !tf.short.is_empty() {
             return;
         }
         let ch = Chosen {
@@ -999,6 +1122,9 @@ impl Core {
                     // epoch it was asked for.
                     if node != from || e != epoch || !empty {
                         tf.unproven = true;
+                    }
+                    if let Some(n) = kept.short.filter(|_| node == from && e == epoch) {
+                        tf.short.push((node, epoch, n));
                     }
                     // (An answer that is neither a tail nor "nothing" is a
                     // refusal; another member may still hand the tail over.)
@@ -1161,25 +1287,54 @@ impl Core {
         true
     }
 
+    /// The claim's attempt ends, and these nodes (`short`) lost a change that nobody has
+    /// handed over: `status` says so.
+    fn note_gap_wait(&mut self, prev: &Lease, short: &[(NodeId, Epoch, u64)]) {
+        let Some(w) = self.bk.group_wait.as_mut().filter(|_| !short.is_empty()) else {
+            return;
+        };
+        let lacking: BTreeSet<(Epoch, u64)> = short.iter().map(|(_, e, n)| (*e, *n)).collect();
+        let keepers: BTreeSet<NodeId> = short.iter().map(|(node, ..)| *node).collect();
+        let lacking = lacking.into_iter().collect();
+        w.note_gap(
+            self.cfg.node_id,
+            prev,
+            lacking,
+            keepers.into_iter().collect(),
+        );
+        self.stats.backup_gap_waits += 1;
+        self.stats.backup_gap_stuck += u64::from(w.gap_stuck());
+    }
+
     pub(super) fn end_tail_fetch_attempt(
         &mut self,
         now: Now,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        let asked = self.bk.tf.is_some() || self.bk.kept.is_some();
         if let Some(tf) = self.bk.tf.take() {
             if let Some(t) = tf.timer {
                 self.cancel_timer(t, out);
             }
+            if tf.chosen.is_none() {
+                self.note_gap_wait(&tf.prev, &tf.short);
+            }
         }
-        if let Some(t) = self.bk.kept.take().and_then(|k| k.timer) {
-            self.cancel_timer(t, out);
+        if let Some(k) = self.bk.kept.take() {
+            if let Some(t) = k.timer {
+                self.cancel_timer(t, out);
+            }
+            self.note_gap_wait(&k.prev, &Self::kept_short(&k, replica));
         }
         if let Some((_, t)) = self.bk.kept_roster_wait.take() {
             self.cancel_timer(t, out);
         }
         self.bk.tf_round = None;
         if let Some(w) = self.bk.group_wait.as_mut() {
+            if !std::mem::take(&mut w.gap_seen) && asked {
+                w.gap = None;
+            }
             w.silent = w.without_answered(&w.sources);
             w.asked_at = now.wait;
             let waited = now.wait.since(w.since).max(0) as u64;
@@ -1257,8 +1412,18 @@ impl Core {
             }
             self.bk.sealed = self.bk.sealed.max(ch.epoch);
         }
+        let short = self.tail_short(ch.epoch);
         self.bk.role = Some(role);
-        self.adopt_hold(ch.epoch, replica);
+        if short {
+            // The stored rows above the gap count only if what was fetched fills it.
+            // (The lease names the tail as fetched. If they count, the gate ships them
+            // as well; nobody had been answered for them, as that member lacks them.)
+            self.bk.hold = super::backup::HoldProof::Unproven;
+            self.bk.past_gap = 0;
+            self.prove_hold(ch.epoch, true, replica);
+        } else {
+            self.adopt_hold(ch.epoch, replica);
+        }
         // The members of the old group: who held the tail a later claimant
         // may ask; this node's copy outlives the fetch.
         let mut members: Vec<NodeId> = match &prev.inherited_tail {
@@ -1499,7 +1664,7 @@ impl Core {
     /// log does not carry it, with its contiguous hold. A gate with no tail to
     /// re-ship takes this one: its marker would say that there is none, and
     /// every copy of the rows would go. (Rows stored without a role lie above
-    /// a gap: nobody was answered for them, `drop_ended_tail`.) `None`:
+    /// a gap, `drop_ended_tail`: no gate re-ships them past it.) `None`:
     /// unreadable, the claim ends.
     pub(crate) fn stored_tail(
         &mut self,
@@ -1639,6 +1804,19 @@ impl Core {
             kept: false,
             holder: 0,
         })
+    }
+
+    /// Whether a claim of `prev` would carry this node's backup tail, though
+    /// that has a gap (the claim's log is at the head).
+    pub(crate) fn own_tail_short(&mut self, prev: &Lease, replica: &dyn Replica) -> bool {
+        // (Settled by an abandon, or by another member's tail: the claim goes on.)
+        let asked = self.bk.fetched.iter().any(|f| f.epoch == prev.epoch);
+        let settled = asked || self.bk.abandoned_claim.is_some();
+        if prev.released || settled || !self.hold_known_for_claim(replica) {
+            return false;
+        }
+        self.tail_gap_of((prev.holder, prev.epoch), prev.epoch)
+            .is_some()
     }
 
     /// Before a claim's CAS: a listed backup that claims at the lease's
@@ -1820,6 +1998,7 @@ impl Core {
             silent: Vec::new(),
             refused_by: Vec::new(),
             gap: None,
+            gap_seen: false,
         };
         let stale_after = self.group_wait_stale_after();
         let wait = self.bk.group_wait.get_or_insert_with(fresh);

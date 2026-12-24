@@ -1785,6 +1785,25 @@ logging never blocks a daemon thread (plan 44)";
 
 ## ADR-33: Commit is the configured group's acknowledgement (Vertical Paxos over S3)
 
+**Amended 2026-12-24**: "any member has every committed row" holds for a member
+that still has what it stored. One whose stored tail has a gap does not hand it to a
+claimant as the tail, nor claims on it: it carries the tail of a member without a
+gap. Before, its marker named the end below the gap, and the other members
+dropped the acknowledged rows above as never committed. In a kept fetch (ADR-51) such a
+member answers what it has and says which change it lacks (`short`). It counts as an
+answerer, and hands over what it stored above that change as well, marked
+(`loose`). The fetch is complete with the rows of another listed backup or of
+the holder, or when the answers and the log together have every number up to the last
+row that a member with a gap stored. Any member's copy counts for that, if it is of the
+same tenure (holder and epoch); two copies of one number that are of different changes end
+the attempt (a copy that a node made from the reply to its own request may lack the
+outcome: the fuller one is carried). The marked rows are carried only as far as they follow on. The price is a
+wait while the missing change is on a silent member, and one without end if all have
+answered and none has it: the rows above it may have been acknowledged, so no claim
+leaves them out by itself. A backup that lost the end of its tail (its own power
+failed) has no gap to see, and answers as if it were whole. That is open:
+the work planned on a power failure of the holder and a backup together is to close it.
+
 **Amended 2026-11-14** (plan 43 / I1 oracle; decided by the maintainer on
 2026-11-14): the I1 oracle's RootGroup step also judges an answer by the
 group of the answerer's own epoch, not only by the lease holder's at the

@@ -952,6 +952,9 @@ pub(crate) struct BackupState {
     /// The first row of a tail that is not [`HoldProof::Joined`] (`None`: not
     /// read). No row below it is stored unless that closes the gap.
     pub(crate) unjoined: Option<u64>,
+    /// The end of rows stored above a gap that lies between stored rows (0: there
+    /// is none); `acked` stops below that gap.
+    pub(crate) past_gap: u64,
     /// Where the stored tail ends, as far as this process wrote it (0: not
     /// known): an append that starts past it is stored only if the store
     /// finds the tail contiguous with it.
@@ -6955,6 +6958,7 @@ impl Core {
         self.bk.held.clear();
         self.bk.hold = HoldProof::Unproven;
         self.bk.unjoined = None;
+        self.bk.past_gap = 0;
         self.prove_hold(epoch, false, replica);
     }
 
@@ -6966,6 +6970,7 @@ impl Core {
         self.bk.logged = 0;
         self.bk.stored = self.bk.acked;
         self.bk.held.clear();
+        self.bk.past_gap = 0;
         self.bk.hold = HoldProof::Joined;
     }
 
@@ -6981,7 +6986,7 @@ impl Core {
     /// A log past the epoch no longer says where the epoch ended (a restart
     /// or a bootstrap loses it): the tail counts as this node stored it.
     /// Read as a gap, acknowledged rows would be dropped.
-    fn prove_hold(&mut self, epoch: Epoch, at_head: bool, replica: &dyn Replica) {
+    pub(super) fn prove_hold(&mut self, epoch: Epoch, at_head: bool, replica: &dyn Replica) {
         if self.bk.hold == HoldProof::Joined {
             return;
         }
@@ -7002,6 +7007,19 @@ impl Core {
             self.bk.hold = HoldProof::Joined;
             self.bk.acked = self.bk.acked.max(hold);
             self.bk.stored = hold;
+            let end = tail.last().map_or(0, |t| t.last);
+            if end > self.bk.acked {
+                self.bk.past_gap = end;
+                self.stats.backup_tail_gaps += 1;
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    epoch,
+                    missing_from = self.bk.acked.saturating_add(1),
+                    rows_above_to = end,
+                    "the stored backup tail has a gap between its rows: those above it are not \
+                     counted as held"
+                );
+            }
             return;
         }
         self.bk.unjoined = first;
@@ -7076,6 +7094,37 @@ impl Core {
         self.bk.role.is_none() || self.bk.hold != HoldProof::Unproven
     }
 
+    /// Whether this node lost rows of `epoch` that it had stored as the
+    /// backup: what it holds of it is no whole tail, and another node may have
+    /// acknowledged rows that it lacks.
+    pub(crate) fn tail_short(&self, epoch: Epoch) -> bool {
+        self.tail_gap(epoch).is_some()
+    }
+
+    /// The first number of `epoch` that such a node lost.
+    pub(crate) fn tail_gap(&self, epoch: Epoch) -> Option<u64> {
+        let role = self.bk.role.is_some_and(|r| r.epoch == epoch);
+        (role && self.rows_above_gap()).then(|| self.bk.acked.saturating_add(1))
+    }
+
+    /// The same for what is kept of `epoch` for a claim of `tenure`: only a tail of
+    /// that very tenure counts. (A hold handed over journals at the epoch above its
+    /// tenure's, and a later lease can get that number.)
+    pub(crate) fn tail_gap_of(&self, tenure: (NodeId, Epoch), epoch: Epoch) -> Option<u64> {
+        let same = |r: BackupRole| (r.holder, r.epoch) == tenure;
+        self.tail_gap(epoch)
+            .filter(|_| self.bk.role.is_some_and(same))
+    }
+
+    /// Whether rows are stored above one that is missing, below or between them.
+    fn rows_above_gap(&self) -> bool {
+        match self.bk.hold {
+            HoldProof::Gap => true,
+            HoldProof::Joined => self.bk.past_gap > self.bk.acked,
+            HoldProof::Unproven => false,
+        }
+    }
+
     /// The hold a takeover's gate re-ships through (its log is at the head;
     /// the claim began only once the hold was known).
     pub(crate) fn gate_hold(&mut self, epoch: Epoch, replica: &dyn Replica) -> u64 {
@@ -7094,10 +7143,11 @@ impl Core {
     /// go, but for those above a gap, which nothing else has a trace of (a
     /// later tenure's trim removes them).
     pub(crate) fn drop_ended_tail(&mut self, replica: &dyn Replica) {
+        let gap = self.rows_above_gap();
         self.bk.role = None;
         self.bk.acked = 0;
         self.bk.held.clear();
-        if self.bk.hold == HoldProof::Gap {
+        if gap {
             replica.backup_role_clear();
         } else {
             replica.backup_clear();

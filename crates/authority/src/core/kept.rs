@@ -33,7 +33,7 @@
 //! from every member it names.
 
 use super::lease::Plan;
-use super::seal_tail::{FetchedTail, GapWait, KeptFields, KeptSeal};
+use super::seal_tail::{FetchedTail, KeptFields, KeptSeal};
 use super::Core;
 use crate::action::{Action, S3Op};
 use crate::event::{PeerMsg, SealRefusal};
@@ -52,6 +52,25 @@ pub(crate) struct KeptAnswer {
     pub sealed: Vec<(Epoch, NodeId)>,
     /// The last batch is in.
     pub done: bool,
+    /// It lost rows of the tail that it stored as the tenure's backup: those it
+    /// still has below the gap are in `txs` ([`Core::tail_short`]). The first it lacks.
+    pub short: Option<u64>,
+    /// The rows that it stored above the gap, and has in no other copy: they count
+    /// as far as other copies fill the gap ([`Core::kept_follow`]).
+    pub loose: Vec<BackupTx>,
+}
+
+impl KeptAnswer {
+    /// A batch: `txs`, of which those that begin at `loose` are above the gap.
+    fn add(&mut self, txs: Vec<BackupTx>, loose: &[u64]) {
+        for t in txs {
+            if loose.contains(&t.first) {
+                self.loose.push(t);
+            } else {
+                self.txs.push(t);
+            }
+        }
+    }
 }
 
 /// A group of rows a claim must carry: the hold streams of one tenure.
@@ -303,17 +322,18 @@ impl Core {
                         through,
                         members,
                         sealed,
+                        loose,
                     } => {
-                        k.answers.insert(
-                            (ti, me, e),
-                            KeptAnswer {
-                                txs,
-                                through,
-                                members,
-                                sealed,
-                                done: true,
-                            },
-                        );
+                        let mut a = KeptAnswer {
+                            through,
+                            members,
+                            sealed,
+                            done: true,
+                            short: self.tail_gap_of(t.tenure, e),
+                            ..Default::default()
+                        };
+                        a.add(txs, &loose);
+                        k.answers.insert((ti, me, e), a);
                     }
                     KeptSeal::Refused(why) => {
                         match why {
@@ -337,7 +357,7 @@ impl Core {
         self.bk.kept = Some(k);
         // Nothing to ask when this node's own rows already satisfy the rules
         // (no epoch ever carried the tenure and `f` is known): no round trip.
-        if self.kept_complete() {
+        if self.kept_complete(replica) {
             // (The previous holder is still told: its plain seal deposes a
             // live-but-expired holder before the claim's CAS, whatever the
             // rules need of its answer, which is not waited for.)
@@ -500,6 +520,8 @@ impl Core {
             members,
             sealed,
             refused,
+            short,
+            loose,
         }: KeptFields,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
@@ -556,12 +578,13 @@ impl Core {
             return true;
         }
         let a = k.answers.entry((ti, from, e)).or_default();
-        a.txs.extend(txs);
+        a.add(txs, &loose);
         a.through = a.through.max(through);
         if a.members.is_empty() {
             a.members = members;
         }
         a.sealed.extend(sealed);
+        a.short = short;
         match next {
             Some(n) if !plain_none => {
                 // Each batch of a member that answers gets a window of its
@@ -616,7 +639,7 @@ impl Core {
     }
 
     /// Whether the fetch holds everything the rules ask for.
-    fn kept_complete(&self) -> bool {
+    pub(super) fn kept_complete(&self, replica: &dyn Replica) -> bool {
         let Some(k) = self.bk.kept.as_ref() else {
             return false;
         };
@@ -635,10 +658,11 @@ impl Core {
                     .answers
                     .get(&(ti, me, t.tenure.1))
                     .map_or(0, |a| a.through);
-                return members
+                let all = members
                     .iter()
                     .filter(|n| **n != me && !prev.retired.contains(n))
-                    .all(|n| done.contains(n))
+                    .all(|n| done.contains(n));
+                return (all && !Self::kept_lost(k, ti, replica))
                     || (*through > 0 && mine >= *through);
             }
             // R1: everyone the answers name has answered (but the tenure's
@@ -664,13 +688,101 @@ impl Core {
                 .filter(|n| self.roster.lists(**n))
                 .filter(|n| !prev.retired.contains(n))
                 .count();
-            holder_in || all_sources || k.slack.is_some_and(|f| q > f as usize)
+            // (Whoever answers, the claim does not leave out what a backup may have
+            // acknowledged above the change that it lost.)
+            !Self::kept_lost(k, ti, replica)
+                && (holder_in || all_sources || k.slack.is_some_and(|f| q > f as usize))
         })
+    }
+
+    /// Whether a backup that answered for target `ti` lost rows of its tail, and the
+    /// answers do not make up for it. Each row that was acknowledged is on the holder and
+    /// on every backup its lease lists: the rows of one that lost none are enough, and so
+    /// are copies that fill the gaps up to the last row that the others stored. That
+    /// all others have nothing is not.
+    fn kept_lost(k: &KeptFetch, ti: usize, replica: &dyn Replica) -> bool {
+        let t = &k.targets[ti];
+        let done = Self::kept_done(k, ti);
+        let said = |n: &NodeId| k.answers.get(&(ti, *n, t.tenure.1));
+        let whole = |n: &NodeId| {
+            done.contains(n) && said(n).is_some_and(|a| a.short.is_none() && !a.txs.is_empty())
+        };
+        let mut short = done.iter().filter_map(said).filter(|a| a.short.is_some());
+        let filled = match &t.union {
+            Some((_, through)) if *through > 0 => {
+                done.iter().filter_map(said).any(|a| a.through >= *through)
+            }
+            Some((members, _)) => members.iter().any(whole),
+            None => k.prev.backups.iter().chain([&k.prev.holder]).any(whole),
+        };
+        if filled {
+            return false;
+        }
+        let through = t.union.as_ref().map_or(0, |(_, through)| *through);
+        let end = Self::kept_follow(&k.targets, &k.answers, ti, replica);
+        short.any(|a| end.is_none_or(|end| end < Self::kept_tip(a).max(through)))
+    }
+
+    /// The last row that a backup with a gap stored.
+    fn kept_tip(a: &KeptAnswer) -> u64 {
+        let rows = a.loose.iter().chain(&a.txs).map(|t| t.last);
+        rows.max().unwrap_or(0).max(a.short.unwrap_or(0))
+    }
+
+    /// How far the rows of target `ti`'s own epoch follow one another from the first that
+    /// a backup lost: in the log, in what the nodes that answered have of this very
+    /// tenure, or in what the backups stored above their gaps. `None`: none lost any.
+    /// (An answer with a stream of this epoch from another node than the tenure's
+    /// holder can have rows of the tenure before, whose hold was handed over: none of its
+    /// rows fill a gap.)
+    fn kept_follow(
+        targets: &[Target],
+        answers: &BTreeMap<(usize, NodeId, Epoch), KeptAnswer>,
+        ti: usize,
+        replica: &dyn Replica,
+    ) -> Option<u64> {
+        let (holder, epoch) = targets[ti].tenure;
+        let of = |((i, _, e), a): &(&(usize, NodeId, Epoch), &KeptAnswer)| {
+            *i == ti && *e == epoch && a.done
+        };
+        let own = |a: &KeptAnswer| !a.sealed.iter().any(|(e, s)| *e == epoch && *s != holder);
+        let answers = || answers.iter().filter(of).map(|(_, a)| a);
+        let mut end = answers().filter_map(|a| a.short).min()?.saturating_sub(1);
+        let mut rows: Vec<(u64, u64)> = answers()
+            .flat_map(|a| {
+                let filling = a.txs.iter().filter(|_| own(a));
+                filling.chain(&a.loose).map(|t| (t.first, t.last))
+            })
+            .collect();
+        rows.sort_unstable();
+        for (first, last) in rows {
+            while end + 1 < first && replica.row_in_log(epoch, end + 1) {
+                end += 1;
+            }
+            if first > end + 1 {
+                break;
+            }
+            end = end.max(last);
+        }
+        Some(end)
+    }
+
+    /// Those backups, the epoch, and the first change that no answer has.
+    pub(super) fn kept_short(k: &KeptFetch, replica: &dyn Replica) -> Vec<(NodeId, Epoch, u64)> {
+        let mut out = Vec::new();
+        for ti in (0..k.targets.len()).filter(|ti| Self::kept_lost(k, *ti, replica)) {
+            let end = Self::kept_follow(&k.targets, &k.answers, ti, replica);
+            let epoch = k.targets[ti].tenure.1;
+            let short = (k.answers.iter())
+                .filter(|((i, _, e), a)| (*i, *e) == (ti, epoch) && a.short.is_some());
+            out.extend(short.filter_map(|((_, n, e), _)| Some((*n, *e, end?.saturating_add(1)))));
+        }
+        out
     }
 
     /// Ask the members the answers name that this fetch has not asked, and
     /// finish once everything is in.
-    fn kept_progress(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+    pub(super) fn kept_progress(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         let me = self.cfg.node_id;
         let Some(k) = self.bk.kept.as_mut() else {
             return;
@@ -719,6 +831,8 @@ impl Core {
                 })
             })
             .collect();
+        let short = k.answers.iter().filter(|(_, a)| a.short.is_some());
+        let short: BTreeSet<NodeId> = short.map(|((_, n, _), _)| *n).collect();
         let asked_nodes: BTreeSet<NodeId> = more.iter().map(|(_, n)| *n).collect();
         for n in asked_nodes {
             for (ti, es) in &epochs {
@@ -737,9 +851,12 @@ impl Core {
         if let Some(w) = self.bk.group_wait.as_mut() {
             w.sources = asked;
             w.refused_by.retain(|n| !answered.contains(n));
+            // (Up, and without all its rows: its data folder may be needed.)
+            w.refused_by.retain(|n| !short.contains(n));
+            w.refused_by.extend(short.iter().filter(|n| **n != me));
             w.answered = answered;
         }
-        if self.kept_complete() {
+        if self.kept_complete(replica) {
             self.kept_finish(now, replica, out);
         }
     }
@@ -919,6 +1036,40 @@ impl Core {
         tails
     }
 
+    /// A kept row as the merge reads it: a hole if a `DropHeld` of the log retired
+    /// it. `None`: that could not be read, and the attempt must end.
+    fn kept_row<'a>(
+        &mut self,
+        epoch: Epoch,
+        tx: &'a BackupTx,
+        replica: &dyn Replica,
+    ) -> Option<std::borrow::Cow<'a, BackupTx>> {
+        if tx.records.is_empty() {
+            return Some(std::borrow::Cow::Borrowed(tx));
+        }
+        let ident = constellation_meta::tail_identity(&tx.records).unwrap_or((epoch, tx.first));
+        match replica.row_retired(ident.0, ident.1) {
+            Ok(false) => Some(std::borrow::Cow::Borrowed(tx)),
+            Ok(true) => Some(std::borrow::Cow::Owned(BackupTx {
+                first: tx.first,
+                last: tx.last,
+                records: Vec::new(),
+                origin: tx.origin,
+            })),
+            Err(error) => {
+                self.stats.kept_install_unreadable += 1;
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    epoch,
+                    first = tx.first,
+                    %error,
+                    "whether a kept row was rolled back could not be read: the attempt ends"
+                );
+                None
+            }
+        }
+    }
+
     /// The claim read the log to head: merge the union per epoch, write it as
     /// a sealed backup tail of the tenure, and name it for the gate. `false`:
     /// the attempt ended (two sources kept different transactions at one seq;
@@ -958,6 +1109,17 @@ impl Core {
         let mut forced = false;
         for e in &epochs {
             let mut all: BTreeMap<u64, std::borrow::Cow<'_, BackupTx>> = BTreeMap::new();
+            // Another node has the change that a backup lost: what that one stored above it
+            // counts again, as far as the rows follow one another. These copies were
+            // compared by nobody before, so all of the epoch must be the same.
+            let follow: Vec<Option<u64>> = (0..u.targets.len())
+                .map(|ti| {
+                    (u.targets[ti].tenure.1 == *e)
+                        .then(|| Self::kept_follow(&u.targets, &u.answers, ti, replica))
+                        .flatten()
+                })
+                .collect();
+            let strict = follow.iter().any(Option::is_some);
             for (ti, t) in u.targets.iter().enumerate() {
                 if !t.epochs().contains(e) {
                     continue;
@@ -970,7 +1132,9 @@ impl Core {
                     if !a.txs.is_empty() {
                         keepers.entry(*e).or_default().insert(*node);
                     }
-                    for tx in &a.txs {
+                    let end = follow[ti].unwrap_or(0);
+                    let loose = a.loose.iter().filter(|t| t.last <= end);
+                    for tx in a.txs.iter().chain(loose) {
                         // ADR-59 part B (D2): a copy of a transaction a
                         // `DropHeld` of the log retired is served as a hole,
                         // as a member that applied the record serves it (a
@@ -979,37 +1143,9 @@ impl Core {
                         // land, and its span, which a retired identity of
                         // another epoch (`TailOf`) does not show to the gap
                         // rule, is present as the record-less span it is.
-                        let tx = if tx.records.is_empty() {
-                            std::borrow::Cow::Borrowed(tx)
-                        } else {
-                            let ident = constellation_meta::tail_identity(&tx.records)
-                                .unwrap_or((*e, tx.first));
-                            let retired = match replica.row_retired(ident.0, ident.1) {
-                                Ok(retired) => retired,
-                                Err(error) => {
-                                    self.stats.kept_install_unreadable += 1;
-                                    tracing::error!(
-                                        node = me,
-                                        epoch = e,
-                                        first = tx.first,
-                                        %error,
-                                        "whether a kept row was rolled back could not be read: \
-                                         the attempt ends"
-                                    );
-                                    self.end_tail_fetch_attempt(now, replica, out);
-                                    return false;
-                                }
-                            };
-                            if retired {
-                                std::borrow::Cow::Owned(BackupTx {
-                                    first: tx.first,
-                                    last: tx.last,
-                                    records: Vec::new(),
-                                    origin: tx.origin,
-                                })
-                            } else {
-                                std::borrow::Cow::Borrowed(tx)
-                            }
+                        let Some(tx) = self.kept_row(*e, tx, replica) else {
+                            self.end_tail_fetch_attempt(now, replica, out);
+                            return false;
                         };
                         match all.get(&tx.first) {
                             // Two record-less spans from one seq (a sealed
@@ -1041,7 +1177,10 @@ impl Core {
                                 if old.last != tx.last
                                     || old.origin != tx.origin
                                     || constellation_meta::tail_identity(&old.records)
-                                        != constellation_meta::tail_identity(&tx.records) =>
+                                        != constellation_meta::tail_identity(&tx.records)
+                                    || (strict
+                                        && !old.same_change(&tx)
+                                        && !replica.row_in_log(*e, tx.last)) =>
                             {
                                 if u.force {
                                     forced = true;
@@ -1064,6 +1203,9 @@ impl Core {
                                 self.bk.kept_force_wanted = Some(u.targets[0].tenure.1);
                                 self.end_tail_fetch_attempt(now, replica, out);
                                 return false;
+                            }
+                            Some(old) if strict && tx.tells_more_than(old) => {
+                                all.insert(tx.first, tx);
                             }
                             Some(_) => {}
                             None => {
@@ -1225,19 +1367,11 @@ impl Core {
                 .filter(|(_, a)| !a.txs.is_empty())
                 .map(|((_, n, _), _)| *n)
                 .collect();
-            let holder = u.prev.holder;
             let mut told = false;
             if let Some(w) = self.bk.group_wait.as_mut() {
-                let mut may_have = w.without_answered(&w.sources);
-                if holder != me && !may_have.contains(&holder) && !w.answered.contains(&holder) {
-                    may_have.push(holder);
-                }
                 told = w.gap.as_ref().is_some_and(|g| g.lacking == lacking);
-                w.gap = Some(GapWait {
-                    lacking: lacking.clone(),
-                    keepers: keepers.iter().copied().collect(),
-                    may_have,
-                });
+                let keepers = keepers.iter().copied().collect();
+                w.note_gap(me, &u.prev, lacking.clone(), keepers);
             }
             // (Once for each gap; the wait itself is logged as every other one.)
             if !told {

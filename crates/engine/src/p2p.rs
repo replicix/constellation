@@ -329,6 +329,8 @@ impl constellation_net::PeerService for P2pBridge {
                 members: Vec::new(),
                 sealed: Vec::new(),
                 refused: 0,
+                short: None,
+                loose: Vec::new(),
             };
             let (reply, receive) = tokio::sync::oneshot::channel();
             if self
@@ -366,6 +368,8 @@ impl constellation_net::PeerService for P2pBridge {
                     members: a.members,
                     sealed: a.sealed,
                     refused: a.refused,
+                    short: a.short,
+                    loose: a.loose,
                 },
                 Err(_) => none,
             }

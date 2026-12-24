@@ -1011,6 +1011,13 @@ pub enum Payload {
         /// member's own epoch carries the tenure; 2: the claimant's key is
         /// older than a renewal the member saw).
         refused: u8,
+        /// The member lost rows of the tail it stored as the backup: its answer to a
+        /// kept request ends below them, and a plain request is refused. The first
+        /// number it lacks.
+        short: Option<u64>,
+        /// The first number of each of `txs` that this node stored above that one, and
+        /// has in no other copy: they count only if another answer has what it lost.
+        loose: Vec<u64>,
     },
     /// Plan 46 M1.4 step 1: an epoch member tells the hold owner it holds
     /// the owner's journal of `epoch` through `through` (its store

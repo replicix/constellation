@@ -3973,7 +3973,7 @@ fn streamed_out_of_place(
 /// effect, without its outcome rows (`Completed`, `Refused`, `InboxAck`)
 /// and `Atime`. A shadow's records are its reply's `applied` list; the
 /// stream's are the holder's journal rows.
-fn same_effect(a: &[LogRecord], b: &[LogRecord]) -> bool {
+pub(super) fn same_effect(a: &[LogRecord], b: &[LogRecord]) -> bool {
     let effect = |rec: &&LogRecord| {
         !matches!(
             rec,

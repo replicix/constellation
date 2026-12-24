@@ -2374,7 +2374,8 @@ per-topology table.*
 
 "Nothing lost" is the single-failure contract: any failure of one machine,
 power included. A power loss of the holder and every backup together can
-lose `Backup`-acknowledged writes of the last seconds; `ack=s3` (or
+lose `Backup`-acknowledged writes of the last seconds (so can one of the holder
+and one backup, if that backup takes over before another answers it); `ack=s3` (or
 `fsync()` with `--fsync-mode s3`, which also waits for writes this node
 forwarded) covers that. A holder with a
 write-eligible peer never answers another node from its disk alone, whether

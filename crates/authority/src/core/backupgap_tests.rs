@@ -300,8 +300,8 @@ fn seal(b: &mut Harness) -> Option<(Vec<u64>, u64)> {
     seal_as(b, false)
 }
 
-fn seal_as(b: &mut Harness, kept: bool) -> Option<(Vec<u64>, u64)> {
-    let out = b.step(Event::Peer {
+fn seal_out(b: &mut Harness, kept: bool) -> Vec<Action> {
+    b.step(Event::Peer {
         from: 3,
         msg: PeerMsg::SealTail {
             req: OpId(40),
@@ -313,11 +313,39 @@ fn seal_as(b: &mut Harness, kept: bool) -> Option<(Vec<u64>, u64)> {
             tenure: if kept { (1, 1) } else { (0, 0) },
             closed_hold: false,
         },
-    });
+    })
+}
+
+fn seal_as(b: &mut Harness, kept: bool) -> Option<(Vec<u64>, u64)> {
+    let out = seal_out(b, kept);
     sends(&out).into_iter().find_map(|(_, m)| match m {
         PeerMsg::SealedTail { txs, through, .. } => {
             Some((txs.iter().map(|t| t.first).collect(), *through))
         }
+        _ => None,
+    })
+}
+
+/// A claimant's seal of epoch 1 is answered without a tail: whether this node
+/// says that it holds nothing.
+fn refusal(b: &mut Harness) -> Option<bool> {
+    let out = b.step(Event::Peer {
+        from: 3,
+        msg: PeerMsg::SealTail {
+            req: OpId(41),
+            epoch: 1,
+            config_version: 2,
+            from: 0,
+            key: lease_of(1, 1, 0).renewal_key(),
+            kept: false,
+            tenure: (0, 0),
+            closed_hold: false,
+        },
+    });
+    sends(&out).into_iter().find_map(|(_, m)| match m {
+        PeerMsg::SealedTail {
+            held: false, empty, ..
+        } => Some(*empty),
         _ => None,
     })
 }
@@ -692,8 +720,18 @@ fn a_stored_gap_is_not_counted_and_the_rows_above_it_are_kept() {
 
     let mut b = old_store();
     tail_to_head(&mut b, &[2]);
-    assert_eq!(seal(&mut b), Some((vec![], 2)));
+    assert!(b
+        .core
+        .role_tail(1, &b.meta)
+        .is_some_and(|(t, to)| t.is_empty() && to == 2));
     assert_eq!(b.core.stats.backup_gap_answers, 1);
+    // A claimant is told nothing, not even that there is nothing.
+    assert_eq!(refusal(&mut b), Some(false));
+    // (Asked for what it keeps, it says that rows are missing, and marks those above.)
+    assert_eq!(seal_as(&mut b, true), Some((vec![4, 5], 0)));
+    let out = seal_out(&mut b, true);
+    let short = |m: &PeerMsg| matches!(m, PeerMsg::SealedTail { short: Some(3), loose, .. } if *loose == [4, 5]);
+    assert!(sends(&out).into_iter().any(|(_, m)| short(m)), "{out:?}");
     let through = b.core.gate_hold(1, &b.meta);
     assert_eq!(through, 2, "a claim's gate re-ships none of them");
     // A later tenure's segment does not make the gap forgotten.
@@ -708,7 +746,32 @@ fn a_stored_gap_is_not_counted_and_the_rows_above_it_are_kept() {
     let mut b = old_store();
     tail_to_head(&mut b, &[]);
     assert_eq!(b.core.stats.backup_tail_gaps, 1);
-    assert_eq!(seal(&mut b), Some((vec![], 0)));
+    assert_eq!(refusal(&mut b), Some(false));
+}
+
+/// So are the rows above a gap between stored rows, though the tail continues the log.
+#[test]
+fn an_ended_tail_with_a_gap_between_its_rows_keeps_those_above_it() {
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2, 3], 0), 3);
+    assert_eq!(append(&mut b, 4, &[], 2), 3);
+    b.meta.backup_append(1, &[row(5), row(6)]).unwrap();
+    restart(&mut b);
+    tail_to_head(&mut b, &[2]);
+    assert_eq!(b.core.bk.hold, crate::core::backup::HoldProof::Joined);
+    assert_eq!(b.core.tail_gap(1), Some(4));
+    let role = b.core.bk.role.expect("a backup");
+    assert!(b.core.keep_tail_as_member_copy(role, &b.meta));
+    b.core.drop_ended_tail(&b.meta);
+    assert!(b.core.bk.role.is_none());
+    let left = stored(&b);
+    assert!(left.ends_with(&[5, 6]), "{left:?}");
+
+    // A tail without a gap goes.
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2, 3], 0), 3);
+    b.core.drop_ended_tail(&b.meta);
+    assert_eq!(stored(&b), [0u64; 0]);
 }
 
 /// A log past the epoch says nothing of where the epoch ended: a restarted
@@ -783,6 +846,918 @@ fn a_member_without_a_cursor_does_not_acknowledge_over_a_deferred_row() {
     assert_eq!(deliver(vec![d.clone()]), [] as [u64; 0]);
     // Sent again from what the member acknowledged: all of it is held.
     assert_eq!(deliver(txs.clone()), [d.last]);
+}
+
+/// Segments put, by their seq.
+type Segments = Vec<(u64, Vec<u8>)>;
+
+/// The other nodes, as a claim meets them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Other {
+    Answers,
+    /// Its answers come after those of S3.
+    AnswersLate,
+    Silent,
+}
+
+/// `b` goes on from `first` with a claim of `theirs`, which ran out, over a log with
+/// `segment` in it; `others` answer it as `is` says. The segments it put, and the
+/// timers it set. (Every row that `b` ships must have been in its store when it wrote
+/// the lease.)
+fn claims(
+    b: &mut Harness,
+    (is, others): (Other, &mut [&mut Harness]),
+    theirs: &Lease,
+    segment: &[u8],
+    first: Vec<Action>,
+) -> (Segments, Vec<TimerId>) {
+    let (mut out, mut put, mut set) = (first, Vec::new(), Vec::new());
+    let mut held = None;
+    for _ in 0..200 {
+        if b.core.lease.held.is_some() && b.core.lease.gate.is_none() {
+            break;
+        }
+        b.settle(&mut out);
+        set.extend(timers(&out, TimerKind::JobRequestTimeout));
+        set.extend(timers(&out, TimerKind::BackupWatch));
+        let (mut heard, mut next) = (Vec::new(), Vec::new());
+        for (to, msg) in sends(&out) {
+            let me = b.core.node_id();
+            let other = others.iter_mut().find(|o| o.core.node_id() == to);
+            let Some(other) = other.filter(|_| is != Other::Silent) else {
+                continue;
+            };
+            let msg = msg.clone();
+            let back = other.step(Event::Peer { from: me, msg });
+            let to_us = sends(&back).into_iter().filter(|(to, _)| *to == me);
+            heard.extend(to_us.map(|(_, msg)| (to, msg.clone())));
+        }
+        let mut hear = |b: &mut Harness, next: &mut Vec<Action>| {
+            for (from, msg) in heard.drain(..) {
+                next.extend(b.step(Event::Peer { from, msg }));
+            }
+        };
+        if is == Other::Answers {
+            hear(b, &mut next);
+        }
+        for a in &out {
+            match a {
+                Action::UploadDirtyChunks { op, .. } => next.extend(b.step(Event::UploadsDone {
+                    op: *op,
+                    result: UploadResult::Done { held: 0 },
+                })),
+                Action::RefreshRoster => {
+                    b.advance(1);
+                    let issued = b.clk().wait;
+                    next.extend(b.step(roster_ev(vec![1, 2, 3, 4], issued)));
+                }
+                _ => {}
+            }
+        }
+        for (op, req) in s3_ops(&out) {
+            let result = match req {
+                S3Op::SegmentRun { from: 1, .. } => {
+                    S3Result::SegmentRun(Ok(vec![(1, segment.to_vec())]))
+                }
+                S3Op::SegmentPut { seq, payload, .. } => {
+                    put.push((*seq, payload.to_vec()));
+                    S3Result::SegmentPut(Ok(()))
+                }
+                _ => answer_from_bucket(req, theirs, &mut None),
+            };
+            if matches!(req, S3Op::LeaseSwap { .. }) {
+                held = Some(stored(b));
+            }
+            next.extend(b.step(Event::S3 { op, result }));
+        }
+        hear(b, &mut next);
+        out = next;
+        if out.is_empty() {
+            break;
+        }
+    }
+    if let Some(held) = held.filter(|_| b.core.lease.held.is_some()) {
+        let (rows, _) = shipped(b, &put);
+        assert!(
+            rows.iter().all(|r| held.contains(r)),
+            "{rows:?}, stored {held:?}"
+        );
+    }
+    (put, set)
+}
+
+/// Node 1 answered rows 3 to 5 to its clients and died: its log ends at row 2,
+/// and nodes 2 and 4, its backups, acknowledged them. Each has started again
+/// since, with the rows `kept` of them in its store. `slack`: `epoch_slack`.
+struct Died {
+    b: Harness,
+    /// Node 4.
+    other: Harness,
+    /// Node 1, if it is back.
+    holder: Option<Harness>,
+    /// Node 3, if it is up: it was no backup.
+    outsider: Option<Harness>,
+    watch: TimerId,
+    theirs: Lease,
+    segment: Vec<u8>,
+}
+
+impl Died {
+    fn new(kept: [&[u64]; 2], slack: u32) -> Self {
+        let mut watch = Vec::new();
+        let [b, other] = [(2, kept[0]), (4, kept[1])].map(|(node, kept)| {
+            let mut n = Harness::new(node);
+            n.core.cfg.takeover_promise_check = false;
+            // (As a mount runs: a claim collects the kept rows first.)
+            n.core.cfg.kept_fetch_skipped = false;
+            n.core.cfg.epoch_slack = slack;
+            assert_eq!(append(&mut n, 1, &[1, 2, 3, 4, 5], 0), 5);
+            assert_eq!(append(&mut n, 6, &[], 2), 5);
+            n.meta.backup_clear().unwrap();
+            let rows: Vec<BackupTx> = kept.iter().map(|r| row(*r)).collect();
+            n.meta.backup_append(1, &rows).unwrap();
+            let role = n.core.bk.role.expect("a backup");
+            n.meta.set_backup_role(role).unwrap();
+            n.core = Core::new(n.core.cfg.clone());
+            let mut out = Vec::new();
+            n.core.start(n.clk(), &n.meta, &mut out);
+            watch.push(timers(&out, TimerKind::BackupWatch)[0]);
+            tail_to_head(&mut n, &[2]);
+            let whole = kept.first().is_none_or(|first| *first == 3);
+            let gap = u64::from(!whole || kept.windows(2).any(|w| w[1] != w[0] + 1));
+            assert_eq!(n.core.stats.backup_tail_gaps, gap, "node {node}");
+            n.advance(5_000);
+            n
+        });
+        let rows: Vec<LogRecord> = [1, 2].iter().flat_map(|r| row(*r).records).collect();
+        let segment = crate::segment::encode(1, 1, 2, &[1, 2], &[], &rows).unwrap();
+        let theirs = backup_lease(1, 1, b.now.0 - 1, vec![2, 4]);
+        Self {
+            b,
+            other,
+            holder: None,
+            outsider: None,
+            watch: watch[0],
+            theirs,
+            segment,
+        }
+    }
+
+    fn claim(&mut self, is: Other) -> (bool, Segments, Vec<TimerId>) {
+        let out = self.b.step(Event::Timer { id: self.watch });
+        self.go_on(is, out)
+    }
+
+    fn go_on(&mut self, is: Other, first: Vec<Action>) -> (bool, Segments, Vec<TimerId>) {
+        let mut others = vec![&mut self.other];
+        others.extend(self.holder.as_mut());
+        others.extend(self.outsider.as_mut());
+        let others = (is, &mut others[..]);
+        let (put, set) = claims(&mut self.b, others, &self.theirs, &self.segment, first);
+        (self.b.core.lease.held.is_some(), put, set)
+    }
+
+    /// The rows that neither the log with `put` in it nor node 4, which reads
+    /// that log, has.
+    fn lost(&mut self, put: Segments) -> Vec<u64> {
+        let mut log = vec![(1, self.segment.clone())];
+        log.extend(put);
+        let mut carried = Vec::new();
+        for (seq, payload) in log {
+            carried.extend(crate::segment::decode(&payload).unwrap().records);
+            let now = self.other.clk();
+            let n = &mut self.other;
+            n.core
+                .apply_incoming(now, seq, &payload, &n.meta, &mut Vec::new())
+                .unwrap();
+        }
+        let tail = self.other.meta.backup_tail(1).unwrap();
+        let gone = |r: &u64| {
+            let rid = Rid {
+                node: 1,
+                incarnation: 1,
+                seq: *r,
+            };
+            let has = tail.iter().any(|t| t.first == *r && !t.records.is_empty());
+            !has && !self.other.meta.member_copy_carries(rid).unwrap()
+                && !carried.contains(&row(*r).records[0])
+        };
+        (3..=5).filter(gone).collect()
+    }
+}
+
+/// A backup whose store lost row 3 claims with the rows of the other backup, or
+/// not yet: none that node 1 answered is lost.
+#[test]
+fn a_claim_over_a_gap_loses_no_row_that_another_backup_has() {
+    // (Also without the kept rows' phase, which would ask for them first.)
+    for (slack, skipped) in [(0, false), (1, false), (0, true)] {
+        for is in [Other::Answers, Other::AnswersLate, Other::Silent] {
+            let mut d = Died::new([&[4, 5], &[3, 4, 5]], slack);
+            d.b.core.cfg.kept_fetch_skipped = skipped;
+            let (claimed, put, _) = d.claim(is);
+            let case = format!("{is:?}, slack {slack}, skipped {skipped}");
+            assert_eq!(d.lost(put), [0u64; 0], "{case}");
+            assert_eq!(claimed, is != Other::Silent, "{case}");
+        }
+    }
+}
+
+/// While the other backup is silent the claim waits and `status` names it; it
+/// goes on with that one's whole tail once it is back.
+#[test]
+fn a_claim_over_a_gap_goes_on_once_the_other_backup_is_back() {
+    let mut d = Died::new([&[4, 5], &[3, 4, 5]], 0);
+    let (claimed, put, set) = d.claim(Other::Silent);
+    assert!(!claimed && put.is_empty());
+    let now = d.b.clk();
+    let wait = d.b.core.bk.group_wait.as_ref().expect("waits");
+    assert!(wait.shown(now).sources.contains(&4), "{wait:?}");
+
+    let (mut claimed, mut put, mut set) = (claimed, put, set);
+    for _ in 0..10 {
+        if claimed {
+            break;
+        }
+        d.b.advance(2_000);
+        let ids = std::mem::take(&mut set);
+        let out = ids.into_iter().flat_map(|id| d.b.step(Event::Timer { id }));
+        let out = out.collect();
+        let (is, more, timers) = d.go_on(Other::Answers, out);
+        claimed = is;
+        put.extend(more);
+        set = timers;
+    }
+    assert!(claimed);
+    assert_eq!(d.b.core.stats.backup_gap_stuck, 0);
+    let journal = d.b.meta.journal_txs_from(0, 1000).unwrap();
+    let mut records: Vec<LogRecord> = journal.into_iter().flat_map(|t| t.records).collect();
+    for (_, payload) in &put {
+        records.extend(crate::segment::decode(payload).unwrap().records);
+    }
+    for r in 3..=5 {
+        assert!(records.contains(&row(r).records[0]), "row {r}");
+    }
+}
+
+/// The other backup's tail is whole and ends with the row that this one lost: it fills
+/// the gap, and the claim carries this node's rows above it as the end of the tail.
+#[test]
+fn a_gap_that_another_backup_fills_cuts_no_row() {
+    for (slack, skipped) in [(0, false), (1, false), (0, true)] {
+        let mut d = Died::new([&[4, 5], &[3]], slack);
+        d.b.core.cfg.kept_fetch_skipped = skipped;
+        let (claimed, put, _) = d.claim(Other::Answers);
+        let case = format!("slack {slack}, skipped {skipped}");
+        assert!(claimed, "{case}");
+        let cut = d.b.core.stats.tail_beyond_gap_cut;
+        assert_eq!((shipped(&d.b, &put).0, cut), (vec![3, 4, 5], 0), "{case}");
+    }
+}
+
+/// The other backup's tail ends below the lost row: nobody had been answered for the
+/// rows above it, and they stay out.
+#[test]
+fn rows_above_a_gap_that_a_whole_tail_does_not_reach_stay_out() {
+    for skipped in [false, true] {
+        let mut d = Died::new([&[3, 5], &[3]], 0);
+        d.b.core.cfg.kept_fetch_skipped = skipped;
+        let (claimed, put, _) = d.claim(Other::Answers);
+        assert!(claimed, "skipped {skipped}");
+        let cut = d.b.core.stats.tail_beyond_gap_cut;
+        let carried = (shipped(&d.b, &put).0, cut);
+        assert_eq!(carried, (vec![3], 0), "skipped {skipped}");
+    }
+}
+
+/// Nor does the other backup's tail have anything above the log: it is whole, and this
+/// node's rows above the gap do not become the tail.
+#[test]
+fn rows_above_a_gap_do_not_follow_an_empty_tail() {
+    let mut d = Died::new([&[4, 5], &[]], 0);
+    d.b.core.cfg.kept_fetch_skipped = true;
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(claimed);
+    assert_eq!(shipped(&d.b, &put).0, [0u64; 0]);
+}
+
+/// Node 3, which was no backup, with a committed stream copy of `rows` from `source`.
+fn with_copies(source: NodeId, rows: &[BackupTx]) -> Harness {
+    let n = Harness::new(3);
+    for t in rows {
+        let (first, last, records) = (t.first, t.last, &t.records);
+        n.meta
+            .install_streamed_committed(1, source, first, last, records, true, t.origin)
+            .unwrap();
+    }
+    n
+}
+
+/// Both backups lost row 3 and the old holder is gone for good, but node 3 has that row
+/// from the holder's stream: nothing is missing, and the claim carries all of it.
+#[test]
+fn a_gap_that_a_node_without_the_role_fills_holds_nothing_up() {
+    for (kept, slack) in [([&[4u64, 5][..], &[4, 5]], 0), ([&[5], &[4]], 1)] {
+        let mut d = Died::new(kept, slack);
+        let copies: &[BackupTx] = &[row(3)];
+        d.outsider = Some(with_copies(1, copies));
+        let (claimed, put, _) = d.claim(Other::Answers);
+        assert!(claimed, "{kept:?}");
+        assert_eq!(shipped(&d.b, &put).0, [3, 4, 5], "{kept:?}");
+        assert_eq!(d.b.core.stats.tail_beyond_gap_cut, 0, "{kept:?}");
+        assert_eq!(d.b.core.stats.kept_diverged, 0, "{kept:?}");
+    }
+}
+
+/// The copies end below the last row that a backup stored: that row may have been
+/// acknowledged on top of the missing one, so the claim waits, and names that one.
+#[test]
+fn copies_that_fill_a_part_of_the_gaps_do_not_do() {
+    let mut d = Died::new([&[5], &[5]], 0);
+    d.outsider = Some(with_copies(1, &[row(3)]));
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(!claimed && put.is_empty());
+    let kept = d.b.core.bk.kept.as_ref().expect("asks");
+    let short = Core::kept_short(kept, &d.b.meta);
+    assert_eq!(short, [(2, 1, 4), (4, 1, 4)]);
+}
+
+/// Node 3's copy is of the same epoch and number, but of the stream of a node that a hold of
+/// the tenure before was handed to: another change, which fills nothing.
+#[test]
+fn a_copy_of_another_tenure_fills_no_gap() {
+    let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+    d.outsider = Some(with_copies(9, &[row(3)]));
+    // (Node 9 was a member of the epoch that carried the hold.)
+    let k = |d: &mut Died| {
+        let kept = d.b.core.bk.kept.as_mut().expect("asks");
+        let of_3 = kept
+            .answers
+            .iter_mut()
+            .find(|((_, n, e), _)| (*n, *e) == (3, 1));
+        let (_, a) = of_3.expect("node 3 answered");
+        (a.txs, a.sealed) = (vec![row(3)], vec![(1, 9)]);
+        Core::kept_short(kept, &d.b.meta)
+    };
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(!claimed && put.is_empty());
+    assert_eq!(k(&mut d), [(2, 1, 3), (4, 1, 3)]);
+}
+
+/// Node 3 fills the gap, and has other content at a number that the backup stored too: the
+/// claim ends and says so, and writes nothing.
+#[test]
+fn a_filling_copy_with_other_content_ends_the_claim() {
+    let mut other = row(4);
+    other.records = row(40).records;
+    let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+    d.outsider = Some(with_copies(1, &[row(3), other]));
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(!claimed && put.is_empty());
+    assert!(d.b.core.stats.kept_diverged > 0);
+    assert_eq!(stored(&d.b), [4, 5]);
+}
+
+/// A backup that has two different copies of one change itself counts as one that has
+/// not answered, also for its own claim.
+#[test]
+fn a_backup_with_two_copies_that_differ_does_not_answer() {
+    let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+    d.outsider = Some(with_copies(1, &[row(3)]));
+    let records = row(40).records;
+    let n = &d.b.meta;
+    n.install_streamed_committed(1, 1, 4, 4, &records, true, (0, 0))
+        .unwrap();
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(!claimed && put.is_empty());
+    assert!(d.b.core.stats.kept_diverged > 0);
+    assert_eq!(stored(&d.b), [4, 5]);
+}
+
+/// Change 4 as the journal has it, a file's create, and a copy of it without its outcome,
+/// as one can be that a node made from the reply to its own request.
+fn with_and_without_outcome() -> [BackupTx; 2] {
+    let holder = Harness::new(1);
+    holder.meta.set_holder_epoch(1);
+    let rid = Rid {
+        node: 1,
+        incarnation: 1,
+        seq: 4,
+    };
+    constellation_meta::execute_mutate(&holder.meta, &holder.create("f"), Some(rid)).unwrap();
+    let records = holder
+        .meta
+        .journal_txs_from(1, 10)
+        .unwrap()
+        .remove(0)
+        .records;
+    let whole = BackupTx { records, ..row(4) };
+    let mut part = whole.clone();
+    part.records.retain(|r| !row(4).records.contains(r));
+    assert!(!part.records.is_empty() && part.records.len() < whole.records.len());
+    [whole, part]
+}
+
+/// Copies of one change of which some lack its outcome are no two changes: the claim goes
+/// on, whoever has which, and carries the outcome.
+#[test]
+fn a_copy_without_the_outcome_is_of_the_same_change() {
+    let [whole, part] = with_and_without_outcome();
+    for tail_whole in [true, false] {
+        let (tail, copy) = match tail_whole {
+            true => (&whole, &part),
+            false => (&part, &whole),
+        };
+        for in_backup in [true, false] {
+            let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+            for n in [&d.b, &d.other] {
+                assert!(n.meta.backup_append(1, std::slice::from_ref(tail)).is_ok());
+            }
+            let mut copies = vec![row(3)];
+            if in_backup {
+                let t = copy;
+                d.b.meta
+                    .install_streamed_committed(1, 1, 4, 4, &t.records, true, t.origin)
+                    .unwrap();
+            } else {
+                copies.push(copy.clone());
+            }
+            d.outsider = Some(with_copies(1, &copies));
+            let (claimed, put, _) = d.claim(Other::Answers);
+            let which = format!("tail whole {tail_whole}, copy in the backup {in_backup}");
+            assert!(claimed, "{which}");
+            assert_eq!(shipped(&d.b, &put).0, [3, 4, 5], "{which}");
+            assert_eq!(d.b.core.stats.kept_diverged, 0, "{which}");
+        }
+    }
+}
+
+/// Two copies differ in a change that the log has: the log settles it.
+#[test]
+fn copies_of_a_change_in_the_log_may_differ() {
+    let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+    let hole = BackupTx {
+        records: Vec::new(),
+        ..row(2)
+    };
+    let node_3 = with_copies(1, &[row(3)]);
+    assert!(node_3.meta.member_copy_put(1, 1, &[hole]).is_ok());
+    assert!(d.other.meta.member_copy_put(1, 1, &[row(2)]).is_ok());
+    d.outsider = Some(node_3);
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(claimed);
+    assert_eq!(shipped(&d.b, &put).0, [3, 4, 5]);
+}
+
+/// The lease names a tail that ends above all that the answers have: it waits.
+#[test]
+fn copies_that_end_below_a_named_tail_do_not_do() {
+    for (through, done) in [(5, true), (6, false)] {
+        let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+        let (claimed, ..) = d.claim(Other::Answers);
+        assert!(!claimed);
+        let kept = d.b.core.bk.kept.as_mut().expect("asks");
+        kept.targets[0].union = Some((vec![2, 4], through));
+        let of_4 = kept.answers.iter_mut().find(|((_, n, _), _)| *n == 4);
+        let (_, a) = of_4.expect("node 4 answered");
+        a.txs = vec![row(3)];
+        assert_eq!(d.b.core.kept_complete(&d.b.meta), done, "through {through}");
+    }
+}
+
+/// The log has the row that a backup lost, and the stored ones above it follow it.
+#[test]
+fn a_gap_that_the_log_fills_holds_nothing_up() {
+    let mut d = Died::new([&[3, 5], &[3, 5]], 0);
+    let rows: Vec<LogRecord> = [3, 4].iter().flat_map(|r| row(*r).records).collect();
+    let segment = crate::segment::encode(1, 1, 4, &[3, 4], &[], &rows).unwrap();
+    let now = d.b.clk();
+    let seq = 1 + d.b.meta.applied_seq().unwrap();
+    let (b, mut out) = (&mut d.b, Vec::new());
+    b.core
+        .apply_incoming(now, seq, &segment, &b.meta, &mut out)
+        .unwrap();
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(claimed);
+    assert_eq!(shipped(&d.b, &put).0, [5]);
+}
+
+/// Each backup lacks what the other one has: together they have the whole tail, also when
+/// it comes in parts.
+#[test]
+fn two_gaps_that_fill_each_other_cut_no_row() {
+    for batch in [1, 1000] {
+        let mut d = Died::new([&[4], &[3, 5]], 0);
+        d.other.core.cfg.backup_batch_rows = batch;
+        let (claimed, put, _) = d.claim(Other::Answers);
+        assert!(claimed, "batch {batch}");
+        assert_eq!(shipped(&d.b, &put).0, [3, 4, 5], "batch {batch}");
+    }
+}
+
+/// The stored tail is of another tenure whose stream has the same number: it holds this
+/// claim up in no way.
+#[test]
+fn a_gap_in_another_tenures_tail_is_none_of_this_one() {
+    let mut d = Died::new([&[4, 5], &[3]], 0);
+    let lease = d.theirs.clone();
+    assert!(d.b.core.own_tail_short(&lease, &d.b.meta));
+    let role = d.b.core.bk.role.as_mut().expect("a role");
+    role.holder = 9;
+    assert!(!d.b.core.own_tail_short(&lease, &d.b.meta));
+    d.b.watch(&lease);
+    let first = d.b.step(Event::Control {
+        op: OpId(700),
+        req: Control::Acquire,
+    });
+    let (claimed, put, _) = d.go_on(Other::Answers, first);
+    assert!(claimed);
+    assert!(shipped(&d.b, &put).0.contains(&3));
+}
+
+/// What a claimant of the one tenure gets has nothing of the other one's.
+#[test]
+fn an_answer_has_no_rows_of_another_tenures_tail() {
+    for (holder, rows) in [(1, vec![4, 5]), (9, vec![])] {
+        let mut d = Died::new([&[4, 5], &[3]], 0);
+        d.b.core.bk.role.as_mut().expect("a role").holder = holder;
+        assert_eq!(seal_as(&mut d.b, true), Some((rows, 0)), "holder {holder}");
+    }
+}
+
+/// The holder released its lease, which it does once the log has every row: what is
+/// stored above a gap holds nothing up.
+#[test]
+fn a_released_lease_is_claimed_over_a_gap() {
+    let mut d = Died::new([&[4, 5], &[4, 5]], 0);
+    d.b.core.cfg.kept_fetch_skipped = true;
+    d.theirs.released = true;
+    let theirs = d.theirs.clone();
+    d.b.watch(&theirs);
+    let first = d.b.step(Event::Control {
+        op: OpId(700),
+        req: Control::Acquire,
+    });
+    let (claimed, ..) = d.go_on(Other::Silent, first);
+    assert!(claimed);
+}
+
+/// The operator gave the group up: the claim does not ask for it again.
+#[test]
+fn an_abandoned_group_is_not_asked_for_again() {
+    let mut d = Died::new([&[4, 5], &[3, 4, 5]], 0);
+    d.b.core.cfg.kept_fetch_skipped = true;
+    let (claimed, put, set) = d.claim(Other::Silent);
+    assert!(!claimed && put.is_empty());
+    let mut out = d.b.step(Event::Control {
+        op: OpId(701),
+        req: Control::Abandon {
+            target: crate::event::AbandonTarget::Epoch(1),
+            force: false,
+        },
+    });
+    d.b.advance(2_000);
+    out.extend(set.into_iter().flat_map(|id| d.b.step(Event::Timer { id })));
+    let (claimed, ..) = d.go_on(Other::Silent, out);
+    assert!(claimed);
+}
+
+/// The lease names a tail: that all who should have it answered is not enough while
+/// each of them lost rows of it. A copy that reaches its end is.
+#[test]
+fn a_named_tail_is_waited_for_until_a_whole_copy_is_in() {
+    let mut d = Died::new([&[4, 5], &[5]], 0);
+    let (claimed, ..) = d.claim(Other::Answers);
+    assert!(!claimed);
+    let kept = d.b.core.bk.kept.as_mut().expect("asks");
+    kept.targets[0].union = Some((vec![2, 4], 5));
+    assert!(!d.b.core.kept_complete(&d.b.meta));
+    let kept = d.b.core.bk.kept.as_mut().expect("asks");
+    let of_4 = kept.answers.iter_mut().find(|((_, n, _), _)| *n == 4);
+    let (_, a) = of_4.expect("node 4 answered");
+    (a.short, a.through) = (None, 5);
+    assert!(d.b.core.kept_complete(&d.b.meta));
+}
+
+/// A tail that has not come in whole yet does not fill a gap.
+#[test]
+fn a_part_of_a_tail_fills_no_gap() {
+    let mut d = Died::new([&[4, 5], &[5]], 0);
+    let (claimed, ..) = d.claim(Other::Answers);
+    assert!(!claimed);
+    let kept = d.b.core.bk.kept.as_mut().expect("asks");
+    assert_eq!(Core::kept_short(kept, &d.b.meta).len(), 2);
+    let of_4 = kept.answers.iter_mut().find(|((_, n, _), _)| *n == 4);
+    let (_, a) = of_4.expect("node 4 answered");
+    (a.short, a.done, a.txs) = (None, false, vec![row(3)]);
+    assert_eq!(Core::kept_short(kept, &d.b.meta), [(2, 1, 3)]);
+}
+
+/// Neither backup has the first change after the log: the claim waits, and nothing is
+/// written.
+#[test]
+fn two_backups_with_a_gap_each_claim_nothing() {
+    let mut d = Died::new([&[4, 5], &[5]], 0);
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(!claimed && put.is_empty());
+}
+
+/// A backup without a gap claims as before: it waits for nobody.
+#[test]
+fn a_claim_without_a_gap_waits_for_no_other_backup() {
+    let mut d = Died::new([&[3, 4, 5], &[3, 4, 5]], 0);
+    let (claimed, put, _) = d.claim(Other::Silent);
+    assert!(claimed);
+    assert_eq!(d.b.core.stats.tail_fetch_attempts, 1, "the kept rows only");
+    assert_eq!(d.lost(put), [0u64; 0]);
+}
+
+/// The rows of epoch 1 that `b` shipped (`put`) or has in its journal to ship, and where
+/// its marker says that epoch ended.
+fn shipped(b: &Harness, put: &[(u64, Vec<u8>)]) -> (Vec<u64>, Option<u64>) {
+    let segments = put.iter().map(|(_, p)| crate::segment::decode(p).unwrap());
+    let mut records: Vec<LogRecord> = segments.flat_map(|s| s.records).collect();
+    let journal = b.meta.journal_txs_from(0, 1000).unwrap();
+    records.extend(journal.into_iter().flat_map(|t| t.records));
+    let has = |r: &u64| records.contains(&row(*r).records[0]);
+    let end = records.iter().find_map(|r| match r {
+        LogRecord::TailFollowsThrough {
+            prev_epoch: 1,
+            through,
+        } => Some(*through),
+        _ => None,
+    });
+    ((3..=5).filter(has).collect(), end)
+}
+
+/// The rest of the group answered, and nobody has the change that node 2 lost: those
+/// above it were acknowledged, so the claim waits and says so, however often it asks. Only
+/// an abandon gives them up.
+#[test]
+fn a_claim_does_not_leave_out_rows_above_a_gap_that_nobody_can_fill() {
+    // (Also without the kept rows' phase: the plain fetch has a rule of its own.)
+    for skipped in [false, true] {
+        let mut d = Died::new([&[4, 5], &[3, 4, 5]], 0);
+        d.b.core.cfg.kept_fetch_skipped = skipped;
+        d.other = Harness::new(4);
+        d.holder = Some(Harness::new(1));
+        d.outsider = Some(Harness::new(3));
+        let (mut claimed, mut put, mut set) = d.claim(Other::Answers);
+        for round in 0..5 {
+            assert!(
+                !claimed && put.is_empty(),
+                "skipped {skipped}, round {round}"
+            );
+            d.b.advance(2_000);
+            let ids = std::mem::take(&mut set);
+            let out = ids.into_iter().flat_map(|id| d.b.step(Event::Timer { id }));
+            let out = out.collect();
+            (claimed, put, set) = d.go_on(Other::Answers, out);
+        }
+        assert!(!claimed && put.is_empty(), "skipped {skipped}");
+        assert_eq!(stored(&d.b), [4, 5], "skipped {skipped}");
+        // (As an attempt leaves it when its window ends.)
+        let now = d.b.clk();
+        let (b, mut out) = (&mut d.b, Vec::new());
+        b.core.end_tail_fetch_attempt(now, &b.meta, &mut out);
+        assert!(b.core.stats.backup_gap_stuck > 0, "skipped {skipped}");
+        let wait = b.core.bk.group_wait.as_ref().expect("waits");
+        let sources = wait.shown(now).sources;
+        assert!(!sources.contains(&2), "its own copy was read: {sources:?}");
+        // (The plain fetch asks the group only.)
+        let all = if skipped { "1, 2, 4" } else { "1, 2, 3, 4" };
+        assert_eq!(
+            wait.advice(),
+            format!(
+                "node(s) 2 have changes that follow change 3 of epoch 1, which is missing, and \
+                 may have acknowledged them: node(s) {all} have answered, and none of them has \
+                 it; keep every node and its data folder: nothing is lost while this waits, and \
+                 reads go on, but one that needs a change not back yet fails"
+            ),
+            "skipped {skipped}"
+        );
+        // Also once nobody asks any more.
+        b.advance(60_000);
+        let shown = b.core.waiting_for_group(b.clk()).expect("still shown");
+        assert!(!shown.asking, "{shown:?}");
+        assert!(shown.advice.contains("change 3 of epoch 1"), "{shown:?}");
+    }
+}
+
+/// The old holder is retired: it is given up, and nobody is told to start it.
+#[test]
+fn a_retired_holder_is_not_said_to_have_a_missing_change() {
+    let mut d = Died::new([&[4, 5], &[3, 4, 5]], 0);
+    d.other = Harness::new(4);
+    d.outsider = Some(Harness::new(3));
+    d.theirs.retired = vec![1];
+    let theirs = d.theirs.clone();
+    d.b.watch(&theirs);
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(!claimed && put.is_empty());
+    let (now, mut out) = (d.b.clk(), Vec::new());
+    d.b.core.end_tail_fetch_attempt(now, &d.b.meta, &mut out);
+    assert_eq!(d.b.core.stats.backup_gap_stuck, 1);
+    let advice = d.b.core.bk.group_wait.as_ref().expect("waits").advice();
+    assert!(
+        advice.contains("4 have answered, and none of them has it"),
+        "{advice}"
+    );
+    assert!(!advice.contains("start them"), "{advice}");
+}
+
+/// A backup that says that it lost rows, and is not done with its answer, is listed once,
+/// however often the claim looks.
+#[test]
+fn a_backup_with_a_gap_is_listed_once() {
+    let mut d = Died::new([&[4, 5], &[5]], 0);
+    let (claimed, ..) = d.claim(Other::Answers);
+    assert!(!claimed);
+    let (now, mut out) = (d.b.clk(), Vec::new());
+    let kept = d.b.core.bk.kept.as_mut().expect("asks");
+    let answers = kept.answers.iter_mut();
+    let of_4 = answers.filter(|((_, n, _), _)| *n == 4);
+    assert!(of_4.map(|(_, a)| a.done = false).count() > 0);
+    for _ in 0..3 {
+        d.b.core.kept_progress(now, &d.b.meta, &mut out);
+    }
+    let wait = d.b.core.bk.group_wait.as_ref().expect("waits");
+    assert_eq!(wait.refused_by, [4]);
+}
+
+/// So does the claim of node 3, which was no backup, though every other node answered.
+#[test]
+fn another_nodes_claim_does_not_leave_out_a_backups_rows_above_a_gap() {
+    let mut d = Died::new([&[4, 5], &[4, 5]], 1);
+    let mut holder = Harness::new(1);
+    let mut c = Harness::new(3);
+    c.core.cfg.takeover_promise_check = false;
+    c.core.cfg.kept_fetch_skipped = false;
+    c.core.cfg.epoch_slack = 1;
+    c.advance(5_000);
+    d.theirs.expires_unix_ms = c.now.0 - 1;
+    c.watch(&d.theirs);
+    let first = c.step(Event::Control {
+        op: OpId(700),
+        req: Control::Acquire,
+    });
+    let mut others = [&mut d.b, &mut d.other, &mut holder];
+    let others = (Other::Answers, &mut others[..]);
+    let (put, _) = claims(&mut c, others, &d.theirs, &d.segment, first);
+    assert!(put.is_empty() && c.core.lease.held.is_none());
+    let (now, mut out) = (c.clk(), Vec::new());
+    c.core.end_tail_fetch_attempt(now, &c.meta, &mut out);
+    let shown = c.core.bk.group_wait.as_ref().expect("waits").shown(now);
+    assert!(
+        shown
+            .advice
+            .starts_with("node(s) 2, 4 have changes that follow change 3 of epoch 1"),
+        "{shown:?}"
+    );
+    assert!(shown.advice.contains("none of them has it"), "{shown:?}");
+
+    // Nobody answers the next attempt: what the one before found is not said any more.
+    c.advance(5_000);
+    let first = c.step(Event::Control {
+        op: OpId(701),
+        req: Control::Acquire,
+    });
+    let others = (Other::Silent, &mut [][..]);
+    let _ = claims(&mut c, others, &d.theirs, &d.segment, first);
+    let (now, mut out) = (c.clk(), Vec::new());
+    assert!(c.core.bk.tf.is_some() || c.core.bk.kept.is_some(), "asks");
+    c.core.end_tail_fetch_attempt(now, &c.meta, &mut out);
+    let wait = c.core.bk.group_wait.as_ref().expect("waits");
+    assert!(wait.gap.is_none(), "{wait:?}");
+}
+
+/// Node 2 has a whole tail, and node 4, which lost a row, is the only other that answers:
+/// it counts as one that answered, and is no reason to wait.
+#[test]
+fn a_backup_with_a_gap_does_not_hold_up_a_whole_one() {
+    let mut d = Died::new([&[3, 4, 5], &[4, 5]], 1);
+    let (claimed, put, _) = d.claim(Other::Answers);
+    assert!(claimed);
+    assert_eq!(shipped(&d.b, &put), (vec![3, 4, 5], Some(5)));
+}
+
+/// Node 3 claims, which was no backup, and only a backup with a gap answers: the other
+/// one may have the rows. `status` names both.
+#[test]
+fn a_claim_that_hears_only_a_backup_with_a_gap_waits() {
+    let mut d = Died::new([&[3, 4, 5], &[4, 5]], 1);
+    let mut c = Harness::new(3);
+    c.core.cfg.takeover_promise_check = false;
+    c.core.cfg.kept_fetch_skipped = false;
+    c.core.cfg.epoch_slack = 1;
+    c.advance(5_000);
+    d.theirs.expires_unix_ms = c.now.0 - 1;
+    c.watch(&d.theirs);
+    let first = c.step(Event::Control {
+        op: OpId(700),
+        req: Control::Acquire,
+    });
+    let others = (Other::Answers, &mut [&mut d.other][..]);
+    let (put, _) = claims(&mut c, others, &d.theirs, &d.segment, first);
+    assert!(put.is_empty() && c.core.lease.held.is_none());
+    let wait = c.core.bk.group_wait.as_ref().expect("waits");
+    let shown = wait.shown(c.clk());
+    assert_eq!(shown.refused_by, [4], "{shown:?}");
+    assert!(shown.sources.contains(&2), "{shown:?}");
+}
+
+/// The old holder is back without its journal: that it has nothing says nothing of the
+/// rows that node 2 lost.
+#[test]
+fn a_holder_that_lost_its_journal_does_not_settle_a_gap() {
+    let mut d = Died::new([&[4, 5], &[3, 4, 5]], 0);
+    let mut holder = Harness::new(1);
+    let out = d.b.step(Event::Timer { id: d.watch });
+    let others = (Other::Answers, &mut [&mut holder][..]);
+    let (put, _) = claims(&mut d.b, others, &d.theirs, &d.segment, out);
+    assert!(put.is_empty() && d.b.core.lease.held.is_none());
+    assert!(d.b.core.bk.kept.is_some(), "it still waits for node 4");
+}
+
+/// A gap between the stored rows is one like that below them.
+#[test]
+fn a_gap_between_stored_rows_is_asked_for() {
+    for is in [Other::Answers, Other::Silent] {
+        let mut d = Died::new([&[3, 5], &[3, 4, 5]], 0);
+        let (claimed, put, _) = d.claim(is);
+        assert_eq!(claimed, is != Other::Silent);
+        assert_eq!(d.lost(put), [0u64; 0], "{is:?}");
+    }
+    // The holder sends the missing row again, and those above.
+    let mut d = Died::new([&[3, 5], &[3, 4, 5]], 0);
+    assert_eq!(append(&mut d.b, 4, &[4, 5], 2), 5);
+    assert!(!d.b.core.tail_short(1));
+}
+
+/// Node 1 wrote in an earlier tenure, released the lease and took it again. Such a claim
+/// ships no marker: until its first segment lands, the log has nothing of the new epoch. Its
+/// first append to a backup starts at row 1 all the same, with the shipped rows as a hole,
+/// so a backup that starts again meanwhile knows that its tail is whole, and claims.
+#[test]
+fn a_new_tenures_backup_knows_its_tail_is_whole_before_the_first_segment() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    for i in 101..=103 {
+        let create = h.create(&format!("f{i}"));
+        constellation_meta::execute_mutate(&h.meta, &create, Some(h.rid(i))).unwrap();
+    }
+    let old = h.meta.journal_txs_from(1, usize::MAX).unwrap();
+    let tip = old.last().unwrap().last;
+    let records: Vec<LogRecord> = old.into_iter().flat_map(|t| t.records).collect();
+    let seqs: Vec<u64> = (1..=tip).collect();
+    let segment = crate::segment::encode(1, 1, tip, &seqs, &[], &records).unwrap();
+    let (now, mut out) = (h.clk(), Vec::new());
+    h.core
+        .apply_incoming(now, 1, &segment, &h.meta, &mut out)
+        .unwrap();
+    // Released, and taken again.
+    h.core.lease.held = None;
+    let journaled = |op| Event::Control {
+        op: OpId(op),
+        req: Control::Journaled,
+    };
+    h.step(journaled(699));
+    h.hold(2, None);
+    let lease = &mut h.core.lease.held.as_mut().unwrap().0;
+    (lease.config_version, lease.singleton) = (1, false);
+    h.core.ack.candidate = Some(2);
+    h.core.ack.peers = std::mem::take(&mut holder(1).core.ack.peers);
+    let mut b = Harness::new(2);
+    b.core.cfg.takeover_promise_check = false;
+    b.core.cfg.kept_fetch_skipped = false;
+    let mut p = Pair {
+        h,
+        b,
+        second: None,
+        answered: Vec::new(),
+        logged: (tip, records),
+    };
+    let out = p.submit(1);
+    p.exchange(out);
+    let out = reconfigure(&mut p.h, vec![2], Ok(()));
+    p.exchange(out);
+    let out = p.submit(2);
+    p.exchange(out);
+    let first = p.b.meta.backup_tail(2).unwrap()[0].clone();
+    assert_eq!((first.first, first.last), (1, tip));
+    assert!(first.records.is_empty(), "a hole");
+
+    let watch = p.restart_backup();
+    p.b.advance(5_000);
+    let theirs = backup_lease(1, 2, p.b.now.0 - 1, vec![2]);
+    let first = p.b.step(Event::Timer { id: watch });
+    let nobody = (Other::Silent, &mut [][..]);
+    claims(&mut p.b, nobody, &theirs, &segment, first);
+    assert!(p.b.core.lease.held.is_some());
+    assert_eq!(p.b.core.stats.backup_tail_gaps, 0);
+    for f in ["f1", "f2"] {
+        assert!(p.b.meta.lookup(ROOT_INO, f).unwrap().is_some(), "{f}");
+    }
 }
 
 /// How the store takes a segment's PUT.
