@@ -365,7 +365,9 @@ writes behind it wait for the lease). Start the group's nodes
 ([A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail)).
 (`repair abandon --epoch E` makes the claim go on without the tail, with
 `GroupAbandoned` in its marker; the rows that group acknowledged are then lost.
-Report the wait before you use it.) A
+Report the wait before you use it, and never start a node whose changes were
+given up with its data folder afterwards: it could bring them back over newer
+contents.) A
 generation of a delegation whose delegate and recorded backup are both gone
 waits the same way, and ends only by a member's tail or by
 `abandon --gen G` on the root (see [Delegations](delegations.md#failures)).
@@ -1954,9 +1956,14 @@ without the tail. Do not use it to end this wait without a report: it can also
 give up acknowledged rows of a node that is back by then, or of one that refused,
 and nothing says so beforehand. Rows that group acknowledged and no
 other copy holds are lost; the command refuses unless a claim waits for
-exactly that epoch's group. What a node still has of them (a delegate, a member
-that comes back) runs again as new changes. Until then programs read the files
-without it, also under a file lock whose previous holder had seen it.
+exactly that epoch's group. Programs read the files without them, also under a
+file lock whose previous holder had seen them.
+
+**Once it is done, never start a node whose changes were given up with its data
+folder: it could bring them back over newer contents. Keep the folder, and mount
+that node with a new one.** Such a node runs what it still has again as new
+changes, and does not check for all of them whether the file has changed since.
+The command prints this before it acts, and refuses nothing because of it.
 
 The same wait exists for a delegation: a root that cannot end the
 generation of a silent delegate without the tail of its recorded backup

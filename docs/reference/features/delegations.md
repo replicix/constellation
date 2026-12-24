@@ -1343,6 +1343,9 @@ it by rid (its own retry; nothing is replayed by a server).
   that comes back drops them (its recall strand). An op still in a dead
   requester's inbox runs after the abandon, by rid, as a new row of the root.
   Use it only when no member can ever come back; wait for one if it can.
+  Afterwards, never start a node whose changes were given up with its data
+  folder: it could bring them back over newer contents. Keep the folder, and
+  mount that node with a new one.
 - **A sticky or designated holder that is gone**: its grant is never taken
   back by a TTL, so its subtree stays `EROFS` (at the root) and `EXDEV`
   (across it) until the holder returns or the operator ends the stream on
@@ -1383,8 +1386,10 @@ it by rid (its own retry; nothing is replayed by a server).
   the cursor, are lost to the log; a holder that comes back replays them by
   rid, and the ones the log refuses (the name is someone else's now) become
   `.constellation-conflict/` copies. That replay needs the node's state
-  directory: until the node has returned and shipped, deleting the directory
-  loses those writes for good, however safe the abandon itself is. The
+  directory: deleting the directory loses those writes for good, however safe
+  the abandon itself is. But do not start the node with it once the stream is
+  ended: the replay could bring them back over newer contents. Keep the
+  directory, and mount that node with a new one. The
   command answers once the end of the stream is on the root's disk and as safe
   as an acknowledged mutation, so a power loss cannot bring the stream back;
   "the outcome is unknown" means that it still can: look at `constellation

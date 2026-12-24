@@ -76,7 +76,9 @@ an image: let each machine create its own.)
    `constellation repair abandon <target> --node <old> --force`, then step 3
    again. The abandon **gives up every write the old node acknowledged to its
    own clients under those directories that never reached the lease holder**; do
-   not run it while the newer directory may still turn up. Designated
+   not run it while the newer directory may still turn up, and never mount that
+   directory afterwards: it could bring those writes back over newer contents.
+   Designated
    directories are ended the same way.
 5. If the refusal named unshipped work, the writes the aside copy held are not
    applied by anyone, and no tool reads or replays its journal. Recover them by hand if

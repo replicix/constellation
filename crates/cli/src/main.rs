@@ -626,7 +626,10 @@ enum RepairCommand {
     /// group or holder held may be lost to the log; a returned holder
     /// replays its copies by rid (refused ones become conflict copies). Until
     /// then programs read the files without them, also under a file lock whose
-    /// previous holder had seen them. The
+    /// previous holder had seen them.
+    /// Afterwards, never start a node whose changes were given up with its data
+    /// folder: it could bring them back over newer contents. Keep the folder, and
+    /// mount that node with a new one. The
     /// log records the decision. A sticky or designated stream is ended
     /// after the read delegations its holder granted are recalled, or
     /// waited out (read_delegation_ttl_ms + the expiry margin).
@@ -2108,6 +2111,11 @@ fn run() -> Result<()> {
                 },
         } => {
             let (_, dir) = resolve_target(&target, state_dir)?;
+            eprintln!(
+                "Once this is done, never start a node whose changes are given up with its data \
+                 folder: it could bring them back over newer contents. Keep the folder, and mount \
+                 that node with a new one."
+            );
             ctl::<cm::RepairAbandon>(
                 &rt,
                 &dir,
