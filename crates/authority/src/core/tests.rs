@@ -3447,9 +3447,9 @@ fn an_object_before_the_claimed_renewal_is_the_carried_lease() {
     h.core.cfg.p2p = true;
     h.core.cfg.kept_fetch_skipped = false;
     record(&mut h, ended(Reclaim::Settled));
-    assert!(h.core.kept_needed(&object), "handed over");
+    assert!(h.core.kept_needed(&object, &h.meta), "handed over");
     record(&mut h, HoldRecord::Given { key, n, to: 2 });
-    assert!(h.core.kept_needed(&object), "given");
+    assert!(h.core.kept_needed(&object, &h.meta), "given");
     h.core.bk.sealed = object.epoch;
     let clk = h.clk();
     h.core.cfg.takeover_promise_check = true;
@@ -3457,7 +3457,7 @@ fn an_object_before_the_claimed_renewal_is_the_carried_lease() {
     // Past the claim it is another lease.
     let mut past = object;
     past.expires_unix_ms = key.expires_unix_ms + 1;
-    assert!(!h.core.kept_needed(&past));
+    assert!(!h.core.kept_needed(&past, &h.meta));
 }
 
 /// A write of the release record is under way when the lease is taken again:
@@ -90800,7 +90800,10 @@ mod kept_fetch {
             assert!(given(&h), "{rows} rows: the give is forgotten");
             // (A restart: what was collected is forgotten in memory.)
             h.core.bk.kept_ready = None;
-            assert!(h.core.kept_needed(&object), "{rows} rows: asks no longer");
+            assert!(
+                h.core.kept_needed(&object, &h.meta),
+                "{rows} rows: asks no longer"
+            );
         }
     }
 
@@ -91775,6 +91778,524 @@ mod kept_fetch {
             "{out:?}"
         );
     }
+
+    // ---- A lease that its own holder takes back ----
+
+    /// What reaches node 1 of what it asks for.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Uploads {
+        Unanswered,
+        Land,
+    }
+
+    /// Nodes 2 and 4, with the rows of epoch 1, which nobody uploaded.
+    fn older_group() -> [(NodeId, Harness); 2] {
+        [2, 4].map(|n| {
+            let h = Harness::new(n);
+            let carrier = Some((6, 3));
+            h.meta
+                .persist_epoch("6-1", &[2, 4, 6], &Default::default(), 7, "closed", carrier)
+                .unwrap();
+            assert!(Replica::member_copy_put(&h.meta, 1, 1, &rows(2)));
+            (n, h)
+        })
+    }
+
+    /// `older_group`, whose members also kept a row of node 6's epoch 2.
+    fn group_of_two_epochs() -> [(NodeId, Harness); 2] {
+        let six = Harness::new(6);
+        six.meta.set_holder_epoch(2);
+        let rid = Rid {
+            node: 6,
+            incarnation: 1,
+            seq: 1,
+        };
+        constellation_meta::execute_mutate(&six.meta, &six.create("g1"), Some(rid)).unwrap();
+        let row = six.meta.journal_txs_from(1, 1000).unwrap();
+        let group = older_group();
+        for (_, h) in &group {
+            let carrier = Some((6, 2));
+            h.meta
+                .persist_epoch("6-2", &[2, 4, 6], &Default::default(), 8, "closed", carrier)
+                .unwrap();
+            assert!(Replica::member_copy_put(&h.meta, 2, 1, &row));
+        }
+        group
+    }
+
+    /// The backup watch of `h` fires for as long as there is a role, and reads
+    /// `lease`. What it starts gets no answer from S3. Whether it read.
+    fn watch_reads(h: &mut Harness, lease: &Lease) -> bool {
+        let mut read = false;
+        if h.core.bk.watch_timer.is_none() {
+            // (As on a node that backed a holder before, whose watch goes on.)
+            h.core.backup_watch_after_epoch(h.clk(), &mut Vec::new());
+        }
+        for _ in 0..4 {
+            h.advance(60_000);
+            let Some(id) = h.core.bk.watch_timer else {
+                return read;
+            };
+            let mut out = h.step(Event::Timer { id });
+            let watch = s3_ops(&out).first().map(|(op, _)| *op);
+            for _ in 0..10 {
+                h.settle(&mut out);
+                let ops = std::mem::take(&mut out);
+                for (op, req) in s3_ops(&ops) {
+                    let result = if watch == Some(op) {
+                        read = true;
+                        S3Result::LeaseGet(Ok(Some((lease.clone(), tag()))))
+                    } else if matches!(req, S3Op::LeaseGet) {
+                        S3Result::LeaseGet(Err(crate::event::S3Failure("cut".into())))
+                    } else {
+                        panic!("the watch goes past the lease: {req:?}");
+                    };
+                    out.extend(h.step(Event::S3 { op, result }));
+                }
+            }
+            assert!(h.core.job().is_none(), "{:?}", h.core.job());
+        }
+        read
+    }
+
+    /// The lease of node 6, which died: with the rows of `older_group` as its
+    /// own tenure's, or as a union that it inherited.
+    fn left_by_6(older_kept: bool) -> Lease {
+        let mut lease = lease_of(6, if older_kept { 2 } else { 1 }, 0);
+        if older_kept {
+            lease.inherited_tail = Some(Box::new(older_tail(true)));
+        } else {
+            lease.backups = vec![2, 4];
+            lease.ack_policy = replicix_objcas::AckPolicy::Backup;
+        }
+        lease
+    }
+
+    fn older_tail(kept: bool) -> InheritedTail {
+        InheritedTail {
+            epoch: 1,
+            config_version: 1,
+            members: vec![2, 4],
+            through: 4,
+            kept,
+            holder: if kept { 5 } else { 0 },
+        }
+    }
+
+    /// `h` goes on from `out`: S3 has `lease`, `peers` answer its seals.
+    fn go_on(
+        h: &mut Harness,
+        mut out: Vec<Action>,
+        lease: &Lease,
+        peers: &mut [(NodeId, Harness)],
+        uploads: Uploads,
+    ) -> Vec<Action> {
+        let me = h.core.cfg.node_id;
+        let mut won = None;
+        let mut all = Vec::new();
+        for _ in 0..80 {
+            h.settle(&mut out);
+            let now = std::mem::take(&mut out);
+            if now.is_empty() {
+                return all;
+            }
+            for (op, req) in s3_ops(&now) {
+                if uploads == Uploads::Unanswered && matches!(req, S3Op::SegmentPut { .. }) {
+                    continue;
+                }
+                let result = answer_from_bucket(req, lease, &mut won);
+                out.extend(h.step(Event::S3 { op, result }));
+            }
+            for a in &now {
+                if let Action::UploadDirtyChunks { op, .. } = a {
+                    let result = UploadResult::Done { held: 0 };
+                    out.extend(h.step(Event::UploadsDone { op: *op, result }));
+                }
+            }
+            for (to, msg) in sends(&now) {
+                let peer = peers.iter_mut().find(|(n, _)| *n == to);
+                let (Some((_, p)), PeerMsg::SealTail { .. }) = (peer, msg) else {
+                    continue;
+                };
+                let msg = msg.clone();
+                for (back, msg) in sends(&p.step(Event::Peer { from: me, msg })) {
+                    if back == me {
+                        let msg = msg.clone();
+                        out.extend(h.step(Event::Peer { from: to, msg }));
+                    }
+                }
+            }
+            all.extend(now);
+        }
+        panic!("the claim does not come to rest");
+    }
+
+    /// `h` claims `lease`, which ran out.
+    fn claims(
+        h: &mut Harness,
+        lease: &Lease,
+        peers: &mut [(NodeId, Harness)],
+        uploads: Uploads,
+    ) -> Vec<Action> {
+        h.core.cfg.kept_fetch_skipped = false;
+        h.core.cfg.takeover_promise_check = false;
+        h.core.cfg.epoch_slack = 1;
+        h.watch(lease);
+        let issued = h.clk().wait;
+        h.step(roster_ev(vec![1, 2, 4, 6], issued));
+        h.advance(10);
+        let out = acquire(h, lease);
+        go_on(h, out, lease, peers, uploads)
+    }
+
+    /// Node 4 seals node 1, which holds `written`, and does not get the lease.
+    /// Node 1's upload in `all` fails, or the node starts again (`again`); it
+    /// recovers.
+    fn sealed_and_recovered(h: &mut Harness, all: &[Action], written: &Lease, again: bool) {
+        h.advance(60_000);
+        let mut out = h.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::SealTail {
+                req: OpId(41),
+                epoch: written.epoch,
+                config_version: written.config_version,
+                from: 0,
+                key: written.renewal_key(),
+                kept: false,
+                tenure: (0, 0),
+                closed_hold: false,
+            },
+        });
+        assert!(h.core.lease.lost, "sealed");
+        if again {
+            out = Vec::new();
+            h.core = Core::new(h.core.config().clone());
+            h.core.start(h.clk(), &h.meta, &mut out);
+        }
+        for (op, r) in s3_ops(all) {
+            if !again && matches!(r, S3Op::SegmentPut { .. }) {
+                let result = S3Result::SegmentPut(Err(CasFailure::Failed("cut".into())));
+                out.extend(h.step(Event::S3 { op, result }));
+            }
+        }
+        for _ in 0..12 {
+            let got = go_on(h, out, written, &mut [], Uploads::Land);
+            if !h.core.lease.lost && h.core.job().is_none() {
+                assert_eq!(h.core.bk.sealed, written.epoch);
+                return;
+            }
+            h.advance(6_000);
+            out = match timers(&got, TimerKind::Poll).last() {
+                Some(id) => h.step(Event::Timer { id: *id }),
+                None => Vec::new(),
+            };
+        }
+        panic!("node 1 does not recover: {:?}", h.core.job());
+    }
+
+    /// `lease`, expired, of a holder that left it.
+    fn left_behind(mut lease: Lease) -> Lease {
+        lease.expires_unix_ms = 0;
+        lease.holder_expires_ms = 0;
+        lease.holder_wait_ms = 0;
+        lease
+    }
+
+    fn named(lease: &Lease) -> Option<(Epoch, u64)> {
+        let t = lease.inherited_tail.as_ref()?;
+        Some((t.epoch, t.through))
+    }
+
+    const VARIANTS: [(bool, bool); 4] =
+        [(false, false), (false, true), (true, false), (true, true)];
+
+    /// Node 1 took the lease of node 6 over with the older rows, and its
+    /// upload was cut `cuts` times: it was sealed each time, and took its own
+    /// lease back all but the last time. Its backup watch reads the lease after
+    /// each cut. The lease it left in S3.
+    fn cut_off(
+        (older_kept, again): (bool, bool),
+        cuts: usize,
+        peers: &mut [(NodeId, Harness)],
+    ) -> (Harness, Lease) {
+        let mut one = Harness::new(1);
+        let mut lease = left_by_6(older_kept);
+        for cut in 0..cuts {
+            let all = claims(&mut one, &lease, peers, Uploads::Unanswered);
+            let written = cas(&all).expect("node 1 claims");
+            assert_eq!(named(&written), Some((1, 4)), "{older_kept} {again}, {cut}");
+            sealed_and_recovered(&mut one, &all, &written, again);
+            lease = left_behind(written);
+            assert!(watch_reads(&mut one, &lease), "{older_kept} {again}, {cut}");
+        }
+        (one, lease)
+    }
+
+    /// The upload of a takeover is cut twice, and each time another node seals
+    /// the claimant and does not get the lease. Nobody dies. The third claim
+    /// uploads the rows of the dead holder. Fails before: the second lease
+    /// named no tail, and the third marker said that there is none; the rows
+    /// were left in a store that no lease named.
+    #[test]
+    fn a_lease_taken_back_twice_still_uploads_the_older_rows() {
+        for v in VARIANTS {
+            let mut peers = older_group();
+            let (mut one, lease) = cut_off(v, 2, &mut peers);
+            let all = claims(&mut one, &lease, &mut [], Uploads::Land);
+            assert_eq!(named(&cas(&all).expect("a claim")), Some((1, 4)), "{v:?}");
+            let marker = marker_tails(&all);
+            assert!(marker.contains(&(1, 4)), "{v:?}: {marker:?}");
+            assert_eq!(reshipped(&one), vec![(1, 1), (1, 3)], "{v:?}");
+        }
+    }
+
+    /// Node 1 dies after it took its lease back, before the upload. A node
+    /// without the rows waits for the ones that the lease names; one of the
+    /// older group carries them. Fails before: the lease named no tail, and
+    /// the first claimant went on with nothing.
+    #[test]
+    fn a_death_after_a_lease_was_taken_back_loses_no_older_row() {
+        for v in VARIANTS {
+            let mut peers = older_group();
+            let (one, lease) = cut_off(v, 2, &mut peers);
+            drop(one);
+            let mut seven = Harness::new(7);
+            let all = claims(&mut seven, &lease, &mut peers, Uploads::Land);
+            assert!(cas(&all).is_none(), "{v:?}: {:?}", marker_tails(&all));
+            let [(_, mut two), four] = peers;
+            let all = claims(&mut two, &lease, &mut [four], Uploads::Land);
+            assert!(cas(&all).is_some(), "{v:?}: it need not wait for node 1");
+            assert_eq!(reshipped(&two), vec![(1, 1), (1, 3)], "{v:?}");
+        }
+    }
+
+    /// Node 1 starts again between the lease that it took back and the upload.
+    #[test]
+    fn a_restart_after_a_lease_was_taken_back_loses_no_older_row() {
+        for v in VARIANTS {
+            let mut peers = older_group();
+            let (mut one, lease) = cut_off(v, 1, &mut peers);
+            let all = claims(&mut one, &lease, &mut [], Uploads::Unanswered);
+            let written = left_behind(cas(&all).expect("a claim"));
+            restarted(&mut one);
+            let all = claims(&mut one, &written, &mut [], Uploads::Land);
+            assert!(cas(&all).is_some_and(|l| l.epoch == written.epoch), "{v:?}");
+            assert_eq!(named(&cas(&all).expect("a claim")), Some((1, 4)), "{v:?}");
+            assert_eq!(reshipped(&one), vec![(1, 1), (1, 3)], "{v:?}");
+        }
+    }
+
+    /// The upload landed, and only the lease still names the older tail: the
+    /// node takes it back without a question to anybody, and names no tail.
+    #[test]
+    fn a_lease_taken_back_with_the_older_tail_in_the_log_waits_for_nobody() {
+        for v in VARIANTS {
+            let mut one = Harness::new(1);
+            let lease = left_by_6(v.0);
+            let mut all = claims(&mut one, &lease, &mut older_group(), Uploads::Land);
+            let written = cas(&all).expect("a claim");
+            assert_eq!(named(&written), Some((1, 4)));
+            for _ in 0..4 {
+                if Replica::journal_len(&one.meta).unwrap() == 0 {
+                    break;
+                }
+                let out = poll_round(&mut one, &all);
+                all = go_on(&mut one, out, &written, &mut [], Uploads::Land);
+            }
+            assert_eq!(
+                Replica::journal_len(&one.meta).unwrap(),
+                0,
+                "{v:?}: uploaded"
+            );
+            sealed_and_recovered(&mut one, &[], &written, v.1);
+            let all = claims(&mut one, &left_behind(written), &mut [], Uploads::Land);
+            let back = cas(&all).expect("at once, with no node there to answer");
+            assert_eq!(named(&back), None, "{v:?}");
+            assert_eq!(reshipped(&one), vec![], "{v:?}: nothing goes up twice");
+        }
+    }
+
+    /// Whatever made the lease lose the name of the tail: a node that still
+    /// has rows to upload does not say that there are none. Fails before.
+    #[test]
+    fn a_marker_does_not_deny_a_tail_that_is_stored_here() {
+        for v in VARIANTS {
+            let mut peers = older_group();
+            let (mut one, mut lease) = cut_off(v, 1, &mut peers);
+            lease.inherited_tail = None;
+            let all = claims(&mut one, &lease, &mut [], Uploads::Land);
+            let written = cas(&all).expect("a claim");
+            let t = written.inherited_tail.expect("it names them again");
+            assert_eq!((t.epoch, t.through, t.members), (1, 4, vec![1]), "{v:?}");
+            let marker = marker_tails(&all);
+            assert!(marker.contains(&(1, 4)), "{v:?}: {marker:?}");
+            assert_eq!(reshipped(&one), vec![(1, 1), (1, 3)], "{v:?}");
+        }
+    }
+
+    /// The claim collected two epochs: the role is of the later one, and the
+    /// lease names the first. The backup watch reads the node's own lease
+    /// between the cuts. Fails before: it discarded the tails of both.
+    #[test]
+    fn a_watch_that_reads_the_own_lease_keeps_every_stored_epoch() {
+        for again in [false, true] {
+            let mut peers = group_of_two_epochs();
+            let (mut one, lease) = cut_off((true, again), 2, &mut peers);
+            let role = one.core.bk.role.expect("the role stays");
+            assert_eq!((role.epoch, lease.epoch), (2, 4), "{again}");
+            let all = claims(&mut one, &lease, &mut [], Uploads::Land);
+            let marker = marker_tails(&all);
+            assert!(marker.contains(&(1, 4)), "{again}: {marker:?}");
+            assert!(marker.iter().any(|t| t.0 == 2), "{again}: {marker:?}");
+            assert_eq!(reshipped(&one), vec![(1, 1), (1, 3), (2, 1)], "{again}");
+        }
+    }
+
+    /// Node 1, which sealed its own lease of epoch 3, with no row of it. The
+    /// lease names the older tail.
+    fn nothing_stored(kept: bool, through: u64) -> (Harness, Lease) {
+        let mut one = Harness::new(1);
+        assert!(Replica::member_copy_put(&one.meta, 3, 1, &[]));
+        one.core.bk.member_epochs.push(3);
+        assert!(Replica::backup_seal(&one.meta, 3));
+        one.core.bk.sealed = 3;
+        let mut lease = lease_of(1, 3, 0);
+        let mut older = older_tail(kept);
+        older.through = through;
+        lease.inherited_tail = Some(Box::new(older));
+        (one, lease)
+    }
+
+    /// The lease of node 1 names an older tail that is not stored here and not
+    /// proved to be in the log: node 1 does not serve before the members have
+    /// answered. Fails before: it claimed without them.
+    #[test]
+    fn a_tail_that_is_neither_stored_nor_proved_is_asked_for() {
+        // (A lease that does not say how far the tail reaches proves nothing.)
+        for (kept, through) in [(true, 4), (true, 0), (false, 4), (false, 0)] {
+            let what = format!("{kept}, {through}");
+            let (mut one, lease) = nothing_stored(kept, through);
+            let all = claims(&mut one, &lease, &mut [], Uploads::Land);
+            assert!(cas(&all).is_none(), "{what}: nobody answered");
+            let asked: BTreeSet<NodeId> = sends(&all)
+                .iter()
+                .filter(|(_, m)| matches!(m, PeerMsg::SealTail { epoch: 1, .. }))
+                .map(|(to, _)| *to)
+                .collect();
+            assert_eq!(asked, BTreeSet::from([2, 4]), "{what}");
+
+            let (mut one, lease) = nothing_stored(kept, through);
+            let all = claims(&mut one, &lease, &mut older_group(), Uploads::Land);
+            assert_eq!(named(&cas(&all).expect(&what)), Some((1, 4)), "{what}");
+            assert_eq!(reshipped(&one), vec![(1, 1), (1, 3)], "{what}");
+
+            // Every member answers that it has no row: the tail is gone.
+            let (mut one, lease) = nothing_stored(kept, through);
+            let mut empty = [2, 4].map(|n| (n, Harness::new(n)));
+            let all = claims(&mut one, &lease, &mut empty, Uploads::Land);
+            assert_eq!(named(&cas(&all).expect(&what)), None, "{what}");
+        }
+    }
+
+    /// The watch reads the node's own lease, which names no tail although one is
+    /// stored here: it stays too.
+    #[test]
+    fn a_watch_that_reads_the_own_lease_keeps_a_tail_that_it_does_not_name() {
+        let (mut one, mut lease) = cut_off(VARIANTS[0], 1, &mut older_group());
+        lease.inherited_tail = None;
+        lease.epoch = 7;
+        assert!(Replica::backup_seal(&one.meta, 7));
+        one.core.bk.sealed = 7;
+        assert!(watch_reads(&mut one, &lease));
+        assert_eq!(one.core.bk.role.map(|r| r.epoch), Some(1));
+        let all = claims(&mut one, &lease, &mut [], Uploads::Land);
+        assert_eq!(named(&cas(&all).expect("a claim")), Some((1, 4)));
+        assert_eq!(reshipped(&one), vec![(1, 1), (1, 3)]);
+    }
+
+    /// Whether the log has the older tail cannot be read: it is not taken for
+    /// uploaded, and its members are asked.
+    #[test]
+    fn a_log_that_cannot_be_read_does_not_prove_a_tail_uploaded() {
+        let (mut one, lease) = nothing_stored(true, 4);
+        constellation_meta::fail_reads_on_this_thread_for_tests("log_carries_through", 0, 20);
+        let all = claims(&mut one, &lease, &mut [], Uploads::Land);
+        constellation_meta::fail_reads_on_this_thread_for_tests("log_carries_through", 0, 0);
+        assert!(cas(&all).is_none(), "nobody answered");
+    }
+
+    /// Node 1 has a copy of its own epoch, without a record. It is no answer
+    /// for the older tail: the lease goes on naming that one.
+    #[test]
+    fn an_own_copy_without_records_does_not_drop_the_older_name() {
+        let (mut one, lease) = nothing_stored(true, 4);
+        let span = BackupTx {
+            first: 1,
+            last: 2,
+            records: Vec::new(),
+            origin: (0, 0),
+        };
+        assert!(Replica::member_copy_put(&one.meta, 3, 1, &[span]));
+        let all = claims(&mut one, &lease, &mut [], Uploads::Land);
+        assert_eq!(named(&cas(&all).expect("a claim")), Some((1, 4)));
+    }
+
+    /// A node with P2P off can ask nobody. The marker is silent about the older
+    /// tail, and no renewal drops its name. Fails before.
+    #[test]
+    fn a_tail_that_was_not_reshipped_stays_named_over_a_renewal() {
+        let (mut one, lease) = nothing_stored(true, 4);
+        one.core.cfg.p2p = false;
+        let all = claims(&mut one, &lease, &mut [], Uploads::Land);
+        assert_eq!(named(&cas(&all).expect("a claim")), Some((1, 4)));
+        assert_eq!(marker_tails(&all), vec![]);
+        assert!(one.core.lease.gate.is_none(), "the gate is done");
+        assert!(!one.core.bk.gate_tail_missing, "nor of any later gate");
+        let mut renewed = one.core.lease.held.as_ref().expect("held").0.clone();
+        one.core.clear_covered_tail(&mut renewed);
+        assert_eq!(named(&renewed), Some((1, 4)));
+    }
+
+    /// One read of the store fails, whichever it is: a lease that is written
+    /// names the older tail, a gate that is open re-shipped it, and the next
+    /// claim uploads it. (`forgot`: the lease that is taken back names no tail,
+    /// and only the store knows of it.)
+    #[test]
+    fn a_store_that_cannot_be_read_loses_no_older_row() {
+        use constellation_meta::fail_reads_on_this_thread_for_tests as fail_reads;
+        let (mut ended, mut not_adopted) = (0, 0);
+        for (v, forgot) in VARIANTS.iter().flat_map(|v| [(*v, false), (*v, true)]) {
+            for read in ["tail_owed", "log_carries_through"] {
+                for nth in 0..6 {
+                    let what = format!("{v:?}, {forgot}, {read} {nth}");
+                    let mut peers = older_group();
+                    let (mut one, mut lease) = cut_off(v, 1, &mut peers);
+                    if forgot {
+                        lease.inherited_tail = None;
+                    }
+                    fail_reads(read, nth, 1);
+                    let all = claims(&mut one, &lease, &mut peers, Uploads::Land);
+                    fail_reads(read, 0, 0);
+                    if let Some(written) = cas(&all) {
+                        assert_eq!(named(&written), Some((1, 4)), "{what}");
+                        lease = left_behind(written);
+                    } else {
+                        ended += 1;
+                    }
+                    if one.core.lease.held.is_none() {
+                        not_adopted += u32::from(cas(&all).is_some());
+                        assert_eq!(marker_tails(&all), vec![], "{what}");
+                        one.advance(60_000);
+                        let all = claims(&mut one, &lease, &mut peers, Uploads::Land);
+                        assert_eq!(named(&cas(&all).expect(&what)), Some((1, 4)), "{what}");
+                    }
+                    assert_eq!(reshipped(&one), vec![(1, 1), (1, 3)], "{what}");
+                }
+            }
+        }
+        // (Before the write, and after it.)
+        assert!(ended > 0 && not_adopted > 0, "{ended}, {not_adopted}");
+    }
 }
 
 /// ADR-51: the member side of a claimant's kept fetch: what an epoch
@@ -92267,7 +92788,10 @@ mod kept_member {
             // member is asked, and one that is hears of the close.
             h.core.lease.note_object(&carried);
             h.core.promise_after_event(h.clk(), &h.meta, &mut out);
-            assert!(!h.core.kept_needed(&carried), "{what}: asks the members");
+            assert!(
+                !h.core.kept_needed(&carried, &h.meta),
+                "{what}: asks the members"
+            );
             assert!(h.core.owner_closed(&carried), "{what}: the close untold");
         }
     }
@@ -92322,7 +92846,10 @@ mod kept_member {
             );
             assert!(h.core.epoch_reclaim_due());
             assert!(h.core.owner_reclaims(&carried));
-            assert!(!h.core.kept_needed(&carried), "the carrier's own re-claim");
+            assert!(
+                !h.core.kept_needed(&carried, &h.meta),
+                "the carrier's own re-claim"
+            );
         }
         // Not older: an edit that copies the renewal (another claimant's
         // `wanted_by`), a reconfiguration, a restarted holder's clock.

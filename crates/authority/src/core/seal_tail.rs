@@ -1391,6 +1391,116 @@ impl Core {
         Box::new(kept)
     }
 
+    /// The tail of this node's backup role, an epoch below `below`, if the
+    /// log does not carry it, with its contiguous hold. A gate with no tail to
+    /// re-ship takes this one: its marker would say that there is none, and
+    /// every copy of the rows would go. (Rows stored without a role lie above
+    /// a gap: nobody was answered for them, `drop_ended_tail`.) `None`:
+    /// unreadable, the claim ends.
+    pub(crate) fn stored_tail(
+        &mut self,
+        below: Epoch,
+        replica: &dyn Replica,
+    ) -> Option<Vec<(Epoch, u64)>> {
+        if !self.backup_role_known(replica) {
+            return None;
+        }
+        let Some(role) = self.bk.role.filter(|r| r.epoch < below) else {
+            return Some(Vec::new());
+        };
+        match replica.tail_owed(role.epoch) {
+            Ok(true) => {}
+            Ok(false) => return Some(Vec::new()),
+            Err(error) => {
+                tracing::error!(node = self.cfg.node_id, %error, "the stored tail could not be read: the claim ends");
+                return None;
+            }
+        }
+        let hold = self.gate_hold(role.epoch, replica);
+        Some(
+            (hold > 0)
+                .then_some((role.epoch, hold))
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    /// `prev` is this node's own lease, and this node sealed its epoch.
+    pub(crate) fn sealed_own_lease(&self, prev: &Lease) -> bool {
+        prev.holder == self.cfg.node_id && !prev.released && self.bk.sealed >= prev.epoch
+    }
+
+    /// Whether this node's member copy of `epoch` has rows (unreadable: as if it
+    /// had some; the claim ends at it, `prepare_tail_for_claim`).
+    pub(crate) fn own_copy_has_rows(&self, epoch: Epoch, replica: &dyn Replica) -> bool {
+        match replica.member_copy_held(epoch) {
+            Some(false) => false,
+            Some(true) => replica
+                .member_copy(epoch)
+                .is_none_or(|(_, txs)| !txs.is_empty()),
+            None => true,
+        }
+    }
+
+    /// The log is proved to carry the tail `t` that a lease names.
+    pub(crate) fn tail_in_log(t: &InheritedTail, replica: &dyn Replica) -> bool {
+        t.through > 0
+            && replica
+                .log_carries_through(t.epoch, t.through)
+                .unwrap_or(false)
+    }
+
+    /// The tail a claim of `prev` names that re-ships neither a fetched one
+    /// nor an own copy. A lease of this node keeps naming the older tail that
+    /// it named, unless the log is proved to carry it: the claim that
+    /// inherited it may have ended before its upload (named without need, it
+    /// costs a later claimant a question). Any other tail that is still
+    /// `stored` here is named too.
+    pub(crate) fn unshipped_tail(
+        &self,
+        prev: &Lease,
+        stored: Option<(Epoch, u64)>,
+        replica: &dyn Replica,
+    ) -> Option<InheritedTail> {
+        let me = self.cfg.node_id;
+        if prev.released || prev.holder == 0 {
+            return None;
+        }
+        // (Asked, and nobody had a row of it: it is gone. A fetch says so by a
+        // tail of its epoch, or by an empty one if every member proved that it
+        // has none. This node's own copy of its epoch, which `fetched` holds
+        // too, asked nobody.)
+        let asked = |t: &InheritedTail| {
+            self.bk.kept_ready == Some(prev.renewal_key())
+                || self
+                    .bk
+                    .fetched
+                    .iter()
+                    .any(|f| f.epoch == t.epoch || f.through == 0)
+        };
+        let older = prev
+            .inherited_tail
+            .as_deref()
+            .filter(|t| prev.holder == me && !asked(t) && !Self::tail_in_log(t, replica));
+        if let Some(older) = older {
+            let mut tail = older.clone();
+            if !tail.members.contains(&me) {
+                tail.members.push(me);
+                tail.members.sort_unstable();
+            }
+            return Some(tail);
+        }
+        let (epoch, through) = stored?;
+        Some(InheritedTail {
+            epoch,
+            config_version: prev.config_version,
+            members: vec![me],
+            through,
+            kept: true,
+            holder: self.bk.role.map_or(prev.holder, |r| r.holder),
+        })
+    }
+
     /// A re-adoption of this node's own `Backup` lease (a restart, or a CAS
     /// whose reply was lost): the configuration its CAS writes lists no
     /// backup (`granted_lease`), but the rows its tenure acknowledged and

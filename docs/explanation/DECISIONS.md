@@ -1828,6 +1828,32 @@ mark is cleared when the claim lands, when a sealer is answered for the epoch,
 or when the lease is seen above it; an unreadable or surviving mark only
 makes the claim wait its TTL, never claim wrongly.
 
+**Amended 2026-12-24** (ownleaseback): a self-sealed holder that takes its own
+lease back with no rows of its own epoch keeps naming the older tail that the
+lease named, unless the log is proved to carry it, and its gate re-ships that
+tail from its own store. And no marker says that there is no tail while the
+backup tail stored on the claimant still has a row that the log lacks. Before,
+the lease lost the name of the tail: a claimant whose upload was cut twice, and
+which a competitor sealed each time without getting the lease, uploaded the
+marker "no tail"; every member dropped its copy, and the rows of the dead
+holder were left in a store that no lease named. In doubt the tail is named:
+that costs a later claimant a question, or a second upload of rows that the log
+skips. The backup watch, which reads the lease between two such claims, keeps
+every stored tail while the lease is the node's own; it discarded the tails of
+all epochs when the role was of another epoch than the one the lease named. If
+the named tail is neither stored nor proved to be in the log, the holder asks
+the members that the lease names before it claims, and waits for them as any
+other claimant does (`status` names them, and an operator can abandon the tail).
+With P2P off a node can ask nobody. For the tail of a group's own tenure it
+waits, until an operator abandons it; for the kept rows of a hold, which exist
+with P2P only, it claims, leaves the marker silent, and no renewal drops the
+name. (If that node then starts again and re-adopts the lease at the same epoch,
+the next renewal does drop it: after a restart the rows may be in its journal.)
+Still open: a lease has room for one tail. Taken back with rows
+of its own epoch *and* an older tail, it names only one of the two; and when the
+named tail is proved to be uploaded and the stored one is of a newer epoch, it
+names this node alone, not the other members that keep that one.
+
 **Amended by [ADR-41](#adr-41-a-delegate-counts-the-roots-copy-only-through-rows-the-roots-tenure-has-committed-interim-rule-for-q16)
 (2026-11-02)**: the root's copy in the group `{delegate, root}` counts only
 through the rows its own tenure has committed, not its journaled cursor.

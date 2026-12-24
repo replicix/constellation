@@ -2385,6 +2385,7 @@ impl Core {
         // still names a tail its tenure re-ships: everything in the journal
         // is what must ship before the lease stops naming it.
         if self.ack.inherited_last.is_none()
+            && !self.bk.gate_tail_missing
             && self
                 .lease
                 .held
@@ -2405,6 +2406,7 @@ impl Core {
         self.gate_fact_clear(gate.epoch, replica);
         self.bk.gate_abandoned = None;
         self.bk.gate_names_tail = false;
+        self.bk.gate_tail_missing = false;
         self.bk.gate_orphan_proof = None;
         self.bk.gate_marker = None;
         if replica.gate_marker_persisted().is_some() {
@@ -5135,6 +5137,14 @@ impl Core {
         self.lease
             .tail_held
             .extend(self.bk.member_epochs.iter().map(|e| (self.cfg.node_id, *e)));
+        if let Some((prev, _)) = object.as_ref().filter(|(p, _)| self.sealed_own_lease(p)) {
+            // (An own copy without rows says nothing of the older tail that the
+            // lease names: its group is asked.)
+            if self.older_tail_missing(prev, replica) {
+                let own = (self.cfg.node_id, prev.epoch);
+                self.lease.tail_held.retain(|t| *t != own);
+            }
+        }
         let plan = self.lease.classify(now, &self.cfg, object, self.bk.sealed);
         if let Some(What::Acquire {
             reason: READOPT_REASON,
@@ -5194,7 +5204,7 @@ impl Core {
             // later one's rows are given up by it.)
             Plan::Claim { prev, .. } => {
                 let wait = self.bk.group_wait.as_ref();
-                self.kept_needed(prev) && wait.is_some_and(|w| w.key == prev.renewal_key())
+                self.kept_needed(prev, replica) && wait.is_some_and(|w| w.key == prev.renewal_key())
             }
             _ => false,
         };
@@ -5402,7 +5412,7 @@ impl Core {
             prev, marker: true, ..
         }) = &self.pending_plan
         {
-            if self.kept_needed(prev) {
+            if self.kept_needed(prev, replica) {
                 let prev = prev.clone();
                 self.begin_kept_fetch(now, prev, replica, out);
                 return;
@@ -5612,6 +5622,10 @@ impl Core {
             self.finish_acquire(now, false, replica, out);
             return;
         }
+        let Some(stored) = self.stored_tail(lease.epoch, replica) else {
+            self.finish_acquire(now, false, replica, out);
+            return;
+        };
         lease.inherited_tail =
             if prev.holder == self.cfg.node_id && !prev.released && self.bk.sealed < prev.epoch {
                 self.own_group_tail(prev, replica)
@@ -5621,6 +5635,14 @@ impl Core {
                 self.tail_to_inherit(prev, replica)
                     .map(Box::new)
                     .map(|own| self.keep_older_group(prev, own))
+                    .or_else(|| {
+                        // (Not one that the operator gave up.)
+                        if self.bk.abandoned_claim.is_some() {
+                            return None;
+                        }
+                        self.unshipped_tail(prev, stored.first().copied(), replica)
+                            .map(Box::new)
+                    })
             };
         // Plan 43 C7a (commit 4): a takeover of a tenure that granted may arm
         // a floor when its marker lands (`acquire_won` decides; the permit
@@ -5796,7 +5818,10 @@ impl Core {
             Plan::Claim { prev, .. } => Some(prev.clone()),
             _ => None,
         };
-        let Some(readopted) = self.kept_gate_tails(gate_prev.as_ref(), replica) else {
+        let tails = self
+            .kept_gate_tails(gate_prev.as_ref(), replica)
+            .and_then(|kept| Some((kept, self.stored_tail(sent.epoch, replica)?)));
+        let Some((readopted, stored)) = tails else {
             // (The record went with the gate fact: behind a write of it that
             // is under way, too.)
             self.release_superseded(true, out);
@@ -5837,9 +5862,12 @@ impl Core {
         // holder's), for the strict-read floor and the backup tail alike.
         // (The own lease's naming of a tail is read before the predecessor an
         // ambiguous takeover replaced stands in for it.)
-        let own_names_tail = prev.as_ref().is_some_and(|p| {
-            p.holder == self.cfg.node_id && p.epoch == epoch && p.inherited_tail.is_some()
-        });
+        // (Or the lease this claim wrote: it names a tail that is neither
+        // stored here nor proved to be in the log.)
+        let own_names_tail = lease.inherited_tail.is_some()
+            || prev.as_ref().is_some_and(|p| {
+                p.holder == self.cfg.node_id && p.epoch == epoch && p.inherited_tail.is_some()
+            });
         let ambiguous = self.lease.ambiguous_claim.take();
         let prev = match (prev, ambiguous) {
             (Some(p), Some((claimed, replaced)))
@@ -6047,7 +6075,18 @@ impl Core {
         let kept_fetched = self.bk.fetched.iter().any(|f| f.kept_owner.is_some());
         // (Read, and judged readable, before anything here changes state: the
         // check at the top of this function.)
-        let kept_tails: Vec<(Epoch, u64)> = readopted;
+        // (With no tail at all, whatever is still stored here is re-shipped:
+        // the marker of this gate must not say that there is none.)
+        let kept_tails: Vec<(Epoch, u64)> = if readopted.is_empty()
+            && backup_tail_epoch.is_none()
+            && takeover
+            && marker
+            && self.bk.abandoned_claim.is_none()
+        {
+            stored
+        } else {
+            readopted
+        };
         if !kept_fetched && !kept_tails.is_empty() {
             self.bk.gate_tails_from = kept_tails[0].0;
             self.stats.kept_readoptions += 1;
@@ -6098,6 +6137,9 @@ impl Core {
         self.bk.gate_abandoned = self.bk.abandoned_claim.take();
         self.bk.gate_abandoned_through = std::mem::take(&mut self.bk.abandoned_through);
         self.bk.gate_names_tail = own_names_tail;
+        self.bk.gate_tail_missing = self.bk.gate_tails.is_empty()
+            && lease.inherited_tail.is_some()
+            && gate_prev.as_ref().is_some_and(|p| p.epoch != epoch);
         self.bk.gate_orphan_proof = self.claim_orphan_proof(replica, prev.as_ref(), epoch, marker);
         // (A takeover that ships no marker proves, and drops, nothing.)
         self.bk.gate_marker = (!marker).then(|| (epoch, Vec::new()));

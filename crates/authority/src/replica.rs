@@ -489,6 +489,12 @@ pub trait Replica {
     /// W6: `seq` of `epoch`'s journal lies in the extent of a transaction an
     /// applied segment of the log re-shipped (`TailOf { jseq..=last }`).
     fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError>;
+    /// The log is proved to carry `epoch`'s journal through `through`
+    /// (`Meta::log_carries_through`).
+    fn log_carries_through(&self, epoch: Epoch, through: u64) -> Result<bool, MetaError>;
+    /// The stored backup tail of `epoch` has a row that the log does not
+    /// carry (`Meta::tail_owed`).
+    fn tail_owed(&self, epoch: Epoch) -> Result<bool, MetaError>;
     /// The journal seq of epoch `epoch`'s tenure this replica has applied
     /// the log through (0: none, or the log's last applied segment is of
     /// another epoch).
@@ -1839,6 +1845,14 @@ impl Replica for Meta {
 
     fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError> {
         Meta::log_names_seq(self, epoch, seq)
+    }
+
+    fn log_carries_through(&self, epoch: Epoch, through: u64) -> Result<bool, MetaError> {
+        Meta::log_carries_through(self, epoch, through)
+    }
+
+    fn tail_owed(&self, epoch: Epoch) -> Result<bool, MetaError> {
+        Meta::tail_owed(self, epoch)
     }
 
     fn applied_jseq_of(&self, epoch: Epoch) -> Result<u64, MetaError> {

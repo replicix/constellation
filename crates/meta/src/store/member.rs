@@ -549,11 +549,21 @@ fn log_settled_why_tx(
     epoch: u64,
     row: &MemberTx,
 ) -> Result<Option<bool>, MetaError> {
-    let (first, last) = (row.tx.first, row.tx.last);
+    log_settled_backup_tx(r, meta, epoch, &row.tx)
+}
+
+/// [`log_settled_why_tx`] of a row as a backup's tail holds it.
+fn log_settled_backup_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    row: &BackupTx,
+) -> Result<Option<bool>, MetaError> {
+    let (first, last) = (row.first, row.last);
     if kv_u64(r, meta, &shipped_key(epoch))?.is_some_and(|s| last <= s) {
         return Ok(Some(false));
     }
-    let (ie, ij) = tail_identity(&row.tx.records).unwrap_or((epoch, first));
+    let (ie, ij) = tail_identity(&row.records).unwrap_or((epoch, first));
     if kv_u64(r, meta, &through_key(ie))?.is_some_and(|t| ij > t) {
         return Ok(Some(false));
     }
@@ -561,7 +571,7 @@ fn log_settled_why_tx(
     // it keeps the copy contiguous below a row with records that stays, so
     // [`sweep_settled_holes_tx`] retires it once none stays above it.)
     let carried =
-        !row.tx.records.is_empty() && row_in_applied_log_tx(r, meta, (ie, ij), &row.tx.records)?;
+        !row.records.is_empty() && row_in_applied_log_tx(r, meta, (ie, ij), &row.records)?;
     if carried {
         return Ok(Some(false));
     }
@@ -2648,6 +2658,68 @@ impl Meta {
             )));
         };
         Ok(first <= seq && seq <= last)
+    }
+
+    /// Whether the log carries every seq of `epoch`'s journal through
+    /// `through`: shipped by the epoch itself, or named by a re-ship.
+    /// `false` is "not proved": a row the re-ship skipped, because the log
+    /// had its rid already, is named by none.
+    ///
+    /// # Errors
+    /// The log's facts cannot be read.
+    pub fn log_carries_through(&self, epoch: u64, through: u64) -> Result<bool, MetaError> {
+        super::read_faults::check("log_carries_through")?;
+        let r = self.db.read_tx();
+        let shipped = kv_u64(&r, self, &shipped_key(epoch))?.unwrap_or(0);
+        let applied = super::applied_pos_at(&r, &self.local)?
+            .filter(|p| p.epoch == epoch)
+            .map_or(0, |p| p.jseq);
+        let mut reached = shipped.max(applied);
+        while reached < through {
+            let next = reached + 1;
+            let Some(guard) = r
+                .range(
+                    &self.local,
+                    extent_key(epoch, 0).into_bytes()..=extent_key(epoch, next).into_bytes(),
+                )
+                .next_back()
+            else {
+                return Ok(false);
+            };
+            let (_, v) = guard.into_inner()?;
+            let last = std::str::from_utf8(&v)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    MetaError::Invalid(format!("a re-shipped extent of epoch {epoch}"))
+                })?;
+            if last < next {
+                return Ok(false);
+            }
+            reached = last;
+        }
+        Ok(true)
+    }
+
+    /// Whether the backup tail stored here for `epoch` has a row the log
+    /// neither carries nor settled: what this node still owes the log.
+    ///
+    /// # Errors
+    /// The tail or the log's facts cannot be read.
+    pub fn tail_owed(&self, epoch: u64) -> Result<bool, MetaError> {
+        super::read_faults::check("tail_owed")?;
+        let r = self.db.read_tx();
+        for guard in r.range(
+            &self.backup_tail,
+            tail_key(epoch, 0)..=tail_key(epoch, u64::MAX),
+        ) {
+            let (_, v) = guard.into_inner()?;
+            let row: BackupTx = crate::record::from_bytes_exact(&v)?;
+            if !row.records.is_empty() && log_settled_backup_tx(&r, self, epoch, &row)?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the transaction `(epoch, jseq)` (by the identity a member

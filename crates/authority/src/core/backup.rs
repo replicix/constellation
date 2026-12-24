@@ -1106,6 +1106,10 @@ pub(crate) struct BackupState {
     /// ADR-43: the open gate re-adopts this node's own lease, which names
     /// an inherited tail: its marker never carries the no-tail record.
     pub(crate) gate_names_tail: bool,
+    /// The lease of this gate names a tail that the gate does not re-ship and
+    /// that this node had not named at the same epoch before: nothing that
+    /// this tenure ships proves it uploaded, so the lease keeps the name.
+    pub(crate) gate_tail_missing: bool,
     /// Plan 43 C1-4: the extent of the tail the open gate re-ships (its
     /// marker's `TailFollowsThrough.through`).
     pub(crate) tail_through: u64,
@@ -7916,6 +7920,20 @@ impl Core {
                 // restart re-adoption writes a configuration that lists no
                 // backup, `Core::own_group_tail`): a TTL claimant fetches it
                 // from here. Kept, unsealed, until the lease stops naming it.
+                self.lease.note_object(&lease);
+                self.arm_backup_watch(now, out);
+            }
+            Some((lease, _))
+                if lease.holder == self.cfg.node_id
+                    && !lease.released
+                    && (lease.inherited_tail.is_some()
+                        || replica.tail_owed(role.epoch).unwrap_or(true)) =>
+            {
+                // This node's own lease, whose claim did not get to its
+                // upload: what is stored here is that claim's, whichever epoch
+                // the role is of (the last of those it collected, and the lease
+                // names the first). Discarding it would take every epoch of it.
+                // Kept until the next claim uploads it.
                 self.lease.note_object(&lease);
                 self.arm_backup_watch(now, out);
             }

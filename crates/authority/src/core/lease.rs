@@ -689,6 +689,17 @@ impl LeaseState {
             if !has_own {
                 let mut sources: Vec<(NodeId, Epoch, u64)> =
                     vec![(prev.holder, prev.epoch, prev.config_version)];
+                // (This node has no row of the epoch that it sealed. Its "no
+                // row" is no answer for the older tail that its lease names.)
+                if sealed_own
+                    && prev.backups.is_empty()
+                    && prev
+                        .inherited_tail
+                        .as_ref()
+                        .is_some_and(|t| t.epoch < prev.epoch)
+                {
+                    sources.clear();
+                }
                 match &prev.inherited_tail {
                     Some(t) if prev.backups.is_empty() => {
                         // A tail of the lease's own epoch (a restart

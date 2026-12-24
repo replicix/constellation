@@ -1998,3 +1998,61 @@ fn a_reshipped_transactions_extent_is_exact_and_survives_a_restart() {
         );
     }
 }
+
+/// A tail counts as uploaded only with every row of it in the log, in whatever
+/// order its re-ship went up, and not past its end or in another epoch.
+#[test]
+fn a_tail_is_in_the_log_only_with_every_row_of_it() {
+    let row = |first: u64, n: u64| {
+        let records = vec![
+            create(ROOT_INO, &format!("f{n}"), ino(n)),
+            LogRecord::Completed { rid: rid(1, n) },
+        ];
+        tx(first, first + 1, records)
+    };
+    let rows = [row(1, 1), row(3, 2), row(5, 3)];
+    let meta = Meta::open_in_memory().unwrap();
+    meta.backup_append(EPOCH_PREV, &rows).unwrap();
+    assert!(!meta.tail_owed(EPOCH_PREV + 1).unwrap(), "no such tail");
+    // (A marker that names the tail uploads no row of it.)
+    let marker = LogRecord::TailFollowsThrough {
+        prev_epoch: EPOCH_PREV,
+        through: 6,
+    };
+    meta.apply_segment(1, 2, &[marker], &Default::default())
+        .unwrap();
+    for (seq, i) in [(2, 0), (3, 2), (4, 1)] {
+        assert!(meta.tail_owed(EPOCH_PREV).unwrap(), "before {i}");
+        assert!(!meta.log_carries_through(EPOCH_PREV, 6).unwrap(), "{i}");
+        let t = &rows[i];
+        let mut records = vec![LogRecord::TailOf {
+            epoch: EPOCH_PREV,
+            jseq: t.first,
+            last: t.last,
+        }];
+        records.extend(t.records.iter().cloned());
+        meta.apply_segment(seq, 2, &records, &Default::default())
+            .unwrap();
+        assert!(meta.log_carries_through(EPOCH_PREV, 2).unwrap(), "{i}");
+    }
+    assert!(!meta.tail_owed(EPOCH_PREV).unwrap());
+    assert!(meta.log_carries_through(EPOCH_PREV, 6).unwrap());
+    assert!(!meta.log_carries_through(EPOCH_PREV, 7).unwrap());
+    assert!(!meta.log_carries_through(EPOCH_PREV + 2, 1).unwrap());
+}
+
+/// Rows that their own tenure shipped are in the log by its position alone.
+#[test]
+fn a_tail_that_its_own_epoch_shipped_is_in_the_log() {
+    let meta = Meta::open_in_memory().unwrap();
+    let ship = |seq, epoch, through| {
+        meta.apply_segment_rows(seq, epoch, through, &[], &[], &[], &Default::default())
+            .unwrap();
+    };
+    ship(1, EPOCH_PREV, 4);
+    assert!(meta.log_carries_through(EPOCH_PREV, 4).unwrap());
+    assert!(!meta.log_carries_through(EPOCH_PREV, 5).unwrap());
+    ship(2, EPOCH_PREV + 1, 1);
+    assert!(meta.log_carries_through(EPOCH_PREV, 4).unwrap());
+    assert!(!meta.log_carries_through(EPOCH_PREV, 5).unwrap());
+}

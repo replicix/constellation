@@ -139,15 +139,48 @@ impl Core {
     /// that took committed rows out of the journal sealing the tenure in the
     /// same transaction (b677, `Meta::strand_deposed`): such a lease is
     /// claimed as a sealed own claim, a takeover of the member copy at the
-    /// next epoch, never as a re-adoption over a journal without its rows.
-    pub(crate) fn kept_needed(&self, prev: &Lease) -> bool {
+    /// next epoch, never as a re-adoption over a journal without its rows. Such
+    /// a claim runs the phase for an older union that its lease names and this
+    /// node does not have ([`Self::older_tail_missing`]).
+    pub(crate) fn kept_needed(&self, prev: &Lease, replica: &dyn Replica) -> bool {
         !self.cfg.kept_fetch_skipped
             && self.cfg.p2p
             && prev.holder != 0
-            && (prev.holder != self.cfg.node_id || self.carrier_handed_over(prev))
+            && (prev.holder != self.cfg.node_id
+                || self.carrier_handed_over(prev)
+                || (self.older_tail_missing(prev, replica)
+                    && prev.inherited_tail.as_ref().is_some_and(|t| t.kept)))
             && !prev.released
             && !self.owner_reclaims(prev)
             && self.bk.kept_ready != Some(prev.renewal_key())
+    }
+
+    /// This node sealed its own lease `prev`, which names a tail of an older
+    /// epoch, and neither its store nor the log is known to have the rows: the
+    /// members that the lease names are asked, as by any other claimant.
+    /// (Unreadable: asked.)
+    pub(crate) fn older_tail_missing(&self, prev: &Lease, replica: &dyn Replica) -> bool {
+        let Some(t) = prev.inherited_tail.as_deref() else {
+            return false;
+        };
+        // Any stored tail that is owed counts, of whatever epoch: the tails of a
+        // claim are written before its role, and re-shipped in one transaction.
+        // So with only a later epoch stored, its rows contain the older ones
+        // that an earlier gate of this node took into its journal.
+        let stored = || {
+            let role = self.bk.role.filter(|r| r.epoch < prev.epoch);
+            role.is_some_and(|r| {
+                replica.tail_owed(r.epoch).unwrap_or(false)
+                    && replica.backup_acked(r.epoch).is_some_and(|hold| hold > 0)
+            }) || self
+                .kept_tails_readopted(Some(prev), replica)
+                .is_some_and(|tails| !tails.is_empty())
+        };
+        self.sealed_own_lease(prev)
+            && t.epoch < prev.epoch
+            && !self.own_copy_has_rows(prev.epoch, replica)
+            && !stored()
+            && !Self::tail_in_log(t, replica)
     }
 
     /// This node holds the lease `prev` and let the hold of the epoch that

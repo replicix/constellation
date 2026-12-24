@@ -391,7 +391,9 @@ the rows, which it says by the identity every re-shipped transaction opens
 with (`TailOf`: the journal that first held it): not until a marker or a
 lease read says something about the epoch. Without it, a successor that
 died before shipping would take the last copies of acknowledged rows with
-it.
+it. A holder that was sealed before that upload and takes its own lease back
+names the group again, and uploads the rows from its own copy; if it has no
+copy, it asks the group first.
 
 **Nothing committed is re-executed (plan 43 C1-4).** A row whose client was
 told it is committed (the group or the archive held it) is not replayed by
