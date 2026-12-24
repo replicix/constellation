@@ -1312,12 +1312,27 @@ pub fn gc(dir: &Path) -> std::io::Result<u64> {
         return Ok(0);
     }
     let mut reclaimed = 0u64;
+    let mut left = 0u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if let Ok(meta) = entry.metadata() {
-            reclaimed += meta.len();
+        let len = entry.metadata().map_or(0, |meta| meta.len());
+        match fs::remove_file(entry.path()) {
+            Ok(()) => reclaimed += len,
+            Err(error) => {
+                if left == 0 {
+                    tracing::warn!(
+                        path = %entry.path().display(),
+                        %error,
+                        "cannot remove a staging file that an earlier process left; \
+                         it takes up disk space until it is deleted"
+                    );
+                }
+                left += 1;
+            }
         }
-        let _ = fs::remove_file(entry.path());
+    }
+    if left > 1 {
+        tracing::warn!(files = left, "staging files left in place in all");
     }
     Ok(reclaimed)
 }
@@ -1753,6 +1768,13 @@ mod tests {
         // GC on an already-empty (or missing) dir is a clean no-op.
         assert_eq!(gc(&staging_dir).unwrap(), 0);
         assert_eq!(gc(&dir.path().join("never-existed")).unwrap(), 0);
+
+        // What cannot be removed (here: a directory) is not reclaimed, and
+        // does not keep the others.
+        fs::create_dir_all(staging_dir.join("8.0")).unwrap();
+        fs::write(staging_dir.join("9.0"), b"four").unwrap();
+        assert_eq!(gc(&staging_dir).unwrap(), 4);
+        assert!(staging_dir.join("8.0").exists() && !staging_dir.join("9.0").exists());
     }
 
     #[test]

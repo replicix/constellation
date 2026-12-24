@@ -1449,22 +1449,20 @@ impl DiskCache {
             })
     }
 
-    /// Where `hash`'s chunk file is, so a caller that was granted an
-    /// [`OpenPin`] can open it. Take the pin *first*: a pinned entry is
-    /// never evicted, so the path cannot be unlinked between the two
-    /// (the other order races with a prune).
     /// A new, already unlinked regular file in the cache directory: the
     /// filesystem every chunk file lives on, for a frontend's one-time
     /// check that its kernel accepts a file from there as a passthrough
     /// backing file (plan 38 Z3b). It never has a name a scan could see
     /// (a crash between the create and the unlink leaves a `.tmp` at the
-    /// root, which no scan reads either).
+    /// root, which no scan reads either; a process with the same id, as in
+    /// a container, removes it here).
     pub fn probe_file(&self) -> std::io::Result<fs::File> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = self
             .root
             .join(format!("passthrough-probe-{}-{n}.tmp", std::process::id()));
+        let _ = fs::remove_file(&path);
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1474,6 +1472,10 @@ impl DiskCache {
         Ok(file)
     }
 
+    /// Where `hash`'s chunk file is, so a caller that was granted an
+    /// [`OpenPin`] can open it. Take the pin *first*: a pinned entry is
+    /// never evicted, so the path cannot be unlinked between the two
+    /// (the other order races with a prune).
     pub fn chunk_path(&self, hash: &ChunkHash) -> PathBuf {
         self.path_for(hash)
     }
@@ -3180,6 +3182,14 @@ mod tests {
         assert_eq!(f.metadata().unwrap().nlink(), 0, "unlinked");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), before.len());
         assert_eq!(c.usage().used, 0);
+
+        // One that a process with this id left behind is not in the way.
+        for n in 0..100 {
+            let name = format!("passthrough-probe-{}-{n}.tmp", std::process::id());
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        c.probe_file().unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), before.len() + 99);
     }
 
     #[test]
