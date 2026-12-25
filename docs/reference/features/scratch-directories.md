@@ -61,10 +61,12 @@ mutation containing its stable inode number, attributes, manifest, and size.
 Chunk keys are content-addressed, so bytes already present in S3 are reused.
 
 If the destination already contains a regular file with an identical
-manifest, Publish is treated as already satisfied. No duplicate namespace or
+manifest and size, and the same owner, group, mode, and xattrs, Publish is
+treated as already satisfied, whatever the times are. No duplicate namespace or
 manifest records are appended. The scratch file's inode number then belongs to
 no file: a descriptor that was open during the rename answers `ESTALE` for what
-is written through it afterwards.
+is written through it afterwards. If any of these differs, the file is replaced,
+and has the scratch file's.
 
 While the rename runs, the file does not change. A write, truncate, `fsync`,
 close, `chmod` or `setxattr` of it, through any mount of the node, waits for the

@@ -827,8 +827,22 @@ impl Meta {
                 .as_ref()
                 .map(|p| ns::resolve_payload(&tx, &self.blobs, p))
                 .transpose()?;
-            if old_manifest.as_deref() == Some(manifest) {
-                return Ok(());
+            // What is there already, but perhaps for its times: many nodes
+            // publish the same result into a shared cache, or a rename whose
+            // publish had run is made again. Nothing is written then. With
+            // another owner, mode or xattr it is another file.
+            let there = (old_rec.attrs.mode, old_rec.attrs.uid, old_rec.attrs.gid);
+            if old_manifest.as_deref() == Some(manifest)
+                && old_rec.attrs.size == size
+                && there == (mask_mode(mode), uid, gid)
+            {
+                let mut have = ns::all_xattrs(&tx, &self.ns, &self.blobs, &old_rec, old.ino)?;
+                let mut wanted = xattrs.to_vec();
+                have.sort();
+                wanted.sort();
+                if have == wanted {
+                    return Ok(());
+                }
             }
             let t = now_ns();
             ns::remove_dentry(&mut tx, &self.ns, dirty, parent, name, old.ino)?;
@@ -2345,29 +2359,34 @@ impl MetaStore for Meta {
         Ok(())
     }
 
+    /// The inode can be back in the namespace: a scratch file published twice (see
+    /// `publish_file`). The indexes, the atime and an unreported divergence are the
+    /// live file's then, and stay.
     fn reap_orphan(&self, ino: Ino) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         if let Some(v) = tx.get(&self.orphans, ino.to_be_bytes())? {
-            let rec = InodeRecord::decode(&v)?;
-            let manifest = rec
-                .manifest
-                .as_ref()
-                .map(|p| ns::resolve_payload(&tx, &self.blobs, p))
-                .transpose()?;
-            misc::track_manifest_transition_tx(
-                &mut tx,
-                &self.chunk_ref,
-                &self.chunk_ref_by_ino,
-                ino,
-                manifest.as_deref(),
-                None,
-            )?;
+            if ns::get_inode_record(&tx, &self.ns, ino)?.is_none() {
+                let rec = InodeRecord::decode(&v)?;
+                let manifest = rec
+                    .manifest
+                    .as_ref()
+                    .map(|p| ns::resolve_payload(&tx, &self.blobs, p))
+                    .transpose()?;
+                misc::track_manifest_transition_tx(
+                    &mut tx,
+                    &self.chunk_ref,
+                    &self.chunk_ref_by_ino,
+                    ino,
+                    manifest.as_deref(),
+                    None,
+                )?;
+                atime::remove_atime_tx(&mut tx, &self.atime, ino);
+                // ADR-87: an unreported divergence of a write to an inode that
+                // is gone for good has nobody left to report to.
+                tx.remove(&self.local, crate::store::spec::fwd_diverged_key(ino));
+            }
             tx.remove(&self.orphans, ino.to_be_bytes());
             ns::clear_orphan_xattrs(&mut tx, &self.orphans, ino)?;
-            atime::remove_atime_tx(&mut tx, &self.atime, ino);
-            // ADR-87: an unreported divergence of a write to an inode that
-            // is gone for good has nobody left to report to.
-            tx.remove(&self.local, crate::store::spec::fwd_diverged_key(ino));
         }
         tx.commit()?;
         Ok(())

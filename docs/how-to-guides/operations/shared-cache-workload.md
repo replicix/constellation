@@ -69,7 +69,9 @@ forwarding already handle active writers without requiring a long idle timer.
 - Mount startup purges local scratch entries. Scratch is not recovery storage.
 - Concurrent Publish to an already-identical destination deduplicates by
   manifest; different content follows normal destination replacement and
-  lease ordering.
+  lease ordering. The owner, mode, and xattrs must be the same too: publish as
+  one user with one umask, or each Publish replaces the file and writes log
+  records.
 
 See [Scratch directories](../../reference/features/scratch-directories.md) and
 [Forwarded mutations](../../reference/features/forwarded-mutations.md).

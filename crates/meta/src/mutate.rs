@@ -1462,6 +1462,124 @@ mod tests {
         assert_eq!(ino_at(&m, ROOT_INO, "free"), Some(ino));
     }
 
+    /// A file published over one with the same content is skipped only if the
+    /// owner, the mode and the xattrs are the same too. Else it takes the
+    /// place of the other, as after any rename.
+    #[test]
+    fn publish_over_the_same_content_is_skipped_only_if_nothing_else_differs() {
+        type File<'a> = (u32, u32, u32, &'a [(&'a str, &'a [u8])]);
+        let m = Meta::open_in_memory().unwrap();
+        let publish = |n: u64, (mode, uid, gid, xattrs): File| MutateOp::Publish {
+            ino: (1 << 40) | n,
+            parent: ROOT_INO,
+            name: "f".into(),
+            mode,
+            uid,
+            gid,
+            mtime_ns: n as i64,
+            manifest: b"M".to_vec(),
+            size: 1,
+            xattrs: (xattrs.iter().map(|(k, v)| (k.to_string(), v.to_vec()))).collect(),
+            noreplace: false,
+        };
+        let all = |n: u64| {
+            let ino = (1 << 40) | n;
+            let a = m.getattr(ino).unwrap().unwrap();
+            let xattrs: Vec<_> = (m.list_xattrs(ino).unwrap().into_iter())
+                .map(|name| (m.get_xattr(ino, &name).unwrap().unwrap(), name))
+                .collect();
+            (a.mode & 0o7777, a.uid, a.gid, a.mtime_ns, a.nlink, xattrs)
+        };
+        let first: File = (0o644, 7, 8, &[("user.a", b"1"), ("user.b", b"2")]);
+        execute(&m, &publish(1, first), None).unwrap();
+        m.link((1 << 40) | 1, ROOT_INO, "other").unwrap();
+
+        // The same but for its times: nothing is written, whoever sends it,
+        // in whatever order it names the xattrs.
+        let turned: File = (0o644, 7, 8, &[("user.b", b"2"), ("user.a", b"1")]);
+        for (n, file) in [(1, first), (2, first), (3, turned)] {
+            assert!(execute(&m, &publish(n, file), None).unwrap().is_empty());
+            assert_eq!(ino_at(&m, ROOT_INO, "f"), Some((1 << 40) | 1));
+        }
+
+        let one: File = (0o600, 9, 9, &[("user.a", b"1")]);
+        let files: [File; 7] = [
+            (0o600, 7, 8, first.3),
+            (0o600, 9, 8, first.3),
+            (0o600, 9, 9, first.3),
+            (0o600, 9, 9, &[("user.a", b"1"), ("user.b", b"3")]),
+            one,
+            (0o600, 9, 9, &[("user.c", b"1")]),
+            (0o600, 9, 9, &[]),
+        ];
+        for (n, file) in (10..).zip(files) {
+            execute(&m, &publish(n, file), None).unwrap();
+            assert_eq!(ino_at(&m, ROOT_INO, "f"), Some((1 << 40) | n));
+            let mut xattrs: Vec<_> = (file.3.iter())
+                .map(|(k, v)| (v.to_vec(), k.to_string()))
+                .collect();
+            xattrs.sort();
+            let mut is = all(n);
+            is.5.sort();
+            let want = (file.0, file.1, file.2, n as i64, 1, xattrs);
+            assert_eq!(is, want, "{n}");
+            // One file, and the first one under its other name.
+            assert_eq!(m.usage_bytes_files(), (2, 2), "{n}");
+        }
+        // The replaced file's other name still is what it was.
+        assert_eq!(ino_at(&m, ROOT_INO, "other"), Some((1 << 40) | 1));
+        let kept = all(1);
+        assert_eq!((kept.0, kept.4), (0o644, 1));
+
+        // The publish of a rename had run though the rename failed. The file
+        // is given another mode, and renamed again.
+        execute(&m, &publish(16, (0o640, 9, 9, &[])), None).unwrap();
+        assert_eq!(ino_at(&m, ROOT_INO, "f"), Some((1 << 40) | 16));
+        assert_eq!(all(16).0, 0o640);
+    }
+
+    /// A file published twice under one inode number, with another mode the
+    /// second time, replaces itself. The orphan that leaves is reaped without
+    /// harm to the file.
+    #[test]
+    fn a_file_published_twice_outlives_the_reaping_of_its_first_record() {
+        use constellation_fs_core::Manifest;
+        use replicix_chunkfmt::ChunkHash;
+        let m = Meta::open_in_memory().unwrap();
+        let ino = (1 << 40) | 7;
+        let chunk = ChunkHash::of(b"content");
+        let chunks = [(0u64, chunk)].into_iter().collect();
+        let (manifest, _) = Manifest::from_sparse_chunks(4096, 7, chunks, 64, ChunkHash::of);
+        let manifest = manifest.encode();
+        for mode in [0o644, 0o600] {
+            let publish = MutateOp::Publish {
+                ino,
+                parent: ROOT_INO,
+                name: "f".into(),
+                mode,
+                uid: 0,
+                gid: 0,
+                mtime_ns: 5,
+                manifest: manifest.clone(),
+                size: 7,
+                xattrs: vec![("user.a".into(), b"1".to_vec())],
+                noreplace: false,
+            };
+            execute(&m, &publish, None).unwrap();
+        }
+        assert_eq!(m.orphans().unwrap(), vec![ino]);
+        let before = m.getattr(ino).unwrap().unwrap();
+        m.reap_orphan(ino).unwrap();
+        assert_eq!(m.orphans().unwrap(), Vec::<Ino>::new());
+        assert_eq!(ino_at(&m, ROOT_INO, "f"), Some(ino));
+        let after = m.getattr(ino).unwrap().unwrap();
+        assert_eq!((after.mode & 0o7777, after.size), (0o600, 7));
+        assert_eq!(after.atime_ns, before.atime_ns);
+        assert_eq!(m.manifest(ino).unwrap(), Some(manifest));
+        assert!(m.get_xattr(ino, "user.a").unwrap().is_some());
+        assert!(m.chunk_ref_any(&chunk).unwrap(), "no index row");
+    }
+
     #[test]
     fn exchange_replay_skips_when_an_entry_is_gone() {
         let m = Meta::open_in_memory().unwrap();

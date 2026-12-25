@@ -1219,6 +1219,39 @@ fn lookup_and_create_of_an_existing_file_report_the_pending_size() {
     c.close(ino, o.fh).unwrap();
 }
 
+/// `mv tmp/f f` of a file only its owner may read, over one with the same
+/// content that all may read: `f` is the private one then.
+#[test]
+fn a_scratch_file_renamed_over_the_same_content_keeps_its_mode() {
+    let c = client();
+    let scratch = c.mkdir(ROOT_INO, "tmp").unwrap().attr.ino;
+    let mark = SetXattrFlags::default();
+    c.setxattr(scratch, constellation_meta::SCRATCH_XATTR, b"1", mark)
+        .unwrap();
+    let write = |parent: Ino, mode: u32| {
+        let flags = OpenFlags::READ | OpenFlags::WRITE;
+        let cx = c.cx(OpKind::Create);
+        let (e, o) = Blocking::run(|r| {
+            (c.view).create(&cx, parent, Name::new("f"), mode, flags, OpenOwner::NONE, r)
+        })
+        .unwrap();
+        c.write(e.attr.ino, o.fh, 0, b"secret").unwrap();
+        c.close(e.attr.ino, o.fh).unwrap();
+        e.attr.ino
+    };
+    write(ROOT_INO, 0o100644);
+    let private = write(scratch, 0o100600);
+    c.rename(scratch, "f", ROOT_INO, "f").unwrap();
+    let attr = c.lookup(ROOT_INO, "f").unwrap().attr;
+    assert_eq!((attr.ino, attr.mode & 0o7777), (private, 0o600));
+    assert_eq!(code(c.lookup(scratch, "f")), Code::NotFound);
+    // With nothing but its times different, `f` stays the file it is.
+    write(scratch, 0o100600);
+    c.rename(scratch, "f", ROOT_INO, "f").unwrap();
+    assert_eq!(c.lookup(ROOT_INO, "f").unwrap().attr.ino, private);
+    assert_eq!(code(c.lookup(scratch, "f")), Code::NotFound);
+}
+
 /// Whether a directory is a scratch one cannot be read: the op fails, in
 /// neither namespace. Fails before: it ran in the shared one, for every node.
 #[test]
