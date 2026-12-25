@@ -909,12 +909,13 @@ impl View {
             ws.changed();
             return Ok(());
         }
-        let session = self.writes.lock(ino).get(&ino).map(|state| state.file_len);
-        let old_size = match session {
-            Some(len) => len,
-            None => committed.size(),
-        };
         let manifest = committed.manifest;
+        // The length is the session's, and is decided in the hold that sets it:
+        // one read before would give the file back what another node's truncate
+        // cut off in between.
+        let mut writes = self.writes.lock(ino);
+        let ws = self.write_state(&mut writes, ino, &manifest)?;
+        let old_size = ws.file_len;
         let new_size = if keep_size {
             old_size
         } else {
@@ -941,38 +942,36 @@ impl View {
 
         let effective_end = end.min(new_size);
         if offset >= effective_end {
-            return stamp();
+            ws.changed();
+            return Ok(());
         }
         let chunk_size = u64::from(self.chunk_size);
         let full_start = offset.div_ceil(chunk_size);
         let full_end = effective_end / chunk_size;
-        {
-            let mut writes = self.writes.lock(ino);
-            let ws = self.write_state(&mut writes, ino, &manifest)?;
-            if new_size > ws.file_len {
-                ws.staging
-                    .set_len_sparse(new_size)
-                    .map_err(|error| staging_code(&error))?;
-                ws.file_len = new_size;
-            }
-            if full_start < full_end {
-                ws.sealed_zeros
-                    .retain(|index| *index < full_start || *index >= full_end);
-                ws.note_zeroed(full_start, full_end);
-                let sealed: Vec<_> = ws
-                    .sealed
-                    .keys()
-                    .copied()
-                    .filter(|index| *index >= full_start && *index < full_end)
-                    .collect();
-                for index in sealed {
-                    self.unseal(ws, ino, index)?;
-                }
-                ws.staging.release_chunks(full_start, full_end);
-                ws.staged_base
-                    .retain(|index, _| *index < full_start || *index >= full_end);
-            }
+        if new_size > old_size {
+            ws.staging
+                .set_len_sparse(new_size)
+                .map_err(|error| staging_code(&error))?;
+            ws.file_len = new_size;
         }
+        if full_start < full_end {
+            ws.sealed_zeros
+                .retain(|index| *index < full_start || *index >= full_end);
+            ws.note_zeroed(full_start, full_end);
+            let sealed: Vec<_> = ws
+                .sealed
+                .keys()
+                .copied()
+                .filter(|index| *index >= full_start && *index < full_end)
+                .collect();
+            for index in sealed {
+                self.unseal(ws, ino, index)?;
+            }
+            ws.staging.release_chunks(full_start, full_end);
+            ws.staged_base
+                .retain(|index, _| *index < full_start || *index >= full_end);
+        }
+        drop(writes);
 
         // Boundary chunks remain ordinary data chunks after zeroing the
         // selected bytes. At most two chunk-sized buffers are materialized.

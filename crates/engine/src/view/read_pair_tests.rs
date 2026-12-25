@@ -178,3 +178,81 @@ fn an_allocation_that_an_append_overtakes_cuts_nothing() {
         }
     }
 }
+
+/// Another node cuts the file while a hole is punched or a range is zeroed
+/// here: what it cut off does not come back, with `KEEP_SIZE` the length
+/// neither. Of a `truncate` the size alone may be there yet; it arrives
+/// between the look at the file and the start of the write session.
+#[test]
+fn a_hole_that_a_truncate_overtakes_brings_nothing_back() {
+    let left = CHUNK as u64;
+    for mode in [FallocateMode::PUNCH_HOLE, FallocateMode::ZERO_RANGE] {
+        for size_alone in [true, false] {
+            let n = nodes();
+            let (there, meta, ino) = (n.there.clone(), n.s.meta.clone(), n.ino);
+            let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cuts = cut.clone();
+            before_read("manifest", move || {
+                before_read("getattr", move || {
+                    if size_alone {
+                        meta.setattr(ino, None, None, None, Some(left), None, None)
+                            .unwrap();
+                    } else {
+                        there.truncate(ino, left).unwrap();
+                        there.flush_inode(ino, false).unwrap();
+                    }
+                    cuts.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            });
+            n.here
+                .do_fallocate(ino, 0, 4, mode | FallocateMode::KEEP_SIZE)
+                .unwrap();
+            for what in READS {
+                before_read(what, || {});
+            }
+            assert!(cut.load(std::sync::atomic::Ordering::SeqCst));
+            n.here.flush_inode(ino, false).unwrap();
+            let mut expected = old()[..CHUNK].to_vec();
+            expected[..4].fill(0);
+            let got = read_all(&n.here, ino);
+            assert_eq!(got, expected, "{mode:?}, size alone: {size_alone}");
+        }
+    }
+}
+
+/// The same in a file that a truncate has made longer than its content: cut
+/// there, but not below the content, it keeps its manifest, so nothing at the
+/// commit here tells of the cut.
+#[test]
+fn a_hole_that_a_cut_above_the_content_overtakes_leaves_the_cut() {
+    let (long, cut_to) = (6 * CHUNK, 5 * CHUNK);
+    for mode in [FallocateMode::PUNCH_HOLE, FallocateMode::ZERO_RANGE] {
+        let n = nodes();
+        let (meta, ino) = (n.s.meta.clone(), n.ino);
+        let set_size = move |size: usize| {
+            meta.setattr(ino, None, None, None, Some(size as u64), None, None)
+                .unwrap();
+        };
+        set_size(long);
+        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cuts = cut.clone();
+        before_read("manifest", move || {
+            before_read("getattr", move || {
+                set_size(cut_to);
+                cuts.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        });
+        n.here
+            .do_fallocate(ino, 0, 4, mode | FallocateMode::KEEP_SIZE)
+            .unwrap();
+        for what in READS {
+            before_read(what, || {});
+        }
+        assert!(cut.load(std::sync::atomic::Ordering::SeqCst));
+        n.here.flush_inode(ino, false).unwrap();
+        let mut expected = old();
+        expected[..4].fill(0);
+        expected.resize(cut_to, 0);
+        assert_eq!(read_all(&n.here, ino), expected, "{mode:?}");
+    }
+}

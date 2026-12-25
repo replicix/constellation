@@ -1,6 +1,7 @@
 use super::*;
 use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::DEFAULT_CHUNK_SIZE;
+use constellation_vfs::FallocateMode;
 use object_store::memory::InMemory;
 use tempfile::TempDir;
 
@@ -698,6 +699,27 @@ fn quota_check_under_cap_ok_over_cap_enospc() {
     // Shrinking never grows past the cap: pending growth is zero once
     // the intended length is at or below the committed size.
     assert!(fs.quota_check(f.ino, 10).is_ok());
+}
+
+/// A zeroed range that makes the file longer than the quota allows is refused,
+/// and leaves the file as it was. (Of whole chunks: nothing is written then,
+/// and no write is refused for it.)
+#[test]
+fn zeroing_past_the_quota_is_refused() {
+    let chunk = u64::from(DEFAULT_CHUNK_SIZE);
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    meta.set_quota(Some(2 * chunk)).unwrap();
+    let ino = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+    let (fs, _tmpdir) = test_fs(meta.clone());
+    fs.do_write(ino, 0, &[7; 40]).unwrap();
+    for (chunks, done, size) in [(2, Err(Code::NoSpace), 40), (1, Ok(()), 2 * chunk)] {
+        fs.flush_inode(ino, false).unwrap();
+        View::invalidate_quota_cache(&fs.quota_cache);
+        let zeroed = fs.do_fallocate(ino, chunk, chunks * chunk, FallocateMode::ZERO_RANGE);
+        assert_eq!(zeroed, done);
+        fs.flush_inode(ino, false).unwrap();
+        assert_eq!(meta.getattr(ino).unwrap().unwrap().size, size);
+    }
 }
 
 /// The committed length is `inode.size`, not the manifest's: after a

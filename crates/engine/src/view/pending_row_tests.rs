@@ -835,6 +835,28 @@ fn a_failed_fallocate_stamps_nothing() {
     );
 }
 
+/// A punch or a zeroing past the end changes no byte and no size, and still
+/// the file's times, at the next commit.
+#[test]
+fn a_fallocate_past_the_end_changes_the_times() {
+    for mode in [FallocateMode::PUNCH_HOLE, FallocateMode::ZERO_RANGE] {
+        let e = env();
+        let ino = e.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        e.fs.do_write(ino, 0, &[7; 40]).unwrap();
+        e.fs.flush_inode(ino, false).unwrap();
+        let before = e.meta.getattr(ino).unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mode = mode | FallocateMode::KEEP_SIZE;
+        e.fs.do_fallocate(ino, 1 << 20, 4096, mode).unwrap();
+        e.fs.flush_inode(ino, false).unwrap();
+        let after = e.meta.getattr(ino).unwrap().unwrap();
+        assert!(after.mtime_ns > before.mtime_ns, "{mode:?}");
+        assert!(after.ctime_ns > before.ctime_ns, "{mode:?}");
+        assert_eq!(after.size, 40);
+        assert_eq!(read_whole(&e, ino), [7; 40]);
+    }
+}
+
 // ---- `repair drop-held` and the write sessions that name a lost chunk ----
 
 /// A write session that sealed a chunk `repair drop-held` then gave up on
