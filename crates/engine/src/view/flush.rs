@@ -1058,6 +1058,27 @@ impl View {
         }
     }
 
+    /// The scratch file `ino` lost its name, or its last descriptor in this
+    /// view: without either it goes, with what was written to it.
+    pub(super) fn scratch_unnamed(&self, ino: Ino) {
+        let open = self.opens.lock().unwrap().contains_key(&ino)
+            || self
+                .holds
+                .as_ref()
+                .is_some_and(|h| h.sources().has_handle(ino));
+        if open {
+            return;
+        }
+        match self.meta.scratch_forget(ino) {
+            Ok(true) => {
+                self.drop_writes(ino);
+                self.scratch_gone(ino);
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(ino, %error, "a removed scratch file stays until a mount"),
+        }
+    }
+
     /// The scratch file `ino` was removed or published.
     pub(super) fn scratch_gone(&self, ino: Ino) {
         self.cache.keep_named(ino, Vec::new());

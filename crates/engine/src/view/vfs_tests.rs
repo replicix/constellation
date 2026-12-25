@@ -2990,3 +2990,29 @@ fn a_scratch_file_published_before_its_close_keeps_its_bytes() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+
+/// A scratch file that is removed while it is open stays for its descriptors,
+/// as any other: the usual temporary file. Fails before: what was written
+/// after the unlink answered `ESTALE` at the close, and a descriptor read an
+/// empty file.
+#[test]
+fn an_unlinked_scratch_file_stays_for_its_descriptors() {
+    let c = client();
+    let tmp = scratch_root(&c);
+    let ino = c.put(tmp, "f", b"abcdef");
+    let reader = c.open(ino, OpenFlags::READ).unwrap();
+    let writer = c.open(ino, OpenFlags::WRITE).unwrap();
+    c.unlink(tmp, "f").unwrap();
+    assert_eq!(code(c.lookup(tmp, "f")), Code::NotFound);
+    assert_eq!(c.getattr(ino).unwrap().nlink, 0);
+    assert_eq!(c.read(ino, reader.fh, 0, 9).unwrap(), b"abcdef");
+    c.write(ino, writer.fh, 0, b"ABC").unwrap();
+    c.close(ino, writer.fh).unwrap();
+    assert_eq!(c.read(ino, reader.fh, 0, 9).unwrap(), b"ABCdef");
+    c.close(ino, reader.fh).unwrap();
+    assert!(c._meta.scratch_getattr(ino).unwrap().is_none(), "kept");
+
+    let closed = c.put(tmp, "g", b"x");
+    c.unlink(tmp, "g").unwrap();
+    assert!(c._meta.scratch_getattr(closed).unwrap().is_none(), "kept");
+}

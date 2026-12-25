@@ -19,7 +19,7 @@ use constellation_fs_core::types::now_ns;
 use constellation_fs_core::{FileAttr, Ino};
 use constellation_mtree::keys;
 use constellation_mtree::record::{Attrs, InodeRecord, Kind};
-use fjall::Readable;
+use fjall::{Readable, SingleWriterWriteTx};
 
 impl Meta {
     /// Whether the names under `ino` are this node's private scratch ones: a
@@ -150,6 +150,51 @@ impl Meta {
         ns::clear_spilled_xattrs(&mut tx, &self.scratch, ns::Dirty::Untracked, d.ino)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Remove the name `name` of a scratch file. The file itself, `nlink` 0
+    /// now, stays for its open descriptors, until [`Self::scratch_forget`] or
+    /// the next mount.
+    pub fn scratch_remove_name(&self, parent: Ino, name: &str) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let Some(d) = ns::get_dentry_record(&tx, &self.scratch, parent, name)? else {
+            return Err(MetaError::NoEntry);
+        };
+        self.scratch_unname_tx(&mut tx, parent, name, d.ino)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn scratch_unname_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        parent: Ino,
+        name: &str,
+        ino: Ino,
+    ) -> Result<(), MetaError> {
+        let untracked = ns::Dirty::Untracked;
+        ns::remove_dentry(tx, &self.scratch, untracked, parent, name, ino)?;
+        let Some(mut rec) = ns::get_inode_record(tx, &self.scratch, ino)? else {
+            return Err(MetaError::NoEnt(ino));
+        };
+        let before = rec.attrs;
+        rec.attrs.nlink = 0;
+        rec.attrs.ctime_ns = now_ns();
+        // (No name is left whose copy of the attributes would change.)
+        ns::put_inode_record(tx, &self.scratch, untracked, ino, &rec, Some(before))
+    }
+
+    /// Drop the scratch file `ino` if it has no name any more.
+    pub fn scratch_forget(&self, ino: Ino) -> Result<bool, MetaError> {
+        let mut tx = self.db.write_tx();
+        match ns::get_inode_record(&tx, &self.scratch, ino)? {
+            Some(rec) if rec.attrs.nlink == 0 => {}
+            _ => return Ok(false),
+        }
+        tx.remove(&self.scratch, keys::inode(ino));
+        ns::clear_spilled_xattrs(&mut tx, &self.scratch, ns::Dirty::Untracked, ino)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn scratch_rename(

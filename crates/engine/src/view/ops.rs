@@ -922,8 +922,8 @@ impl Vfs for View {
                 Ok(Some(attr)) if attr.kind == InodeKind::Dir => Err(Code::IsDir),
                 Ok(Some(attr)) => self
                     .meta
-                    .scratch_unlink(parent, &name)
-                    .map(|()| self.scratch_gone(attr.ino))
+                    .scratch_remove_name(parent, &name)
+                    .map(|()| self.scratch_unnamed(attr.ino))
                     .map_err(|e| e.code()),
                 Ok(None) => Err(Code::NotFound),
                 Err(e) => Err(e.code()),
@@ -2043,6 +2043,9 @@ impl Vfs for View {
         // view — as `unlink`'s reap already asked every view (84a59be) —
         // and this view's session, which nothing in this view reaches any
         // more, goes.
+        if last && matches!(self.meta.scratch_getattr(ino), Ok(Some(attr)) if attr.nlink == 0) {
+            self.scratch_unnamed(ino);
+        }
         let reap = last && !self.unlinked_referenced(ino);
         let orphan = reap && self.orphaned(ino);
         if orphan || (reap && self.unlinked(ino) && flush_result == Err(Code::Stale)) {
