@@ -1806,7 +1806,12 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   the object. The way out is to restore it, or `constellation repair
   designation`, which shows what is left, keeps a copy under `quarantine/` and
   writes a released designation over exactly the version copied. The root then
-  takes the path back as after `online`.
+  takes the path back as after `online`. `status` lists every damaged object.
+  Until then, while the node goes online with another of its paths, the root
+  asks for that one only. If the node can only give all of them back at once
+  (its stream has stopped, or lost a row), the damaged one goes too, and a root
+  that started after the damage does not delegate it again before the repair:
+  nothing acknowledged is lost, but the node cannot write there offline.
 - `offline --ro` grants a read guarantee (a pin) without write authority
   and creates no delegation.
 

@@ -104751,6 +104751,143 @@ mod step5_sticky_release {
         assert_eq!(h.core.deleg_view().standing, []);
     }
 
+    /// Node 3 has two designated directories. The object of `/d2` is damaged,
+    /// `/d1` is released, and node 3 has lost a row that its last one needs, so
+    /// it can only end its stream, `/d2` with it. The root keeps the row that
+    /// was acknowledged, also if it comes after the release. It delegates `/d2`
+    /// again once the object is repaired, not before.
+    #[test]
+    fn a_stream_that_can_only_end_takes_a_damaged_designation_along_until_the_repair() {
+        let (mut root, d1, d2) = root_with_two_dirs();
+        root.step(roster_ev(vec![1, 2, 3], WaitMs(i64::MAX)));
+        let sync = |root: &mut Harness, op, entries, damaged| {
+            let req = Control::SyncDesignations { entries, damaged };
+            root.step(Event::Control { op: OpId(op), req })
+        };
+        sync(&mut root, 900, vec![(d1, 3), (d2, 3)], vec![]);
+        let gen = root.meta.delegation_table().get(d2).expect("d2").gen;
+
+        let mut node = Harness::new(3);
+        node.core.cfg.delegation = true;
+        node.core.cfg.p2p = true;
+        node.core.lease.cached_holder = Some(1);
+        let mut records: Vec<LogRecord> = [("d1", d1), ("d2", d2)]
+            .into_iter()
+            .map(|(name, ino)| LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: name.into(),
+                ino,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            })
+            .collect();
+        let grant = |dir| constellation_meta::SubtreeGrant {
+            dir,
+            kind: SubtreeKind::Designated,
+        };
+        records.push(LogRecord::DelegateNode {
+            node: 3,
+            gen,
+            dirs: vec![grant(d1), grant(d2)],
+        });
+        let tx = constellation_meta::BackupTx {
+            first: 1,
+            last: 3,
+            records,
+            origin: (0, 0),
+        };
+        Replica::install_streamed(
+            &node.meta,
+            1,
+            1,
+            tx.first,
+            tx.last,
+            &tx.records,
+            true,
+            tx.origin,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        node.core.delegation_sync(node.clk(), &node.meta, &mut out);
+        for n in 1..=2 {
+            let op = MutateOp::Create {
+                parent: d2,
+                name: format!("r{n}"),
+                ino: node.meta.allocate_ino(d2).unwrap(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            };
+            let rid = Rid {
+                node: 3,
+                incarnation: 1,
+                seq: n,
+            };
+            let tag = constellation_meta::locks::LockTag::NONE;
+            let deps = Default::default();
+            node.meta
+                .delegate_execute(&op, Some(rid), gen, deps, &tag, Now::same(0))
+                .unwrap();
+        }
+        // (Row 2 depends on the lost one: it was never acknowledged.)
+        node.core.dl.mine.get_mut(&gen).unwrap().lost_from = Some(2);
+        let acknowledged = Replica::journal_txs_from(&node.meta, 0, usize::MAX)
+            .into_iter()
+            .find(|tx| tx.origin == (gen, 1))
+            .expect("row 1");
+
+        let damaged = vec![constellation_store_s3::designation::path_hash("/d2")];
+        let out = sync(&mut root, 901, vec![], damaged.clone());
+        let request = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| match m {
+                PeerMsg::ReleaseRequest { dirs, .. } if to == 3 => {
+                    assert_eq!(*dirs, [d1]);
+                    Some(m.clone())
+                }
+                _ => None,
+            })
+            .expect("d1 is asked for");
+        let out = node.step(Event::Peer {
+            from: 1,
+            msg: request,
+        });
+        let note = release_note_to(&out, 1).unwrap_or_else(|| panic!("no release: {out:?}"));
+        assert_eq!(note.end_at, Some(1), "{note:?}");
+        assert!(note.dirs.contains(&d1) && note.dirs.contains(&d2));
+
+        // The release is there first: the root waits for the row.
+        deliver_stream(&mut root, 3, gen, Vec::new(), Some(note));
+        assert!(!root.core.dl.gens[&gen].ended);
+        let row = constellation_meta::DelegateTx {
+            idx: 1,
+            rid: Some(Rid {
+                node: 3,
+                incarnation: 1,
+                seq: 1,
+            }),
+            records: acknowledged.records,
+            deps: constellation_meta::Position::ZERO,
+        };
+        deliver_stream(&mut root, 3, gen, vec![row], None);
+        assert!(root.core.dl.gens.get(&gen).is_none_or(|g| g.ended));
+        let there = |path: &str| root.meta.resolve_path(path).unwrap().is_some();
+        assert!(there("/d2/r1"), "an acknowledged change was lost");
+        assert!(!there("/d2/r2"));
+        assert!(root.meta.delegation_table().get(d2).is_none());
+
+        root.archive_lands();
+        sync(&mut root, 902, vec![], damaged);
+        assert!(root.meta.delegation_table().get(d2).is_none());
+        sync(&mut root, 903, vec![(d2, 3)], vec![]);
+        let table = root.meta.delegation_table();
+        let again = table.get(d2).expect("delegated again");
+        assert!(again.designated() && again.node == 3 && again.gen != gen);
+        assert!(table.get(d1).is_none());
+    }
+
     /// Plan 46 M1.3 step 17: a sticky holder's own leave records `Leave`
     /// once its release row is journaled; `release_why` is cleared after,
     /// so a later recall of the root does not count as a leave.
