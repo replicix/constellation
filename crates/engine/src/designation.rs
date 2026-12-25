@@ -112,6 +112,12 @@ impl DesignationManager {
         self.view.lock().unwrap().live.clone().unwrap_or_default()
     }
 
+    /// What the last read says of each damaged designation.
+    pub fn damaged(&self) -> Vec<String> {
+        let view = self.view.lock().unwrap();
+        view.damaged.iter().map(|d| d.to_string()).collect()
+    }
+
     /// Every active designation of `node`, for whoever acts on there being none.
     /// An error if the last read failed, and if a damaged one may be `node`'s.
     pub fn held_by(&self, node: u64) -> Result<Vec<Designation>, String> {
@@ -377,6 +383,10 @@ mod tests {
         store.put(&key, body.into()).await.unwrap();
 
         assert_eq!(m.online("/b").await.unwrap(), "/b back online");
+        let damaged = m.damaged();
+        assert_eq!(damaged.len(), 1);
+        assert!(damaged[0].contains(&key.to_string()), "{damaged:?}");
+        assert!(damaged[0].contains("\"/a\", made by node 1"), "{damaged:?}");
         assert_eq!(m.delegation_entries(), Some((vec![(a, 1)], vec![hash])));
         for force in [false, true] {
             crate::leave::prepare_admin_leave(&m, 2, force)

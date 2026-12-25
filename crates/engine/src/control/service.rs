@@ -542,6 +542,7 @@ impl EngineControl {
             p2p,
             pins: self.list_pins(),
             designations,
+            damaged_designations: self.designations.damaged(),
             epoch,
             reintegration: self.reintegration.snapshot(
                 if matches!(

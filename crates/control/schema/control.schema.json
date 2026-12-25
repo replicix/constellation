@@ -10898,6 +10898,13 @@
           "$ref": "#/$defs/CtoStatus",
           "description": "Plan 30 §M8: `cto=strict` and read delegations."
         },
+        "damaged_designations": {
+          "description": "Designation objects that cannot be parsed, one line each: the object,\nits path and its node where they can be told, and the way out.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "delegation": {
           "$ref": "#/$defs/DelegationReport",
           "description": "Plan 30 §M11."
@@ -11183,6 +11190,7 @@
         "p2p",
         "pins",
         "designations",
+        "damaged_designations",
         "delegation",
         "epoch",
         "reintegration",

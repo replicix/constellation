@@ -930,6 +930,9 @@ pub struct StatusReport {
     /// DESIGN.md §5.2). Replicated via S3, so every node's view should
     /// agree modulo the periodic refresh lag.
     pub designations: Vec<DesignationStatus>,
+    /// Designation objects that cannot be parsed, one line each: the object,
+    /// its path and its node where they can be told, and the way out.
+    pub damaged_designations: Vec<String>,
     /// Plan 30 §M11.
     pub delegation: DelegationReport,
     /// Continuation epoch (phase 4b, DESIGN.md §5.3).

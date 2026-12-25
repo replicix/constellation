@@ -161,7 +161,7 @@ impl std::fmt::Display for Damaged {
         }
         write!(
             f,
-            "Restore the object from an earlier version or a backup. If there is none, \
+            "Do not delete it. Restore the object from an earlier version or a backup. If there is none, \
              `constellation repair designation <target> {hash}` shows what is left of it and what \
              setting it aside means"
         )
