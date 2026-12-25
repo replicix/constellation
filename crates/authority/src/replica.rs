@@ -43,6 +43,22 @@ pub(crate) mod hold_faults {
         /// sync after the set failed): the store has what the caller was
         /// told did not happen. One shot: it turns `WRITE` on.
         pub(crate) static WRITE_LANDS: Cell<bool> = const { Cell::new(false) };
+        /// Runs in the next `persist_epoch_hold_record`: what the FUSE fast path's
+        /// thread writes meanwhile.
+        pub(crate) static MEANWHILE: Cell<Option<fn(&constellation_meta::Meta)>> =
+            const { Cell::new(None) };
+        /// The same in the next `journal_is_empty`, after it looked.
+        pub(crate) static AFTER_A_LOOK: Cell<Option<fn(&constellation_meta::Meta)>> =
+            const { Cell::new(None) };
+        /// The same in the next `journal_is_empty_for_good`, after it looked.
+        pub(crate) static AFTER_THE_LAST_LOOK: Cell<Option<fn(&constellation_meta::Meta)>> =
+            const { Cell::new(None) };
+        /// The same in the next `set_durable`, after it published.
+        pub(crate) static AFTER_DURABLE: Cell<Option<fn(&constellation_meta::Meta)>> =
+            const { Cell::new(None) };
+        /// The same in the next `set_holder_epoch` of a tenure, after it.
+        pub(crate) static AFTER_A_TENURE: Cell<Option<fn(&constellation_meta::Meta)>> =
+            const { Cell::new(None) };
         /// `takeover_gate_pending` fails (unreadable).
         pub(crate) static GATE_READ: Cell<bool> = const { Cell::new(false) };
         /// `persist_takeover_gate_pending` fails.
@@ -531,6 +547,8 @@ pub trait Replica {
     fn journal_len(&self) -> Result<u64, MetaError>;
     /// One seek, where `journal_len` walks the backlog (`MetaStore::journal_is_empty`).
     fn journal_is_empty(&self) -> Result<bool, MetaError>;
+    /// The same for good: only after `set_holder_epoch(0)` (`Meta::journal_is_empty_for_good`).
+    fn journal_is_empty_for_good(&self) -> Result<bool, MetaError>;
     /// What the last ship plan held back or deferred (`Meta::held_summary`).
     fn held_summary(&self) -> constellation_meta::HeldSummary;
     /// The next unshipped journal rows, whole transactions only, at most
@@ -1957,7 +1975,21 @@ impl Replica for Meta {
     }
 
     fn journal_is_empty(&self) -> Result<bool, MetaError> {
-        MetaStore::journal_is_empty(self)
+        let empty = MetaStore::journal_is_empty(self);
+        #[cfg(test)]
+        if let Some(meanwhile) = hold_faults::AFTER_A_LOOK.with(std::cell::Cell::take) {
+            meanwhile(self);
+        }
+        empty
+    }
+
+    fn journal_is_empty_for_good(&self) -> Result<bool, MetaError> {
+        let empty = Meta::journal_is_empty_for_good(self);
+        #[cfg(test)]
+        if let Some(meanwhile) = hold_faults::AFTER_THE_LAST_LOOK.with(std::cell::Cell::take) {
+            meanwhile(self);
+        }
+        empty
     }
 
     fn take_journal(&self, max: usize) -> Result<JournalBatch, MetaError> {
@@ -3144,7 +3176,11 @@ impl Replica for Meta {
         class: constellation_meta::RowCommit,
         lone_ok: bool,
     ) {
-        self.session().set_durable(gate, jseq, lost, class, lone_ok)
+        self.session().set_durable(gate, jseq, lost, class, lone_ok);
+        #[cfg(test)]
+        if let Some(meanwhile) = hold_faults::AFTER_DURABLE.with(std::cell::Cell::take) {
+            meanwhile(self);
+        }
     }
 
     fn set_deleg_durable(&self, gen: u64, d: Option<constellation_meta::DelegDurable>) {
@@ -3183,7 +3219,13 @@ impl Replica for Meta {
     }
 
     fn set_holder_epoch(&self, epoch: Epoch) {
-        Meta::set_holder_epoch(self, epoch)
+        Meta::set_holder_epoch(self, epoch);
+        #[cfg(test)]
+        if epoch != 0 {
+            if let Some(meanwhile) = hold_faults::AFTER_A_TENURE.with(std::cell::Cell::take) {
+                meanwhile(self);
+            }
+        }
     }
 
     fn note_core_started(&self) {
@@ -3227,6 +3269,10 @@ impl Replica for Meta {
             ));
         }
         let v = rec.map(HoldRecord::to_string).unwrap_or_default();
+        #[cfg(test)]
+        if let Some(meanwhile) = hold_faults::MEANWHILE.with(std::cell::Cell::take) {
+            meanwhile(self);
+        }
         #[cfg(test)]
         if hold_faults::WRITE_LANDS.with(|c| c.replace(false)) {
             // (And the store stays down: the next writes fail clean until

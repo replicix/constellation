@@ -8780,6 +8780,14 @@ impl Core {
 
     /// Whether this node follows `from` as the holder of lease `epoch`, and so
     /// takes the rows it streams.
+    ///
+    /// Not a node that was given the hold of a continuation epoch: it journals at the
+    /// lease's epoch + 1, which the log reaches only once S3 is back. So no member
+    /// acknowledges its rows before that. The rows of the lease's own node they do take,
+    /// also after the hold went away and came back. That needs `Core::give_epoch_hold` to
+    /// leave no row behind at the giver: the refusal of such a row is answered during the
+    /// outage, and the row is there all the same once the giver claims the lease
+    /// (`a_write_refused_after_the_hold_was_given_back_stays_refused`).
     fn follows_stream(&self, epoch: Epoch, from: NodeId) -> bool {
         self.cfg.pre_s3_streaming
             && self.lease.held.is_none()

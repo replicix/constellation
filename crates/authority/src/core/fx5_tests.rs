@@ -37,6 +37,11 @@ impl Drop for Faults {
         Faults::read(false);
         Faults::write(false);
         Faults::lands(false);
+        hold_faults::MEANWHILE.with(|c| c.set(None));
+        hold_faults::AFTER_A_LOOK.with(|c| c.set(None));
+        hold_faults::AFTER_THE_LAST_LOOK.with(|c| c.set(None));
+        hold_faults::AFTER_DURABLE.with(|c| c.set(None));
+        hold_faults::AFTER_A_TENURE.with(|c| c.set(None));
     }
 }
 
@@ -3960,4 +3965,532 @@ fn a_promise_that_the_core_has_not_heard_of_refuses_a_seal() {
         assert_eq!(seals_for(&mut h, &lease, false), !promised);
         assert!(seals_for(&mut h, &lease, true));
     }
+}
+
+/// A change of the root's mode.
+fn chmod_root(mode: u32) -> MutateOp {
+    MutateOp::Setattr {
+        ino: ROOT_INO,
+        mode: Some(mode),
+        uid: None,
+        gid: None,
+        size: None,
+        atime_ns: None,
+        mtime_ns: None,
+    }
+}
+
+fn root_mode(h: &Harness) -> u32 {
+    h.meta.getattr(ROOT_INO).unwrap().unwrap().mode & 0o777
+}
+
+/// The write of [`write_meanwhile`], of node 1.
+const LATE: Rid = Rid {
+    node: 1,
+    incarnation: 1,
+    seq: 900,
+};
+
+/// A write of the FUSE fast path, on another thread than the core.
+fn write_meanwhile(meta: &constellation_meta::Meta) {
+    let _class = constellation_meta::PendingClass::set(meta.session().published_class());
+    // (Refused, with nothing written, once the hold is over in the store.)
+    let _ = constellation_meta::execute_mutate(meta, &chmod_root(0o700), Some(LATE));
+}
+
+/// Whether `h`'s journal says that the late write ran.
+fn late_ran(h: &Harness) -> bool {
+    ran(h, LATE)
+}
+
+/// Whether `h`'s journal says that `op` ran.
+fn ran(h: &Harness, op: Rid) -> bool {
+    let rows = Replica::take_journal(&h.meta, 100).unwrap();
+    rows.iter()
+        .any(|(_, r)| matches!(r, constellation_meta::LogRecord::Completed { rid } if *rid == op))
+}
+
+/// The fast path writes while the owner's core gives the hold away. Before the store stops
+/// taking writes, the hold is not given; after it, the write is refused. Fails before: the row
+/// stayed in the journal of a node that no longer has the hold.
+#[test]
+fn a_write_while_the_hold_is_given_away_is_not_left_behind() {
+    let _faults = Faults;
+    for (hook, in_time) in [
+        (&hold_faults::AFTER_A_LOOK, true),
+        (&hold_faults::AFTER_THE_LAST_LOOK, false),
+        (&hold_faults::MEANWHILE, false),
+    ] {
+        let mut c = Cluster::new(&[1, 2]);
+        hook.with(|w| w.set(Some(write_meanwhile)));
+        let (_, req) = c.ask(2);
+        let out = c.serve(1, 2, req);
+        let answer = answer_to(&out, 2).expect("an answer");
+        let kept = matches!(answer, HandoffAnswer::Declined { .. });
+        assert_eq!(kept, in_time);
+        let h = c.node(1);
+        assert_eq!(late_ran(h), kept);
+        assert_eq!(h.core.lease.epoch_held(), kept);
+        assert_eq!(h.meta.holder_epoch() != 0, kept);
+        if kept {
+            // The hold goes on as before.
+            let class = h.meta.session().published_class();
+            assert!(class.gated() && !class.is_archive(), "{class:?}");
+            create_nowait(h, 1, "next");
+            assert_eq!(c.rec(1), Some(c.held(0, 1)));
+        }
+    }
+}
+
+thread_local! {
+    /// What [`write_and_read_meanwhile`] saw.
+    static READ_WAITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`write_meanwhile`], then a read of what it changed, if it ran.
+fn write_and_read_meanwhile(meta: &constellation_meta::Meta) {
+    write_meanwhile(meta);
+    if !Replica::journal_is_empty(meta).unwrap() {
+        let keys = [constellation_meta::ReadKey::Ino(ROOT_INO)];
+        READ_WAITS.with(|w| w.set(Some(meta.durability_pending(&keys))));
+    }
+}
+
+/// A give that is declined leaves the hold's rules in place for the writes and reads of other
+/// threads, at every moment: a row has the class of the hold, and a read of it waits for a
+/// member. Fails with the rules taken back before the give is certain: the row was the
+/// archive's, which a later gate may drop, while a member's word could answer its client.
+#[test]
+fn a_declined_give_never_leaves_the_rules_of_the_hold() {
+    let _faults = Faults;
+    let mut wrong = Vec::new();
+    for (what, hook, record_fails) in [
+        // The record cannot be written: the write comes right after the tenure is back.
+        (
+            "after the tenure is back",
+            &hold_faults::AFTER_A_TENURE,
+            true,
+        ),
+        // A row that is in time declines the give, wherever the rules are published.
+        (
+            "after the rules are published",
+            &hold_faults::AFTER_DURABLE,
+            false,
+        ),
+    ] {
+        READ_WAITS.with(|w| w.set(None));
+        let mut c = Cluster::new(&[1, 2]);
+        let (_, req) = c.ask(2);
+        hold_faults::WRITE.with(|w| w.set(record_fails));
+        hook.with(|w| w.set(Some(write_and_read_meanwhile)));
+        let out = c.serve(1, 2, req);
+        hold_faults::WRITE.with(|w| w.set(false));
+        let kept = declined(&answer_to(&out, 2).expect("an answer"));
+        assert!(
+            hook.with(std::cell::Cell::take).is_none(),
+            "{what}: no write"
+        );
+        let h = c.node(1);
+        assert!(kept || !record_fails, "{what}");
+        let class = Replica::journal_class_of_rid(&h.meta, LATE).map(|(_, class)| class);
+        let of_the_hold = class.is_some_and(|class| class.gated() && !class.is_archive());
+        let read_waits = READ_WAITS.with(std::cell::Cell::get);
+        // (After a give the store refuses the write.)
+        let right = if kept {
+            of_the_hold && read_waits == Some(true)
+        } else {
+            class.is_none()
+        };
+        if !right {
+            wrong.push((what, kept, class, read_waits));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "(when, declined, class of the row, a read waits): {wrong:?}"
+    );
+}
+
+/// The messages in `todo`, and what follows from them, between the nodes until a client has
+/// its answer: at most `rounds` of 100 ms. The answers to clients, by node.
+/// `acked`: a member acknowledges any row; otherwise the member's core decides.
+fn exchange_messages(
+    c: &mut Cluster,
+    mut todo: Vec<(NodeId, Action)>,
+    rounds: usize,
+    acked: bool,
+) -> Vec<(NodeId, Rid, ClientReply)> {
+    let mut answers = Vec::new();
+    for _ in 0..rounds {
+        if !answers.is_empty() {
+            break;
+        }
+        while !todo.is_empty() {
+            let (id, action) = todo.remove(0);
+            match action {
+                Action::Send {
+                    to,
+                    msg: PeerMsg::StreamAhead { epoch, txs, .. },
+                } if acked => {
+                    // (A member acknowledges a hold's rows.)
+                    let Some(through) = txs.last().map(|t| t.last) else {
+                        continue;
+                    };
+                    let msg = PeerMsg::StreamAheadAck { epoch, through };
+                    let out = c.node(id).step(Event::Peer { from: to, msg });
+                    todo.extend(out.into_iter().map(|a| (id, a)));
+                }
+                Action::Send { to, msg } if c.members.contains(&to) => {
+                    let out = c.node(to).step(Event::Peer { from: id, msg });
+                    todo.extend(out.into_iter().map(|a| (to, a)));
+                }
+                Action::Reply { rid, reply, .. } => answers.push((id, rid, reply)),
+                _ => {}
+            }
+        }
+        for id in c.members.clone() {
+            let h = c.node(id);
+            h.advance(100);
+            let now = h.clk().wait;
+            let due: Vec<TimerId> = h
+                .core
+                .timers
+                .iter()
+                .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now))
+                .map(|(id, _)| *id)
+                .collect();
+            for timer in due {
+                let out = h.step(Event::Timer { id: timer });
+                todo.extend(out.into_iter().map(|a| (id, a)));
+            }
+        }
+    }
+    answers
+}
+
+/// The write that the store refused during the give goes through the core, as every refused
+/// one: it runs once, at the new owner, and its client hears that it did.
+#[test]
+fn a_write_refused_while_the_hold_is_given_away_runs_at_the_new_owner() {
+    let _faults = Faults;
+    let mut c = Cluster::new(&[1, 2, 3]);
+    let (_, req) = c.ask(2);
+    hold_faults::MEANWHILE.with(|w| w.set(Some(write_meanwhile)));
+    let out = c.serve(1, 2, req);
+    let answer = answer_to(&out, 2).expect("an answer");
+    c.hear(2, 1, req, answer);
+    assert_eq!(c.holders(), [2]);
+    assert!(!late_ran(c.node(1)), "it ran at the giver");
+    let out = c.node(1).step(Event::Submit {
+        policy: Policy::Client,
+        rid: LATE,
+        op: chmod_root(0o700),
+        tag: Default::default(),
+    });
+    let todo = out.into_iter().map(|a| (1, a)).collect();
+    let answers = exchange_messages(&mut c, todo, 30, true);
+    assert_eq!(root_mode(c.node(2)), 0o700);
+    assert!(late_ran(c.node(2)) && !late_ran(c.node(1)));
+    let [(1, LATE, ClientReply::Outcome(MutateOutcome::Accepted { .. }))] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+}
+
+/// A crash of either node during a give leaves one owner: the giver until its record says
+/// `Given`, then the taker once it hears of it (again). What was confirmed is in the log: the
+/// journal is empty at every give.
+#[test]
+fn a_crash_while_the_hold_is_given_away_leaves_one_owner() {
+    // The giver, after its tenure ended in the store and before the record.
+    let mut c = Cluster::new(&[1, 2]);
+    let h = c.node(1);
+    h.core.clear_holder_epoch(&h.meta);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert_eq!(c.holders(), [1]);
+    assert_ne!(c.node(1).meta.holder_epoch(), 0);
+    // The giver, after the record and before its answer is heard.
+    let mut c = Cluster::new(&[1, 2]);
+    c.exchange(2, 1, true);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(c.holders().is_empty(), "the record says that it is given");
+    assert_eq!(c.node(1).meta.holder_epoch(), 0);
+    c.recover(1, 2);
+    assert_eq!(c.holders(), [2]);
+    // The taker, before it hears the answer, and after.
+    for heard in [false, true] {
+        let mut c = Cluster::new(&[1, 2]);
+        c.exchange(2, 1, !heard);
+        c.restart(2);
+        c.report(2, true, true, false);
+        if !heard {
+            assert!(c.holders().is_empty());
+            c.recover(1, 2);
+        }
+        assert_eq!(c.holders(), [2], "heard: {heard}");
+        assert_ne!(c.node(2).meta.holder_epoch(), 0);
+    }
+}
+
+/// `claimant` takes the lease `object` once S3 is back, with `slack`: the claim, its
+/// collection of the kept rows and its gate.
+fn claims_after_the_epoch(c: &mut Cluster, claimant: NodeId, slack: u32, object: &Lease) {
+    for id in c.members.clone() {
+        let members = c.members.clone();
+        let h = c.node(id);
+        h.core.cfg.epoch_slack = slack;
+        h.core.lease.held = None;
+        h.core
+            .lease
+            .observe(h.clk(), Some(&(object.clone(), tag())));
+        h.advance(30_000);
+        let roster = roster_ev(members, h.clk().wait);
+        h.step(roster);
+    }
+    // (A restart: `close_the_epoch` leaves a job open.)
+    let h = c.node(claimant);
+    let mut out = Vec::new();
+    h.core = Core::new(h.core.cfg.clone());
+    h.core.start(h.clk(), &h.meta, &mut out);
+    out.extend(h.step(roster_ev(vec![1, 2, 3], h.clk().wait)));
+    out.extend(c.report(claimant, false, false, false));
+    let mut todo: Vec<(NodeId, Action)> = out.into_iter().map(|a| (claimant, a)).collect();
+    let mut swapped = false;
+    for round in 0..400 {
+        if round >= 60 && round % 20 == 0 {
+            let out = c.node(claimant).step(Event::Control {
+                op: OpId(9_000 + round),
+                req: Control::Acquire,
+            });
+            todo.extend(out.into_iter().map(|a| (claimant, a)));
+        }
+        let mut next = Vec::new();
+        for (id, action) in std::mem::take(&mut todo) {
+            let (to, event) = match action {
+                Action::Send { to, msg } if c.members.contains(&to) => {
+                    (to, Event::Peer { from: id, msg })
+                }
+                Action::UploadDirtyChunks { op, .. } => {
+                    let result = UploadResult::Done { held: 0 };
+                    (id, Event::UploadsDone { op, result })
+                }
+                Action::SetTimer {
+                    id: timer,
+                    kind: TimerKind::Poll,
+                    ..
+                } if round < 60 => (id, Event::Timer { id: timer }),
+                Action::RefreshRoster => {
+                    let now = c.node(id).clk().wait;
+                    (id, roster_ev(c.members.clone(), now))
+                }
+                Action::S3 { op, req } => {
+                    let result = match req {
+                        S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                        S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                        S3Op::LeaseGet => S3Result::LeaseGet(Ok(Some((object.clone(), tag())))),
+                        S3Op::HeartbeatRead => S3Result::Heartbeats(Ok(Vec::new())),
+                        S3Op::LeaseSwap { .. } => {
+                            swapped |= id == claimant;
+                            S3Result::LeasePut(Ok(tag()))
+                        }
+                        _ => continue,
+                    };
+                    (id, Event::S3 { op, result })
+                }
+                _ => continue,
+            };
+            let out = c.node(to).step(event);
+            next.extend(out.into_iter().map(|a| (to, a)));
+        }
+        todo = next;
+        if swapped {
+            break;
+        }
+        for id in c.members.clone() {
+            c.node(id).advance(100);
+        }
+    }
+    assert!(swapped, "no claim");
+    let h = c.node(claimant);
+    if let Some(gate) = h.core.lease.gate.as_mut() {
+        gate.marker_shipped = true;
+        gate.drained = true;
+    }
+    h.core.complete_gate(h.clk(), &h.meta, &mut Vec::new());
+}
+
+/// The stores of nodes 1 to 3 say that the epoch is `state`.
+fn epoch_is(c: &mut Cluster, state: &str) {
+    for id in [1, 2, 3] {
+        let meta = &c.node(id).meta;
+        meta.persist_epoch(
+            "1-1",
+            &[1, 2, 3],
+            &Default::default(),
+            0,
+            state,
+            Some((1, 1)),
+        )
+        .unwrap();
+    }
+}
+
+/// Nodes 1 to 3 in an epoch whose next claim collects the kept rows.
+fn with_kept_rows(c: &mut Cluster) {
+    epoch_is(c, "active");
+    for id in [1, 2, 3] {
+        let h = c.node(id);
+        h.core.cfg.kept_fetch_skipped = false;
+        h.step(roster_ev(vec![1, 2, 3], h.clk().wait));
+    }
+}
+
+/// S3 is back, `owner` closes the epoch, and `claimant` takes the lease `object` over.
+fn s3_is_back(c: &mut Cluster, owner: NodeId, claimant: NodeId, slack: u32, object: &Lease) {
+    close_the_epoch(c, owner);
+    epoch_is(c, "closed");
+    for id in [1, 2, 3] {
+        c.report(id, false, false, false);
+    }
+    claims_after_the_epoch(c, claimant, slack, object);
+}
+
+/// Node 1's fast path writes while node 1 gives the hold to node 2, which then changes the same
+/// file. `refused`: node 2 told node 1's client that the late write never ran, and node 3 holds
+/// that row. Then `claimant` takes the lease over. What went wrong, if anything did.
+fn a_claim_after_a_late_write(slack: u32, refused: bool, claimant: NodeId) -> Vec<&'static str> {
+    let _faults = Faults;
+    let mut c = Cluster::new(&[1, 2, 3]);
+    let object = c.node(1).core.lease.held.as_ref().unwrap().0.clone();
+    with_kept_rows(&mut c);
+    let (_, req) = c.ask(2);
+    hold_faults::MEANWHILE.with(|w| w.set(Some(write_meanwhile)));
+    let out = c.serve(1, 2, req);
+    let answer = answer_to(&out, 2).expect("an answer");
+    c.hear(2, 1, req, answer);
+    let h = c.node(2);
+    let class = constellation_meta::PendingClass::set(h.meta.session().published_class());
+    constellation_meta::execute_mutate(&h.meta, &chmod_root(0o750), Some(h.rid(1))).unwrap();
+    assert_eq!(root_mode(h), 0o750);
+    if refused {
+        let code = constellation_types::Code::Canceled;
+        Replica::journal_refusal(&h.meta, LATE, code, None).unwrap();
+    }
+    for t in h.meta.journal_txs_from(1, 100).unwrap() {
+        // (What a member does with a batch of the owner's stream.)
+        let member = &c.node(3).meta;
+        Replica::install_streamed(member, 2, 2, t.first, t.last, &t.records, true, t.origin)
+            .unwrap();
+    }
+    drop(class);
+    s3_is_back(&mut c, 2, claimant, slack, &object);
+    let h = c.node(claimant);
+    let mut wrong = Vec::new();
+    if late_ran(h) {
+        wrong.push("it ran");
+    }
+    if root_mode(h) != 0o750 {
+        wrong.push("it replaced the newer change");
+    }
+    wrong
+}
+
+/// A late write of the giver does not come back with the next claim, whoever claims and however
+/// many nodes may be missing. Fails before: it ran in all six cases, also where its client could
+/// have been told that it never will.
+#[test]
+fn a_write_while_the_hold_is_given_away_does_not_come_back_with_a_claim() {
+    let mut wrong = Vec::new();
+    for slack in [0, 1] {
+        for (refused, claimant) in [(true, 3), (false, 2), (true, 2)] {
+            let found = a_claim_after_a_late_write(slack, refused, claimant);
+            if !found.is_empty() {
+                wrong.push((slack, refused, claimant, found));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(slack, refused, claimant): {wrong:?}");
+}
+
+/// The late write of [`write_back_meanwhile`], of node 2.
+const BACK: Rid = Rid {
+    node: 2,
+    incarnation: 1,
+    seq: 900,
+};
+
+/// [`write_meanwhile`] of node 2's fast path.
+fn write_back_meanwhile(meta: &constellation_meta::Meta) {
+    let _class = constellation_meta::PendingClass::set(meta.session().published_class());
+    let _ = constellation_meta::execute_mutate(meta, &chmod_root(0o700), Some(BACK));
+}
+
+/// Node 2 gives the hold back to node 1, whose lease the epoch continues, while node 2's fast
+/// path writes. The write's client is then answered through the core, the members decide by
+/// themselves what they acknowledge, and `claimant` takes the lease over: what the client heard
+/// during the outage, and whether the write is there in the end.
+fn a_hand_back_with_a_late_write(slack: u32, claimant: NodeId) -> (ClientReply, bool) {
+    let _faults = Faults;
+    let mut c = Cluster::new(&[1, 2, 3]);
+    let object = c.node(1).core.lease.held.as_ref().unwrap().0.clone();
+    with_kept_rows(&mut c);
+    for id in [2, 3] {
+        // (They have applied the log of the lease's own epoch, and their driver has told
+        // them which continuation epoch is active.)
+        c.node(id).core.ship.max_epoch = 1;
+        c.node(id).core.pr.epoch_id = Some("1-1".into());
+    }
+    c.exchange(2, 1, false);
+    assert_eq!(c.holders(), [2]);
+    let (_, req) = c.ask(1);
+    hold_faults::MEANWHILE.with(|w| w.set(Some(write_back_meanwhile)));
+    let out = c.serve(2, 1, req);
+    let answer = answer_to(&out, 1).expect("an answer");
+    c.hear(1, 2, req, answer);
+    assert_eq!(c.holders(), [1]);
+    // Node 1 goes on writing, so it does not give the hold away again.
+    let (_, out) = create_nowait(c.node(1), 1, "other");
+    let todo = out.into_iter().map(|a| (1, a)).collect();
+    let answers = exchange_messages(&mut c, todo, 30, false);
+    let [(1, _, ClientReply::Outcome(MutateOutcome::Accepted { .. }))] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+    let out = c.node(2).step(Event::SubmitInDoubt {
+        policy: Policy::Client,
+        rid: BACK,
+        op: chmod_root(0o700),
+        tag: Default::default(),
+    });
+    let todo = out.into_iter().map(|a| (2, a)).collect();
+    let mut answers = exchange_messages(&mut c, todo, 600, false);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let (id, rid, heard) = answers.remove(0);
+    assert_eq!((id, rid), (2, BACK));
+    // (Its requests to S3 were never answered: a restart ends them.)
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert_eq!(c.holders(), [1]);
+    s3_is_back(&mut c, 1, claimant, slack, &object);
+    let h = c.node(claimant);
+    (heard, ran(h, BACK) || root_mode(h) == 0o700)
+}
+
+/// What a client heard is what happened, also when the hold went back to the lease's own node,
+/// whose rows the members take during the outage. Fails before: the client heard that its write
+/// had not happened, and it was there once node 2 had claimed the lease.
+#[test]
+fn a_write_refused_after_the_hold_was_given_back_stays_refused() {
+    let mut wrong = Vec::new();
+    for (slack, claimant) in [(0, 3), (0, 2), (0, 1), (1, 3), (1, 2), (1, 1)] {
+        let (heard, there) = a_hand_back_with_a_late_write(slack, claimant);
+        let accepted = matches!(heard, ClientReply::Outcome(MutateOutcome::Accepted { .. }));
+        if accepted != there {
+            wrong.push((slack, claimant, heard, there));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "(slack, claimant, heard, is there): {wrong:?}"
+    );
 }

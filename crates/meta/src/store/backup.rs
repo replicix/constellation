@@ -338,6 +338,16 @@ impl Meta {
         journal::peek_next_seq(&r, &self.local).map(|n| n.saturating_sub(1))
     }
 
+    /// Whether the journal is empty, and stays so. The caller has ended the tenure first
+    /// ([`Self::set_holder_epoch`] of 0): the look is under the writer lock, so a write
+    /// that the tenure admitted has its row by then, or is refused. While a tenure is
+    /// held, this says no more than `journal_is_empty`.
+    pub fn journal_is_empty_for_good(&self) -> Result<bool, MetaError> {
+        super::read_faults::check("journal_is_empty")?;
+        let tx = self.db.write_tx();
+        journal::is_empty(&tx, &self.journal_ks, &self.local)
+    }
+
     // ---------------------------------------------------------- backup
 
     /// Persist the holder's transactions `txs` for `epoch`. Committed

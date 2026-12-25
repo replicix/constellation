@@ -2478,23 +2478,43 @@ impl Core {
         // The hold leaves for good: persisted before the reply, so no path
         // (the restart adoption above all) takes it back while the
         // successor journals under it. Written before anything changes.
-        if !self.persist_hold_rec(
-            replica,
-            HoldRecord::Given {
-                key,
-                n: next,
-                to: from,
-            },
-        ) {
-            self.stats.epoch_hold_give_persist_failed += 1;
+        let given = HoldRecord::Given {
+            key,
+            n: next,
+            to: from,
+        };
+        // The FUSE fast path writes on threads of its own: a row it adds after
+        // the look above would stay here under a hold that is another node's.
+        // So the store takes no more of them first, then G6 once more. Only that much
+        // changes before the give is certain: should it be declined, a write that gets in
+        // again must find the class of this hold, and a read must wait as before.
+        replica.set_holder_epoch(0);
+        let given_away = match replica.journal_is_empty_for_good() {
+            Ok(true) => {
+                let recorded = self.persist_hold_rec(replica, given);
+                self.stats.epoch_hold_give_persist_failed += u64::from(!recorded);
+                recorded
+            }
+            Ok(false) => {
+                self.stats.epoch_gives_declined_journal += 1;
+                false
+            }
+            Err(error) => {
+                tracing::warn!(node = self.cfg.node_id, %error, "reading the journal for an epoch hold give failed");
+                self.stats.epoch_gives_declined_journal_err += 1;
+                false
+            }
+        };
+        if !given_away {
+            replica.set_holder_epoch(self.lease.epoch_hold().unwrap_or(0));
             decline(self, out);
             return;
         }
+        self.clear_holder_epoch(replica);
         self.lease.release_local();
         // The hold owner now: this node follows its log stream.
         self.lease.name_holder(from, self.clk.honour);
         self.deleg_on_lease_gone(now, replica, out);
-        self.clear_holder_epoch(replica);
         self.stats.handoffs_served += 1;
         self.stats.epoch_hold_gives += 1;
         out.push(Action::Send {
@@ -2541,7 +2561,8 @@ impl Core {
         }
         // R7: the preconditions of the transfer itself (G5, G6), so the
         // successor executes on the state the original give would have
-        // given it (seed 30702's rule).
+        // given it (seed 30702's rule). One look at the journal is enough here: this
+        // store has had no tenure since the give, so no write of one can follow it.
         if applied < self.ship.head_seq {
             self.stats.epoch_hold_reoffers_declined_behind += 1;
             return Reoffer::Declined;
