@@ -44,7 +44,7 @@ pub type EvictHook = Arc<dyn Fn(iroh::EndpointId) + Send + Sync>;
 /// after a request on it went unanswered. Only the peer's QUIC stack has
 /// to answer (an ACK, or anything else), never its application, so a
 /// peer that is merely slow to reply keeps its connection; a crashed or
-/// restarted one cannot produce a single datagram on it.
+/// restarted one cannot produce a single packet on it.
 pub(crate) const PROBE_WINDOW: Duration = Duration::from_secs(3);
 /// The same when the peer itself just told us it may have restarted: it
 /// dialed us afresh, or re-published its registry record. It is
@@ -73,6 +73,12 @@ const PATHLESS_GRACE: Duration = Duration::from_millis(500);
 const PATHLESS_GRACE_MAX: Duration = Duration::from_secs(3);
 /// Poll interval for a probe's receive counter.
 const PROBE_TICK: Duration = Duration::from_millis(25);
+/// A probe waits this many round trips at least: an answer, and two repeats
+/// of a packet that was lost.
+const PROBE_ROUND_TRIPS: u32 = 8;
+/// But not longer than this: an estimate may be far too high, and the wait has
+/// to end well before the connection's own idle timeout.
+const PROBE_WINDOW_MAX: Duration = Duration::from_secs(10);
 
 /// Default for `CONSTELLATION_P2P_DIAL_TIMEOUT_MS`: how long one dial
 /// may take before the request that started it fails (its caller falls
@@ -421,8 +427,91 @@ impl TrackedConn {
 }
 
 /// What a dial's stuck timer has seen of a peer's connections: sequence
-/// number to datagrams received, at the previous look (or at dial start).
-type StuckSeen = HashMap<u64, u64>;
+/// number to frames, at the previous look (or at dial start).
+type StuckSeen = HashMap<u64, Frames>;
+
+/// How often a connection asked its peer for a sign of life, and got one.
+///
+/// Received datagrams are no sign: a peer that closed the connection while
+/// the network was down answers each packet on it with a stateless reset, and
+/// one that this end does not recognise is a datagram like any other. They kept
+/// a dead connection for its whole idle timeout, 30 s of unanswered requests.
+#[derive(Clone, Copy, Debug)]
+struct Frames {
+    /// Sent, and the peer's QUIC stack has to acknowledge them.
+    asked: u64,
+    /// Received and decrypted, so the peer still has the connection.
+    heard: u64,
+}
+
+impl Frames {
+    fn of(conn: &iroh::endpoint::Connection) -> Self {
+        Self::counted(&conn.stats())
+    }
+
+    /// (Acknowledgements, and what else a packet is sent for. There is no count
+    /// of the decrypted packets themselves.)
+    fn counted(stats: &iroh::endpoint::ConnectionStats) -> Self {
+        let (tx, rx) = (&stats.frame_tx, &stats.frame_rx);
+        Self {
+            asked: tx.ping + tx.stream + tx.immediate_ack,
+            heard: rx.acks
+                + rx.path_acks
+                + rx.ping
+                + rx.stream
+                + rx.reset_stream
+                + rx.stop_sending
+                + rx.max_data
+                + rx.max_stream_data
+                + rx.max_streams_bidi
+                + rx.max_streams_uni
+                + rx.path_challenge
+                + rx.path_response,
+        }
+    }
+
+    fn heard_since(&self, before: &Self) -> bool {
+        self.heard > before.heard
+    }
+
+    fn asked_since(&self, before: &Self) -> bool {
+        self.asked > before.asked
+    }
+}
+
+/// How long a connection is given to answer before it counts as dead.
+///
+/// The time begins once something was sent that the peer has to acknowledge.
+/// It is longer on a slow path, where a lost packet is repeated only after some
+/// round trips, and time in which this process did not run does not count: an
+/// answer may be waiting in the socket. (A connection that can send nothing ends
+/// by its own idle timeout.)
+struct AnswerWait {
+    before: Frames,
+    window: Duration,
+    waited: Duration,
+}
+
+impl AnswerWait {
+    fn new(before: Frames, window: Duration, rtt: Duration) -> Self {
+        Self {
+            before,
+            window: window.max((rtt * PROBE_ROUND_TRIPS).min(PROBE_WINDOW_MAX)),
+            waited: Duration::ZERO,
+        }
+    }
+
+    /// `since` the last look: alive, dead, or not known yet.
+    fn look(&mut self, now: Frames, since: Duration) -> Option<bool> {
+        if now.heard_since(&self.before) {
+            return Some(true);
+        }
+        if now.asked_since(&self.before) {
+            self.waited += since.min(2 * PROBE_TICK);
+        }
+        (self.waited >= self.window).then_some(false)
+    }
+}
 
 struct Pool {
     connections: Mutex<HashMap<iroh::EndpointId, ConnectionSlot>>,
@@ -592,10 +681,10 @@ impl Pool {
         } else if live_elsewhere(
             &others
                 .iter()
-                .map(|(c, rx, at)| OtherConn {
+                .map(|(c, before, at)| OtherConn {
                     open: c.close_reason().is_none(),
-                    rx_before: *rx,
-                    rx_now: c.stats().udp_rx.datagrams,
+                    // (Decrypted: junk on it does not show that the peer lives.)
+                    heard: Frames::of(c).heard_since(before),
                     selected: at.clone(),
                 })
                 .collect::<Vec<_>>(),
@@ -603,7 +692,7 @@ impl Pool {
         ) {
             // This connection is dead, but the peer is not: another
             // connection to the same address (the same incarnation — a
-            // restarted one listens on a new port) received datagrams
+            // restarted one listens on a new port) heard from it
             // meanwhile. Drop this one only. Closing them all (the dead-
             // incarnation remedy below) cut a live lease holder's
             // backup appends mid-flight — the holder's own connection
@@ -634,17 +723,17 @@ impl Pool {
 
     /// Did `conn` show any sign of life within `window`? A `Ping` goes
     /// out on a fresh stream (its STREAM frame is ACK-eliciting); the
-    /// answer is yes as soon as the connection receives any datagram at
-    /// all, or the `Pong`.
+    /// answer is yes as soon as the connection receives any frame that shows
+    /// it, or the `Pong` ([`AnswerWait`]).
     async fn alive(
         &self,
         conn: &iroh::endpoint::Connection,
         expect: iroh::EndpointId,
         window: Duration,
     ) -> bool {
-        let received = || conn.stats().udp_rx.datagrams;
-        let before = received();
-        let deadline = tokio::time::Instant::now() + window;
+        let rtt = conn.paths().iter().map(|p| p.rtt()).max();
+        let mut wait = AnswerWait::new(Frames::of(conn), window, rtt.unwrap_or_default());
+        let mut looked = tokio::time::Instant::now();
         let ping = async {
             let (mut send, mut recv) = conn.open_bi().await?;
             ensure_remote(conn, expect)?;
@@ -660,11 +749,10 @@ impl Pool {
             if conn.close_reason().is_some() {
                 return false;
             }
-            if received() > before {
-                return true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
+            let since = looked.elapsed();
+            looked += since;
+            if let Some(alive) = wait.look(Frames::of(conn), since) {
+                return alive;
             }
             tokio::select! {
                 res = &mut ping, if !ping_done => {
@@ -695,12 +783,16 @@ impl Pool {
     }
 
     /// Every open connection to `id` other than `stable`'s, with its
-    /// received-datagram count now and its selected path's address.
+    /// [`Frames`] now and its selected path's address.
     fn other_connections(
         &self,
         id: iroh::EndpointId,
         stable: usize,
-    ) -> Vec<(iroh::endpoint::Connection, u64, Option<iroh::TransportAddr>)> {
+    ) -> Vec<(
+        iroh::endpoint::Connection,
+        Frames,
+        Option<iroh::TransportAddr>,
+    )> {
         let tracked = self.tracked.lock().unwrap();
         tracked
             .get(&id)
@@ -709,13 +801,13 @@ impl Pool {
                     .filter_map(|weak| weak.upgrade())
                     .filter(|c| c.stable_id() != stable && c.close_reason().is_none())
                     .map(|c| {
-                        let rx = c.stats().udp_rx.datagrams;
+                        let frames = Frames::of(&c);
                         let at = c
                             .paths()
                             .iter()
                             .find(|p| p.is_selected())
                             .map(|p| p.remote_addr().clone());
-                        (c, rx, at)
+                        (c, frames, at)
                     })
                     .collect()
             })
@@ -778,12 +870,12 @@ impl Pool {
     }
 
     /// What a dial's stuck timer starts from: the connections open now and
-    /// their received-datagram counts.
+    /// their [`Frames`].
     fn stuck_seen(&self, id: iroh::EndpointId) -> StuckSeen {
         self.live_connections(id)
             .into_iter()
             .filter(|(_, conn)| conn.alpn() != BULK_ALPN)
-            .map(|(seq, conn)| (seq, conn.stats().udp_rx.datagrams))
+            .map(|(seq, conn)| (seq, Frames::of(&conn)))
             .collect()
     }
 
@@ -804,7 +896,7 @@ impl Pool {
     /// every address. This can go once iroh re-selects on a close.
     ///
     /// Only a silent connection is what the dial is stuck behind: one
-    /// that received a datagram since the previous look (`seen`; the
+    /// that heard from the peer since the previous look (`seen`; the
     /// dial's timer calls this every interval, starting from the
     /// connections open when the dial began) is live, whether it came up
     /// before the dial or during it, and is kept. A connection seen for
@@ -839,13 +931,15 @@ impl Pool {
         let mut came_up = false;
         let mut stuck = Vec::new();
         for (seq, conn) in &live {
-            let rx = conn.stats().udp_rx.datagrams;
+            let now = Frames::of(conn);
             match before.get(seq) {
                 None => came_up = true,
-                Some(&was) if rx <= was => stuck.push(conn.clone()),
+                // (Junk on it keeps no connection: the dial would stay stuck.
+                // An idle one may go as well, it is only in the way.)
+                Some(was) if !now.heard_since(was) => stuck.push(conn.clone()),
                 Some(_) => {}
             }
-            seen.insert(*seq, rx);
+            seen.insert(*seq, now);
         }
         if came_up || live.iter().any(|(_, conn)| selected(conn)) {
             return 0;
@@ -1053,18 +1147,18 @@ impl Pool {
 #[derive(Debug, Clone)]
 struct OtherConn {
     open: bool,
-    rx_before: u64,
-    rx_now: u64,
+    /// A frame since the probe began.
+    heard: bool,
     selected: Option<iroh::TransportAddr>,
 }
 
 /// Is the peer alive although the connection probed is silent? Another open
 /// connection to one of the same addresses (the same incarnation: a
-/// restarted one listens on a new port) received datagrams meanwhile.
+/// restarted one listens on a new port) heard from it meanwhile.
 fn live_elsewhere(others: &[OtherConn], addrs: &[iroh::TransportAddr]) -> bool {
-    others.iter().any(|c| {
-        c.open && c.rx_now > c.rx_before && c.selected.as_ref().is_some_and(|a| addrs.contains(a))
-    })
+    others
+        .iter()
+        .any(|c| c.open && c.heard && c.selected.as_ref().is_some_and(|a| addrs.contains(a)))
 }
 
 /// Resets the connections that used a local address on an admitted
@@ -3715,34 +3809,103 @@ mod tests {
     fn a_receiving_lane_keeps_the_peer_a_silent_lane_does_not() {
         let here: iroh::TransportAddr = iroh::TransportAddr::Ip("127.0.0.1:4000".parse().unwrap());
         let there: iroh::TransportAddr = iroh::TransportAddr::Ip("127.0.0.1:4001".parse().unwrap());
-        let lane = |open, before, now, at: &iroh::TransportAddr| OtherConn {
+        let lane = |open, heard, at: &iroh::TransportAddr| OtherConn {
             open,
-            rx_before: before,
-            rx_now: now,
+            heard,
             selected: Some(at.clone()),
         };
         let addrs = [here.clone()];
         assert!(
-            live_elsewhere(&[lane(true, 5, 9, &here)], &addrs),
+            live_elsewhere(&[lane(true, true, &here)], &addrs),
             "a receiving lane"
         );
         assert!(
-            live_elsewhere(&[lane(true, 5, 5, &here), lane(true, 1, 2, &here)], &addrs),
+            live_elsewhere(&[lane(true, false, &here), lane(true, true, &here)], &addrs),
             "one of two lanes receiving"
         );
         assert!(
-            !live_elsewhere(&[lane(true, 5, 5, &here), lane(true, 3, 3, &here)], &addrs),
+            !live_elsewhere(
+                &[lane(true, false, &here), lane(true, false, &here)],
+                &addrs
+            ),
             "silent lanes"
         );
         assert!(
-            !live_elsewhere(&[lane(false, 5, 9, &here)], &addrs),
+            !live_elsewhere(&[lane(false, true, &here)], &addrs),
             "a closed lane"
         );
         assert!(
-            !live_elsewhere(&[lane(true, 5, 9, &there)], &addrs),
+            !live_elsewhere(&[lane(true, true, &there)], &addrs),
             "another incarnation's address"
         );
         assert!(!live_elsewhere(&[], &addrs), "no other connection");
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn answers(rtt: Duration) -> AnswerWait {
+        AnswerWait::new(Frames { asked: 7, heard: 7 }, PROBE_WINDOW, rtt)
+    }
+
+    /// The time of the look at which `wait` decides, and what, if the peer
+    /// is asked `asked` after the first look and heard `heard` after it.
+    fn decided(mut wait: AnswerWait, asked: u64, heard: u64) -> Option<(u64, bool)> {
+        (1..4_000).find_map(|look| {
+            let at = look * PROBE_TICK.as_millis() as u64;
+            let now = Frames {
+                asked: 7 + u64::from(at >= asked),
+                heard: 7 + u64::from(at >= heard),
+            };
+            wait.look(now, PROBE_TICK).map(|alive| (at, alive))
+        })
+    }
+
+    /// Datagrams that are not of the connection (a reset this end does not
+    /// recognise) do not keep it: only decrypted frames do.
+    #[test]
+    fn only_a_decrypted_frame_is_a_sign_of_life() {
+        let mut stats = iroh::endpoint::ConnectionStats::default();
+        let before = Frames::counted(&stats);
+        stats.udp_rx.datagrams += 144;
+        stats.udp_rx.bytes += 144 * 35;
+        assert!(!Frames::counted(&stats).heard_since(&before));
+        stats.frame_rx.path_acks += 1;
+        assert!(Frames::counted(&stats).heard_since(&before));
+        let (at, alive) = decided(answers(ms(1)), 0, u64::MAX).unwrap();
+        assert!(!alive && ms(at) == PROBE_WINDOW, "dead after {at} ms");
+    }
+
+    /// Nothing sent that needs an answer: silence says nothing.
+    #[test]
+    fn an_idle_connection_is_not_dead() {
+        assert_eq!(decided(answers(ms(1)), u64::MAX, u64::MAX), None);
+        // Asked late (blocked before): the whole window from then on.
+        let (at, alive) = decided(answers(ms(1)), 20_000, u64::MAX).unwrap();
+        assert!(!alive && ms(at) >= ms(20_000 - 25) + PROBE_WINDOW, "{at}");
+    }
+
+    /// A lost packet is repeated after some round trips.
+    #[test]
+    fn a_slow_connection_has_the_time_for_a_lost_packet() {
+        let rtt = ms(1_000);
+        assert_eq!(decided(answers(rtt), 0, 6_000), Some((6_000, true)));
+        let (at, alive) = decided(answers(rtt), 0, u64::MAX).unwrap();
+        assert!(!alive && ms(at) == rtt * PROBE_ROUND_TRIPS, "{at}");
+        let (at, alive) = decided(answers(ms(5_000)), 0, u64::MAX).unwrap();
+        assert!(!alive && ms(at) == PROBE_WINDOW_MAX, "{at}");
+    }
+
+    /// This process did not run for a while: the answer is read next.
+    #[test]
+    fn a_pause_of_this_process_is_no_silence_of_the_peer() {
+        let mut wait = answers(ms(1));
+        let asked = Frames { asked: 8, heard: 7 };
+        assert_eq!(wait.look(asked, PROBE_TICK), None);
+        assert_eq!(wait.look(asked, ms(60_000)), None);
+        let heard = Frames { asked: 8, heard: 8 };
+        assert_eq!(wait.look(heard, PROBE_TICK), Some(true));
     }
 
     /// iroh's limit on a peer's addresses is not public: both numbers are read
