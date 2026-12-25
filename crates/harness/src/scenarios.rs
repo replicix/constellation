@@ -329,7 +329,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "scratch-publish",
-        desc: "scratch dir contents are local; publish rename makes the file cluster-visible",
+        desc: "scratch dir contents are local; publish rename makes the file cluster-visible, the same content with another mode or xattr too, and a rename that must not replace loses no byte after one that ended in doubt",
         requires: &[],
         caps: &[],
         run: scratch_publish,
@@ -9075,7 +9075,7 @@ fn p2p_same_identity_restart(_seed: u64) -> Result<()> {
 
 fn scratch_publish(_seed: u64) -> Result<()> {
     let (env, root) = setup("scratch-publish")?;
-    let _proxy = env.s3_proxy()?;
+    let proxy = env.s3_proxy()?;
     let backend = format!("s3://{BUCKET}/scratch-publish-{}", ts());
     let c0_key = &scenario_key(root.path(), "scratch-c0");
     let c1_key = &scenario_key(root.path(), "scratch-c1");
@@ -9085,9 +9085,13 @@ fn scratch_publish(_seed: u64) -> Result<()> {
         .with_env(
             "CONSTELLATION_FAULT_PUBLISH_DOUBT_FILE",
             &doubt.to_string_lossy(),
-        );
+        )
+        .with_env("REPLICIX_LEASE_TTL_MS", "20000")
+        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000");
     let mut c1 = Client::new(root.path(), "c1", &env.endpoint, &backend)?
-        .with_env("CONSTELLATION_NODE_KEY", c1_key);
+        .with_env("CONSTELLATION_NODE_KEY", c1_key)
+        .with_env("REPLICIX_LEASE_TTL_MS", "20000")
+        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000");
     c0.fs_create()?;
     c0.mount()?;
     c1.mount()?;
@@ -9139,6 +9143,11 @@ fn scratch_publish(_seed: u64) -> Result<()> {
         publish_in_doubt(&c0, &scratch, doubt, says)
             .with_context(|| format!("a publish in doubt that {says}"))?;
     }
+    publish_the_same_content_again(&c0, &c1)?;
+    #[cfg(target_os = "linux")]
+    publish_in_doubt_then_not_replacing(&c0, &c1, &proxy)?;
+    #[cfg(not(target_os = "linux"))]
+    drop(proxy);
     ensure_no_conflicts(&[&c0, &c1])?;
     c0.unmount()?;
     c1.unmount()?;
@@ -9291,6 +9300,121 @@ fn scratch_programs(_seed: u64) -> Result<()> {
     ensure_no_conflicts(&[&c0])?;
     c0.unmount()?;
     Ok(())
+}
+
+/// Two nodes publish the same bytes under one name, the second with another mode and
+/// an xattr: the name has the second one's.
+fn publish_the_same_content_again(c0: &Client, c1: &Client) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    for (c, mode, tag) in [(c1, 0o644, b"one"), (c0, 0o600, b"two")] {
+        let obj = c.mnt.join("tmp/result");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&obj)?;
+        std::io::Write::write_all(&mut f, b"the same bytes")?;
+        drop(f);
+        set_xattr(&obj, "user.tag", tag)?;
+        std::fs::rename(&obj, c.mnt.join("result")).context("publish")?;
+        for seen_by in [c0, c1] {
+            let what = format!("{} sees the file {} published", seen_by.name, c.name);
+            eventually(&what, Duration::from_secs(30), || {
+                let path = seen_by.mnt.join("result");
+                let found = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+                anyhow::ensure!(found == mode, "mode {found:o}, not {mode:o}");
+                anyhow::ensure!(get_xattr(&path, "user.tag")? == tag, "another xattr");
+                anyhow::ensure!(std::fs::read(&path)? == b"the same bytes", "content");
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// A rename out of a scratch directory that must not replace ends in `EIO`: the lease
+/// holder is frozen and S3 is cut under it, so nobody can say whether it ran. The program writes
+/// the file anew and renames again. Whatever became of the first rename, the bytes of
+/// the second are at the name if it answered success, and still in the scratch directory
+/// if it answered that the name is taken.
+#[cfg(target_os = "linux")]
+fn publish_in_doubt_then_not_replacing(
+    c0: &Client,
+    c1: &Client,
+    proxy: &crate::toxiproxy::Proxy<'_>,
+) -> Result<()> {
+    let (obj, name) = (c1.mnt.join("tmp/once"), c1.mnt.join("once"));
+    std::fs::write(&obj, b"first")?;
+    c0.pause()?;
+    let first = std::thread::scope(|threads| -> Result<_> {
+        let rename = threads.spawn(|| rename_noreplace(&obj, &name));
+        // The bytes are uploaded and the rename is on its way, well inside the
+        // lease of the frozen node.
+        std::thread::sleep(Duration::from_secs(5));
+        proxy.cut()?;
+        rename
+            .join()
+            .map_err(|_| anyhow::anyhow!("the rename's thread"))
+    })?;
+    proxy.heal()?;
+    c0.resume()?;
+    let error = first.err().context("the rename is not in doubt")?;
+    anyhow::ensure!(error.raw_os_error() == Some(libc::EIO), "{error}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while let Err(error) = std::fs::write(&obj, b"second") {
+        anyhow::ensure!(std::time::Instant::now() < deadline, "write anew: {error}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let replaced = loop {
+        match rename_noreplace(&obj, &name) {
+            Ok(()) => break true,
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => break false,
+            Err(e) => anyhow::ensure!(std::time::Instant::now() < deadline, "again: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    eprintln!("    scratch-publish: the second rename is done: {replaced}");
+    let expected: &[u8] = if replaced { b"second" } else { b"first" };
+    for c in [c0, c1] {
+        let what = format!("{} sees the outcome", c.name);
+        eventually(&what, Duration::from_secs(60), || {
+            anyhow::ensure!(std::fs::read(c.mnt.join("once"))? == expected, "content");
+            Ok(())
+        })?;
+    }
+    anyhow::ensure!(obj.exists() != replaced, "the scratch file");
+    if !replaced {
+        anyhow::ensure!(
+            std::fs::read(&obj)? == b"second",
+            "the scratch file's bytes"
+        );
+    }
+    Ok(())
+}
+
+/// `mv -n`.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated strings that outlive the call, which keeps
+    // no pointer.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// A P2P partition must be survivable: the fast path is an accelerator,
