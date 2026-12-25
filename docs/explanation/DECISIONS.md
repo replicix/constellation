@@ -10195,6 +10195,13 @@ were done were lost with it. Then:
   settle the root's own client sent, and any refusal such a client is
   owed, waits in the same way, because a refusal that says "will not
   happen" rests on a committed row.
+- A root without any other write-eligible node answers its own client from
+  its disk, but not with the refusal of an op that was sent before: another
+  copy of it, at the earlier holder or in an inbox, runs at the next holder
+  if that has no row of the refusal. Such a refusal waits for the archive
+  too, and the op ends in doubt if the archive does not get the row by its
+  deadline, or if the row cannot be written. An op that was never sent has
+  no other copy and is refused at once.
 - `--fsync-mode s3` (and any `Durable` fsync) also waits until every write
   this node was answered for by another sequencer is in the bucket, as
   acknowledged. The wait has two phases (`BarrierPhase`): the journal

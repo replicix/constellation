@@ -810,7 +810,8 @@ pub fn set_before_write_hook_for_tests(hook: Option<Box<dyn FnMut() -> bool>>) {
 }
 
 /// Tests only (`test-util`): a hook this thread runs inside
-/// [`execute_tagged`] once the op's transaction has committed — where a
+/// [`execute_tagged`] once the op's transaction has committed, and once the row
+/// of a refusal ([`Meta::journal_refusal`]) has — where a
 /// stalled commit (an fsync, a slow disk) delays the acknowledgement past
 /// the in-lock admission check (ADR-52).
 #[cfg(any(test, feature = "test-util"))]

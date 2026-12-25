@@ -588,6 +588,11 @@ impl ClientOp {
         self.sent != Sent::Never
     }
 
+    /// Another node, or an inbox, may have a copy of the op.
+    pub(crate) fn ever_sent(&self) -> bool {
+        self.forwarded() || self.attempts > 0 || self.touched_gen != 0 || self.inbox_ever
+    }
+
     /// ADR-77: the reply to the forward in flight says the holder ran
     /// nothing (`Stale`, `Fenced`): that send is no longer open. (A settle's
     /// forwards are never counted.)
@@ -6203,9 +6208,7 @@ impl Core {
                         // the answer waits for the row like any refusal's. An
                         // op never sent has no other copy to contradict, and
                         // its refusal stays this node's own.)
-                        let ever_sent = self.clients.get(&rid).is_some_and(|c| {
-                            c.forwarded() || c.attempts > 0 || c.touched_gen != 0 || c.inbox_ever
-                        });
+                        let ever_sent = self.clients.get(&rid).is_some_and(ClientOp::ever_sent);
                         if ever_sent && self.root_journals_refusal(code, fence.touched_gen) {
                             refused_here = Some(code);
                             Default::default()
@@ -6329,6 +6332,17 @@ impl Core {
             self.place_note(self.cfg.node_id, dirs);
         }
         let _class = self.journal_class();
+        // A refusal of an op that was sent before: a copy of it may still run at
+        // the next holder, if this node loses the lease before the log has the
+        // refusal's row. So the refusal is journaled and answered by the rule for
+        // another node's op, never from this disk alone, as a settle's is.
+        // An op never sent has no other copy.
+        let refusal_asker = if self.clients.get(&rid).is_some_and(ClientOp::ever_sent) {
+            super::Asker::Remote
+        } else {
+            super::Asker::Own
+        };
+        let mut refused = false;
         // Plan 43 C2 (§5.3 item 5): this node settles its own op as the root
         // (`resolve_in_doubt_then_execute` found no outcome): refused for
         // good, answered once the refusal's row is committed (below).
@@ -6387,13 +6401,11 @@ impl Core {
                 // run it.
                 Err(MetaError::Conflict) => {
                     if matches!(op, MutateOp::SetManifest { .. }) {
-                        self.record_refusal(
-                            rid,
-                            Code::Stale,
-                            Some(&op),
-                            super::Asker::Own,
-                            replica,
-                        );
+                        if !self.record_refusal(rid, Code::Stale, Some(&op), refusal_asker, replica)
+                        {
+                            return self.own_answer_unrecorded(now, rid, out);
+                        }
+                        refused = true;
                     }
                     (MutateOutcome::Conflict { manifest: None }, None)
                 }
@@ -6404,7 +6416,10 @@ impl Core {
                 // backed).
                 Err(MetaError::LockLapsed) => {
                     self.stats.lock_lapsed_refusals += 1;
-                    self.record_refusal(rid, LAPSED_CODE, Some(&op), super::Asker::Own, replica);
+                    if !self.record_refusal(rid, LAPSED_CODE, Some(&op), refusal_asker, replica) {
+                        return self.own_answer_unrecorded(now, rid, out);
+                    }
+                    refused = true;
                     (MutateOutcome::LockLapsed, None)
                 }
                 Err(MetaError::OutcomeTrimmed) => {
@@ -6424,7 +6439,12 @@ impl Core {
                     // (long-acks3 seed 50277: EEXIST for a name a newer
                     // holder had already renamed away).
                     let code = error.code();
-                    self.record_refusal(rid, code, Some(&op), super::Asker::Own, replica);
+                    // (Not journaled: no answer. The op asks again, and its
+                    // deadline ends it in doubt.)
+                    if !self.record_refusal(rid, code, Some(&op), refusal_asker, replica) {
+                        return self.own_answer_unrecorded(now, rid, out);
+                    }
+                    refused = true;
                     (MutateOutcome::Errno(code), None)
                 }
             }
@@ -6439,11 +6459,28 @@ impl Core {
         };
         // (A settle's refusal waits for its commit like another node's
         // answer: never the lone shortcut, `settle_refusal`; so does a
-        // journaled inbox-ever refusal, whose batch a successor may drain.)
-        let durable = if settle || refused_here.is_some() {
-            let shipped = replica.journal_acked_seq().unwrap_or(0);
-            let class = self.root_commit(super::Asker::Remote);
-            self.answer_need(&position, class, super::Asker::Remote, shipped)
+        // journaled inbox-ever refusal, whose batch a successor may drain, and
+        // any refusal of an op that was sent before.)
+        let refused_after_sent = refused && refusal_asker == super::Asker::Remote;
+        let durable = if settle || refused_here.is_some() || refused_after_sent {
+            // For its own row, not the tip: another thread's row can be there
+            // by now, and ships first if this one waits behind a held row. And
+            // always by the remote rule, which `answer_need_of` has for this
+            // node's own rids only: a placeholder's settle has another's.
+            let need = self.answer_need_of(rid, &position, replica).or_else(|| {
+                let row = replica.journal_class_of_rid(rid).map(|(first, _)| first);
+                let row = row.or(position.pending.map(|p| p.jseq))?;
+                let shipped = replica.journal_acked_seq().unwrap_or(0);
+                (!self.park_durable(row, true, shipped)).then_some(row)
+            });
+            if refused_after_sent && need.is_some() {
+                // The answer waits for the log: a round now.
+                self.nudge(now, out);
+                if self.ack_need(&position).is_none() {
+                    self.stats.sent_refusals_awaiting_log += 1;
+                }
+            }
+            need
         } else {
             self.ack_need(&position)
         };
@@ -9859,6 +9896,13 @@ impl Core {
         // earlier row is gone from the journal, so no earlier row of it is
         // left to wait for.
         if let Some(first) = first {
+            // (A refusal that no node's disk can carry alone, as the emission
+            // gate judges it. Told by a deadline that asked only the lone rule,
+            // it was parked there for good, its deadline spent.)
+            if self.row_answers_remote(rid, replica) {
+                let shipped = replica.journal_acked_seq().unwrap_or(0);
+                return (!self.park_durable(first, true, shipped)).then_some(first);
+            }
             return self.ack_need_at(first);
         }
         self.ack_need(position)

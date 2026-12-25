@@ -420,9 +420,13 @@ impl Meta {
         op: Option<&crate::mutate::MutateOp>,
     ) -> Result<(), MetaError> {
         let _observed = op.map(|op| journal::PendingObserved::set(observed_keys(op)));
+        #[cfg(any(test, feature = "test-util"))]
+        super::backup::injected_journal_fault()?;
         let mut tx = self.db.write_tx();
         self.journal_refusal_tx(&mut tx, rid, code)?;
         tx.commit()?;
+        #[cfg(any(test, feature = "test-util"))]
+        crate::mutate::after_write::fire();
         Ok(())
     }
 

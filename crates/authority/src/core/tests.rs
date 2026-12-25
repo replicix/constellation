@@ -42799,8 +42799,8 @@ mod locks {
     /// dropped op's code (`DROPPED_CODE`). Read back as a drop's
     /// (`completed_source`), the lone root's own op, drained in its takeover
     /// gate, was answered as another node's: a claim of `archive_waits` for
-    /// its singleton row (`locks-delegated-partition+commit` seed 426). Fails
-    /// on the parent: journaled `Refused { Io }`, its source the archive.
+    /// its singleton row (`locks-delegated-partition+commit` seed 426). (Its row
+    /// is the archive's since, as every refusal of an op that was sent.)
     #[test]
     fn an_inbox_ops_lapsed_refusal_is_journaled_as_lapsed() {
         let (mut h, ino) = holder_with_file();
@@ -42836,11 +42836,11 @@ mod locks {
             crate::AnswerSource::Sequenced(h.core.journaled_answer_class(&h.meta, rid).unwrap())
         );
         assert!(
-            !h.core
+            h.core
                 .journaled_answer_class(&h.meta, rid)
                 .unwrap()
                 .is_archive(),
-            "a singleton row of this node's own op"
+            "the batch may run at the next holder until the log has the refusal"
         );
         assert_ne!(mtime(&h, ino), 7);
     }
@@ -138659,6 +138659,9 @@ mod leavehold;
 
 #[path = "lockwait_tests.rs"]
 mod lockwait;
+
+#[path = "sentrefusal_tests.rs"]
+mod sentrefusal_tests;
 
 /// A write of the FUSE fast path in the instant this node learns that another one has
 /// the lease: the fast path's view of the lease is a step behind the core's.

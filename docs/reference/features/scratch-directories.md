@@ -104,15 +104,10 @@ file if a publish of that file ends in doubt while the request is still in the
 kernel, because every thread of the mount is busy or because another call on the
 same file holds it up, and it only reaches the node more than two seconds later.
 
-The other gap is a publish that is refused and runs later all the same. A node
-sends it to the lease holder and gets no answer, becomes the only holder itself,
-refuses it, and loses the lease before the log has the refusal. The next holder
-can still run the old copy then. The rename had answered a plain error, so the
-private file kept its inode number, and its name leads to the published file from
-then on: what was written to the private file after the rename cannot be reached
-any more, without an error, and a change through the private name goes to the
-published file. That lasts until the private name is removed or the node restarts;
-either way, what was written to the private file is gone.
+The other gap needs a failing local store. A node that holds a write delegation
+of the directory, and refuses a publish it had sent before, answers the plain
+error also if it could not record the refusal. Another copy of the publish can
+then still run, and the private file has the number of the published one.
 
 If the local store cannot give the private file its new number, the file can be
 read and nothing else: every change through either name on this node answers

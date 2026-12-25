@@ -3043,6 +3043,10 @@ pub struct Stats {
     /// send gate's alone).
     pub answers_held_root_row_finish_holding: u64,
     pub answers_held_root_row_no_tenure: u64,
+    /// Refusals of this node's own ops that waited for the log only because the
+    /// op had been sent before (an op never sent is answered from this disk).
+    /// 0 without a failure: a node that is alone sends nothing.
+    pub sent_refusals_awaiting_log: u64,
     /// Replay entries the drain kept because the rid's outcome is a root row
     /// of this node's own journal not yet committed (ADR-87 amendment A).
     pub replays_held_for_root_row: u64,

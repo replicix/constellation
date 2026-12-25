@@ -1823,6 +1823,13 @@ impl Core {
         self.rd.parked.keys().next().copied()
     }
 
+    /// The park `id` waits for journal seq `jseq`.
+    #[cfg(test)]
+    pub(crate) fn park_waits_for_row_for_tests(&mut self, id: u64, jseq: u64) {
+        let park = self.rd.parked.get_mut(&id).expect("a park");
+        park.durable = Some(jseq);
+    }
+
     #[cfg(test)]
     pub(crate) fn park_waits_on_gen_for_tests(&mut self, id: u64, gen: u64) {
         if let Some(p) = self.rd.parked.get_mut(&id) {
@@ -3266,7 +3273,11 @@ impl Core {
                                     .is_none_or(|v| v >= self.root_config_version()))
                     }
                     _ => false,
-                };
+                }
+                // (Nor a refusal that no node's disk can carry alone:
+                // `finish` holds it for its own row.)
+                && !matches!(&p.what, ParkedWhat::Finish { rid, .. }
+                    if self.row_answers_remote(*rid, replica));
             // ADR-52: a singleton's answer held for a stale lease and
             // released because the log carries its row is the archive's
             // answer; released by a usable lease it is the singleton's it

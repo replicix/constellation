@@ -2829,7 +2829,13 @@ impl Core {
                         }
                         super::delegate::RecallPlan::Refuse(code) => {
                             // Phase 2b: a designation is involved.
-                            replica.journal_inbox_refusal(rid, code, ack, decoded.as_ref().ok())?;
+                            self.journal_drained_refusal(
+                                rid,
+                                code,
+                                ack,
+                                decoded.as_ref().ok(),
+                                replica,
+                            )?;
                             self.note_final_nonholder_refusal(rid, code, true);
                             self.stats.inbox_refused_ops += 1;
                             continue;
@@ -2841,9 +2847,6 @@ impl Core {
             // outcome here (above): refused for good, like any refusal of an
             // inbox op (its requester learns it from the log).
             if op.settle {
-                // Never `Lone`, even for this node's own batch (its takeover
-                // gate drains it): `Core::settle_refusal`.
-                let _settle_class = self.journal_class_for(super::Asker::Remote);
                 // ADR-58 C1: an `ABANDONED` refusal observes no keys.
                 let code = super::client::settle_code(rid, decoded.as_ref().ok());
                 let observed = if code == super::client::ABANDONED_CODE {
@@ -2851,7 +2854,7 @@ impl Core {
                 } else {
                     decoded.as_ref().ok()
                 };
-                replica.journal_inbox_refusal(rid, code, ack, observed)?;
+                self.journal_drained_refusal(rid, code, ack, observed, replica)?;
                 self.recall_unblock(now, &touched);
                 self.stats.settles_refused += 1;
                 self.stats.inbox_refused_ops += 1;
@@ -2889,7 +2892,13 @@ impl Core {
                 Err(MetaError::Conflict) => {
                     // A stale manifest base: `ESTALE` on the log, and the
                     // requester rebases from its own replica.
-                    replica.journal_inbox_refusal(rid, Code::Stale, ack, decoded.as_ref().ok())?;
+                    self.journal_drained_refusal(
+                        rid,
+                        Code::Stale,
+                        ack,
+                        decoded.as_ref().ok(),
+                        replica,
+                    )?;
                     self.stats.inbox_refused_ops += 1;
                 }
                 // Plan 30 §M14 phase 2: the op's lock grant ended. Journaled
@@ -2917,13 +2926,28 @@ impl Core {
                     } else {
                         error.code()
                     };
-                    replica.journal_inbox_refusal(rid, code, ack, decoded.as_ref().ok())?;
+                    self.journal_drained_refusal(rid, code, ack, decoded.as_ref().ok(), replica)?;
                     self.stats.inbox_refused_ops += 1;
                 }
             }
         }
         self.inbox.recall_waiters.remove(&batch.node);
         Ok(replica.journal_next_seq()?.saturating_sub(1))
+    }
+
+    /// Journal the refusal of an op of a drained batch. Never `Lone`, even for
+    /// this node's own batch (its takeover gate drains it): the batch is still in
+    /// the inbox, and the next holder runs the op if this row does not get there.
+    fn journal_drained_refusal(
+        &self,
+        rid: Rid,
+        code: Code,
+        ack: InboxAck,
+        observed: Option<&MutateOp>,
+        replica: &dyn Replica,
+    ) -> Result<(), MetaError> {
+        let _class = self.journal_class_for(super::Asker::Remote);
+        replica.journal_inbox_refusal(rid, code, ack, observed)
     }
 
     /// Whether an inbox op still waits to run after a recall it caused
