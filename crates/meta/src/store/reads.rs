@@ -149,15 +149,40 @@ impl Meta {
 
     /// The attributes and the manifest of `ino` as one commit left them.
     pub fn attr_and_manifest(&self, ino: Ino) -> Result<Option<AttrAndManifest>, MetaError> {
+        self.attr_and_manifest_at(&self.db.read_tx(), ino)
+    }
+
+    /// The same for what a file's content is read by: a node-private scratch
+    /// file (`scratch.rs`) has its manifest here, and no attributes, as from
+    /// [`crate::MetaStore::getattr`]. One read snapshot.
+    pub fn attr_and_any_manifest(
+        &self,
+        ino: Ino,
+    ) -> Result<(Option<FileAttr>, Option<Vec<u8>>), MetaError> {
         let r = self.db.read_tx();
-        let Some(rec) = ns::get_inode_any(&r, &self.ns, &self.orphans, ino)? else {
+        let (attr, manifest) = match self.attr_and_manifest_at(&r, ino)? {
+            Some((attr, manifest)) => (Some(attr), manifest),
+            None => (None, None),
+        };
+        if manifest.is_some() {
+            return Ok((attr, manifest));
+        }
+        Ok((attr, self.scratch_manifest_at(&r, ino)?))
+    }
+
+    fn attr_and_manifest_at(
+        &self,
+        r: &impl Readable,
+        ino: Ino,
+    ) -> Result<Option<AttrAndManifest>, MetaError> {
+        let Some(rec) = ns::get_inode_any(r, &self.ns, &self.orphans, ino)? else {
             return Ok(None);
         };
         // Past the attributes: a write here must not reach the manifest.
         super::read_faults::check("manifest")?;
-        let at = atime::get_atime(&r, &self.atime, ino)?;
+        let at = atime::get_atime(r, &self.atime, ino)?;
         let manifest = match &rec.manifest {
-            Some(p) => Some(ns::resolve_payload(&r, &self.blobs, p)?),
+            Some(p) => Some(ns::resolve_payload(r, &self.blobs, p)?),
             None => None,
         };
         Ok(Some((ns::attrs_to_fileattr(ino, &rec.attrs, at), manifest)))

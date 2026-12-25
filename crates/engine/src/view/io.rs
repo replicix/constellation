@@ -35,6 +35,7 @@
 //! in flight at once (a single thread's next request waits for this one's
 //! answer).
 
+use super::flush::Committed;
 use super::flush::WrittenBy;
 use super::*;
 
@@ -244,10 +245,9 @@ impl View {
         offset: u64,
         size: u64,
     ) -> Result<ReadData, Code> {
-        let manifest = self.load_manifest(ino)?;
-        let attr = self.meta.getattr(ino).map_err(|e| e.code())?;
-        let committed_len = attr.as_ref().map(|a| a.size).unwrap_or(manifest.file_len);
-        let file_len = ws.as_ref().map(|w| w.file_len).unwrap_or(committed_len);
+        let committed = self.load_committed(ino)?;
+        let file_len = ws.as_ref().map_or(committed.size(), |w| w.file_len);
+        let Committed { attr, manifest } = committed;
         if offset >= file_len {
             return Ok(ReadData::default());
         }
@@ -895,12 +895,13 @@ impl View {
         let keep_size = mode.contains(FallocateMode::KEEP_SIZE);
         let punch = mode.contains(FallocateMode::PUNCH_HOLE);
         let zero = mode.contains(FallocateMode::ZERO_RANGE);
-        let manifest = self.load_manifest(ino)?;
+        let committed = self.load_committed(ino)?;
         let session = self.writes.lock(ino).get(&ino).map(|state| state.file_len);
         let old_size = match session {
             Some(len) => len,
-            None => self.committed_size(ino, &manifest)?,
+            None => committed.size(),
         };
+        let manifest = committed.manifest;
         let new_size = if keep_size {
             old_size
         } else {
@@ -993,13 +994,6 @@ impl View {
         stamp()
     }
 
-    /// The size of `ino` with no write session: the inode's. A `truncate`
-    /// that made the file longer leaves its manifest's length as it was.
-    fn committed_size(&self, ino: Ino, manifest: &Manifest) -> Result<u64, Code> {
-        let attr = self.meta.getattr(ino).map_err(|e| e.code())?;
-        Ok(attr.map_or(manifest.file_len, |a| a.size))
-    }
-
     pub(super) fn seek_sparse(
         &self,
         ino: Ino,
@@ -1013,7 +1007,9 @@ impl View {
             return sparse_position(&chunks, cs, size, offset, whence);
         }
         let _op = self.inode_ops.lock(ino);
-        let manifest = self.load_manifest(ino)?;
+        let committed = self.load_committed(ino)?;
+        let size = committed.size();
+        let manifest = committed.manifest;
         let mut chunks = self.chunk_list(&manifest)?;
         let writes = self.writes.lock(ino);
         let file_len = if let Some(state) = writes.get(&ino) {
@@ -1029,7 +1025,7 @@ impl View {
             // A list of its own keeps the chunks a truncate cut off.
             let cs = u64::from(self.chunk_size);
             chunks.retain(|index, _| *index * cs < manifest.file_len);
-            self.committed_size(ino, &manifest)?
+            size
         };
         sparse_position(
             &chunks,

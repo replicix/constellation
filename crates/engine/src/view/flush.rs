@@ -250,6 +250,23 @@ pub(super) mod pause {
     }
 }
 
+/// A file's committed state ([`View::load_committed`]).
+pub(super) struct Committed {
+    /// `None`: a node-private scratch file, or no such inode.
+    pub(super) attr: Option<FileAttr>,
+    pub(super) manifest: Manifest,
+}
+
+impl Committed {
+    /// The size with no write session: the inode's. A `truncate` that made the
+    /// file longer leaves its manifest's length as it was.
+    pub(super) fn size(&self) -> u64 {
+        self.attr
+            .as_ref()
+            .map_or(self.manifest.file_len, |attr| attr.size)
+    }
+}
+
 impl View {
     pub(super) fn load_manifest(&self, ino: Ino) -> Result<Manifest, Code> {
         match self.meta.manifest(ino) {
@@ -261,6 +278,18 @@ impl View {
             },
             Err(e) => Err(e.code()),
         }
+    }
+
+    /// The attributes and the manifest of `ino` as one commit left them: read
+    /// one after the other, another node's commit can arrive in between, and
+    /// what it wrote past the older manifest's end is taken for a hole.
+    pub(super) fn load_committed(&self, ino: Ino) -> Result<Committed, Code> {
+        let (attr, manifest) = self.meta.attr_and_any_manifest(ino).map_err(|e| e.code())?;
+        let manifest = match manifest {
+            Some(bytes) => Manifest::decode(&bytes).map_err(|_| Code::Io)?,
+            None => Manifest::empty(self.chunk_size),
+        };
+        Ok(Committed { attr, manifest })
     }
 
     /// Resolve the sparse data-chunk map (following manifest spill).

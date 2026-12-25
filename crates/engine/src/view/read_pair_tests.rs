@@ -1,0 +1,142 @@
+//! Another node's commit that arrives while this node looks a file up: what is
+//! read, copied or sought is the file before it or after it, never the older
+//! content with the newer size.
+
+use super::chunk_image_tests::{pattern, read_all, shared, view, Shared};
+use super::*;
+use constellation_fs_core::types::ROOT_INO;
+use constellation_vfs::SeekWhence;
+
+const CHUNK: usize = 16;
+
+/// A file of four chunks, read `here` and changed `there`, on one replica: a
+/// commit there is applied here at once.
+struct Nodes {
+    s: Shared,
+    here: View,
+    there: Arc<View>,
+    ino: Ino,
+}
+
+fn old() -> Vec<u8> {
+    pattern(4 * CHUNK, 5)
+}
+
+fn new() -> Vec<u8> {
+    pattern(7 * CHUNK, 90)
+}
+
+fn commit(fs: &View, ino: Ino, data: &[u8]) {
+    fs.do_write(ino, 0, data).unwrap();
+    fs.flush_inode(ino, false).unwrap();
+}
+
+fn nodes() -> Nodes {
+    let s = shared();
+    let here = view(&s, "staging-here", CHUNK as u32, 1 << 30);
+    let there = Arc::new(view(&s, "staging-there", CHUNK as u32, 1 << 30));
+    let ino = s.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+    commit(&there, ino, &old());
+    Nodes {
+        s,
+        here,
+        there,
+        ino,
+    }
+}
+
+/// `then`, at this thread's next read of `what` in the store.
+fn before_read(what: &'static str, then: impl FnOnce() + 'static) {
+    constellation_meta::run_before_read_on_this_thread_for_tests(what, Box::new(then));
+}
+
+/// The reads of the store that a commit can arrive before.
+const READS: [&str; 2] = ["getattr", "manifest"];
+
+/// `op` here, with the commit of [`new`] arriving before its first read of
+/// each kind.
+fn overtaken<T>(op: impl Fn(&View, Ino) -> T) -> Vec<T> {
+    READS
+        .map(|what| {
+            let n = nodes();
+            let (there, ino) = (n.there.clone(), n.ino);
+            before_read(what, move || commit(&there, ino, &new()));
+            let got = op(&n.here, n.ino);
+            before_read(what, || {});
+            got
+        })
+        .into()
+}
+
+#[test]
+fn a_read_that_a_commit_overtakes_is_of_one_version() {
+    for (got, what) in overtaken(read_all).into_iter().zip(READS) {
+        assert!(got == old() || got == new(), "before {what}: {got:?}");
+    }
+}
+
+#[test]
+fn a_seek_that_a_commit_overtakes_is_of_one_version() {
+    let past = 4 * CHUNK as u64 + 6;
+    let hole = |fs: &View, ino| fs.seek_sparse(ino, past, SeekWhence::Hole);
+    for (got, what) in overtaken(hole).into_iter().zip(READS) {
+        let of_old = got == Err(Code::NoDeviceOrAddress);
+        assert!(of_old || got == Ok(7 * CHUNK as i64), "{what}: {got:?}");
+    }
+}
+
+/// The source is emptied and written anew between two steps of a copy, the
+/// second commit arriving while the next step looks the source up. That step
+/// copies what a read answers: bytes of the new file, or none.
+#[test]
+fn a_copy_that_a_commit_overtakes_writes_no_zeros() {
+    for what in READS {
+        let n = nodes();
+        let to = n.s.meta.create(ROOT_INO, "to", 0o644, 0, 0).unwrap().ino;
+        let (there, ino) = (n.there.clone(), n.ino);
+        let mut armed = false;
+        super::copy::AFTER_STEP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                if std::mem::replace(&mut armed, true) {
+                    return;
+                }
+                there.truncate(ino, 0).unwrap();
+                there.flush_inode(ino, false).unwrap();
+                let there = there.clone();
+                before_read(what, move || commit(&there, ino, &new()));
+            }));
+        });
+        let caller = super::copy::CopyCaller {
+            pid: None,
+            lock_owner: None,
+        };
+        let copied = n
+            .here
+            .copy_range(ino, 0, to, 0, 4 * CHUNK as u64, caller, None, None);
+        super::copy::AFTER_STEP.with(|hook| *hook.borrow_mut() = None);
+        before_read(what, || {});
+        let copied = copied.unwrap() as usize;
+        assert!(copied >= CHUNK, "nothing copied before the commits");
+        let mut expected = old()[..CHUNK].to_vec();
+        expected.extend_from_slice(&new()[CHUNK..copied]);
+        assert_eq!(read_all(&n.here, to), expected, "before {what}");
+    }
+}
+
+/// A closed file of a scratch directory has its content list there and no
+/// attributes that other nodes see: its length is the list's.
+#[test]
+fn a_closed_scratch_file_reads_and_seeks_by_its_list() {
+    let n = nodes();
+    let dir = n.s.meta.mkdir(ROOT_INO, "s", 0o755, 0, 0).unwrap().ino;
+    let set = constellation_meta::SetXattrMode::Set;
+    n.s.meta
+        .set_xattr(dir, constellation_meta::SCRATCH_XATTR, b"1", set)
+        .unwrap();
+    let ino = n.s.meta.allocate_ino(dir).unwrap();
+    n.s.meta.scratch_create(dir, "f", ino, 0o644, 0, 0).unwrap();
+    commit(&n.here, ino, &old());
+    assert_eq!(read_all(&n.here, ino), old());
+    let hole = n.here.seek_sparse(ino, 0, SeekWhence::Hole);
+    assert_eq!(hole, Ok(4 * CHUNK as i64));
+}

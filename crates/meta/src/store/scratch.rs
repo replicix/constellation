@@ -257,12 +257,19 @@ impl Meta {
     }
 
     pub fn scratch_manifest(&self, ino: Ino) -> Result<Option<Vec<u8>>, MetaError> {
-        let r = self.db.read_tx();
-        let Some(rec) = ns::get_inode_record(&r, &self.scratch, ino)? else {
+        self.scratch_manifest_at(&self.db.read_tx(), ino)
+    }
+
+    pub(crate) fn scratch_manifest_at(
+        &self,
+        r: &impl Readable,
+        ino: Ino,
+    ) -> Result<Option<Vec<u8>>, MetaError> {
+        let Some(rec) = ns::get_inode_record(r, &self.scratch, ino)? else {
             return Ok(None);
         };
         match &rec.manifest {
-            Some(p) => Ok(Some(ns::resolve_payload(&r, &self.blobs, p)?)),
+            Some(p) => Ok(Some(ns::resolve_payload(r, &self.blobs, p)?)),
             None => Ok(None),
         }
     }

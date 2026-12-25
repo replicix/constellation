@@ -190,6 +190,8 @@ mod qos_tests;
 #[cfg(test)]
 mod quota_tests;
 #[cfg(test)]
+mod read_pair_tests;
+#[cfg(test)]
 mod refused_truncate_tests;
 #[cfg(test)]
 mod rw_snapshot_tests;
