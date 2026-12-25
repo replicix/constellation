@@ -680,6 +680,9 @@ whose partners in the other keyspaces were gone.
   believing its rows are on disk. A failed sync flushes nothing and poisons
   the database as any failed flush does. A commit with a `durability` of its
   own syncs under the writer lock without this (Constellation uses none).
+- A persist whose descriptor was taken before a rotation also waits for that
+  rotation's sync (change 7): both sync one open file, and the kernel reports
+  a failed write-back to one of them.
 - The order of the store's locks is written on `Journal`.
 
 Tests: `src/journal/flush_sync_test.rs`, and in the workspace the authority core's

@@ -284,7 +284,10 @@ pub struct SealedJournal {
 
 impl SealedJournal {
     pub(crate) fn sync(self) -> crate::Result<()> {
-        let result = self.file.sync_all().inspect_err(|e| {
+        let result = self.file.sync_all();
+        #[cfg(test)]
+        let result = result.and_then(|()| test_hooks::seal_result(&self.path));
+        let result = result.inspect_err(|e| {
             log::error!(
                 "Failed to fsync sealed journal file at {}: {e:?}",
                 self.path.display(),
@@ -404,6 +407,8 @@ pub mod test_hooks {
         hook: Option<Hook>,
         sync_hook: Option<SyncHook>,
         failing_syncs: bool,
+        failing_seals: bool,
+        synced_hook: Option<Arc<dyn Fn() + Send + Sync>>,
         flush_sync_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
@@ -462,6 +467,25 @@ pub mod test_hooks {
     pub fn at_flush_sync(path: &Path) {
         if let Some(hook) = lookup(path, |k| k.flush_sync_hook.clone()) {
             hook();
+        }
+    }
+    /// Called between a persist's own sync and the rest of it.
+    pub fn set_synced_hook(dir: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        with(dir, |k| k.synced_hook = Some(Arc::new(hook)));
+    }
+    pub fn at_synced(path: &Path) {
+        if let Some(hook) = lookup(path, |k| k.synced_hook.clone()) {
+            hook();
+        }
+    }
+    /// Every sealed journal's sync under `dir` fails from now on.
+    pub fn fail_seals(dir: &Path) {
+        with(dir, |k| k.failing_seals = true);
+    }
+    pub fn seal_result(path: &Path) -> std::io::Result<()> {
+        match lookup(path, |k| k.failing_seals.then_some(())) {
+            Some(()) => Err(std::io::Error::other("injected seal failure")),
+            None => Ok(()),
         }
     }
     pub fn sync_result(path: &Path) -> std::io::Result<()> {

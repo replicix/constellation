@@ -285,13 +285,19 @@ impl Journal {
         };
         #[cfg(test)]
         let synced = synced.and_then(|()| rotation::test_hooks::sync_result(&path));
+        #[cfg(test)]
+        rotation::test_hooks::at_synced(&path);
         // CONSTELLATION PATCH (change 7): writes before a rotation are in
         // the sealed journal, whose sync runs outside the writer lock.
         let synced = synced.and_then(|()| seal.map_or(Ok(()), |seal| seal.wait()));
-        if let Err(e) = synced {
+        // A rotation since the descriptor was taken syncs this same open
+        // file, and the kernel tells one of the two of a failed write-back:
+        // its outcome is this persist's too.
+        let synced = synced.map_err(crate::Error::from);
+        if let Err(e) = synced.and_then(|()| self.wait_for_sealed()) {
             log::error!("Failed to sync journal file at {}: {e:?}", path.display());
             state.failed = true;
-            return Err(e.into());
+            return Err(e);
         }
         state.through = state.through.max(last);
         drop(state);

@@ -522,6 +522,31 @@ fn a_persist_after_a_failed_clear_or_ingestion_sync_fails() -> crate::Result<()>
     Ok(())
 }
 
+/// A rotation beside a persist syncs the file the persist synced, through the
+/// same open file: the kernel's one report of a failed write-back may go to
+/// the rotation, so the persist must hear of the rotation's sync.
+#[test]
+fn a_persist_hears_of_a_rotation_beside_it_whose_sync_failed() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = open(dir.path())?;
+    keyspace(&db, "ks")?.insert("a", "a")?;
+    {
+        let (db, folder) = (db.clone(), dir.path().to_path_buf());
+        let once = AtomicBool::new(false);
+        test_hooks::set_synced_hook(dir.path(), move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                test_hooks::fail_seals(&folder);
+                assert!(db.rotate_journal_and_evict().is_err(), "the rotation");
+            }
+        });
+    }
+    let persisted = db.supervisor.journal.persist(PersistMode::SyncAll);
+    test_hooks::clear(dir.path());
+    assert!(persisted.is_err(), "the persist after the failed seal");
+    assert!(db.supervisor.journal.persist(PersistMode::SyncAll).is_err());
+    Ok(())
+}
+
 /// The keys `1..=n` of the two keyspaces each transaction writes, as the
 /// copy in `folder` brings them back; `None` if it refuses to open.
 fn opened(folder: &Path) -> Option<[Vec<u64>; 2]> {
