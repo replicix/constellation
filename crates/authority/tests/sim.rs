@@ -451,6 +451,9 @@ fn replay_seed() {
         Ok("backup-group-cut-ttl-backup-only") => backup_group_cut_ttl_config(GroupCut::BackupOnly),
         Ok("backup-chain-ttl") => backup_chain_ttl_config(),
         Ok("backup-reclaim-lost") => backup_reclaim_lost_config(),
+        Ok("backup-lapse-lost") => backup_lapse_config(false),
+        Ok("backup-lapse-back") => backup_lapse_config(true),
+        Ok("backup-lapse-linked") => backup_lapse_linked_config(),
         Ok("backup-partition") => backup_partition_config(),
         Ok("backup-reconfig-doubt") => backup_reconfig_doubt_config(),
         Ok("long-backup") => long_backup_config(),
@@ -4867,6 +4870,80 @@ fn backup_reclaim_lost_config() -> SimConfig {
         ..backup_config()
     }
 }
+
+/// A lapse of the holder's lease inside its tenure (`backup-lapse-lost`): node
+/// 2 holds with node 1 as its only backup. Node 2's log uploads fail, the two
+/// lose each other, node 1 loses S3, and node 2 loses S3 for longer than its
+/// lease. Back, it renews the same epoch and wants to remove node 1, which
+/// alone has a second copy of what was answered. Then node 2 dies, with its
+/// disk, or (`-back`) returns with it after node 3 took over. Node 3 is
+/// without S3 until node 2 has renewed, so it neither claims nor seals before.
+fn backup_lapse_config(disk_back: bool) -> SimConfig {
+    let mut cfg = backup_reclaim_lost_config();
+    cfg.faults
+        .retain(|f| f.at_ms != REC_LOST_MS && f.at_ms != 2_000);
+    // Before node 1 is cut off, so that rows are answered on its word alone.
+    cfg.faults.push(ScheduledFault {
+        at_ms: 1_000,
+        kind: FaultKind::S3RuleFor {
+            rule: Rule::new(
+                Some(2),
+                OpKind::Put,
+                "log/",
+                When::From(1),
+                Fault::Status(500),
+            ),
+            for_ms: 61_000,
+        },
+    });
+    cfg.faults.push(ScheduledFault {
+        at_ms: REC_CUT_MS,
+        kind: FaultKind::CutS3 {
+            node: 3,
+            for_ms: REC_BACK_MS + 3_000 - REC_CUT_MS,
+        },
+    });
+    cfg.faults.push(ScheduledFault {
+        at_ms: REC_LOST_MS,
+        kind: FaultKind::CrashNode {
+            node: 2,
+            restart_ms: disk_back.then_some(90_000),
+            keep_journal: disk_back,
+        },
+    });
+    cfg
+}
+
+/// Only S3 fails, for every node and for longer than the lease
+/// (`backup-lapse-linked`); the links stay up. Node 2 is the holder by then
+/// (the others are cut off from S3 first), gets S3 back before them, renews
+/// the same epoch with its backup listed, answers on, and dies with its disk.
+fn backup_lapse_linked_config() -> SimConfig {
+    let mut cfg = backup_reclaim_lost_config();
+    cfg.strict_durability = true;
+    cfg.faults.clear();
+    let cut = |node, at_ms, until_ms: u64| ScheduledFault {
+        at_ms,
+        kind: FaultKind::CutS3 {
+            node,
+            for_ms: until_ms - at_ms,
+        },
+    };
+    for node in [1, 3] {
+        cfg.faults.push(cut(node, 1_000, 14_000));
+        cfg.faults.push(cut(node, 20_000, 37_000));
+    }
+    cfg.faults.push(cut(2, 20_000, 34_000));
+    cfg.faults.push(ScheduledFault {
+        at_ms: 44_000,
+        kind: FaultKind::CrashNode {
+            node: 2,
+            restart_ms: None,
+            keep_journal: false,
+        },
+    });
+    cfg
+}
 const REC_CUT_MS: u64 = 3_000;
 const REC_BACK_MS: u64 = 17_000;
 const REC_LOST_MS: u64 = 25_000;
@@ -7395,6 +7472,22 @@ fn a_backup_paused_while_its_holder_is_cut_from_s3_waits_for_the_group() {
                 sum(|s| s.tail_fetches) + sum(|s| s.backup_takeovers) > 0,
                 "{label} seed {seed} +{pause}: neither a fetch nor a sealer's claim"
             );
+        }
+    }
+}
+
+/// A holder whose lease lapsed and was renewed in the same epoch keeps naming
+/// the backup that holds what it answered before (`backup-lapse-lost`): node
+/// 3 waits for node 1 and carries the rows. Fails before: the lapse forgot
+/// what was answered, the lease named nobody, and the rows were in no log.
+#[test]
+fn a_lapsed_and_renewed_holder_keeps_naming_its_backup() {
+    for (label, back) in [("backup-lapse-lost", false), ("backup-lapse-back", true)] {
+        // (Where node 3 has no copy of its own from the holder's stream.)
+        for seed in [30u64, 31] {
+            run_seed(seed, backup_lapse_config(back)).unwrap_or_else(|e| {
+                panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label}")
+            });
         }
     }
 }
@@ -10503,6 +10596,9 @@ fn base_config(label: &str) -> SimConfig {
         "backup-group-cut-ttl-backup-only" => backup_group_cut_ttl_config(GroupCut::BackupOnly),
         "backup-chain-ttl" => backup_chain_ttl_config(),
         "backup-reclaim-lost" => backup_reclaim_lost_config(),
+        "backup-lapse-lost" => backup_lapse_config(false),
+        "backup-lapse-back" => backup_lapse_config(true),
+        "backup-lapse-linked" => backup_lapse_linked_config(),
         "backup-partition" => backup_partition_config(),
         "backup-reconfig-doubt" => backup_reconfig_doubt_config(),
         "backup-two" => backup_two_config(),
@@ -11386,6 +11482,8 @@ fn sweep_config() {
     let guard_rises = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Plan 41 D3 review: lane answers decided on the root's own proof after
     // a successor's lease CAS, and the seeds with any (`SWEEP-PROBE-RACES`).
+    // Renewals after a lapse, those owing rows, answers after one; seeds of each.
+    let lapses = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 6]);
     let probe_races = std::sync::Arc::new([
         std::sync::atomic::AtomicU64::new(0),
         std::sync::atomic::AtomicU64::new(0),
@@ -11436,6 +11534,7 @@ fn sweep_config() {
         let backup_gaps = backup_gaps.clone();
         let guard_rises = guard_rises.clone();
         let probe_races = probe_races.clone();
+        let lapses = lapses.clone();
         let kept_totals = kept_totals.clone();
         let order_totals = order_totals.clone();
         let older_rows = older_rows.clone();
@@ -11751,6 +11850,17 @@ fn sweep_config() {
                                  cut {cut})"
                             );
                         }
+                    }
+                    for (i, n) in [
+                        c9(|s| s.lapse_renewals),
+                        c9(|s| s.lapse_renewals_owing),
+                        c9(|s| s.answers_after_lapse),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        lapses[i].fetch_add(n, ord);
+                        lapses[i + 3].fetch_add((n > 0) as u64, ord);
                     }
                     probe_races[0].fetch_add(report.probe_races, ord);
                     probe_races[1].fetch_add((report.probe_races > 0) as u64, ord);
@@ -12212,6 +12322,31 @@ fn sweep_config() {
         probe_races[0].load(ord),
         probe_races[1].load(ord),
     );
+    let [renewed, owing, after, renewed_in, owing_in, after_in] =
+        std::array::from_fn(|i| lapses[i].load(ord));
+    eprintln!(
+        "SWEEP-LAPSE {label} seeds {}/{seeds}: lapsed and renewed in the same epoch {renewed} (in \
+         {renewed_in} seeds), then answered rows on the backups alone {owing} (in {owing_in} \
+         seeds), answers after it {after} (in {after_in} seeds)",
+        seeds - f.len() as u64,
+    );
+    // The scenarios of a lapse must reach it, or they prove nothing. (In
+    // `-lost` and `-back` nothing can carry an answer after it: the backup is
+    // cut off and the uploads fail. What counts is what was answered before.)
+    if label.starts_with("backup-lapse-") && seeds >= 20 {
+        if label.starts_with("backup-lapse-linked") {
+            assert!(after > 0, "{label}: no answer after a lapse in any seed");
+        } else if std::env::var_os("AUTHORITY_SIM_LEASE_READS").is_some() {
+            // No node has listed a backup yet when it is cut off (`-linked`
+            // reaches its case there).
+            eprintln!("{label}: slow lease reads, the case is not reached and not asked for");
+        } else {
+            assert!(
+                owing > 0,
+                "{label}: no lapse with answered rows on the backups alone"
+            );
+        }
+    }
     // (A few seeds have no renewal, or no lease, to force it with.)
     let forced = [
         "let-go",

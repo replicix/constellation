@@ -3013,6 +3013,10 @@ pub struct RosterStatus {
 /// Plan 30 §M9: the acknowledgement policy, backups and seals.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AckStatus {
+    /// A backup is to be removed from the lease and stays in it for now;
+    /// `null` otherwise.
+    #[serde(default)]
+    pub removal_waits: Option<RemovalWaitStatus>,
     /// This mount asks for `ack=s3`.
     pub ack_s3: bool,
     /// The policy of the lease this node holds: "local", "backup", "s3",
@@ -3255,6 +3259,19 @@ pub struct AckStatus {
     /// `group`.
     #[serde(default)]
     pub classes: Vec<(String, u64)>,
+}
+
+/// `status.ack.removal_waits`: these backups no longer answer, but the lease
+/// keeps naming them, because they may hold answered changes that are not in
+/// the log yet. New changes wait meanwhile. It ends once the changes are
+/// uploaded, or when the backup answers again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemovalWaitStatus {
+    pub backups: Vec<u64>,
+    /// The last answered journal row.
+    pub through: u64,
+    /// How long the removal has waited (ms).
+    pub waited_ms: u64,
 }
 
 /// Partition lease state (DESIGN.md §4). `held` is this node's own

@@ -91,7 +91,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub use backup::{
     ack_counter, beat_sent_ms, commit_name, liveness_fresh, AckView, Asker, BeyondGapClass,
-    BeyondGapNote, CommitRule, GroupOn, RuleStream, SealRecord, ACK_COUNTERS,
+    BeyondGapNote, CommitRule, GroupOn, RemovalWait, RuleStream, SealRecord, ACK_COUNTERS,
 };
 pub use client::{ClientPhase, ABANDONED_CODE};
 pub use deleg_windows::{
@@ -2588,6 +2588,12 @@ pub struct Stats {
     pub cfg_spans_closed: u64,
     /// Singleton bumps issued (`reconfig_cas` counts them too).
     pub singleton_bumps: u64,
+    /// Renewals of a lapsed lease in the same epoch; those of them after which
+    /// only the listed backups held rows answered before; and the definitive
+    /// answers this node gave in a tenure after one with backups listed.
+    pub lapse_renewals: u64,
+    pub lapse_renewals_owing: u64,
+    pub answers_after_lapse: u64,
     /// Backup selection asked for a roster re-read because a linked peer the
     /// roster does not list yet could be a candidate
     /// ([`Core::ask_roster_reread`]).

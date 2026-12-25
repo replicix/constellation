@@ -69121,16 +69121,10 @@ mod deleg_group {
         panic!("the round never put a segment: {acts:?}");
     }
 
-    /// The same lost wake-up through the backup (plan 46 M0.3): a backed
-    /// root's own forwarded op, whose reply came before the delegate's
-    /// batch, waits for the appended row to commit, and the commit is the
-    /// backup's acknowledgement (`durable_jseq` rises), not a ship. The ack
-    /// answers the op at once; before, nothing re-ran `answer_awaiting_log`
-    /// until the next segment landed or the next batch came.
-    /// Fails before: no answer at the backup's acknowledgement.
-    #[test]
-    fn a_roots_op_awaiting_a_delegates_row_is_answered_when_the_backups_ack_commits_it() {
-        let mut h = root_backed_by_node_2();
+    /// The root's own op waits for a delegate's row it appended, and the
+    /// append is out to node 2: the op, that append's request and the row's
+    /// journal seq.
+    fn op_waits_for_the_backup(h: &mut Harness) -> (Rid, OpId, u64) {
         let dir = delegated_to_me(&h.meta, 3);
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
@@ -69213,6 +69207,20 @@ mod deleg_group {
                 _ => None,
             })
             .expect("the append is not sent to the backup");
+        (rid, breq, tip)
+    }
+
+    /// The same lost wake-up through the backup (plan 46 M0.3): a backed
+    /// root's own forwarded op, whose reply came before the delegate's
+    /// batch, waits for the appended row to commit, and the commit is the
+    /// backup's acknowledgement (`durable_jseq` rises), not a ship. The ack
+    /// answers the op at once; before, nothing re-ran `answer_awaiting_log`
+    /// until the next segment landed or the next batch came.
+    /// Fails before: no answer at the backup's acknowledgement.
+    #[test]
+    fn a_roots_op_awaiting_a_delegates_row_is_answered_when_the_backups_ack_commits_it() {
+        let mut h = root_backed_by_node_2();
+        let (rid, breq, tip) = op_waits_for_the_backup(&mut h);
         let out = h.step(Event::Peer {
             from: 2,
             msg: PeerMsg::BackupAck {
@@ -69228,6 +69236,27 @@ mod deleg_group {
         let answers = client_answers(&out);
         assert_eq!(answers.len(), 1, "{out:?}");
         assert_eq!(answers[0].0, rid);
+    }
+
+    /// The backup's acknowledgement comes just after the lease ran out, before
+    /// anything else ran: it releases the answer (the lease is held and not
+    /// lost), and the backup is needed for that row across the renewal.
+    /// Fails before: the lapse dropped the acknowledgement with its peer, no
+    /// mark was raised, and the removal of the backup was safe.
+    #[test]
+    fn an_answer_just_after_the_expiry_keeps_its_backup_across_the_lapse() {
+        let mut h = root_backed_by_node_2();
+        let (rid, breq, tip) = op_waits_for_the_backup(&mut h);
+        let left = h.core.lease.honour_left_ms(h.clk(), &h.core.cfg).unwrap();
+        h.advance(left as u64 + h.core.cfg.ttl_ms);
+        assert!(!h.core.lease.holds_unexpired(h.clk(), &h.core.cfg));
+        let out = super::c1_counted::ack(&mut h, breq, tip, false);
+        assert_eq!(client_answers(&out).len(), 1, "{rid:?}: {out:?}");
+        assert!(h.core.ack.peers.is_empty(), "the lapse was seen");
+        super::c1_counted::renewed(&mut h, 1);
+        assert!(!super::c1_counted::reduced_to(&mut h, &[]));
+        h.core.note_shipped(&[tip], tip);
+        assert!(super::c1_counted::reduced_to(&mut h, &[]));
     }
 
     /// A root's lease with node 2 as its one backup, held at epoch 1: its
@@ -71054,6 +71083,7 @@ mod designee_stream {
 /// removal CAS is out or in doubt an acknowledgement rests on the staying
 /// set too (the log, when none stays).
 mod c1_counted {
+    use super::backup_crash::link_2;
     use super::*;
     use constellation_meta::{JournalPos, Position};
     use replicix_objcas::AckPolicy;
@@ -71328,6 +71358,278 @@ mod c1_counted {
         // Nobody else in budget: `Local` after the removal.
         h.core.roster.make_singleton_for_test(h.core.cfg.node_id);
         (h, tip1)
+    }
+
+    /// The holder's own lease again, `ttl` from now: a renewal of epoch 1.
+    pub(super) fn renewed(h: &mut Harness, epoch: Epoch) -> Vec<Action> {
+        let mut lease = h.core.lease.held.clone().expect("held").0;
+        lease.epoch = epoch;
+        // All three ends, or the lease stays lapsed on the holder's clocks.
+        lease.expires_unix_ms = h.now.plus(10_000).0;
+        lease.holder_expires_ms = h.now.plus(10_000).0 + h.honour_off;
+        lease.holder_wait_ms = h.now.plus(10_000).0 + h.wait_off;
+        if h.core
+            .lease
+            .held
+            .as_ref()
+            .is_some_and(|(l, _)| l.epoch == epoch)
+        {
+            // (As its landing does: what is in doubt stays in doubt.)
+            h.core.lease.renewed(h.clk(), lease, tag());
+        } else {
+            h.core.lease.adopt(h.clk(), lease, tag(), None);
+        }
+        assert_eq!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg), Some(epoch));
+        h.step(Event::Control {
+            op: OpId(990 + epoch),
+            req: Control::Journaled,
+        })
+    }
+
+    /// The lease runs out unrenewed; nobody has taken it.
+    fn lapse(h: &mut Harness) {
+        h.advance(60_000);
+        h.step(Event::Control {
+            op: OpId(980),
+            req: Control::Journaled,
+        });
+        assert!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_none());
+    }
+
+    /// Whether the change of the lease to the backups `stay` goes out, now or
+    /// already with the renewal. (A lease slot busy with something else would
+    /// show nothing.)
+    pub(super) fn reduced_to(h: &mut Harness, stay: &[NodeId]) -> bool {
+        h.advance(400);
+        h.core
+            .issue_reconfig(h.clk(), stay.to_vec(), &h.meta, &mut Vec::new());
+        if let Some(r) = &h.core.ack.reconfig {
+            assert_eq!(r.lease.backups, stay);
+            return true;
+        }
+        assert!(!h.core.lease_cas_in_flight(), "the lease slot is busy");
+        false
+    }
+
+    /// The holder loses S3, its lease lapses, S3 is back and it renews the
+    /// same epoch, with its backup cut off: a row the backup acknowledged
+    /// before the lapse, not in the log yet, keeps the backup in the lease.
+    /// Fails before: the lapse forgot what was answered, the removal went
+    /// out, and a successor of the holder asked nobody for the row
+    /// (`backup-lapse-lost`).
+    #[test]
+    fn a_lapse_does_not_free_a_backup_that_holds_answered_rows() {
+        let (mut h, _) = listed_holder();
+        let (tip, (req, _, _)) = row(&mut h, "r", 2);
+        ack(&mut h, req, tip, false);
+        assert_eq!(h.core.ack_need(&pos(tip)), None, "answered");
+        lapse(&mut h);
+        renewed(&mut h, 1);
+        assert!(
+            !reduced_to(&mut h, &[]),
+            "removed the only other holder of the row"
+        );
+        let waits = h
+            .core
+            .ack_view()
+            .removal_waits
+            .expect("status names the wait");
+        assert_eq!((waits.backups, waits.through), (vec![2], tip));
+        h.core.note_shipped(&[tip], tip);
+        assert!(reduced_to(&mut h, &[]), "the log carries it");
+    }
+
+    /// The same with the answer given in the last moments of the lease, inside
+    /// its expiry margin, where backups are still heard and nothing else is
+    /// done as the holder; then the lease lapses.
+    #[test]
+    fn an_answer_inside_the_expiry_margin_keeps_its_backup_across_the_lapse() {
+        let (mut h, _) = listed_holder();
+        let (tip, (req, _, _)) = row(&mut h, "r", 2);
+        let left = h.core.lease.honour_left_ms(h.clk(), &h.core.cfg).unwrap();
+        h.advance(left as u64 - 1);
+        assert!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_none());
+        assert!(h.core.lease.holds_unexpired(h.clk(), &h.core.cfg));
+        ack(&mut h, req, tip, false);
+        assert_eq!(h.core.ack_need(&pos(tip)), None, "answered");
+        lapse(&mut h);
+        renewed(&mut h, 1);
+        assert!(!reduced_to(&mut h, &[]));
+    }
+
+    /// A backup that refused the epoch and could not be removed before the next
+    /// lapse is asked again after it, refuses again, and its removal is asked
+    /// for again. Fails if its refusal is remembered past the lapse: it got no
+    /// stream, nobody asked for its removal, and every answer waited for the
+    /// log for the rest of the tenure.
+    #[test]
+    fn a_backup_that_refused_is_asked_again_after_a_lapse_and_removed() {
+        let (mut h, _) = listed_holder();
+        let (tip, (req, _, _)) = row(&mut h, "r", 2);
+        ack(&mut h, req, tip, false);
+        lapse(&mut h);
+        for round in 0..2 {
+            let sent = appends(&renewed(&mut h, 1));
+            assert_eq!(sent.len(), 1, "round {round}: asked: {sent:?}");
+            h.advance(400);
+            h.step(Event::Peer {
+                from: 2,
+                msg: PeerMsg::BackupAck {
+                    req: sent[0].0,
+                    epoch: 1,
+                    acked: 0,
+                    sealed: true,
+                    fresh: false,
+                    stamp: None,
+                },
+            });
+            let waits = h.core.ack_view().removal_waits;
+            assert_eq!(waits.map(|w| w.backups), Some(vec![2]), "round {round}");
+            if round == 0 {
+                lapse(&mut h);
+            }
+        }
+        // The log carries what was answered: the removal goes out by itself.
+        h.core.note_shipped(&[tip], tip);
+        h.advance(400);
+        h.step(Event::Control {
+            op: OpId(983),
+            req: Control::Journaled,
+        });
+        let sent = h.core.ack.reconfig.as_ref().expect("the removal is out");
+        assert!(sent.lease.backups.is_empty());
+    }
+
+    /// A backup that hangs with its link up: it holds every answered row, and
+    /// acknowledges none of the new ones. Its removal is asked for once and
+    /// waits, shown in `status`, until the log carries the answered rows or
+    /// the backup says a word. Fails if the link and the old rows make it
+    /// "back": the removal was withdrawn and asked for in a loop, and `status`
+    /// showed no wait.
+    #[test]
+    fn a_backup_that_hangs_with_its_link_up_has_one_removal_that_waits() {
+        let (mut h, _) = listed_holder();
+        h.step(roster_ev(vec![1, 2], w(h.now)));
+        link_2(&mut h, true, Some(5), 0);
+        let (tip, (req, _, _)) = row(&mut h, "r", 2);
+        ack(&mut h, req, tip, false);
+        assert_eq!(h.core.ack_need(&pos(tip)), None, "answered");
+        let (tip2, _) = row(&mut h, "s", 3);
+        let mut shown = Vec::new();
+        let mut last = Vec::new();
+        for i in 0..150 {
+            h.advance(200);
+            let sent = appends(&renewed(&mut h, 1));
+            if !sent.is_empty() {
+                last = sent;
+            }
+            let wait = h.core.ack_view().removal_waits;
+            if let Some(w) = &wait {
+                assert_eq!((&w.backups, w.through), (&vec![2], tip));
+            }
+            assert!(
+                wait.is_some() || shown.is_empty(),
+                "step {i}: the wait is gone after {} steps",
+                shown.len()
+            );
+            shown.extend(wait.map(|w| w.waited_ms));
+        }
+        assert!(shown.len() > 50, "asked for: {} steps", shown.len());
+        assert!(
+            shown.windows(2).all(|w| w[0] < w[1]),
+            "one wait, not several: {shown:?}"
+        );
+        assert_eq!(h.core.lease.backups(), &[2]);
+        // It says a word: the wait ends, it stays.
+        let req = last.last().map_or_else(
+            || h.core.ack.peers[&2].inflight.back().expect("in flight").req,
+            |s| s.0,
+        );
+        ack(&mut h, req, tip2, false);
+        assert_eq!(h.core.ack_view().removal_waits, None);
+        assert_eq!(h.core.lease.backups(), &[2]);
+        assert_eq!(h.core.ack_need(&pos(tip2)), None);
+    }
+
+    /// Everything answered is in the log: a lapse delays no removal.
+    #[test]
+    fn after_a_lapse_a_backup_nobody_needs_is_removed_at_once() {
+        let (mut h, _) = listed_holder();
+        lapse(&mut h);
+        renewed(&mut h, 1);
+        assert!(reduced_to(&mut h, &[]));
+        assert_eq!(h.core.ack_view().removal_waits, None);
+    }
+
+    /// The backup is back after the lapse: it is streamed to again, new rows
+    /// are answered on its word, and it stays in the lease. (Fails before: a
+    /// listed backup heard no append for the rest of the tenure.)
+    #[test]
+    fn a_backup_that_is_back_after_a_lapse_ends_the_wait() {
+        let (mut h, _) = listed_holder();
+        h.step(roster_ev(vec![1, 2], w(h.now)));
+        let (tip, (req, _, _)) = row(&mut h, "r", 2);
+        ack(&mut h, req, tip, false);
+        lapse(&mut h);
+        let sent = appends(&renewed(&mut h, 1));
+        assert_eq!(sent.len(), 1, "streamed to again: {sent:?}");
+        link_2(&mut h, false, None, 0);
+        assert!(!reduced_to(&mut h, &[]));
+        assert!(h.core.ack_view().removal_waits.is_some());
+        link_2(&mut h, true, Some(5), 0);
+        assert!(h.core.ack_view().removal_waits.is_some(), "linked, no word");
+        ack(&mut h, sent[0].0, tip, false);
+        assert_eq!(h.core.ack_view().removal_waits, None);
+        assert!(h.core.ack.reconfig_wanted.is_none());
+        assert_eq!(h.core.lease.backups(), &[2]);
+        let (tip2, (req, _, _)) = row(&mut h, "s", 3);
+        assert_eq!(h.core.ack_need(&pos(tip2)), Some(tip2));
+        ack(&mut h, req, tip2, false);
+        assert_eq!(h.core.ack_need(&pos(tip2)), None, "its word counts again");
+    }
+
+    /// Another node held the lease in between: the marks spoke of the tenure
+    /// that ended, and hold up no removal of the next one.
+    #[test]
+    fn a_new_tenure_forgets_what_the_last_one_answered() {
+        let (mut h, _) = listed_holder();
+        let (tip, (req, _, _)) = row(&mut h, "r", 2);
+        ack(&mut h, req, tip, false);
+        lapse(&mut h);
+        let lease = h.core.lease.held.clone().expect("held").0;
+        h.core.lease.mark_lost(3, 2, 1);
+        h.step(Event::Control {
+            op: OpId(981),
+            req: Control::Journaled,
+        });
+        h.core.lease.clear_lost();
+        h.core.lease.adopt(h.clk(), lease, tag(), None);
+        renewed(&mut h, 3);
+        assert!(reduced_to(&mut h, &[]));
+    }
+
+    /// The lapse meets a backup being replaced: the one that goes stays until
+    /// the one that stays has said, since the lapse, that it holds the rows.
+    #[test]
+    fn a_lapse_while_a_backup_is_replaced_keeps_the_old_one_until_the_new_one_answers() {
+        let (mut h, _) = listed_holder();
+        h.core.lease.held.as_mut().unwrap().0.backups = vec![2, 3];
+        let mut third = h.core.ack.peers[&2].clone();
+        third.counted = 0;
+        h.core.ack.peers.insert(3, third);
+        let (tip, (req, _, _)) = row(&mut h, "r", 2);
+        ack(&mut h, req, tip, false);
+        h.core.ack.peers.get_mut(&3).unwrap().counted = tip;
+        h.step(Event::Control {
+            op: OpId(982),
+            req: Control::Journaled,
+        });
+        assert_eq!(h.core.ack_need(&pos(tip)), None, "answered on both");
+        lapse(&mut h);
+        renewed(&mut h, 1);
+        assert!(!reduced_to(&mut h, &[3]), "nothing heard from node 3 since");
+        h.core.ack.peers.get_mut(&3).unwrap().counted = tip;
+        assert!(reduced_to(&mut h, &[3]));
     }
 
     /// The removal of the last backup, its CAS out: a row the backup

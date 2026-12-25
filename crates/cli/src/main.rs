@@ -2012,6 +2012,9 @@ fn run() -> Result<()> {
             if let Some(line) = render_waiting_for_group(&s.lease) {
                 eprintln!("{line}");
             }
+            if let Some(line) = render_removal_wait(&s.ack) {
+                eprintln!("{line}");
+            }
             if let Some(why) = &s.epoch.writes_stopped {
                 eprintln!("no writes on this node: {why}");
             }
@@ -4284,6 +4287,19 @@ fn render_waiting_for_group(lease: &api::LeaseStatus) -> Option<String> {
             w.advice
         )
     })
+}
+
+/// The `status` line for a backup that cannot be removed yet.
+fn render_removal_wait(ack: &api::AckStatus) -> Option<String> {
+    let w = ack.removal_waits.as_ref()?;
+    let nodes: Vec<String> = w.backups.iter().map(u64::to_string).collect();
+    Some(format!(
+        "backup node {} does not answer and cannot be removed yet ({} s so far): it may hold \
+         answered changes that are not in S3. New changes wait until those are uploaded or the \
+         backup is back",
+        nodes.join(", "),
+        w.waited_ms / 1000
+    ))
 }
 
 /// The `status` lines for the non-stealable streams (plan 46 M1.3 step 17):

@@ -401,6 +401,18 @@
           "minimum": 0,
           "type": "integer"
         },
+        "removal_waits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RemovalWaitStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A backup is to be removed from the lease and stays in it for now;\n`null` otherwise."
+        },
         "s3_fast_takeovers": {
           "format": "uint64",
           "minimum": 0,
@@ -8047,6 +8059,37 @@
         "node",
         "chunk",
         "age_s"
+      ],
+      "type": "object"
+    },
+    "RemovalWaitStatus": {
+      "description": "`status.ack.removal_waits`: these backups no longer answer, but the lease\nkeeps naming them, because they may hold answered changes that are not in\nthe log yet. New changes wait meanwhile. It ends once the changes are\nuploaded, or when the backup answers again.",
+      "properties": {
+        "backups": {
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "through": {
+          "description": "The last answered journal row.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "waited_ms": {
+          "description": "How long the removal has waited (ms).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "backups",
+        "through",
+        "waited_ms"
       ],
       "type": "object"
     },

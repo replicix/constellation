@@ -637,6 +637,11 @@ impl EngineControl {
                 let gate = constellation_meta::gate_totals();
                 let holds = self.meta.read_hold_stats();
                 api::AckStatus {
+                    removal_waits: a.removal_waits.as_ref().map(|w| api::RemovalWaitStatus {
+                        backups: w.backups.clone(),
+                        through: w.through,
+                        waited_ms: w.waited_ms,
+                    }),
                     ack_s3: core.ack_s3,
                     policy: a.policy.to_string(),
                     backups: a.backups.clone(),

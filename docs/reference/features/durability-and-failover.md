@@ -302,6 +302,20 @@ only the staying backups, which a claimant of the lease fetches nothing
 from. The wait for the log lasts the CAS's flight (or, with its answer
 lost, until the next lease version is adopted from S3).
 
+A backup is removed only once every change answered so far is in the log,
+or on every backup that stays. That holds across a lapse of the holder's
+lease too: a holder that lost S3 and renews the same epoch still names the
+backup that has the answered changes. If the holder then dies, the
+claimant asks that backup for them. So while S3 takes no uploads and the
+last backup is away, the backup stays in the lease and new changes wait.
+The wait ends when the uploads are through (then the backup is removed) or
+when the backup answers again: after a lapse the holder streams to it
+again, and once it holds everything answered it simply stays. `status`
+shows the wait as `ack.removal_waits` (the backups, the last answered
+journal row, how long), with a line on stderr, and the holder logs one
+warning when it begins. If the holder dies during the wait, the takeover
+waits for the named backup.
+
 ### Seal-based failover
 
 A backup that has heard nothing from its holder for
@@ -1914,7 +1928,9 @@ See [Configuration](../configuration.md) for parsing rules.
 `constellation status` (JSON) reports:
 
 - `ack`: `ack_s3`, `policy`, `backups`, `candidate`, `config_version`,
-  `durable`, `parked_acks`, `gated`; as a backup: `backing_holder`,
+  `durable`, `parked_acks`, `gated`, `removal_waits` (a backup that does
+  not answer and is kept in the lease until the log has what it may hold);
+  as a backup: `backing_holder`,
   `backing_epoch`, `backing_acked`, `sealed_epoch`; traffic:
   `backups_added`, `backups_removed`, `reconfig_cas`, `backup_appends`,
   `backup_acks`, `backup_ack_timeouts`, `backup_persisted`; waits:

@@ -565,7 +565,7 @@ pub(crate) struct CfgSpan {
 /// A backup-set reconfiguration CAS in flight.
 #[derive(Debug, Clone)]
 pub(crate) struct Reconfig {
-    lease: Lease,
+    pub(crate) lease: Lease,
     attempts: u32,
     /// Plan 43 C7-F F-a0 L3: the lease marks itself at this
     /// reconfiguration (the tenure becomes sealable with a duty live): a
@@ -628,6 +628,20 @@ pub(crate) struct AckState {
     /// How far the segments of one tenure, the newest with any in the log, have shipped the
     /// journal: `(epoch, row)`. What a backup is told ([`Core::tenure_through`]).
     tenure_shipped: (Epoch, u64),
+    /// The tenure `acked_hwm` and the shipped marks above speak of. They
+    /// outlive a lapse of its lease: a renewal carries the same epoch on, and
+    /// the rows answered before the lapse still rest on the listed backups.
+    marks_of: Option<Epoch>,
+    /// A removal of backups that waits for the log ([`Core::removal_safe`]).
+    removal_wait: Option<RemovalWait>,
+    /// A lapse inside the tenure ended the streams to the listed backups:
+    /// they start again with the renewal.
+    streams_lapsed: bool,
+    /// The held tenure was renewed after a lapse (`Stats::answers_after_lapse`).
+    pub(crate) renewed_after_lapse: bool,
+    /// Listed backups that refused this tenure's epoch in the stream they
+    /// have (an entry goes with its peer): none of them is back.
+    refused_by: BTreeSet<NodeId>,
     pub tick_timer: Option<TimerId>,
     last_reconfig: WaitMs,
     /// The last reconfiguration attempt (a failed CAS is not retried on
@@ -1507,9 +1521,22 @@ pub(crate) fn is_answer(outcome: &MutateOutcome) -> bool {
     )
 }
 
+/// Backups that are to be removed from the lease and stay in it for now: they
+/// may hold answered changes that are not in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalWait {
+    pub backups: Vec<NodeId>,
+    /// The last journal row that was answered.
+    pub through: u64,
+    since: WaitMs,
+    pub waited_ms: u64,
+}
+
 /// Plan 30 §M9's view for `status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AckView {
+    /// Backups the lease still names although they are to be removed.
+    pub removal_waits: Option<RemovalWait>,
     /// The policy of the lease this node holds (`"local"`, `"backup"`,
     /// `"s3"`; `"-"` when it holds none).
     pub policy: &'static str,
@@ -1638,6 +1665,7 @@ impl Core {
             AckPolicy::S3 => "s3",
         };
         AckView {
+            removal_waits: self.ack.removal_wait.clone(),
             policy,
             backups: self.lease.backups().to_vec(),
             candidate: self.ack.candidate,
@@ -3557,6 +3585,7 @@ impl Core {
                     return;
                 }
                 self.stats.ack_classes[ack_counter(class)] += 1;
+                self.stats.answers_after_lapse += u64::from(self.ack.renewed_after_lapse);
                 // Plan 43 C1-2: a gated answer is a commit; the requester's
                 // shadow of it is not speculation (C1-4).
                 *committed = says_committed;
@@ -4831,6 +4860,8 @@ impl Core {
             // that way fails its forwarded writes until it reconfigures.
             // Past the lease's own expiry this stops, as before.
             self.backup_stream(now, replica, out);
+            // Answers are still released here, on the backups' word.
+            self.note_acked_marks();
             self.report_durable(replica);
             self.complete_ready(now, replica, out);
             return;
@@ -4845,16 +4876,36 @@ impl Core {
                 || (self.lease.held.is_none()
                     && (self.ack.reconfig.is_some() || self.ack.reconfig_wanted.is_some()))
             {
+                // An acknowledgement that came with this very event may have
+                // released an answer (`on_backup_ack`), and is gone with its
+                // peer.
+                if self.marks_carry_on() {
+                    self.note_acked_marks();
+                }
                 self.ack.peers.clear();
+                self.ack.refused_by.clear();
                 self.ack.candidate = None;
                 self.ack.reconfig = None;
                 self.ack.reconfig_wanted = None;
+                self.ack.removal_wait = None;
             }
-            if self.ack.shipped_through != 0 || !self.ack.shipped_rows.is_empty() {
+            // A lapse is no end of the tenure: the renewal after it carries
+            // the epoch on, with the same backups listed. Forgetting what was
+            // answered on their word made every removal after it safe, and
+            // the lease then said that nobody but this node holds the rows
+            // (`backup-lapse-lost`).
+            if self.marks_carry_on() {
+                // (Not in the expiry margin: a renewal still comes in time.)
+                self.ack.streams_lapsed |= !self.lease.holds_unexpired(now, &self.cfg);
+            } else {
+                self.ack.marks_of = None;
+                self.ack.streams_lapsed = false;
+                self.ack.renewed_after_lapse = false;
+                self.ack.acked_hwm = 0;
                 self.ack.shipped_through = 0;
                 self.ack.shipped_rows.clear();
+                self.ack.tenure_shipped = (0, 0);
             }
-            self.ack.tenure_shipped = (0, 0);
             if self.epoch_streams_ahead() {
                 // A continuation epoch's hold owner: its journal is
                 // acknowledged on its disk alone (`durable_jseq`) and
@@ -4879,7 +4930,6 @@ impl Core {
             } else {
                 self.arm_hold_resend(now, out);
             }
-            self.ack.acked_hwm = 0;
             self.report_durable(replica);
             self.watch_s3_holder(now, replica, out);
             // What this node acknowledged as holder and has since shipped
@@ -4888,11 +4938,16 @@ impl Core {
             self.complete_ready(now, replica, out);
             return;
         }
-        self.reconcile_peers_with_lease();
-        let durable = self.durable_jseq();
-        if durable != u64::MAX && durable > self.ack.acked_hwm {
-            self.ack.acked_hwm = durable;
+        if std::mem::take(&mut self.ack.streams_lapsed) {
+            self.stats.lapse_renewals += 1;
+            if !self.lease.backups().is_empty() {
+                self.ack.renewed_after_lapse = true;
+                self.stats.lapse_renewals_owing += u64::from(!self.removal_safe(&[]));
+            }
+            self.restream_listed(now);
         }
+        self.reconcile_peers_with_lease();
+        self.note_acked_marks();
         if self.lease.ack_policy() != AckPolicy::S3 && self.cfg.p2p {
             // The append goes out on every event (a row journaled, an
             // ack that freed a slot); the bookkeeping runs on the tick
@@ -4915,15 +4970,109 @@ impl Core {
         self.maybe_clear_inherited_mark(now, replica, out);
         self.sync_cfg_spans(replica);
         self.singleton_maintain(replica);
+        self.withdraw_needless_removal();
         if let Some(backups) = self.ack.reconfig_wanted.take() {
             self.issue_reconfig(now, backups, replica, out);
         }
         if self.ack.reconfig_wanted.is_some() {
             self.arm_backup_tick(now, out);
+        } else {
+            self.ack.removal_wait = None;
         }
         self.forget_flip_once_lone();
         self.report_durable(replica);
         self.complete_ready(now, replica, out);
+    }
+
+    /// Whether `acked_hwm` and the shipped marks still speak of the tenure
+    /// this node holds: its lease lapsed, and nothing says it ended.
+    fn marks_carry_on(&self) -> bool {
+        !self.lease.lost
+            && !self.lease.epoch_held()
+            && self
+                .lease
+                .held
+                .as_ref()
+                .is_some_and(|(l, _)| self.ack.marks_of == Some(l.epoch))
+    }
+
+    /// A peer whose stream starts from nothing.
+    fn new_backup_peer(&mut self, now: Now) -> BackupPeer {
+        // Unique per holder across its restarts too (time-based), so a
+        // dismissal of an earlier bring-up never matches this one.
+        let candidacy = (now.wall.0.max(0) as u64).max(self.ack.last_candidacy + 1);
+        self.ack.last_candidacy = candidacy;
+        BackupPeer {
+            acked: 0,
+            listed_at: None,
+            counted: 0,
+            sent_through: 0,
+            inflight: std::collections::VecDeque::new(),
+            last_sent: WaitMs(0),
+            last_progress: now.wait,
+            committed: false,
+            candidacy,
+            alive_at: now.wait,
+            short_since_progress: false,
+            short_since: now.wait,
+            unreachable: false,
+            answered: false,
+        }
+    }
+
+    /// After a lapse: the backups the renewed lease lists are streamed to
+    /// again, from what the log lacks. (Only a candidate's bring-up starts a
+    /// stream otherwise, and a listed backup is none: it heard nothing more
+    /// for the rest of the tenure.)
+    fn restream_listed(&mut self, now: Now) {
+        for n in self.lease.backups().to_vec() {
+            if !self.ack.peers.contains_key(&n) {
+                let peer = self.new_backup_peer(now);
+                self.ack.peers.insert(n, peer);
+            }
+        }
+    }
+
+    /// A removal that waits is dropped when its backups are back: linked,
+    /// holding everything answered, and heard from since the wait began (one
+    /// that hangs has its link up and the old rows too). A reason that still
+    /// stands asks again.
+    fn withdraw_needless_removal(&mut self) {
+        let (Some(wait), Some(wanted)) = (&self.ack.removal_wait, &self.ack.reconfig_wanted) else {
+            return;
+        };
+        // (Asked for since: the removal of another one.)
+        if wait.backups.iter().any(|n| wanted.contains(n)) {
+            return;
+        }
+        let hwm = self.ack.acked_hwm;
+        let back = wait.backups.iter().all(|n| {
+            !self.ack.refused_by.contains(n)
+                && !self.dl.leaving.contains_key(n)
+                && (!self.roster.has_complete_read() || self.roster.lists(*n))
+                && self.roster.links().get(n).is_some_and(|l| l.connected)
+                && self.ack.peers.get(n).is_some_and(|p| {
+                    !p.unreachable && p.last_progress > wait.since && p.counted >= hwm
+                })
+        });
+        if back {
+            tracing::info!(
+                node = self.cfg.node_id,
+                backups = ?wait.backups,
+                waited_ms = wait.waited_ms,
+                "the backup is back: it stays in the lease"
+            );
+            self.ack.reconfig_wanted = None;
+        }
+    }
+
+    /// Raise `acked_hwm` to what an answer of this event may rest on.
+    fn note_acked_marks(&mut self) {
+        self.ack.marks_of = self.lease.held.as_ref().map(|(l, _)| l.epoch);
+        let durable = self.durable_jseq();
+        if durable != u64::MAX && durable > self.ack.acked_hwm {
+            self.ack.acked_hwm = durable;
+        }
     }
 
     /// The committed set is the lease's: drop peers it no longer lists
@@ -4962,6 +5111,10 @@ impl Core {
         self.ack
             .peers
             .retain(|n, p| p.committed || Some(*n) == candidate);
+        let AckState {
+            refused_by, peers, ..
+        } = &mut self.ack;
+        refused_by.retain(|n| peers.contains_key(n));
     }
 
     /// Whether this configuration ever selects a backup (the selection
@@ -5159,29 +5312,8 @@ impl Core {
             "bringing up a backup"
         );
         self.ack.candidate = Some(n);
-        // Unique per holder across its restarts too (time-based), so a
-        // dismissal of an earlier bring-up never matches this one.
-        let candidacy = (now.wall.0.max(0) as u64).max(self.ack.last_candidacy + 1);
-        self.ack.last_candidacy = candidacy;
-        self.ack.peers.insert(
-            n,
-            BackupPeer {
-                acked: 0,
-                listed_at: None,
-                counted: 0,
-                sent_through: 0,
-                inflight: std::collections::VecDeque::new(),
-                last_sent: WaitMs(0),
-                last_progress: now.wait,
-                committed: false,
-                candidacy,
-                alive_at: now.wait,
-                short_since_progress: false,
-                short_since: now.wait,
-                unreachable: false,
-                answered: false,
-            },
-        );
+        let peer = self.new_backup_peer(now);
+        self.ack.peers.insert(n, peer);
     }
 
     /// Send the next append to every backup with a free pipeline slot:
@@ -5511,12 +5643,6 @@ impl Core {
         {
             return;
         }
-        tracing::warn!(
-            node = self.cfg.node_id,
-            backup = n,
-            why,
-            "removing a backup"
-        );
         let backups: Vec<NodeId> = self
             .lease
             .backups()
@@ -5524,6 +5650,15 @@ impl Core {
             .copied()
             .filter(|b| *b != n)
             .collect();
+        // (Once: a removal that waits for the log is asked for on every pass.)
+        if self.ack.reconfig_wanted.as_ref() != Some(&backups) {
+            tracing::warn!(
+                node = self.cfg.node_id,
+                backup = n,
+                why,
+                "removing a backup"
+            );
+        }
         self.ack.reconfig_wanted = Some(backups);
         self.ack.last_dropped.insert(n, now.wait);
     }
@@ -5580,6 +5715,7 @@ impl Core {
         if lease.backups.iter().any(|b| !backups.contains(b)) && !self.removal_safe(&backups) {
             // Not yet: a ship round (or the staying backups' acks) must
             // first cover what was acknowledged. Retried on the tick.
+            self.note_removal_wait(now, &lease, &backups);
             self.ack.reconfig_wanted = Some(backups);
             return;
         }
@@ -5649,6 +5785,40 @@ impl Core {
             lease.inherited_tail = None;
             self.stats.inherited_tails_cleared += 1;
         }
+    }
+
+    /// Say that the removal of the backups not in `stays` waits: `status`
+    /// shows it, and the log once.
+    fn note_removal_wait(&mut self, now: Now, lease: &Lease, stays: &[NodeId]) {
+        let backups: Vec<NodeId> = lease
+            .backups
+            .iter()
+            .copied()
+            .filter(|b| !stays.contains(b))
+            .collect();
+        let since = self
+            .ack
+            .removal_wait
+            .as_ref()
+            .filter(|w| w.backups == backups)
+            .map(|w| w.since);
+        if since.is_none() {
+            tracing::warn!(
+                node = self.cfg.node_id,
+                backups = ?lease.backups,
+                staying = ?stays,
+                answered_through = self.ack.acked_hwm,
+                "a backup stays in the lease: it may hold answered changes that are not in the \
+                 log yet. It is removed once they are uploaded, or stays if it answers again"
+            );
+        }
+        let since = since.unwrap_or(now.wait);
+        self.ack.removal_wait = Some(RemovalWait {
+            backups,
+            through: self.ack.acked_hwm,
+            since,
+            waited_ms: now.wait.since(since).max(0) as u64,
+        });
     }
 
     /// Whether every journal seq an acknowledgement may have rested on is
@@ -5888,6 +6058,7 @@ impl Core {
                 self.ack.peers.remove(&from);
                 self.candidate_strike(now, from);
             } else {
+                self.ack.refused_by.insert(from);
                 self.drop_backup(now, from, "refused");
             }
             return;

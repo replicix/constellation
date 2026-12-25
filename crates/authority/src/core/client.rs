@@ -10650,6 +10650,7 @@ impl Core {
         };
         if let (AnswerSource::Sequenced(class), true) = (source, is_answer(outcome)) {
             self.stats.ack_classes[ack_counter(class)] += 1;
+            self.stats.answers_after_lapse += u64::from(self.ack.renewed_after_lapse);
         }
         source
     }

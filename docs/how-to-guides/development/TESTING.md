@@ -5937,7 +5937,20 @@ third node for a lease TTL and four takeover windows; `-holder-only` and
 `-backup-only` also lose the other member for good) and `backup-chain-ttl`
 (a sealing successor dies holding the predecessor's tail unshipped:
 `FaultKind::CrashWhenTailUnshipped`; the third node must fetch it from the
-old group, `inherited_tail_fetches`).
+old group, `inherited_tail_fetches`). `backup-lapse-lost` (the holder loses
+its only backup and then S3 for longer than its lease, renews the same
+epoch and dies with its disk while its log uploads still fail: the third
+node must wait for the backup and carry the rows) and `backup-lapse-back`
+(the same, but the holder comes back with its disk after the takeover).
+`backup-lapse-linked`: only S3 fails, for all nodes, the links stay up, and
+the holder dies with its disk after it renewed. `SWEEP-LAPSE` counts the
+renewals of a lapsed lease in the same epoch, those after which answered rows
+were on the backups alone, and the answers given after one. A sweep of a
+`backup-lapse-` label over 20 seeds or more fails when it reached nothing:
+no such answer in `-linked`, no such rows in `-lost` and `-back` (there the
+backup is cut off and the uploads fail, so nothing is answered after it);
+with `AUTHORITY_SIM_LEASE_READS` set the latter two are not asked, since no
+backup is listed yet when it is cut off, and `-linked` covers that arm.
 
 **Plan 43 C1-4.** `SWEEP-C14-TOTALS` prints, per sweep: committed entries
 rolled back (must be 0 outside an abandon), committed entries a takeover
