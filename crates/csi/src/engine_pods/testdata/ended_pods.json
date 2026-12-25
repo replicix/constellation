@@ -1,0 +1,351 @@
+{
+ "drained": {
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+   "creationTimestamp": "2026-12-24T21:55:29Z",
+   "deletionGracePeriodSeconds": 0,
+   "deletionTimestamp": "2026-12-24T21:56:39Z",
+   "generation": 2,
+   "managedFields": [
+    {
+     "apiVersion": "v1",
+     "fieldsType": "FieldsV1",
+     "fieldsV1": {
+      "f:status": {
+       "f:conditions": {
+        ".": {},
+        "k:{\"type\":\"ContainersReady\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:observedGeneration": {},
+         "f:reason": {},
+         "f:status": {},
+         "f:type": {}
+        },
+        "k:{\"type\":\"Initialized\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:observedGeneration": {},
+         "f:status": {},
+         "f:type": {}
+        },
+        "k:{\"type\":\"PodReadyToStartContainers\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:message": {},
+         "f:observedGeneration": {},
+         "f:reason": {},
+         "f:status": {},
+         "f:type": {}
+        },
+        "k:{\"type\":\"PodScheduled\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:observedGeneration": {},
+         "f:status": {},
+         "f:type": {}
+        },
+        "k:{\"type\":\"Ready\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:observedGeneration": {},
+         "f:reason": {},
+         "f:status": {},
+         "f:type": {}
+        }
+       },
+       "f:containerStatuses": {},
+       "f:observedGeneration": {},
+       "f:phase": {},
+       "f:resources": {},
+       "f:startTime": {}
+      }
+     },
+     "manager": "kubelet",
+     "operation": "Update",
+     "subresource": "status",
+     "time": "2026-12-24T21:56:38Z"
+    }
+   ],
+   "name": "engine-a",
+   "namespace": "default",
+   "resourceVersion": "869",
+   "uid": "00000000-0000-0000-0000-000000000001"
+  },
+  "status": {
+   "conditions": [
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:56:33Z",
+     "message": "Eviction API: evicting",
+     "reason": "EvictionByEvictionAPI",
+     "status": "True",
+     "type": "DisruptionTarget"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:56:38Z",
+     "message": "pod sandbox is not ready",
+     "observedGeneration": 2,
+     "reason": "PodSandboxNotReady",
+     "status": "False",
+     "type": "PodReadyToStartContainers"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:55:29Z",
+     "observedGeneration": 2,
+     "status": "True",
+     "type": "Initialized"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:56:24Z",
+     "observedGeneration": 2,
+     "reason": "PodFailed",
+     "status": "False",
+     "type": "Ready"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:56:24Z",
+     "observedGeneration": 2,
+     "reason": "PodFailed",
+     "status": "False",
+     "type": "ContainersReady"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:55:29Z",
+     "observedGeneration": 2,
+     "status": "True",
+     "type": "PodScheduled"
+    }
+   ],
+   "containerStatuses": [
+    {
+     "image": "engine:test",
+     "imageID": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+     "lastState": {
+      "terminated": {
+       "exitCode": 1,
+       "finishedAt": "2026-12-24T21:56:19Z",
+       "reason": "Error",
+       "startedAt": "2026-12-24T21:56:19Z"
+      }
+     },
+     "name": "engine",
+     "ready": false,
+     "restartCount": 1,
+     "started": false,
+     "state": {
+      "terminated": {
+       "exitCode": 1,
+       "finishedAt": "2026-12-24T21:56:22Z",
+       "reason": "Error",
+       "startedAt": "2026-12-24T21:56:22Z"
+      }
+     }
+    }
+   ],
+   "observedGeneration": 2,
+   "phase": "Failed",
+   "qosClass": "BestEffort",
+   "resources": {},
+   "startTime": "2026-12-24T21:55:29Z"
+  }
+ },
+ "garbage_collected": {
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+   "creationTimestamp": "2026-12-24T21:58:35Z",
+   "deletionGracePeriodSeconds": 0,
+   "deletionTimestamp": "2026-12-24T21:59:49Z",
+   "generation": 2,
+   "managedFields": [
+    {
+     "apiVersion": "v1",
+     "fieldsType": "FieldsV1",
+     "fieldsV1": {
+      "f:status": {
+       "f:conditions": {
+        ".": {},
+        "k:{\"type\":\"ContainersReady\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:message": {},
+         "f:observedGeneration": {},
+         "f:reason": {},
+         "f:status": {},
+         "f:type": {}
+        },
+        "k:{\"type\":\"Initialized\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:observedGeneration": {},
+         "f:status": {},
+         "f:type": {}
+        },
+        "k:{\"type\":\"PodReadyToStartContainers\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:observedGeneration": {},
+         "f:status": {},
+         "f:type": {}
+        },
+        "k:{\"type\":\"PodScheduled\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:observedGeneration": {},
+         "f:status": {},
+         "f:type": {}
+        },
+        "k:{\"type\":\"Ready\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:message": {},
+         "f:observedGeneration": {},
+         "f:reason": {},
+         "f:status": {},
+         "f:type": {}
+        }
+       },
+       "f:containerStatuses": {},
+       "f:resources": {},
+       "f:startTime": {}
+      }
+     },
+     "manager": "kubelet",
+     "operation": "Update",
+     "subresource": "status",
+     "time": "2026-12-24T21:58:43Z"
+    },
+    {
+     "apiVersion": "v1",
+     "fieldsType": "FieldsV1",
+     "fieldsV1": {
+      "f:status": {
+       "f:conditions": {
+        "k:{\"type\":\"DisruptionTarget\"}": {
+         ".": {},
+         "f:lastProbeTime": {},
+         "f:lastTransitionTime": {},
+         "f:message": {},
+         "f:observedGeneration": {},
+         "f:reason": {},
+         "f:status": {},
+         "f:type": {}
+        }
+       },
+       "f:observedGeneration": {},
+       "f:phase": {}
+      }
+     },
+     "manager": "kube-controller-manager",
+     "operation": "Update",
+     "subresource": "status",
+     "time": "2026-12-24T21:59:49Z"
+    }
+   ],
+   "name": "engine-b",
+   "namespace": "default",
+   "resourceVersion": "1475",
+   "uid": "00000000-0000-0000-0000-000000000002"
+  },
+  "status": {
+   "conditions": [
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:58:38Z",
+     "observedGeneration": 1,
+     "status": "True",
+     "type": "PodReadyToStartContainers"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:58:35Z",
+     "observedGeneration": 1,
+     "status": "True",
+     "type": "Initialized"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:58:43Z",
+     "message": "containers with unready status: [engine]",
+     "observedGeneration": 1,
+     "reason": "ContainersNotReady",
+     "status": "False",
+     "type": "Ready"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:58:43Z",
+     "message": "containers with unready status: [engine]",
+     "observedGeneration": 1,
+     "reason": "ContainersNotReady",
+     "status": "False",
+     "type": "ContainersReady"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:58:35Z",
+     "observedGeneration": 1,
+     "status": "True",
+     "type": "PodScheduled"
+    },
+    {
+     "lastProbeTime": null,
+     "lastTransitionTime": "2026-12-24T21:59:44Z",
+     "message": "Taint manager: deleting due to NoExecute taint",
+     "observedGeneration": 1,
+     "reason": "DeletionByTaintManager",
+     "status": "True",
+     "type": "DisruptionTarget"
+    }
+   ],
+   "containerStatuses": [
+    {
+     "image": "engine:test",
+     "imageID": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+     "lastState": {
+      "terminated": {
+       "exitCode": 1,
+       "finishedAt": "2026-12-24T21:58:39Z",
+       "reason": "Error",
+       "startedAt": "2026-12-24T21:58:39Z"
+      }
+     },
+     "name": "engine",
+     "ready": false,
+     "restartCount": 1,
+     "started": false,
+     "state": {
+      "terminated": {
+       "exitCode": 1,
+       "finishedAt": "2026-12-24T21:58:42Z",
+       "reason": "Error",
+       "startedAt": "2026-12-24T21:58:42Z"
+      }
+     }
+    }
+   ],
+   "observedGeneration": 2,
+   "phase": "Failed",
+   "qosClass": "BestEffort",
+   "resources": {},
+   "startTime": "2026-12-24T21:58:35Z"
+  }
+ }
+}

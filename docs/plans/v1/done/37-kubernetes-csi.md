@@ -1127,8 +1127,12 @@ both plugins are their container's PID 1 and handled no `SIGTERM`, so a
 pod deletion always waited out its grace; they now stop on
 `SIGTERM`/`SIGINT`. Node-owned pods set `spec.hostname` to
 `csi-node-<node head>-<hash>` (the default hostname, the pod name cut to 63
-bytes, loses the node), so the controller's registry sweep can also retire
-the record of an engine whose node vanished without a drain.
+bytes, loses the node), so the controller's registry sweep can report an
+engine whose node vanished without a drain. It does not retire it: the
+engine's state is on that node's disk, with every acknowledged change that
+is not in the bucket, and a missing `Node` object does not prove the disk
+gone (a machine may register again; two clusters may use one pool, and each
+sees only its own nodes). Until the fix of 2026-12-24 it was retired.
 `csi-node-drain` (`crates/harness/src/k8s/lifecycle.rs`) is the proof.
 
 ## Deletion and purge
@@ -1227,9 +1231,20 @@ stopped as before with `purge.interval: 0`). Only a directory whose listing
 exceeds one control frame (`EOVERFLOW`: no paging, ~90 000 entries) falls
 back to one recursive delete, logged; any other listing failure leaves the
 entry for the next pass. After a pass:
-the registry sweep (records of the pod's hostname but not its node id, and
-`csi-node-*` records of nodes that no longer exist, retired by admin
-`node.leave` — refused, and retried, while the dead node's lease is live),
+the registry sweep (an earlier incarnation of the pod is retired by admin
+`node.leave` — refused, and retried, while its lease is live — once the
+kubelet has reported its container as ended for good (a final phase with the
+kubelet's own `Ready` reason, `PodCompleted` or `PodFailed`, and the phase
+written by the manager `kubelet` in `managedFields`; the pod garbage collector
+sets the phase itself, as `kube-controller-manager`; seen in the last objects
+of real pods, drained, deleted and cut off, Kubernetes 1.37), which every controller replica watches the
+pods for: annotations
+`constellation.replicix.com/engine-node` and `…/ended-engine-nodes`; other
+records of the pod's hostname, as after a forced delete or with the machine
+cut off, and `csi-node-*` records without a `Node` here are only reported
+when they are not connected: annotation
+`constellation.replicix.com/unvouched-nodes` and event `UnvouchedNodes` on the
+pod; until the fix of 2026-12-24 all of them were retired),
 then the reap (empty for at least two passes and a minute, and no PV
 naming the pool; re-checked once the pod is marked retiring: a
 `CreateVolume` finds a new pool empty too) or the drift roll. No double accounting: the purge touches no quota and deletes

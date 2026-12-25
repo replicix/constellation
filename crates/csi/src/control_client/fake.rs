@@ -792,12 +792,22 @@ impl InMemoryControl {
 
     /// Add a registry member `peers.list` reports.
     pub fn plant_peer(&self, node_id: u64, hostname: &str) {
+        self.push_peer(node_id, hostname, false);
+    }
+
+    /// [`Self::plant_peer`], connected now.
+    pub fn plant_connected_peer(&self, node_id: u64, hostname: &str) {
+        self.push_peer(node_id, hostname, true);
+    }
+
+    fn push_peer(&self, node_id: u64, hostname: &str, connected: bool) {
         self.peers
             .lock()
             .unwrap()
             .push(constellation_control::proto::types::PeerStatus {
                 node_id,
                 hostname: Some(hostname.to_string()),
+                connected,
                 ..Default::default()
             });
     }

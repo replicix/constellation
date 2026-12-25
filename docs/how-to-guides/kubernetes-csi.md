@@ -485,6 +485,37 @@ hook that does this for you.
 other nodes: their pool's controller pod is kept, and its event says so. Stop the
 pool's workloads, check as above, then run the force command the event gives.
 
+**Engines that nobody retires.** Drain a machine before you remove it: its
+engines then leave their pools by themselves. An engine's record stays in the
+pool's registry, and the controller only reports it, when nothing confirms that
+the engine ended and holds nothing:
+
+- the machine of a node's engine was removed without a drain (its disk may hold
+  changes that are not in the bucket), or the engine is another cluster's on the
+  same pool;
+- a controller's engine pod was deleted with `--force`, its machine was cut off or
+  lost, or it ended while no controller ran. Such an engine may still run, reach
+  the bucket and hold changes that it has not shipped;
+- the kubelet does not run under its own name, but as part of a program that also
+  runs the control plane. The controller can then not tell who ended a pod, and
+  reports every earlier engine.
+
+What a record that stays costs: a pool with one live node does not count as a
+single-node pool, so its changes are confirmed through the bucket instead of the
+node's own disk. That is slower, and waits while the bucket cannot be reached.
+
+If the machine can come back, let it, and drain it. If the machine, or the
+process, is gone for good, retire the engine from any mount of the pool, with the
+id the event gives:
+
+```bash
+constellation leave <target> --node-id <id>
+```
+
+This gives up every change that only that engine held, also those that a program
+was told were saved. If the engine still runs, it is refused from then on and
+loses what it has not shipped: make sure that its process is dead first.
+
 **Common failures:**
 
 | Symptom | Cause |
@@ -500,6 +531,7 @@ pool's workloads, check as above, then run the force command the event gives.
 | A controller-owned engine pod stays after a delete, annotation `constellation.replicix.com/deletion-blocked` and event `DeletionBlocked` | The pod is deleted only once its engine is confirmed to have left the pool and to hold nothing, and it has not: the leave was refused, timed out or could not be asked, may still be running, or the engine holds changes the bucket does not have, its own or copies for other nodes. The event gives the reason. The controller asks again with back-off (every 10 seconds while a leave may be running; requests for that pool wait or fail meanwhile). Usually the object store has to be reachable again, or an epoch or another node's claim has to end. There is no time limit. To delete the pod and lose what only it holds, run the command the event gives: `kubectl -n <namespace> annotate --overwrite pod <pod> constellation.replicix.com/force-delete=discard-unshipped:<pod uid>/<block id>`. It answers that block only, takes effect at the next look (within 5 minutes), and is withdrawn with the block if a request uses the pod first |
 | A controller-owned engine pod restarts, its log says the node `has left the cluster` or `is retired` | The engine left, or was retired, and its container started again. If it says its store holds nothing, the controller replaces the pod at the next request for that pool. Otherwise the pod is kept and requests for the pool fail; the event gives what it holds and the force command above |
 | Node plugin warns `the engine pod did not leave the registry` or `cannot ask its engine` | The same for a node's engine pod, whose state is on the node's disk: the pod and its node identity are kept and it is asked again on each idle-GC pass. Fix what the message names. A pod that never answers is removed only if its state reads as holding nothing that is not in the bucket |
+| Event `UnvouchedNodes` and annotation `constellation.replicix.com/unvouched-nodes` on a controller-owned engine pod | The pool's registry has engines that are not connected and that nothing here knows to have ended. See "Engines that nobody retires" below |
 | Deleted volumes' space comes back late | The purge worker empties `/.trash` every `purge.interval` after `purge.grace`, within `purge.opsPerSecond` / `bytesPerSecond`, then bucket GC reclaims the chunks |
 
 **A volume that is not unstaged.** Go by the reason in the message:

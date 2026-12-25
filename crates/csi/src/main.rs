@@ -168,6 +168,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let timing = LeaderTiming::from_env().map_err(anyhow::Error::msg)?;
                 tracing::info!(?purge, ?timing, identity, "purge worker on (when leading)");
                 let leader = Leader::spawn(client, &namespace, identity, timing);
+                manager.watch_ends();
                 PurgeWorker::new(manager.clone(), purge).spawn(leader.flag());
             } else {
                 tracing::info!("purge worker off (CONSTELLATION_CSI_PURGE_INTERVAL=0)");

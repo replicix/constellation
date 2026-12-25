@@ -103,6 +103,18 @@ pub const ANNOTATION_UNLOCK_SENT: &str = "constellation.replicix.com/unlock-sent
 /// Why a delete did not happen: `<block id> <reason>`. Withdrawn by the next
 /// RPC that uses the pod.
 pub const ANNOTATION_BLOCKED: &str = "constellation.replicix.com/deletion-blocked";
+/// Registry records of this pod's pool the controller cannot vouch for:
+/// `<node id> <hostname>`, comma separated ([`PurgeBackend::report_unvouched`]).
+pub const ANNOTATION_UNVOUCHED: &str = "constellation.replicix.com/unvouched-nodes";
+/// The registry identity of the engine that runs in this very pod:
+/// `<filesystem uuid>/<node id>`, written by the purge worker's sweep.
+pub const ANNOTATION_ENGINE_NODE: &str = "constellation.replicix.com/engine-node";
+/// Those of the pod's earlier engines that are confirmed to have ended
+/// ([`engine_ended`]), comma separated, oldest first: what the registry sweep
+/// may retire. One that is not here is only reported.
+pub const ANNOTATION_ENDED: &str = "constellation.replicix.com/ended-engine-nodes";
+/// How many of them are kept.
+const ENDED_KEPT: usize = 100;
 /// The wait before a kept pod is asked again: this, doubled each time.
 const RETRY_MIN: Duration = Duration::from_secs(10);
 const RETRY_MAX: Duration = Duration::from_secs(300);
@@ -260,9 +272,100 @@ pub fn without_holds(
                 && k != ANNOTATION_FORCE_DELETE
                 && k != ANNOTATION_BLOCKED
                 && k != ANNOTATION_UNLOCK_SENT
+                && k != ANNOTATION_UNVOUCHED
+                && k != ANNOTATION_ENGINE_NODE
         });
         a
     })
+}
+
+/// Who may have asked for the end of a pod that the kubelet then ended. Not
+/// the pod garbage collector: it sets the phase itself, for a pod on a machine
+/// that nobody reaches, over container states that may be old.
+const ENDED_ON_REQUEST: [&str; 4] = [
+    "TerminationByKubelet",
+    "EvictionByEvictionAPI",
+    "PreemptionByScheduler",
+    "DeletionByTaintManager",
+];
+
+/// Whether the kubelet says that `pod`'s engine ended for good: it moves the
+/// pod to a final phase once its containers have stopped, also when the pod
+/// was deleted or evicted, before the object goes. A forced delete takes the
+/// object without that. The pod garbage collector writes a final phase too, for
+/// a pod on a machine given up, and not always with a condition of its own. It
+/// leaves `Ready` as it was; the kubelet gives it the reason of the phase. And
+/// the kubelet wrote the phase ([`phase_by_kubelet`]): it can give the reason
+/// while it holds the phase back, and be cut off then.
+fn engine_ended(pod: &Pod) -> bool {
+    let Some(status) = &pod.status else {
+        return false;
+    };
+    let on_request = |c: &k8s_openapi::api::core::v1::PodCondition| {
+        let reason = c.reason.as_deref().unwrap_or_default();
+        c.type_ != "DisruptionTarget" || ENDED_ON_REQUEST.contains(&reason)
+    };
+    let said_by_kubelet = |c: &k8s_openapi::api::core::v1::PodCondition| {
+        let reason = c.reason.as_deref();
+        c.type_ == "Ready"
+            && c.status == "False"
+            && matches!(reason, Some("PodCompleted" | "PodFailed"))
+    };
+    matches!(pod_phase(pod), "Failed" | "Succeeded")
+        && phase_by_kubelet(pod)
+        && status.conditions.iter().flatten().any(said_by_kubelet)
+        && status.conditions.iter().flatten().all(on_request)
+        && status
+            .container_statuses
+            .iter()
+            .flatten()
+            .filter(|c| c.name == ENGINE_CONTAINER)
+            .filter_map(|c| c.state.as_ref()?.terminated.as_ref())
+            // (The kubelet lost sight of the container.)
+            .any(|t| t.reason.as_deref() != Some("ContainerStatusUnknown"))
+}
+
+/// Whether the kubelet, and nobody else, set `pod`'s phase, by the API server's
+/// record of who wrote which field. Where the kubelet is part of a program that
+/// goes by another name, no pod passes: its engines are only reported.
+fn phase_by_kubelet(pod: &Pod) -> bool {
+    let entries = pod.metadata.managed_fields.iter().flatten();
+    let mut writers = entries
+        .filter(|entry| {
+            let fields = entry.fields_v1.as_ref().map(|f| &f.0);
+            fields.is_some_and(|f| f.pointer("/f:status/f:phase").is_some())
+        })
+        .map(|entry| entry.manager.as_deref())
+        .peekable();
+    writers.peek().is_some() && writers.all(|manager| manager == Some("kubelet"))
+}
+
+/// `pod`'s [`ANNOTATION_ENDED`].
+fn ended(pod: &Pod) -> Vec<String> {
+    let list = annotation(pod, ANNOTATION_ENDED).unwrap_or_default();
+    let each = list.split(',').filter(|e| !e.is_empty());
+    each.map(str::to_string).collect()
+}
+
+/// `engine` ended, too.
+fn add_ended(list: &mut Vec<String>, engine: &str) {
+    if !list.iter().any(|e| e == engine) {
+        list.push(engine.to_string());
+        list.drain(..list.len().saturating_sub(ENDED_KEPT));
+    }
+}
+
+/// `fresh` replaces `old`: it knows `old`'s ended engines, and `old`'s own if
+/// that one ended.
+pub(super) fn carry_ended(old: &Pod, fresh: &mut Pod) {
+    let mut list = ended(old);
+    if let Some(engine) = annotation(old, ANNOTATION_ENGINE_NODE).filter(|_| engine_ended(old)) {
+        add_ended(&mut list, engine);
+    }
+    if !list.is_empty() {
+        let annotations = fresh.metadata.annotations.get_or_insert_with(BTreeMap::new);
+        annotations.insert(ANNOTATION_ENDED.to_string(), list.join(","));
+    }
 }
 
 /// Delete pod `name` as read (`pod`, marked [`ANNOTATION_LEFT`]), fenced by
@@ -2129,6 +2232,100 @@ impl EnginePodManager {
     }
 }
 
+/// The wait before a watch that ended or failed is started again.
+const WATCH_AGAIN: Duration = Duration::from_secs(5);
+
+impl EnginePodManager {
+    /// Watch the controller-owned pods for the end of their engines, for as
+    /// long as the manager lives. An eviction or a plain delete leaves nothing
+    /// to read later: the pod object goes as soon as the kubelet has said that
+    /// its containers stopped. What is missed here (this replica was not
+    /// running) is only reported by the sweep, never taken for an end.
+    pub fn watch_ends(self: &Arc<Self>) {
+        let this = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut seen = None;
+            while let Some(manager) = this.upgrade() {
+                if let Err(e) = manager.follow_pods(&mut seen).await {
+                    tracing::warn!(error = %e, "watching the controller-owned engine pods");
+                }
+                drop(manager);
+                tokio::time::sleep(WATCH_AGAIN).await;
+            }
+        });
+    }
+
+    /// Watch the controller-owned pods until the server ends the watch. `seen`:
+    /// the resource version up to which every change was looked at. The next
+    /// watch goes on from there, so nothing is missed in between; without one,
+    /// or when the server does not keep it any more, the pods are listed.
+    async fn follow_pods(&self, seen: &mut Option<String>) -> Result<(), kube::Error> {
+        use kube::api::{WatchEvent, WatchParams};
+        let selector = format!("{LABEL_COMPONENT}=engine,{LABEL_OWNER}=controller");
+        let from = match seen.take() {
+            Some(from) => from,
+            None => {
+                let params = ListParams::default().labels(&selector);
+                let now = self.pods.list(&params).await?;
+                now.items.iter().for_each(|pod| self.note_end(pod));
+                now.metadata.resource_version.unwrap_or_default()
+            }
+        };
+        let params = WatchParams::default().labels(&selector);
+        *seen = Some(from.clone());
+        let mut events = std::pin::pin!(self.pods.watch(&params, &from).await?);
+        let mut unread = None;
+        while let Some(event) = events.next().await {
+            // (An answer that is an error comes as an event, too.)
+            let event = match event {
+                Ok(WatchEvent::Error(e)) => Err(kube::Error::Api(e)),
+                other => other,
+            };
+            let event = match event {
+                Ok(event) => event,
+                // An error answer in plain text, of a server under load, or
+                // one event that does not read. (kube takes any JSON object
+                // that is no event for a status, one without a code.) A list
+                // would miss every pod that has gone since `seen`.
+                Err(e) if is_status(&e, 0) || matches!(e, kube::Error::SerdeError(_)) => {
+                    unread.get_or_insert(e);
+                    continue;
+                }
+                Err(e) => {
+                    if is_status(&e, 410) {
+                        *seen = None;
+                    }
+                    return Err(e);
+                }
+            };
+            let version = match event {
+                WatchEvent::Added(pod) | WatchEvent::Modified(pod) | WatchEvent::Deleted(pod) => {
+                    self.note_end(&pod);
+                    pod.metadata.resource_version
+                }
+                WatchEvent::Bookmark(mark) => Some(mark.metadata.resource_version),
+                WatchEvent::Error(_) => None,
+            };
+            if version.is_some() {
+                *seen = version;
+            }
+        }
+        unread.map_or(Ok(()), Err)
+    }
+
+    /// Remember the engine of `pod` if it ended.
+    fn note_end(&self, pod: &Pod) {
+        let engine = annotation(pod, ANNOTATION_ENGINE_NODE);
+        let (Some(name), Some(engine)) = (&pod.metadata.name, engine) else {
+            return;
+        };
+        if engine_ended(pod) {
+            let mut seen = self.ended_seen.lock().unwrap();
+            add_ended(seen.entry(name.clone()).or_default(), engine);
+        }
+    }
+}
+
 #[async_trait]
 impl PurgeBackend for EnginePodManager {
     async fn pools(&self, skip: &HashSet<String>) -> Result<Vec<PurgePool>, ControlError> {
@@ -2199,6 +2396,7 @@ impl PurgeBackend for EnginePodManager {
                 Ok(Some(client)) => {
                     self.bringup_failures.lock().unwrap().remove(&name);
                     pools.push(PurgePool {
+                        uid: client.relay.uid.clone(),
                         pod: name,
                         unit,
                         client: Arc::new(client),
@@ -2237,6 +2435,114 @@ impl PurgeBackend for EnginePodManager {
             .into_iter()
             .filter_map(|n| n.metadata.name)
             .collect())
+    }
+
+    async fn ended_engines(&self, pool: &PurgePool) -> Result<HashSet<u64>, ControlError> {
+        // The pod first, then its engine, then a compare-and-swap: a worker
+        // that lost its lease meanwhile writes nothing over a newer answer.
+        let pod = self
+            .pods
+            .get_opt(&pool.pod)
+            .await
+            .map_err(|e| kube_err("reading the engine pod", e))?
+            .filter(|p| p.metadata.uid.as_deref() == Some(&pool.uid));
+        let fs_uuid = pod
+            .as_ref()
+            .and_then(|p| p.metadata.labels.as_ref()?.get(LABEL_FS_UUID));
+        let (Some(pod), Some(fs_uuid)) = (&pod, fs_uuid) else {
+            return Ok(HashSet::new());
+        };
+        let now = format!("{fs_uuid}/{}", pool.client.node_id().await?);
+        let was = annotation(pod, ANNOTATION_ENGINE_NODE);
+        let mut list = ended(pod);
+        let seen = self.ended_seen.lock().unwrap().get(&pool.pod).cloned();
+        // Another engine in the same pod: the kubelet starts a container
+        // again only once the one before has ended.
+        for engine in seen.iter().flatten().map(String::as_str).chain(was) {
+            if engine != now {
+                add_ended(&mut list, engine);
+            }
+        }
+        if was != Some(now.as_str()) || list != ended(pod) {
+            let patch = serde_json::json!({ "metadata": {
+                "uid": pod.metadata.uid,
+                "resourceVersion": pod.metadata.resource_version,
+                "annotations": {
+                    ANNOTATION_ENGINE_NODE: now,
+                    ANNOTATION_ENDED: (!list.is_empty()).then(|| list.join(",")),
+                },
+            }});
+            self.pods
+                .patch(&pool.pod, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .map_err(|e| kube_err("annotating the engine pod", e))?;
+        }
+        // (A pool made anew under the same name counts its nodes anew.)
+        let ids = list.iter().filter_map(|e| e.rsplit_once('/'));
+        Ok(ids
+            .filter(|(uuid, _)| uuid == fs_uuid)
+            .filter_map(|(_, id)| id.parse().ok())
+            .collect())
+    }
+
+    async fn report_unvouched(
+        &self,
+        name: &str,
+        records: &[(u64, String)],
+    ) -> Result<(), ControlError> {
+        let Some(pod) = self
+            .pods
+            .get_opt(name)
+            .await
+            .map_err(|e| kube_err("reading the engine pod", e))?
+        else {
+            return Ok(());
+        };
+        let listed = |some: &[(u64, String)]| {
+            let each: Vec<String> = some
+                .iter()
+                .map(|(id, host)| format!("{id} {host}"))
+                .collect();
+            each.join(", ")
+        };
+        let value = (!records.is_empty()).then(|| listed(records));
+        if annotation(&pod, ANNOTATION_UNVOUCHED) == value.as_deref() {
+            return Ok(());
+        }
+        let mut meta = serde_json::json!({ "annotations": {ANNOTATION_UNVOUCHED: value} });
+        if let Some(uid) = &pod.metadata.uid {
+            meta["uid"] = serde_json::Value::String(uid.clone());
+        }
+        self.pods
+            .patch(
+                name,
+                &PatchParams::default(),
+                &Patch::Merge(&serde_json::json!({ "metadata": meta })),
+            )
+            .await
+            .map_err(|e| kube_err("annotating the engine pod", e))?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        // (An event's message holds 1024 bytes; the annotation has them all.)
+        let shown = &records[..records.len().min(8)];
+        let message = format!(
+            "{} engine(s) of this pool are not connected, and nothing here confirms that they \
+             ended: {}{}. Each may still run, hold changes that are not in the bucket, or serve \
+             another cluster, so none is retired. While it is listed, a single live node does not \
+             count as alone. If its machine or pod is gone for good: constellation leave <target> \
+             --node-id <id>; this gives up the changes that only it holds",
+            records.len(),
+            listed(shown),
+            if shown.len() < records.len() {
+                ", ..."
+            } else {
+                ""
+            },
+        );
+        tracing::warn!(pod = name, nodes = records.len(), "{message}");
+        self.event(&pod, "UnvouchedNodes", &message).await;
+        Ok(())
     }
 
     async fn reap(&self, name: &str) -> Result<bool, ControlError> {
@@ -2726,6 +3032,14 @@ mod tests {
             pub events: Vec<String>,
             /// The node names that exist.
             pub nodes: Vec<String>,
+            /// What the next watch sends.
+            pub watched: Vec<serde_json::Value>,
+            /// The lists of pods, and the versions that watches began at.
+            pub pod_reads: Vec<String>,
+            /// The code that the next watch is refused with.
+            pub refuse_watch: Option<u16>,
+            /// The same, in plain text: a server under load, or a proxy.
+            pub refuse_watch_plainly: Option<u16>,
             /// How many of the next DELETEs the server fails.
             pub fail_deletes: u32,
         }
@@ -2794,7 +3108,12 @@ mod tests {
             )
         }
 
-        fn handle(store: &mut PodStore, method: Method, path: &str, body: &[u8]) -> Response<Body> {
+        fn handle(
+            store: &mut PodStore,
+            method: Method,
+            (path, query): (&str, &str),
+            body: &[u8],
+        ) -> Response<Body> {
             if store.hooks.front().is_some_and(|(m, _)| *m == method) {
                 let (_, hook) = store.hooks.pop_front().unwrap();
                 hook(store);
@@ -2811,6 +3130,36 @@ mod tests {
                     .events
                     .push(body["message"].as_str().unwrap_or_default().to_string());
                 return json(201, &body);
+            }
+            if method == Method::GET && path.ends_with("/pods") {
+                store.pod_reads.push(match query.contains("watch=true") {
+                    true => query
+                        .split('&')
+                        .find_map(|q| q.strip_prefix("resourceVersion="))
+                        .unwrap_or_default()
+                        .to_string(),
+                    false => "list".to_string(),
+                });
+                if query.contains("watch=true") {
+                    if let Some(code) = store.refuse_watch.take() {
+                        return status(code, "refused");
+                    }
+                    if let Some(code) = store.refuse_watch_plainly.take() {
+                        let text = "This request caused apiserver to panic.\nTry again.\n";
+                        let mut answer = Response::new(Body::from(text.as_bytes().to_vec()));
+                        *answer.status_mut() = http::StatusCode::from_u16(code).unwrap();
+                        return answer;
+                    }
+                    let events = std::mem::take(&mut store.watched);
+                    let lines: String = events.iter().map(|e| format!("{e}\n")).collect();
+                    return Response::new(Body::from(lines.into_bytes()));
+                }
+                let items: Vec<&Pod> = store.pod.iter().collect();
+                return json(
+                    200,
+                    &serde_json::json!({"apiVersion": "v1", "kind": "PodList",
+                        "metadata": {"resourceVersion": "1"}, "items": items}),
+                );
             }
             if path.ends_with("/persistentvolumes") {
                 return json(
@@ -2918,7 +3267,7 @@ mod tests {
                     let response = handle(
                         &mut store.lock().unwrap(),
                         parts.method,
-                        parts.uri.path(),
+                        (parts.uri.path(), parts.uri.query().unwrap_or_default()),
                         &body,
                     );
                     Ok::<_, std::convert::Infallible>(response)
@@ -2969,6 +3318,7 @@ mod tests {
             holds: Mutex::default(),
             bringup_failures: Mutex::default(),
             node_missing: Mutex::default(),
+            ended_seen: Mutex::default(),
             blocked: Mutex::default(),
             this: this.clone(),
         })
@@ -2988,6 +3338,373 @@ mod tests {
 
     fn current(store: &Arc<Mutex<PodStore>>) -> Pod {
         store.lock().unwrap().pod.clone().expect("the pod")
+    }
+
+    /// The report stands on the pod while it holds, is said once, and a
+    /// replacement of the pod starts without it.
+    #[tokio::test]
+    async fn engines_without_a_node_are_shown_on_the_pod_and_said_once() {
+        let store = store_with(&[]);
+        let r = replica(&store, "replica-a");
+        let shown = || annotation(&current(&store), ANNOTATION_UNVOUCHED).map(str::to_string);
+        let events = || store.lock().unwrap().events.clone();
+        r.report_unvouched(POD, &[]).await.unwrap();
+        assert_eq!((shown(), events().len()), (None, 0));
+
+        let one = [(5, "csi-node-gone-0123456789".to_string())];
+        for _ in 0..2 {
+            r.report_unvouched(POD, &one).await.unwrap();
+            assert_eq!(shown().as_deref(), Some("5 csi-node-gone-0123456789"));
+            assert_eq!(events().len(), 1, "{:?}", events());
+        }
+        assert!(
+            events()[0].contains("leave <target> --node-id <id>"),
+            "{:?}",
+            events()
+        );
+        // Nor does it take over whose engine ran there: with another engine in
+        // it, that one would pass for ended.
+        let mut old = current(&store).metadata.annotations.unwrap();
+        old.insert(ANNOTATION_ENGINE_NODE.into(), "fs-1/3".into());
+        let kept = without_holds(Some(old)).unwrap();
+        assert!(!kept.contains_key(ANNOTATION_UNVOUCHED));
+        assert!(!kept.contains_key(ANNOTATION_ENGINE_NODE));
+
+        let many: Vec<_> = (0..40)
+            .map(|i| (i, format!("csi-node-{}", "h".repeat(47))))
+            .collect();
+        r.report_unvouched(POD, &many).await.unwrap();
+        assert_eq!(shown().unwrap().split(", ").count(), 40);
+        assert_eq!(events().len(), 2);
+        assert!(events()[1].len() <= 1024, "{}", events()[1].len());
+
+        r.report_unvouched(POD, &[]).await.unwrap();
+        assert_eq!((shown(), events().len()), (None, 2));
+    }
+
+    /// `POD` as it is now, with `node` as its engine's registry id.
+    fn purge_pool(store: &Arc<Mutex<PodStore>>, node: u64) -> PurgePool {
+        let fs = Arc::new(InMemoryControl::default());
+        fs.set_node_id(node);
+        PurgePool {
+            pod: POD.into(),
+            uid: current(store).metadata.uid.unwrap(),
+            unit: "pool".into(),
+            client: fs,
+        }
+    }
+
+    /// `status`, as the kubelet writes it.
+    fn kubelet_status(pod: &mut Pod, status: serde_json::Value) {
+        pod.status = Some(serde_json::from_value(status).unwrap());
+        let written = serde_json::json!([{"manager": "kubelet", "operation": "Update",
+            "subresource": "status", "fieldsType": "FieldsV1",
+            "fieldsV1": {"f:status": {"f:phase": {}}}}]);
+        pod.metadata.managed_fields = Some(serde_json::from_value(written).unwrap());
+    }
+
+    fn set_status(store: &Arc<Mutex<PodStore>>, status: serde_json::Value) {
+        let mut s = store.lock().unwrap();
+        let mut pod = s.pod.clone().unwrap();
+        kubelet_status(&mut pod, status);
+        s.put(pod);
+    }
+
+    /// The pod's replacement, labelled as its engine's first call does.
+    async fn replaced(r: &EnginePodManager, store: &Arc<Mutex<PodStore>>, fs_uuid: &str) {
+        let spec = engine_pod_named(&[]);
+        r.ensure_ready(POD, Some(&spec)).await.unwrap();
+        let mut s = store.lock().unwrap();
+        let mut pod = s.pod.clone().unwrap();
+        let labels = pod.metadata.labels.get_or_insert_with(BTreeMap::new);
+        labels.insert(LABEL_FS_UUID.into(), fs_uuid.into());
+        s.put(pod);
+    }
+
+    /// Only the kubelet's word that the container ended makes an earlier
+    /// engine one that may be retired.
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_ended_only_when_the_kubelet_says_so() {
+        let ended = |reason: &str| {
+            serde_json::json!([{"name": ENGINE_CONTAINER, "image": "i", "imageID": "",
+                "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 1, "reason": reason}}}])
+        };
+        let running = serde_json::json!([{"name": ENGINE_CONTAINER, "image": "i", "imageID": "",
+            "ready": true, "restartCount": 0, "state": {"running": {}}}]);
+        let target = |reason: &str| serde_json::json!([{"type": "DisruptionTarget", "status": "True", "reason": reason}]);
+        let ready = |reason: &str| serde_json::json!({"type": "Ready", "status": "False", "reason": reason});
+        let failed = |containers: &serde_json::Value, conditions: serde_json::Value| {
+            Some(
+                serde_json::json!({"phase": "Failed", "containerStatuses": containers,
+                "conditions": conditions}),
+            )
+        };
+        let none = || serde_json::json!([]);
+        // The kubelet's own mark of the end, with `more` beside it.
+        let marked = |more: serde_json::Value| {
+            let mut all = vec![ready("PodFailed")];
+            all.extend(more.as_array().unwrap().iter().cloned());
+            serde_json::Value::from(all)
+        };
+        // In a pod that goes on, the kubelet starts the container again.
+        for (phase, ends) in [("Running", false), ("Failed", true)] {
+            let store = store_with(&[(ANNOTATION_ENGINE_NODE, "fs-1/3".into())]);
+            let status = serde_json::json!({"phase": phase, "containerStatuses": ended("Error"),
+                "conditions": marked(none())});
+            set_status(&store, status);
+            let mut next = engine_pod_named(&[]);
+            carry_ended(&current(&store), &mut next);
+            assert_eq!(!super::ended(&next).is_empty(), ends, "{phase}");
+        }
+        for (status, retired) in [
+            (failed(&ended("Error"), marked(none())), true),
+            (
+                failed(&ended("Error"), marked(target("TerminationByKubelet"))),
+                true,
+            ),
+            (
+                failed(&ended("Error"), marked(target("EvictionByEvictionAPI"))),
+                true,
+            ),
+            // The control plane gave the machine up; the state may be old.
+            (
+                failed(&ended("Error"), marked(target("DeletionByPodGC"))),
+                false,
+            ),
+            (
+                failed(&ended("ContainerStatusUnknown"), marked(none())),
+                false,
+            ),
+            (failed(&running, marked(none())), false),
+            (failed(&none(), marked(none())), false),
+            // Deleted by force: the object is gone, the engine may not be.
+            (None, false),
+        ] {
+            let store = pool_pod();
+            let r = replica(&store, "replica-a");
+            assert!(r
+                .ended_engines(&purge_pool(&store, 3))
+                .await
+                .unwrap()
+                .is_empty());
+            let what = format!("{status:?}");
+            match status {
+                Some(status) => set_status(&store, status),
+                None => store.lock().unwrap().pod = None,
+            }
+            replaced(&r, &store, "fs-1").await;
+            let ids = r.ended_engines(&purge_pool(&store, 7)).await.unwrap();
+            assert_eq!(ids, HashSet::from_iter(retired.then_some(3)), "{what}");
+            if !retired {
+                continue;
+            }
+            // Known still after one more replacement, whose own end is not.
+            store.lock().unwrap().pod.as_mut().unwrap().status = None;
+            let mut next = engine_pod_named(&[]);
+            carry_ended(&current(&store), &mut next);
+            assert_eq!(super::ended(&next), vec!["fs-1/3".to_string()]);
+            // Not in a pool made anew, which counts its nodes anew.
+            set_status(&store, serde_json::json!({"phase": "Failed"}));
+            replaced(&r, &store, "fs-2").await;
+            let ids = r.ended_engines(&purge_pool(&store, 7)).await.unwrap();
+            assert!(ids.is_empty(), "{ids:?}");
+        }
+    }
+
+    /// The engine crashed, its machine was cut off before the kubelet could say
+    /// that it started it again, and the garbage collector gave the pod up (the
+    /// out-of-service taint). It writes the final phase and nothing else, so the
+    /// engine may well run. Fails before: it passed for ended.
+    #[test]
+    fn a_pod_that_the_garbage_collector_failed_did_not_end() {
+        let evicted = serde_json::json!({"type": "DisruptionTarget", "status": "True",
+            "reason": "DeletionByTaintManager"});
+        let ready = |reason: &str| serde_json::json!({"type": "Ready", "status": "False", "reason": reason});
+        for (conditions, ends) in [
+            (serde_json::json!([]), false),
+            (serde_json::json!([ready("ContainersNotReady")]), false),
+            (serde_json::json!([evicted.clone()]), false),
+            (
+                serde_json::json!([ready("ContainersNotReady"), evicted.clone()]),
+                false,
+            ),
+            (
+                serde_json::json!([{"type": "Ready", "status": "True", "reason": "PodFailed"}]),
+                false,
+            ),
+            // The same pod, when the kubelet saw it end.
+            (serde_json::json!([ready("PodFailed"), evicted]), true),
+        ] {
+            let mut pod = engine_pod_named(&[(ANNOTATION_ENGINE_NODE, "fs-1/3".into())]);
+            let status = serde_json::json!({"phase": "Failed", "conditions": conditions,
+                "containerStatuses": [{"name": ENGINE_CONTAINER, "image": "i", "imageID": "",
+                    "ready": false, "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 1, "reason": "Error"}}}]});
+            kubelet_status(&mut pod, status.clone());
+            let mut next = engine_pod_named(&[]);
+            carry_ended(&pod, &mut next);
+            assert_eq!(!super::ended(&next).is_empty(), ends, "{status}");
+        }
+    }
+
+    /// The last objects of two pods of a real cluster (Kubernetes 1.37), both
+    /// with their container stopped between two starts: one drained, one on a
+    /// machine that was cut off and got the out-of-service taint. (Names, ids
+    /// and addresses are made up or left out.)
+    #[test]
+    fn real_pods_ended_only_when_the_kubelet_wrote_the_phase() {
+        let saved = include_str!("testdata/ended_pods.json");
+        let saved: serde_json::Value = serde_json::from_str(saved).unwrap();
+        let pod = |name: &str| -> Pod { serde_json::from_value(saved[name].clone()).unwrap() };
+        let (drained, given_up) = (pod("drained"), pod("garbage_collected"));
+        assert!(engine_ended(&drained));
+        assert!(!engine_ended(&given_up));
+
+        // The kubelet had evicted the pod, but was cut off before it wrote the
+        // phase. Fails before: it passed for ended.
+        let mut evicted = given_up.clone();
+        let theirs = drained.status.as_ref().unwrap().conditions.clone();
+        evicted.status.as_mut().unwrap().conditions = theirs;
+        assert!(!engine_ended(&evicted));
+
+        // Nobody's phase, or not the kubelet's alone.
+        let mut unknown = drained.clone();
+        unknown.metadata.managed_fields = None;
+        assert!(!engine_ended(&unknown));
+        let mut both = drained.clone();
+        let more = given_up.metadata.managed_fields.unwrap();
+        both.metadata.managed_fields.as_mut().unwrap().extend(more);
+        assert!(!engine_ended(&both));
+    }
+
+    /// A watch goes on where the last one stopped, also after a failure, so a
+    /// pod that goes in between is seen; when the server does not keep that
+    /// version any more, the pods are listed.
+    #[tokio::test]
+    async fn the_watch_goes_on_from_the_last_version_it_saw() {
+        let store = pool_pod();
+        let r = replica(&store, "replica-a");
+        let pod = |version: &str| {
+            let mut pod = serde_json::to_value(current(&store)).unwrap();
+            pod["metadata"]["resourceVersion"] = version.into();
+            serde_json::json!({"type": "MODIFIED", "object": pod})
+        };
+        let bookmark = |version: &str| {
+            serde_json::json!({"type": "BOOKMARK", "object": {"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"resourceVersion": version}}})
+        };
+        let error = |code: u16| {
+            serde_json::json!({"type": "ERROR", "object": {"kind": "Status", "apiVersion": "v1",
+                "metadata": {}, "status": "Failure", "message": "m", "reason": "r", "code": code}})
+        };
+        let mut seen = None;
+        for (events, fails) in [
+            (vec![pod("7")], false),
+            (vec![pod("8"), bookmark("9")], false),
+            (vec![pod("10"), error(500)], true),
+            (vec![error(410)], true),
+            (vec![], false),
+            (vec![], false),
+        ] {
+            store.lock().unwrap().watched = events;
+            assert_eq!(r.follow_pods(&mut seen).await.is_err(), fails);
+        }
+        let reads = std::mem::take(&mut store.lock().unwrap().pod_reads);
+        assert_eq!(reads, ["list", "1", "7", "9", "10", "list", "1", "1"]);
+
+        store.lock().unwrap().watched = vec![pod("12")];
+        r.follow_pods(&mut seen).await.unwrap();
+        for code in [500, 410] {
+            store.lock().unwrap().refuse_watch = Some(code);
+            r.follow_pods(&mut seen).await.unwrap_err();
+        }
+        r.follow_pods(&mut seen).await.unwrap();
+        let reads = std::mem::take(&mut store.lock().unwrap().pod_reads);
+        assert_eq!(reads, ["1", "12", "12", "list", "1"]);
+
+        // Neither an error in plain text nor an event that does not read has
+        // the pods listed, which would miss one that has gone.
+        store.lock().unwrap().watched = vec![pod("13")];
+        r.follow_pods(&mut seen).await.unwrap();
+        for code in [429, 500] {
+            store.lock().unwrap().refuse_watch_plainly = Some(code);
+            r.follow_pods(&mut seen).await.unwrap_err();
+        }
+        let unreadable = serde_json::json!({"type": "MODIFIED", "object": 5});
+        store.lock().unwrap().watched = vec![unreadable.clone()];
+        r.follow_pods(&mut seen).await.unwrap_err();
+        store.lock().unwrap().watched = vec![unreadable, pod("14")];
+        r.follow_pods(&mut seen).await.unwrap_err();
+        r.follow_pods(&mut seen).await.unwrap();
+        let reads = std::mem::take(&mut store.lock().unwrap().pod_reads);
+        assert_eq!(reads, ["1", "13", "13", "13", "13", "14"]);
+    }
+
+    /// A drain or a plain delete: the object goes once the kubelet has said
+    /// that the containers stopped, and only the watch sees that. A forced
+    /// delete of a running pod looks the same but for the status.
+    #[tokio::test]
+    async fn a_drained_pods_engine_ended_and_a_forced_ones_did_not() {
+        for forced in [false, true] {
+            let store = pool_pod();
+            let r = replica(&store, "replica-a");
+            r.ended_engines(&purge_pool(&store, 3)).await.unwrap();
+            let state = match forced {
+                true => serde_json::json!({"running": {}}),
+                false => serde_json::json!({"terminated": {"exitCode": 0, "reason": "Completed"}}),
+            };
+            let phase = if forced { "Running" } else { "Succeeded" };
+            set_status(
+                &store,
+                serde_json::json!({"phase": phase, "containerStatuses": [{
+                    "name": ENGINE_CONTAINER, "image": "i", "imageID": "", "ready": false,
+                    "restartCount": 0, "state": state}],
+                    "conditions": [{"type": "Ready", "status": "False",
+                        "reason": if forced { "ContainersNotReady" } else { "PodCompleted" }}]}),
+            );
+            {
+                let mut s = store.lock().unwrap();
+                let last = s.pod.take().unwrap();
+                s.watched = vec![serde_json::json!({"type": "DELETED", "object": last})];
+            }
+            r.follow_pods(&mut None).await.unwrap();
+            assert!(store.lock().unwrap().watched.is_empty(), "sent");
+            replaced(&r, &store, "fs-1").await;
+            let ids = r.ended_engines(&purge_pool(&store, 7)).await.unwrap();
+            assert_eq!(ids, HashSet::from_iter((!forced).then_some(3)), "{forced}");
+        }
+    }
+
+    /// The same pod with another engine: its container was started again, so
+    /// the one before ended. What an older relay, or a worker that was slow,
+    /// says of another pod or an older read is not noted.
+    #[tokio::test]
+    async fn an_engine_ended_when_its_own_pod_runs_another() {
+        let store = pool_pod();
+        let r = replica(&store, "replica-a");
+        let other = PurgePool {
+            uid: "uid-other".into(),
+            ..purge_pool(&store, 2)
+        };
+        assert!(r.ended_engines(&other).await.unwrap().is_empty());
+        let noted = |key| annotation(&current(&store), key).map(str::to_string);
+        assert_eq!(noted(ANNOTATION_ENGINE_NODE), None);
+        r.ended_engines(&purge_pool(&store, 3)).await.unwrap();
+        assert_eq!(noted(ANNOTATION_ENGINE_NODE).as_deref(), Some("fs-1/3"));
+
+        store.lock().unwrap().before(Method::PATCH, |s| {
+            s.annotate(ANNOTATION_ENGINE_NODE, Some("fs-1/4".into()));
+        });
+        let slow = r.ended_engines(&purge_pool(&store, 5)).await;
+        assert!(slow.is_err(), "{slow:?}");
+        assert_eq!(noted(ANNOTATION_ENDED), None);
+
+        let ids = r.ended_engines(&purge_pool(&store, 6)).await.unwrap();
+        assert_eq!(ids, HashSet::from([4]));
+        assert_eq!(noted(ANNOTATION_ENGINE_NODE).as_deref(), Some("fs-1/6"));
+        let ids = r.ended_engines(&purge_pool(&store, 6)).await.unwrap();
+        assert_eq!(ids, HashSet::from([4]));
     }
 
     #[tokio::test]

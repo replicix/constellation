@@ -71,15 +71,23 @@
 //! - **Registry sweep** (the 37-k6a review's registry churn): the
 //!   controller-owned pod keeps its state on `emptyDir`, so every
 //!   rescheduled incarnation joins the pool's registry as a fresh node and
-//!   leaves the old record behind; a node-owned pod's node that vanished
-//!   without a drain (a crash, a scale-down that skipped it) leaves its
-//!   record too. Records of this pod's hostname but not its node id, and
-//!   records of a node-owned engine whose Kubernetes node no longer exists
-//!   (a node-owned pod's hostname is set to name its node,
-//!   [`crate::engine_pods::node_engine_hostname`]: the default, the pod
-//!   name cut to 63 bytes, loses it), are retired with an admin
-//!   `node.leave{node_id}` — refused (and retried next pass) while the dead
-//!   node's lease is still live.
+//!   leaves the old record behind. An earlier incarnation is retired with an
+//!   admin `node.leave{node_id}` (refused, and retried next pass, while its
+//!   lease is still live) only when its end is confirmed: the kubelet
+//!   reported the pod's container as terminated for good, or the container
+//!   was started again in the same pod
+//!   ([`PurgeBackend::ended_engines`]). Its `emptyDir` went with the pod
+//!   then. A pod object that is gone proves nothing: after a forced delete,
+//!   or with its machine cut off, the engine may still run, reach the bucket
+//!   and hold acknowledged changes that it has not shipped, and a retired
+//!   engine loses those. Waiting longer does not tell the two apart.
+//!   Every other record is only reported, on the pod (annotation, event) and
+//!   in the log: such an incarnation, and a node-owned engine
+//!   ([`crate::engine_pods::node_engine_hostname`]) without a `Node` here,
+//!   whose state is on its node's disk (the machine may come back, or the
+//!   engine is another cluster's on the same pool). An operator who knows
+//!   that the machine is gone retires them with `constellation leave
+//!   --node-id`.
 //! - **Reap**: a pool whose `/.trash` and `/volumes` have both been empty
 //!   for a while (over two passes, at least a minute: a `CreateVolume`
 //!   finds a new pool empty too, between its calls into the pod) has no
@@ -482,22 +490,31 @@ fn is_node_engine_hostname(host: &str) -> bool {
         && !head.ends_with('-')
 }
 
-/// The registry sweep through pool pod `pod` (module docs): the ids it
-/// retired. `nodes`: the cluster's nodes now. A node-owned engine's record
-/// carries its pod's hostname, [`crate::engine_pods::node_engine_hostname`]
-/// of its node; a controller-owned one's is its pod name as kubelet makes
-/// it a hostname ([`crate::engine_pods::pod_hostname`]).
+/// What a registry sweep did ([`sweep_registry`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Earlier incarnations of the pod that ended, retired.
+    pub retired: Vec<u64>,
+    /// `(node id, hostname)` of engines nothing here can vouch for: kept,
+    /// and reported ([`PurgeBackend::report_unvouched`]).
+    pub unvouched: Vec<(u64, String)>,
+}
+
+/// The registry sweep through pool pod `pod` (module docs). `ended`: the
+/// pod's earlier incarnations whose end is confirmed. `nodes`: the cluster's
+/// nodes now.
 pub async fn sweep_registry(
     fs: &dyn ControlClient,
     pod: &str,
+    ended: &HashSet<u64>,
     nodes: &HashSet<String>,
-) -> Result<Vec<u64>, ControlError> {
+) -> Result<Swept, ControlError> {
     use crate::engine_pods::{node_engine_hostname, pod_hostname};
+    let own = pod_hostname(pod);
     let me = fs.node_id().await?;
     let peers = fs.peers_list().await?;
-    let own = pod_hostname(pod);
     let live: HashSet<String> = nodes.iter().map(|n| node_engine_hostname(n)).collect();
-    let mut retired = Vec::new();
+    let mut swept = Swept::default();
     for peer in peers.peers {
         if peer.s3 || peer.node_id == 0 || peer.node_id == me {
             continue;
@@ -505,12 +522,13 @@ pub async fn sweep_registry(
         let Some(host) = peer.hostname.as_deref() else {
             continue;
         };
-        // An earlier incarnation of this very pod (emptyDir state), or a
-        // node-owned engine of a node that is gone. Anything else — a
-        // human's mount (settled decision 18), a node that still exists —
-        // is not this sweep's to judge.
-        let dead = host == own || (is_node_engine_hostname(host) && !live.contains(host));
-        if !dead {
+        // A human's mount (settled decision 18) and an engine of a node that
+        // still exists are not even reported.
+        if host != own || !ended.contains(&peer.node_id) {
+            let unvouched = host == own || (is_node_engine_hostname(host) && !live.contains(host));
+            if unvouched && !peer.connected && !peer.core_connected {
+                swept.unvouched.push((peer.node_id, host.to_string()));
+            }
             continue;
         }
         match fs
@@ -527,19 +545,22 @@ pub async fn sweep_registry(
                     hostname = host,
                     "retired a dead engine's registry record"
                 );
-                retired.push(peer.node_id);
+                swept.retired.push(peer.node_id);
             }
             Err(e) => tracing::info!(pod, node_id = peer.node_id, hostname = host,
                 error = %e.message, "a dead engine's registry record stays for now"),
         }
     }
-    Ok(retired)
+    swept.unvouched.sort();
+    Ok(swept)
 }
 
 /// One pool the worker can purge now.
 pub struct PurgePool {
     /// Its controller-owned engine pod.
     pub pod: String,
+    /// The uid of the pod that `client` reaches.
+    pub uid: String,
     /// Its unit (`<pool>[-shard-<k>]`).
     pub unit: String,
     pub client: Arc<dyn ControlClient>,
@@ -560,6 +581,17 @@ pub trait PurgeBackend: Send + Sync {
     /// The names of the cluster's nodes (the registry sweep's liveness
     /// evidence).
     async fn node_names(&self) -> Result<HashSet<String>, ControlError>;
+    /// The registry ids of `pool`'s pod's earlier engines that are confirmed
+    /// to have ended (module docs, "Registry sweep").
+    async fn ended_engines(&self, pool: &PurgePool) -> Result<HashSet<u64>, ControlError>;
+    /// The engines of `pod`'s pool nothing here can vouch for
+    /// ([`Swept::unvouched`], sorted): shown on the pod, with a warning when
+    /// they are others than at the last pass. None withdraws it.
+    async fn report_unvouched(
+        &self,
+        pod: &str,
+        records: &[(u64, String)],
+    ) -> Result<(), ControlError>;
     /// Pod `pod`'s pool has been empty for a while: unless an RPC of any
     /// controller replica holds the pod, or its pool turns out not to be
     /// empty after all (checked again once the pod is marked retiring),
@@ -711,8 +743,21 @@ async fn pass(
         return Some(report);
     }
     if let Some(nodes) = nodes {
-        if let Err(e) = sweep_registry(pool.client.as_ref(), &pool.pod, nodes).await {
-            tracing::info!(pod = %pool.pod, error = %e.message, "registry sweep skipped");
+        let ended = backend.ended_engines(&pool).await.unwrap_or_else(|e| {
+            tracing::info!(pod = %pool.pod, error = %e.message,
+                "which of the pod's earlier engines ended is not known; none is retired");
+            HashSet::new()
+        });
+        match sweep_registry(pool.client.as_ref(), &pool.pod, &ended, nodes).await {
+            Ok(swept) => {
+                if let Err(e) = backend.report_unvouched(&pool.pod, &swept.unvouched).await {
+                    tracing::warn!(pod = %pool.pod, error = %e.message, nodes = ?swept.unvouched,
+                        "reporting engines without a Node here");
+                }
+            }
+            Err(e) => {
+                tracing::info!(pod = %pool.pod, error = %e.message, "registry sweep skipped")
+            }
         }
     }
     // Every client into the pod must be gone before a reap or a roll,
@@ -1011,6 +1056,10 @@ pub struct FakePurgeBackend {
     pub nodes: Mutex<HashSet<String>>,
     pub reaped: Mutex<Vec<String>>,
     pub rolled: Mutex<Vec<String>>,
+    /// What each pod's last sweep could not vouch for.
+    pub unvouched: Mutex<HashMap<String, Vec<(u64, String)>>>,
+    /// The engines whose end is confirmed.
+    pub ended: Mutex<HashSet<u64>>,
     /// Pods whose settings drifted.
     pub drifted: Mutex<HashMap<String, bool>>,
 }
@@ -1025,6 +1074,7 @@ impl PurgeBackend for FakePurgeBackend {
             .iter()
             .filter(|(pod, _, _)| !self.reaped.lock().unwrap().contains(pod) && !skip.contains(pod))
             .map(|(pod, unit, client)| PurgePool {
+                uid: String::new(),
                 pod: pod.clone(),
                 unit: unit.clone(),
                 client: client.clone(),
@@ -1033,6 +1083,18 @@ impl PurgeBackend for FakePurgeBackend {
     }
     async fn node_names(&self) -> Result<HashSet<String>, ControlError> {
         Ok(self.nodes.lock().unwrap().clone())
+    }
+    async fn ended_engines(&self, _pool: &PurgePool) -> Result<HashSet<u64>, ControlError> {
+        Ok(self.ended.lock().unwrap().clone())
+    }
+    async fn report_unvouched(
+        &self,
+        pod: &str,
+        records: &[(u64, String)],
+    ) -> Result<(), ControlError> {
+        let mut unvouched = self.unvouched.lock().unwrap();
+        unvouched.insert(pod.to_string(), records.to_vec());
+        Ok(())
     }
     async fn reap(&self, pod: &str) -> Result<bool, ControlError> {
         self.reaped.lock().unwrap().push(pod.to_string());
@@ -1216,28 +1278,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_sweep_retires_dead_incarnations_and_vanished_nodes_only() {
+    async fn the_sweep_retires_only_its_own_pods_ended_incarnations() {
         use crate::engine_pods::{node_engine_hostname, pod_hostname};
         let fs = InMemoryControl::default();
         // Over 63 bytes: its hostname is the name cut short.
-        let pod = "constellation-engine-csi-node-drain-d6123c0dab-controller";
+        let pod = "constellation-engine-csi-node-drain-d6123c0dab-and-more-controller";
+        let own = pod_hostname(pod);
+        assert_ne!(own, pod);
+        let gone = node_engine_hostname("gone");
         fs.set_node_id(7);
-        fs.plant_peer(3, &pod_hostname(pod)); // an earlier incarnation of this pod
-        fs.plant_peer(7, &pod_hostname(pod)); // itself (never)
+        fs.plant_peer(3, &own); // an earlier incarnation, ended
+        fs.plant_peer(2, &own); // another one, of which nothing is known
+        fs.plant_connected_peer(1, &own); // one that still runs
+        fs.plant_peer(7, &own); // itself (never)
         fs.plant_peer(4, &node_engine_hostname("w1")); // node alive
-        fs.plant_peer(5, &node_engine_hostname("gone")); // node gone
+        fs.plant_peer(5, &gone); // its Node is gone, its disk may not be
         fs.plant_peer(6, "laptop"); // a human's mount (settled decision 18)
-                                    // A node pod's name cut to a hostname (what fooled an early sweep).
-        fs.plant_peer(
-            8,
-            "constellation-engine-csi-node-drain-d6123c0dab-kind-37-k6b-work",
-        );
-        // A human's mount merely named like a node engine (no hash).
-        fs.plant_peer(9, "csi-node-my-laptop");
+        fs.plant_peer(9, "csi-node-my-laptop"); // a human's, named alike
+        let elsewhere = node_engine_hostname("elsewhere");
+        fs.plant_connected_peer(10, &elsewhere); // another cluster's, at work
         let nodes = HashSet::from(["w1".to_string(), "w2".to_string()]);
-        let retired = sweep_registry(&fs, pod, &nodes).await.unwrap();
-        assert_eq!(retired, vec![3, 5]);
-        assert_eq!(fs.leaves(), vec![Some(3), Some(5)]);
+        // (5 is no incarnation of the pod, whatever the list says.)
+        let ended = HashSet::from([3, 5, 7]);
+        let swept = sweep_registry(&fs, pod, &ended, &nodes).await.unwrap();
+        assert_eq!(swept.retired, vec![3]);
+        assert_eq!(swept.unvouched, vec![(2, own), (5, gone)]);
+        assert_eq!(fs.leaves(), vec![Some(3)]);
         for node in [
             "w1",
             "a.very-long.node.name.example.internal.cluster.local",
@@ -1294,6 +1360,54 @@ mod tests {
             h.await.unwrap().unwrap();
         }
         assert_eq!(*backend.reaped.lock().unwrap(), vec!["pa".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_pass_reports_the_engines_without_a_node_and_retires_none() {
+        let backend = Arc::new(FakePurgeBackend::default());
+        let fs = Arc::new(InMemoryControl::default());
+        fs.set_node_id(1);
+        let gone = crate::engine_pods::node_engine_hostname("gone");
+        fs.plant_peer(5, &gone);
+        let client = fs.clone() as Arc<dyn ControlClient>;
+        let pool = ("pa".to_string(), "ua".to_string(), client);
+        backend.pools.lock().unwrap().push(pool);
+        let worker = PurgeWorker::new(backend.clone(), cfg());
+        for h in worker.tick(Leadership::always()).await {
+            h.await.unwrap().unwrap();
+        }
+        let reported = backend.unvouched.lock().unwrap().get("pa").cloned();
+        assert_eq!(reported, Some(vec![(5, gone)]));
+        assert!(fs.leaves().is_empty());
+    }
+
+    /// The pod was deleted by force, or its machine was cut off: its engine
+    /// may still run, reach the bucket and hold what it has not shipped, but
+    /// not reach its peers. Fails before: retired, and those changes lost.
+    #[tokio::test]
+    async fn an_engine_whose_pod_was_deleted_by_force_is_not_retired() {
+        let backend = Arc::new(FakePurgeBackend::default());
+        let fs = Arc::new(InMemoryControl::default());
+        fs.set_node_id(7);
+        fs.plant_peer(3, "pa");
+        let client = fs.clone() as Arc<dyn ControlClient>;
+        let pool = ("pa".to_string(), "ua".to_string(), client);
+        backend.pools.lock().unwrap().push(pool);
+        let worker = PurgeWorker::new(backend.clone(), cfg());
+        for _ in 0..3 {
+            for h in worker.tick(Leadership::always()).await {
+                h.await.unwrap().unwrap();
+            }
+        }
+        assert!(fs.leaves().is_empty(), "{:?}", fs.leaves());
+        let reported = backend.unvouched.lock().unwrap().get("pa").cloned();
+        assert_eq!(reported, Some(vec![(3, "pa".to_string())]));
+        // Once its end is confirmed, it goes.
+        backend.ended.lock().unwrap().insert(3);
+        for h in worker.tick(Leadership::always()).await {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(fs.leaves(), vec![Some(3)]);
     }
 
     #[tokio::test]

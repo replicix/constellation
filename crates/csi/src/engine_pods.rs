@@ -1422,7 +1422,7 @@ async fn ensure_pod_ready(
             .map_err(|e| kube_err("reading the engine pod", e))?;
         match pod {
             None => {
-                let fresh = match (spec, &last) {
+                let mut fresh = match (spec, &last) {
                     (Some(spec), _) => spec.clone(),
                     // Recreate a pod we just deleted from its own spec.
                     (None, Some(old)) => respawn(old),
@@ -1432,6 +1432,9 @@ async fn ensure_pod_ready(
                         )))
                     }
                 };
+                if let Some(old) = &last {
+                    controller_pods::carry_ended(old, &mut fresh);
+                }
                 match pods.create(&PostParams::default(), &fresh).await {
                     Ok(_) => tracing::info!(pod = name, "created engine pod"),
                     Err(e) if is_status(&e, 409) => {}
@@ -1568,6 +1571,8 @@ pub struct EnginePodManager {
     bringup_failures: Mutex<HashMap<String, (Instant, u32)>>,
     /// pod uid → since when its node has been answered as not there.
     node_missing: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// pod name → its engines this replica saw end (`controller_pods`).
+    ended_seen: Mutex<HashMap<String, Vec<String>>>,
     /// pod name → a retire that kept it (`controller_pods`).
     blocked: Mutex<HashMap<String, controller_pods::Blocked>>,
     this: std::sync::Weak<EnginePodManager>,
@@ -1625,6 +1630,7 @@ impl EnginePodManager {
             holds: Mutex::default(),
             bringup_failures: Mutex::default(),
             node_missing: Mutex::default(),
+            ended_seen: Mutex::default(),
             blocked: Mutex::default(),
             this: this.clone(),
         });
