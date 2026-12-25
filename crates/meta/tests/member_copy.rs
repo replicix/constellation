@@ -2494,7 +2494,7 @@ fn a_reship_spanning_segments_keeps_the_copies_it_has_not_named_yet() {
     let mut seg2 = vec![LogRecord::TailOf {
         epoch: 2,
         jseq: 2,
-        last: 2,
+        last: 3,
     }];
     seg2.extend(b.iter().cloned());
     apply_rows(&meta, 2, 2, 4, &[4], &seg2);
