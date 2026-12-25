@@ -2463,9 +2463,9 @@ fn root_busy_backup_gap_gone_random_config() -> SimConfig {
 /// Four clients per node, not two. With two, the root dominates `d1` only at
 /// about 2.9 s, so the own window before the pause at 3 s is almost empty,
 /// and node 1's clients block on their own chunk writes: no op of the
-/// stream ever runs on a held row's names. With four, the grant comes at
-/// about 0.5 to 1.8 s, and far requesters run ops on a held root row's
-/// names while the row is unshipped.
+/// stream ever runs on a held row's names. Since ADR-132 the grant comes later still,
+/// and few seeds have one before the pause: [`far_root_deposed_with_held_rows_config`]
+/// is the arrangement that reaches the case.
 fn far_root_writes_held_own_config() -> SimConfig {
     SimConfig {
         dirs: vec!["d1".into()],
@@ -29012,6 +29012,32 @@ fn the_root_takes_its_own_grants_and_keeps_them_across_a_deposition() {
     assert!(granted > 0, "the root was granted nothing");
     assert!(answers > 0, "the root answered nothing in its own stream");
     assert!(resumed > 0, "no deposed root streamed its own stream");
+}
+
+/// The sweep labels that are to run the root's own stream still do. The root takes a
+/// grant of its own only once it has measured its peers far (ADR-132), so the plain
+/// labels reach the stream less often than before; their `+measured` variants reach
+/// it in 30, 29, 70 and 12 of the seeds 0..100. (`far-placement` came to 24 before and
+/// to 12 since, so the two labels together make up for it.)
+#[test]
+fn the_measured_variants_reach_the_roots_own_stream() {
+    for (label, floor) in [
+        ("far-root-writes+measured", 6),
+        ("far-root-writes-paused+measured", 6),
+        ("far-root-own-appends+measured", 20),
+        ("far-placement+measured", 2),
+    ] {
+        let mut reached = 0;
+        for seed in 0..40 {
+            let r = run_seed(seed, label_config(label))
+                .unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+            reached += u32::from(r.root_own_core[1] > 0);
+        }
+        assert!(
+            reached >= floor,
+            "{label}: the root answered in its own stream in {reached} of 40 seeds"
+        );
+    }
 }
 
 /// ADR-132: a root that loses its backup for a moment while it is busy takes
