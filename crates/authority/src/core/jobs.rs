@@ -1176,6 +1176,53 @@ impl Core {
         }
     }
 
+    /// Whether a segment of `epoch` comes after one of a later epoch: no replica applies it.
+    fn fenced(&self, epoch: Epoch) -> bool {
+        epoch > 0 && epoch < self.ship.max_epoch
+    }
+
+    /// The journal rows of `seg`, a segment of this node's own that the log has at `seq`:
+    /// acknowledged. `None`: a deposition took them back out of the journal after the PUT (ADR-59
+    /// part B, D2). What the ack of the `DropHeld` among them would have done is done, and the
+    /// segment is to be applied like another node's: its other rows are no longer in effect here.
+    fn own_journal_rows(
+        &mut self,
+        seq: Seq,
+        seg: &segment::Segment,
+        marker: bool,
+        replica: &dyn Replica,
+    ) -> anyhow::Result<Option<Vec<u64>>> {
+        let rows: Vec<LogRecord> = seg
+            .records
+            .iter()
+            .filter(|r| !is_marker_record(r))
+            .cloned()
+            .collect();
+        match replica.journal_head_matching(&rows)? {
+            Some(_) if marker => {
+                replica.ack_own_marker(seq, seg.journal_pos(), &seg.records)?;
+                Ok(Some(Vec::new()))
+            }
+            Some(seqs) => {
+                let origins = replica.try_journal_origins(&seqs)?;
+                replica.ack_journal(&seqs, &origins, seq, Some(seg.journal_pos()))?;
+                Ok(Some(seqs))
+            }
+            // (Nothing of a fenced one is in the log. The caller says so.)
+            None if self.fenced(seg.epoch)
+                && rows.iter().any(|r| matches!(r, LogRecord::DropHeld { .. })) =>
+            {
+                Ok(None)
+            }
+            None if replica.own_drop_segment(&rows, &seg.rows)? => Ok(None),
+            None => anyhow::bail!(
+                "segment {seq} claims our node id {} but does not match the journal: \
+                 state dir reuse or id collision",
+                self.cfg.node_id
+            ),
+        }
+    }
+
     /// `Shipper::apply_decoded_segment`: own-segment recovery, epoch
     /// fencing, or a foreign apply that strands what it supersedes.
     pub(crate) fn apply_incoming(
@@ -1195,35 +1242,14 @@ impl Core {
             self.ship.next_seq
         );
         let seg = segment::decode(payload)?;
-        if seg.node == self.cfg.node_id {
-            let rows: Vec<LogRecord> = seg
-                .records
-                .iter()
-                .filter(|r| !is_marker_record(r))
-                .cloned()
-                .collect();
-            let marker = rows.is_empty();
-            let seqs = match replica.journal_head_matching(&rows)? {
-                Some(_) if marker => {
-                    replica.ack_own_marker(seq, seg.journal_pos(), &seg.records)?;
-                    Vec::new()
-                }
-                Some(seqs) => {
-                    let origins = replica.try_journal_origins(&seqs)?;
-                    replica.ack_journal(&seqs, &origins, seq, Some(seg.journal_pos()))?;
-                    seqs
-                }
-                // ADR-59 part B (D2): this node's own `DropHeld`, whose
-                // journal row a deposition stranded after its PUT: the
-                // record is in the log, and what the ack of its row would
-                // have done is done from the record.
-                None if replica.own_drop_segment(&rows, &seg.rows)? => Vec::new(),
-                None => anyhow::bail!(
-                    "segment {seq} claims our node id {} but does not match the journal: \
-                     state dir reuse or id collision",
-                    self.cfg.node_id
-                ),
-            };
+        let own = seg.node == self.cfg.node_id;
+        let marker = own && seg.records.iter().all(is_marker_record);
+        let journaled = if own {
+            self.own_journal_rows(seq, &seg, marker, replica)?
+        } else {
+            None
+        };
+        if let Some(seqs) = journaled {
             self.stats.own_recovered += 1;
             // Plan 30 §M9: durable in the log, whichever way we learned it.
             self.note_shipped_in(seg.epoch, &seqs, seg.through);
@@ -1250,7 +1276,7 @@ impl Core {
                     }
                 }
             }
-        } else if seg.epoch > 0 && seg.epoch < self.ship.max_epoch {
+        } else if self.fenced(seg.epoch) {
             self.stats.fenced += 1;
             tracing::error!(
                 node = self.cfg.node_id,
@@ -1306,7 +1332,8 @@ impl Core {
             } else {
                 self.settles_waiting_cut(&cut_nodes, &cut_dirs, replica)
             };
-            let applied = replica.apply_segment(
+            let applied = replica.apply_shipped(
+                own,
                 seq,
                 seg.epoch,
                 seg.through,
@@ -1324,8 +1351,10 @@ impl Core {
                 skipped = applied.skipped,
                 rows = ?seg.rows,
                 through = seg.through,
-                "applied foreign segment"
+                own,
+                "applied a segment of the log"
             );
+            self.stats.own_recovered += own as u64;
             self.stats.conflicts += applied.skipped as u64;
             if applied.stranded.any() {
                 self.stats.speculation_rolled_back +=
@@ -1367,7 +1396,7 @@ impl Core {
                 self.ship.strand_owed = true;
             }
             self.retry_owed_strand(seq, seg.epoch, replica);
-            if seg.node != 0 && seg.epoch >= self.ship.max_epoch {
+            if seg.node != 0 && !own && seg.epoch >= self.ship.max_epoch {
                 self.lease.name_holder(seg.node, self.clk.honour);
             }
             // Plan 30 §M9: a backup's tail is trimmed by the log itself;

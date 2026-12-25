@@ -579,6 +579,21 @@ pub trait Replica {
         rows: &[u64],
         origins: &[(u64, u64)],
         records: &[LogRecord],
+    ) -> Result<Applied, MetaError> {
+        self.apply_shipped(false, seq, epoch, through, rows, origins, records)
+    }
+    /// [`Self::apply_segment`]. `own`: this node shipped the segment, and a deposition took rows
+    /// of it back out of the journal (`Meta::apply_shipped_rows`).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_shipped(
+        &self,
+        own: bool,
+        seq: Seq,
+        epoch: Epoch,
+        through: u64,
+        rows: &[u64],
+        origins: &[(u64, u64)],
+        records: &[LogRecord],
     ) -> Result<Applied, MetaError>;
     /// A fenced segment (older epoch): advance the position past it
     /// without applying.
@@ -1993,8 +2008,9 @@ impl Replica for Meta {
         Ok(())
     }
 
-    fn apply_segment(
+    fn apply_shipped(
         &self,
+        own: bool,
         seq: Seq,
         epoch: Epoch,
         through: u64,
@@ -2002,14 +2018,15 @@ impl Replica for Meta {
         origins: &[(u64, u64)],
         records: &[LogRecord],
     ) -> Result<Applied, MetaError> {
-        let pending: TouchSet = Meta::pending_touches(self)?;
-        let applied =
-            Meta::apply_segment_rows(self, seq, epoch, through, rows, origins, records, &pending)
-                .inspect_err(|_| {
-                // The tail asks for the segment again: for ever, if it is
-                // the applied position that does not read.
-                let _ = self.held_read(|| FaultRow::Applied, Meta::applied_pos(self));
-            })?;
+        let pending = Meta::pending_touches_besides(self, if own { rows } else { &[] })?;
+        let applied = Meta::apply_shipped_rows(
+            self, own, seq, epoch, through, rows, origins, records, &pending,
+        )
+        .inspect_err(|_| {
+            // The tail asks for the segment again: for ever, if it is
+            // the applied position that does not read.
+            let _ = self.held_read(|| FaultRow::Applied, Meta::applied_pos(self));
+        })?;
         self.note_foreign_applied(records);
         // Plan 30 §M11: the per-generation applied index, and the void
         // rule for a recalled generation (its cut is what this replica

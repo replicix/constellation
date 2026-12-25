@@ -1577,6 +1577,8 @@ struct Segment<'a> {
     /// The journal position applied before it.
     prev_applied: Option<JournalPos>,
     first_of_epoch: bool,
+    /// This node shipped it: `rows` are seqs of its own journal.
+    own: bool,
 }
 
 /// What applying segments did, for the caller to tell once it has committed.
@@ -7048,6 +7050,24 @@ impl Meta {
         records: &[LogRecord],
         pending: &TouchSet,
     ) -> Result<SegmentApplied, MetaError> {
+        self.apply_shipped_rows(false, seq, epoch, through, rows, origins, records, pending)
+    }
+
+    /// [`Self::apply_segment_rows`]. `own`: this node shipped the segment, and lost some of its
+    /// rows from the journal since (a deposition). Those are applied; one that the journal still
+    /// has is in effect here, and retires as shipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_shipped_rows(
+        &self,
+        own: bool,
+        seq: u64,
+        epoch: u64,
+        through: u64,
+        rows: &[u64],
+        origins: &[(u64, u64)],
+        records: &[LogRecord],
+        pending: &TouchSet,
+    ) -> Result<SegmentApplied, MetaError> {
         let prev_applied = crate::store::applied_pos_at(&self.db.read_tx(), &self.local)?;
         let first_of_epoch = prev_applied.is_none_or(|pos| pos.epoch < epoch);
         let mut tx = self.db.write_tx();
@@ -7070,6 +7090,7 @@ impl Meta {
                 pending,
                 prev_applied,
                 first_of_epoch,
+                own,
             },
         )?;
         let AppliedPart {
@@ -7154,6 +7175,7 @@ impl Meta {
                     // (The end of the epoch before was noted with the position.)
                     prev_applied: None,
                     first_of_epoch: marker.first,
+                    own: false,
                 },
             )?;
         }
@@ -7195,6 +7217,54 @@ impl Meta {
         Ok(out)
     }
 
+    /// The transactions of no stream that a segment of this node's own carries and that its
+    /// journal still has, as `(first, last, spec_seq)`. Fails if the journal has another
+    /// transaction at such a seq: that is not the segment's journal.
+    fn own_root_txs_of_segment(
+        &self,
+        tx: &SingleWriterWriteTx,
+        rows: &[u64],
+        origins: &[(u64, u64)],
+        records: &[LogRecord],
+    ) -> Result<Vec<(u64, u64, Option<u64>)>, MetaError> {
+        let no_atime = |rec: &&LogRecord| !matches!(rec, LogRecord::Atime { .. });
+        let shipped: HashMap<u64, &LogRecord> = (rows.iter().copied())
+            .zip(records.iter().filter(no_atime))
+            .enumerate()
+            .filter(|(i, _)| origins.get(*i).is_none_or(|o| o.0 == 0))
+            .map(|(_, row)| row)
+            .collect();
+        let mut out = Vec::new();
+        let mut done = 0;
+        for first in rows.iter().filter(|r| shipped.contains_key(r)) {
+            if *first <= done {
+                continue;
+            }
+            read_faults::check("own row of a segment")?;
+            let Some(head) = local::get_journal_tx_head(tx, self, *first)? else {
+                if local::journal_records(tx, self, *first, *first)?.is_empty() {
+                    continue;
+                }
+                return Err(MetaError::Invalid(format!(
+                    "row {first} of the journal is in no transaction"
+                )));
+            };
+            done = head.last;
+            let same = local::journal_records(tx, self, *first, head.last)?
+                .iter()
+                .filter(|(_, rec)| no_atime(&rec))
+                .all(|(seq, rec)| shipped.get(seq) == Some(&rec));
+            if head.gen != 0 || !same {
+                return Err(MetaError::Invalid(format!(
+                    "the journal has another transaction at row {first} than the segment that \
+                     this node shipped"
+                )));
+            }
+            out.push((*first, head.last, head.spec_seq));
+        }
+        Ok(out)
+    }
+
     /// What a segment does to this replica but for moving its position, in the
     /// caller's transaction.
     fn apply_segment_tx(
@@ -7213,6 +7283,7 @@ impl Meta {
             pending,
             prev_applied,
             first_of_epoch,
+            own,
         } = segment;
         // Plan 30 §M11: the generations this segment recalls, from all of
         // its records — a `DelegateNodeEnded` the pre-S3 stream installed here first
@@ -7435,7 +7506,12 @@ impl Meta {
         // Plan 30 §M11: this node's own delegate transactions the segment
         // carries — their segment rows are skipped below, and the
         // transactions retire after the apply.
-        let own_txs = self.journal_seqs_of_origins(&*tx, origins)?;
+        let mut own_txs = self.journal_seqs_of_origins(&*tx, origins)?;
+        let root_rows = match own {
+            true => self.own_root_txs_of_segment(&*tx, rows, origins, records)?,
+            false => Vec::new(),
+        };
+        own_txs.extend(&root_rows);
         for (gen, idx) in origins {
             local::bump_log_idx_tx(tx, self, *gen, *idx)?;
         }
@@ -7472,6 +7548,9 @@ impl Meta {
                         break;
                     }
                 }
+            }
+            for (first, last, spec_seq) in &root_rows {
+                own_rows.extend((*first..=*last).map(|r| (r, *spec_seq)));
             }
             own_rows
         };

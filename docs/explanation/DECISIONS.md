@@ -12977,17 +12977,18 @@ and is tried again: unreadable is never "not in the log".
 A store that was loaded from a commit without these facts does not know what
 came before: `status` says so, and a takeover warns.
 
-**Limits**: two ways to a second copy are left.
-- A node journals such a row again if its journal still has it: its own append
-  of a delegate's release, when it reads its own sealed tail back, or a row that
-  it carried over and had not shipped when it restarted. Both copies ship in the
-  tail's order, one round of it after the other. The second round ends as the
-  first one did, so no case is known where that leaves another state.
-- A holder that was deposed recognises a segment of its own that landed after
-  its rows were taken back by the `DropHeld` in it (ADR-59). It does not note
-  the other rows of that segment, nor apply them: a control row among them can
-  go into the log again when this node takes over, and until its replica is
-  rebuilt the node does not show what those rows changed.
+A deposed holder that finds a segment of its own in the log after its rows were
+taken back (one with a `DropHeld`, ADR-59) applies it like another node's: the
+rows are in the log, so they are in effect there and are known. A row of it that
+the node's journal still has (of its own stream, or journaled without a lease)
+was never taken back: it retires, as shipped, and is not applied again.
+
+**Limit**: one way to a second copy is left. A node journals such a row again if
+its journal still has it: its own append of a delegate's release, when it reads
+its own sealed tail back, or a row that it carried over and had not shipped when
+it restarted. Both copies ship in the tail's order, one round of it after the
+other. The second round ends as the first one did, so no case is known where
+that leaves another state.
 
 Every node applies the log as it is: a second copy that gets there all the same
 is not dropped, because a reader that skips a row the others apply diverges from

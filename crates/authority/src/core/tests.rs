@@ -85954,6 +85954,195 @@ mod await_retry {
         assert_eq!(live_copy_rows(&r.meta), 0, "the own copy is a hole");
     }
 
+    /// The same with rows that change something: a create, and a leave, which answers no request.
+    /// The deposition took them back, and the log has them: they are in effect here again, as at
+    /// every other node, and a takeover from a copy of the tenure ships neither a second time. The
+    /// holder kept a row below them back, so its position in the log does not tell.
+    #[test]
+    fn what_shipped_with_a_droppers_record_is_in_effect_at_the_dropper() {
+        use constellation_meta::{BackupTx, StrandArgs, TailArgs};
+        let (mut h, broken) = holder_with_a_seed();
+        h.meta.set_parent_taint_conservative(false);
+        let _ = drop_held_decide_via_core(&mut h, broken);
+        let (_, jseq, epoch) = {
+            let plan = &h.meta.drop_plans().unwrap()[0];
+            (plan.0, plan.1, plan.2)
+        };
+        let record = (h.meta.journal_txs_from(0, usize::MAX).unwrap())
+            .into_iter()
+            .flat_map(|t| t.records)
+            .find(|r| matches!(r, LogRecord::DropHeld { .. }))
+            .expect("the record is journaled");
+        let rid = h.rid(50);
+        let create = LogRecord::Create {
+            parent: ROOT_INO,
+            name: "beside".into(),
+            ino: (1 << 40) | 50,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 10,
+        };
+        let leave = LogRecord::NodeLeaving {
+            node: 4,
+            req: 1,
+            leaving: true,
+        };
+        let records = [record, create, LogRecord::Completed { rid }, leave.clone()];
+        let rows: Vec<u64> = (jseq..jseq + 4).collect();
+        let payload = crate::segment::encode(1, epoch, jseq - 1, &rows, &[], &records).unwrap();
+        let mut r = restarted(h);
+        r.meta.strand_deposed(epoch + 1).unwrap();
+        let seq = r.core.ship.next_seq;
+        let mut out = Vec::new();
+        r.core
+            .apply_incoming(r.clk(), seq, &payload, &r.meta, &mut out)
+            .unwrap();
+        r.core.complete_ready(r.clk(), &r.meta, &mut out);
+        assert_eq!(r.core.stats.own_recovered, 1);
+        assert_eq!(r.core.stats.drops_applied, 1);
+        assert!(r.meta.lookup(ROOT_INO, "beside").unwrap().is_some());
+        assert!(r.meta.completed_outcome(rid).unwrap().is_some());
+        assert_ne!(r.core.lease.cached_holder, Some(1), "no holder by its past");
+        let copy = BackupTx {
+            first: jseq + 3,
+            last: jseq + 3,
+            records: vec![leave.clone()],
+            origin: (0, 0),
+        };
+        r.meta.backup_append(epoch, &[copy]).unwrap();
+        let (proof, carried) = (Default::default(), Default::default());
+        let report = r
+            .meta
+            .reship_at_takeover(
+                Some(StrandArgs {
+                    epoch: epoch + 1,
+                    own_gens: &[],
+                    abandoned: None,
+                    carried: &carried,
+                    proof: &proof,
+                    marker: &[],
+                    own_lost_from: &Default::default(),
+                    reappend_version: 0,
+                }),
+                Some(TailArgs {
+                    epoch,
+                    through: jseq + 3,
+                    config_version: 3,
+                    class: None,
+                }),
+            )
+            .unwrap();
+        assert_eq!((report.tail_in_log, report.tail_applied), (1, 0));
+    }
+
+    /// Such a segment whose apply fails once, with two rows that the deposition did not take back
+    /// and that ship with it: one journaled without a lease and one of the node's own stream.
+    /// Both are in effect once, and neither ships again.
+    #[test]
+    fn a_row_that_the_dropper_still_has_retires_with_its_segment() {
+        const STREAM: u64 = 9;
+        let (mut h, broken) = holder_with_a_seed();
+        h.meta.set_parent_taint_conservative(false);
+        let _ = drop_held_decide_via_core(&mut h, broken);
+        let plan = h.meta.drop_plans().unwrap()[0];
+        let (jseq, epoch) = (plan.1, plan.2);
+        let journal = |m: &Meta| m.journal_txs_from(0, usize::MAX).unwrap();
+        let drop = |r: &LogRecord| matches!(r, LogRecord::DropHeld { .. });
+        let record = (journal(&h.meta).into_iter())
+            .flat_map(|t| t.records)
+            .find(|r| drop(r))
+            .expect("the record is journaled");
+        let mut r = restarted(h);
+        r.meta.strand_deposed(epoch + 1).unwrap();
+        r.meta.set_holder_epoch(0);
+        let ino = {
+            // (From before a core led this store.)
+            let _before = r.meta.before_the_core_for_tests();
+            r.meta.create(ROOT_INO, "kept", 0o644, 0, 0).unwrap().ino
+        };
+        assert_eq!(r.meta.uncaptured_tx_count().unwrap(), 1);
+        let streamed = MutateOp::Create {
+            parent: ROOT_INO,
+            name: "streamed".into(),
+            ino: (1 << 40) | 998,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let (rid, at) = (Some(r.rid(51)), constellation_meta::Position::ZERO);
+        let (tag, now) = (Default::default(), r.clk());
+        {
+            // (The replays of what the deposition took back are still queued.)
+            let _off = constellation_meta::AppendGuardScope::off();
+            (r.meta
+                .delegate_execute(&streamed, rid, STREAM, at, &tag, now))
+            .unwrap();
+        }
+        let kept: Vec<_> = (journal(&r.meta).into_iter())
+            .filter(|t| {
+                t.records
+                    .iter()
+                    .any(|r| matches!(r, LogRecord::Create { .. }))
+            })
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        let (mut rows, mut origins, mut records) = (vec![jseq], vec![(0, 0)], vec![record]);
+        for t in &kept {
+            rows.extend(t.first..=t.last);
+            origins.extend((t.first..=t.last).map(|_| t.origin));
+            records.extend(t.records.clone());
+        }
+        rows.push(rows.last().unwrap() + 1);
+        origins.push((0, 0));
+        records.push(LogRecord::Create {
+            parent: ROOT_INO,
+            name: "lost".into(),
+            ino: (1 << 40) | 999,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 10,
+        });
+        rows.push(rows.last().unwrap() + 1);
+        origins.push((0, 0));
+        records.push(LogRecord::Setattr {
+            ino,
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+            time_ns: 20,
+        });
+        let payload =
+            crate::segment::encode(1, epoch, jseq - 1, &rows, &origins, &records).unwrap();
+        let seq = r.core.ship.next_seq;
+        let mut out = Vec::new();
+        constellation_meta::fail_reads_on_this_thread_for_tests("own row of a segment", 0, 1);
+        (r.core
+            .apply_incoming(r.clk(), seq, &payload, &r.meta, &mut out))
+        .unwrap_err();
+        let before = r.core.stats.own_recovered;
+        r.core
+            .apply_incoming(r.clk(), seq, &payload, &r.meta, &mut out)
+            .unwrap();
+        for name in ["kept", "streamed", "lost"] {
+            assert!(r.meta.lookup(ROOT_INO, name).unwrap().is_some(), "{name}");
+        }
+        let mode = r.meta.getattr(ino).unwrap().unwrap().mode;
+        assert_eq!(mode & 0o777, 0o600, "of a file that the journal still had");
+        let left = journal(&r.meta);
+        assert!(
+            !(left.iter().flat_map(|t| &t.records))
+                .any(|r| drop(r) || matches!(r, LogRecord::Create { .. })),
+            "{left:?}"
+        );
+        let stats = &r.core.stats;
+        assert_eq!((before, stats.own_recovered, stats.conflicts), (0, 1, 0));
+    }
+
     /// `put_member_copy_of_the_seed` for the seed among `sealed`.
     fn put_member_copy_of_the_seed_of(h: &Harness, sealed: &[constellation_meta::BackupTx]) {
         let seed = sealed

@@ -2910,6 +2910,12 @@ impl Meta {
     /// journaled (every holder with capture on, every follower), so a
     /// tailed segment never walks the journal.
     pub fn pending_touches(&self) -> Result<TouchSet, MetaError> {
+        self.pending_touches_besides(&[])
+    }
+
+    /// [`Self::pending_touches`] of the rows other than `shipped`: a segment to be applied
+    /// carries those itself.
+    pub fn pending_touches_besides(&self, shipped: &[u64]) -> Result<TouchSet, MetaError> {
         let r = self.db.read_tx();
         if counter_get(&r, &self.local, KV_UNCAPTURED_TX_COUNT)? == 0 {
             return Ok(TouchSet::default());
@@ -2919,9 +2925,11 @@ impl Meta {
             .filter(|(_, row)| row.spec_seq.is_some())
             .map(|(first, row)| (first, row.last))
             .collect();
+        let shipped: std::collections::HashSet<u64> = shipped.iter().copied().collect();
         let rows = journal::take(&r, &self.journal_ks, &self.local, usize::MAX)?;
         Ok(TouchSet::from_records(
             rows.iter()
+                .filter(|(seq, _)| !shipped.contains(seq))
                 .filter(|(seq, _)| !captured.iter().any(|(f, l)| f <= seq && seq <= l))
                 .map(|(_, rec)| rec),
         ))
