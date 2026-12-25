@@ -169,6 +169,12 @@ impl Writer {
         })
     }
 
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15): the seqno of
+    /// the last batch written by this writer (or its rotation marker).
+    pub(crate) fn last_seqno(&self) -> Option<SeqNo> {
+        self.last_seqno
+    }
+
     /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 7): the sealed
     /// predecessor's sync, while it is not done (or failed).
     pub(crate) fn pending_seal(&mut self) -> Option<Arc<Seal>> {

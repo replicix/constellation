@@ -49,7 +49,20 @@ impl<'a> Ingestion<'a> {
         // -----------------
         // |
         // insert seqno=1
-        let _journal_lock = self.keyspace.supervisor.journal.get_writer();
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15): `finish`
+        // flushes this keyspace's memtables to a table, so the journal goes
+        // to disk first. An ingestion is rare: the sync under the writer is
+        // no commit's cost worth more.
+        let journal = &self.keyspace.supervisor.journal;
+        let mut sync = journal.lock_sync()?;
+        let mut journal_writer = journal.get_writer()?;
+        journal
+            .sync_writer(&mut sync, &mut journal_writer)
+            .inspect_err(|e| {
+                log::error!("journal sync before an ingestion failed: {e:?}");
+                self.keyspace.is_poisoned.poison(e);
+            })?;
+        drop(sync);
 
         self.inner
             .finish()

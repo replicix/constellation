@@ -1357,12 +1357,16 @@ pub struct Meta {
     /// loss would leave of it; fjall preallocates the files, so a length
     /// says nothing about what was written).
     #[cfg(any(test, feature = "test-util"))]
-    synced_journals: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Vec<u8>>>>,
+    synced_journals: std::sync::Arc<SyncedJournals>,
     /// Tests only: called, with this store, between the bootstrap marker's
     /// commit and its sync ([`Meta::set_marker_pause_for_tests`]).
     #[cfg(any(test, feature = "test-util"))]
     marker_pause: std::sync::Mutex<Option<MarkerPause>>,
 }
+
+/// See [`Meta::synced_journals`].
+#[cfg(any(test, feature = "test-util"))]
+type SyncedJournals = std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Vec<u8>>>>;
 
 /// See [`Meta::set_marker_pause_for_tests`].
 #[cfg(any(test, feature = "test-util"))]
@@ -1631,13 +1635,7 @@ impl Meta {
 
     #[cfg(any(test, feature = "test-util"))]
     fn snapshot_journals(&self) -> Option<std::collections::HashMap<PathBuf, Vec<u8>>> {
-        let root = self.path.as_deref()?;
-        Some(
-            journal_files(root)
-                .into_iter()
-                .filter_map(|f| Some((f.clone(), std::fs::read(&f).ok()?)))
-                .collect(),
-        )
+        self.path.as_deref().map(read_journals)
     }
 
     /// Plan 45: how many `0x01` records were read to answer for a dentry
@@ -1880,6 +1878,26 @@ impl Meta {
             .synced_journals
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = self.snapshot_journals();
+        // The store also syncs its journal by itself (before a flush): that
+        // survives a power loss as much as a `Meta::sync` does.
+        if let Some(root) = self.path.clone() {
+            let synced = self.synced_journals.clone();
+            self.db.inner().set_journal_sync_hook_for_tests(move || {
+                *synced.lock().unwrap_or_else(|e| e.into_inner()) = Some(read_journals(&root));
+            });
+        }
+        Ok(())
+    }
+
+    /// Tests only: flush one keyspace's memtable alone, as the vacuum or a
+    /// journal rotation does, and wait for it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn flush_keyspace_for_tests(&self, name: &str) -> Result<(), MetaError> {
+        let keyspace = self
+            .db
+            .inner()
+            .keyspace(name, KeyspaceCreateOptions::default)?;
+        keyspace.rotate_memtable_and_wait()?;
         Ok(())
     }
 
@@ -2186,7 +2204,7 @@ impl Meta {
             ino_extension: std::sync::Mutex::default(),
             closed: AtomicBool::new(true),
             #[cfg(any(test, feature = "test-util"))]
-            synced_journals: std::sync::Mutex::default(),
+            synced_journals: Default::default(),
             #[cfg(any(test, feature = "test-util"))]
             marker_pause: std::sync::Mutex::default(),
         };
@@ -4888,6 +4906,31 @@ mod format_tests {
         );
     }
 
+    /// The vacuum compacts what its flush wrote: compacting beside a flush
+    /// still in its journal sync dropped nothing and kept the tombstones in
+    /// the next baseline.
+    #[test]
+    fn a_vacuum_waits_for_its_flush() {
+        use crate::MetaStore;
+        let dir = tempfile::tempdir().unwrap();
+        let meta = Meta::open(dir.path()).unwrap();
+        meta.db.inner().set_journal_sync_hook_for_tests(|| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+        for i in 0..VACUUM_MIN_ENTRIES {
+            let name = format!("f{i}");
+            meta.create(ROOT_INO, &name, 0o644, 0, 0).unwrap();
+            meta.unlink(ROOT_INO, &name).unwrap();
+            let observed = meta
+                .read_consistent(|snap| meta.dirty_snapshot(snap))
+                .unwrap();
+            meta.clear_dirty_upto(&observed).unwrap();
+        }
+        assert!(meta.vacuum_churn().unwrap().contains(&"dirty"));
+        let base = meta.vacuum_baselines.lock().unwrap()["dirty"];
+        assert!(base < VACUUM_MIN_ENTRIES / 4, "tombstones left: {base}");
+    }
+
     #[test]
     fn a_store_of_another_format_is_refused_at_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -4964,6 +5007,15 @@ mod vacuum_tests {
         vacuum(true);
         assert_eq!(baseline(), before);
     }
+}
+
+/// Tests only: each journal file's bytes.
+#[cfg(any(test, feature = "test-util"))]
+fn read_journals(root: &Path) -> std::collections::HashMap<PathBuf, Vec<u8>> {
+    journal_files(root)
+        .into_iter()
+        .filter_map(|f| Some((f.clone(), std::fs::read(&f).ok()?)))
+        .collect()
 }
 
 /// Tests only: every `.jnl` file under `root`.

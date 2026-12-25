@@ -47,6 +47,10 @@ edits in place, each marked `CONSTELLATION PATCH`.
 The vendored fjall carries the matching call-site change (its change 6:
 `Keyspace::inner_rotate_memtable` uses `take_garbage` + `remove`), see
 `../fjall/CONSTELLATION-PATCH.md`.
+6. **`src/abstract_tree.rs`**: `sealed_highest_seqno`, and `flush_up_to`,
+   a flush of only the sealed memtables that hold nothing above a seqno;
+   `flush` is it with no bound. fjall syncs its journal through the first
+   before it takes the flush lock (its change 15).
 
 ## The bug
 

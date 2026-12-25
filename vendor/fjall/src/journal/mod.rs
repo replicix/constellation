@@ -13,6 +13,8 @@ pub mod rotation;
 pub mod writer;
 
 #[cfg(test)]
+mod flush_sync_test;
+#[cfg(test)]
 mod rotation_test;
 #[cfg(test)]
 mod test;
@@ -20,7 +22,7 @@ mod test;
 use self::writer::PersistMode;
 use crate::file::fsync_directory;
 use batch_reader::JournalBatchReader;
-use lsm_tree::CompressionType;
+use lsm_tree::{CompressionType, SeqNo};
 use reader::JournalReader;
 use recovery::{recover_journals, RecoveryResult};
 use std::{
@@ -29,11 +31,50 @@ use std::{
 };
 use writer::Writer;
 
+/// # The store's locks, in the order they are taken
+///
+/// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15). A thread takes
+/// a lock only below every one it holds:
+///
+/// 1. `single_writer_lock` (a single-writer write transaction);
+/// 2. `Journal::rotation` (one rotation at a time);
+/// 3. `Journal::syncing` (one syncing persist at a time);
+/// 4. `Journal::writer` (every commit, memtable rotation, clear, ingestion);
+/// 5. `journal_manager` (rotation, maintenance);
+/// 6. `keyspaces` (a commit reads it, a rotation and a keyspace's creation
+///    write it; its holders never take the writer);
+/// 7. a tree's flush lock (a flush, an ingestion's end, the creation of a
+///    keyspace in the meta tree). A flush worker holds nothing above it, so
+///    its journal sync comes before it;
+/// 8. a tree's `major_compaction_lock`, then its `compaction_state` (a
+///    flush's and an ingestion's registration, a clear, a compaction), then
+///    its version history lock;
+/// 9. leaves, held around nothing else of these: `gc_lock`, a `Seal`'s
+///    fields, `thread_handles`, the poison and optimistic-oracle locks.
+///
+/// Waits: a syncing persist and a recovery wait for a `Seal`, whose owner (a
+/// rotation, after it released 4 to 6) needs none of these to complete it.
 pub struct Journal {
     writer: Mutex<Writer>,
     /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 7): held by a
     /// rotation from the next file's creation to the swap.
     rotation: Mutex<()>,
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15): held by a
+    /// syncing persist around its sync, never by a commit.
+    syncing: Mutex<SyncState>,
+    /// Called after every persist's successful sync (a test's model of what
+    /// is on disk).
+    on_sync: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// What the syncs of [`Journal::persist_with`] have established.
+#[derive(Default)]
+pub(crate) struct SyncState {
+    /// Every batch up to this seqno is on disk.
+    through: Option<SeqNo>,
+    /// A sync failed. The kernel reports a failed write-back once, so a
+    /// later sync that succeeds proves nothing: no persist succeeds again.
+    failed: bool,
 }
 
 impl std::fmt::Debug for Journal {
@@ -79,6 +120,8 @@ impl Journal {
         Ok(Self {
             writer: Mutex::new(Writer::from_file(path)?),
             rotation: Mutex::default(),
+            syncing: Mutex::default(),
+            on_sync: std::sync::OnceLock::new(),
         })
     }
 
@@ -106,6 +149,8 @@ impl Journal {
         Ok(Self {
             writer: Mutex::new(writer),
             rotation: Mutex::default(),
+            syncing: Mutex::default(),
+            on_sync: std::sync::OnceLock::new(),
         })
     }
 
@@ -162,30 +207,106 @@ impl Journal {
     /// that shares one persist among several (Constellation's `Meta::sync`)
     /// admits a request to it up to that point, not only up to the call.
     pub fn persist_with(&self, mode: PersistMode, at_lock: impl FnOnce()) -> crate::Result<()> {
-        let file = {
+        if mode == PersistMode::Buffer {
             let mut writer = self.get_writer()?;
             at_lock();
-            writer.flush_for_sync(mode)?
+            writer.flush_for_sync(mode)?;
+            return Ok(());
+        }
+        let state = self.lock_sync()?;
+        self.sync_locked(state, mode, at_lock)
+    }
+
+    /// Returns once every batch up to `seqno` is on disk, syncing only if
+    /// that is not yet so. A flush calls this with the highest seqno of the
+    /// memtables it is about to write: a table is durable, so the journal's
+    /// half of the same transactions, in other keyspaces, must be first.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15).
+    pub(crate) fn sync_through(&self, seqno: Option<SeqNo>) -> crate::Result<()> {
+        #[cfg(test)]
+        rotation::test_hooks::at_flush_sync(&self.path()?);
+        let state = self.lock_sync()?;
+        if seqno.is_none_or(|seqno| state.through.is_some_and(|through| seqno <= through)) {
+            return Ok(());
+        }
+        self.sync_locked(state, PersistMode::SyncAll, || {})
+    }
+
+    /// The sync lock. A clear or an ingestion takes it before the writer's
+    /// and syncs with [`Self::sync_writer`].
+    pub(crate) fn lock_sync(&self) -> crate::Result<MutexGuard<'_, SyncState>> {
+        let state = self.syncing.lock().map_err(|_| crate::Error::Poisoned)?;
+        if state.failed {
+            return Err(crate::Error::Poisoned);
+        }
+        Ok(state)
+    }
+
+    /// The sync of a clear or an ingestion, which holds the writer: it
+    /// counts as any other (nothing succeeds after a failed one).
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15).
+    pub(crate) fn sync_writer(
+        &self,
+        state: &mut SyncState,
+        writer: &mut Writer,
+    ) -> std::io::Result<()> {
+        let synced = writer.persist(PersistMode::SyncAll);
+        #[cfg(test)]
+        let synced = synced.and_then(|()| rotation::test_hooks::sync_result(&writer.path));
+        synced.inspect_err(|_| state.failed = true)?;
+        state.through = state.through.max(writer.last_seqno());
+        if let Some(hook) = self.on_sync.get() {
+            hook();
+        }
+        Ok(())
+    }
+
+    fn sync_locked(
+        &self,
+        mut state: MutexGuard<'_, SyncState>,
+        mode: PersistMode,
+        at_lock: impl FnOnce(),
+    ) -> crate::Result<()> {
+        let (target, last) = {
+            let mut writer = self.get_writer()?;
+            at_lock();
+            let target = writer.flush_for_sync(mode).inspect_err(|_| state.failed = true)?;
+            (target, writer.last_seqno())
         };
-        let Some((file, path, seal)) = file else {
+        let Some((file, path, seal)) = target else {
             return Ok(());
         };
-        match mode {
-            PersistMode::SyncAll => file.sync_all().inspect_err(|e| {
-                log::error!("Failed to fsync journal file at {}: {e:?}", path.display());
-            }),
-            PersistMode::SyncData => file.sync_data().inspect_err(|e| {
-                log::error!(
-                    "Failed to fsyncdata journal file at {}: {e:?}",
-                    path.display(),
-                );
-            }),
-            PersistMode::Buffer => return Ok(()),
-        }?;
-        rotation::after_sync(&path);
+        let synced = if mode == PersistMode::SyncData {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        };
+        #[cfg(test)]
+        let synced = synced.and_then(|()| rotation::test_hooks::sync_result(&path));
         // CONSTELLATION PATCH (change 7): writes before a rotation are in
-        // the sealed journal, whose sync runs outside the lock.
-        seal.map_or(Ok(()), |seal| seal.wait().map_err(Into::into))
+        // the sealed journal, whose sync runs outside the writer lock.
+        let synced = synced.and_then(|()| seal.map_or(Ok(()), |seal| seal.wait()));
+        if let Err(e) = synced {
+            log::error!("Failed to sync journal file at {}: {e:?}", path.display());
+            state.failed = true;
+            return Err(e.into());
+        }
+        state.through = state.through.max(last);
+        drop(state);
+        rotation::after_sync(&path);
+        if let Some(hook) = self.on_sync.get() {
+            hook();
+        }
+        Ok(())
+    }
+
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15): sets the
+    /// hook called after every persist's successful sync; the first one set
+    /// stays.
+    pub(crate) fn set_sync_hook(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.on_sync.set(hook);
     }
 
     pub fn recover<P: AsRef<Path>>(

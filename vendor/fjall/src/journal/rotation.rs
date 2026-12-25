@@ -403,6 +403,8 @@ pub mod test_hooks {
         slow_sync: Option<Duration>,
         hook: Option<Hook>,
         sync_hook: Option<SyncHook>,
+        failing_syncs: bool,
+        flush_sync_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     static KNOBS: Mutex<Vec<(PathBuf, Knobs)>> = Mutex::new(Vec::new());
@@ -446,6 +448,27 @@ pub mod test_hooks {
     /// synced under `dir`, right after the sync.
     pub fn set_sync_hook(dir: &Path, hook: impl Fn(&Path) + Send + Sync + 'static) {
         with(dir, |k| k.sync_hook = Some(Arc::new(hook)));
+    }
+
+    /// Every persist of the journal under `dir` fails from now on.
+    pub fn fail_syncs(dir: &Path) {
+        with(dir, |k| k.failing_syncs = true);
+    }
+
+    /// Called before the journal sync of a flush, on the flushing thread.
+    pub fn set_flush_sync_hook(dir: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        with(dir, |k| k.flush_sync_hook = Some(Arc::new(hook)));
+    }
+    pub fn at_flush_sync(path: &Path) {
+        if let Some(hook) = lookup(path, |k| k.flush_sync_hook.clone()) {
+            hook();
+        }
+    }
+    pub fn sync_result(path: &Path) -> std::io::Result<()> {
+        match lookup(path, |k| k.failing_syncs.then_some(())) {
+            Some(()) => Err(std::io::Error::other("injected sync failure")),
+            None => Ok(()),
+        }
     }
 
     pub fn clear(dir: &Path) {

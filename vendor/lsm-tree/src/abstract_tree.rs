@@ -73,31 +73,58 @@ pub trait AbstractTree {
     /// Will return `Err` if an IO error occurs.
     fn flush(
         &self,
+        lock: &MutexGuard<'_, ()>,
+        seqno_threshold: SeqNo,
+    ) -> crate::Result<Option<u64>> {
+        self.flush_up_to(lock, seqno_threshold, SeqNo::MAX)
+    }
+
+    /// The highest seqno in the sealed memtables, `None` if they hold none.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, item 6): what a flush
+    /// syncs its journal through, before it takes the flush lock.
+    fn sealed_highest_seqno(&self) -> Option<SeqNo> {
+        self.get_version_history_lock()
+            .latest_version()
+            .sealed_memtables
+            .iter()
+            .filter_map(|mt| mt.get_highest_seqno())
+            .max()
+    }
+
+    /// [`Self::flush`] of only the sealed memtables that hold nothing above
+    /// `up_to`.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, item 6).
+    fn flush_up_to(
+        &self,
         _lock: &MutexGuard<'_, ()>,
         seqno_threshold: SeqNo,
+        up_to: SeqNo,
     ) -> crate::Result<Option<u64>> {
         use crate::{compaction::stream::CompactionStream, merge::Merger};
 
         let version_history = self.get_version_history_lock();
         let latest = version_history.latest_version();
 
-        if latest.sealed_memtables.len() == 0 {
+        let sealed = latest
+            .sealed_memtables
+            .iter()
+            .filter(|mt| mt.get_highest_seqno().is_none_or(|seqno| seqno <= up_to))
+            .collect::<Vec<_>>();
+
+        if sealed.is_empty() {
             return Ok(None);
         }
 
-        let sealed_ids = latest
-            .sealed_memtables
-            .iter()
-            .map(|mt| mt.id)
-            .collect::<Vec<_>>();
+        let sealed_ids = sealed.iter().map(|mt| mt.id).collect::<Vec<_>>();
 
         log::debug!("Flushing sealed memtables {sealed_ids:?} to table(s)");
 
-        let flushed_size = latest.sealed_memtables.iter().map(|mt| mt.size()).sum();
+        let flushed_size = sealed.iter().map(|mt| mt.size()).sum();
 
         let merger = Merger::new(
-            latest
-                .sealed_memtables
+            sealed
                 .iter()
                 .map(|mt| mt.iter().map(Ok))
                 .collect::<Vec<_>>(),

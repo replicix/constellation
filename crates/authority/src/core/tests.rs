@@ -138992,3 +138992,6 @@ mod late_fast_path_tests {
         clone_to(&h, 2, "/beside").unwrap();
     }
 }
+
+#[path = "tornflush_tests.rs"]
+mod tornflush;

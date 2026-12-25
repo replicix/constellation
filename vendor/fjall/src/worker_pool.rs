@@ -196,6 +196,7 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
                 &ctx.supervisor.write_buffer_size,
                 &ctx.supervisor.snapshot_tracker,
                 &ctx.stats,
+                |seqno| ctx.supervisor.journal.sync_through(seqno),
             )?;
 
             for _ in 0..ctx.pool_size {

@@ -10,7 +10,7 @@ and both texts stay here unchanged.
 
 ## What is changed
 
-There are thirteen changes, numbered 1-9 and 11-14 (10 was plan 41's journal write outside the writer lock, dropped: plan 41 §4 D8), each marked `CONSTELLATION PATCH`:
+There are fourteen changes, numbered 1-9 and 11-15 (10 was plan 41's journal write outside the writer lock, dropped: plan 41 §4 D8), each marked `CONSTELLATION PATCH`:
 
 1. **`src/db.rs`, `impl Drop for DatabaseInner`**: this is the fix. The
    worker shutdown loop never blocks now.
@@ -64,6 +64,10 @@ There are thirteen changes, numbered 1-9 and 11-14 (10 was plan 41's journal wri
 14. **`src/db.rs`, `src/journal/manager.rs`**: `begin_new_journal()`, which leaves
     no journal of an earlier process. See
     [Change 14](#change-14-a-new-journal-at-the-open).
+15. **`src/journal/mod.rs`, `src/flush/worker.rs`, `src/ingestion.rs`,
+    `src/keyspace/mod.rs`**: the journal is synced before a flush, an
+    ingestion or a clear makes anything durable. See
+    [Change 15](#change-15-no-table-before-its-journal).
 
 The directory is also listed in the workspace `exclude` list. That way it is
 built as a plain dependency, and `cargo clippy --workspace`, `cargo fmt --all`
@@ -409,10 +413,8 @@ new one, `L` the marker's seqno:
   not prove the journal whole if a sync of it had failed before: see
   [Change 14](#change-14-a-new-journal-at-the-open).
 
-Not changed: fjall never syncs the journal before a flush, so a flushed
-table can hold a write whose predecessors (in another keyspace) are in an
-unsynced journal tail; that is upstream's behaviour, with or without this
-change. Upstream's own one-call rotation (`Writer::rotate`, used by its
+(Upstream never syncs the journal before a flush; change 15 does.)
+Upstream's own one-call rotation (`Writer::rotate`, used by its
 journal unit tests, and compiled only for tests) runs the same steps.
 
 ### Tests
@@ -652,6 +654,37 @@ The tests: `journal::rotation_test::a_new_journal_leaves_no_old_one`, and in
 `crates/meta/src/store/close_tests.rs`
 `what_is_synced_after_a_failed_sync_and_a_restart_survives_a_power_loss` and
 `a_start_that_cannot_move_the_journal_refuses_and_keeps_it`.
+
+## Change 15: no table before its journal
+
+A batch writes several keyspaces into one journal; a flush writes one
+keyspace's memtables into a table that is fsynced at once. Upstream left
+the journal unsynced, so after a power loss the flushed keyspace kept rows
+whose partners in the other keyspaces were gone.
+
+- A flush reads the highest seqno of the sealed memtables, calls
+  `Journal::sync_through` with it, and only then takes the flush lock and
+  writes the memtables that sync covers (lsm-tree's `flush_up_to`, its
+  change 6). A memtable sealed meanwhile has its own flush task. The sync
+  runs on the flush worker, outside the journal writer's lock, and is skipped
+  if a completed sync already covers that seqno. It must not run under the
+  flush lock: `Ingestion::finish` takes that lock under the journal writer.
+- `Ingestion::finish` (it flushes the keyspace's memtables itself) and
+  `Keyspace::clear` sync under the journal lock they already hold.
+- Compactions read tables only, so they need no sync. A keyspace's removal
+  and creation write the meta tree only.
+- Syncing persists are serialized (`Journal::syncing`; commits never take
+  it), those of a clear and an ingestion too, and after a failed one none
+  succeeds: the kernel reports a failed write-back to one caller, so a
+  flush's sync running next to another persist must not leave that one
+  believing its rows are on disk. A failed sync flushes nothing and poisons
+  the database as any failed flush does. A commit with a `durability` of its
+  own syncs under the writer lock without this (Constellation uses none).
+- The order of the store's locks is written on `Journal`.
+
+Tests: `src/journal/flush_sync_test.rs`, and in the workspace the authority core's
+`tornflush_tests.rs`, whose power-loss helper hears of these syncs through
+`Database::set_journal_sync_hook_for_tests`.
 
 ## Tests
 

@@ -2385,7 +2385,22 @@ A node's store commits to OS buffers (fjall `PersistMode::Buffer`): a
 commit survives a crash of the process, and the kernel writes it back
 within seconds, but a power loss or kernel crash can drop the last
 commits unless something synced them (an `fsync()` on the mount, an
-orderly shutdown). State that *safety* rests on is synced before it is
+orderly shutdown). What a power loss drops is a tail of the commits,
+whole transactions only, in every keyspace alike: the store syncs its
+journal before it makes any row durable elsewhere (a memtable flush, an
+ingestion, a clear). Without that, a flushed keyspace would keep its half
+of transactions whose other half is gone: a follower's cursor ahead of
+its contents, journal rows for files the node does not have.
+A store that a build without this order tore in a power loss is not
+detected: an applied position behind the contents is harmless (the segments
+are applied again), one ahead of them stays wrong. Reading the shipped part
+from the bucket again (a replica rebuild: the head commit and the log after
+it, this node's unshipped changes queued for replay) repairs it. That does
+not help when this node published a commit after the tear, unless an older
+commit and the log since it are still there.
+
+State that
+*safety* rests on is synced before it is
 acted on: a promise and the epoch join gate, an epoch's persisted state,
 a seal, the read-grant horizon. So a power loss can make a node forget
 work, never a promise. Backup appends are committed, not synced; that is

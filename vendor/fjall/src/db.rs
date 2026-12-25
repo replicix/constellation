@@ -515,6 +515,15 @@ impl Database {
         self.persist_with(mode, || {})
     }
 
+    /// Tests only: `hook` runs after every successful sync of the journal
+    /// (a persist's, or the one before a flush), on the syncing thread.
+    ///
+    /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15).
+    #[doc(hidden)]
+    pub fn set_journal_sync_hook_for_tests(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.supervisor.journal.set_sync_hook(Box::new(hook));
+    }
+
     /// [`Self::persist`], calling `at_lock` with the journal writer's lock
     /// held, right before the journal's buffer is flushed: every write
     /// batch whose commit returned before `at_lock` runs is covered (not

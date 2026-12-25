@@ -281,6 +281,8 @@ impl Keyspace {
     ///
     /// Will return `Err` if an IO error occurs.
     pub fn clear(&self) -> crate::Result<()> {
+        // The sync lock first (the order on `Journal`).
+        let mut sync = self.supervisor.journal.lock_sync()?;
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
@@ -307,6 +309,18 @@ impl Keyspace {
                     self.is_poisoned.poison(e);
                 })?;
         }
+
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15): the
+        // cleared version is durable at once, so what was committed before
+        // the clear must be too.
+        self.supervisor
+            .journal
+            .sync_writer(&mut sync, &mut journal_writer)
+            .inspect_err(|e| {
+                log::error!("journal sync before a clear failed: {e:?}");
+                self.is_poisoned.poison(e);
+            })?;
+        drop(sync);
 
         self.tree.clear().inspect_err(|e| {
             self.is_poisoned.poison(e);
