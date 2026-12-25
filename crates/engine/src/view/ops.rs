@@ -1106,10 +1106,15 @@ impl Vfs for View {
                 .flatten()
                 .map(|a| self.out_ino(a.ino));
             return match self.meta.scratch_rename(parent, &name, newparent, &newname) {
-                Ok(()) => r.done(Ok(Renamed {
-                    moved,
-                    exchanged: None,
-                })),
+                Ok(replaced) => {
+                    if let Some(ino) = replaced {
+                        self.scratch_unnamed(ino);
+                    }
+                    r.done(Ok(Renamed {
+                        moved,
+                        exchanged: None,
+                    }))
+                }
                 Err(error) => r.done(err(error.code())),
             };
         }

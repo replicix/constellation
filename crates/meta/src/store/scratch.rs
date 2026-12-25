@@ -5,12 +5,8 @@
 //! publish, `Meta::publish_file`, is a record copy rather than a
 //! translation).
 //!
-//! Two small, deliberate fixes over the old SQLite engine (documented
-//! since "no backwards compatibility" applies): `scratch_mkdir` now
-//! pre-checks for an existing ino the way `scratch_create` always did,
-//! and `scratch_rename` now rejects an occupied destination with
-//! `MetaError::Exists` instead of silently overwriting it (the old code
-//! surfaced an unmapped SQLite constraint violation there).
+//! A small, deliberate fix over the old SQLite engine: `scratch_mkdir`
+//! pre-checks for an existing ino the way `scratch_create` always did.
 
 use crate::error::MetaError;
 use crate::store::{ns, Meta};
@@ -197,21 +193,39 @@ impl Meta {
         Ok(true)
     }
 
+    /// Rename a scratch entry, over what has the new name, as `rename(2)`:
+    /// a file over a file, a directory over an empty directory. Answers the
+    /// inode that was replaced; a file stays for its descriptors, as after
+    /// [`Self::scratch_remove_name`].
     pub fn scratch_rename(
         &self,
         parent: Ino,
         name: &str,
         new_parent: Ino,
         new_name: &str,
-    ) -> Result<(), MetaError> {
+    ) -> Result<Option<Ino>, MetaError> {
         let mut tx = self.db.write_tx();
         let Some(d) = ns::get_dentry_record(&tx, &self.scratch, parent, name)? else {
             return Err(MetaError::NoEntry);
         };
-        if ns::child_ino(&tx, &self.scratch, new_parent, new_name)?.is_some() {
-            return Err(MetaError::Exists);
-        }
         let (attrs, _) = ns::dentry_attrs(&tx, &self.scratch, &d)?;
+        let mut replaced = None;
+        if let Some(old) = ns::get_dentry_record(&tx, &self.scratch, new_parent, new_name)? {
+            if old.ino == d.ino {
+                return Ok(None);
+            }
+            let (target, _) = ns::dentry_attrs(&tx, &self.scratch, &old)?;
+            match (attrs.kind == Kind::Dir, target.kind == Kind::Dir) {
+                (true, false) => return Err(MetaError::NotDir),
+                (false, true) => return Err(MetaError::IsDir),
+                (true, true) if ns::has_children(&tx, &self.scratch, old.ino)? => {
+                    return Err(MetaError::NotEmpty)
+                }
+                _ => {}
+            }
+            self.scratch_unname_tx(&mut tx, new_parent, new_name, old.ino)?;
+            replaced = Some(old.ino);
+        }
         ns::remove_dentry(
             &mut tx,
             &self.scratch,
@@ -230,7 +244,7 @@ impl Meta {
             attrs,
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(replaced)
     }
 
     pub fn scratch_readdir(&self, parent: Ino) -> Result<Vec<DirEntry>, MetaError> {

@@ -41,7 +41,7 @@ node sees the marked scratch root but not these entries.
 
 | Operation | Result |
 |---|---|
-| scratch → scratch rename | Local rename |
+| scratch → scratch rename | Local rename, replacing what has the new name as `rename(2)` does |
 | scratch regular file → shared rename | Publish |
 | scratch directory or special file → shared rename | `EXDEV` |
 | shared → scratch rename | `EXDEV` |

@@ -3016,3 +3016,34 @@ fn an_unlinked_scratch_file_stays_for_its_descriptors() {
     c.unlink(tmp, "g").unwrap();
     assert!(c._meta.scratch_getattr(closed).unwrap().is_none(), "kept");
 }
+
+/// A rename in a scratch directory replaces what has the new name (`sed -i`,
+/// `rsync`, any save by a temporary file). Fails before: `EEXIST`, which
+/// `rename(2)` answers for `RENAME_NOREPLACE` only.
+#[test]
+fn a_rename_in_a_scratch_directory_replaces_its_target() {
+    let c = client();
+    let tmp = scratch_root(&c);
+    let old = c.put(tmp, "f", b"old");
+    let reader = c.open(old, OpenFlags::READ).unwrap();
+    let new = c.put(tmp, "f.tmp", b"newer");
+    c.rename(tmp, "f.tmp", tmp, "f").unwrap();
+    assert_eq!(c.lookup(tmp, "f").unwrap().attr.ino, new);
+    assert_eq!(code(c.lookup(tmp, "f.tmp")), Code::NotFound);
+    assert_eq!(content_of(&c, new), b"newer");
+    assert_eq!(c.read(old, reader.fh, 0, 9).unwrap(), b"old");
+    c.close(old, reader.fh).unwrap();
+    assert!(c._meta.scratch_getattr(old).unwrap().is_none(), "kept");
+    c.rename(tmp, "f", tmp, "f").unwrap();
+    assert_eq!(c.lookup(tmp, "f").unwrap().attr.ino, new);
+
+    let full = c.mkdir(tmp, "full").unwrap().attr.ino;
+    c.put(full, "in", b"x");
+    let dir = c.mkdir(tmp, "dir").unwrap().attr.ino;
+    assert_eq!(code(c.rename(tmp, "f", tmp, "dir")), Code::IsDir);
+    assert_eq!(code(c.rename(tmp, "dir", tmp, "f")), Code::NotDir);
+    assert_eq!(code(c.rename(tmp, "dir", tmp, "full")), Code::NotEmpty);
+    c.mkdir(tmp, "empty").unwrap();
+    c.rename(tmp, "dir", tmp, "empty").unwrap();
+    assert_eq!(c.lookup(tmp, "empty").unwrap().attr.ino, dir);
+}
