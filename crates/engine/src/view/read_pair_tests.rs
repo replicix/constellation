@@ -5,7 +5,7 @@
 use super::chunk_image_tests::{pattern, read_all, shared, view, Shared};
 use super::*;
 use constellation_fs_core::types::ROOT_INO;
-use constellation_vfs::SeekWhence;
+use constellation_vfs::{FallocateMode, SeekWhence};
 
 const CHUNK: usize = 16;
 
@@ -139,4 +139,42 @@ fn a_closed_scratch_file_reads_and_seeks_by_its_list() {
     assert_eq!(read_all(&n.here, ino), old());
     let hole = n.here.seek_sparse(ino, 0, SeekWhence::Hole);
     assert_eq!(hole, Ok(4 * CHUNK as i64));
+}
+
+/// Another node appends while an allocation here is under way: nothing of the
+/// append is cut off, wherever it arrives.
+#[test]
+fn an_allocation_that_an_append_overtakes_cuts_nothing() {
+    let end = 5 * CHUNK as u64;
+    for first in READS {
+        for second in READS {
+            let n = nodes();
+            let (there, ino) = (n.there.clone(), n.ino);
+            let appended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let append = {
+                let appended = appended.clone();
+                move || {
+                    if !appended.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let at = 4 * CHUNK;
+                        there.do_write(ino, at as u64, &new()[at..]).unwrap();
+                        there.flush_inode(ino, false).unwrap();
+                    }
+                }
+            };
+            let arrives = append.clone();
+            before_read(first, move || before_read(second, arrives));
+            n.here
+                .do_fallocate(ino, 0, end, FallocateMode::empty())
+                .unwrap();
+            for what in READS {
+                before_read(what, || {});
+            }
+            append();
+            n.here.flush_inode(ino, false).unwrap();
+            let mut expected = old();
+            expected.extend_from_slice(&new()[4 * CHUNK..]);
+            let got = read_all(&n.here, ino);
+            assert_eq!(got, expected, "after {first}, before {second}");
+        }
+    }
 }

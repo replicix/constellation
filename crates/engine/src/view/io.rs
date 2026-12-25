@@ -896,6 +896,19 @@ impl View {
         let punch = mode.contains(FallocateMode::PUNCH_HOLE);
         let zero = mode.contains(FallocateMode::ZERO_RANGE);
         let committed = self.load_committed(ino)?;
+        if !punch && !zero {
+            // An allocation only ever makes the file longer. Whether it does is
+            // decided by the length of the session that is changed, under one
+            // hold of its lock: by a length read before, another node's append
+            // that arrives in between would be cut off.
+            let mut writes = self.writes.lock(ino);
+            let ws = self.write_state(&mut writes, ino, &committed.manifest)?;
+            if !keep_size && end > ws.file_len {
+                return self.truncate_locked(&mut writes, ino, end, &committed.manifest);
+            }
+            ws.changed();
+            return Ok(());
+        }
         let session = self.writes.lock(ino).get(&ino).map(|state| state.file_len);
         let old_size = match session {
             Some(len) => len,
@@ -919,20 +932,12 @@ impl View {
         // the file's next manifest commit, as a write's does. Stamped
         // once it succeeded, never before: a failed one changes no time
         // (its session, if it changed nothing else, is dropped at the
-        // close). The growth path stamps through `truncate`.
+        // close).
         let stamp = || {
             let mut writes = self.writes.lock(ino);
             self.write_state(&mut writes, ino, &manifest)
                 .map(WriteState::changed)
         };
-        if !punch && !zero {
-            if new_size != old_size {
-                self.truncate(ino, new_size)?;
-            } else {
-                stamp()?;
-            }
-            return Ok(());
-        }
 
         let effective_end = end.min(new_size);
         if offset >= effective_end {
