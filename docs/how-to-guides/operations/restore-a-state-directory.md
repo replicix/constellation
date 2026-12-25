@@ -18,6 +18,11 @@ node identity. This note says what is safe to do with one, and what is not.
   mounted again since. The first of the two directories to mount is the node
   from then on; never go back to the other one.
 
+**After a power cut of several nodes**, copy the state directory of each before
+you start any of them. Which one to start first depends on which machines lost
+power, and the first that runs decides which changes are left
+([which node to start first](../../reference/features/durability-and-failover.md#after-a-power-cut-which-node-to-start-first)).
+
 What a copy lacks is whatever the node had not yet shipped after the copy was
 taken: writes it acknowledged and held only in its own journal. Mounting the
 copy does not bring them back, which is why the newest directory is the one to

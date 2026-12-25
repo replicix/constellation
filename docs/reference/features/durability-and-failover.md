@@ -122,7 +122,7 @@ survives before its segment is in the bucket:
 | Policy | Survives | Can be lost |
 |---|---|---|
 | `Local` | everything short of losing the bucket for a forwarded op (the holder answers it once its segment is in the bucket, plan 43 C2); a holder process crash for its own clients' writes | the holder's *own* clients' unshipped writes, if the holder machine loses power or its kernel crashes (they are lost together with the clients that wrote them) |
-| `Backup` | the rows: any failure of the holder (process, kernel, power), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | file content closed under `--write-mode back` and not uploaded yet, with the disk of the node that wrote it; and writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. Also if the holder and **one** backup lose power together and that backup takes over while the others are silent, or answer late: it cannot tell that the end of its copy is missing, and the others drop their rows when its takeover is in the log. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
+| `Backup` | the rows: any failure of the holder (process, kernel, power), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | file content closed under `--write-mode back` and not uploaded yet, with the disk of the node that wrote it; and writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. Also if **one** backup loses power and takes over while the holder and the other backups are silent, or answer late: it cannot tell that the end of its copy is missing, and the holder and the others drop their rows that are not in the bucket yet when its takeover is in the log. The holder need not have lost power, being off is enough; [the order in which the nodes start](#after-a-power-cut-which-node-to-start-first) decides. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
 | `S3` | everything short of losing the bucket | nothing |
 | `Final` (a sticky holder, a designee, the root's own stream; `ack=local`) | everything for another node's writes (answered from the bucket or an epoch group); a holder process crash for its own clients' writes | the holder's own clients' unshipped writes, if its machine loses power or its kernel crashes (they were answered from the OS buffers) |
 | `Hold` (a continuation epoch of two or more members) | the owner's failure (a member holds the row; not the content of a file it wrote since that file's last `fsync`, see [Known limits](#known-limits)) | the owner and the members losing power together (handled by backuploss: the write is reported lost, never wrong) |
@@ -145,6 +145,32 @@ contract: one machine, whatever happens to it. Use `ack_policy = s3`, or
 `fsync()` with `--fsync-mode s3` (which also waits for writes this node
 forwarded), for writes that must survive a
 correlated power loss.
+
+#### After a power cut: which node to start first
+
+At risk are changes that a backup confirmed, that are not in the bucket yet, and
+that a disk had not written when its power went (at most the OS write-back
+window). A node that comes back does not know that the end of its journal, or of
+its copy, is missing. The first one that runs decides: what only the other one
+has is dropped when that one reads the log. It is then on no node; nothing queues
+or lists it, and no counter tells that it is lost.
+
+**Before you start any of the nodes, copy the whole state directory of each.** No
+command shows which disk has more, and none reads the changes from a copy: the
+copies keep them for a recovery by hand. Do not mount a copy beside its node, or
+after it
+([Restore a node's state directory](../../how-to-guides/operations/restore-a-state-directory.md)).
+
+The node that held the lease last is the *holder*. With one backup:
+
+| what happened | start first |
+|---|---|
+| the holder's process ended, or it was shut down; its machine kept its power until its disk had everything | the holder. Hold the backup back until it runs: a backup that starts without it takes over within a few seconds |
+| only the holder lost power | the backup, which ran on, has every change. Leave the holder off until `status` on the backup shows that it has the lease (`lease.held` is `true`; it takes a few seconds, and needs the bucket). If the holder starts before that, it goes on with what its own disk kept |
+| both lost power | no order is right in every case. The holder first loses what only the backup has, and gives the journal numbers of the lost changes to new ones. The backup first loses what only the holder has, and gives no number twice; prefer it if you know nothing more |
+
+If a backup has taken over already, leave the old holder off until its state
+directory is copied.
 
 ### Layer A: requesters keep what they were acknowledged
 
@@ -1792,8 +1818,9 @@ promises cannot gate it. Epochs are kept away from such leases instead:
 
 - A power loss (or kernel crash) of the holder and every backup
   together can lose `Backup`-acknowledged writes of the last few
-  seconds; so can one of the holder and a single backup, if that backup
-  takes over before another one answers it. Any single machine's failure
+  seconds; so can one of a single backup, if that backup takes over while the
+  holder is down and before another backup answers it
+  ([which node to start first](#after-a-power-cut-which-node-to-start-first)). Any single machine's failure
   cannot. Safety state (promises,
   seals, epoch state) is synced and survives it (see
   [What "on disk" means](#what-on-disk-means)).
