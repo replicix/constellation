@@ -688,6 +688,53 @@ fn a_restarted_backup_answers_for_its_tail_once_the_log_reaches_it() {
     assert_eq!(stored(&b), [3, 4, 5]);
 }
 
+/// The first append of the next tenure reaches the restarted backup before the log shows that
+/// its tail continues it: no answer, and nothing moves. Once the log is read, the append that
+/// comes again makes the copy of the whole tail and is answered.
+#[test]
+fn a_restarted_backup_follows_the_next_holder_once_the_log_reaches_its_tail() {
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2, 3, 4], 0), 4);
+    assert_eq!(append(&mut b, 5, &[], 2), 4);
+    restart(&mut b);
+    let role = b.core.bk.role.expect("a backup");
+    let next = |b: &mut Harness| {
+        let out = b.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::BackupAppend {
+                req: OpId(2),
+                epoch: 2,
+                holder: 3,
+                config_version: 2,
+                candidacy: 1,
+                from: 1,
+                txs: vec![row(1)],
+                through: 0,
+                sent_ms: 0,
+                expires_ms: 0,
+                clock: 0,
+            },
+        });
+        sends(&out).into_iter().find_map(|(_, m)| match m {
+            PeerMsg::BackupAck { acked, sealed, .. } => Some((*acked, *sealed)),
+            _ => None,
+        })
+    };
+    for _ in 0..2 {
+        assert_eq!(next(&mut b), None, "not shown yet to continue the log");
+        assert_eq!(b.core.bk.role, Some(role));
+        assert_eq!(stored(&b), [3, 4]);
+        assert!(b.meta.member_copy(1).unwrap().is_none());
+    }
+    tail_to_head(&mut b, &[2]);
+    assert_eq!(next(&mut b), Some((1, false)));
+    assert_eq!(b.core.bk.role.map(|r| (r.holder, r.epoch)), Some((3, 2)));
+    let copy = b.meta.member_copy(1).unwrap().expect("the copy").1;
+    assert_eq!(copy, [row(3), row(4)]);
+    assert!(stored(&b).is_empty(), "the copy has them");
+    assert_eq!(b.core.stats.backup_tail_gaps, 0);
+}
+
 /// A log position that cannot be read shows neither that the tail continues
 /// the log nor that it has a gap: taken for zero, a node at the log's head
 /// would give up rows it acknowledged.

@@ -6842,7 +6842,7 @@ impl Core {
                 self.bk.holder_silent_since = None;
                 self.note_named_end(holder, epoch, now.wait, (clock, sent, expires));
                 if through > 0 {
-                    replica.backup_trim(epoch, through, &[]);
+                    self.trim_stored(epoch, through, &[], replica);
                 }
                 self.arm_backup_watch(now, out);
             }
@@ -6879,6 +6879,22 @@ impl Core {
                 return;
             }
             _ => {
+                // The first append of a later tenure, ahead of its lease and its first
+                // segment here: the tail of the holder before it is kept as a member copy,
+                // as those two would keep it. It may be the last copy of a change that
+                // tenure took over and has not uploaded, and nothing answers for the older
+                // epoch once the role is the new one.
+                if let Some(old) = self.bk.role.filter(|r| r.epoch < epoch) {
+                    if !self.keep_tail_as_member_copy(old, replica) {
+                        // (Not durable: no answer, the holder sends again.)
+                        return;
+                    }
+                    // (A tail that this node's own claim carries stays stored as well, here and at
+                    // the trims of later appends: its gate reads it there.)
+                    if !self.claim_carries(old.epoch, epoch, replica) {
+                        self.drop_ended_tail(replica);
+                    }
+                }
                 fresh = true;
                 let role = BackupRole {
                     holder,
@@ -6915,7 +6931,7 @@ impl Core {
         // bound meanwhile). Trimmed before the batch is stored: a batch
         // that starts past them leaves no gap in the store then.
         if through > 0 {
-            replica.backup_trim(epoch, through, &[]);
+            self.trim_stored(epoch, through, &[], replica);
         }
         self.note_logged(through);
         self.prove_hold(epoch, false, replica);

@@ -78003,6 +78003,186 @@ mod c1_member_copy {
             }
         }
     }
+
+    /// The same if the next holder's first append is what tells a backup of the later
+    /// epoch, before its lease or a segment of it: a claimant that asks for the older tail
+    /// gets it. Fails before: the backup answered that it has nothing of that epoch, with
+    /// the change of the older one not uploaded yet.
+    #[test]
+    fn a_backup_that_follows_the_next_holder_keeps_the_tail_of_the_one_before() {
+        // (`through` above 0 also trims the older rows. With the segment first, the copy was
+        // always kept.)
+        for (segment_first, through) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let case = format!("segment first: {segment_first}, through {through}");
+            let rid = |node| Rid {
+                node,
+                incarnation: 1,
+                seq: 1,
+            };
+            let rows = |node: NodeId, epoch: Epoch, name: &str| {
+                let holder = Harness::new(node);
+                holder.meta.set_holder_epoch(epoch);
+                let create = holder.create(name);
+                constellation_meta::execute_mutate(&holder.meta, &create, Some(rid(node))).unwrap();
+                holder.meta.journal_txs_from(1, 1000).unwrap()
+            };
+            let append = |holder: NodeId, epoch: Epoch, txs, from, through| Event::Peer {
+                from: holder,
+                msg: PeerMsg::BackupAppend {
+                    req: OpId(epoch),
+                    epoch,
+                    holder,
+                    config_version: 2,
+                    candidacy: 1,
+                    from,
+                    txs,
+                    through,
+                    sent_ms: 0,
+                    expires_ms: 0,
+                    clock: 0,
+                },
+            };
+            let mut h = Harness::new(3);
+            let old = rows(1, 1, "a");
+            h.step(append(1, 1, old.clone(), 1, 0));
+            assert_eq!(h.meta.backup_tail(1).unwrap().len(), old.len());
+            // Node 2 took over. This node has not read its lease.
+            if segment_first {
+                h.core.backup_note_segment(2, through, &[], &h.meta);
+            }
+            let new = match through {
+                0 => rows(2, 2, "b"),
+                _ => Vec::new(),
+            };
+            h.step(append(2, 2, new, through + 1, through));
+            let role = h.core.bk.role.expect("it backs the new holder");
+            assert_eq!((role.holder, role.epoch), (2, 2), "{case}");
+            let out = h.step(Event::Peer {
+                from: 4,
+                msg: PeerMsg::SealTail {
+                    req: OpId(70),
+                    epoch: 1,
+                    config_version: 1,
+                    from: 0,
+                    key: Lease::granted("p0", 1, 1, 1000).renewal_key(),
+                    kept: true,
+                    tenure: (1, 1),
+                    closed_hold: false,
+                },
+            });
+            let told = sends(&out).into_iter().find_map(|(_, m)| match m {
+                PeerMsg::SealedTail { held, txs, .. } => Some((*held, txs.clone())),
+                _ => None,
+            });
+            let (held, txs) = told.unwrap_or_else(|| panic!("{case}: no answer: {out:?}"));
+            assert_eq!(txs, old, "{case}: the older tail is served");
+            assert!(held, "{case}");
+            assert!(h.meta.member_copy_carries(rid(1)).unwrap());
+        }
+    }
+
+    /// The older tail that this node's own claim carries also stays stored, where the claim's
+    /// gate reads it, whatever the append says of the log, and at the appends after it too,
+    /// also on a node that leaves. Without a claim the copy is all that stays.
+    #[test]
+    fn a_next_holders_append_leaves_the_tail_that_an_own_claim_carries_stored() {
+        let holder = Harness::new(1);
+        holder.meta.set_holder_epoch(1);
+        let rid = Rid {
+            node: 1,
+            incarnation: 1,
+            seq: 1,
+        };
+        constellation_meta::execute_mutate(&holder.meta, &holder.create("a"), Some(rid)).unwrap();
+        let old = holder.meta.journal_txs_from(1, 1000).unwrap();
+        let append = |epoch: Epoch, txs, through| Event::Peer {
+            from: epoch,
+            msg: PeerMsg::BackupAppend {
+                req: OpId(epoch),
+                epoch,
+                holder: epoch,
+                config_version: 2,
+                candidacy: 1,
+                from: through + 1,
+                txs,
+                through,
+                sent_ms: 0,
+                expires_ms: 0,
+                clock: 0,
+            },
+        };
+        for claims in [false, true] {
+            for through in [0, 1] {
+                let mut h = Harness::new(3);
+                h.step(append(1, old.clone(), 0));
+                if claims {
+                    let claim = crate::replica::GateFact {
+                        epoch: 3,
+                        tail: Some(1),
+                    };
+                    h.meta.persist_claim_tail(claim).unwrap();
+                }
+                let stored = if claims { old.clone() } else { Vec::new() };
+                let what = format!("claims: {claims}, through {through}");
+                h.step(append(2, Vec::new(), through));
+                assert_eq!(h.core.bk.role.map(|r| r.epoch), Some(2), "{what}");
+                assert_eq!(h.meta.backup_tail(1).unwrap(), stored, "{what}");
+                let copy = h.meta.member_copy(1).unwrap().map(|c| c.1);
+                assert_eq!(copy.as_ref(), Some(&old), "{what}");
+                h.step(append(2, Vec::new(), 2));
+                assert_eq!(h.meta.backup_tail(1).unwrap(), stored, "{what}, again");
+                h.core.dl.leave_self = true;
+                h.step(append(2, Vec::new(), 3));
+                assert_eq!(h.meta.backup_tail(1).unwrap(), stored, "{what}, leaving");
+            }
+        }
+    }
+
+    /// Without that copy on its disk the backup does not follow the next holder: no answer,
+    /// and the older tail stays where it is. The append that comes again finds it.
+    #[test]
+    fn a_backup_that_cannot_keep_the_older_tail_does_not_answer_the_next_holder() {
+        let rid = Rid {
+            node: 1,
+            incarnation: 1,
+            seq: 1,
+        };
+        let holder = Harness::new(1);
+        holder.meta.set_holder_epoch(1);
+        constellation_meta::execute_mutate(&holder.meta, &holder.create("a"), Some(rid)).unwrap();
+        let old = holder.meta.journal_txs_from(1, 1000).unwrap();
+        let append = |epoch: Epoch, txs, through| Event::Peer {
+            from: epoch,
+            msg: PeerMsg::BackupAppend {
+                req: OpId(epoch),
+                epoch,
+                holder: epoch,
+                config_version: 2,
+                candidacy: 1,
+                from: through + 1,
+                txs,
+                through,
+                sent_ms: 0,
+                expires_ms: 0,
+                clock: 0,
+            },
+        };
+        let acks = |out: &[Action]| {
+            let ack = |m: &PeerMsg| matches!(m, PeerMsg::BackupAck { .. });
+            sends(out).into_iter().filter(|(_, m)| ack(m)).count()
+        };
+        let mut h = Harness::new(3);
+        assert_eq!(acks(&h.step(append(1, old.clone(), 0))), 1);
+        constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(u32::MAX);
+        let out = h.step(append(2, Vec::new(), 1));
+        constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(0);
+        assert_eq!(acks(&out), 0, "{out:?}");
+        let role = h.core.bk.role.expect("the role stays");
+        assert_eq!((role.holder, role.epoch), (1, 1));
+        assert_eq!(h.meta.backup_tail(1).unwrap(), old);
+        assert_eq!(acks(&h.step(append(2, Vec::new(), 1))), 1);
+        assert_eq!(h.meta.member_copy(1).unwrap().map(|c| c.1), Some(old));
+    }
 }
 
 // ---- slow lease reads: an answer is applied to what it was sent with, a late
