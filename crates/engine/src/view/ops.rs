@@ -593,7 +593,11 @@ impl Vfs for View {
             && mtime_ns.is_none();
         let only_cut_here = set.size.is_some() && size.is_none() && nothing_else;
         let mut orphan = false;
-        let set_here = if only_cut_here {
+        let scratch = match self.meta.scratch_getattr(ino) {
+            Ok(attr) => attr.is_some(),
+            Err(error) => return r.done(self.ino_err(ino, error.code())),
+        };
+        let set_here = if only_cut_here || scratch {
             Ok(())
         } else {
             match self.mutate_op(
@@ -624,12 +628,21 @@ impl Vfs for View {
             // (Against a flush: the session and its times change together.)
             let _op = op.or_else(|| set.size.map(|_| self.inode_ops.lock(ino)));
             match (set.size, truncating) {
+                (Some(size), Some(truncating)) if scratch => {
+                    self.end_scratch_truncate(truncating, ino, size)?
+                }
                 (Some(size), Some(truncating)) if orphan => {
                     self.end_orphan_truncate(truncating, ino, size)?
                 }
                 (Some(size), Some(truncating)) => self.end_truncate(truncating, ino, size)?,
                 (Some(size), None) => self.truncate(ino, size)?,
                 (None, _) => {}
+            }
+            // (After the cut, whose flush stores a time of its own.)
+            if scratch && !nothing_else {
+                self.meta
+                    .scratch_setattr(ino, set.mode, set.uid, set.gid, atime_ns, mtime_ns)
+                    .map_err(|error| error.code())?;
             }
             // An mtime set goes into the session too: its flush commits the
             // session's mtime, which must now be this one. The session is

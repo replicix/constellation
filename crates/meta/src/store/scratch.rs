@@ -9,11 +9,11 @@
 //! pre-checks for an existing ino the way `scratch_create` always did.
 
 use crate::error::MetaError;
-use crate::store::{ns, Meta};
+use crate::store::{atime, ns, Meta};
 use crate::{DirEntry, MetaStore, RawDirEntry, SetXattrMode};
 use constellation_fs_core::types::now_ns;
 use constellation_fs_core::{FileAttr, Ino};
-use constellation_mtree::keys;
+use constellation_mtree::keys::{self, Key};
 use constellation_mtree::record::{Attrs, InodeRecord, Kind};
 use fjall::{Readable, SingleWriterWriteTx};
 
@@ -126,7 +126,8 @@ impl Meta {
         // Scratch files have one name, so the copy is there; an entry
         // without one resolves through the scratch inode.
         let (attrs, _) = ns::dentry_attrs(&r, &self.scratch, &d)?;
-        Ok(Some(ns::attrs_to_fileattr(d.ino, &attrs, attrs.mtime_ns)))
+        let at = self.scratch_atime(&r, d.ino, &attrs)?;
+        Ok(Some(ns::attrs_to_fileattr(d.ino, &attrs, at)))
     }
 
     pub fn scratch_unlink(&self, parent: Ino, name: &str) -> Result<(), MetaError> {
@@ -144,6 +145,7 @@ impl Meta {
         )?;
         tx.remove(&self.scratch, keys::inode(d.ino));
         ns::clear_spilled_xattrs(&mut tx, &self.scratch, ns::Dirty::Untracked, d.ino)?;
+        self.drop_scratch_atime_tx(&mut tx, d.ino)?;
         tx.commit()?;
         Ok(())
     }
@@ -189,6 +191,7 @@ impl Meta {
         }
         tx.remove(&self.scratch, keys::inode(ino));
         ns::clear_spilled_xattrs(&mut tx, &self.scratch, ns::Dirty::Untracked, ino)?;
+        self.drop_scratch_atime_tx(&mut tx, ino)?;
         tx.commit()?;
         Ok(true)
     }
@@ -330,6 +333,11 @@ impl Meta {
             to,
             rec.attrs,
         )?;
+        let at = atime::get_atime(&tx, &self.atime, d.ino)?;
+        if at != 0 {
+            atime::set_atime_tx(&mut tx, &self.atime, to, at);
+        }
+        self.drop_scratch_atime_tx(&mut tx, d.ino)?;
         tx.commit()?;
         Ok(())
     }
@@ -340,11 +348,59 @@ impl Meta {
         let Some(rec) = self.scratch_record(&r, ino)? else {
             return Ok(None);
         };
-        Ok(Some(ns::attrs_to_fileattr(
-            ino,
-            &rec.attrs,
-            rec.attrs.mtime_ns,
-        )))
+        let at = self.scratch_atime(&r, ino, &rec.attrs)?;
+        Ok(Some(ns::attrs_to_fileattr(ino, &rec.attrs, at)))
+    }
+
+    /// The atime somebody set, else the mtime: reads do not move it.
+    fn scratch_atime(&self, r: &impl Readable, ino: Ino, attrs: &Attrs) -> Result<i64, MetaError> {
+        Ok(match atime::get_atime(r, &self.atime, ino)? {
+            0 => attrs.mtime_ns,
+            set => set,
+        })
+    }
+
+    /// The atime of a scratch inode that goes, unless a publish took the
+    /// inode over.
+    fn drop_scratch_atime_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        ino: Ino,
+    ) -> Result<(), MetaError> {
+        if ns::get_inode_any(tx, &self.ns, &self.orphans, ino)?.is_none() {
+            atime::remove_atime_tx(tx, &self.atime, ino);
+        }
+        Ok(())
+    }
+
+    /// `chmod`, `chown` and `utimes` of a scratch inode. Its length is not
+    /// set here: a truncate goes through the write session.
+    pub fn scratch_setattr(
+        &self,
+        ino: Ino,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        atime_ns: Option<i64>,
+        mtime_ns: Option<i64>,
+    ) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let Some(mut rec) = ns::get_inode_record(&tx, &self.scratch, ino)? else {
+            return Err(MetaError::NoEnt(ino));
+        };
+        let before = rec.attrs;
+        rec.attrs.mode = mode.map_or(before.mode, |mode| mode & 0o7777);
+        rec.attrs.uid = uid.unwrap_or(before.uid);
+        rec.attrs.gid = gid.unwrap_or(before.gid);
+        rec.attrs.mtime_ns = mtime_ns.unwrap_or(before.mtime_ns);
+        rec.attrs.ctime_ns = now_ns();
+        let untracked = ns::Dirty::Untracked;
+        ns::put_inode_record(&mut tx, &self.scratch, untracked, ino, &rec, Some(before))?;
+        if let Some(at) = atime_ns {
+            atime::set_atime_tx(&mut tx, &self.atime, ino, at);
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn scratch_set_manifest(
@@ -546,6 +602,9 @@ impl Meta {
             .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
             .collect::<Result<_, _>>()?;
         for k in keys {
+            if let Key::Inode { ino } = Key::parse(&k)? {
+                self.drop_scratch_atime_tx(&mut tx, ino)?;
+            }
             tx.remove(&self.scratch, k);
         }
         tx.commit()?;

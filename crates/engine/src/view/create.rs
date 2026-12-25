@@ -302,6 +302,9 @@ impl View {
             return self.truncate(ino, size);
         };
         drop(op);
+        if (self.meta.scratch_getattr(ino).map_err(|e| e.code())?).is_some() {
+            return self.end_scratch_truncate(truncating, ino, size);
+        }
         match self.mutate_op(
             ino,
             constellation_meta::MutateOp::Setattr {

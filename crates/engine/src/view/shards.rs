@@ -901,6 +901,25 @@ impl View {
         published
     }
 
+    /// The truncate of a scratch file, which no sequencer decides: cut here,
+    /// and stored by the close of a descriptor that can write, else now.
+    pub(super) fn end_scratch_truncate(
+        &self,
+        truncating: Truncating<'_>,
+        ino: Ino,
+        size: u64,
+    ) -> Result<(), Code> {
+        let _op = self.inode_ops.lock(ino);
+        drop(truncating);
+        let cut = self.truncate(ino, size);
+        if self.writers.lock().unwrap().contains_key(&ino) {
+            return cut;
+        }
+        let stored = cut.and_then(|()| self.flush_inode(ino, false));
+        self.drop_writes(ino);
+        stored
+    }
+
     /// `ino` is unlinked, and `size` long by its record here: the content is
     /// cut in a session, which this node's reads see and nobody publishes.
     pub(super) fn end_orphan_truncate(

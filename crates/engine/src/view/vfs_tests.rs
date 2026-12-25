@@ -3047,3 +3047,64 @@ fn a_rename_in_a_scratch_directory_replaces_its_target() {
     c.rename(tmp, "dir", tmp, "empty").unwrap();
     assert_eq!(c.lookup(tmp, "empty").unwrap().attr.ino, dir);
 }
+
+/// `chmod`, `chown`, `utimes` and a truncate of what a scratch directory
+/// holds. Fails before: `ENOENT`, they were asked of the shared namespace.
+#[test]
+fn attributes_and_length_of_a_scratch_file_can_be_set() {
+    let c = client();
+    let tmp = scratch_root(&c);
+    let f = c.put(tmp, "f", b"abcdef");
+    let set = SetAttr {
+        mode: Some(0o600),
+        uid: Some(7),
+        gid: Some(8),
+        atime: Some(TimeSet::At(1_000)),
+        mtime: Some(TimeSet::At(2_000)),
+        ..SetAttr::default()
+    };
+    c.setattr(f, &set).unwrap();
+    for attr in [c.getattr(f).unwrap(), c.lookup(tmp, "f").unwrap().attr] {
+        let owner = (attr.mode & 0o7777, attr.uid, attr.gid);
+        assert_eq!(owner, (0o600, 7, 8));
+        assert_eq!((attr.atime_ns, attr.mtime_ns, attr.size), (1_000, 2_000, 6));
+    }
+    let dir = c.mkdir(tmp, "d").unwrap().attr.ino;
+    let mode = SetAttr {
+        mode: Some(0o700),
+        ..SetAttr::default()
+    };
+    assert_eq!(c.setattr(dir, &mode).unwrap().mode & 0o7777, 0o700);
+
+    let length = |size| SetAttr {
+        size: Some(size),
+        ..SetAttr::default()
+    };
+    // By its path: no close comes.
+    assert_eq!(c.setattr(f, &length(3)).unwrap().size, 3);
+    assert!(!c.view.writes.has_session(f), "not stored");
+    assert_eq!(content_of(&c, f), b"abc");
+    c.setattr(f, &length(5)).unwrap();
+    assert_eq!(content_of(&c, f), b"abc\0\0");
+    // Through a descriptor; a set mtime outlives its close.
+    let o = c.open(f, OpenFlags::WRITE).unwrap();
+    c.setattr(f, &length(0)).unwrap();
+    c.write(f, o.fh, 0, b"new").unwrap();
+    c.setattr(f, &set).unwrap();
+    c.close(f, o.fh).unwrap();
+    assert_eq!(content_of(&c, f), b"new");
+    assert_eq!(c.getattr(f).unwrap().mtime_ns, 2_000);
+    // `O_TRUNC` of a create that finds the name.
+    let mut now = super::lock_gate::Waiter::cancel(None);
+    c.view.setattr_size(f, 0, &mut now).unwrap();
+    assert_eq!(content_of(&c, f), b"");
+
+    // It is published with them.
+    c.setattr(f, &set).unwrap();
+    c.rename(tmp, "f", ROOT_INO, "out").unwrap();
+    let attr = c.lookup(ROOT_INO, "out").unwrap().attr;
+    assert_eq!(
+        (attr.mode & 0o7777, attr.uid, attr.mtime_ns),
+        (0o600, 7, 2_000)
+    );
+}
