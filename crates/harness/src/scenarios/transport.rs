@@ -570,6 +570,7 @@ fn enomem_zero_copy_round(
                 .map(|l| format!("; {}", l.trim()))
                 .unwrap_or_default()
         );
+        crate::results::note_unchecked("the zero-copy round (no uring_zc)");
         return Ok(());
     }
     ensure!(

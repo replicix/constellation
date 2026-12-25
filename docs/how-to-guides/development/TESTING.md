@@ -779,8 +779,11 @@ lock scenarios (`ClusterLocks`), `fuse-inval-storm` and
 (`KeepOpenUnlinked`), `subtree-confinement` (`HardLinks`, `Xattrs`).
 A run in which no scenario ran (an empty `--shard`, everything excluded or
 skipped) fails, whatever the reason, as does a scenario whose own filter
-(`ACK_LATENCY_TOPOLOGIES`, `NONOWNER_ONLY`, `NONOWNER_NODES`) names nothing to
-measure. `--without-cap <Cap>` (repeatable) runs as a frontend lacking that
+(`ACK_LATENCY_TOPOLOGIES`, `NONOWNER_ONLY`, `NONOWNER_NODES`,
+`CHAOS_DEDUP_STORM_MODES`, `STRESS_NG_FS_ONLY`) names nothing to measure or
+whose count (`ACK_LATENCY_SAMPLES`, `SQLITE_ROUNDS`, ...) is 0 or no number. A
+scenario that passed although this host couldn't run part of its checks says
+so: `=== NAME PASSED in 1.2s, not checked: <part>; <part>`. `--without-cap <Cap>` (repeatable) runs as a frontend lacking that
 capability, to exercise the skip path and the parity wildcard without a
 second frontend:
 

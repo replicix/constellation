@@ -299,6 +299,7 @@ fn plan() -> Result<Plan> {
                 .collect();
             let unknown: Vec<&String> = only.iter().filter(|s| !class.contains(*s)).collect();
             ensure!(unknown.is_empty(), "STRESS_NG_FS_ONLY: unknown {unknown:?}");
+            ensure!(!only.is_empty(), "STRESS_NG_FS_ONLY names no stressor");
             only
         }
         _ => class
@@ -737,6 +738,11 @@ fn judge_run(scenario: &str, transport: &str, plan: &Plan, run: &Run) -> Result<
         );
     }
     ensure!(
+        outcomes.values().any(|o| *o != Outcome::Skipped),
+        "stress-ng[{}]: no stressor ran, all were skipped",
+        run.node
+    );
+    ensure!(
         failures.is_empty(),
         "stress-ng[{}]: {} stressor(s) failed (stdout {}):\n  {}",
         run.node,
@@ -1011,7 +1017,7 @@ fn kernel_messages(since_unix: u64) -> Result<()> {
             {
                 Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
                 _ => {
-                    eprintln!("    kernel log not readable without root (dmesg, journalctl -k): not checked");
+                    crate::results::note_unchecked("the kernel log (not readable without root)");
                     return Ok(());
                 }
             }

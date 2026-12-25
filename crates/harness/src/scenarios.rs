@@ -2751,6 +2751,23 @@ pub const KNOWN_BUG_REPROS: &[Scenario] = &[
     },
 ];
 
+/// How often a scenario repeats what it judges: `name` from the harness's
+/// environment, else `default`. Zero or not a number is an error: the run
+/// would pass without having judged anything, or not what was asked for.
+fn count_knob(name: &str, default: usize) -> Result<usize> {
+    count_of(name, std::env::var(name).ok().as_deref(), default)
+}
+
+fn count_of(name: &str, set: Option<&str>, default: usize) -> Result<usize> {
+    let Some(set) = set else {
+        return Ok(default);
+    };
+    match set.trim().parse() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => anyhow::bail!("{name}={set:?} is not a count above zero"),
+    }
+}
+
 fn setup(name: &str) -> Result<(S3Env, tempfile::TempDir)> {
     setup_in(name, &std::env::temp_dir())
 }
@@ -10645,10 +10662,7 @@ fn disjoint_write_4(seed: u64) -> Result<()> {
     let (env, root) = setup("disjoint-write-4")?;
     let _proxy = env.s3_proxy()?;
     let backend = format!("s3://{BUCKET}/disjoint4-{}", ts());
-    let rounds: usize = std::env::var("CHAOS_DISJOINT_ROUNDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20);
+    let rounds = count_knob("CHAOS_DISJOINT_ROUNDS", 20)?;
     let mut clients = Vec::new();
     for i in 0..4 {
         let mut c = Client::new(root.path(), &format!("c{i}"), &env.endpoint, &backend)?
@@ -13613,6 +13627,10 @@ fn dedup_write_storm(_seed: u64) -> Result<()> {
     let stamp = ts();
     let mut modes = Vec::new();
     let wanted = std::env::var("CHAOS_DEDUP_STORM_MODES").unwrap_or_else(|_| "through,back".into());
+    anyhow::ensure!(
+        wanted.split(',').any(|m| !m.is_empty()),
+        "CHAOS_DEDUP_STORM_MODES names no mode"
+    );
     for mode in wanted.split(',').filter(|m| !m.is_empty()) {
         // Each mode is the one node of its own file system: a second node
         // on the first mode's roster, even unmounted, is a write-eligible
@@ -14097,6 +14115,16 @@ fn inbox_holder_takeover_pending_batch(_seed: u64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_count_of_nothing_is_refused() {
+        assert_eq!(super::count_of("N", None, 20).unwrap(), 20);
+        assert_eq!(super::count_of("N", Some(" 3 "), 20).unwrap(), 3);
+        for set in ["0", "", "x", "-1"] {
+            let e = super::count_of("N", Some(set), 20).unwrap_err();
+            assert!(e.to_string().contains("N="), "{e}");
+        }
+    }
+
     /// The bug-B scenarios' I4 check, both directions: a create that returned
     /// success must exist; one that returned an error must be absent unless
     /// the requester told an unsettled `EIO`.

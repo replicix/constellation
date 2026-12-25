@@ -394,7 +394,7 @@ fn sqlite_first_touch(scenario: &str, a: &Client, b: &Client, rounds: usize) -> 
 
 pub fn concurrent_create_no_excl(_seed: u64) -> Result<()> {
     const NAME: &str = "concurrent-create-no-excl";
-    let rounds = knob("CREATE_RACE_ROUNDS", 20) as usize;
+    let rounds = super::count_knob("CREATE_RACE_ROUNDS", 20)?;
     // `CREATE_RACE_S3_LATENCY_MS`: every S3 request (each mount reaches S3
     // through toxiproxy then) takes at least twice this, so a ship is in
     // flight while most refusals are answered — the window of the hint a
@@ -446,7 +446,7 @@ pub fn concurrent_create_no_excl(_seed: u64) -> Result<()> {
         if sqlite_available() {
             sqlite_first_touch(NAME, b, clients.get(2).expect("c"), rounds.min(10))?;
         } else {
-            eprintln!("    {NAME}: no sqlite3 on the host; the first-touch check is skipped");
+            crate::results::note_unchecked("the first touch of a database (no sqlite3)");
         }
 
         // A delegated subtree: b executes, a and the others forward to it.
@@ -657,7 +657,7 @@ pub fn delegated_op_latency(_seed: u64) -> Result<()> {
 
 fn op_latency(name: &'static str, delegated: bool) -> Result<()> {
     let lat = knob("NONOWNER_LAT_MS", 100);
-    let count = knob("NONOWNER_OPS", 12) as usize;
+    let count = super::count_knob("NONOWNER_OPS", 12)?;
     // The root stays the directory's only sequencer: with placement on
     // (the default) the first node to dominate `shared` would be handed
     // it, and every other node's ops would go to that delegate instead —
@@ -719,6 +719,16 @@ fn op_latency(name: &'static str, delegated: bool) -> Result<()> {
         // `NONOWNER_NODES=c` narrow the run.
         let only = std::env::var("NONOWNER_ONLY").unwrap_or_default();
         let nodes = std::env::var("NONOWNER_NODES").unwrap_or_default();
+        let known: Vec<String> = OPS.iter().map(|op| format!("{op:?}")).collect();
+        for o in only.split(',').filter(|_| !only.is_empty()) {
+            anyhow::ensure!(known.iter().any(|k| k == o), "NONOWNER_ONLY: unknown {o:?}");
+        }
+        for n in nodes.split(',').filter(|_| !nodes.is_empty()) {
+            anyhow::ensure!(
+                clients.iter().any(|c| c.name == n),
+                "NONOWNER_NODES: unknown {n:?}"
+            );
+        }
         for (k, x) in clients.iter().enumerate() {
             if !nodes.is_empty() && !nodes.split(',').any(|n| n == x.name) {
                 continue;
@@ -770,10 +780,6 @@ fn op_latency(name: &'static str, delegated: bool) -> Result<()> {
                 }
             }
         }
-        anyhow::ensure!(
-            !table.is_empty(),
-            "{name}: NONOWNER_ONLY and NONOWNER_NODES select nothing"
-        );
         for row in &table {
             eprintln!("    {name}: {row}");
         }
@@ -1104,7 +1110,7 @@ pub fn visibility_s3_latency(_seed: u64) -> Result<()> {
 pub fn sqlite_first_touch_latency(_seed: u64) -> Result<()> {
     const NAME: &str = "sqlite-first-touch-latency";
     let lat = knob("SQLITE_LAT_MS", 150);
-    let rounds = knob("SQLITE_ROUNDS", 50) as usize;
+    let rounds = super::count_knob("SQLITE_ROUNDS", 50)?;
     let mut extra = PRODUCT_DEFAULTS.to_vec();
     // The delegation below stays put (placement would recall it once
     // its share drops).

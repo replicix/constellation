@@ -307,6 +307,7 @@ pub fn visibility_after_burst(seed: u64) -> Result<()> {
     // `VIS_RUNS=off` measures only the stream-less configuration (what a
     // pre-M7 binary can do, for a before/after comparison).
     if std::env::var("VIS_RUNS").as_deref() == Ok("off") {
+        crate::results::note_unchecked("every bound (VIS_RUNS=off only measures)");
         let m = run_once(seed, false)?;
         for (who, lat, missing) in &m.pollers {
             eprintln!(

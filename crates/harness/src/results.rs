@@ -26,6 +26,9 @@
 //! ```
 //!
 //! - `schema`: integer, bumped only on an incompatible change.
+//! - `reason`: why it failed, was skipped or is inconclusive. Of a passed
+//!   scenario: `not checked: ...`, the parts of its checks this host could
+//!   not run (`note_unchecked`), else null.
 //! - `lane`: lane name. Defaults to `<os>-<frontend>`, with a `-process`
 //!   suffix under `--s3-backend process` (so `linux-fuse` and
 //!   `linux-fuse-process` on Linux); an explicit `--lane` wins.
@@ -267,6 +270,23 @@ impl RunResults {
         std::fs::write(path, json)
             .map_err(|e| anyhow::anyhow!("writing results to {}: {e}", path.display()))
     }
+}
+
+static UNCHECKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A part of the running scenario's checks did not run on this host: `what`,
+/// for the scenario's result line (`PASSED in 1.2s, not checked: ...`).
+pub fn note_unchecked(what: impl Into<String>) {
+    let what = what.into();
+    let mut notes = UNCHECKED.lock().unwrap();
+    if !notes.contains(&what) {
+        notes.push(what);
+    }
+}
+
+/// The notes since the last call.
+pub fn take_unchecked() -> Vec<String> {
+    std::mem::take(&mut *UNCHECKED.lock().unwrap())
 }
 
 #[cfg(test)]

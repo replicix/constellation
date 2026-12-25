@@ -76,13 +76,6 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn samples() -> usize {
-    std::env::var("ACK_LATENCY_SAMPLES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(300)
-}
-
 /// `ACK_LATENCY_TOPOLOGIES` (e.g. `2,3`): run only these topologies, by
 /// number (G1 compares topology 3's delegate with topology 2's holder);
 /// unset, every topology the load profile allows. A name that isn't a number
@@ -309,7 +302,7 @@ fn finish(mut all: Vec<Rows>, load: Option<String>) {
 
 /// `ack-latency`: see the module doc.
 pub fn ack_latency(_seed: u64) -> Result<()> {
-    let n = samples();
+    let n = super::count_knob("ACK_LATENCY_SAMPLES", 300)?;
     let load = crate::load::label();
     let wan = load.as_deref() == Some("net-wan");
     let known: &[u32] = if wan {

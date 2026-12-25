@@ -690,7 +690,9 @@ fn run(opts: RunOpts) -> Result<()> {
         eprintln!("=== {} (seed {seed}) ===", s.name);
         constellation_harness::hostlag::begin(s.name);
         constellation_harness::load::begin(s.name);
+        constellation_harness::results::take_unchecked();
         let ran = run_one(s, seed);
+        let unchecked = constellation_harness::results::take_unchecked().join("; ");
         let load = constellation_harness::load::end();
         let (host_lag, notes) = constellation_harness::hostlag::end();
         let mut violations = constellation_harness::verify::after_scenario(s.name);
@@ -709,7 +711,17 @@ fn run(opts: RunOpts) -> Result<()> {
         }
         let secs = t0.elapsed().as_secs_f64();
         match outcome {
-            Outcome::Passed => eprintln!("=== {} PASSED in {:.1?}", s.name, t0.elapsed()),
+            Outcome::Passed if unchecked.is_empty() => {
+                eprintln!("=== {} PASSED in {:.1?}", s.name, t0.elapsed());
+            }
+            Outcome::Passed => {
+                eprintln!(
+                    "=== {} PASSED in {:.1?}, not checked: {unchecked}",
+                    s.name,
+                    t0.elapsed()
+                );
+                reason = Some(format!("not checked: {unchecked}"));
+            }
             Outcome::Inconclusive => {
                 eprintln!(
                     "=== {} INCONCLUSIVE in {:.1?}: {}",
