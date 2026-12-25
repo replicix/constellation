@@ -120,10 +120,20 @@ pub fn log_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// Per scenario: the clients' log files (name, path) and backends.
+/// A client's kept log, and the file system its daemon serves.
+#[derive(Debug, Clone)]
+struct KeptLog {
+    name: String,
+    path: PathBuf,
+    backend: String,
+}
+
+/// Per scenario: the clients' log files and backends.
 #[derive(Default)]
 struct ScenarioState {
-    logs: Vec<(String, PathBuf)>,
+    logs: Vec<KeptLog>,
+    /// See [`expect_compared_grants`].
+    compares_grants: bool,
     backends: Vec<String>,
     checked_backends: HashSet<String>,
     logs_checked: bool,
@@ -161,6 +171,14 @@ pub fn expect_log_drops(client: &crate::client::Client) {
     });
 }
 
+/// Every file system of this scenario has files that several nodes lock in turn
+/// and write under the lock: a token-order check that compared no pair of grants
+/// of one of them saw nothing, and is a violation.
+pub fn expect_compared_grants() {
+    let scenario = crate::client::scenario();
+    with_state(&scenario, |s| s.compares_grants = true);
+}
+
 /// Whether the scenario declared that `client`'s daemon drops log lines.
 fn drops_expected(scenario: &str, client: &str) -> bool {
     with_state(scenario, |s| s.expected_drops.contains(client))
@@ -191,13 +209,13 @@ fn with_state<T>(scenario: &str, f: impl FnOnce(&mut ScenarioState) -> T) -> T {
     f(s.entry(scenario.to_string()).or_default())
 }
 
-/// The log path of a client named `name` created now, under
+/// The log path of a client named `name` of the file system `backend` created now, under
 /// [`log_dir`]: `<dir>/<scenario>/<name>[-<k>]/mount.log` (`k` counts a
 /// scenario's clients of one name).
 ///
 /// Under verification a log that cannot be placed there is an error, not
 /// a silent fallback to the temp dir (its checks would never see it).
-pub fn log_path_for(name: &str) -> Result<Option<PathBuf>> {
+pub fn log_path_for(name: &str, backend: &str) -> Result<Option<PathBuf>> {
     let Some(dir) = log_dir() else {
         return Ok(None);
     };
@@ -223,7 +241,13 @@ pub fn log_path_for(name: &str) -> Result<Option<PathBuf>> {
     std::fs::create_dir_all(&path)
         .with_context(|| format!("creating the kept log dir {}", path.display()))?;
     let log = path.join("mount.log");
-    with_state(&scenario, |s| s.logs.push((name.to_string(), log.clone())));
+    with_state(&scenario, |s| {
+        s.logs.push(KeptLog {
+            name: name.to_string(),
+            path: log.clone(),
+            backend: backend.to_string(),
+        })
+    });
     Ok(Some(log))
 }
 
@@ -1532,7 +1556,13 @@ pub fn check_blind(ev: &LockEvidence) -> Vec<String> {
 /// its grant's end and committed after a successor's grant visible (F1:
 /// the check runs before the op waits for the store's writer lock).
 pub fn check_token_order(ev: &LockEvidence) -> Vec<String> {
+    token_order(ev).0
+}
+
+/// [`check_token_order`], and how many pairs of grants it compared.
+fn token_order(ev: &LockEvidence) -> (Vec<String>, usize) {
     let mut out = Vec::new();
+    let mut compared = 0;
     let mut by_ino: BTreeMap<u64, Vec<&GrantRec>> = BTreeMap::new();
     for g in &ev.grants {
         by_ino.entry(g.ino).or_default().push(g);
@@ -1549,6 +1579,7 @@ pub fn check_token_order(ev: &LockEvidence) -> Vec<String> {
                 if (a.minter, a.seq) == (b.minter, b.seq) {
                     continue;
                 }
+                compared += 1;
                 // Strictly later, in µs (a landed line and the grant line
                 // are both stamped to the µs; a check line to the ms, taken
                 // as its millisecond's start, so it never reads late).
@@ -1571,7 +1602,7 @@ pub fn check_token_order(ev: &LockEvidence) -> Vec<String> {
             }
         }
     }
-    out
+    (out, compared)
 }
 
 /// At most one node acquires the lease per epoch.
@@ -1598,13 +1629,22 @@ pub fn check_lease_epochs(acquired: &[Acquired]) -> Vec<String> {
         .collect()
 }
 
-/// The log checks over `logs` (name, path) of a scenario's clients, with
-/// each daemon's clock error.
-fn log_violations(scenario: &str, logs: &[(String, PathBuf)]) -> Vec<String> {
+/// One log as [`parse_logs`] reads it: label, text, the daemon's clock error.
+type LogText = (String, String, ClockSkew);
+
+/// The log checks over a scenario's kept logs, with each daemon's clock error.
+/// A file system is judged by itself: each numbers its nodes, inodes, grants and
+/// epochs from the same start, so records of two of them say nothing about each other.
+fn log_violations(scenario: &str, logs: &[KeptLog]) -> Vec<String> {
     let skews = clock_skews(scenario);
-    let mut texts = Vec::new();
     let mut v = Vec::new();
-    for (name, log) in logs {
+    let mut by_fs: Vec<(String, Vec<LogText>)> = Vec::new();
+    for KeptLog {
+        name,
+        path: log,
+        backend,
+    } in logs
+    {
         if incarnations(log).is_empty() {
             v.push(format!(
                 "log missing: {}'s kept log {}",
@@ -1612,9 +1652,16 @@ fn log_violations(scenario: &str, logs: &[(String, PathBuf)]) -> Vec<String> {
                 log.display()
             ));
         }
+        let fs = by_fs
+            .iter()
+            .position(|(b, _)| b == backend)
+            .unwrap_or_else(|| {
+                by_fs.push((backend.clone(), Vec::new()));
+                by_fs.len() - 1
+            });
         for f in incarnations(log) {
             if let Ok(t) = std::fs::read_to_string(&f) {
-                texts.push((
+                by_fs[fs].1.push((
                     format!(
                         "{name}:{}",
                         f.file_name().unwrap_or_default().to_string_lossy()
@@ -1625,11 +1672,45 @@ fn log_violations(scenario: &str, logs: &[(String, PathBuf)]) -> Vec<String> {
             }
         }
     }
-    let (mut ev, acquired) = parse_logs(&texts);
-    ev.declared_drops = with_state(scenario, |s| s.expected_drops.clone());
-    v.extend(check_token_order(&ev));
-    v.extend(check_lease_epochs(&acquired));
-    v.extend(check_blind(&ev));
+    let (declared, must_compare) =
+        with_state(scenario, |s| (s.expected_drops.clone(), s.compares_grants));
+    v.extend(judge(&by_fs, &declared, must_compare));
+    v
+}
+
+/// The log checks, for each file system by itself (`must_compare`:
+/// [`expect_compared_grants`]).
+fn judge(
+    by_fs: &[(String, Vec<LogText>)],
+    declared_drops: &HashSet<String>,
+    must_compare: bool,
+) -> Vec<String> {
+    let mut v = Vec::new();
+    for (fs, texts) in by_fs {
+        let (mut ev, acquired) = parse_logs(texts);
+        ev.declared_drops = declared_drops.clone();
+        let (mut found, compared) = token_order(&ev);
+        if must_compare && compared == 0 {
+            found.push("checker blind: no two grants of one file were compared".into());
+        }
+        found.extend(check_lease_epochs(&acquired));
+        found.extend(check_blind(&ev));
+        eprintln!(
+            "    verify: file system {fs}: {} log(s), {} grant(s), {} tagged, {compared} pair(s) \
+             of grants compared, {} violation(s)",
+            texts.len(),
+            ev.grants.len(),
+            ev.execs.len(),
+            found.len()
+        );
+        v.extend(found.into_iter().map(|f| {
+            if by_fs.len() > 1 {
+                format!("file system {fs}: {f}")
+            } else {
+                f
+            }
+        }));
+    }
     v
 }
 
@@ -2167,10 +2248,10 @@ pub fn after_scenario(scenario: &str) -> Vec<String> {
         out.extend(std::mem::take(&mut s.violations));
         // Only the logs a daemon wrote to (a client that never mounted
         // has none).
-        let logs: Vec<(String, PathBuf)> = s
+        let logs: Vec<KeptLog> = s
             .logs
             .iter()
-            .filter(|(_, l)| s.opened.contains(l))
+            .filter(|l| s.opened.contains(&l.path))
             .cloned()
             .collect();
         (logs, s.logs_checked, out)
@@ -2574,6 +2655,62 @@ mod tests {
         ]);
         assert!(check_token_order(&ev).is_empty());
         assert!(conflicting_grants(&[("owner".into(), owner, ClockSkew::constant(0))]).is_some());
+    }
+
+    /// Two file systems of one scenario give their first grants the same numbers.
+    /// Each is judged by itself, and a late write in any of them is found.
+    #[test]
+    fn each_file_system_is_judged_by_itself() {
+        let fs = |minute: u32, last_op: &str| -> Vec<LogText> {
+            let at = |t: &str| format!("2026-10-15T00:{minute:02}:{t}Z");
+            let op = |seq: u64, t: &str| {
+                let us = line_unix_us(&at(t)).unwrap();
+                format!(
+                    "{} DEBUG constellation::token_exec: tagged op executed minter=1 seq={seq} at_ms={}\n\
+                     {} DEBUG constellation::token_exec: tagged op landed minter=1 seq={seq} host_us={us}",
+                    at(t),
+                    us / 1_000,
+                    at(t)
+                )
+            };
+            let log = [
+                grant_line(&at("01.000"), 1, 1, 1, "Exclusive"),
+                op(1, last_op),
+                grant_line(&at("05.000"), 1, 2, 2, "Exclusive"),
+                op(2, "06.000"),
+            ]
+            .join("\n");
+            vec![("a:mount.log".into(), log, ClockSkew::constant(0))]
+        };
+        let none = HashSet::new();
+        let two = |first: &str, second: &str| {
+            vec![
+                ("one".to_string(), fs(1, first)),
+                ("two".to_string(), fs(9, second)),
+            ]
+        };
+        let good = two("02.000", "02.000");
+        assert_eq!(judge(&good, &none, true), Vec::<String>::new());
+        // Put together, the second one's op looks 8 minutes late for the first.
+        let mixed: Vec<LogText> = good.iter().flat_map(|(_, t)| t.clone()).collect();
+        assert!(!check_token_order(&parse_logs(&mixed).0).is_empty());
+        // One op that is late in its own file system.
+        for (by_fs, late) in [
+            (two("05.200", "02.000"), "one"),
+            (two("02.000", "05.200"), "two"),
+        ] {
+            let v = judge(&by_fs, &none, true);
+            assert_eq!(v.len(), 1, "{v:?}");
+            assert!(v[0].starts_with(&format!("file system {late}: fencing")));
+            assert!(v[0].contains("200.000 ms after grant 1/2"), "{v:?}");
+        }
+        // Nothing to compare in one of them.
+        let mut blind = good;
+        blind[1].1.clear();
+        let v = judge(&blind, &none, true);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with("file system two: checker blind"), "{v:?}");
+        assert!(judge(&blind, &none, false).is_empty());
     }
 
     #[test]

@@ -1985,6 +1985,7 @@ pub fn sticky_release_on_unmount(_seed: u64) -> Result<()> {
 /// and soon, whoever has to write the end of the delegation, and after a new
 /// mount every node locks and writes in the directory without a wait.
 pub fn unmount_together(_seed: u64) -> Result<()> {
+    crate::verify::expect_compared_grants();
     for local in [false, true] {
         for names in [&["a", "b"][..], &["a", "b", "c"][..]] {
             unmount_together_with(local, names).with_context(|| format!("local store: {local}"))?;

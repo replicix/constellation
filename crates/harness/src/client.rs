@@ -326,7 +326,8 @@ impl Client {
         crate::sweep::claim(root);
         // Under verification (`crate::verify`) the logs outlive the
         // scenario's temp dir: its checks read them afterwards.
-        let log = crate::verify::log_path_for(name)?.unwrap_or_else(|| work.join("mount.log"));
+        let log =
+            crate::verify::log_path_for(name, backend)?.unwrap_or_else(|| work.join("mount.log"));
         crate::verify::note_backend(backend);
         Ok(Self {
             name: name.to_string(),
