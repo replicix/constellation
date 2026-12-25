@@ -15855,6 +15855,7 @@ mod cto {
                 op: OpId(901),
                 req: Control::SyncDesignations {
                     entries: vec![(dir, 3)],
+                    damaged: Vec::new(),
                 },
             })
         };
@@ -16352,6 +16353,7 @@ mod cto {
                 op: OpId(901),
                 req: Control::SyncDesignations {
                     entries: vec![(dir, 3)],
+                    damaged: Vec::new(),
                 },
             })
         };
@@ -103724,6 +103726,7 @@ mod step4_sticky {
             op: OpId(900),
             req: Control::SyncDesignations {
                 entries: vec![(d1, 3)],
+                damaged: Vec::new(),
             },
         });
         let _ = out;
@@ -103741,6 +103744,67 @@ mod step4_sticky {
             other => panic!("{other:?} {out:?}"),
         };
         assert!(e.contains("repair abandon --node 3"), "{e}");
+    }
+
+    /// One designation object is damaged: the root ends another one that is
+    /// released, and not the delegation the damaged one may stand for. Without
+    /// a damaged one it ends both.
+    #[test]
+    fn a_damaged_designation_keeps_its_own_delegation_only() {
+        for damaged in [true, false] {
+            let (mut h, d1, d2) = root_with_two_dirs();
+            h.step(roster_ev(vec![1, 2, 3], WaitMs(i64::MAX)));
+            let mut sync = |op, entries, damaged| {
+                let req = Control::SyncDesignations { entries, damaged };
+                h.step(Event::Control { op: OpId(op), req });
+            };
+            sync(900, vec![(d1, 2), (d2, 3)], vec![]);
+            let name = constellation_store_s3::designation::path_hash("/d2");
+            sync(901, vec![], if damaged { vec![name] } else { vec![] });
+            assert_eq!(h.meta.path_of(d2).unwrap(), "/d2");
+            let recalled = |dir| {
+                let d = h.meta.delegation_table().get(dir).expect("designated");
+                let g = &h.core.dl.gens[&d.gen];
+                assert!(d.designated() && !g.ended);
+                g.recall != crate::core::delegate::RecallPhase::None
+            };
+            assert!(recalled(d1));
+            assert_eq!(recalled(d2), !damaged);
+        }
+    }
+
+    /// Both directories are designated to one node, so in one stream, and the
+    /// object of one is damaged: only the other, released, is asked for.
+    #[test]
+    fn a_damaged_designation_stays_when_its_node_releases_another() {
+        let (mut h, d1, d2) = root_with_two_dirs();
+        h.step(roster_ev(vec![1, 2, 3], WaitMs(i64::MAX)));
+        let mut sync = |op, entries, damaged| {
+            let req = Control::SyncDesignations { entries, damaged };
+            h.step(Event::Control { op: OpId(op), req })
+        };
+        sync(900, vec![(d1, 3), (d2, 3)], vec![]);
+        let name = constellation_store_s3::designation::path_hash("/d2");
+        let out = sync(901, vec![], vec![name.clone()]);
+        let again = sync(902, vec![], vec![name]);
+        let table = h.meta.delegation_table();
+        let gen = table.get(d1).expect("designated").gen;
+        assert_eq!(table.get(d2).expect("designated").gen, gen);
+        let g = &h.core.dl.gens[&gen];
+        assert!(!g.ended);
+        assert_eq!(g.recall, crate::core::delegate::RecallPhase::None);
+        let asked = |out: &[Action]| -> Vec<Vec<constellation_fs_core::Ino>> {
+            let of = |a: &Action| match a {
+                Action::Send {
+                    to: 3,
+                    msg: PeerMsg::ReleaseRequest { dirs, .. },
+                } => Some(dirs.clone()),
+                _ => None,
+            };
+            out.iter().filter_map(of).collect()
+        };
+        assert_eq!(asked(&out), [vec![d1]]);
+        assert!(asked(&again).is_empty(), "{again:?}");
     }
 
     /// ADR-61 (takeover seeding): a root that has just taken over inherits a
@@ -104011,6 +104075,7 @@ mod step4_sticky {
             op: OpId(op),
             req: Control::SyncDesignations {
                 entries: vec![(dir, 3)],
+                damaged: Vec::new(),
             },
         });
     }

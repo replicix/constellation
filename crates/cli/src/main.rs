@@ -684,6 +684,21 @@ enum RepairCommand {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Show a damaged `offline` designation, and with --set-aside end the claim
+    /// it held: a designation object in the bucket that cannot be parsed keeps
+    /// the node it may name from leaving, and paths it may cover from being
+    /// taken offline. Restore the object from an earlier version or a backup if
+    /// there is one. Runs without a daemon.
+    Designation {
+        target: WholeFs,
+        /// The object's name as the error gives it: `designations/<NAME>.json`.
+        name: String,
+        /// Keep a copy under `quarantine/` and free the path.
+        #[arg(long)]
+        set_aside: bool,
+        #[arg(long)]
+        s3: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2165,6 +2180,24 @@ fn run() -> Result<()> {
                 "node {node}: the mount record is this directory's again (incarnation {}); mount it",
                 record.incarnation
             );
+            Ok(())
+        }
+        Command::Repair {
+            command:
+                RepairCommand::Designation {
+                    target,
+                    name,
+                    set_aside,
+                    s3,
+                },
+        } => {
+            let t = resolve(&target)?;
+            let s3 = target::s3_url(s3, &t)?;
+            let said = rt.block_on(async {
+                let (store, info) = backend::open_backend_described(&s3).await?;
+                constellation_engine::designation::repair(store, &info, &name, set_aside).await
+            })?;
+            println!("{said}");
             Ok(())
         }
         Command::Leave {
@@ -5554,6 +5587,7 @@ mod target_tests {
         ("fsck @", WholeFs),
         ("repair drop-held @ 5", WholeFs),
         ("repair abandon @ --epoch 1", WholeFs),
+        ("repair designation @ 5", WholeFs),
         ("repair mount-record @ --no-newer-directory", WholeFs),
         ("gc run @", WholeFs),
         ("gc verify @", WholeFs),

@@ -612,9 +612,11 @@ pub enum SyncRequest {
         reply: tokio::sync::oneshot::Sender<SealTailAnswer>,
     },
     /// Plan 30 §M11 phase 2b: the live write designations `(dir,
-    /// designee)`, after every refresh; the root keeps the table in step.
+    /// designee)`, after every refresh, and the names of the damaged ones;
+    /// the root keeps the table in step.
     SyncDesignations {
         entries: Vec<(Ino, u64)>,
+        damaged: Vec<String>,
     },
     /// Plan 30 §M11: operator controls (`constellation delegate` /
     /// `undelegate`).

@@ -178,13 +178,14 @@ impl LeaveError {
 
 impl std::error::Error for LeaveError {}
 
-/// Live designations owned by `node_id` (snapshot is already non-released).
-pub fn designations_held_by(mgr: &DesignationManager, node_id: u64) -> Vec<String> {
-    mgr.snapshot()
-        .into_iter()
-        .filter(|d| d.designee == node_id)
-        .map(|d| d.path)
-        .collect()
+/// Refuse a leave of `node_id` for a live designation it owns, and while that
+/// is not known.
+fn refuse_designated(mgr: &DesignationManager, node_id: u64) -> Result<(), LeaveError> {
+    let live = mgr.held_by(node_id).map_err(LeaveError::Other)?;
+    match live.into_iter().next() {
+        Some(d) => Err(LeaveError::designation(node_id, d.path)),
+        None => Ok(()),
+    }
 }
 
 /// Admin form, before its grants are ended: without `force` a live
@@ -201,13 +202,10 @@ pub async fn prepare_admin_leave(
             .release_of(target)
             .await
             .map_err(|e| LeaveError::Other(format!("releasing designations of {target}: {e}")))?;
-    } else if let Some(path) = designations_held_by(designations, target)
-        .into_iter()
-        .next()
-    {
-        return Err(LeaveError::designation(target, path));
+        return Ok(());
     }
-    Ok(())
+    designations.refresh().await;
+    refuse_designated(designations, target)
 }
 
 /// Without `--force`, a lease `target` still holds live refuses the leave.
@@ -399,19 +397,14 @@ pub async fn admin_leave(
         return Err(LeaveError::SelfViaAdminForm);
     }
     if !force {
-        if let Some(path) = designations_held_by(designations, target)
-            .into_iter()
-            .next()
-        {
-            return Err(LeaveError::designation(target, path));
-        }
+        designations.refresh().await;
+        refuse_designated(designations, target)?;
         refuse_live_lease(store.clone(), target).await?;
     }
     if force {
         // A designation the node made after `prepare_admin_leave` (before
         // the root marked it leaving) would outlive its retirement: dropped
         // again, from a fresh read, now that its grants are ended.
-        designations.refresh().await;
         designations
             .release_of(target)
             .await
@@ -459,12 +452,7 @@ pub fn pre_leave_checks(
         }
     }
     if !force {
-        if let Some(path) = designations_held_by(designations, node_id)
-            .into_iter()
-            .next()
-        {
-            return Err(LeaveError::designation(node_id, path));
-        }
+        refuse_designated(designations, node_id)?;
     }
     Ok(())
 }
@@ -1178,6 +1166,13 @@ mod tests {
             Peers::disabled(),
             b,
         );
+        // (Not read yet: this node may hold one.)
+        let e = pre_leave_checks(&meta, &designations, b, false).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot read the designations"),
+            "{e}"
+        );
+        designations.refresh().await;
         pre_leave_checks(&meta, &designations, b, false).unwrap();
         // (Streamed while it left: nobody was answered on it.)
         meta.note_stream_acked(1).unwrap();
@@ -1384,6 +1379,7 @@ mod tests {
             Peers::disabled(),
             2,
         );
+        designations.refresh().await;
         let check = || pre_leave_checks(&meta, &designations, 2, false);
         check().unwrap();
         constellation_meta::fail_reads_on_this_thread_for_tests("kv_get", 0, 1);
@@ -1804,17 +1800,14 @@ mod tests {
         ds.create(&Designation::new("/x", b, false)).await.unwrap();
         let designations = DesignationManager::new(ds, open_meta(), Peers::disabled(), a);
         designations.refresh().await;
-        assert_eq!(
-            designations_held_by(&designations, b),
-            vec!["/x".to_string()]
-        );
+        assert_eq!(designations.held_by(b).unwrap()[0].path, "/x");
         let err = prepare_admin_leave(&designations, b, false)
             .await
             .unwrap_err();
         assert!(matches!(err, LeaveError::LiveGrant { .. }), "{err}");
-        assert_eq!(designations_held_by(&designations, b).len(), 1);
+        assert_eq!(designations.held_by(b).unwrap().len(), 1);
         prepare_admin_leave(&designations, b, true).await.unwrap();
-        assert!(designations_held_by(&designations, b).is_empty());
+        assert!(designations.held_by(b).unwrap().is_empty());
     }
 
     /// A designation the node makes between `prepare_admin_leave` and the
@@ -1840,7 +1833,7 @@ mod tests {
             .unwrap();
         designations.refresh().await;
         assert!(
-            designations_held_by(&designations, b).is_empty(),
+            designations.held_by(b).unwrap().is_empty(),
             "a designation outlived the retirement"
         );
     }

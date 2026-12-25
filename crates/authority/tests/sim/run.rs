@@ -11373,6 +11373,7 @@ async fn setup_dirs(cluster: &Arc<Cluster>, cfg: &SimConfig, failures: &Arc<Mute
             if let Ok(Ok(_)) = handle
                 .control(constellation_authority::Control::SyncDesignations {
                     entries: entries.clone(),
+                    damaged: Vec::new(),
                 })
                 .await
             {

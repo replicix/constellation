@@ -19421,17 +19421,25 @@ impl Core {
         &mut self,
         now: Now,
         entries: &[(Ino, NodeId)],
+        damaged: &[String],
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
         if !self.cfg.delegation || !self.root_usable(now) {
             return;
         }
+        // Whether nobody can tell that `dir`'s designation is over.
+        let in_doubt = |dir: Ino| {
+            !damaged.is_empty()
+                && replica.path_of(dir).map_or(true, |path| {
+                    damaged.contains(&constellation_store_s3::designation::path_hash(&path))
+                })
+        };
         // A designation waiting for read recalls that is no longer listed
         // (or names another designee) holds no grant back any more.
         self.dl
             .designating
-            .retain(|dir, node| entries.contains(&(*dir, *node)));
+            .retain(|dir, node| entries.contains(&(*dir, *node)) || in_doubt(*dir));
         let table = replica.delegation_table();
         for &(dir, node) in entries {
             if node == self.me() {
@@ -19466,20 +19474,26 @@ impl Core {
                 );
             }
         }
-        let released: Vec<u64> = table
-            .iter()
-            .filter(|d| {
-                d.designated()
-                    && !entries
-                        .iter()
-                        .any(|(dir, node)| *dir == d.dir && *node == d.node)
-            })
-            .map(|d| d.gen)
-            .collect();
-        for gen in released {
+        let mut released: BTreeMap<u64, BTreeSet<Ino>> = BTreeMap::new();
+        for d in table.iter().filter(|d| {
+            d.designated()
+                && !entries
+                    .iter()
+                    .any(|(dir, node)| *dir == d.dir && *node == d.node)
+                && !in_doubt(d.dir)
+        }) {
+            released.entry(d.gen).or_default().insert(d.dir);
+        }
+        for (gen, dirs) in released {
             if self.dl.gens.get(&gen).is_some_and(|g| !g.ended) {
                 tracing::info!(node = self.me(), gen = %constellation_meta::delegation::GenLabel::of(gen), "designation released: recalling");
-                self.start_recall(now, gen, out);
+                if damaged.is_empty() {
+                    self.start_recall(now, gen, out);
+                } else {
+                    // The node's other directories may be in doubt, and what is
+                    // recalled with this one is granted again only if listed.
+                    self.request_release(now, gen, &dirs, out);
+                }
             }
         }
     }

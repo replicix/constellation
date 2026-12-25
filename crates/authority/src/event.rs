@@ -617,8 +617,13 @@ pub enum Control {
     EndGrantsOf { node: NodeId },
     /// Plan 30 §M11 phase 2b: the live write designations `(dir,
     /// designee)`; the root delegates the new ones (designated) and
-    /// recalls the released ones. Answered `Done` at once.
-    SyncDesignations { entries: Vec<(Ino, NodeId)> },
+    /// recalls the released ones. `damaged`: the names (`path_hash`) of the
+    /// objects that can't be told to be released; the delegation of a
+    /// directory whose path has such a name stays. Answered `Done` at once.
+    SyncDesignations {
+        entries: Vec<(Ino, NodeId)>,
+        damaged: Vec<String>,
+    },
     /// Plan 31 C8: how this node may take authority from now on — the
     /// engine profile's `LeaseMode::ForwardOnly` (`forward_only`), and a
     /// host suspension (`suspended`, from `Suspending` until `Resumed`).

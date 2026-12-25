@@ -23,9 +23,10 @@
 use crate::error::StoreError;
 use crate::layout;
 use futures::TryStreamExt;
-use object_store::{ObjectStore, PutMode, UpdateVersion};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 pub const DESIGNATION_VERSION: u32 = 1;
 
@@ -97,8 +98,89 @@ pub fn path_hash(path: &str) -> String {
     digest.to_hex()[..32].to_string()
 }
 
+fn is_path_hash(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignationTag(UpdateVersion);
+
+/// A designation object that is no whole designation: a claim may stand behind
+/// it. It says nothing of any other one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Damaged {
+    /// The object is `designations/<hash>.json`.
+    pub hash: String,
+    /// The path the hash is of, if a path that has it is known.
+    pub path: Option<String>,
+    /// Who made it, if what is left of the object tells.
+    pub designee: Option<u64>,
+    why: String,
+}
+
+impl Damaged {
+    /// `known`: paths that may be this one's.
+    fn new(hash: &str, body: &[u8], why: String, known: &BTreeSet<String>) -> Self {
+        let left: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let own = left["path"].as_str().filter(|p| path_hash(p) == hash);
+        let known = || known.iter().find(|p| path_hash(p) == hash).cloned();
+        Self {
+            hash: hash.to_string(),
+            // (What it says of its designee counts only beside its own path.)
+            designee: own.and_then(|_| left["designee"].as_u64()),
+            path: own.map(str::to_string).or_else(known),
+            why,
+        }
+    }
+
+    pub fn may_be_of(&self, node: u64) -> bool {
+        self.designee.is_none_or(|designee| designee == node)
+    }
+
+    fn may_overlap(&self, other: &str) -> bool {
+        self.path
+            .as_deref()
+            .is_none_or(|path| path_covers(path, other) || path_covers(other, path))
+    }
+}
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { hash, why, .. } = self;
+        write!(
+            f,
+            "the designation at designations/{hash}.json is damaged ({why}). "
+        )?;
+        match &self.path {
+            Some(path) => write!(f, "It is the one of {path:?}, ")?,
+            None => write!(f, "Its path cannot be told, ")?,
+        }
+        match self.designee {
+            Some(node) => write!(f, "made by node {node}. ")?,
+            None => write!(f, "nor which node made it. ")?,
+        }
+        write!(
+            f,
+            "Restore the object from an earlier version or a backup. If there is none, \
+             `constellation repair designation <target> {hash}` shows what is left of it and what \
+             setting it aside means"
+        )
+    }
+}
+
+/// One object under `designations/` as read.
+enum Found {
+    Whole(Designation, DesignationTag),
+    Damaged(Damaged, bytes::Bytes, DesignationTag),
+}
+
+/// Every object under `designations/`.
+#[derive(Debug, Clone, Default)]
+pub struct Listing {
+    /// Released ones included.
+    pub designations: Vec<Designation>,
+    pub damaged: Vec<Damaged>,
+}
 
 /// Whether the backend can enforce the CAS (see `replicix_objcas::lease::LeaseMode`
 /// for the identical trade-off and its rationale).
@@ -111,81 +193,131 @@ pub enum DesignationMode {
 pub struct DesignationStore {
     store: Arc<dyn ObjectStore>,
     mode: DesignationMode,
+    /// Paths that are or were designated, to tell the path of a damaged object.
+    paths: Mutex<BTreeSet<String>>,
 }
 
 impl DesignationStore {
     pub fn new(store: Arc<dyn ObjectStore>, mode: DesignationMode) -> Self {
-        Self { store, mode }
+        Self {
+            store,
+            mode,
+            paths: Mutex::default(),
+        }
     }
 
     pub async fn get(
         &self,
         path: &str,
     ) -> Result<Option<(Designation, DesignationTag)>, StoreError> {
-        self.get_by_hash(&path_hash(path)).await
+        self.learn([path.to_string()]);
+        match self.read(&path_hash(path)).await? {
+            None => Ok(None),
+            Some(Found::Whole(d, tag)) => Ok(Some((d, tag))),
+            Some(Found::Damaged(damaged, ..)) => Err(StoreError::Registry(damaged.to_string())),
+        }
     }
 
-    async fn get_by_hash(
-        &self,
-        hash: &str,
-    ) -> Result<Option<(Designation, DesignationTag)>, StoreError> {
-        // Torn bodies are re-read (`crate::control`).
+    /// `paths` are or were designated: the object of one may turn out damaged.
+    pub fn learn(&self, paths: impl IntoIterator<Item = String>) {
+        self.paths.lock().unwrap().extend(paths);
+    }
+
+    async fn read(&self, hash: &str) -> Result<Option<Found>, StoreError> {
         let path = layout::designation(hash);
-        let Some((d, meta)) =
-            replicix_objcas::control::get_json::<Designation>(self.store.as_ref(), &path).await?
-        else {
-            return Ok(None);
+        let tag = |meta: object_store::ObjectMeta| {
+            DesignationTag(UpdateVersion {
+                e_tag: meta.e_tag,
+                version: meta.version,
+            })
         };
-        let tag = DesignationTag(UpdateVersion {
-            e_tag: meta.e_tag,
-            version: meta.version,
-        });
-        Ok(Some((d, tag)))
+        // Torn bodies are re-read (`replicix_objcas::control`): one that still
+        // does not parse is damaged.
+        let read = replicix_objcas::control::get_json(self.store.as_ref(), &path).await;
+        match read {
+            Ok(None) => return Ok(None),
+            Ok(Some((d, meta))) => return Ok(Some(Found::Whole(d, tag(meta)))),
+            Err(replicix_objcas::Error::Json(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let object = self.store.get(&path).await?;
+        let tag = tag(object.meta.clone());
+        let body = object.bytes().await?;
+        Ok(Some(match serde_json::from_slice(&body) {
+            Ok(d) => Found::Whole(d, tag),
+            Err(e) => {
+                let damaged = Damaged::new(hash, &body, e.to_string(), &self.paths.lock().unwrap());
+                Found::Damaged(damaged, body, tag)
+            }
+        }))
     }
 
     /// Every designation object, including released ones (callers filter
     /// as needed — the overlap check must see released claims too, so it
-    /// can tell "truly free" from "was here, now released").
-    pub async fn list_all(&self) -> Result<Vec<Designation>, StoreError> {
+    /// can tell "truly free" from "was here, now released"), and the damaged
+    /// ones apart. An error if any of them can't be read.
+    pub async fn list_all(&self) -> Result<Listing, StoreError> {
         let metas = self
             .store
             .list(Some(&layout::designations_prefix()))
             .try_collect::<Vec<_>>()
             .await?;
-        let mut out = Vec::new();
+        let mut out = Listing::default();
         for m in metas {
-            // A torn read must not make a live claim invisible to the
-            // overlap check: re-read it (`crate::control`); only an
-            // object that stays unreadable is skipped, as before.
-            if let Ok(Some((d, _))) =
-                replicix_objcas::control::get_json::<Designation>(self.store.as_ref(), &m.location)
-                    .await
-            {
-                // A claim is only reachable — and releasable — at the key
-                // its path hashes to (`get`/`release`). One stored anywhere
-                // else with a live `path` would count against every overlap
-                // check forever with no way to `online` it: not a claim.
-                if m.location != layout::designation(&path_hash(&d.path)) {
+            let stem = m.location.filename().and_then(|f| f.strip_suffix(".json"));
+            let Some(hash) = stem.filter(|h| is_path_hash(h)) else {
+                tracing::warn!(key = %m.location, "ignoring an object that no path's designation has the key of");
+                continue;
+            };
+            // One that can't be read may be a live claim: the answer is then
+            // no list, never one without it.
+            let unread = |why: String| {
+                StoreError::Registry(format!("the designation at {} {why}", m.location))
+            };
+            let found = self
+                .read(hash)
+                .await
+                .map_err(|e| unread(format!("cannot be read: {e}")))?
+                .ok_or_else(|| unread("is listed, but not found".into()))?;
+            let d = match found {
+                Found::Whole(d, _) => d,
+                Found::Damaged(damaged, ..) => {
+                    out.damaged.push(damaged);
+                    continue;
+                }
+            };
+            // A claim is only reachable — and releasable — at the key
+            // its path hashes to (`get`/`release`). One stored anywhere
+            // else with a live `path` would count against every overlap
+            // check forever with no way to `online` it: not a claim.
+            if path_hash(&d.path) != hash {
+                // (What is written over a damaged one is no mistake.)
+                if !d.released {
                     tracing::warn!(
                         key = %m.location,
                         path = %d.path,
                         "ignoring a designation stored at a key that is not its path's"
                     );
-                    continue;
                 }
-                out.push(d);
+                continue;
             }
+            out.designations.push(d);
         }
+        self.learn(out.designations.iter().map(|d| d.path.clone()));
         Ok(out)
     }
 
     /// Currently-active designations whose path overlaps `path` (either
     /// direction), excluding a released claim at exactly `path` itself
-    /// (that one is what `create` is about to supersede).
+    /// (that one is what `create` is about to supersede). An error if a damaged
+    /// one may be another.
     pub async fn overlapping(&self, path: &str) -> Result<Vec<Designation>, StoreError> {
-        Ok(self
-            .list_all()
-            .await?
+        let listing = self.list_all().await?;
+        if let Some(damaged) = listing.damaged.iter().find(|d| d.may_overlap(path)) {
+            return Err(StoreError::Registry(damaged.to_string()));
+        }
+        Ok(listing
+            .designations
             .into_iter()
             .filter(|d| !d.released && d.overlaps(path))
             .collect())
@@ -224,7 +356,21 @@ impl DesignationStore {
         };
         // Re-check: a concurrent creator may have landed an overlapping
         // designation between our list and our create.
-        let after = self.overlapping(&d.path).await?;
+        let after = match self.overlapping(&d.path).await {
+            Ok(after) => after,
+            // (Whether it overlaps is unknown: it is taken back.)
+            Err(e) => {
+                return Err(match self.delete_at(d, &tag).await {
+                    Ok(()) => e,
+                    Err(undo) => StoreError::Registry(format!(
+                        "{:?} is designated, but it is not known whether it overlaps another \
+                         designation ({e}), and it could not be taken back ({undo}): release it \
+                         with `constellation online`",
+                        d.path
+                    )),
+                })
+            }
+        };
         if let Some(older) = after
             .iter()
             .find(|o| o.path != d.path && o.created_unix_ms < d.created_unix_ms)
@@ -252,11 +398,15 @@ impl DesignationStore {
         d: &Designation,
         tag: &DesignationTag,
     ) -> Result<DesignationTag, StoreError> {
-        let mode = match self.mode {
+        self.put(d, self.over(tag)).await
+    }
+
+    /// A write over exactly the version read.
+    fn over(&self, tag: &DesignationTag) -> PutMode {
+        match self.mode {
             DesignationMode::Cas => PutMode::Update(tag.0.clone()),
             DesignationMode::SingleWriter => PutMode::Overwrite,
-        };
-        self.put(d, mode).await
+        }
     }
 
     /// One conditional write under plan 30 §M4's error-code rules
@@ -266,10 +416,88 @@ impl DesignationStore {
     /// byte for byte (path, designee and a millisecond creation time make
     /// the body unique to this attempt).
     async fn put(&self, d: &Designation, mode: PutMode) -> Result<DesignationTag, StoreError> {
+        self.put_at(&path_hash(&d.path), d, mode).await
+    }
+
+    /// What is left of the damaged designation at `hash`.
+    pub async fn inspect(&self, hash: &str) -> Result<(Damaged, bytes::Bytes), StoreError> {
+        self.damaged(hash).await.map(|(d, body, _)| (d, body))
+    }
+
+    /// Keep a copy of the damaged designation at `hash` under `quarantine/`, and
+    /// write a released one of no path over exactly the version copied, so that
+    /// one restored meanwhile stays. Returns what it was, and the copy's key.
+    pub async fn set_aside(
+        &self,
+        hash: &str,
+    ) -> Result<(Damaged, object_store::path::Path), StoreError> {
+        let (damaged, body, tag) = self.damaged(hash).await?;
+        // (Named after its bytes: no copy replaces another.)
+        let digest = blake3::hash(&body).to_hex();
+        let copy = object_store::path::Path::from(format!(
+            "quarantine/{}.{}",
+            layout::designation(hash),
+            &digest[..16]
+        ));
+        let store = self.store.as_ref();
+        replicix_objcas::cas::create_content_addressed(store, &copy, body.clone()).await?;
+        // The damaged one is written over only once its copy is there for sure.
+        if store.get(&copy).await?.bytes().await? != body {
+            return Err(StoreError::Registry(format!(
+                "the copy at {copy} is not what was written: designations/{hash}.json was not \
+                 changed"
+            )));
+        }
+        let none = Designation::new("", 0, false).released();
+        let mode = self.over(&tag);
+        self.put_at(hash, &none, mode).await?;
+        Ok((damaged, copy))
+    }
+
+    async fn damaged(
+        &self,
+        hash: &str,
+    ) -> Result<(Damaged, bytes::Bytes, DesignationTag), StoreError> {
+        let not = |what: &str| {
+            StoreError::Registry(format!(
+                "the designation at designations/{hash}.json {what}"
+            ))
+        };
+        if !is_path_hash(hash) {
+            return Err(StoreError::Registry(format!(
+                "{hash:?} is not the name of a designation: 32 hexadecimal digits, as in \
+                 designations/<name>.json"
+            )));
+        }
+        match self.read(hash).await? {
+            None => Err(not("does not exist")),
+            Some(Found::Whole(..)) => Err(not(
+                "is not damaged: nothing was changed (`constellation online` ends a designation)",
+            )),
+            Some(Found::Damaged(damaged, body, tag)) => {
+                // An answer cut short on its way is no damaged object.
+                let size = self.store.head(&layout::designation(hash)).await?.size;
+                if size != body.len() as u64 {
+                    return Err(not(&format!(
+                        "has {size} bytes, and {} were read: nothing was changed, try again",
+                        body.len()
+                    )));
+                }
+                Ok((damaged, body, tag))
+            }
+        }
+    }
+
+    async fn put_at(
+        &self,
+        hash: &str,
+        d: &Designation,
+        mode: PutMode,
+    ) -> Result<DesignationTag, StoreError> {
         let body = serde_json::to_vec(d)?;
         match replicix_objcas::cas::put_conditional(
             self.store.as_ref(),
-            &layout::designation(&path_hash(&d.path)),
+            &layout::designation(hash),
             body.into(),
             mode,
             replicix_objcas::cas::Verify::Body,
@@ -314,7 +542,7 @@ mod tests {
             .put(&layout::designation(&"0".repeat(32)), payload)
             .await
             .unwrap();
-        assert_eq!(s.list_all().await.unwrap().len(), 1);
+        assert_eq!(s.list_all().await.unwrap().designations.len(), 1);
     }
 
     #[test]
@@ -359,6 +587,167 @@ mod tests {
                 .is_err(),
             "a torn read hid the live overlapping claim"
         );
+    }
+
+    /// A designation that can't be read is not taken for none: nothing is
+    /// listed without it, and nothing is designated beside it. Fails before:
+    /// it was left out, and a path under it was designated to another node.
+    #[tokio::test]
+    async fn an_unreadable_designation_hides_no_claim() {
+        let faulty = FaultyStore::new();
+        let s = DesignationStore::new(faulty.clone(), DesignationMode::Cas);
+        s.create(&Designation::new("/site", 1, false))
+            .await
+            .unwrap();
+        for fault in [Fault::Status(503), Fault::Status(404), Fault::Truncated(25)] {
+            faulty.clear();
+            faulty.script(OpKind::Get, "designations", Calls::Every, fault);
+            match s.list_all().await {
+                Ok(listing) => assert_eq!(listing.damaged.len(), 1, "{fault:?}"),
+                Err(e) => {
+                    let said = match fault {
+                        Fault::Status(404) => "is listed, but not found",
+                        _ => "cannot be read",
+                    };
+                    assert!(e.to_string().contains(said), "{e}");
+                }
+            }
+            let sub = Designation::new("/site/sub", 2, false);
+            assert!(s.create(&sub).await.is_err(), "{fault:?}");
+        }
+        faulty.clear();
+        assert_eq!(s.list_all().await.unwrap().designations.len(), 1);
+        s.create(&Designation::new("/else", 2, false))
+            .await
+            .unwrap();
+    }
+
+    /// The check after the create can't read the others: the new claim is taken
+    /// back, or the error says that it stands.
+    #[tokio::test]
+    async fn a_claim_that_could_not_be_checked_is_taken_back() {
+        for undone in [true, false] {
+            let faulty = FaultyStore::new();
+            let s = DesignationStore::new(faulty.clone(), DesignationMode::Cas);
+            s.create(&Designation::new("/a", 1, false)).await.unwrap();
+            // (Reads of /a: before the create, then after it.)
+            let a = layout::designation(&path_hash("/a"));
+            faulty.clear();
+            faulty.script(OpKind::Get, a.as_ref(), Calls::From(2), Fault::Status(503));
+            if !undone {
+                faulty.script(OpKind::Put, "designations", Calls::Nth(2), Fault::Timeout);
+            }
+            let e = s.create(&Designation::new("/b", 2, false)).await;
+            let e = e.unwrap_err().to_string();
+            assert_eq!(e.contains("constellation online"), !undone, "{e}");
+            faulty.clear();
+            let (b, _) = s.get("/b").await.unwrap().unwrap();
+            assert_eq!(b.released, undone);
+        }
+    }
+
+    async fn put_body(s: &DesignationStore, path: &str, body: &str) -> String {
+        let hash = path_hash(path);
+        let key = layout::designation(&hash);
+        s.store.put(&key, body.to_string().into()).await.unwrap();
+        hash
+    }
+
+    /// A damaged object stands in the way of what it may concern, and of
+    /// nothing else. Fails before: nothing could be designated anywhere.
+    #[tokio::test]
+    async fn a_damaged_designation_blocks_only_what_it_may_overlap() {
+        let s = ds();
+        // (`released` is gone from it: whole JSON, and no designation.)
+        let hash = put_body(&s, "/a", r#"{"v":1,"path":"/a","designee":7}"#).await;
+        let new = |path: &str| Designation::new(path, 2, false);
+        s.create(&new("/b")).await.unwrap();
+        for path in ["/a", "/a/sub", "/"] {
+            let said = s.create(&new(path)).await.unwrap_err().to_string();
+            let command = format!("repair designation <target> {hash}`");
+            assert!(said.contains(&command), "{path}: {said}");
+            assert!(
+                said.contains(r#"the one of "/a", made by node 7"#),
+                "{said}"
+            );
+        }
+        assert!(s.get("/a").await.is_err());
+        assert_eq!(s.get("/b").await.unwrap().unwrap().0.designee, 2);
+
+        // Nothing left in it: its path is known if it was seen before.
+        let whole = path_hash("/b");
+        put_body(&s, "/b", r#"{"v":1,"pa"#).await;
+        s.create(&new("/c")).await.unwrap();
+        let fresh = DesignationStore::new(s.store.clone(), DesignationMode::Cas);
+        let said = fresh.create(&new("/d")).await.unwrap_err().to_string();
+        assert!(
+            said.contains(&whole) && said.contains("cannot be told"),
+            "{said}"
+        );
+        // A body with another path than its key's says nothing of its maker.
+        put_body(&s, "/b", r#"{"v":1,"path":"/a","designee":7}"#).await;
+        let listing = fresh.list_all().await.unwrap();
+        let b = listing.damaged.iter().find(|d| d.hash == whole).unwrap();
+        assert_eq!((&b.path, b.designee), (&None, None));
+        assert!(b.may_be_of(7) && b.may_be_of(8));
+    }
+
+    /// Set aside: the bytes are kept, the path is free, and an object that is
+    /// whole (restored meanwhile) is left alone.
+    #[tokio::test]
+    async fn a_damaged_designation_is_set_aside_with_a_copy() {
+        let faulty = FaultyStore::new();
+        let s = DesignationStore::new(faulty.clone(), DesignationMode::Cas);
+        let torn = r#"{"v":1,"path":"/a","des"#;
+        let hash = put_body(&s, "/a", torn).await;
+        assert_eq!(s.inspect(&hash).await.unwrap().1, torn.as_bytes());
+        assert_eq!(s.list_all().await.unwrap().damaged.len(), 1);
+
+        // Restored between the copy and the write over it.
+        let restored = Designation::new("/a", 7, false);
+        let body = serde_json::to_vec(&restored).unwrap();
+        faulty.clear();
+        let key = layout::designation(&hash);
+        faulty.land_before(OpKind::Put, key.clone(), body.into());
+        assert!(s.set_aside(&hash).await.is_err());
+        assert_eq!(s.get("/a").await.unwrap().unwrap().0, restored);
+        let said = s.set_aside(&hash).await.unwrap_err().to_string();
+        assert!(said.contains("not damaged"), "{said}");
+
+        put_body(&s, "/a", torn).await;
+        let (_, copy) = s.set_aside(&hash).await.unwrap();
+        assert!(
+            copy.as_ref().starts_with("quarantine/designations/"),
+            "{copy}"
+        );
+        let kept = s.store.get(&copy).await.unwrap().bytes().await.unwrap();
+        assert_eq!(kept, torn.as_bytes());
+        let listing = s.list_all().await.unwrap();
+        assert!(listing.damaged.is_empty() && listing.designations.is_empty());
+        s.create(&Designation::new("/a", 2, false)).await.unwrap();
+        assert_eq!(s.list_all().await.unwrap().designations.len(), 1);
+        // No copy, one that reads back wrong, or a body cut short: the
+        // object stays as it is.
+        let whole = r#"{"v":1,"path":"/b","designee":7}"#;
+        let hash = put_body(&s, "/b", whole).await;
+        let key = layout::designation(&hash);
+        for (op, at, fault) in [
+            (OpKind::Put, "quarantine/", Fault::Status(409)),
+            (OpKind::Get, "quarantine/", Fault::Truncated(5)),
+            (OpKind::Get, "quarantine/", Fault::Timeout),
+            (OpKind::Get, key.as_ref(), Fault::Truncated(5)),
+        ] {
+            faulty.script(op, at, Calls::Every, fault);
+            let said = s.set_aside(&hash).await;
+            faulty.clear();
+            assert!(said.is_err(), "{at} {fault:?}: {said:?}");
+            let left = s.store.get(&key).await.unwrap().bytes().await.unwrap();
+            assert_eq!(left, whole.as_bytes(), "{at} {fault:?}");
+        }
+        s.set_aside(&hash).await.unwrap();
+        for name in ["", "../meta", &"g".repeat(32)] {
+            assert!(s.set_aside(name).await.is_err());
+        }
     }
 
     #[tokio::test]

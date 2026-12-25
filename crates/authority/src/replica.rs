@@ -957,6 +957,8 @@ pub trait Replica {
     ) -> Result<(), constellation_meta::ReadFault>;
     /// The namespace, for ownership walks.
     fn namespace(&self) -> &dyn constellation_meta::delegation::Namespace;
+    /// `ino`'s path from the root.
+    fn path_of(&self, ino: Ino) -> Result<String, MetaError>;
     /// Whether the metadata tree has dirty keys to publish.
     fn has_dirty(&self) -> bool;
 
@@ -2649,6 +2651,10 @@ impl Replica for Meta {
 
     fn namespace(&self) -> &dyn constellation_meta::delegation::Namespace {
         self
+    }
+
+    fn path_of(&self, ino: Ino) -> Result<String, MetaError> {
+        Meta::path_of(self, ino)
     }
 
     fn skip_segment(&self, seq: Seq) -> Result<(), MetaError> {

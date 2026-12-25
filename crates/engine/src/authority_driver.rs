@@ -4533,9 +4533,10 @@ impl Driver {
                     msg: PeerMsg::DelegSeal { req, gen },
                 }))
             }
-            SyncRequest::SyncDesignations { entries } => {
-                control(Control::SyncDesignations { entries }, ControlReply::None)
-            }
+            SyncRequest::SyncDesignations { entries, damaged } => control(
+                Control::SyncDesignations { entries, damaged },
+                ControlReply::None,
+            ),
             SyncRequest::Delegate {
                 dir,
                 node,

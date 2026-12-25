@@ -1795,6 +1795,18 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   again until it has heard from it since
   ([ADR-90](DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
   amendment of 2026-12-22).
+- **A designation that cannot be read** is never taken for none. While the
+  objects cannot be fetched, the root ends no designation, and `offline` and a
+  leave are refused. One object that is fetched and does not parse (a damaged
+  one) concerns itself alone: the root keeps the delegation of the directory
+  whose path has its name, `offline` is refused where it may overlap, and
+  a leave of a node it may name, forced or not. Its path and its designee count
+  as known only if what is left of it says so beside the path its name is the
+  hash of; the path also if this node knows one with that hash. The refusal names
+  the object. The way out is to restore it, or `constellation repair
+  designation`, which shows what is left, keeps a copy under `quarantine/` and
+  writes a released designation over exactly the version copied. The root then
+  takes the path back as after `online`.
 - `offline --ro` grants a read guarantee (a pin) without write authority
   and creates no delegation.
 

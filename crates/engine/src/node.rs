@@ -1821,8 +1821,10 @@ impl Engine {
                     designations.refresh().await;
                     // Plan 30 §M11 phase 2b: the root keeps the table in
                     // step with the designations (a no-op elsewhere).
-                    let entries = designations.delegation_entries();
-                    let _ = deleg_tx.send(crate::sync::SyncRequest::SyncDesignations { entries });
+                    if let Some((entries, damaged)) = designations.delegation_entries() {
+                        let _ = deleg_tx
+                            .send(crate::sync::SyncRequest::SyncDesignations { entries, damaged });
+                    }
                 }
             });
         }

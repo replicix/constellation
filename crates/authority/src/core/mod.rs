@@ -6147,8 +6147,8 @@ impl Core {
                     result: Ok(ControlOk::Done),
                 });
             }
-            Control::SyncDesignations { entries } => {
-                self.on_control_sync_designations(now, &entries, replica, out);
+            Control::SyncDesignations { entries, damaged } => {
+                self.on_control_sync_designations(now, &entries, &damaged, replica, out);
                 out.push(Action::ControlDone {
                     op,
                     result: Ok(ControlOk::Done),

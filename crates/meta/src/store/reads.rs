@@ -76,6 +76,7 @@ impl Meta {
     }
 
     pub fn resolve_path(&self, path: &str) -> Result<Option<Ino>, MetaError> {
+        super::read_faults::check("resolve_path")?;
         let r = self.db.read_tx();
         let mut cur = ROOT_INO;
         for seg in path.split('/').filter(|s| !s.is_empty()) {
