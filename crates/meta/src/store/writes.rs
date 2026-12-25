@@ -230,16 +230,6 @@ impl Meta {
         // Under the write lock: a row this transaction does not see is
         // committed after it, and noted after that (`clear_unshipped_since`).
         let gen = self.unshipped_gen();
-        if let Some(pos) = pos {
-            let mut ahead = Vec::new();
-            for seq in journal_seqs.iter().filter(|seq| **seq > pos.jseq) {
-                if let Some(v) = tx.get(&self.journal_ks, crate::store::journal::seq_key(*seq))? {
-                    ahead.push((*seq, LogRecord::from_postcard(&v)?));
-                }
-            }
-            let rows = ahead.iter().map(|(seq, rec)| (*seq, rec));
-            crate::store::member::note_grants_ahead_tx(&mut tx, self, (pos.epoch, pos.jseq), rows);
-        }
         // Whether rows change an entry would take reading them. A marker
         // counts as at a replica that applies it.
         let changes = !journal_seqs.is_empty()
@@ -251,6 +241,7 @@ impl Meta {
             }
             crate::store::member::note_epoch_end_tx(&mut tx, self, pos.epoch)?;
             crate::store::note_applied_pos_tx(&mut tx, &self.local, pos)?;
+            crate::store::member::note_ahead_tx(&mut tx, self, pos.epoch, journal_seqs)?;
         }
         // Plan 30 §M5: with nothing left unshipped, no key is behind an
         // unshipped record any more (`Meta::unshipped_overlaps`).

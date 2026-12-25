@@ -66,12 +66,13 @@ pub(crate) const KV_LOG_FACTS: &str = "log_facts";
 pub(crate) const WHOLE: &str = "whole";
 
 /// The `local` rows a commit carries, by key prefix.
-const CARRIED: [&[u8]; 17] = [
+const CARRIED: [&[u8]; 18] = [
     b"deleg_fill:",
     b"deleg_log_idx:",
     b"deleg_void_cut:",
     b"inbox_ack:",
     b"log_facts",
+    b"member_ahead:",
     b"member_extent:",
     b"member_named:",
     b"member_reship:",
@@ -534,6 +535,12 @@ impl Meta {
         drop != 0
             && journal::acked_watermark(&self.db.read_tx(), &self.local)
                 .is_ok_and(|acked| acked < drop)
+    }
+
+    /// Rows without a request (a grant, its end, a leave ...) that the log has had a second time
+    /// since the store was opened: none, but for a fault.
+    pub fn control_rows_again(&self) -> u64 {
+        self.control_rows_again.load(Ordering::Relaxed)
     }
 
     /// The rows the last publish could not decode, and left out of the facts

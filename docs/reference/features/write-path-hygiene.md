@@ -128,6 +128,7 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `publish_waits_drop` | the metadata publish waits for a `repair drop-held` whose record has not shipped yet: no new commit is made until it does |
 | `log_facts_unknown` | this node started from a commit of an older version, so it does not know every request the log answered before; its commits say so |
 | `log_facts_unreadable` | rows of what the log said that this node cannot decode; its commits go without them and say that they are not whole |
+| `control_rows_again` | rows without a request (a grant, its end, a leave) that the log has had a second time since the daemon started: one that was over may be in force again; more than 0 is a fault, so report it with the logs of all nodes |
 | `deferred` | transactions waiting (not held) for a chunk still uploading — this node's, or one another node forwarded as pending |
 | `behind_inbox[]` | per requesting node (`node`), the `transactions` that wait only because an earlier inbox operation of it is held or deferred |
 | `remote[]` | each chunk another node is expected to upload: `ino`, `path`, `node`, `chunk` (hex), `age_s` |

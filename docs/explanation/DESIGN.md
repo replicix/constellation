@@ -1339,7 +1339,10 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   one transaction (`MetaError::TailDiverged` if it does not apply); a
   subscriber's stream entry of the root's append of a row retires by the
   successor's re-ship, which names it (`TailOf { epoch, jseq }`, the identity
-  of a re-shipped transaction, kept through any number of re-ships); a
+  of a re-shipped transaction, kept through any number of re-ships); no
+  successor re-ships a row that the log has already, shipped ahead of one that
+  was held back included
+  ([ADR-138](DECISIONS.md#adr-138-a-takeover-puts-no-grant-end-or-leave-into-the-log-a-second-time)); a
   delegate that takes the root over re-appends its own rows the tail lacks,
   verbatim under their stream origin, before its generation ends (a node that
   re-claims its own sealed lease re-journals its appends of a delegate's rows

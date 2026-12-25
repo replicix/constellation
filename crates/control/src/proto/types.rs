@@ -2745,6 +2745,10 @@ pub struct HeldStatus {
     /// without them and say that they are not whole.
     #[serde(default)]
     pub log_facts_unreadable: u64,
+    /// Rows without a request (a grant, its end, a leave) that the log has had a second time since
+    /// the daemon started. More than 0: report it, with the logs of all nodes.
+    #[serde(default)]
+    pub control_rows_again: u64,
     /// Journaled transactions held back (the seeds and everything that
     /// depends on them).
     pub transactions: u64,

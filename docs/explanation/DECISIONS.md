@@ -12952,3 +12952,33 @@ is back, and in a continuation epoch.
   that the log never gets.
 - A usable root as the only condition: it may be deposed for
   `backup_takeover_ms` before it stops granting.
+
+## ADR-138: A takeover puts no grant, end or leave into the log a second time
+
+**Problem**: a root that holds a change back (its chunk is not uploaded) ships
+later rows ahead of it. Which ones, only the session of each node knew: after a
+restart a node knew the root's position in the log and nothing above it. When
+such a node took over with a copy of the root's rows, it put the rows shipped
+ahead into the log again. An operation of a client is recognised by its outcome.
+A grant, a release, an end or a leave has none, so it took effect again, after
+whatever had followed it: a folder went back from its present holder to an
+earlier one, or was released under its holder, and the confirmed changes that
+only the present holder had could be lost.
+
+**Decision**: the store of each node keeps, in the transaction that applies or
+ships a segment, which rows of an epoch the log has above the epoch's position
+(`member_ahead:{epoch}:{first}` -> `last`). The rows go again once the position
+passes them; what is left of an epoch that is over stays. A metadata commit
+carries them. A takeover re-ships no row that is in the log by the session, by
+the position, or by these ranges, nor a row without an outcome that the log
+named as a re-ship (`TailOf`). If the ranges cannot be read, the takeover fails
+and is tried again: unreadable is never "not in the log".
+
+Every node applies the log as it is: a second copy that gets there all the same
+is not dropped, because a reader that skips a row the others apply diverges from
+them. It is told in the node's log with its epoch and number and counted in
+`status` (`held.control_rows_again`), and it stops a test build.
+
+**Rejected**: an identity in each such record, or making each of them harmless
+when said twice (a grant and a release are only wrong because of what followed);
+a check in the fold (the log would mean something else to each version of it).

@@ -220,6 +220,86 @@ fn extent_key(epoch: u64, first: u64) -> String {
     format!("member_extent:{epoch}:{first:020}")
 }
 
+// - `member_ahead:{e}:{first:020}` -> `last`: the log carried the rows `first..=last` of epoch
+//   `e`'s own journal ahead of a lower one that its holder held back. Written in the transaction
+//   that applies or ships the segment, and removed once the applied position passes them: what
+//   is left of an epoch that ended stays in the log although nothing of the epoch reaches it.
+//   The ranges of an epoch neither overlap nor touch.
+fn ahead_key(epoch: u64, first: u64) -> String {
+    format!("member_ahead:{epoch}:{first:020}")
+}
+
+/// The `(first, last)` of a row under a key that ends with the zero-padded `first`.
+fn numbers_of(k: &[u8], v: &[u8]) -> Result<(u64, u64), MetaError> {
+    let number = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
+    let first = k.rsplit(|b| *b == b':').next().and_then(number);
+    first
+        .zip(number(v))
+        .ok_or_else(|| MetaError::Invalid("a range of an epoch's rows in the log".into()))
+}
+
+/// The log carried `rows` of `epoch`'s own journal (see [`ahead_key`]). After the applied
+/// position has been noted.
+pub(crate) fn note_ahead_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    rows: &[u64],
+) -> Result<(), MetaError> {
+    let applied = super::applied_pos_at(&*tx, &meta.local)?;
+    let Some(pos) = applied.filter(|p| p.epoch == epoch) else {
+        return Ok(());
+    };
+    let mut passed = Vec::new();
+    for guard in tx.range(
+        &meta.local,
+        ahead_key(epoch, 0).into_bytes()..=ahead_key(epoch, pos.jseq).into_bytes(),
+    ) {
+        let (k, v) = guard.into_inner()?;
+        if numbers_of(&k, &v)?.1 <= pos.jseq {
+            passed.push(k);
+        }
+    }
+    for k in passed {
+        tx.remove(&meta.local, k);
+    }
+    let mut ahead: Vec<u64> = rows.iter().copied().filter(|r| *r > pos.jseq).collect();
+    ahead.sort_unstable();
+    ahead.dedup();
+    for run in ahead.chunk_by(|a, b| a + 1 == *b) {
+        note_ahead_range_tx(tx, meta, epoch, (run[0], run[run.len() - 1]))?;
+    }
+    Ok(())
+}
+
+/// Join `first..=last` with the ranges it overlaps or touches.
+fn note_ahead_range_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    (mut first, mut last): (u64, u64),
+) -> Result<(), MetaError> {
+    let upto = ahead_key(epoch, last.saturating_add(1)).into_bytes();
+    let mut joined = Vec::new();
+    for guard in tx
+        .range(&meta.local, ahead_key(epoch, 0).into_bytes()..=upto)
+        .rev()
+    {
+        let (k, v) = guard.into_inner()?;
+        let (f, l) = numbers_of(&k, &v)?;
+        if l.saturating_add(1) < first {
+            break;
+        }
+        (first, last) = (first.min(f), last.max(l));
+        joined.push(k);
+    }
+    for k in joined {
+        tx.remove(&meta.local, k);
+    }
+    kv_set_tx(tx, &meta.local, &ahead_key(epoch, first), &last.to_string());
+    Ok(())
+}
+
 /// The value of a `member_reshipped` key that two re-ships of one identity
 /// with different records left: it matches no fingerprint.
 const RESHIP_CONFLICT: &str = "conflict";
@@ -397,6 +477,12 @@ pub(crate) fn note_log_tail_tx(
     for (i, rec) in records.iter().enumerate() {
         match rec {
             LogRecord::TailOf { epoch, jseq, last } => {
+                look_for_a_control_row_again_tx(
+                    tx,
+                    meta,
+                    (*epoch, *jseq, *last),
+                    &records[i + 1..],
+                )?;
                 changed |= kv_raise(tx, meta, &reship_key(*epoch), *jseq)?;
                 let named = named_key(*epoch, *jseq);
                 if kv_get_tx(&*tx, &meta.local, &named)?.is_none() {
@@ -422,6 +508,66 @@ pub(crate) fn note_log_tail_tx(
         changed |= kv_raise(tx, meta, settled_below_key(), lo)?;
     }
     Ok(changed)
+}
+
+/// The transaction `epoch`:`first`..`last`, which the log carries now as a re-ship and which `rest`
+/// begins with, answers no request (a grant, its end, a leave ...), and the log had it already: it
+/// takes effect a second time, after whatever followed the first. It is applied all the same, as
+/// at every other node: the log is what holds. No takeover puts such a row there
+/// (`Meta::reship_epochs_at_takeover`): another way in is a fault, counted and told.
+fn look_for_a_control_row_again_tx(
+    tx: &SingleWriterWriteTx,
+    meta: &Meta,
+    (epoch, first, last): (u64, u64, u64),
+    rest: &[LogRecord],
+) -> Result<(), MetaError> {
+    let extent = usize::try_from(last.saturating_sub(first)).unwrap_or(usize::MAX);
+    let Some(body) = rest.get(..=extent) else {
+        return Ok(());
+    };
+    if has_outcome(body)
+        || !(log_named_tx(tx, meta, (epoch, first))?
+            || log_has_row_tx(tx, meta, epoch, (first, last))?)
+    {
+        return Ok(());
+    }
+    meta.control_rows_again
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let kinds: Vec<String> = (body.iter().map(|r| format!("{r:?}")))
+        .map(|t| t.split([' ', '(', '{']).next().unwrap_or_default().into())
+        .collect();
+    tracing::warn!(
+        epoch,
+        number = first,
+        last,
+        ?kinds,
+        "the log has a control row a second time: a grant, a release or a leave that was over may \
+         be in force again. Report this, with the logs of all nodes"
+    );
+    #[cfg(any(test, feature = "test-util"))]
+    assert!(
+        CONTROL_ROWS_AGAIN_ALLOWED.get(),
+        "control row {first} of epoch {epoch} is in the log twice: {body:?}"
+    );
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static CONTROL_ROWS_AGAIN_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets a test on this thread put a control row into the log twice.
+#[cfg(any(test, feature = "test-util"))]
+pub fn allow_control_rows_again_on_this_thread_for_tests() {
+    CONTROL_ROWS_AGAIN_ALLOWED.set(true);
+}
+
+/// Whether a transaction tells the outcome of a request.
+pub(crate) fn has_outcome(records: &[LogRecord]) -> bool {
+    let outcome =
+        |r: &LogRecord| matches!(r, LogRecord::Completed { .. } | LogRecord::Refused { .. });
+    records.iter().any(outcome)
 }
 
 /// [`note_log_tail_tx`] for the segment that carries this node's rows `seqs`,
@@ -611,6 +757,28 @@ pub(crate) fn log_carries_tx(
     row_in_applied_log_tx(r, meta, ident, records)
 }
 
+/// Whether the holder of `epoch` shipped the row `first..=last` of its journal: up to its position
+/// in the log, or ahead of a row that it held back. Durable: unlike `SessionState::row_in_log` it
+/// knows the latter after a restart too.
+pub(crate) fn log_has_row_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    (first, last): (u64, u64),
+) -> Result<bool, MetaError> {
+    super::read_faults::check("log_has_row")?;
+    if log_passed_tx(r, meta, epoch, last)? {
+        return Ok(true);
+    }
+    let upto = ahead_key(epoch, first).into_bytes();
+    let mut below = r.range(&meta.local, ahead_key(epoch, 0).into_bytes()..=upto);
+    let Some(guard) = below.next_back() else {
+        return Ok(false);
+    };
+    let (k, v) = guard.into_inner()?;
+    Ok(last <= numbers_of(&k, &v)?.1)
+}
+
 /// Whether the log this replica applied passed `last` of `epoch`'s own
 /// journal: its applied position, or what its segments shipped
 /// (`member_shipped`). Position only; no identity or outcome.
@@ -654,25 +822,7 @@ pub(crate) fn ident_ended_tx(
     }
 }
 
-/// Notes the grants among `rows` (seqs of `epoch`'s journal) that the log has though
-/// its position in that journal, `through`, is not there yet: they shipped ahead of a
-/// held row, and only the session knows of that. A grant has no rid, and carried twice
-/// it would undo the release behind it.
-pub(crate) fn note_grants_ahead_tx<'a>(
-    tx: &mut SingleWriterWriteTx,
-    meta: &Meta,
-    (epoch, through): (u64, u64),
-    rows: impl Iterator<Item = (u64, &'a LogRecord)>,
-) {
-    for (seq, rec) in rows {
-        if seq > through && matches!(rec, LogRecord::DelegateNode { .. }) {
-            kv_set_tx(tx, &meta.local, &named_key(epoch, seq), "1");
-        }
-    }
-}
-
-/// Whether an applied segment of the log named exactly `ident` (`TailOf`), or brought
-/// that grant ahead of a held row ([`note_grants_ahead_tx`]).
+/// Whether an applied segment of the log named exactly `ident` (`TailOf`).
 pub(crate) fn log_named_tx(
     r: &impl Readable,
     meta: &Meta,
@@ -861,6 +1011,19 @@ pub(crate) fn adopt_log_tail_facts_tx(
     }
     for (k, v) in extents {
         kv_raise(tx, meta, &k, v)?;
+    }
+    let mut ahead = Vec::new();
+    for guard in side_snap.prefix(&side.local, b"member_ahead:") {
+        let (k, v) = guard.into_inner()?;
+        let epoch = fact_text(&k)?
+            .split(':')
+            .nth(1)
+            .and_then(|e| e.parse().ok())
+            .ok_or_else(|| MetaError::Invalid("the epoch of a range of rows in the log".into()))?;
+        ahead.push((epoch, numbers_of(&k, &v)?));
+    }
+    for (epoch, range) in ahead {
+        note_ahead_range_tx(tx, meta, epoch, range)?;
     }
     for guard in side_snap.prefix(&side.local, b"member_reshipped:") {
         let (k, v) = guard.into_inner()?;

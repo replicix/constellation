@@ -576,6 +576,7 @@ fn replay_seed() {
         Ok("delegated-fast-path-unchecked") => delegated_fast_path_unchecked_config(),
         Ok("long-delegated") => long_delegated_config(),
         Ok("long-delegated-backup") => long_delegated_backup_config(),
+        Ok("control-row-twice") => control_row_twice_config(),
         Ok("long-delegated-late-answers") => long_delegated_late_answers_config(),
         Ok("delegated-core-stall") => delegated_core_stall_config(),
         Ok("delegated-core-stall-lease6") => delegated_core_stall_lease6_config(),
@@ -10552,6 +10553,7 @@ fn base_config(label: &str) -> SimConfig {
         "delegated-root-gone" => delegated_root_gone_config(),
         "delegated-delegate-restart" => delegated_delegate_restart_config(),
         "long-delegated-backup" => long_delegated_backup_config(),
+        "control-row-twice" => control_row_twice_config(),
         "long-delegated-late-answers" => long_delegated_late_answers_config(),
         "delegated-core-stall" => delegated_core_stall_config(),
         "delegated-core-stall-lease6" => delegated_core_stall_lease6_config(),
@@ -12956,6 +12958,69 @@ fn long_delegated_backup_config() -> SimConfig {
         core: std::sync::Arc::new(sim::run::deleg_backup_core_config),
         ..long_delegated_config()
     }
+}
+
+/// A grant that the root shipped ahead of a write it holds back (its chunk is lost), and that is
+/// over by the time a node with a copy of it takes over. Node 1 grants `d1` to node 2, ends that,
+/// and grants it anew. Its backup, node 3, gets some of the rows by the slow network only after the
+/// log had them, so its copy keeps their records. Once node 1 is gone for good node 3 crashes at
+/// its claim of the lease, and comes back knowing of the rows shipped ahead only what its store
+/// kept. Node 2 has changes of its own then that only it has. A takeover that puts the first grant
+/// into the log again takes `d1` from the second one (`Meta::control_rows_again` stops the run).
+fn control_row_twice_config() -> SimConfig {
+    let at = |at_ms, kind| ScheduledFault { at_ms, kind };
+    let grant = || FaultKind::DelegateDir {
+        dir: "d1".into(),
+        within_ms: 1_000,
+        sticky: true,
+    };
+    let crash = |node, restart_ms| FaultKind::CrashNode {
+        node,
+        restart_ms,
+        keep_journal: true,
+    };
+    let undelegate = FaultKind::UndelegateDir {
+        dir: "d1".into(),
+        within_ms: 1_000,
+    };
+    let cut = |node, for_ms| FaultKind::CutS3 { node, for_ms };
+    let claim = FaultKind::CrashOnClaim {
+        node: 3,
+        restart_ms: 500,
+    };
+    SimConfig {
+        ops_per_client: 40,
+        delegations: Vec::new(),
+        clock_faults: false,
+        chunk_writes: 0.6,
+        chunk_write_nodes: vec![1],
+        upload_hold_ms: 1_500,
+        p2p_delay: (5, 80),
+        faults: vec![
+            // (So that node 1 takes node 3 as its backup.)
+            at(100, crash(2, Some(900))),
+            at(1_200, FaultKind::LoseDirtyChunks { node: 1 }),
+            at(1_600, grant()),
+            at(3_000, undelegate),
+            at(4_200, grant()),
+            at(6_000, crash(1, None)),
+            at(6_000, cut(2, 9_000)),
+            at(6_000, claim),
+        ],
+        core: std::sync::Arc::new(|node, inc| {
+            let mut c = sim::run::deleg_backup_core_config(node, inc);
+            c.backup_rtt_budget_ms = 400;
+            c
+        }),
+        ..delegated_config()
+    }
+}
+
+/// ADR-138: a node that restarts between what it applied and its takeover puts no row into the log
+/// that is there already. Fails without `member::log_has_row_tx`, on 250 of 300 seeds.
+#[test]
+fn a_takeover_after_a_restart_ships_no_row_again() {
+    run_m11("control-row-twice", control_row_twice_config(), 0..24);
 }
 
 /// delegate-stream-acks (`stress-ng-fs-nodes`): `long-delegated-backup`

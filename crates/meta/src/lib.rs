@@ -96,6 +96,8 @@ pub use store::local::AuditRow;
 #[cfg(any(test, feature = "test-util"))]
 pub use store::local::{fail_reclass_on_this_thread_for_tests, set_after_reclass_hook_for_tests};
 pub use store::local::{GroupOn, RowCommit};
+#[cfg(any(test, feature = "test-util"))]
+pub use store::member::allow_control_rows_again_on_this_thread_for_tests;
 pub use store::member::{
     tail_identity, Admission, MemberCopyInfo, MemberOutcome, MemberTx, ReadHoldStats,
     DEFAULT_READ_HOLD_SPAN_MS,

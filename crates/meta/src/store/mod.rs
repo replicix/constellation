@@ -1115,6 +1115,8 @@ pub struct Meta {
     /// under a generation the table does not list and that has no void cut
     /// (`Meta::note_unjustified_ship`). Must stay 0.
     pub(crate) ship_unjustified: AtomicU64,
+    /// [`Meta::control_rows_again`].
+    pub(crate) control_rows_again: AtomicU64,
     /// ADR-55 (M1): an upper bound of the journal seq of the latest
     /// transaction that is not a delegate-stream row (`Meta::journal_root_bound`):
     /// raised by every such journaling, and read once from the journal at
@@ -2088,6 +2090,7 @@ impl Meta {
             read_holds_abandoned: AtomicU64::new(0),
             held_copy_last_warn_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             ship_unjustified: AtomicU64::new(0),
+            control_rows_again: AtomicU64::new(0),
             root_tx_hint: AtomicU64::new(0),
             causes_tip: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]

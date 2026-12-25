@@ -4690,6 +4690,13 @@
           },
           "type": "array"
         },
+        "control_rows_again": {
+          "default": 0,
+          "description": "Rows without a request (a grant, its end, a leave) that the log has had a second time since\nthe daemon started. More than 0: report it, with the logs of all nodes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "deferred": {
           "description": "Plan 30 §M7: transactions deferred (not held) because a chunk their\nmanifest names is still uploading; they ship once it is up.",
           "format": "uint64",

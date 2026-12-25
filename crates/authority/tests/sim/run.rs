@@ -217,6 +217,10 @@ pub enum FaultKind {
     /// such as the journal work of a takeover gate, cannot reach S3). Armed
     /// from the fault's time.
     CutS3OnClaim { node: NodeId, for_ms: u64 },
+    /// `node` crashes at the moment the lease object first names it as holder, before its
+    /// takeover gate, and restarts with its journal after `restart_ms`. Armed from the fault's
+    /// time.
+    CrashOnClaim { node: NodeId, restart_ms: u64 },
     /// Plan 30 M0's fault knob: delay the holder's forward replies by
     /// `delay_ms` for `for_ms` (bug A's trigger).
     SlowReplies { delay_ms: u64, for_ms: u64 },
@@ -5820,6 +5824,25 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             tokio::time::sleep(Duration::from_millis(for_ms)).await;
             cluster.env.bucket.set_cut(node, false);
             cluster.note_s3_healed(node);
+        }
+        FaultKind::CrashOnClaim { node, restart_ms } => {
+            let landed = cluster.env.bucket.arm_claim_cut(node);
+            let wait = tokio::time::timeout(Duration::from_secs(30), landed.notified());
+            if wait.await.is_err() {
+                cluster.env.bucket.disarm_claim_cut();
+                note(format!("t={} node {node} claimed nothing", fault.at_ms));
+                return;
+            }
+            note(format!("t={} crash node {node} at its claim", fault.at_ms));
+            let now = cluster.env.clock.wall().0 + restart_ms as i64;
+            cluster.note_takedown(node, Some(now), fault.at_ms).await;
+            // (Opened anew: what its session knew is gone.)
+            let meta = cluster.crash(node).fork_for_tests();
+            let meta = meta.expect("open the state directory again");
+            cluster.env.bucket.set_cut(node, false);
+            tokio::time::sleep(Duration::from_millis(restart_ms)).await;
+            cluster.host_resumed(node).await;
+            cluster.restart(node, Some(Arc::new(meta)));
         }
         FaultKind::RuntimeLag {
             who,

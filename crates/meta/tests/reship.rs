@@ -2120,6 +2120,61 @@ fn a_reshipped_transactions_extent_is_exact_and_survives_a_restart() {
     }
 }
 
+/// Rows that the log has ahead of one that was held back are known after a restart, at a replica
+/// and at the node that shipped them, also once the epoch is over; and they are forgotten when the
+/// epoch's position passes them. Fails before: only the session kept them.
+#[test]
+fn rows_shipped_ahead_are_known_after_a_restart() {
+    for shipper in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let segment = |meta: &Meta, seq, epoch, through, rows: &[u64]| {
+            let pos = constellation_meta::JournalPos {
+                epoch,
+                jseq: through,
+            };
+            if shipper {
+                meta.ack_shipped(rows, seq, Some(pos)).unwrap();
+                return;
+            }
+            let records: Vec<_> = (rows.iter())
+                .map(|n| LogRecord::Completed {
+                    rid: rid(2, 100 * seq + *n),
+                })
+                .collect();
+            let origins = vec![(0, 0); rows.len()];
+            let none = Default::default();
+            meta.apply_segment_rows(seq, epoch, through, rows, &origins, &records, &none)
+                .unwrap();
+        };
+        let ranges = |meta: &Meta, epoch: u64| {
+            let at = |n: &u64| {
+                meta.kv_get(&format!("member_ahead:{epoch}:{n:020}"))
+                    .unwrap()
+            };
+            let all = (1..=9).filter_map(|n| Some((n, at(&n)?.parse::<u64>().unwrap())));
+            all.collect::<Vec<_>>()
+        };
+        {
+            let meta = Meta::open(&path).unwrap();
+            segment(&meta, 1, 1, 2, &[1, 2]);
+            segment(&meta, 2, 1, 2, &[5, 6]);
+            segment(&meta, 3, 1, 2, &[4]);
+            segment(&meta, 4, 1, 2, &[9]);
+        }
+        let meta = Meta::open(&path).unwrap();
+        assert_eq!(ranges(&meta, 1), [(4, 6), (9, 9)]);
+        segment(&meta, 5, 1, 6, &[3]);
+        assert_eq!(ranges(&meta, 1), [(9, 9)]);
+        segment(&meta, 6, 2, 1, &[1]);
+        drop(meta);
+        let meta = Meta::open(&path).unwrap();
+        assert_eq!(ranges(&meta, 1), [(9, 9)]);
+        assert_eq!(ranges(&meta, 2), []);
+        assert_eq!(ranges(&meta, 3), []);
+    }
+}
+
 /// A tail counts as uploaded only with every row of it in the log, in whatever
 /// order its re-ship went up, and not past its end or in another epoch.
 #[test]

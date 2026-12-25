@@ -1096,14 +1096,6 @@ struct OwnAppend {
     records: Vec<LogRecord>,
 }
 
-/// Whether the log tells these rows by a rid. A release, a grant, a drop and a row of
-/// access times alone have none.
-fn has_outcome(records: &[LogRecord]) -> bool {
-    let outcome =
-        |r: &LogRecord| matches!(r, LogRecord::Completed { .. } | LogRecord::Refused { .. });
-    records.iter().any(outcome)
-}
-
 /// Whether `a` and `b` are one transaction, but for the identity that a gate puts
 /// before the records.
 fn same_row(a: &[LogRecord], b: &[LogRecord]) -> bool {
@@ -7094,6 +7086,7 @@ impl Meta {
         let changes = records.iter().any(LogRecord::changes_an_entry);
         crate::store::note_applied_seq_tx(&mut tx, &self.local, seq, changes)?;
         crate::store::note_applied_pos_tx(&mut tx, &self.local, seg_pos)?;
+        super::member::note_ahead_tx(&mut tx, self, epoch, rows)?;
         let (bytes, files) = staged.raw_delta();
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
         tx.commit()?;
@@ -7730,7 +7723,7 @@ impl Meta {
         skipped_rows.extend(own_rows.keys().filter(|r| !own_rolled_back.contains(r)));
         // What the log says of the epochs' tails (the member copies' facts)
         // is in every record of the segment, installed ahead or not.
-        let (all_rows, all_records) = (rows, records);
+        let all_records = records;
         let filtered: Vec<LogRecord>;
         let records: &[LogRecord] = if skipped_rows.is_empty() {
             records
@@ -7974,8 +7967,6 @@ impl Meta {
         // Plan 43 C1-4: what the log delivered tells the member copies
         // (coverage, `TailFollowsThrough`, an abandon, a newer marker).
         super::member::note_log_tail_tx(tx, self, epoch, all_records, prev_applied)?;
-        let brought = all_rows.iter().copied().zip(all_records);
-        super::member::note_grants_ahead_tx(tx, self, (epoch, through), brought);
         self.retire_and_hole_tx(tx, &rolled)?;
         let member = super::member::member_rules_tx(
             tx,
@@ -8485,14 +8476,15 @@ impl Meta {
         let mut stays: Vec<bool> = Vec::new();
         for (row, ..) in &rows {
             stays.push(
-                self.session().row_in_log(row.epoch, row.last)
-                    || self.session().row_in_log(row.ident.0, row.ident_last)
+                self.row_in_log_tx(tx, row.epoch, (row.first, row.last))?
+                    || self.row_in_log_tx(tx, row.ident.0, (row.ident.1, row.ident_last))?
                     || self.row_retired_tx(tx, row.ident.0, row.ident.1)?,
             );
         }
 
         let nameless = rows.iter().zip(&stays).find_map(|((row, at, _), stays)| {
-            (!stays && !order.is_empty() && !has_outcome(&row.records)).then_some(*at)
+            (!stays && !order.is_empty() && !crate::store::member::has_outcome(&row.records))
+                .then_some(*at)
         });
         let leave_from = start.into_iter().chain(nameless).min();
 
@@ -8632,31 +8624,20 @@ impl Meta {
         epoch: u64,
         bt: &crate::BackupTx,
     ) -> Result<bool, MetaError> {
-        let key = (epoch, bt.first);
-        let ident = crate::store::member::tail_identity(&bt.records);
-        let session = self.session();
-        if session.row_in_log(epoch, bt.last)
-            || ident.is_some_and(|(epoch, seq)| session.row_in_log(epoch, seq))
-        {
+        let own = crate::store::member::tail_identity(&bt.records);
+        if self.row_in_log_tx(tx, epoch, (bt.first, bt.last))? {
             return Ok(true);
         }
-        if has_outcome(&bt.records) {
-            return Ok(false);
-        }
-        // (The session forgets at a restart; the store does not.)
-        let passed = |(epoch, last)| crate::store::member::log_passed_tx(tx, self, epoch, last);
-        if passed((epoch, bt.last))?
-            || named_last(&bt.records).map_or(Ok(false), passed)?
-            || crate::store::member::log_named_tx(tx, self, ident.unwrap_or(key))?
-        {
-            return Ok(true);
-        }
-        for (seq, rec) in (bt.first..).zip(&bt.records) {
-            if matches!(rec, LogRecord::DelegateNode { .. })
-                && crate::store::member::log_named_tx(tx, self, (epoch, seq))?
-            {
+        if let (Some((_, first)), Some((epoch, last))) = (own, named_last(&bt.records)) {
+            if self.row_in_log_tx(tx, epoch, (first, last))? {
                 return Ok(true);
             }
+        }
+        if crate::store::member::has_outcome(&bt.records) {
+            return Ok(false);
+        }
+        if crate::store::member::log_named_tx(tx, self, own.unwrap_or((epoch, bt.first)))? {
+            return Ok(true);
         }
         let (gen, idx) = bt.origin;
         // (A drop's fill also counts in the index.)
@@ -8782,6 +8763,18 @@ impl Meta {
             held: bt.last <= hold,
         });
         Ok(())
+    }
+
+    /// Whether the log has the row `first..=last` of `epoch`'s own journal: as the session knows it,
+    /// or, after a restart, the store ([`super::member::log_has_row_tx`]).
+    fn row_in_log_tx(
+        &self,
+        tx: &impl Readable,
+        epoch: u64,
+        (first, last): (u64, u64),
+    ) -> Result<bool, MetaError> {
+        Ok(self.session().row_in_log(epoch, last)
+            || super::member::log_has_row_tx(tx, self, epoch, (first, last))?)
     }
 
     /// Whether the log carried a re-ship of identity `ident` whose
@@ -9020,7 +9013,7 @@ impl Meta {
             }
             if bt.last > t.through {
                 if plan.gated_past.contains(&(t.epoch, bt.first))
-                    && !self.session().row_in_log(t.epoch, bt.last)
+                    && !self.row_in_log_tx(&tx, t.epoch, (bt.first, bt.last))?
                 {
                     // Not reached by any sweep (S1 spec 2): `through` is
                     // the sealed copy's tip for a self-sealed claim. The
