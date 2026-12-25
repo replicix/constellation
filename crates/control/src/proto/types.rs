@@ -338,6 +338,22 @@ pub struct InstallWaitingStatus {
     pub ended: Vec<u64>,
 }
 
+/// A stream of this node's that stands still (`DelegationReport::standing`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct StreamStandingStatus {
+    pub gen: u64,
+    /// The change it stands at, and how many wait behind that one.
+    pub row: u64,
+    pub behind: u64,
+    pub for_ms: u64,
+    /// The file whose content S3 lacks, if that is the cause, and the node that uploads it. If
+    /// that is another node, start it; if it is gone for good, `repair drop-held <fs> <ino>
+    /// --remote` gives the write up. If it is this node, its upload has not come through yet.
+    pub file: Option<u64>,
+    pub path: Option<String>,
+    pub node: Option<u64>,
+}
+
 /// A grant that waits (`DelegationReport::grants_waiting`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GrantWaitingStatus {
@@ -527,6 +543,11 @@ pub struct DelegationReport {
     /// (`install_waiting`: an ended generation's rows wait for its end),
     /// with the installs put off so far and how long they waited.
     pub install_waiting: Vec<InstallWaitingStatus>,
+    /// This node's streams whose next change the root has not taken for 10 s or more. Without a
+    /// backup of the stream, what this node told its own programs was done since then is on its
+    /// disk alone (ADR-87).
+    #[serde(default)]
+    pub standing: Vec<StreamStandingStatus>,
     /// As the root: the directories whose grant to another node waits because
     /// an earlier change under them is held back from the log.
     #[serde(default)]

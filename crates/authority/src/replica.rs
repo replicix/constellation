@@ -817,6 +817,9 @@ pub trait Replica {
     /// still in its journal (no applied segment carries it), in one seek;
     /// `None` when it cannot be read (it counts as pending).
     fn delegate_tx_pending(&self, gen: u64, idx: u64) -> Option<bool>;
+    /// The file whose content row `idx` of this node's stream `gen` waits for, and the node that
+    /// uploads it (`Meta::stream_row_waits_for`). `None` also if it can't be read.
+    fn stream_row_waits_for(&self, gen: u64, idx: u64) -> Option<(Ino, Option<NodeId>)>;
     /// Plan 43 C3: the last journal seq of this node's unshipped holder
     /// append of delegation row `(gen, idx)` (`Meta::holder_append_of`);
     /// `Err` when it cannot be read.
@@ -2287,6 +2290,10 @@ impl Replica for Meta {
 
     fn delegate_tx_pending(&self, gen: u64, idx: u64) -> Option<bool> {
         Meta::delegate_tx_pending(self, gen, idx).ok()
+    }
+
+    fn stream_row_waits_for(&self, gen: u64, idx: u64) -> Option<(Ino, Option<NodeId>)> {
+        Meta::stream_row_waits_for(self, gen, idx).ok().flatten()
     }
 
     fn holder_append_of(&self, gen: u64, idx: u64) -> Result<Option<u64>, MetaError> {

@@ -764,6 +764,7 @@ impl EngineControl {
                             ended: ended.clone(),
                         })
                         .collect(),
+                    standing: self.standing_streams(&v.standing),
                     grants_waiting: self.grants_waiting(&v.grants_waiting),
                     install_waits: stats.deleg_install_waits_end,
                     install_wait_ms: stats.deleg_install_wait_ms,
@@ -1497,6 +1498,27 @@ impl EngineControl {
         &self,
     ) -> std::result::Result<Vec<api::DelegationStatus>, String> {
         Ok(self.table_status(&self.delegation_rows()?))
+    }
+
+    /// The streams that stand still, each with the file that its next change waits for.
+    fn standing_streams(
+        &self,
+        standing: &[constellation_authority::core::StandingView],
+    ) -> Vec<api::StreamStandingStatus> {
+        (standing.iter())
+            .map(|s| {
+                let file = self.meta.stream_row_waits_for(s.gen, s.row).ok().flatten();
+                api::StreamStandingStatus {
+                    gen: s.gen,
+                    row: s.row,
+                    behind: s.behind,
+                    for_ms: s.for_ms,
+                    file: file.map(|(ino, _)| ino),
+                    path: file.and_then(|(ino, _)| self.meta.path_of(ino).ok()),
+                    node: file.map(|(_, node)| node.unwrap_or(self.node_id)),
+                }
+            })
+            .collect()
     }
 
     /// The grants the core refused for now (`refused`: directory, node, waited

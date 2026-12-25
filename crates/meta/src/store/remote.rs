@@ -230,6 +230,54 @@ impl<'a, R: Readable> PendingView<'a, R> {
         }
         Ok(false)
     }
+
+    /// The first file whose manifest in `records` names a chunk with a pending upload, and the
+    /// node that uploads it if that is another one.
+    fn first_pending(&mut self, records: &[LogRecord]) -> Result<Option<PendingFile>, MetaError> {
+        for write in records.iter().flat_map(LogRecord::manifests) {
+            let ino = write.ino;
+            let named: Vec<ChunkHash> = match Manifest::decode(write.manifest).map(|m| m.chunks) {
+                Ok(ChunkInfo::Inline(chunks)) => chunks.into_values().collect(),
+                _ => crate::store::misc::pending_for_ino_tx(self.r, self.meta, ino)?,
+            };
+            for hash in &named {
+                if self.row(hash, ino)? {
+                    let key = remote_key(hash, ino);
+                    let mark = self.r.get(&self.meta.local, &key)?;
+                    let node = mark.and_then(|v| decode_mark(&key, &v)).map(|m| m.node);
+                    return Ok(Some((ino, node)));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A file whose content is not in S3, and the node that uploads it (`None`: this one).
+pub type PendingFile = (Ino, Option<u64>);
+
+impl Meta {
+    /// The file whose content the row `idx` of this node's stream `gen` waits for: the row goes to
+    /// no other node before S3 has it, nor does what follows it (`Meta::delegate_txs_from`).
+    pub fn stream_row_waits_for(
+        &self,
+        gen: u64,
+        idx: u64,
+    ) -> Result<Option<PendingFile>, MetaError> {
+        let r = self.db.read_tx();
+        let Some(found) = super::local::journal_origins_from(&r, self, gen, idx)?.next() else {
+            return Ok(None);
+        };
+        let (at, first) = found?;
+        let Some(row) = super::local::get_journal_tx(&r, self, first)?.filter(|_| at == idx) else {
+            return Ok(None);
+        };
+        let records: Vec<LogRecord> = super::local::journal_records(&r, self, first, row.last)?
+            .into_iter()
+            .map(|(_, rec)| rec)
+            .collect();
+        PendingView::new(&r, self)?.first_pending(&records)
+    }
 }
 
 /// The chunks `ino`'s live remote-pending rows name (marks with their

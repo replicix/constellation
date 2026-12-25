@@ -2455,6 +2455,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "standing": {
+          "default": [],
+          "description": "This node's streams whose next change the root has not taken for 10 s or more. Without a\nbackup of the stream, what this node told its own programs was done since then is on its\ndisk alone (ADR-87).",
+          "items": {
+            "$ref": "#/$defs/StreamStandingStatus"
+          },
+          "type": "array"
+        },
         "sticky": {
           "$ref": "#/$defs/StickyStatus",
           "default": {
@@ -11487,6 +11495,62 @@
       "required": [
         "items",
         "bytes"
+      ],
+      "type": "object"
+    },
+    "StreamStandingStatus": {
+      "description": "A stream of this node's that stands still (`DelegationReport::standing`).",
+      "properties": {
+        "behind": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "file": {
+          "description": "The file whose content S3 lacks, if that is the cause, and the node that uploads it. If\nthat is another node, start it; if it is gone for good, `repair drop-held <fs> <ino>\n--remote` gives the write up. If it is this node, its upload has not come through yet.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "for_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gen": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "node": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "row": {
+          "description": "The change it stands at, and how many wait behind that one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gen",
+        "row",
+        "behind",
+        "for_ms"
       ],
       "type": "object"
     },

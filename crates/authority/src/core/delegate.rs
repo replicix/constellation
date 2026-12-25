@@ -1280,6 +1280,8 @@ pub(crate) struct DelegateState {
     /// A non-stealable stream whose backup is sealed: nothing executes until the
     /// root has confirmed that the stream goes on ([`Core::deleg_seal_progress`]).
     pub seal_hold: Option<SealHold>,
+    /// The row that the stream stands still at ([`Core::deleg_note_standing`]).
+    pub standing: Option<Standing>,
     pub backup_failures: u32,
     /// The next append is not before this: the backup answered short of
     /// rows this delegate has already retired (they are in the log, the
@@ -2046,6 +2048,8 @@ pub(crate) struct DelegationState {
     /// (it held delegations before it restarted): a stream of its own it holds
     /// waits for its claim of the lease instead of executing in the gate.
     pub(crate) restarted_holder: bool,
+    /// When the streams were last looked at for standing still.
+    standing_looked: Option<WaitMs>,
     /// Tests only: honour a grant the root has not committed, as before step
     /// 8b, to pin what the orphan rule does for a delegate that executed
     /// under one (the rule stays as the defence behind the honour rule).
@@ -2262,6 +2266,31 @@ pub struct WaitingMemberView {
     pub heard_ms: Option<u64>,
 }
 
+/// How long a stream's next row waits before `status` says that the stream stands still, and
+/// before a warning does.
+pub const STANDS_STILL_MS: i64 = 10_000;
+const STANDS_STILL_WARN_MS: i64 = 60_000;
+/// How often the streams are looked at for that.
+const STANDS_STILL_LOOK_MS: i64 = 1_000;
+
+/// The next row of a stream, not taken by the root since `since`, and how many wait behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    pub row: u64,
+    pub behind: u64,
+    pub since: WaitMs,
+    told: bool,
+}
+
+/// A stream of this node's that stands still at `row`, with `behind` more after it (`status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandingView {
+    pub gen: u64,
+    pub row: u64,
+    pub behind: u64,
+    pub for_ms: u64,
+}
+
 /// Plan 30 §M11's view for `status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DelegView {
@@ -2288,6 +2317,8 @@ pub struct DelegView {
     /// generation's rows still wait for its end in the log (`ended`
     /// empty: the journal could not be read).
     pub install_waiting: Vec<(Vec<Ino>, u64, u64, Vec<u64>)>,
+    /// This node's streams whose next row the root has not taken for [`STANDS_STILL_MS`].
+    pub standing: Vec<StandingView>,
     /// `(dir, node, waited_ms)` for each subtree whose grant waits because a
     /// change under it is held back from the log.
     pub grants_waiting: Vec<(Ino, NodeId, u64)>,
@@ -2627,6 +2658,19 @@ impl Core {
                         .map_or("", |r| super::commit_name(r.commit))
                         .to_string(),
                 )
+            })
+            .collect();
+        view.standing = (self.dl.mine.values())
+            .filter_map(|d| {
+                // (The root may have taken the row since the last look.)
+                let s = d.standing.as_ref().filter(|s| s.row > d.streamed_through)?;
+                let for_ms = self.clk.wait.since(s.since).max(0) as u64;
+                (for_ms >= STANDS_STILL_MS as u64).then_some(StandingView {
+                    gen: d.gen,
+                    row: s.row,
+                    behind: s.behind,
+                    for_ms,
+                })
             })
             .collect();
         view.pending_exec = self.dl.pending_exec.len();
@@ -4438,6 +4482,7 @@ impl Core {
                     backup_inflight: None,
                     sealed_by: BTreeSet::new(),
                     seal_hold: None,
+                    standing: None,
                     backup_failures: 0,
                     backup_after: None,
                     renew_backup: None,
@@ -9153,6 +9198,7 @@ impl Core {
             self.root_progress(now, replica, out);
         }
         self.deleg_forget_ended(now, replica);
+        self.deleg_note_standing(now, replica);
         self.own_honour_progress(now, replica, out);
         self.deleg_seal_progress(now, out);
         self.deleg_leave_progress(now, replica, out);
@@ -10213,6 +10259,57 @@ impl Core {
                 d.poke_backoff_ms
             };
             d.poke_after = Some(now.wait.plus(wait));
+        }
+    }
+
+    /// Note which of this node's streams stand still: the root has not taken the next row. Told
+    /// once for each such row, after a minute.
+    fn deleg_note_standing(&mut self, now: Now, replica: &dyn Replica) {
+        let looked = self.dl.standing_looked;
+        if looked.is_some_and(|at| now.wait.since(at) < STANDS_STILL_LOOK_MS) {
+            return;
+        }
+        self.dl.standing_looked = Some(now.wait);
+        for d in self.dl.mine.values_mut() {
+            // (As in `deleg_find_row_lost`: the log may be ahead of the root's answers, and only
+            // the store counts the rows of the fast path and those of before a restart.)
+            let Ok(in_log) = replica.try_log_stream_idx(d.gen) else {
+                continue;
+            };
+            let row = d.streamed_through.max(in_log) + 1;
+            let last = replica.delegate_idx(d.gen);
+            if last < row {
+                d.standing = None;
+                continue;
+            }
+            let behind = last - row;
+            let s = match &mut d.standing {
+                Some(s) if s.row == row => {
+                    s.behind = behind;
+                    s
+                }
+                standing => standing.insert(Standing {
+                    row,
+                    behind,
+                    since: now.wait,
+                    told: false,
+                }),
+            };
+            if s.told || now.wait.since(s.since) < STANDS_STILL_WARN_MS {
+                continue;
+            }
+            s.told = true;
+            let file = replica.stream_row_waits_for(d.gen, row);
+            tracing::warn!(
+                node = self.cfg.node_id,
+                gen = %constellation_meta::delegation::GenLabel::of(d.gen),
+                row,
+                behind,
+                waits_for_file = ?file.map(|(ino, _)| ino),
+                uploaded_by_node = ?file.map(|(_, node)| node.unwrap_or(self.cfg.node_id)),
+                "the root has not taken the changes of a subtree that this node holds for a minute \
+                 (see `status`)"
+            );
         }
     }
 

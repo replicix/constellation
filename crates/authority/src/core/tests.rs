@@ -104180,6 +104180,131 @@ mod step5_sticky_release {
         (h, dirs)
     }
 
+    /// A write that another node forwarded and has not uploaded keeps the stream where it is: the
+    /// holder goes on answering its own clients, and says since when and at which row the stream
+    /// stands. Not a stream that moves, and not right away.
+    #[test]
+    fn a_holder_says_that_its_stream_stands_still() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        let out = create_in(&mut h, dirs[0], 1);
+        drain_stream(&mut h, out);
+        h.advance(100_000);
+        poke(&mut h);
+        assert_eq!(h.core.deleg_view().standing, [], "nothing waits");
+        let ino = h.meta.child_ino(dirs[0], "f1").unwrap().unwrap();
+        let away = replicix_chunkfmt::ChunkHash::of(b"only node 2 has it");
+        h.meta.enroll_remote_chunks(ino, &[away], 2).unwrap();
+        let chunks = std::collections::BTreeMap::from([(0u64, away)]);
+        let manifest = constellation_fs_core::Manifest {
+            layout: replicix_chunkfmt::ChunkLayout::new(4096),
+            file_len: 7,
+            chunks: constellation_fs_core::ChunkInfo::Inline(chunks),
+        }
+        .encode();
+        let rid = h.rid(2);
+        h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: MutateOp::SetManifest {
+                ino,
+                base_manifest: None,
+                manifest,
+                size: 7,
+                mtime_ns: None,
+                ctime_ns: None,
+            },
+            tag: Default::default(),
+        });
+        let out = create_in(&mut h, dirs[0], 3);
+        assert!(batch(&out).is_none(), "{out:?}");
+        assert_eq!(h.core.dl.mine[&7].executed, 3, "answered here");
+        h.advance(1_000);
+        poke(&mut h);
+        assert_eq!(h.core.deleg_view().standing, [], "just now");
+        h.advance(61_000);
+        poke(&mut h);
+        let view = h.core.deleg_view().standing;
+        assert!(
+            matches!(
+                view[..],
+                [crate::core::StandingView {
+                    gen: 7,
+                    row: 2,
+                    behind: 1,
+                    for_ms: 61_000..
+                }]
+            ),
+            "{view:?}"
+        );
+        assert_eq!(
+            h.meta.stream_row_waits_for(7, 2).unwrap(),
+            Some((ino, Some(2)))
+        );
+        assert_eq!(h.meta.stream_row_waits_for(7, 3).unwrap(), None);
+
+        // It starts again, and its programs go on, on the fast path: the core runs neither the
+        // old rows nor the new one.
+        restarted(&mut h);
+        h.core.lease.cached_holder = Some(1);
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        out.extend(poke(&mut h));
+        // (What the root took and the log lacks goes to the root again.)
+        drain_stream(&mut h, out);
+        h.advance(1_000);
+        poke(&mut h);
+        assert_eq!(h.core.deleg_view().standing, [], "just started");
+        let op = MutateOp::Create {
+            parent: dirs[0],
+            name: "fast".into(),
+            ino: h.meta.allocate_ino(dirs[0]).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let at = constellation_meta::Position::ZERO;
+        let rid = h.rid(4);
+        h.meta
+            .delegate_execute(&op, Some(rid), 7, at, &Default::default(), h.clk())
+            .unwrap();
+        h.advance(11_000);
+        poke(&mut h);
+        let view = h.core.deleg_view().standing;
+        assert!(
+            matches!(
+                view[..],
+                [crate::core::StandingView {
+                    gen: 7,
+                    row: 2,
+                    behind: 2,
+                    ..
+                }]
+            ),
+            "{view:?}"
+        );
+    }
+
+    /// The root's answer to a batch was lost, but the log has the rows: the stream moves.
+    #[test]
+    fn a_stream_whose_rows_are_in_the_log_does_not_stand_still() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        create_in(&mut h, dirs[0], 1);
+        let row = rows(&h).remove(0).records;
+        h.advance(5_000);
+        poke(&mut h);
+        assert!(h.core.dl.mine[&7].standing.is_some(), "premise");
+        let seqs: Vec<u64> = (1..=row.len() as u64).collect();
+        let origins = vec![(7, 1); row.len()];
+        let through = row.len() as u64;
+        h.meta
+            .apply_segment_rows(1, 1, through, &seqs, &origins, &row, &Default::default())
+            .unwrap();
+        assert_eq!(h.core.dl.mine[&7].streamed_through, 0, "premise");
+        h.advance(61_000);
+        poke(&mut h);
+        assert_eq!(h.core.deleg_view().standing, []);
+    }
+
     /// Plan 46 M1.3 step 17: a sticky holder's own leave records `Leave`
     /// once its release row is journaled; `release_why` is cleared after,
     /// so a later recall of the root does not count as a leave.

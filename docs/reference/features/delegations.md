@@ -271,7 +271,22 @@ them, and a warning goes out after 5 s of waiting and every minute after.
 In the simulation's sweeps without a partition the wait is rare and short
 (`long-delegated-backup`: 7 waits in 500 seeds, 33 ms at most), so it
 covers every new generation of the node rather than only those whose keys
-could meet the ended one's rows. A delegate
+could meet the ended one's rows.
+
+A stream keeps its order: if the content of one change is not in S3 yet, that
+change and all after it stay at the holder. `status.delegation.standing` lists a
+stream of this node whose next change the root has not taken for 10 s or more,
+with how many changes wait behind it and, if that is the cause, the file and the
+node that uploads it; a warning goes out after a minute. Without a backup of the
+stream, what a non-stealable holder told its own programs was done since then is
+on its disk alone
+([ADR-87](../../explanation/DECISIONS.md#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group)).
+If another node uploads the file, start that node. If it is gone for good,
+`constellation repair drop-held <fs> <ino> --remote` on the holder gives that
+write up. A root that holds a subtree itself takes its own changes at once: they
+are not listed here while they wait in its journal for S3.
+
+A delegate
 refusal is journaled into the stream like any other outcome, and waits for
 its commit like an acceptance.
 
