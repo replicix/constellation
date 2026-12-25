@@ -344,9 +344,11 @@ impl EngineControl {
             .unshipped()
             .inspect_err(|error| tracing::warn!(%error, "status: what is pending is unknown"))
             .ok();
+        let held = self.meta.held_for_others();
         api::StatusReport {
             pending: api::pending_line(unshipped.as_ref()),
             unshipped,
+            held_epochs: held.ok().map(|held| held.epochs),
             ..self.status()
         }
     }
@@ -495,6 +497,7 @@ impl EngineControl {
             uptime_s: self.started.elapsed().as_secs(),
             pending: api::pending_line(None),
             unshipped: None,
+            held_epochs: None,
             spool: api::SpoolStatus {
                 journal_backlog: constellation_meta::MetaStore::journal_len(&*self.meta)
                     .unwrap_or(0),

@@ -10986,6 +10986,22 @@
           "$ref": "#/$defs/HeldStatus",
           "description": "Plan 30 §M4: journal records held back behind unrecoverable\npending chunks (everything else keeps shipping)."
         },
+        "held_epochs": {
+          "additionalProperties": false,
+          "default": null,
+          "description": "Of `unshipped.held_for_others`: how many rows of an earlier lease holder this node\nkeeps, by lease epoch, until the log has them. Such a copy goes by itself with the\nupload of the node that took the rows over, or with a later takeover. If one\nstays, report it with the `status` of every node, and keep all state directories.\n`null`: it could not be read.",
+          "patternProperties": {
+            "^\\d+$": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "inbox": {
           "$ref": "#/$defs/InboxStatus",
           "description": "Plan 30 §M13: the S3 inbox (forwarding without P2P)."

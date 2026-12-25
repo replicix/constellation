@@ -471,7 +471,7 @@ pub fn pre_leave_checks(
 
 /// What a leaving node still has that would be gone with it: a self-leave
 /// succeeds only when this is empty.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Owed {
     /// Mutations of this node's mounts still running.
     pub running: u64,
@@ -484,6 +484,8 @@ pub struct Owed {
     /// the log does not have yet: as their backup, or streamed to it as a
     /// member of a continuation epoch.
     pub held_for_others: u64,
+    /// The lease epochs whose holders' rows are among those.
+    pub held_epochs: Vec<u64>,
     /// The lease as last read ([`LeaveGate::set_named`]) is this node's or
     /// names it as a member: whoever claims it waits for this node's answer.
     pub named: u64,
@@ -511,6 +513,7 @@ impl Owed {
         let held = meta.unshipped().map_err(failed)?;
         Ok(Self {
             held_for_others: others.total() + streamed.values().sum::<u64>(),
+            held_epochs: others.epochs.into_keys().collect(),
             named: view.leave_gate.named.load(Ordering::SeqCst).into(),
             running,
             journal: held.journal,
@@ -550,6 +553,14 @@ impl fmt::Display for Owed {
                 write!(f, "{sep}{n} {what}")?;
                 sep = ", ";
             }
+        }
+        if !self.held_epochs.is_empty() {
+            let epochs: Vec<String> = self.held_epochs.iter().map(u64::to_string).collect();
+            let epochs = epochs.join(", ");
+            write!(
+                f,
+                " (rows of the holders of lease epochs {epochs} among them)"
+            )?;
         }
         Ok(())
     }
@@ -1984,7 +1995,7 @@ mod tests {
             replays: 5,
             ..Owed::default()
         };
-        let e = settle(bound, || async { Ok(()) }, || Ok(stuck))
+        let e = settle(bound, || async { Ok(()) }, || Ok(stuck.clone()))
             .await
             .unwrap_err();
         assert!(e.contains("2 chunks"), "{e}");
@@ -2168,9 +2179,17 @@ mod tests {
             }],
             origin: (0, 0),
         };
-        meta.backup_append(1, &[row]).unwrap();
+        meta.backup_append(1, std::slice::from_ref(&row)).unwrap();
         let why = settled(view.clone(), meta).await.unwrap_err();
         assert!(why.contains("1 rows held for other nodes"), "{why}");
+        assert!(!why.contains("lease epochs"), "{why}");
+
+        // A copy that a member keeps names the epoch.
+        let meta = open_meta();
+        meta.member_copy_put(3, 1, std::slice::from_ref(&row))
+            .unwrap();
+        let why = settled(view.clone(), meta).await.unwrap_err();
+        assert!(why.contains("holders of lease epochs 3 among"), "{why}");
 
         view.leave_gate.set_named(true);
         let why = settled(view.clone(), open_meta()).await.unwrap_err();

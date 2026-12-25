@@ -910,6 +910,13 @@ pub struct StatusReport {
     /// The counts behind `pending`. `null`: they could not be read.
     #[serde(default)]
     pub unshipped: Option<UnshippedReport>,
+    /// Of `unshipped.held_for_others`: how many rows of an earlier lease holder this node
+    /// keeps, by lease epoch, until the log has them. Such a copy goes by itself with the
+    /// upload of the node that took the rows over, or with a later takeover. If one
+    /// stays, report it with the `status` of every node, and keep all state directories.
+    /// `null`: it could not be read.
+    #[serde(default)]
+    pub held_epochs: Option<BTreeMap<u64, u64>>,
     pub spool: SpoolStatus,
     pub cache: CacheStatus,
     /// Write authority for the one metadata stream (`p0`).
