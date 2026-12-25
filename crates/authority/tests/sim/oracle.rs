@@ -222,6 +222,8 @@ pub struct Oracles {
     /// Descriptions of I1 violations, in order (judged at emission, failed
     /// at the end of the run).
     pub i1_violations: Mutex<Vec<String>>,
+    /// Over the segments that landed: see [`older_rows`].
+    pub older_rows: Mutex<OlderRows>,
     /// Plan 43 §4, RootGroup by the epoch's configuration (maintainer,
     /// 2026-11-14): every answer committed by the group of the answerer's
     /// own epoch after the lease moved past it (`root_group_by_epoch`), in
@@ -1077,6 +1079,7 @@ impl Oracles {
             journal_scan: Mutex::new(BTreeMap::new()),
             refusal_crosscheck: AtomicBool::new(false),
             i1_violations: Mutex::new(Vec::new()),
+            older_rows: Default::default(),
             root_group_by_epoch: Mutex::new(Vec::new()),
             beside_backup: Mutex::new(Vec::new()),
             fence_audit: Mutex::new(FenceAudit::default()),
@@ -3243,6 +3246,101 @@ fn epoch_group_unarchived(
             )
         })
         .collect()
+}
+
+/// How often a run comes near the fault that [`older_rows`] looks for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OlderRows {
+    /// Markers in the log that name an epoch.
+    pub markers: usize,
+    /// Rows of an older epoch in another node's copy of an epoch that such a marker carries
+    /// as far as their place, by copy, if the log does not have them yet.
+    pub carried: usize,
+    /// Those of which the marker says something else under their own epoch, or gives up a
+    /// group: going by that alone, the node drops the row or runs it again.
+    pub denied: usize,
+}
+
+impl std::ops::AddAssign for OlderRows {
+    fn add_assign(&mut self, other: Self) {
+        self.markers += other.markers;
+        self.carried += other.carried;
+        self.denied += other.denied;
+    }
+}
+
+/// What the segment `payload`, if node `by` puts it into the log now, says of the older rows
+/// in the copies of the others: a journal may begin with rows that its holder had taken over
+/// from an older epoch (`TailOf`), and a claim that carries the journal so far carries them.
+/// It judges nothing. (Not counted: a row that a later segment meets through a stored floor.)
+pub(super) fn older_rows(o: &Oracles, by: NodeId, payload: &[u8]) -> OlderRows {
+    let mut found = OlderRows::default();
+    let Ok(seg) = segment::decode(payload) else {
+        return found;
+    };
+    let mut through: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut given_up: BTreeMap<u64, u64> = BTreeMap::new();
+    for rec in &seg.records {
+        match rec {
+            LogRecord::TailFollowsThrough {
+                prev_epoch,
+                through: end,
+            } => {
+                through.insert(*prev_epoch, *end);
+            }
+            LogRecord::GroupAbandoned {
+                epoch,
+                gen: 0,
+                through_known,
+            } => {
+                given_up.insert(*epoch, *through_known);
+            }
+            _ => {}
+        }
+    }
+    let named: BTreeSet<u64> = through.keys().chain(given_up.keys()).copied().collect();
+    if named.is_empty() {
+        return found;
+    }
+    found.markers = 1;
+    let stores = o.stores.lock().unwrap().clone();
+    for (_, meta) in stores.iter().filter(|(node, _)| **node != by) {
+        for epoch in &named {
+            let end = through.get(epoch).max(given_up.get(epoch)).copied();
+            let end = end.unwrap_or(0);
+            // (A read fault reads as no copy: this only counts.)
+            let mut copy = meta
+                .member_copy(*epoch)
+                .ok()
+                .flatten()
+                .map_or(vec![], |c| c.1);
+            copy.extend(meta.backup_tail(*epoch).unwrap_or_default());
+            let streamed = stores
+                .keys()
+                .filter_map(|s| meta.kept_streamed(*epoch, *s).ok());
+            let streamed: Vec<BackupTx> = streamed.flatten().collect();
+            let copy = copy.iter().map(|t| (t, false));
+            for (tx, streamed) in copy.chain(streamed.iter().map(|t| (t, true))) {
+                let Some(LogRecord::TailOf {
+                    epoch: own, jseq, ..
+                }) = tx.records.first()
+                else {
+                    continue;
+                };
+                if tx.last > end || meta.log_names_seq(*own, *jseq).unwrap_or(true) {
+                    continue;
+                }
+                found.carried += 1;
+                let denied = if streamed {
+                    given_up.keys().any(|e| e >= epoch)
+                } else {
+                    given_up.contains_key(epoch) || through.get(own).is_some_and(|t| jseq > t)
+                };
+                found.denied += usize::from(denied);
+            }
+        }
+    }
+    found
 }
 
 /// Whether any node's journal, backup tail (of any epoch a lease landed in)
@@ -6274,6 +6372,70 @@ mod tests {
         let u = o.unsettled.lock().unwrap();
         assert_eq!(u.len(), 1);
         assert!(!u[0].designation_held, "{:?}", u[0]);
+    }
+
+    /// [`older_rows`] counts: node 2 has a copy of epoch 3 that begins with a row of epoch 1.
+    #[test]
+    fn an_older_row_that_a_marker_denies_is_counted() {
+        let o = Oracles::new(Bucket::new(1, (0, 0)));
+        let copies = [1, 2, 3].map(|n| {
+            let meta = Arc::new(Meta::open_in_memory().unwrap());
+            o.stores.lock().unwrap().insert(n, meta.clone());
+            meta
+        });
+        let older = LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        };
+        let tx = |first: u64, of: Option<LogRecord>| {
+            let done = LogRecord::Completed { rid: rid(9, first) };
+            BackupTx {
+                first,
+                last: first,
+                records: of.into_iter().chain([done]).collect(),
+                origin: (0, 0),
+            }
+        };
+        let copy = [tx(1, Some(older.clone())), tx(2, None)];
+        copies[1].member_copy_put(3, 1, &copy).unwrap();
+        let first = &copy[0];
+        copies[2]
+            .install_streamed_committed(3, 1, 1, 1, &first.records, true, (0, 0))
+            .unwrap();
+        let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
+            prev_epoch,
+            through,
+        };
+        let given_up = |epoch, through_known| LogRecord::GroupAbandoned {
+            epoch,
+            gen: 0,
+            through_known,
+        };
+        let count = |by: NodeId, records: &[LogRecord]| {
+            let payload = segment::encode(by, 5, 0, &[], &[], records).unwrap();
+            let found = older_rows(&o, by, &payload);
+            (found.markers, found.carried, found.denied)
+        };
+        // Its own epoch at 0: node 2 drops the row.
+        assert_eq!(count(1, &[carries(1, 0), carries(3, 2)]), (1, 2, 1));
+        // Its group given up: both run it again. A later group: only the streamed one.
+        assert_eq!(count(1, &[given_up(3, 2)]), (1, 2, 2));
+        assert_eq!(count(1, &[carries(3, 2), given_up(4, 0)]), (1, 2, 1));
+        // Said of both epochs, or of none but the copy's: nothing is denied.
+        assert_eq!(count(1, &[carries(1, 1), carries(3, 2)]), (1, 2, 0));
+        assert_eq!(count(1, &[carries(3, 2)]), (1, 2, 0));
+        // Not carried, no marker, and the claimant's own copy.
+        assert_eq!(count(1, &[carries(1, 0), carries(3, 0)]), (1, 0, 0));
+        assert_eq!(count(1, &copy[1].records), (0, 0, 0));
+        assert_eq!(count(2, &[carries(1, 0), carries(3, 2)]), (1, 1, 0));
+        // The log has the row.
+        let read = [older, copy[1].records[0].clone()];
+        for meta in &copies {
+            meta.apply_segment_rows(1, 4, 0, &[], &[], &read, &Default::default())
+                .unwrap();
+        }
+        assert_eq!(count(1, &[carries(1, 0), carries(3, 2)]), (1, 0, 0));
     }
 
     /// ADR-58 C3: the ship plan's word. The `held-behind-lost-chunk` label

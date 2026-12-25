@@ -11401,6 +11401,10 @@ fn sweep_config() {
     // (`SWEEP-KEPT`; a cut fails its seed).
     let kept_totals: std::sync::Arc<[std::sync::atomic::AtomicU64; 10]> =
         std::sync::Arc::new(Default::default());
+    // Of the seeds that pass (`SWEEP-OLDER`): the sum, and those with a denied row.
+    let older_rows: std::sync::Arc<
+        std::sync::Mutex<(sim::oracle::OlderRows, std::collections::BTreeSet<u64>)>,
+    > = Default::default();
     // Plan 46 M1.2 step 15 (`SWEEP-HELD`): held delegate writes: [held,
     // forced, processed late, refused, accepted, fast-waited, fast-answered,
     // stale turn reads, late unacknowledged turns, landings voided, of them failing].
@@ -11434,6 +11438,7 @@ fn sweep_config() {
         let probe_races = probe_races.clone();
         let kept_totals = kept_totals.clone();
         let order_totals = order_totals.clone();
+        let older_rows = older_rows.clone();
         let held_totals = held_totals.clone();
         let guard_base_rises = guard_base_rises.clone();
         let superseded = superseded.clone();
@@ -11465,6 +11470,13 @@ fn sweep_config() {
                 }
                 Ok(report) => {
                     write_doubt_line(&label, seed, &report);
+                    {
+                        let (sum, seeds) = &mut *older_rows.lock().unwrap();
+                        *sum += report.older_rows;
+                        if report.older_rows.denied > 0 {
+                            seeds.insert(seed);
+                        }
+                    }
                     // Fence C9: the seeds that reach the holder's refusal
                     // and the root's redirect.
                     let c9 = |f: fn(&constellation_authority::Stats) -> u64| {
@@ -12161,6 +12173,15 @@ fn sweep_config() {
         held_totals[8].load(ord),
         held_totals[9].load(ord),
         held_totals[10].load(ord),
+    );
+    let (older, denied_in) = &*older_rows.lock().unwrap();
+    eprintln!(
+        "SWEEP-OLDER {label} seeds {}/{seeds}: markers {}, older rows that one carries {}, \
+         denied under their own epoch {} (seeds {denied_in:?})",
+        seeds - f.len() as u64,
+        older.markers,
+        older.carried,
+        older.denied,
     );
     eprintln!(
         "SWEEP-ORDER {label}: own appends moved {} (in {} seeds), returned {}",

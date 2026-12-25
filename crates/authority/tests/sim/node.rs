@@ -5840,7 +5840,12 @@ impl Driver {
                 }
                 S3Op::SegmentPut { seq, payload } => {
                     world.check_segment(id, seq, &payload);
-                    S3Result::SegmentPut(log.put_segment(seq, &payload).await.map_err(cas_failure))
+                    let older = super::oracle::older_rows(&oracles, id, &payload);
+                    let put = log.put_segment(seq, &payload).await;
+                    if put.is_ok() {
+                        *oracles.older_rows.lock().unwrap() += older;
+                    }
+                    S3Result::SegmentPut(put.map_err(cas_failure))
                 }
                 S3Op::SegmentRun { from, width } => {
                     S3Result::SegmentRun(log.get_run_prefix(from, width).await.map_err(|partial| {
