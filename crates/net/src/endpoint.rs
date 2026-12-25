@@ -51,6 +51,13 @@ pub(crate) const PROBE_WINDOW: Duration = Duration::from_secs(3);
 /// provably up right now, so its QUIC stack answers on a live old
 /// connection well within this.
 const RESTART_PROBE_WINDOW: Duration = Duration::from_secs(2);
+/// How long a connection may be without an open path before it is closed,
+/// so that the next request dials afresh. Its last path was ended by the
+/// peer, and nothing can be sent or received until a new one is open,
+/// which takes a round trip or two: three of the path that ended, and at
+/// least this. noq itself gives up after 3 s, so waiting longer gains nothing.
+const PATHLESS_GRACE: Duration = Duration::from_millis(500);
+const PATHLESS_GRACE_MAX: Duration = Duration::from_secs(3);
 /// Poll interval for a probe's receive counter.
 const PROBE_TICK: Duration = Duration::from_millis(25);
 
@@ -1183,6 +1190,68 @@ pub(crate) fn log_version_mismatch(peer: &iroh::EndpointId, theirs: Option<&[u8]
     }
 }
 
+/// Close `conn` once it has been without an open path for
+/// [`PATHLESS_GRACE`]. No request has to run into it first, nor does a
+/// probe have to find out that it is silent.
+fn close_when_pathless(conn: &iroh::endpoint::Connection) {
+    use futures_lite::StreamExt;
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let (events, weak) = (conn.path_events(), conn.weak_handle());
+    let open = {
+        let weak = weak.clone();
+        events.filter_map(move |event| {
+            let rtt = match event {
+                iroh::endpoint::PathEvent::Closed { last_stats, .. } => Some(last_stats.rtt),
+                _ => None,
+            };
+            weak.upgrade().map(|conn| (conn.paths().len(), rtt))
+        })
+    };
+    rt.spawn(async move {
+        if !left_without_path(open).await {
+            return;
+        }
+        if let Some(conn) = weak.upgrade() {
+            tracing::info!(
+                peer = %conn.remote_id().fmt_short(),
+                "a P2P connection has no network path left; closing it, the next request dials"
+            );
+            close_unless_closed(&conn, b"no path left");
+        }
+    });
+}
+
+/// `open` tells the number of open paths at every change, and the round trip
+/// time of a path that ended: whether the number stays 0 for the grace
+/// ([`PATHLESS_GRACE`]). `false` once the connection has closed.
+async fn left_without_path(
+    open: impl futures_lite::Stream<Item = (usize, Option<Duration>)>,
+) -> bool {
+    use futures_lite::StreamExt;
+    tokio::pin!(open);
+    let mut until: Option<tokio::time::Instant> = None;
+    let mut rtt = Duration::ZERO;
+    loop {
+        let next = match until {
+            None => open.next().await,
+            Some(at) => match tokio::time::timeout_at(at, open.next()).await {
+                Ok(next) => next,
+                Err(_) => return true,
+            },
+        };
+        until = match next {
+            None => return false,
+            Some((open, ended)) => {
+                rtt = ended.unwrap_or(rtt);
+                let grace = (rtt * 3).clamp(PATHLESS_GRACE, PATHLESS_GRACE_MAX);
+                (open == 0).then(|| until.unwrap_or_else(|| tokio::time::Instant::now() + grace))
+            }
+        };
+    }
+}
+
 /// Close `conn` with `reason` unless it is closed already. The transport
 /// takes a second close for a new reason, so a connection the peer had
 /// just closed (with a goodbye, say) would read as closed locally to
@@ -1328,8 +1397,11 @@ impl iroh::endpoint::EndpointHooks for InboundWatch {
             // A chunk lane is not a sign of a restart: a requester dials
             // them lazily, only after its control connection is up, and the
             // control connection's own handshake is the one that raises it.
-            if known && pool.track(conn) && inbound && conn.alpn() != BULK_ALPN {
-                pool.suspect(conn.remote_id(), Suspicion::Restarted);
+            if known && pool.track(conn) {
+                close_when_pathless(conn);
+                if inbound && conn.alpn() != BULK_ALPN {
+                    pool.suspect(conn.remote_id(), Suspicion::Restarted);
+                }
             }
         }
         std::future::ready(iroh::endpoint::AfterHandshakeOutcome::accept())
@@ -2388,6 +2460,7 @@ impl P2p {
     /// probed as for any fresh inbound one.
     pub(crate) fn admitted(&self, conn: &iroh::endpoint::Connection) {
         if self.pool.track(conn) {
+            close_when_pathless(conn);
             self.pool.suspect(conn.remote_id(), Suspicion::Restarted);
         }
     }
@@ -2396,7 +2469,9 @@ impl P2p {
     /// hook passed it over if the key was not enrolled yet), and nothing
     /// else: a lane raises no restart suspicion.
     pub(crate) fn admitted_bulk(&self, conn: &iroh::endpoint::Connection) {
-        self.pool.track(conn);
+        if self.pool.track(conn) {
+            close_when_pathless(conn);
+        }
     }
 
     /// Is `pubkey_hex` enrolled? Unlike [`P2p::check`], a miss neither
@@ -3654,6 +3729,50 @@ mod tests {
             "another incarnation's address"
         );
         assert!(!live_elsewhere(&[], &addrs), "no other connection");
+    }
+
+    /// A connection counts as left without a path only if none opens within
+    /// the grace, counted from when the last one ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_is_pathless_after_the_grace_and_not_while_it_switches() {
+        use futures_lite::StreamExt;
+        let ms = Duration::from_millis;
+        // The open paths after each wait; the stream then stays silent.
+        let told = |rtt: Duration, steps: Vec<(Duration, usize)>| {
+            futures_lite::stream::unfold(steps.into_iter(), move |mut steps| async move {
+                let (wait, open) = steps.next()?;
+                tokio::time::sleep(wait).await;
+                Some(((open, (open == 0).then_some(rtt)), steps))
+            })
+        };
+        let near = ms(1);
+        let silent = futures_lite::stream::pending::<(usize, Option<Duration>)>;
+
+        let t0 = tokio::time::Instant::now();
+        // A second report of "none" does not start the grace anew.
+        let gone = told(near, vec![(ms(0), 2), (ms(10), 0), (ms(400), 0)]).chain(silent());
+        assert!(left_without_path(gone).await);
+        assert_eq!(t0.elapsed(), ms(10) + PATHLESS_GRACE);
+
+        // A new path in time, then the connection closes.
+        let switched = told(near, vec![(ms(0), 0), (ms(400), 1), (ms(5000), 1)]);
+        assert!(!left_without_path(switched).await);
+        // Every path ends with the connection itself.
+        assert!(!left_without_path(told(near, vec![(ms(0), 1), (ms(0), 0)])).await);
+        // A later loss gets a grace of its own.
+        let t0 = tokio::time::Instant::now();
+        let again = told(near, vec![(ms(0), 0), (ms(400), 1), (ms(200), 0)]).chain(silent());
+        assert!(left_without_path(again).await);
+        assert_eq!(t0.elapsed(), ms(600) + PATHLESS_GRACE);
+
+        // A far peer needs longer for its two round trips.
+        let far = told(ms(400), vec![(ms(0), 1), (ms(10), 0), (ms(800), 1)]);
+        assert!(!left_without_path(far).await);
+        for (rtt, grace) in [(400, ms(1200)), (5000, PATHLESS_GRACE_MAX)] {
+            let t0 = tokio::time::Instant::now();
+            assert!(left_without_path(told(ms(rtt), vec![(ms(0), 0)]).chain(silent())).await);
+            assert_eq!(t0.elapsed(), grace);
+        }
     }
 
     /// Review (p2p-restart-auth): a minute of timed-out dials was silent.
