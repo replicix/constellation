@@ -49,6 +49,9 @@ pub struct Unshipped {
     /// Operations another node answered that the log does not show yet
     /// ([`Meta::forwarded_awaiting_log`], without the replays).
     pub awaiting_log: u64,
+    /// Changes kept on this node that are not in the log and that nobody
+    /// ships (`aside`): deleting the store deletes them.
+    pub kept: u64,
 }
 
 impl Unshipped {
@@ -88,7 +91,16 @@ impl std::fmt::Display for Unshipped {
             "{} journal rows, {} chunks not uploaded, {} operations to run again, {} \
              transactions held for other nodes, {} answered operations not in the log yet",
             self.journal, self.uploads, self.replays, self.held_for_others, self.awaiting_log
-        )
+        )?;
+        if self.kept > 0 {
+            write!(
+                f,
+                ", {} kept change(s), which nobody ships: do not delete the state directory \
+                 (see `constellation kept-aside`; they cannot be cleared yet)",
+                self.kept
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -275,6 +287,9 @@ impl Meta {
             held_for_others: streamed.count() as u64 + held.total(),
             held_releases: held.placed_ends + held.sticky_ends.values().sum::<u64>(),
             awaiting_log: answered.iter().filter(|(_, kind)| awaiting(kind)).count() as u64,
+            kept: self
+                .kept_aside_count_at(&r)?
+                .saturating_add(self.kept_aside_waiting_at(&r)?.0),
         };
         Ok((unshipped, held.sticky_ends))
     }
@@ -389,6 +404,9 @@ impl Meta {
         for guard in r.iter(&self.backup_tail) {
             let (key, value) = guard.into_inner()?;
             let (slot, idx) = super::backup::decode_tail_key(&key)?;
+            if idx < self.tail_from(slot) {
+                continue;
+            }
             if let Some(gen) = super::backup::gen_of_deleg_slot(slot) {
                 // (Kept until the generation ends, in the log or not.)
                 if logged.0 != gen {

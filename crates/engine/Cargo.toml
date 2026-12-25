@@ -64,6 +64,8 @@ async-trait = "0.1"
 zeroize = "1.9.0"
 # `test-util`'s `snapshot::test_manager` keeps its node cache in a temp dir.
 tempfile = { workspace = true, optional = true }
+# The free space of the store's disk (`node::free_bytes`).
+libc.workspace = true
 
 [dev-dependencies]
 # A GC round's grace period passes at once in the tests.

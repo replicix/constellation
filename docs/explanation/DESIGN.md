@@ -2464,7 +2464,10 @@ epoch marker (with `TailFollowsThrough`, so readers know the predecessor's
 tail comes back after it, and how far it reaches), re-ships its backup tail —
 the contiguous prefix its hold reached — deduplicated by rid and led by each
 transaction's identity (`TailOf`), keeps its copy of what it re-shipped as a
-member copy until the log carries the identities, and opens. What the
+member copy until the log carries the identities, and opens. A row that any
+node removes without the log having its change is kept on that node, listed and
+exportable, never replayed
+([ADR-140](DECISIONS.md#adr-140-a-change-the-log-does-not-have-is-kept-on-the-node-that-had-it)). What the
 requesters and subscribers of the old tenure hold of those rows (a shadow
 answered as committed, a transaction streamed as committed) is not rolled
 back: it retires when the re-ship reaches it; the successor's own such

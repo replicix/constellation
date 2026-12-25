@@ -1118,6 +1118,34 @@ fn export_keeps_a_dead_daemons_unshipped_changes_and_does_not_retire_it() {
     }
 }
 
+/// A store that holds nothing but a kept change is not an empty one.
+#[test]
+fn export_keeps_a_store_with_a_kept_change() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    let url = f.manager.entry("fs").unwrap().unwrap().s3;
+    let (store, _) = f.rt.block_on(f.manager.open(&url, None)).unwrap();
+    let id =
+        f.rt.block_on(constellation_store_s3::claim_node_id(store.inner().clone()))
+            .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.kv_set("node_id", &id.to_string()).unwrap();
+    meta.keep_a_change_for_tests().unwrap();
+    drop(meta);
+    let e = f.export("fs", false, &gone()).unwrap_err();
+    assert!(e.message.contains("1 kept change"), "{e:?}");
+    kept(&f, &dir, "fs");
+    // The operator's own decision still deletes it.
+    let notes = f.export("fs", true, &gone()).unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| matches!(n, ExportNote::Discarded(w) if w.contains("kept change"))),
+        "{notes:?}"
+    );
+}
+
 /// A dead node that still has the root lease is not retired, forced or not: nobody
 /// knows yet what ends with it. Once the lease is given back it is. (Fails before: it
 /// was retired, and its lease fenced.)

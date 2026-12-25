@@ -1995,6 +1995,27 @@ See [Configuration](../configuration.md) for parsing rules.
 
 ## Troubleshooting
 
+### Kept changes
+
+The log says "a change is not in the shared log and is kept on this node", or
+`status.kept_aside` is set. The program that made the change may have been told
+that it succeeded ([ADR-140](../../explanation/DECISIONS.md#adr-140-a-change-the-log-does-not-have-is-kept-on-the-node-that-had-it)).
+An entry can also be no loss: the file system may have the change already.
+
+- **Keep the state directory** of the node while it holds any. Nothing clears
+  them yet.
+- `constellation kept-aside <fs>` lists them: operation and path, the node that
+  made the change and the node that keeps it, and the size of the entry.
+- `constellation kept-aside <fs> --export <id> --to <new file>` writes a file's
+  content as the change had it (`--ino` if the change wrote several files). The
+  content must still be in the bucket or in this node's cache.
+- Both need the node's daemon. After a `leave`, which prints the list before it
+  ends, keep the folder; reading it without a daemon comes with a later version.
+- Compare with the file system and make again what is missing. Nothing does it
+  for you.
+- `status.kept_aside.not_yet_judged` counts rows the holder says it shipped that
+  this node has not read in the log yet.
+
 ### A claim waits for a lost group's tail
 
 `status.lease.waiting_for_group` is set: the lease of `epoch` listed

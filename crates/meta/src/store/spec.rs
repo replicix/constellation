@@ -1062,6 +1062,9 @@ fn reship_order(tails: &[(TailArgs, Vec<crate::BackupTx>)]) -> Vec<(usize, usize
     order
 }
 
+/// The tail row re-journaled under an identity: its place and records.
+type Rebuilt = ((u64, u64), Vec<LogRecord>);
+
 /// A drop of a held change: the gate journals none.
 fn is_drop(rec: &LogRecord) -> bool {
     matches!(rec, LogRecord::DropHeld { .. })
@@ -7212,6 +7215,31 @@ impl Meta {
         records: &[LogRecord],
         pending: &TouchSet,
     ) -> Result<SegmentApplied, MetaError> {
+        let applied =
+            self.apply_shipped_rows_tx(own, seq, epoch, through, rows, origins, records, pending)?;
+        // (After the commit: what the backup's trim takes as applied.)
+        if self.backup_tail_top.lock().unwrap().is_some() || self.has_tail_marks() {
+            self.shipped_now.lock().unwrap().note(records);
+        }
+        // (The segment is applied: a failed trim only leaves rows stored.)
+        if let Err(e) = self.backup_drop_marked() {
+            tracing::warn!(error = %e, "trimming the backup tail failed");
+        }
+        Ok(applied)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_shipped_rows_tx(
+        &self,
+        own: bool,
+        seq: u64,
+        epoch: u64,
+        through: u64,
+        rows: &[u64],
+        origins: &[(u64, u64)],
+        records: &[LogRecord],
+        pending: &TouchSet,
+    ) -> Result<SegmentApplied, MetaError> {
         let prev_applied = crate::store::applied_pos_at(&self.db.read_tx(), &self.local)?;
         let first_of_epoch = prev_applied.is_none_or(|pos| pos.epoch < epoch);
         let mut tx = self.db.write_tx();
@@ -9163,14 +9191,19 @@ impl Meta {
                 )
             }))
         .then(|| self.hold_deleg_gate());
+        let marks = self.mark_writes();
         let mut tx = self.db.write_tx();
         let held_since_ms = self.wait_clock_ms();
         let tenure = strand.map_or_else(|| self.holder_epoch(), |args| args.epoch);
         if !tails.is_empty() && tenure != 0 && self.carried_before_tx(&tx, tenure, tails)? {
-            crate::store::backup::backup_clear_tx(&mut tx, self)?;
+            // (Judged: the journal may have some of them still, and an entry
+            // goes once the log has its change.)
+            crate::store::backup::backup_clear_tx(&mut tx, self, &Default::default())?;
             tx.commit()?;
             *lock(&self.backup_tail_floor) = None;
             *lock(&self.backup_tail_top) = None;
+            self.forget_tail_marks();
+            drop(marks);
             return Ok(ReshipReport {
                 carried_before: true,
                 ..Default::default()
@@ -9269,6 +9302,13 @@ impl Meta {
         let mut applied: Vec<&[LogRecord]> = Vec::new();
         let mut seen: HashSet<(u64, u64)> = HashSet::new();
         let mut in_stream: HashMap<(u64, u64), &[LogRecord]> = HashMap::new();
+        // The tails' rows that `in_stream` and `seen` were filled from, to tell
+        // whether a second copy of one is carried on as well.
+        let mut stream_at: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+        let mut rebuilt: HashMap<(u64, u64), Rebuilt> = HashMap::new();
+        // The rows of the tails this gate carries on itself, by (epoch, first
+        // seq): the others are judged as the tails go.
+        let mut carried_on: HashSet<(u64, u64)> = HashSet::new();
         let hold_of = |(_, txs): &(TailArgs, Vec<crate::BackupTx>)| {
             super::backup::contiguous_hold(txs.iter().map(|x| (x.first, x.last)))
         };
@@ -9322,6 +9362,8 @@ impl Meta {
             // (An own append that leaves its place has a step of its own.)
             let is_own = plan.is_own.get(&(ti, i)).copied();
             if is_own == Some(true) {
+                // (This node's journal or stream has it.)
+                carried_on.insert((t.epoch, bt.first));
                 continue;
             }
             if bt.last > t.through {
@@ -9348,6 +9390,10 @@ impl Meta {
                 }
                 report.tail_beyond_gap += 1;
                 let replayable = plan.ungated_past.contains(&(t.epoch, bt.first));
+                let stays = (
+                    report.tail_beyond_gap_own_append,
+                    report.beyond_gap_replayed.len(),
+                );
                 self.classify_beyond_gap_tx(
                     &tx,
                     t,
@@ -9357,16 +9403,38 @@ impl Meta {
                     &queued_now,
                     &mut report,
                 )?;
+                // (One that stays in the journal or is queued to run again is
+                // carried on. Whatever else it was classed as, only the log's
+                // content says the change is in: `aside` asks when the tail
+                // goes.)
+                if (
+                    report.tail_beyond_gap_own_append,
+                    report.beyond_gap_replayed.len(),
+                ) != stays
+                {
+                    carried_on.insert((t.epoch, bt.first));
+                }
                 continue;
             }
             // ADR-51: an identity an earlier epoch's tail re-journaled
             // already is not journaled twice.
             let ident =
                 crate::store::member::tail_identity(&bt.records).unwrap_or((t.epoch, bt.first));
+            let body = match bt.records.first() {
+                Some(LogRecord::TailOf { .. }) => &bt.records[1..],
+                _ => &bt.records[..],
+            };
             if !seen.insert(ident) {
                 report.tail_dedup += 1;
+                if rebuilt
+                    .get(&ident)
+                    .is_some_and(|(at, b)| b == body && carried_on.contains(at))
+                {
+                    carried_on.insert((t.epoch, bt.first));
+                }
                 continue;
             }
+            rebuilt.insert(ident, ((t.epoch, bt.first), body.to_vec()));
             // The log carries the transaction itself: a copy that outlived its
             // epoch, of a row shipped ahead of one the tenure held.
             if in_log {
@@ -9389,6 +9457,7 @@ impl Meta {
                     ident = ?ident,
                     "a row of the sealed tail was rolled back by a drop-held in the log; not re-shipped"
                 );
+                carried_on.insert((t.epoch, bt.first));
                 report.tail_retired += 1;
                 continue;
             }
@@ -9399,6 +9468,7 @@ impl Meta {
                     origin = ?bt.origin,
                     "a row of the sealed tail is this node's own append of it; left in place"
                 );
+                carried_on.insert((t.epoch, bt.first));
                 report.tail_same_row += 1;
                 continue;
             }
@@ -9409,6 +9479,7 @@ impl Meta {
                     "a drop-held of the sealed tail is not in the log: its dropper lost the lease \
                      before deciding; the drop never happened"
                 );
+                carried_on.insert((t.epoch, bt.first));
                 report.tail_drop_fenced += 1;
                 continue;
             }
@@ -9417,12 +9488,20 @@ impl Meta {
             if bt.origin.0 != 0 && is_own.is_none() {
                 match in_stream.get(&bt.origin) {
                     Some(first) if same_row(first, &bt.records) => {
+                        // (Without a tail's row first, the journal has it.)
+                        if stream_at
+                            .get(&bt.origin)
+                            .is_none_or(|at| carried_on.contains(at))
+                        {
+                            carried_on.insert((t.epoch, bt.first));
+                        }
                         report.tail_dedup += 1;
                         continue;
                     }
                     Some(_) => note_other_content(&mut report, bt.origin, t.epoch, bt.first),
                     None => {
                         in_stream.insert(bt.origin, &bt.records);
+                        stream_at.insert(bt.origin, (t.epoch, bt.first));
                     }
                 }
             }
@@ -9478,6 +9557,7 @@ impl Meta {
                                 rid = ?r,
                                 "a row of the sealed tail is this node's own journal row; left in place"
                             );
+                            carried_on.insert((t.epoch, bt.first));
                             report.tail_same_row += 1;
                             continue;
                         }
@@ -9554,6 +9634,7 @@ impl Meta {
                     },
                     other => other,
                 })?;
+            carried_on.insert((t.epoch, bt.first));
             journaled.push((bt.origin, one));
             applied.push(&bt.records);
             // This node's journal holds the row now; the group's copy
@@ -9604,7 +9685,7 @@ impl Meta {
             // holds the strand above set on them go (ADR-57).
             self.release_reshipped_tx(&mut tx, &tail_idents)?;
             report.tail_applied = journaled.len();
-            crate::store::backup::backup_clear_tx(&mut tx, self)?;
+            crate::store::backup::backup_clear_tx(&mut tx, self, &carried_on)?;
             let carried = format!("{tenure}:{}", tails_text(tails));
             kv_set_tx(&mut tx, &self.local, KV_TAILS_CARRIED, &carried);
         }
@@ -9717,6 +9798,11 @@ impl Meta {
         if !tails.is_empty() {
             *self.backup_tail_floor.lock().unwrap() = None;
             *self.backup_tail_top.lock().unwrap() = None;
+            self.forget_tail_marks();
+        }
+        // (Before the flush to disk: `status` need not wait for that.)
+        drop(marks);
+        if !tails.is_empty() {
             for ((gen, idx), one) in journaled {
                 one.staged.drain_into(self.usage_tracker());
                 one.moved.drain_into(self.usage_tracker());

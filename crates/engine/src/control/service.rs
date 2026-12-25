@@ -322,6 +322,134 @@ impl EngineControl {
         }
     }
 
+    /// What `status` shows of the kept changes. A read that fails says
+    /// so: never "nothing".
+    fn kept_aside_status(&self) -> Option<api::KeptAsideStatus> {
+        const SHOWN: usize = 50;
+        let list = self.kept_aside();
+        let (count, bytes) = self.meta.kept_aside_size();
+        let mut error = None;
+        let changes: Vec<String> = match list {
+            Ok(list) => (list.entries.iter().take(SHOWN))
+                .map(|e| {
+                    let what = e.changes.join(", ");
+                    format!("{}:{}:{}-{} {what}", e.kept_on, e.epoch, e.first, e.last)
+                })
+                .collect(),
+            Err(e) => {
+                error = Some(e.to_string());
+                Vec::new()
+            }
+        };
+        let (not_yet_judged, not_yet_judged_bytes) =
+            self.meta.kept_aside_waiting_size().unwrap_or_else(|e| {
+                error = Some(e.to_string());
+                (0, 0)
+            });
+        let any = count > 0 || not_yet_judged > 0 || error.is_some();
+        any.then_some(api::KeptAsideStatus {
+            count,
+            not_yet_judged,
+            not_yet_judged_bytes,
+            bytes,
+            changes,
+            error,
+        })
+    }
+
+    /// What a node that has just left says of the changes it keeps: the
+    /// daemon ends now, and nothing can list them until the next version.
+    fn kept_after_leave(&self) -> String {
+        let folder = "do not delete its state directory (listing and exporting them without a \
+                      running node comes with the next version)";
+        match self.kept_aside() {
+            Ok(list) if list.entries.is_empty() && list.not_yet_judged == 0 => String::new(),
+            Ok(list) => {
+                let mut out = format!(
+                    "\n{} kept change(s) stay on this node and are not in the shared log: {folder}",
+                    list.entries.len()
+                );
+                if list.not_yet_judged > 0 {
+                    out.push_str(&format!(
+                        "\n{} more were not judged: the log was not read far enough",
+                        list.not_yet_judged
+                    ));
+                }
+                for e in &list.entries {
+                    out.push_str(&format!("\n  {}", e.changes.join(", ")));
+                }
+                out
+            }
+            Err(e) => {
+                format!("\nwhether changes are kept on this node cannot be read ({e}): {folder}")
+            }
+        }
+    }
+
+    /// `node.kept_aside`.
+    pub(crate) fn kept_aside(&self) -> Result<api::KeptAsideList, ControlError> {
+        let entries = self
+            .meta
+            .kept_aside()
+            .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?;
+        let entries = entries.into_iter().map(|e| api::KeptAsideEntry {
+            id: e.id,
+            kept_on: self.node_id,
+            origin: e.origin,
+            size: e.size,
+            epoch: e.epoch,
+            first: e.first,
+            last: e.last,
+            at_ms: e.at_ms,
+            refused: e.refused,
+            changes: e.changes,
+        });
+        let not_yet_judged = self
+            .meta
+            .kept_aside_waiting()
+            .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?;
+        Ok(api::KeptAsideList {
+            not_yet_judged,
+            entries: entries.collect(),
+        })
+    }
+
+    /// The manifest of the file (`ino`, where there is more than one) that the
+    /// change `id` wrote: the last, where it wrote it more than once.
+    pub(crate) fn kept_aside_manifest(
+        &self,
+        id: &str,
+        ino: Option<u64>,
+    ) -> Result<Vec<u8>, ControlError> {
+        let records = self
+            .meta
+            .kept_aside_records(id)
+            .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?
+            .ok_or_else(|| ControlError::not_found(format!("no kept change {id}")))?;
+        let mut files = std::collections::BTreeMap::new();
+        for record in records {
+            if let constellation_meta::LogRecord::WriteManifest { ino, manifest, .. } = record {
+                files.insert(ino, manifest);
+            }
+        }
+        if let Some(ino) = ino {
+            return files.remove(&ino).ok_or_else(|| {
+                ControlError::not_found(format!("change {id} wrote no content to inode {ino}"))
+            });
+        }
+        if files.len() > 1 {
+            let inos: Vec<_> = files.keys().collect();
+            return Err(ControlError::invalid(format!(
+                "change {id} wrote more than one file: name the inode, one of {inos:?}"
+            )));
+        }
+        files.into_values().next().ok_or_else(|| {
+            ControlError::not_found(format!(
+                "change {id} wrote no file content: it is what `kept-aside` lists"
+            ))
+        })
+    }
+
     /// `node.unshipped`. A read that fails is an error, never "nothing".
     pub(crate) fn unshipped(&self) -> Result<api::UnshippedReport, ControlError> {
         let held = self
@@ -333,6 +461,7 @@ impl EngineControl {
             uploads: held.uploads,
             replays: held.replays,
             held_for_others: held.held_for_others,
+            kept: held.kept,
             awaiting_log: held.awaiting_log,
         })
     }
@@ -476,6 +605,7 @@ impl EngineControl {
         let damaged = self.staging_budget.damaged_files();
         let staging_damaged_latest = damaged.latest.iter().map(|ino| self.name_of(*ino));
         api::StatusReport {
+            kept_aside: self.kept_aside_status(),
             gc: self.gc_status(),
             handover: self.host.handover_status(),
             fs_uuid: self.fs_uuid.clone(),
@@ -1728,6 +1858,7 @@ impl EngineControl {
                         .block_on(receive)
                         .map_err(|_| "leave task stopped".to_string())?
                 })?;
+                let detail = detail + &self.kept_after_leave();
                 self.departed
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 // Unmount after the response is on the wire: the control

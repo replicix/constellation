@@ -13,7 +13,7 @@
 //! rows move here, in the key range `MEMBER_COPY_BASE + epoch` of the
 //! `backup_tail` keyspace (apart from the tail this node holds as a backup:
 //! [`Meta::backup_trim`] drops every older epoch of that tail and
-//! [`Meta::backup_clear`] wipes it, both on events unrelated to a member
+//! [`Meta::backup_end_tail`] wipes it, both on events unrelated to a member
 //! copy), with `local["member_copy:{epoch}"]` = `config_version:through`.
 //! A claimant that seals the epoch (`SealTail`) is answered from here.
 //!
@@ -734,6 +734,40 @@ fn log_settled_backup_tx(
     Ok(below_settled_floor_tx(r, meta, (epoch, first), ie, None)?.then_some(true))
 }
 
+/// Whether a claim's marker left the row of identity `(ie, ij)` out of the
+/// old tail: past its `through`, or below the floor of a claim without one.
+pub(crate) fn left_out_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    place: (u64, u64),
+    (ie, ij): (u64, u64),
+) -> Result<bool, MetaError> {
+    if kv_u64(r, meta, &through_key(ie))?.is_some_and(|t| ij > t) {
+        return Ok(true);
+    }
+    below_settled_floor_tx(r, meta, place, ie, None)
+}
+
+/// The journal seq of `epoch` the log this replica applied has passed.
+pub(crate) fn log_passed_through_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+) -> Result<u64, MetaError> {
+    let applied =
+        super::applied_pos_at(r, &meta.local)?.map_or(
+            0,
+            |p| {
+                if p.epoch == epoch {
+                    p.jseq
+                } else {
+                    0
+                }
+            },
+        );
+    Ok(applied.max(kv_u64(r, meta, &shipped_key(epoch))?.unwrap_or(0)))
+}
+
 /// Whether a claim whose marker is in the log carries the journal of `epoch` as far as
 /// `place`, whatever it says of the own epoch of the row there ([`CarriedEnds::has`]).
 fn place_carried_tx(
@@ -966,7 +1000,9 @@ pub(crate) fn drop_settled_rows_tx(
                     kept_holes.push(row.tx.first);
                     continue;
                 }
-                tx.remove(&meta.backup_tail, tail_key(member_epoch(e), row.tx.first));
+                let why = super::aside::Why::Settled(&Default::default());
+                let key = tail_key(member_epoch(e), row.tx.first);
+                super::aside::discard_tx(tx, meta, key, e, &row, why)?;
                 // (A record-less hole carries no row: nothing is lost.)
                 if by_floor && row.class.gated() && !row.tx.records.is_empty() {
                     warn_gated_row_lost(e, &row);
@@ -990,7 +1026,7 @@ pub(crate) fn drop_settled_rows_tx(
                 left += 1;
                 continue;
             }
-            tx.remove(&meta.backup_tail, tail_key(member_epoch(e), first));
+            super::aside::drop_hole_tx(tx, meta, tail_key(member_epoch(e), first))?;
             meta.release_row_tx(tx, member_epoch(e), first);
             dropped += 1;
         }
@@ -2321,7 +2357,7 @@ fn sweep_settled_holes_tx(
         let first = row.tx.first;
         let passed = max.is_some_and(|m| first <= m) || holed.contains(&first);
         if passed && !live_above.is_some_and(|live| live > first) {
-            tx.remove(&meta.backup_tail, tail_key(member_epoch(epoch), first));
+            super::aside::drop_hole_tx(tx, meta, tail_key(member_epoch(epoch), first))?;
             meta.release_row_tx(tx, member_epoch(epoch), first);
         }
     }
@@ -2353,6 +2389,8 @@ fn put_row_inner_tx(
     holed: Option<&mut Vec<u64>>,
 ) -> Result<bool, MetaError> {
     if log_settled_tx(&*tx, meta, epoch, row)? {
+        let why = super::aside::Why::Settled(&Default::default());
+        super::aside::judge_tx(tx, meta, epoch, row, why)?;
         tracing::debug!(
             epoch,
             first = row.tx.first,
@@ -2380,6 +2418,8 @@ fn put_row_inner_tx(
         rid = ?row.rid,
         "member copy row kept"
     );
+    // What the row that comes says, before a retired one is made a hole.
+    let came = &row.tx.records;
     // D2: a retired transaction is stored as a hole (and not held).
     let hole;
     let (row, retired) =
@@ -2397,12 +2437,13 @@ fn put_row_inner_tx(
             None => (row, false),
         };
     let key = tail_key(member_epoch(epoch), row.tx.first);
+    let incoming = row;
     let keep = match tx.get(&meta.backup_tail, &key)? {
         Some(v) => Some(crate::record::from_bytes_exact::<MemberTx>(&v)?),
         None => None,
     };
     let held_row = keep.as_ref().is_some_and(|old| !old.tx.records.is_empty());
-    let row = match keep {
+    let row = match keep.clone() {
         // (A row the strand adds to a copy that holds it already carries
         // more than the snapshot did: the class says what its client was
         // told.)
@@ -2413,14 +2454,35 @@ fn put_row_inner_tx(
         Some(old) if old.class.gated() && !row.class.gated() => old,
         _ => row.clone(),
     };
+    // The row with records the copy holds at this seq, where it says something
+    // else than the one that comes.
+    let held = keep.filter(|old| held_row && old.tx.records != *came);
     if row.tx.records.is_empty() {
         // (A hole that fills a copy's gap never replaces a row it holds with records;
         // a retired row's hole does, D2.)
         if retired && held_row {
-            tx.remove(&meta.backup_tail, key);
+            // (Another change under the number is not the one the `DropHeld`
+            // gave up.)
+            if let Some(old) = &held {
+                super::aside::judge_displaced_tx(tx, meta, epoch, old)?;
+            }
+            super::aside::drop_retired_tx(tx, meta, key)?;
         }
         put_hole_tx(tx, meta, epoch, &row)?;
     } else {
+        // Where two rows with records meet at one seq, the one not stored is
+        // judged.
+        if let Some(old) = held {
+            let lost = if row.tx.records == old.tx.records {
+                incoming
+            } else {
+                &old
+            };
+            if !lost.tx.records.is_empty() {
+                let why = super::aside::Why::LeftOut(&Default::default());
+                super::aside::judge_tx(tx, meta, epoch, lost, why)?;
+            }
+        }
         cut_holes_tx(tx, meta, epoch, row.tx.first, row.tx.last)?;
         tx.insert(&meta.backup_tail, key, postcard::to_allocvec(&row)?);
     }
@@ -2492,7 +2554,7 @@ fn cut_holes_tx(
             continue;
         }
         let key = tail_key(member_epoch(epoch), hole.tx.first);
-        tx.remove(&meta.backup_tail, key);
+        super::aside::drop_hole_tx(tx, meta, key)?;
         if hole.tx.first < first {
             put_hole_tx(tx, meta, epoch, &part(&hole, hole.tx.first, first - 1))?;
         }
@@ -2569,12 +2631,9 @@ pub(crate) fn fill_gaps_tx(
 
 fn drop_epoch_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, epoch: u64) -> Result<(), MetaError> {
     let e = member_epoch(epoch);
-    let keys: Vec<Vec<u8>> = tx
-        .range(&meta.backup_tail, tail_key(e, 0)..=tail_key(e, u64::MAX))
-        .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
-        .collect::<Result<_, _>>()?;
-    for k in keys {
-        tx.remove(&meta.backup_tail, k);
+    for row in rows_in(&*tx, meta, epoch)? {
+        let key = tail_key(e, row.tx.first);
+        super::aside::discard_tx(tx, meta, key, epoch, &row, super::aside::Why::Forgotten)?;
     }
     tx.remove(&meta.local, member_info_key(epoch).into_bytes());
     meta.release_slot_tx(tx, member_epoch(epoch))?;
@@ -2623,6 +2682,13 @@ pub(crate) fn member_rules_tx(
     meta: &Meta,
     f: &Facts<'_>,
 ) -> Result<MemberOutcome, MetaError> {
+    // (Nothing to judge and nothing open: no map.)
+    let now = if meta.has_member_copies() || meta.has_open_kept_aside() {
+        super::aside::Now::of(f.records)
+    } else {
+        Default::default()
+    };
+    super::aside::note_answered_tx(tx, meta, &now)?;
     let mut out = MemberOutcome::default();
     if !meta.has_member_copies() {
         return Ok(out);
@@ -2691,6 +2757,9 @@ pub(crate) fn member_rules_tx(
                     && !abandoned.contains(&e)
                     && log_carries_tx(&*tx, meta, e, ident, last, &row.tx.records)?);
             if covered {
+                // (Covered by its seq or identity: its requests' outcomes
+                // say whether the log has this row or another one.)
+                super::aside::judge_tx(tx, meta, e, &row, super::aside::Why::Settled(&now))?;
                 meta.release_row_tx(tx, member_epoch(e), first);
                 // The log carries the row, and a row with records above it
                 // may stay (one shipped ahead of a deferred one, confirmed
@@ -2753,10 +2822,15 @@ pub(crate) fn member_rules_tx(
                     }
                     continue;
                 }
-                if !row.class.is_singleton() && super::spec::queue_abandoned_tx(tx, meta, &row)? {
+                let why = if !row.class.is_singleton()
+                    && super::spec::queue_abandoned_tx(tx, meta, &row)?
+                {
                     out.abandoned += 1;
-                }
-                tx.remove(&meta.backup_tail, key);
+                    super::aside::Why::Queued
+                } else {
+                    super::aside::Why::LeftOut(&now)
+                };
+                super::aside::discard_tx(tx, meta, key, e, &row, why)?;
                 meta.release_abandoned_row_tx(tx, member_epoch(e), first);
                 continue;
             }
@@ -2792,7 +2866,8 @@ pub(crate) fn member_rules_tx(
                 None => None,
             };
             if judged && end.is_some_and(|through| ident.1 > through) {
-                tx.remove(&meta.backup_tail, key);
+                let why = super::aside::Why::LeftOut(&now);
+                super::aside::discard_tx(tx, meta, key, e, &row, why)?;
                 meta.release_row_tx(tx, member_epoch(e), first);
                 out.dropped += 1;
                 continue;
@@ -2800,7 +2875,8 @@ pub(crate) fn member_rules_tx(
             if !through_of.contains_key(&ident.0)
                 && below_settled_floor_tx(&*tx, meta, (e, first), ident.0, floor_here)?
             {
-                tx.remove(&meta.backup_tail, key);
+                let why = super::aside::Why::LeftOut(&now);
+                super::aside::discard_tx(tx, meta, key, e, &row, why)?;
                 if row.class.gated() {
                     warn_gated_row_lost(e, &row);
                     meta.release_abandoned_row_tx(tx, member_epoch(e), first);
@@ -2815,7 +2891,8 @@ pub(crate) fn member_rules_tx(
                 && !follows.contains(&e)
                 && (row.class.is_archive() || row.class.is_singleton() || row.class.is_final())
             {
-                tx.remove(&meta.backup_tail, key);
+                let why = super::aside::Why::LeftOut(&now);
+                super::aside::discard_tx(tx, meta, key, e, &row, why)?;
                 meta.release_row_tx(tx, member_epoch(e), first);
                 out.dropped += 1;
                 continue;
@@ -2837,7 +2914,8 @@ pub(crate) fn member_rules_tx(
                     .iter()
                     .any(|r| matches!(r, LogRecord::DropHeld { .. }))
             {
-                tx.remove(&meta.backup_tail, key);
+                let why = super::aside::Why::LeftOut(&now);
+                super::aside::discard_tx(tx, meta, key, e, &row, why)?;
                 meta.release_row_tx(tx, member_epoch(e), first);
                 out.dropped += 1;
                 continue;
@@ -2897,14 +2975,14 @@ pub(crate) fn member_rules_tx(
                 left += 1;
                 continue;
             }
-            tx.remove(&meta.backup_tail, key);
+            super::aside::drop_hole_tx(tx, meta, key)?;
         }
         for (key, first) in retire_holes {
             if live_above.is_some_and(|live| live > first) {
                 left += 1;
                 continue;
             }
-            tx.remove(&meta.backup_tail, key);
+            super::aside::drop_hole_tx(tx, meta, key)?;
             meta.release_row_tx(tx, member_epoch(e), first);
             // (A hole kept by coverage and retired here is counted as
             // dropped, though the row it stands for was carried by the log:
@@ -3142,7 +3220,7 @@ impl Meta {
         let r = self.db.read_tx();
         for guard in r.range(
             &self.backup_tail,
-            tail_key(epoch, 0)..=tail_key(epoch, u64::MAX),
+            tail_key(epoch, self.tail_from(epoch))..=tail_key(epoch, u64::MAX),
         ) {
             let (_, v) = guard.into_inner()?;
             let row: BackupTx = crate::record::from_bytes_exact(&v)?;
@@ -3249,7 +3327,7 @@ impl Meta {
         tx: &mut SingleWriterWriteTx,
         journal_seqs: &[u64],
     ) -> Result<(), MetaError> {
-        if !self.has_member_copies() || journal_seqs.is_empty() {
+        if journal_seqs.is_empty() || !(self.has_member_copies() || self.has_open_kept_aside()) {
             return Ok(());
         }
         let mut records: Vec<LogRecord> = Vec::new();
@@ -3257,13 +3335,22 @@ impl Meta {
         for seq in journal_seqs {
             if let Some(v) = tx.get(&self.journal_ks, super::journal::seq_key(*seq))? {
                 let rec = LogRecord::from_postcard(&v)?;
-                if matches!(rec, LogRecord::TailOf { .. }) {
+                if matches!(
+                    rec,
+                    LogRecord::TailOf { .. }
+                        | LogRecord::Completed { .. }
+                        | LogRecord::Refused { .. }
+                ) {
                     records.push(rec);
                 }
             }
             if let Some(h) = super::local::get_journal_tx_head(&*tx, self, *seq)? {
                 by_epoch.entry(h.epoch).or_default().push(*seq);
             }
+        }
+        if !self.has_member_copies() {
+            let now = super::aside::Now::of(&records);
+            return super::aside::note_answered_tx(tx, self, &now);
         }
         if by_epoch.is_empty() {
             by_epoch.insert(0, Vec::new());

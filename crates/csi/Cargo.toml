@@ -50,6 +50,7 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
 [dev-dependencies]
+constellation-meta = { workspace = true, features = ["test-util"] }
 replicix-csi-common = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 # Paused time for the rotation-retry backoff test.

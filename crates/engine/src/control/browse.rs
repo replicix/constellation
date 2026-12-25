@@ -220,6 +220,17 @@ impl ControlVfs {
         })
     }
 
+    /// `node.kept_aside_export`: the file a manifest describes.
+    pub fn export(
+        &self,
+        manifest: &[u8],
+        sink: impl FnMut(bytes::Bytes) -> bool,
+    ) -> Result<(), ControlError> {
+        self.view
+            .export_manifest(manifest, sink)
+            .map_err(ControlError::failed)
+    }
+
     /// `browse.write`.
     #[allow(clippy::too_many_arguments)]
     pub fn write(

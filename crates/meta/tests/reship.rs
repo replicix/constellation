@@ -2730,3 +2730,39 @@ fn a_reshipped_tail_is_reported_once_it_can_be_read() {
     assert_eq!((report.tail_done, report.tail_applied), (1, 1));
     assert_eq!(*told.lock().unwrap(), vec![(ino(8), true)]);
 }
+
+/// Of two tails' rows under one identity only the first is journaled. A second
+/// one that says the same is carried with it; one that says something else is a
+/// change that goes with the tails, and is kept.
+#[test]
+fn a_second_copy_that_differs_from_the_one_carried_on_is_kept() {
+    for (other, kept) in [("a", 0), ("b", 1)] {
+        let meta = Meta::open_in_memory().unwrap();
+        let done = |seq| LogRecord::Completed { rid: rid(2, seq) };
+        let named = LogRecord::TailOf {
+            epoch: EPOCH_PREV,
+            jseq: 1,
+            last: 2,
+        };
+        let seq = if other == "a" { 1 } else { 9 };
+        let earlier = [tx(1, 2, vec![create(ROOT_INO, "a", ino(1)), done(1)])];
+        let later = [tx(
+            1,
+            3,
+            vec![named, create(ROOT_INO, other, ino(1)), done(seq)],
+        )];
+        let tails = [(EPOCH_PREV, &earlier[..]), (2, &later[..])].map(|(epoch, txs)| {
+            meta.backup_append(epoch, txs).unwrap();
+            constellation_meta::TailArgs {
+                epoch,
+                through: txs.iter().map(|t| t.last).max().unwrap(),
+                config_version: 3,
+                class: None,
+            }
+        });
+        let report = meta.reship_epochs_at_takeover(None, &tails).unwrap();
+        assert_eq!((report.tail_applied, report.tail_dedup), (1, 1), "{other}");
+        let entries = meta.kept_aside().unwrap();
+        assert_eq!(entries.len(), kept, "{other}: {entries:?}");
+    }
+}

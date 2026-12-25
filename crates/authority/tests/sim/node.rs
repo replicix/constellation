@@ -287,6 +287,8 @@ pub struct Shared {
     /// after every event.
     liveness: Mutex<Option<Liveness>>,
     pub conflict_copies: AtomicU64,
+    /// `NodeEnv::refused_replays`.
+    refused_replays: Arc<Mutex<HashSet<Rid>>>,
     /// Plan 43 C7-F: the length of every takeover floor this node armed
     /// (simulated ms from the event that set it to its end), and the end
     /// last seen.
@@ -568,6 +570,9 @@ pub struct NodeEnv {
     pub clock: Clock,
     pub commits: Arc<Mutex<Vec<CommitRecord>>>,
     pub in_doubt: InDoubtLog,
+    /// The rids whose replay was refused and went to the conflict copy (the
+    /// driver's `Action::ConflictCopy`), over every node and incarnation.
+    pub refused_replays: Arc<Mutex<HashSet<Rid>>>,
     /// ADR-57 P5: every delegate row a recall dropped from a root's journal
     /// (node, gen, idx, rid).
     pub recall_drops: RecallDrops,
@@ -953,6 +958,7 @@ impl NodeHandle {
             roster_seq: AtomicU64::new(0),
             liveness: Mutex::new(None),
             conflict_copies: AtomicU64::new(0),
+            refused_replays: env.refused_replays.clone(),
             floor_ms: Mutex::new(Vec::new()),
             floor_seen: AtomicI64::new(0),
             guard_seen: Mutex::new((0, 0, 0)),
@@ -5653,6 +5659,7 @@ impl Driver {
                 } => {
                     tracing::warn!(node = self.id, ?rid, reason, "conflict copy");
                     self.shared.conflict_copies.fetch_add(1, Ordering::SeqCst);
+                    self.shared.refused_replays.lock().unwrap().insert(rid);
                     let _ = self.tx.send(Event::ConflictCopyDone {
                         queue_seq,
                         ok: true,

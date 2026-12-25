@@ -107,7 +107,11 @@ pub fn open_existing_replica(db_path: &std::path::Path) -> Result<Option<Meta>> 
     }
     match Meta::open(db_path) {
         Ok(meta) => {
-            if meta.kv_get("node_id")?.is_some() || meta.unshipped_work()?.is_some() {
+            if meta.kv_get("node_id")?.is_some()
+                || meta.unshipped_work()?.is_some()
+                || meta.kept_aside_count()? > 0
+                || meta.kept_aside_waiting()? > 0
+            {
                 return Ok(Some(meta));
             }
             drop(meta);

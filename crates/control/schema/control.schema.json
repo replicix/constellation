@@ -5235,6 +5235,175 @@
       "type": "object"
     },
     "JsonValue": {},
+    "KeptAsideEntry": {
+      "description": "One kept change (`node.kept_aside`).",
+      "properties": {
+        "at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "changes": {
+          "description": "Operation and path, such as `create /a` or `rename /a -> /b`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "epoch": {
+          "description": "The lease epoch and the journal seqs the change had.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "first": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "description": "Names the entry to the export.",
+          "type": "string"
+        },
+        "kept_on": {
+          "description": "The node that keeps it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "origin": {
+          "default": null,
+          "description": "The node whose program made the change, where the entry says.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "refused": {
+          "description": "The log refused the request since.",
+          "type": "boolean"
+        },
+        "size": {
+          "description": "What the entry takes on the keeping node's disk.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "kept_on",
+        "size",
+        "epoch",
+        "first",
+        "last",
+        "at_ms",
+        "refused",
+        "changes"
+      ],
+      "type": "object"
+    },
+    "KeptAsideExportParams": {
+      "description": "`node.kept_aside_export`: the bytes of one file as the change wrote it.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "ino": {
+          "default": null,
+          "description": "Which file, where the change wrote more than one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "KeptAsideList": {
+      "description": "`node.kept_aside`.",
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/KeptAsideEntry"
+          },
+          "type": "array"
+        },
+        "not_yet_judged": {
+          "default": 0,
+          "description": "As in `status.kept_aside`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "type": "object"
+    },
+    "KeptAsideStatus": {
+      "description": "`status.kept_aside`.",
+      "properties": {
+        "bytes": {
+          "description": "What the entries take of the state directory's disk.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changes": {
+          "description": "The first of them, as `node:epoch:first-last operation path`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "default": null,
+          "description": "What could not be read; the counts are then not complete.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "not_yet_judged": {
+          "default": 0,
+          "description": "Changes the holder says it shipped that this node has not read in the\nlog yet: not judged, so neither listed nor known to be there.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "not_yet_judged_bytes": {
+          "default": 0,
+          "description": "What those take of the state directory's disk: it grows while the node\ndoes not keep up with the log.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "count",
+        "bytes",
+        "changes"
+      ],
+      "type": "object"
+    },
     "KernelInvalStatus": {
       "description": "What the node's kernel cache invalidator did since start.",
       "properties": {
@@ -11132,6 +11301,18 @@
           "$ref": "#/$defs/InboxStatus",
           "description": "Plan 30 §M13: the S3 inbox (forwarding without P2P)."
         },
+        "kept_aside": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeptAsideStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Kept changes: not in the shared log, held on this node: see\n`kept-aside`."
+        },
         "kernel_inval": {
           "$ref": "#/$defs/KernelInvalStatus",
           "description": "Plan 30 §M7: the kernel cache invalidations this node writes."
@@ -11935,6 +12116,13 @@
         },
         "journal": {
           "description": "Journal rows.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kept": {
+          "default": 0,
+          "description": "Changes kept on this node that nobody ships (`node.kept_aside`):\ndeleting its state directory deletes them.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -13294,6 +13482,28 @@
         "$ref": "#/$defs/HandoffReport"
       },
       "streaming": "none"
+    },
+    "node.kept_aside": {
+      "min_role": "viewer",
+      "mutating": false,
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/KeptAsideList"
+      },
+      "streaming": "none"
+    },
+    "node.kept_aside_export": {
+      "min_role": "admin",
+      "mutating": false,
+      "params": {
+        "$ref": "#/$defs/KeptAsideExportParams"
+      },
+      "result": {
+        "$ref": "#/$defs/StreamEnd"
+      },
+      "streaming": "chunks"
     },
     "node.leave": {
       "min_role": "admin",

@@ -716,6 +716,10 @@ impl Engine {
             Some(meta) => meta,
             None => Meta::open(&db_path)?,
         });
+        // (Warned once the kept changes take a tenth of what is free.)
+        if let Some(free) = free_bytes(&db_path) {
+            meta.set_kept_aside_warn(free / 10);
+        }
         let known_id: Option<u64> = meta
             .kv_get("node_id")?
             .map(|id| id.parse().context("corrupt node_id in state dir"))
@@ -3847,6 +3851,23 @@ fn remove_live_subtree(meta: &Meta, view: &View, path: &str) -> Result<()> {
     run(MutateOp::Rmdir { parent, name })
 }
 
+/// The bytes free to this process on the disk of `path`, where the system says.
+fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated string and `stat` is writable for one
+    // `statvfs`, which the call fills where it returns 0.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the call above returned 0, so it wrote the whole struct.
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::useless_conversion)]
+    let (blocks, size) = (u64::from(stat.f_bavail), u64::from(stat.f_frsize));
+    Some(blocks.saturating_mul(size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3864,6 +3885,13 @@ mod tests {
         let said = departed(&meta, "gone".into()).to_string();
         assert!(said.contains(LEFT_STORE_HOLDS), "{said}");
         assert!(!said.contains(LEFT_STORE_EMPTY), "{said}");
+        // A kept change alone is something the store holds.
+        let dir = tempfile::tempdir().unwrap();
+        let meta = Meta::open(dir.path().join("meta.db")).unwrap();
+        meta.keep_a_change_for_tests().unwrap();
+        let said = departed(&meta, "gone".into()).to_string();
+        assert!(said.contains(LEFT_STORE_HOLDS), "{said}");
+        assert!(said.contains("do not delete"), "{said}");
     }
     use crate::control::{ControlHost, HostView};
     use crate::{EngineHost, EngineProfile, FsId, P2pMode, ResourceBudget, ViewQos};

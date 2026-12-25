@@ -8,7 +8,7 @@
 //! with the same epoch fencing — so "the state derived from the durable
 //! log" is computed by production code, not by a second implementation.
 
-use super::history::NsRet;
+use super::history::{HistEvt, NsOp, NsRet};
 use super::node::CommitRecord;
 use constellation_authority::{segment, BeyondGapClass, BeyondGapNote, Replica, Seq, Stats};
 use constellation_meta::{LogRecord, Meta, Rid};
@@ -284,6 +284,107 @@ pub fn check_commits(commits: &[CommitRecord], oracle: &Oracle) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// What [`check_dropped_are_kept`] found of the answered changes that are not
+/// in the log and that no node stores.
+#[derive(Debug, Default)]
+pub struct Dropped {
+    /// Taken by a power loss: a node's own unsynced rows are gone with it,
+    /// and not judged here.
+    pub power_lost_unkept: usize,
+    /// Refused on replay and kept as a conflict copy.
+    pub kept_as_copy: usize,
+    /// Unlinks refused `ENOENT`: the name is gone, as answered.
+    pub unlinks_already_gone: usize,
+    /// Refused on replay with no copy made (`recovery::conflict_copy` makes
+    /// none of a rename or an exchange), by kind: nothing keeps them.
+    pub refused_without_copy: BTreeMap<&'static str, Vec<Rid>>,
+}
+
+/// An answered change that is not in the log and that no node still stores as
+/// what it was (journal, tail, copy, replay queue) was dropped: some node must
+/// then keep it. `refused_replays`: the rids whose replay was refused and
+/// went to the conflict copy; a change that is gone for any other reason has
+/// no excuse here.
+pub fn check_dropped_are_kept(
+    events: &[HistEvt],
+    lost_on_power_loss: &std::collections::HashSet<Rid>,
+    oracle: &Oracle,
+    stored: &std::collections::HashSet<Rid>,
+    aside: &std::collections::HashSet<Rid>,
+    refused_replays: &std::collections::HashSet<Rid>,
+    // Whether the directory a name lives in is there. The clients make and
+    // remove no directories, so one there at the end was there all along.
+    parent_present: &dyn Fn(&str) -> bool,
+) -> Result<Dropped, String> {
+    let ops: HashMap<Rid, &NsOp> = events
+        .iter()
+        .filter_map(|e| match e {
+            HistEvt::Invoke { rid, op, .. } => Some((*rid, op)),
+            HistEvt::Return { .. } => None,
+        })
+        .collect();
+    let mut gone: Vec<Rid> = events
+        .iter()
+        .filter_map(|e| match e {
+            HistEvt::Return {
+                rid,
+                ret: NsRet::Ok,
+                ..
+            } => Some(*rid),
+            _ => None,
+        })
+        .filter(|rid| {
+            oracle.completed.get(rid).copied().unwrap_or(0) == 0
+                && !stored.contains(rid)
+                && !aside.contains(rid)
+        })
+        .collect();
+    // The lowest unexplained rid is reported: the same text on every run.
+    gone.sort_unstable();
+    let mut found = Dropped::default();
+    for rid in gone {
+        let refused = oracle.refused_at.get(&rid).map(|(_, ret)| *ret);
+        let replay_refused = refused_replays.contains(&rid);
+        // Open (ADR-140): a rename or exchange refused on replay was
+        // answered and takes no effect, and gets no copy. That class is
+        // counted here and printed by the caller, not asserted: main loses
+        // the same requests, and ADR-105, which keeps them as records, turns
+        // the assertion on. It is told apart by its cause, the refused
+        // replay; the same change gone any other way is red.
+        let without_copy = match (ops.get(&rid), refused) {
+            (Some(NsOp::Create(_) | NsOp::Link(..)), _) if replay_refused => {
+                found.kept_as_copy += 1;
+                continue;
+            }
+            // `unlink` answers `ENOENT` for a missing dentry and nothing
+            // else (another file under the name is unlinked, a directory is
+            // `EISDIR`). A missing parent is a missing dentry too, and is
+            // not "gone, as answered": the parent must be there.
+            (Some(NsOp::Unlink(name)), Some(NsRet::Enoent)) if parent_present(name) => {
+                found.unlinks_already_gone += 1;
+                continue;
+            }
+            (Some(NsOp::Rename(..)), Some(_)) if replay_refused => Some("rename"),
+            (Some(NsOp::Exchange(..)), Some(_)) if replay_refused => Some("exchange"),
+            _ => None,
+        };
+        if let Some(kind) = without_copy {
+            found
+                .refused_without_copy
+                .entry(kind)
+                .or_default()
+                .push(rid);
+        } else if lost_on_power_loss.contains(&rid) {
+            found.power_lost_unkept += 1;
+        } else {
+            return Err(format!(
+                "rid {rid:?} returned success, is not in the log, and no node keeps it"
+            ));
+        }
+    }
+    Ok(found)
 }
 
 /// No rid completes twice in the log; an op that returned success

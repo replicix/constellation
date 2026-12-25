@@ -411,6 +411,10 @@ config or runtime dir, and refuses when one of those host dirs cannot be
 located — a row written before names were checked (`mount ..` registered
 `..`) must not take every other name's state with it.
 
+[Kept changes](durability-and-failover.md#kept-changes) count as content of
+the store: `export` refuses while there are any. List and export them first,
+while the daemon runs.
+
 The state dir must go: it is name-keyed now, so leaving it behind would
 make a later `mount NAME` reopen a replica that already recorded
 "left the cluster" and refuse to remount.

@@ -59,6 +59,8 @@ mod streams;
 #[cfg(test)]
 mod ack_tests;
 #[cfg(test)]
+mod kept_aside_tests;
+#[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
 mod ping_tests;
@@ -664,6 +666,8 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
     register_ping(r, move || engine.runtime_stalled(), PING_FAILS_AFTER);
     unary::<NodeStatus>(r, svc, |s, _, _| Ok(s.node_status()));
     unary::<NodeUnshipped>(r, svc, |s, _, _| s.unshipped());
+    unary::<NodeKeptAside>(r, svc, |s, _, _| s.kept_aside());
+    streams::register_kept_aside_export(r, svc);
     unary::<NodeReintegrate>(r, svc, |s, _, _| ack(s.reintegrate()));
     unary::<NodeLeave>(r, svc, |s, _, p| ack(s.leave(p.node_id, p.force)));
     unary::<NodeSetWriteMode>(r, svc, |s, _, p| ack(s.set_write_mode(&p.mode)));

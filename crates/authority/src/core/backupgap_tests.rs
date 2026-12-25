@@ -2456,3 +2456,54 @@ fn a_peer_hovering_around_the_backup_budget_ends_the_roots_own_grant_once() {
     assert_eq!((listings, listed), (1, vec![2]), "listed once, for good");
     assert_eq!(p.h.core.stats.root_own_final_beside_backup, 0);
 }
+
+/// A row trimmed on the holder's word that the backup has not read in the log
+/// is hidden, not gone; sent again, it is simply stored. Another row under its
+/// number leaves the hidden one to be judged, and kept: the log lacks it.
+#[test]
+fn a_row_sent_again_below_the_trimmed_mark_loses_no_hidden_one() {
+    for other in [false, true] {
+        let mut p = Pair::new();
+        let first = p.row(2);
+        p.give_backup(first.clone());
+        let tip = p.b.meta.backup_tail(1).unwrap().last().unwrap().last;
+
+        // The holder says it shipped through the row; no segment reaches the
+        // backup.
+        let mut said = first.clone();
+        match &mut said {
+            PeerMsg::BackupAppend {
+                from, through, txs, ..
+            } => {
+                (*from, *through) = (tip + 1, tip);
+                txs.clear();
+            }
+            other => panic!("{other:?}"),
+        }
+        p.give_backup(said);
+        assert!(p.b.meta.backup_tail(1).unwrap().is_empty());
+        // (The holder's first row too: its segment did not reach the backup.)
+        assert_eq!(p.b.meta.kept_aside_waiting().unwrap(), 2);
+
+        let mut again = first.clone();
+        if let (true, PeerMsg::BackupAppend { txs, .. }) = (other, &mut again) {
+            for r in &mut txs[0].records {
+                if let LogRecord::Completed { rid } = r {
+                    rid.seq += 100;
+                }
+            }
+        }
+        // (A core that has heard of the shipping stores no row below it again;
+        // one started anew goes by what the append says.)
+        p.restart_backup();
+        let sent = match &again {
+            PeerMsg::BackupAppend { txs, .. } => txs.clone(),
+            other => panic!("{other:?}"),
+        };
+        p.give_backup(again);
+        assert_eq!(p.b.meta.backup_tail(1).unwrap(), sent, "other {other}");
+        assert_eq!(p.b.meta.kept_aside_waiting().unwrap(), 1, "the first row");
+        let kept = p.b.meta.kept_aside().unwrap();
+        assert_eq!(kept.len(), usize::from(other), "{kept:?}");
+    }
+}

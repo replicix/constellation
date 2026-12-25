@@ -827,6 +827,10 @@ pub struct UnshippedReport {
     pub held_for_others: u64,
     /// Operations another node answered that the log does not show yet.
     pub awaiting_log: u64,
+    /// Changes kept on this node that nobody ships (`node.kept_aside`):
+    /// deleting its state directory deletes them.
+    #[serde(default)]
+    pub kept: u64,
 }
 
 impl UnshippedReport {
@@ -853,10 +857,21 @@ pub fn pending_line(unshipped: Option<&UnshippedReport>) -> String {
         .filter(|(count, _)| *count > 0)
         .map(|(count, what)| format!("{count} {what}"))
         .collect();
-    if left.is_empty() {
-        return "nothing pending".into();
+    let waiting = (!left.is_empty()).then(|| format!("not in S3 yet: {}", left.join(", ")));
+    match (waiting, kept_line(held.kept)) {
+        (None, None) => "nothing pending".into(),
+        (Some(line), None) | (None, Some(line)) => line,
+        (Some(waiting), Some(kept)) => format!("{waiting}; {kept}"),
     }
-    format!("not in S3 yet: {}", left.join(", "))
+}
+
+fn kept_line(kept: u64) -> Option<String> {
+    (kept > 0).then(|| {
+        format!(
+            "{kept} kept change(s), which nobody ships: do not delete the state directory \
+             (see `constellation kept-aside`; they cannot be cleared yet)"
+        )
+    })
 }
 
 impl std::fmt::Display for UnshippedReport {
@@ -866,7 +881,11 @@ impl std::fmt::Display for UnshippedReport {
             "{} journal rows, {} chunks not uploaded, {} operations to run again, {} \
              transactions held for other nodes, {} answered operations not in the log yet",
             self.journal, self.uploads, self.replays, self.held_for_others, self.awaiting_log
-        )
+        )?;
+        match kept_line(self.kept) {
+            Some(line) => write!(f, ", {line}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1042,6 +1061,10 @@ pub struct StatusReport {
     pub readdir: ReaddirStatus,
     /// Plan 30 §M7: the kernel cache invalidations this node writes.
     pub kernel_inval: KernelInvalStatus,
+    /// Kept changes: not in the shared log, held on this node: see
+    /// `kept-aside`.
+    #[serde(default)]
+    pub kept_aside: Option<KeptAsideStatus>,
 }
 
 /// What the node's kernel cache invalidator did since start.
@@ -4296,6 +4319,68 @@ pub struct BrowseReadParams {
     pub offset: u64,
     #[serde(default)]
     pub length: Option<u64>,
+}
+
+/// `status.kept_aside`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptAsideStatus {
+    pub count: u64,
+    /// Changes the holder says it shipped that this node has not read in the
+    /// log yet: not judged, so neither listed nor known to be there.
+    #[serde(default)]
+    pub not_yet_judged: u64,
+    /// What those take of the state directory's disk: it grows while the node
+    /// does not keep up with the log.
+    #[serde(default)]
+    pub not_yet_judged_bytes: u64,
+    /// What the entries take of the state directory's disk.
+    pub bytes: u64,
+    /// The first of them, as `node:epoch:first-last operation path`.
+    pub changes: Vec<String>,
+    /// What could not be read; the counts are then not complete.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One kept change (`node.kept_aside`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptAsideEntry {
+    /// Names the entry to the export.
+    pub id: String,
+    /// The node that keeps it.
+    pub kept_on: u64,
+    /// The node whose program made the change, where the entry says.
+    #[serde(default)]
+    pub origin: Option<u64>,
+    /// What the entry takes on the keeping node's disk.
+    pub size: u64,
+    /// The lease epoch and the journal seqs the change had.
+    pub epoch: u64,
+    pub first: u64,
+    pub last: u64,
+    pub at_ms: i64,
+    /// The log refused the request since.
+    pub refused: bool,
+    /// Operation and path, such as `create /a` or `rename /a -> /b`.
+    pub changes: Vec<String>,
+}
+
+/// `node.kept_aside`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptAsideList {
+    pub entries: Vec<KeptAsideEntry>,
+    /// As in `status.kept_aside`.
+    #[serde(default)]
+    pub not_yet_judged: u64,
+}
+
+/// `node.kept_aside_export`: the bytes of one file as the change wrote it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptAsideExportParams {
+    pub id: String,
+    /// Which file, where the change wrote more than one.
+    #[serde(default)]
+    pub ino: Option<u64>,
 }
 
 /// `browse.write`: write `data` at `offset`. One bounded call per slice

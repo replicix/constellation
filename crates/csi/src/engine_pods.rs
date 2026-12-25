@@ -3667,6 +3667,23 @@ mod tests {
         assert!(!meta.journal_is_empty().unwrap());
     }
 
+    /// An identity whose store holds nothing but a kept change is not removed.
+    #[tokio::test]
+    async fn a_spent_identity_with_a_kept_change_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let identities = root.path().join("node-identity");
+        let plugin = plugin_at(root.path()).await;
+        let dir = identities.join("unit-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+        meta.keep_a_change_for_tests().unwrap();
+        drop(meta);
+        let e = plugin.forget_unit("unit-a").await.unwrap_err();
+        assert!(e.message.contains("1 kept change"), "{}", e.message);
+        plugin.sweep_spent().await;
+        assert_eq!(entries(&identities).len(), 1);
+    }
+
     fn entries(dir: &std::path::Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()

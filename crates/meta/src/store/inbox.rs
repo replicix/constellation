@@ -197,6 +197,19 @@ pub(crate) fn completed_outcome_tx(
     }
 }
 
+/// `rid`'s outcome if it is the log's (position 0: written only by an applied
+/// segment, never by this node's own journal).
+pub(crate) fn log_outcome_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    rid: Rid,
+) -> Result<Option<CompletedOutcome>, MetaError> {
+    if outcome_position_tx(r, meta, rid)? != Some(0) {
+        return Ok(None);
+    }
+    completed_outcome_tx(r, meta, rid)
+}
+
 /// The position of `rid`'s `completed` row: this node's journal seq, 0 for an
 /// outcome from the log.
 fn outcome_position_tx(r: &impl Readable, meta: &Meta, rid: Rid) -> Result<Option<u64>, MetaError> {

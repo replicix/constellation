@@ -252,6 +252,11 @@ pub(crate) struct FaultState {
     noted: Mutex<Noted>,
     /// The record as the open found or left it.
     record: Mutex<Option<Record>>,
+    /// The kept changes (`super::aside`): how many, and their bytes on
+    /// disk. A full disk is told with them.
+    pub(crate) aside: (AtomicU64, AtomicU64),
+    /// The bytes of them past which a warning is due (0: the default).
+    pub(crate) aside_warn_at: AtomicU64,
     /// The bound of a wait outside a step, ms plus one (0: not set).
     wait_ms: AtomicU64,
     #[cfg(any(test, feature = "test-util"))]
@@ -337,8 +342,18 @@ impl FaultState {
                 false
             }
         };
+        let (kept, bytes) = (&self.aside.0, &self.aside.1);
+        let (kept, bytes) = (kept.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed));
+        let aside = match kept {
+            0 => String::new(),
+            n => format!(
+                " {n} kept changes take {bytes} bytes in {}; nothing deletes them to make \
+                 room. Free space on that disk and change nothing inside that folder.",
+                self.dir.display()
+            ),
+        };
         self.die(&format!(
-            "{fault}{more}; the store is fenced (recorded: {recorded}). {}",
+            "{fault}{more}; the store is fenced (recorded: {recorded}).{aside} {}",
             fault.row.advice(&self.dir)
         ))
     }

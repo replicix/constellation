@@ -194,11 +194,15 @@ pub(crate) fn hole_tail_rolled_back_tx(
     Ok(holed)
 }
 
-/// [`Meta::backup_clear`] in the caller's transaction. The caller resets
+/// Forget the holder's tail rows, in the caller's transaction, keeping aside
+/// what nothing carries on (`aside`). `carried`: at a claimant's gate, the
+/// rows (epoch, first seq) it carries on itself: re-journaled, kept in its
+/// journal, queued to run again, or retired by the log. The caller resets
 /// `backup_tail_floor` once the transaction has committed.
 pub(crate) fn backup_clear_tx(
     tx: &mut fjall::SingleWriterWriteTx,
     meta: &Meta,
+    carried: &std::collections::HashSet<(u64, u64)>,
 ) -> Result<(), MetaError> {
     // The holder's tail only: the keys from `MEMBER_COPY_BASE` up are
     // the member copies and, past them, the delegates' streams this
@@ -208,18 +212,48 @@ pub(crate) fn backup_clear_tx(
     // its acknowledgement fell to 0 for good, the delegate re-sent
     // and was answered short in a loop, and its client's op waited
     // for a segment no holder was left to ship).
-    let keys: Vec<Vec<u8>> = tx
-        .range(
-            &meta.backup_tail,
-            tail_key(0, 0)..tail_key(super::member::MEMBER_COPY_BASE, 0),
-        )
-        .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
-        .collect::<Result<_, _>>()?;
-    for k in keys {
-        tx.remove(&meta.backup_tail, k);
+    let mut rows: Vec<(Vec<u8>, u64, BackupTx)> = Vec::new();
+    for guard in tx.range(
+        &meta.backup_tail,
+        tail_key(0, 0)..tail_key(super::member::MEMBER_COPY_BASE, 0),
+    ) {
+        let (k, v) = guard.into_inner()?;
+        let (e, _) = decode_tail_key(&k)?;
+        rows.push((k.to_vec(), e, crate::record::from_bytes_exact(&v)?));
+    }
+    for (k, e, t) in rows {
+        let why = if carried.contains(&(e, t.first)) {
+            super::aside::Why::Queued
+        } else {
+            super::aside::Why::OldTail
+        };
+        let row = super::member::MemberTx::from_backup(t);
+        super::aside::discard_tx(tx, meta, k, e, &row, why)?;
+    }
+    // (With the rows go their marks. The caller forgets them after its
+    // commit.)
+    for (epoch, _) in meta.marks() {
+        tx.remove(&meta.local, mark_key(epoch).into_bytes());
     }
     tx.remove(&meta.local, KV_BACKUP_ROLE.as_bytes().to_vec());
     Ok(())
+}
+
+/// A test's step between `backup_drop_marked` reading a mark and its
+/// transaction.
+#[cfg(test)]
+pub(crate) type Hook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_DROP_TX: std::cell::RefCell<Option<Hook>> = Default::default();
+}
+
+#[cfg(test)]
+fn run_before_drop_tx() {
+    if let Some(hook) = BEFORE_DROP_TX.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// Whom this node backs (persisted).
@@ -319,6 +353,13 @@ fn outside_of(hole: &BackupTx, rows: &[(u64, u64)]) -> Vec<BackupTx> {
     };
     parts.into_iter().map(part).collect()
 }
+
+/// The key of the mark of `epoch`'s tail (`local`).
+fn mark_key(epoch: u64) -> String {
+    format!("{MARK_PREFIX}{epoch}")
+}
+
+const MARK_PREFIX: &str = "backup_mark:";
 
 impl Meta {
     // ---------------------------------------------------------- holder
@@ -451,9 +492,10 @@ impl Meta {
         txs: &[BackupTx],
     ) -> Result<Vec<BackupTx>, MetaError> {
         let mut stored: Vec<BackupTx> = Vec::new();
+        // (A hidden row counts as gone, as for every reader.)
         for guard in tx.range(
             &self.backup_tail,
-            tail_key(epoch, 0)..=tail_key(epoch, u64::MAX),
+            tail_key(epoch, self.tail_from(epoch))..=tail_key(epoch, u64::MAX),
         ) {
             let (_, v) = guard.into_inner()?;
             stored.push(crate::record::from_bytes_exact(&v)?);
@@ -464,7 +506,7 @@ impl Meta {
             if parts[..] == [hole.clone()] {
                 continue;
             }
-            tx.remove(&self.backup_tail, tail_key(epoch, hole.first));
+            super::aside::drop_hole_tx(tx, self, tail_key(epoch, hole.first))?;
             for part in parts {
                 let key = tail_key(epoch, part.first);
                 tx.insert(&self.backup_tail, key, postcard::to_allocvec(&part)?);
@@ -498,6 +540,22 @@ impl Meta {
         Ok(rows)
     }
 
+    /// Remove a stored span that an append's hole or transaction covers.
+    fn discard_span_tx(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx,
+        epoch: u64,
+        key: Vec<u8>,
+        old: BackupTx,
+    ) -> Result<(), MetaError> {
+        if old.records.is_empty() {
+            return super::aside::drop_hole_tx(tx, self, key);
+        }
+        let why = super::aside::Why::Settled(&Default::default());
+        let old = super::member::MemberTx::from_backup(old);
+        super::aside::discard_tx(tx, self, key, epoch, &old, why)
+    }
+
     fn backup_append_inner(
         &self,
         epoch: u64,
@@ -521,6 +579,7 @@ impl Meta {
         // 2): from the floor of this epoch, or from this batch's lowest key
         // if that is lower; past this epoch, nothing of it is left.
         let lowest = txs.iter().map(|t| t.first).min().unwrap_or(0);
+        let _marks = self.mark_writes();
         let probe_from = match *self.backup_tail_floor.lock().unwrap() {
             Some((e, _)) if e > epoch => None,
             Some((e, f)) if e == epoch => Some(f.min(lowest)),
@@ -551,7 +610,40 @@ impl Meta {
         // covers the rest).
         let holed = self.holes_for_retired_tx(&tx, epoch, txs)?;
         let hole_of = |i: usize| holed.as_ref().map(|h| &h[i]);
+        // The mark, lowered by what this batch sends again: a probe for a
+        // stored span never goes below it.
+        let marked = self.tail_from(epoch);
+        let mut from = marked;
         for (i, t) in txs.iter().enumerate() {
+            // Sent again from below the mark: the hidden rows from there on
+            // go, as if the trim had removed them, and the batch is stored as
+            // into a tail without them.
+            if t.first < from {
+                let mut hidden: Vec<(Vec<u8>, BackupTx)> = Vec::new();
+                for guard in tx.range(
+                    &self.backup_tail,
+                    tail_key(epoch, t.first)..tail_key(epoch, from),
+                ) {
+                    let (k, v) = guard.into_inner()?;
+                    hidden.push((k.to_vec(), crate::record::from_bytes_exact(&v)?));
+                }
+                for (k, old) in hidden {
+                    // (The very row sent again stays: the batch writes it.
+                    // Another one for its number goes, judged like any row
+                    // that does.)
+                    let again =
+                        (txs.iter()).any(|n| n.first == old.first && n.records == old.records);
+                    if old.records.is_empty() {
+                        super::aside::drop_hole_tx(&mut tx, self, k)?;
+                    } else if !again {
+                        let why = super::aside::Why::LeftOut(&Default::default());
+                        let old = super::member::MemberTx::from_backup(old);
+                        super::aside::discard_tx(&mut tx, self, k, epoch, &old, why)?;
+                    }
+                }
+                from = t.first;
+                top = None;
+            }
             // Past every stored span of the epoch (an append's steady
             // state): nothing to supersede, nothing that spans it.
             if top.is_some_and(|(e, last)| e == epoch && last < t.first) {
@@ -588,9 +680,12 @@ impl Meta {
                 inside.push((k.to_vec(), crate::record::from_bytes_exact(&v)?));
             }
             let below: Option<BackupTx> = match probe_from {
-                Some(from) if from < t.first => {
+                Some(probe) if probe.max(from) < t.first => {
                     match tx
-                        .range(&self.backup_tail, tail_key(epoch, from)..at.clone())
+                        .range(
+                            &self.backup_tail,
+                            tail_key(epoch, probe.max(from))..at.clone(),
+                        )
                         .next_back()
                     {
                         Some(guard) => {
@@ -618,6 +713,11 @@ impl Meta {
                     t.first,
                     t.last
                 );
+                // (Not stored; but the number may have been given out again,
+                // for a change the log does not have.)
+                let late = super::member::MemberTx::from_backup(t.clone());
+                let why = super::aside::Why::Settled(&Default::default());
+                super::aside::judge_tx(&mut tx, self, epoch, &late, why)?;
                 continue;
             }
             if t.records.is_empty() {
@@ -655,8 +755,8 @@ impl Meta {
                         t.first,
                         t.last
                     );
-                    for (k, _) in inside {
-                        tx.remove(&self.backup_tail, k);
+                    for (k, old) in inside {
+                        self.discard_span_tx(&mut tx, epoch, k, old)?;
                     }
                     tx.insert(
                         &self.backup_tail,
@@ -686,9 +786,18 @@ impl Meta {
             } else {
                 t
             };
-            for (k, _) in inside {
+            for (k, old) in inside {
                 if k != at {
-                    tx.remove(&self.backup_tail, k);
+                    self.discard_span_tx(&mut tx, epoch, k, old)?;
+                } else if !old.records.is_empty() && old.records != stored.records {
+                    // Other records at this seq (or a hole): the old row goes.
+                    let why = if stored.records.is_empty() {
+                        super::aside::Why::Settled(&Default::default())
+                    } else {
+                        super::aside::Why::LeftOut(&Default::default())
+                    };
+                    let old = super::member::MemberTx::from_backup(old);
+                    super::aside::judge_tx(&mut tx, self, epoch, &old, why)?;
                 }
             }
             tx.insert(&self.backup_tail, at, postcard::to_allocvec(stored)?);
@@ -700,7 +809,7 @@ impl Meta {
             if let Some(guard) = tx
                 .range(
                     &self.backup_tail,
-                    tail_key(epoch, 0)..=tail_key(epoch, u64::MAX),
+                    tail_key(epoch, from)..=tail_key(epoch, u64::MAX),
                 )
                 .next_back()
             {
@@ -721,7 +830,7 @@ impl Meta {
             let mut prev: Option<u64> = None;
             for guard in tx.range(
                 &self.backup_tail,
-                tail_key(epoch, 0)..=tail_key(epoch, u64::MAX),
+                tail_key(epoch, from)..=tail_key(epoch, u64::MAX),
             ) {
                 let (_, v) = guard.into_inner()?;
                 let o: BackupTx = crate::record::from_bytes_exact(&v)?;
@@ -735,7 +844,13 @@ impl Meta {
                 return Ok(TailAppend::Gap { acked });
             }
         }
+        if from != marked {
+            tx.insert(&self.local, mark_key(epoch).into_bytes(), from.to_string());
+        }
         tx.commit()?;
+        if from != marked {
+            self.set_tail_from(epoch, from);
+        }
         // A resend can land below the floor (from the contiguous
         // acknowledgement, under a batch held ahead of a gap).
         let mut floor = self.backup_tail_floor.lock().unwrap();
@@ -761,7 +876,7 @@ impl Meta {
         let mut prev: Option<u64> = None;
         for guard in r.range(
             &self.backup_tail,
-            tail_key(epoch, 0)..=tail_key(epoch, u64::MAX),
+            tail_key(epoch, self.tail_from(epoch))..=tail_key(epoch, u64::MAX),
         ) {
             let (_, v) = guard.into_inner()?;
             let t: BackupTx = crate::record::from_bytes_exact(&v)?;
@@ -784,7 +899,7 @@ impl Meta {
         let mut out = Vec::new();
         for guard in r.range(
             &self.backup_tail,
-            tail_key(epoch, 0)..=tail_key(epoch, u64::MAX),
+            tail_key(epoch, self.tail_from(epoch))..=tail_key(epoch, u64::MAX),
         ) {
             let (_, v) = guard.into_inner()?;
             out.push(crate::record::from_bytes_exact(&v)?);
@@ -805,7 +920,11 @@ impl Meta {
             &self.backup_tail,
             tail_key(0, 0)..tail_key(super::member::MEMBER_COPY_BASE, 0),
         ) {
-            let (_, v) = guard.into_inner()?;
+            let (k, v) = guard.into_inner()?;
+            let (epoch, first) = decode_tail_key(&k)?;
+            if first < self.tail_from(epoch) {
+                continue;
+            }
             out.push(crate::record::from_bytes_exact(&v)?);
         }
         Ok(out)
@@ -853,6 +972,7 @@ impl Meta {
         rows: &[u64],
         keep_older: bool,
     ) -> Result<usize, MetaError> {
+        let _marks = self.mark_writes();
         let mut floor = self.backup_tail_floor.lock().unwrap();
         let start = match *floor {
             Some(f) if f <= (epoch, u64::MAX) => tail_key(f.0, f.1),
@@ -862,16 +982,42 @@ impl Meta {
         let stop = rows.iter().copied().max().unwrap_or(0).max(through);
         let row_set: std::collections::BTreeSet<u64> = rows.iter().copied().collect();
         let mut tx = self.db.write_tx();
-        let mut doomed = Vec::new();
-        let mut holes: Vec<(Vec<u8>, u64, u64)> = Vec::new();
+        // How far the log this replica applied has come: a row that goes
+        // before that, on the holder's word, is judged once it is there.
+        let passed = super::member::log_passed_through_tx(&tx, self, epoch)?;
+        // Rows that go, and rows that stay as holes: judged (`aside`).
+        let mut doomed: Vec<(Vec<u8>, u64, BackupTx)> = Vec::new();
+        let mut holes: Vec<(Vec<u8>, u64, BackupTx)> = Vec::new();
         let mut survivor: Option<(u64, u64)> = None;
+        // Where the rows of `epoch` that stay hidden end, and the older epochs
+        // whose rows go.
+        let marked = self.tail_from(epoch);
+        let mut from = marked;
+        // Rows this trim hides: gone for every reader, like those it removes.
+        let mut hidden = 0;
+        // An older epoch's tail goes whole, its hidden rows too (they lie
+        // below the floor).
+        let older: Vec<(u64, u64)> = (self.marks().into_iter())
+            .filter(|(e, _)| !keep_older && *e < epoch)
+            .collect();
+        for (e, to) in &older {
+            for guard in tx.range(&self.backup_tail, tail_key(*e, 0)..tail_key(*e, *to)) {
+                let (k, v) = guard.into_inner()?;
+                doomed.push((k.to_vec(), *e, crate::record::from_bytes_exact(&v)?));
+            }
+        }
+        // (Counted when they were hidden.)
+        let counted = doomed.len();
         for guard in tx.range(&self.backup_tail, start..=tail_key(epoch, u64::MAX)) {
             let (k, v) = guard.into_inner()?;
             let (e, first) = decode_tail_key(&k)?;
             if e < epoch {
+                // (The holder's tails only: the copies and the delegates'
+                // streams lie above every epoch.)
                 match keep_older {
                     true => survivor = Some(survivor.map_or((e, first), |s| s.min((e, first)))),
-                    false => doomed.push(k.to_vec()),
+                    false if first < self.tail_from(e) => {}
+                    false => doomed.push((k.to_vec(), e, crate::record::from_bytes_exact(&v)?)),
                 }
                 continue;
             }
@@ -880,8 +1026,15 @@ impl Meta {
                 break;
             }
             let t: BackupTx = crate::record::from_bytes_exact(&v)?;
+            // Said shipped, and this node has not read the log that far: the
+            // row stays, below the mark.
+            if t.last <= through && t.last > passed && super::aside::changes_something(&t.records) {
+                from = from.max(t.last.saturating_add(1));
+                hidden += usize::from(first >= marked);
+                continue;
+            }
             if t.last <= through {
-                doomed.push(k.to_vec());
+                doomed.push((k.to_vec(), e, t));
             } else if row_set.contains(&t.last) {
                 // Shipped ahead of a row still deferred on the holder (above
                 // `through`): in the log, so not part of what a successor
@@ -894,7 +1047,7 @@ impl Meta {
                 // rows beyond a gap, never acknowledged, and a successor
                 // dropped them from its re-ship.
                 if !t.records.is_empty() {
-                    holes.push((k.to_vec(), t.first, t.last));
+                    holes.push((k.to_vec(), e, t));
                 }
                 survivor = Some(survivor.map_or((e, first), |s| s.min((e, first))));
             } else {
@@ -906,14 +1059,20 @@ impl Meta {
         // what the holder shipped through.
         *floor = Some(survivor.unwrap_or((epoch, through.saturating_add(1))));
         let n = doomed.len() + holes.len();
-        if n == 0 {
-            tx.rollback();
-            return Ok(0);
+        let now = self.shipped_now.lock().unwrap();
+        for (k, e, t) in doomed {
+            let row = super::member::MemberTx::from_backup(t);
+            let why = if e < epoch {
+                super::aside::Why::OldTail
+            } else {
+                now.why(&row)
+            };
+            super::aside::discard_tx(&mut tx, self, k, e, &row, why)?;
         }
-        for k in doomed {
-            tx.remove(&self.backup_tail, k);
-        }
-        for (k, first, last) in holes {
+        for (k, e, t) in holes {
+            let (first, last) = (t.first, t.last);
+            let row = super::member::MemberTx::from_backup(t);
+            super::aside::judge_tx(&mut tx, self, e, &row, now.why(&row))?;
             tx.insert(
                 &self.backup_tail,
                 k,
@@ -925,18 +1084,195 @@ impl Meta {
                 })?,
             );
         }
+        drop(now);
+        for (e, _) in &older {
+            tx.remove(&self.local, mark_key(*e).into_bytes());
+        }
+        if from != marked {
+            tx.insert(&self.local, mark_key(epoch).into_bytes(), from.to_string());
+        }
+        if n == 0 && from == marked && older.is_empty() {
+            tx.rollback();
+            return Ok(0);
+        }
         tx.commit()?;
+        for (e, _) in older {
+            self.set_tail_from(e, 0);
+        }
+        self.set_tail_from(epoch, from);
+        Ok(n + hidden - counted)
+    }
+
+    // ------------------------------------------------- the trimmed mark
+    //
+    // A trim on the holder's word can run ahead of this replica's log: the
+    // holder may have lost its journal and given such a number to another
+    // change (`aside`). Those rows are not removed then. The mark of their
+    // epoch hides them from every reader of the tail, as if they were gone,
+    // and they are judged and removed once the log here has passed them.
+    // No row is written a second time.
+
+    /// The first seq of `epoch`'s tail that is not hidden (0: none are).
+    /// Every reader of a tail starts here.
+    pub(crate) fn tail_from(&self, epoch: u64) -> u64 {
+        let marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.get(&epoch).copied().unwrap_or(0)
+    }
+
+    fn set_tail_from(&self, epoch: u64, from: u64) {
+        let mut marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
+        match from {
+            0 => marks.remove(&epoch),
+            _ => marks.insert(epoch, from),
+        };
+    }
+
+    fn marks(&self) -> Vec<(u64, u64)> {
+        let marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.iter().map(|(e, f)| (*e, *f)).collect()
+    }
+
+    /// [`Meta::backup_mark_writes`].
+    pub(crate) fn mark_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        (self.backup_mark_writes.lock()).unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn forget_tail_marks(&self) {
+        let mut marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.clear();
+    }
+
+    pub(crate) fn has_tail_marks(&self) -> bool {
+        let marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
+        !marks.is_empty()
+    }
+
+    /// The marks, at open.
+    pub(crate) fn load_tail_marks(&self) -> Result<(), MetaError> {
+        let number = |b: &[u8]| {
+            std::str::from_utf8(b)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| MetaError::Invalid("a mark of the backup tail".into()))
+        };
+        for guard in self
+            .db
+            .read_tx()
+            .prefix(&self.local, MARK_PREFIX.as_bytes())
+        {
+            let (k, v) = guard.into_inner()?;
+            let epoch = number(k.get(MARK_PREFIX.len()..).unwrap_or(&[]))?;
+            self.set_tail_from(epoch, number(&v)?);
+        }
+        Ok(())
+    }
+
+    /// The log here came further: judge and remove the hidden rows it has
+    /// passed.
+    pub(crate) fn backup_drop_marked(&self) -> Result<(), MetaError> {
+        for (epoch, _) in self.marks() {
+            let _marks = self.mark_writes();
+            let from = self.tail_from(epoch);
+            if from == 0 {
+                continue;
+            }
+            #[cfg(test)]
+            run_before_drop_tx();
+            let mut tx = self.db.write_tx();
+            let passed = super::member::log_passed_through_tx(&tx, self, epoch)?;
+            let over = super::applied_pos_at(&tx, &self.local)?.is_some_and(|p| p.epoch > epoch);
+            let mut gone: Vec<(Vec<u8>, BackupTx)> = Vec::new();
+            let mut left = false;
+            for guard in tx.range(&self.backup_tail, tail_key(epoch, 0)..tail_key(epoch, from)) {
+                let (k, v) = guard.into_inner()?;
+                let t: BackupTx = crate::record::from_bytes_exact(&v)?;
+                if !over && t.last > passed {
+                    left = true;
+                    break;
+                }
+                gone.push((k.to_vec(), t));
+            }
+            if gone.is_empty() && left {
+                tx.rollback();
+                continue;
+            }
+            let now = self.shipped_now.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, t) in gone {
+                let row = super::member::MemberTx::from_backup(t);
+                let why = if over {
+                    super::aside::Why::OldTail
+                } else {
+                    now.why(&row)
+                };
+                super::aside::discard_tx(&mut tx, self, k, epoch, &row, why)?;
+            }
+            drop(now);
+            if !left {
+                tx.remove(&self.local, mark_key(epoch).into_bytes());
+            }
+            tx.commit()?;
+            if !left {
+                self.set_tail_from(epoch, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every row with a change that a mark still hides, whether or not the
+    /// log here has passed it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hidden_tail_rows_for_tests(&self) -> Result<usize, MetaError> {
+        let r = self.db.read_tx();
+        let mut n = 0;
+        for (epoch, from) in self.marks() {
+            for guard in r.range(&self.backup_tail, tail_key(epoch, 0)..tail_key(epoch, from)) {
+                let t: BackupTx = crate::record::from_bytes_exact(&guard.into_inner()?.1)?;
+                n += usize::from(super::aside::changes_something(&t.records));
+            }
+        }
         Ok(n)
     }
 
-    /// Forget every tail row (the holder reconfigured this node out, the
-    /// lease moved on, or the tail has been re-shipped).
+    /// How many rows the holder said were shipped and wait for this node to
+    /// apply the log that far: not judged yet, so neither removed, nor listed
+    /// as kept, nor known to be in the log.
+    pub fn kept_aside_waiting(&self) -> Result<u64, MetaError> {
+        Ok(self.kept_aside_waiting_size()?.0)
+    }
+
+    /// Their number and the bytes they are stored in: a backup that falls
+    /// behind the log holds more of them.
+    pub fn kept_aside_waiting_size(&self) -> Result<(u64, u64), MetaError> {
+        self.kept_aside_waiting_at(&self.db.read_tx())
+    }
+
+    pub(crate) fn kept_aside_waiting_at(&self, r: &impl Readable) -> Result<(u64, u64), MetaError> {
+        let (mut n, mut bytes) = (0u64, 0u64);
+        for (epoch, from) in self.marks() {
+            let passed = super::member::log_passed_through_tx(r, self, epoch)?;
+            for guard in r.range(&self.backup_tail, tail_key(epoch, 0)..tail_key(epoch, from)) {
+                let v = guard.into_inner()?.1;
+                let t: BackupTx = crate::record::from_bytes_exact(&v)?;
+                if t.last > passed && super::aside::changes_something(&t.records) {
+                    n = n.saturating_add(1);
+                    bytes = bytes.saturating_add(v.len() as u64);
+                }
+            }
+        }
+        Ok((n, bytes))
+    }
+
+    /// Forget the role and its tail (the holder reconfigured this node out, or
+    /// the lease moved on). What the log does not show and no member copy has
+    /// is kept aside, whoever says that the rows are safe.
     pub fn backup_clear(&self) -> Result<(), MetaError> {
+        let _marks = self.mark_writes();
         *self.backup_tail_floor.lock().unwrap() = None;
         *self.backup_tail_top.lock().unwrap() = None;
         let mut tx = self.db.write_tx();
-        backup_clear_tx(&mut tx, self)?;
+        backup_clear_tx(&mut tx, self, &Default::default())?;
         tx.commit()?;
+        self.forget_tail_marks();
         Ok(())
     }
 
@@ -1193,7 +1529,7 @@ fn format_sealed_bodies(mut sealed: Vec<(u64, LeaseBody)>) -> String {
 /// the slots reach `base + (GEN_MAX_EPOCH << 32 | u32::MAX)`: past the
 /// member copies' and below `u64::MAX`, for every epoch that can mint
 /// (`deleg_backup_slot_never_meets_a_member_copy_slot`).
-const DELEG_BACKUP_BASE: u64 = 1 << 62;
+pub(super) const DELEG_BACKUP_BASE: u64 = 1 << 62;
 
 pub(crate) fn deleg_epoch(gen: u64) -> u64 {
     DELEG_BACKUP_BASE + gen
@@ -1272,7 +1608,14 @@ impl Meta {
         for t in txs {
             let bytes = postcard::to_allocvec(t)
                 .map_err(|e| MetaError::Invalid(format!("delegate tx: {e}")))?;
-            tx.insert(&self.backup_tail, tail_key(deleg_epoch(gen), t.idx), bytes);
+            let key = tail_key(deleg_epoch(gen), t.idx);
+            if let Some(v) = tx.get(&self.backup_tail, &key)? {
+                let old: super::DelegateTx = crate::record::from_bytes_exact(&v)?;
+                if old.records != t.records {
+                    super::aside::judge_delegate_tx(&mut tx, self, gen, &old)?;
+                }
+            }
+            tx.insert(&self.backup_tail, key, bytes);
         }
         tx.commit()?;
         self.deleg_backup_acked(gen, in_log)
@@ -1381,12 +1724,12 @@ impl Meta {
     pub fn deleg_backup_clear(&self, gen: u64) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         let e = deleg_epoch(gen);
-        let keys: Vec<Vec<u8>> = tx
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = tx
             .range(&self.backup_tail, tail_key(e, 0)..=tail_key(e, u64::MAX))
-            .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
+            .map(|g| g.into_inner().map(|(k, v)| (k.to_vec(), v.to_vec())))
             .collect::<Result<_, _>>()?;
-        for k in keys {
-            tx.remove(&self.backup_tail, k);
+        for (k, v) in rows {
+            super::aside::discard_delegate_tx(&mut tx, self, gen, k, &v)?;
         }
         // The rows are in the log: the reads a deposition held for them go.
         self.release_slot_tx(&mut tx, e)?;
@@ -1487,7 +1830,7 @@ pub(crate) fn injected_read_fault() -> Result<(), MetaError> {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-mod read_fault {
+pub(crate) mod read_fault {
     use crate::MetaError;
 
     thread_local! {
@@ -1500,7 +1843,7 @@ mod read_fault {
         APPEND_HITS.with(|c| c.set(c.get() + 1));
     }
 
-    pub(super) fn check() -> Result<(), MetaError> {
+    pub(in crate::store) fn check() -> Result<(), MetaError> {
         let skipped = SKIP.with(|c| {
             let n = c.get();
             c.set(n.saturating_sub(1));

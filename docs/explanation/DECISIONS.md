@@ -13241,3 +13241,58 @@ them. It is told in the node's log with its epoch and number and counted in
 **Rejected**: an identity in each such record, or making each of them harmless
 when said twice (a grant and a release are only wrong because of what followed);
 a check in the fold (the log would mean something else to each version of it).
+
+## ADR-140: A change the log does not have is kept on the node that had it
+
+**Status**: decided on 2026-12-25 (chunk asidecut).
+
+**Context**: a node that holds another copy of a change (a backup's tail, a
+member copy) removes it when a claim leaves it out, when the holder says it has
+shipped its number, or when a later epoch moves on. If the log does not have the
+change, that was its end, without a word, although a program may have been told
+it succeeded: a holder that lost the end of its journal answers again under the
+same numbers, and a backup whose copy was short takes over.
+
+**Decision**: every removal of a stored row is judged against the log. A row
+with a change that the log does not have moves to a list in the node's store,
+its *kept changes*, in the same transaction. A row the holder says it shipped,
+and that this node has not read in the log yet, is only marked: every reader of
+the copy passes over it, and it is removed once the node has read that far. No
+row is written a second time; `status.kept_aside` shows how many rows wait and
+the space they take. Nothing applies the list
+by itself. `status.kept_aside` shows the count, the size and the number still
+waiting, `constellation kept-aside` lists the entries and exports a file's
+content. An entry goes only when the log shows its change.
+
+The list has no limit: one would delete again. A warning is logged once it
+passes 1 GiB (or a tenth of the free space, if that is less), and a store that
+stops on a full disk names it.
+
+An entry refers to content by its chunks and holds no file data. **Before chunk
+deletion in the bucket is turned on, the list must count as a root**; a chunk not
+yet uploaded is never evicted locally.
+
+**Consequences**: the list also holds changes that no program was told of. A
+node's state directory must be kept while it holds any: every place that
+deletes one (the CSI plugin, `fs export`, a replica no node claimed) counts
+them as content of the store, and `--force` or the forced-delete annotation
+remain the operator's own decision. They do not hold up an unmount or a leave.
+No command removes one yet. A node that has left runs no daemon, so its list
+cannot be read until a later version; keep its folder. This does not stop a
+change being lost from the log: it keeps it on the node it was on. Changes of a
+node's own that its power loss destroyed are not covered, nor is a node that
+never held a copy.
+
+This is not `status.held.set_aside`, which lists replayed operations that
+were refused.
+
+**Open**: a change that was answered and is then refused on replay, and for
+which no conflict copy is made (a rename, an exchange, an xattr change), took
+no effect and is only logged. The list does not cover it: it is kept once
+ADR-105 keeps refused changes as records. The sim counts and prints these;
+with ADR-105 they become failures. Likewise open: a row under a number a
+`DropHeld` retired, given out again with another change, is listed where it
+gives way to the retired one, and not where it goes any other way.
+
+**Rejected**: replaying the entries (a later change could hit something else);
+a size limit.

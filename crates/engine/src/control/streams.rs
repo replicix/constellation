@@ -15,7 +15,9 @@
 
 use super::{blocking, EngineControl};
 use bytes::Bytes;
-use constellation_control::methods::{BrowseRead, EventsSubscribe, NodeLogsTail, StatsSubscribe};
+use constellation_control::methods::{
+    BrowseRead, EventsSubscribe, NodeKeptAsideExport, NodeLogsTail, StatsSubscribe,
+};
 use constellation_control::proto::types::{ControlEvent, StatsSample, StatusReport};
 use constellation_control::proto::{ControlError, JsonValue};
 use constellation_control::Router;
@@ -461,6 +463,28 @@ pub(super) fn register_browse_read(r: &mut Router, svc: &Arc<EngineControl>) {
                 let sent = browser.read(&p.path, p.offset, p.length, |bytes| {
                     tx.blocking_send(Ok(Bytes::from(bytes))).is_ok()
                 });
+                if let Err(e) = sent {
+                    let _ = tx.blocking_send(Err(e));
+                }
+            });
+            Ok(stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            }))
+        }
+    });
+}
+
+pub(super) fn register_kept_aside_export(r: &mut Router, svc: &Arc<EngineControl>) {
+    let svc = svc.clone();
+    r.register_chunks::<NodeKeptAsideExport, _, _, _>(move |ctx, p| {
+        let svc = svc.clone();
+        let principal = ctx.principal.clone();
+        async move {
+            let manifest = svc.kept_aside_manifest(&p.id, p.ino)?;
+            let browser = svc.browser(&principal)?;
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, ControlError>>(4);
+            tokio::task::spawn_blocking(move || {
+                let sent = browser.export(&manifest, |bytes| tx.blocking_send(Ok(bytes)).is_ok());
                 if let Err(e) = sent {
                     let _ = tx.blocking_send(Err(e));
                 }

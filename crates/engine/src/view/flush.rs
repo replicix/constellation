@@ -308,6 +308,52 @@ impl View {
         }
     }
 
+    /// The bytes of the file `manifest` describes, in order, for an export.
+    /// A chunk that cannot be read ends it, named: nothing stands in for it.
+    pub(crate) fn export_manifest(
+        &self,
+        manifest: &[u8],
+        mut sink: impl FnMut(Bytes) -> bool,
+    ) -> Result<(), String> {
+        const SLICE: u64 = 1 << 20;
+        let manifest = Manifest::decode(manifest).map_err(|e| format!("manifest: {e}"))?;
+        let fetch = |hash: &ChunkHash| {
+            self.fetch_chunk(hash)
+                .map_err(|e| format!("chunk {} cannot be read: {e:?}", hash.to_hex()))
+        };
+        let chunks = match &manifest.chunks {
+            ChunkInfo::Inline(chunks) => chunks.clone(),
+            ChunkInfo::Spilled(list) => decode_chunk_list(&fetch(list)?)
+                .map_err(|e| format!("chunk list {}: {e}", list.to_hex()))?,
+        };
+        let size = u64::from(manifest.layout.chunk_size);
+        if size == 0 {
+            return Err("manifest: chunk size 0".into());
+        }
+        let mut at = 0u64;
+        while at < manifest.file_len {
+            let index = at / size;
+            let end = (index.saturating_add(1))
+                .saturating_mul(size)
+                .min(manifest.file_len);
+            let start = usize::try_from(at - index * size).map_err(|e| e.to_string())?;
+            let want = usize::try_from((end - at).min(SLICE)).map_err(|e| e.to_string())?;
+            let mut out = Vec::with_capacity(want);
+            if let Some(hash) = chunks.get(&index) {
+                let chunk = fetch(hash)?;
+                let start = start.min(chunk.len());
+                out.extend_from_slice(&chunk[start..(start + want).min(chunk.len())]);
+            }
+            // (A hole, and what a chunk is short of its slot, read as zeros.)
+            out.resize(want, 0);
+            at += want as u64;
+            if !sink(out.into()) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Get one chunk: cache first (memory, then the verified disk copy),
     /// then object store (inserted clean). An in-flight prefetch for the
     /// same chunk is awaited rather than duplicated. Shared bytes: a

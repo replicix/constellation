@@ -1172,6 +1172,55 @@ mod tests {
         .unwrap());
     }
 
+    /// A copy that cannot be written (the holder answers every step with an
+    /// I/O error, or not at all) is not made: the core is told so, and the
+    /// entry stays queued with the change and its refusal.
+    #[tokio::test]
+    async fn a_conflict_copy_that_cannot_be_written_leaves_the_entry() {
+        for answered in [true, false] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_node_prefix(2).unwrap();
+            let forward = ForwardState::new(1);
+            let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(req) = sync_rx.recv().await {
+                    if let SyncRequest::Submit { reply, .. } = req {
+                        if answered {
+                            let failed = MutateOutcome::Errno(Code::Io);
+                            let _ = reply.send(ClientReply::Outcome(failed));
+                        }
+                    }
+                }
+            });
+            let refusal = Refusal {
+                reason: "the name now exists".into(),
+                ts_unix: 7,
+            };
+            let op = create_op("taken", (5 << 40) | 1);
+            queue_refused(&meta, forward_rid(), &op, &refusal);
+            let seq = seq_of(&meta, forward_rid());
+
+            let made = attempt_conflict_copy(
+                &meta,
+                &sync_tx,
+                &forward,
+                2,
+                seq,
+                forward_rid(),
+                &op,
+                &refusal,
+                &[],
+            )
+            .await;
+            assert!(!made, "answered: {answered}");
+            let queue = meta.pending_replays().unwrap();
+            let entry = queue.iter().find(|q| q.queue_seq == seq).expect("entry");
+            assert_eq!((entry.rid, &entry.op), (forward_rid(), &op));
+            assert!(entry.refused.is_some());
+            assert!(meta.lookup(ROOT_INO, CONFLICT_DIR).unwrap().is_none());
+        }
+    }
+
     fn queue_refused(meta: &Meta, rid: Rid, op: &MutateOp, refusal: &Refusal) {
         meta.queue_refused_replay(rid, op, refusal.clone()).unwrap();
     }

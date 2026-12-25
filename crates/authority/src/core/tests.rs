@@ -140594,3 +140594,90 @@ mod late_fast_path_tests {
 
 #[path = "tornflush_tests.rs"]
 mod tornflush;
+
+/// A log that ends a delegate's stream below a row that this node, the stream's backup,
+/// still holds: the row was answered on this copy, and the log does not have it.
+mod end_below_a_backups_copy {
+    use super::*;
+    use crate::replica::Replica;
+
+    /// Rows kept for an operator. (`replays_set_aside` alone where nothing else keeps any.)
+    fn aside(meta: &Meta) -> usize {
+        meta.replays_set_aside().unwrap().len() + meta.kept_aside_count().unwrap() as usize
+    }
+
+    /// Rows 1 and 2 are here; the log has `logged` of them and ends the stream there.
+    /// Returns the rows still in the copy, and those kept aside.
+    fn ends_at(logged: u64) -> (Vec<u64>, usize) {
+        let h = Harness::new(5);
+        let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+        let mkdir = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "d".into(),
+            ino: dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let row = |idx: u64| {
+            let rid = Rid {
+                node: 3,
+                incarnation: 1,
+                seq: idx,
+            };
+            let create = LogRecord::Create {
+                parent: dir,
+                name: format!("f{idx}"),
+                ino: h.meta.allocate_ino(dir).unwrap(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 2,
+            };
+            constellation_meta::DelegateTx {
+                idx,
+                rid: Some(rid),
+                records: vec![create, LogRecord::Completed { rid }],
+                deps: Default::default(),
+            }
+        };
+        let rows = [row(1), row(2)];
+        let grant = LogRecord::delegate_one(3, 7, dir, constellation_meta::SubtreeKind::Placed);
+        Replica::apply_segment(&h.meta, 1, 1, 0, &[], &[], &[mkdir, grant]).unwrap();
+        h.meta.deleg_backup_append(7, 0, &rows).unwrap();
+        for t in rows.iter().filter(|t| t.idx <= logged) {
+            let at = &[(7, t.idx)];
+            Replica::apply_segment(&h.meta, 1 + t.idx, 1, 0, &[], at, &t.records).unwrap();
+        }
+        assert_eq!(h.meta.log_stream_idx(7).unwrap(), logged, "premise");
+        let end = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 7,
+            through: logged,
+        };
+        Replica::apply_segment(&h.meta, 9, 1, 0, &[], &[], &[end]).unwrap();
+        let left = h.meta.deleg_backup_tail(7).unwrap();
+        (left.iter().map(|t| t.idx).collect(), aside(&h.meta))
+    }
+
+    #[test]
+    fn an_end_below_a_backups_rows_does_not_delete_them() {
+        let (left, aside) = ends_at(0);
+        println!("END BELOW logged 0: left {left:?} aside {aside}");
+        assert_eq!(left.len() + aside, 2, "left {left:?}, aside {aside}");
+    }
+
+    #[test]
+    fn an_end_below_a_backups_last_row_keeps_that_row_only() {
+        let (left, aside) = ends_at(1);
+        println!("END BELOW logged 1: left {left:?} aside {aside}");
+        assert_eq!(left.len() + aside, 1, "left {left:?}, aside {aside}");
+    }
+
+    /// The control: nothing is kept of a stream that the log has whole.
+    #[test]
+    fn an_end_at_a_backups_last_row_leaves_nothing() {
+        assert_eq!(ends_at(2), (Vec::new(), 0));
+    }
+}

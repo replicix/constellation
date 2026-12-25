@@ -101,6 +101,7 @@
 //!   locally either, for xattrs up to Linux's 64 KiB limit or for
 //!   arbitrarily large manifests.
 
+pub mod aside;
 pub(crate) mod atime;
 pub mod backup;
 mod bootstrap;
@@ -1088,6 +1089,26 @@ pub struct Meta {
     /// Plan 43 C1-4: this node holds a member copy (`store::member`); the
     /// segment path reads it before looking for one.
     pub(crate) any_member_copy: std::sync::atomic::AtomicBool,
+    /// [`aside`]: rows that may have been answered and are not in the log.
+    pub(crate) kept_aside: SingleWriterTxKeyspace,
+    /// `kept_aside` holds an entry (answered ones too).
+    pub(crate) any_kept_aside: std::sync::atomic::AtomicBool,
+    /// Entries of it the log has not spoken of (or more).
+    pub(crate) open_kept_aside: std::sync::atomic::AtomicU64,
+    /// Their requests (or more).
+    pub(crate) open_aside_rids: std::sync::Mutex<std::collections::HashSet<crate::Rid>>,
+    /// Entries written to `kept_aside`, and gone since the log showed them.
+    pub(crate) aside_moved: std::sync::atomic::AtomicU64,
+    pub(crate) aside_gone: std::sync::atomic::AtomicU64,
+    /// The outcomes of the segments applied while a tail row was stored.
+    pub(crate) shipped_now: std::sync::Mutex<aside::Now>,
+    /// Per epoch, where the trimmed rows of its tail end that wait for this
+    /// replica to read the log (`store::backup`, the trimmed mark).
+    pub(crate) backup_marks: std::sync::Mutex<std::collections::BTreeMap<u64, u64>>,
+    /// Held by whoever moves a mark, from reading it to setting
+    /// `backup_marks` after the commit. Taken before every other lock of the
+    /// tail and before the write transaction.
+    pub(crate) backup_mark_writes: std::sync::Mutex<()>,
     /// ADR-59 part B (D2): some identity is retired (`retired:` keys, a
     /// `DropHeld` applied or shipped): the copy stores consult the set only
     /// then (one atomic read per batch otherwise).
@@ -2035,6 +2056,7 @@ impl Meta {
         let completed =
             facts::Completed::new(db.keyspace("completed", KeyspaceCreateOptions::default)?);
         let backup_tail = db.keyspace("backup_tail", KeyspaceCreateOptions::default)?;
+        let kept_aside = db.keyspace("kept_aside", KeyspaceCreateOptions::default)?;
 
         let origin_floors = local::load_origin_floors(&db.read_tx(), &journal_origin)?;
 
@@ -2068,6 +2090,15 @@ impl Meta {
             ino_alloc,
             completed,
             backup_tail,
+            kept_aside,
+            any_kept_aside: std::sync::atomic::AtomicBool::new(false),
+            open_kept_aside: Default::default(),
+            open_aside_rids: Default::default(),
+            aside_moved: Default::default(),
+            aside_gone: Default::default(),
+            shipped_now: Default::default(),
+            backup_marks: Default::default(),
+            backup_mark_writes: Default::default(),
             recent: std::sync::Mutex::new(std::collections::HashMap::new()),
             recent_pos: Arc::new(RecentPositions::default()),
             floors: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2234,6 +2265,8 @@ impl Meta {
         meta.init_replays_queued()?;
         meta.bootstrap()?;
         meta.refresh_member_copy_flag()?;
+        meta.load_kept_aside()?;
+        meta.load_tail_marks()?;
         meta.load_read_holds()?;
         meta.refresh_holder_append_tip()?;
         meta.load_own_cut_flag()?;

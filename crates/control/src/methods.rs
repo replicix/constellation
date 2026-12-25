@@ -39,7 +39,7 @@
 //! |---|---|---|
 //! | reads, listings, browsing | viewer | `node.ping/status/logs.tail/logs.flush/ops`, `*.list*`, `snapshot.refs/resolve/reclaim/space`, `snapshot.policy.check/simulate/list/show`, `snapshot.sched.status`, `quota.get`, `browse.readdir/inspect/stat/read`, `view.stats`, `peers.list`, `stats.subscribe`, `events.subscribe` |
 //! | node-local mutation (and probes that write to the backend) | operator | `pin.add/remove`, `designation.offline/online/delegate/undelegate`, `sticky.release`, `node.reintegrate/set_write_mode/doctor`, `snapshot.create`, `snapshot.hold`, `snapshot.space.verify` (a heavy read-only probe), `clone.create`, `cache.prune`, `browse.write/mkdir/rename/xattr`, `fs.doctor` |
-//! | destructive or cluster-wide | admin | `node.leave/handoff/lifecycle`, `prune.run`, `gc.run`, `fsck.run`, `snapshot.delete/delete_many`, `snapshot.policy.set/remove/pause`, `snapshot.sched.run`, `locks.*`, `repair.abandon`, `quota.set`, `view.mount/unmount`, `browse.delete`, `fs.create/import/export/passwd/unlock` |
+//! | destructive or cluster-wide | admin | `node.leave/handoff/lifecycle/kept_aside_export`, `prune.run`, `gc.run`, `fsck.run`, `snapshot.delete/delete_many`, `snapshot.policy.set/remove/pause`, `snapshot.sched.run`, `locks.*`, `repair.abandon`, `quota.set`, `view.mount/unmount`, `browse.delete`, `fs.create/import/export/passwd/unlock` |
 //!
 //! `fsck.run` is admin although a dry run only reads: one method, one role,
 //! and the same method repairs. `browse.xattr` is
@@ -195,6 +195,13 @@ define_methods! {
     /// before a state dir is thrown away.
     NodeUnshipped { name: "node.unshipped", role: Viewer, mutating: false, stream: None,
         params: Empty, result: UnshippedReport }
+    /// The kept changes of this node: not in the shared log.
+    NodeKeptAside { name: "node.kept_aside", role: Viewer, mutating: false, stream: None,
+        params: Empty, result: KeptAsideList }
+    /// The content of a file as one kept change wrote it. Admin: no
+    /// file permission is asked.
+    NodeKeptAsideExport { name: "node.kept_aside_export", role: Admin, mutating: false,
+        stream: Chunks, params: KeptAsideExportParams, result: StreamEnd }
     /// Replay this node's stranded journal against the shared log.
     NodeReintegrate { name: "node.reintegrate", role: Operator, mutating: true, stream: None,
         params: Empty, result: Ack }
@@ -590,12 +597,12 @@ mod tests {
         assert_eq!(unique.len(), METHODS.len(), "duplicate method names");
         assert_eq!(
             METHODS.len(),
-            76,
+            78,
             "36 old methods + 21 new ones + snapshot.hold + snapshot.policy.check/simulate \
              + snapshot.policy.list/show/set/remove/pause \
              + snapshot.resolve/delete_many + snapshot.sched.status/run \
              + snapshot.reclaim/space/space.verify + node.logs.flush + repair.abandon \
-             + sticky.release + node.unshipped"
+             + sticky.release + node.unshipped + node.kept_aside(_export)"
         );
         for m in METHODS {
             assert!(
@@ -671,6 +678,7 @@ mod tests {
             "node.ping",
             "node.status",
             "node.unshipped",
+            "node.kept_aside",
             "pin.list",
             "quota.get",
             "browse.read",

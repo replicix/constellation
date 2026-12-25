@@ -1,0 +1,132 @@
+//! `node.kept_aside` and `node.kept_aside_export` against a real (offline)
+//! engine: a kept change is shown, counted, and its content can be read
+//! back from the object store alone, after the file is gone.
+
+use super::ops::tests::{fixture, fixture_on, Fixture};
+use super::*;
+use constellation_control::dispatch_in_process;
+use constellation_meta::{BackupTx, LogRecord, Rid};
+use serde_json::{json, Value};
+
+fn call(f: &Fixture, method: &str, params: Value) -> Value {
+    f.rt.block_on(dispatch_in_process(
+        &router(&f.svc),
+        &Principal::InProcess,
+        method,
+        params,
+    ))
+    .unwrap_or_else(|e| panic!("{method}: {}", e.message))
+}
+
+#[test]
+fn a_kept_change_is_exported_from_the_store_alone() {
+    const AT: usize = 2 * 1024 * 1024 + 5;
+    let f = fixture(&[&[]]);
+    // `data` is base64, as the protocol has bytes in JSON.
+    let write = |offset: usize, data: &str, create: bool| {
+        call(
+            &f,
+            "browse.write",
+            json!({"path": "/f", "offset": offset, "data": data, "create": create}),
+        )
+    };
+    // Two chunks and a hole between them.
+    write(0, "Zmlyc3Q=", true);
+    write(AT, "bGFzdA==", false);
+    let mut want = vec![0u8; AT + 4];
+    want[..5].copy_from_slice(b"first");
+    want[AT..].copy_from_slice(b"last");
+
+    let ino = call(&f, "browse.stat", json!({"path": "/f"}))["ino"]
+        .as_u64()
+        .unwrap();
+    for i in 0.. {
+        if f.svc.meta.pending_upload_count().unwrap() == 0 {
+            break;
+        }
+        assert!(i < 600, "the content was not uploaded");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let (_, manifest) = f.svc.meta.attr_and_manifest(ino).unwrap().unwrap();
+    let manifest = manifest.expect("a file with content");
+
+    // A backup's row with that content, that the next epoch leaves out.
+    let rid = Rid {
+        node: 9,
+        incarnation: 1,
+        seq: 1,
+    };
+    let row = |first: u64, records| BackupTx {
+        first,
+        last: first,
+        records,
+        origin: (0, 0),
+    };
+    let write_record = LogRecord::WriteManifest {
+        ino,
+        base_manifest: None,
+        manifest,
+        size: want.len() as u64,
+        time_ns: 1,
+        mtime_ns: 1,
+    };
+    f.svc
+        .meta
+        .backup_append(
+            1001,
+            &[row(1, vec![write_record, LogRecord::Completed { rid }])],
+        )
+        .unwrap();
+    f.svc
+        .meta
+        .backup_append(1002, &[row(2, Vec::new())])
+        .unwrap();
+    f.svc.meta.backup_trim(1002, 0, &[]).unwrap();
+    call(&f, "browse.delete", json!({"path": "/f"}));
+    call(&f, "gc.run", json!({}));
+
+    let listed = call(&f, "node.kept_aside", json!({}));
+    let entries = listed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{listed}");
+    let id = entries[0]["id"].as_str().unwrap().to_string();
+    let status = call(&f, "node.status", json!({}));
+    assert_eq!(status["kept_aside"]["count"], 1, "{status}");
+    assert!(status["kept_aside"]["bytes"].as_u64().unwrap() > 0);
+    let kept = f.svc.kept_aside_manifest(&id, Some(ino)).unwrap();
+
+    // A row trimmed on the holder's word before this node read the log that
+    // far is shown on its own.
+    let rid = Rid {
+        node: 9,
+        incarnation: 1,
+        seq: 2,
+    };
+    let record = LogRecord::Completed { rid };
+    let delete = LogRecord::Unlink {
+        parent: 1,
+        name: "g".into(),
+        time_ns: 1,
+    };
+    f.svc
+        .meta
+        .backup_append(1003, &[row(3, vec![delete, record])])
+        .unwrap();
+    f.svc.meta.backup_trim(1003, 3, &[]).unwrap();
+    let status = call(&f, "node.status", json!({}));
+    assert_eq!(status["kept_aside"]["not_yet_judged"], 1, "{status}");
+    assert_eq!(call(&f, "node.kept_aside", json!({}))["not_yet_judged"], 1);
+
+    // Another node of the same store, with an empty cache.
+    let other = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(f.dir.path().join("backend"), other.path().join("backend")).unwrap();
+    let g = fixture_on(other, None, &[&[]], None);
+    let browser = g.svc.browser(&Principal::InProcess).unwrap();
+    let mut got = Vec::new();
+    browser
+        .export(&kept, |bytes| {
+            got.extend_from_slice(&bytes);
+            true
+        })
+        .unwrap();
+    assert!(got == want, "{} bytes, want {}", got.len(), want.len());
+}

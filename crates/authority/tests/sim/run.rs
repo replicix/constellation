@@ -2239,6 +2239,8 @@ pub struct Report {
     /// power loss took from its journal (`ack=local`'s accepted loss),
     /// excused by `check_exactly_once` and counted here.
     pub power_loss_excused: usize,
+    /// The answered changes neither in the log nor stored.
+    pub dropped: check::Dropped,
     pub peer_answers_checked: u64,
     pub held_archive_answers: u64,
     /// ADR-87: the stream indexes a power loss (`Keep::Synced`) gave back that
@@ -7735,6 +7737,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         clock: clock.clone(),
         commits: commits.clone(),
         in_doubt: in_doubt.clone(),
+        refused_replays: Default::default(),
         recall_drops: recall_drops.clone(),
         hold_lifetimes: hold_lifetimes.clone(),
         config: cfg.core.clone(),
@@ -11228,6 +11231,62 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         ));
     }
     check_primary_indexes(&cluster)?;
+    // Last, so that every older oracle reports first.
+    if converged_checkable {
+        let (mut stored, mut aside) = (HashSet::new(), HashSet::new());
+        for id in cluster.ids() {
+            let meta = &cluster.get(id).meta;
+            let read = |e| format!("node {id:?}: reading what it stores: {e}");
+            stored.extend(meta.stored_rids_for_tests().map_err(read)?);
+            aside.extend(meta.aside_rids_for_tests().map_err(read)?);
+        }
+        let refused_replays = cluster.env.refused_replays.lock().unwrap().clone();
+        report.dropped = check::check_dropped_are_kept(
+            &history.events(),
+            &power_lost,
+            &oracle,
+            &stored,
+            &aside,
+            &refused_replays,
+            &|name| {
+                let dir = super::history::dir_of(name);
+                dir.is_empty()
+                    || cluster.ids().into_iter().any(|id| {
+                        let found = cluster.get(id).meta.child_ino(ROOT_INO, dir);
+                        found.ok().flatten().is_some()
+                    })
+            },
+        )
+        .map_err(|e| {
+            format!(
+                "{e}\n  faults: {:?}\n  log: {:#?}\n  stats: {:#?}",
+                report.faults, oracle.describe, report.stats
+            )
+        })?;
+        // Counted and printed, not asserted: a rename or exchange that was
+        // answered and is then refused on replay takes no effect, and no
+        // copy is made of it. Main loses the same requests; ADR-105 keeps
+        // them as records, and its commit turns this into an assertion.
+        if !report.dropped.refused_without_copy.is_empty() {
+            eprintln!(
+                "seed {}: answered change(s) refused on replay with no copy made: {:?}",
+                cluster.env.seed, report.dropped.refused_without_copy
+            );
+        }
+        // Every row hidden below a mark was judged: a converged node has read
+        // the log past each.
+        for id in cluster.ids() {
+            let hidden = (cluster.get(id).meta.hidden_tail_rows_for_tests())
+                .map_err(|e| format!("node {id:?}: reading its hidden rows: {e}"))?;
+            if hidden != 0 {
+                return Err(format!(
+                    "node {id:?} still hides {hidden} row(s) of its tail below a mark, never judged\n  \
+                     faults: {:?}\n  stats: {:#?}",
+                    report.faults, report.stats
+                ));
+            }
+        }
+    }
     Ok(report)
 }
 

@@ -373,6 +373,26 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// List the kept changes of this node: not in the shared log, though
+    /// the program that made them may have been told they succeeded. With
+    /// `--export`, write the content one of them gave a file to a new file.
+    /// Nothing here runs a change again. Keep the state directory while there
+    /// are any.
+    KeptAside {
+        target: WholeFs,
+        /// State dir of a running mount: query its control socket.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// The `id` of the change to export.
+        #[arg(long, requires = "to")]
+        export: Option<String>,
+        /// The file to create. It must not exist.
+        #[arg(long, requires = "export")]
+        to: Option<PathBuf>,
+        /// Which file, where the change wrote more than one.
+        #[arg(long, requires = "export")]
+        ino: Option<u64>,
+    },
     /// Keep a subtree fully cached on this node and follow its changes.
     Pin {
         /// `myfs`, `myfs:/data`, or (with `--state-dir`) a literal path.
@@ -1203,6 +1223,41 @@ enum FsSetting {
 /// `TARGET [--state-dir DIR]`: load the registry, resolve `target`
 /// against it, then resolve the effective state dir (explicit wins,
 /// else the registry, else an error naming what's missing).
+/// Write an export to `to`, which this creates: an existing file is refused.
+/// A file not written to its end is removed again.
+async fn export_kept_aside(
+    dir: &std::path::Path,
+    params: api::KeptAsideExportParams,
+    to: &std::path::Path,
+) -> Result<()> {
+    use std::io::Write;
+    let client = control::connect(dir).await?;
+    let mut chunks = client
+        .call_chunks::<cm::NodeKeptAsideExport>(params)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .with_context(|| format!("creating {}", to.display()))?;
+    let written = async {
+        while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+            out.write_all(&chunk.map_err(|e| anyhow::anyhow!("{}", e.message))?)?;
+        }
+        out.sync_all()?;
+        anyhow::Ok(())
+    }
+    .await;
+    if written.is_err() {
+        drop(out);
+        if let Err(error) = std::fs::remove_file(to) {
+            eprintln!("{} is incomplete and stays: {error}", to.display());
+        }
+    }
+    written
+}
+
 fn resolve_target(
     target: &impl RawTarget,
     state_dir: Option<PathBuf>,
@@ -1978,6 +2033,31 @@ fn run() -> Result<()> {
                 );
             }
             Ok(())
+        }
+        Command::KeptAside {
+            target,
+            state_dir,
+            export,
+            to,
+            ino,
+        } => {
+            let (_, dir) = resolve_target(&target, state_dir)?;
+            match export.zip(to) {
+                None => ctl::<cm::NodeKeptAside>(&rt, &dir, Default::default(), |l| {
+                    if l.not_yet_judged > 0 {
+                        eprintln!(
+                            "{} more wait: this node has not read the log far enough to tell \
+                             whether they are in it",
+                            l.not_yet_judged
+                        );
+                    }
+                    print_json(&l.entries)
+                }),
+                Some((id, to)) => {
+                    let params = api::KeptAsideExportParams { id, ino };
+                    rt.block_on(export_kept_aside(&dir, params, &to))
+                }
+            }
         }
         Command::Status {
             target,
@@ -5674,6 +5754,7 @@ mod target_tests {
         ("daemon @ --upgrade", WholeFs),
         ("status @", WholeFs),
         ("pins @", WholeFs),
+        ("kept-aside @", WholeFs),
         ("designations @", WholeFs),
         ("delegations @", WholeFs),
         ("reintegrate @", WholeFs),
