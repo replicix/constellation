@@ -12986,8 +12986,14 @@ was never taken back: it retires, as shipped, and is not applied again.
 
 A row that the node's own journal still has is not journaled a second time: it
 stays, or moves to its place in the order of the tails if a row has to go ahead
-of it or if the members know it only by its name. That order counts here: the later
-of two copies is no longer there to repair a release that came before its grant.
+of it or if the members know it only by its name.
+
+A tenure carries a tail over once: the transaction that does it notes the tenure,
+the epochs and how far each tail goes (`tails_carried`). The same tails again in the
+same tenure are left out, with a warning and a count in `status`
+(`reship.tails_read_again`), and the gate goes on as after a restart without a tail;
+other tails keep it shut. A crash before that transaction leaves no note, so the
+tail is carried over then.
 
 Every node applies the log as it is: a second copy that gets there all the same
 is not dropped, because a reader that skips a row the others apply diverges from

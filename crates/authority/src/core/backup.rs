@@ -8401,6 +8401,12 @@ impl Core {
         {
             self.ack.inherited_last = Some(replica.journal_tip());
         }
+        self.forget_gate_tail();
+    }
+
+    /// The gate's tails are carried over, and the store has none left: this node
+    /// backs nobody for them any more.
+    pub(super) fn forget_gate_tail(&mut self) {
         self.bk.role = None;
         self.bk.acked = 0;
         self.bk.tail_through = 0;

@@ -1987,11 +1987,17 @@ pub struct ReshipStatus {
     pub stream_other_content: u64,
     /// Changes of this node that a takeover could not keep in order. Must stay 0.
     pub rows_left_ahead: u64,
+    /// Tails read again by the tenure that had carried them over: left out. Must stay 0.
+    pub tails_read_again: u64,
     /// Passes of a takeover gate held closed by a tail that does not apply
     /// (`TailDiverged`). Must stay 0; non-zero: the node holds the lease
     /// with its gate closed until an operator stops it (another claimant
     /// then fetches the tail) or abandons the group.
     pub tail_diverged: u64,
+    /// Why this node's takeover stays shut now, so that it answers no change: the tail's
+    /// epoch, its journal rows and what does not fit. Keep the state directory and stop
+    /// the node, so that another one takes over. `null`: nothing.
+    pub gate_shut: Option<String>,
     /// The longest one takeover's re-ship held the store's writer lock
     /// (ms).
     pub duration_ms_max: u64,

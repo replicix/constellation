@@ -429,6 +429,13 @@ fn takes_over(
     )
 }
 
+/// The transactions in the journal, without the numbers of rows that have left it.
+fn journal_without_holes(meta: &Meta) -> Vec<Vec<LogRecord>> {
+    let mut rows = journal(meta);
+    rows.retain(|r| !r.is_empty());
+    rows
+}
+
 /// A root appended a delegate's release and did not ship it. It takes over from itself and reads
 /// its own rows back: the journal has the release once.
 #[test]
@@ -450,7 +457,84 @@ fn a_release_that_the_root_appended_itself_stays_in_the_journal_once() {
     let rows = meta.journal_txs_from(1, 1000).unwrap();
     assert_eq!((rows.len(), rows[0].origin), (1, (GEN, 1)));
     takes_over(&meta, 2, &rows).unwrap();
-    let journal = journal(&meta);
+    let journal = journal_without_holes(&meta);
     assert_eq!(journal.len(), 1, "{journal:?}");
     assert!(journal[0].ends_with(&[release]), "{journal:?}");
+}
+
+/// The tail of the tests below: an operation, a stream's release and a grant of the
+/// folder, in the given order.
+fn control_tail(release_first: bool) -> Vec<BackupTx> {
+    let grant = LogRecord::delegate_one(4, GEN, ROOT_INO, SubtreeKind::Sticky);
+    let release = LogRecord::SubtreeReleased {
+        node: 5,
+        gen: GEN + 1,
+        dir: ROOT_INO,
+        at: 0,
+    };
+    let op = tx(1, create("x", 1));
+    let first = op.last + 1;
+    let (mut release_row, mut grant_row) = (tx(first, vec![release]), tx(first, vec![grant]));
+    release_row.origin = (GEN + 1, 1);
+    let (a, b) = if release_first {
+        (&mut release_row, &mut grant_row)
+    } else {
+        (&mut grant_row, &mut release_row)
+    };
+    (b.first, b.last) = (first + 1, first + 1);
+    vec![op, a.clone(), b.clone()]
+}
+
+/// A node that carried a tail over reads it again in the same tenure, with a part of it
+/// in the log and new rows of its own in the journal: nothing changes. The next tenure
+/// carries it over, each row once and in order.
+#[test]
+fn a_tenure_carries_a_tail_over_once() {
+    for release_first in [false, true] {
+        let tail = control_tail(release_first);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        let first = takes_over(&meta, 2, &tail).unwrap();
+        assert_eq!((first.tail_applied, first.carried_before), (3, false));
+        let shipped = &meta.journal_txs_from(1, 1000).unwrap()[0];
+        assert_eq!(shipped.records.last(), tail[0].records.last());
+        let rows: Vec<u64> = (shipped.first..=shipped.last).collect();
+        meta.ack_journal_rows_at(&rows, 1).unwrap();
+        let grant = LogRecord::delegate_one(6, GEN + 2, ino(7), SubtreeKind::Sticky);
+        meta.apply_adopted_records(&[grant], None).unwrap();
+        meta.sync().unwrap();
+        drop(meta);
+
+        let meta = Meta::open(&db).unwrap();
+        let before = journal_without_holes(&meta);
+        assert_eq!(before.len(), 3, "{before:?}");
+        let again = takes_over(&meta, 2, &tail).unwrap();
+        assert!(again.carried_before);
+        assert_eq!(journal_without_holes(&meta), before);
+        assert!(meta.backup_tail(1).unwrap().is_empty());
+
+        let other = takes_over(&meta, 2, &tail[..2]);
+        assert!(
+            matches!(
+                other,
+                Err(constellation_meta::MetaError::TailDiverged { .. })
+            ),
+            "{other:?}"
+        );
+        assert_eq!(journal_without_holes(&meta), before);
+        assert_eq!(meta.backup_tail(1).unwrap().len(), 2);
+
+        let next = takes_over(&meta, 3, &tail).unwrap();
+        assert!(!next.carried_before);
+        let journal = journal_without_holes(&meta);
+        let control: Vec<_> = (journal.iter().flatten())
+            .filter(|r| tail[1..].iter().any(|t| t.records.contains(r)))
+            .collect();
+        assert_eq!(
+            control,
+            [&tail[1].records[0], &tail[2].records[0]],
+            "{journal:?}"
+        );
+    }
 }

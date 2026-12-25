@@ -2219,6 +2219,7 @@ impl Core {
         } = &e
         {
             self.stats.tail_diverged += 1;
+            self.ship.gate_shut = Some(e.to_string());
             // Every round of the closed gate fails the same way: the ERROR
             // is logged the first time and then once a minute, with the
             // passes it stood for (`status.reship.tail_diverged` counts
@@ -2246,6 +2247,22 @@ impl Core {
         GateStep::Failed(e.to_string())
     }
 
+    /// [`Self::complete_gate`] once more, for a tenure that had carried its tail over
+    /// already: from here on the gate is that of a restart with no tail left.
+    fn gate_without_tail(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> GateStep {
+        self.stats.tails_read_again += 1;
+        self.forget_gate_tail();
+        if let Some(gate) = self.lease.gate.as_mut() {
+            gate.backup_tail_epoch = None;
+        }
+        self.complete_gate(now, replica, out)
+    }
+
     /// `shipper::complete_gate`: after the marker (or with none needed),
     /// strand what the new epoch supersedes, replay the queue locally,
     /// drain the older epochs' inbox, open the view.
@@ -2258,6 +2275,7 @@ impl Core {
         let Some(gate) = self.lease.gate else {
             return GateStep::Done;
         };
+        self.ship.gate_shut = None;
         if gate.fence_only {
             // Brehold: a gate that only fences (`PendingGate::fence_only`)
             // is ended by the epoch's close or a loss, never by a pass.
@@ -2381,6 +2399,9 @@ impl Core {
                 }),
                 &tails,
             ) {
+                Ok(report) if report.carried_before => {
+                    return self.gate_without_tail(now, replica, out);
+                }
                 Ok(report) => {
                     self.bk.tail_diverged_logged = None;
                     let stranded = report.stranded;
@@ -2433,6 +2454,9 @@ impl Core {
         // whose gate did not run, too.)
         if !gate.takeover {
             match replica.reship_epochs_at_takeover(None, &tails) {
+                Ok(report) if report.carried_before => {
+                    return self.gate_without_tail(now, replica, out);
+                }
                 Ok(report) => {
                     if let Some(args) = tails.first() {
                         self.tail_reshipped(*args, &report, replica);

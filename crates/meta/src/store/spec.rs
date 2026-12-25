@@ -121,8 +121,8 @@ use crate::store::local::{self, GroupOn, LogPrefixView, RowCommit};
 use crate::store::read_faults;
 use crate::store::store_fault::FaultRow;
 use crate::store::{
-    adjust_usage_tx, counter_add_tx, counter_get, counter_set_tx, kv_get_tx, misc, ns, Meta,
-    UsageTracker, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ, KV_NODE_PREFIX,
+    adjust_usage_tx, counter_add_tx, counter_get, counter_set_tx, kv_get_tx, kv_set_tx, misc, ns,
+    Meta, UsageTracker, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ, KV_NODE_PREFIX,
     KV_PENDING_REPLAY_COUNT, KV_PENDING_REPLAY_GEN, KV_SPEC_FLOOR, KV_SPEC_LIVE_COUNT,
     KV_UNCAPTURED_TX_COUNT, KV_UNDECIDED_REPLAY_COUNT,
 };
@@ -1163,6 +1163,16 @@ struct OwnRows {
     crossed: Vec<(u64, usize)>,
 }
 
+/// The tails that a gate carried over, with the tenure of that gate: `epoch:` and the
+/// tails ([`tails_text`]). One entry, the last gate's.
+const KV_TAILS_CARRIED: &str = "tails_carried";
+
+/// `tails` as [`KV_TAILS_CARRIED`] names them: each epoch and how far its tail goes.
+fn tails_text(tails: &[TailArgs]) -> String {
+    let one = |t: &TailArgs| format!("{}-{}", t.epoch, t.through);
+    tails.iter().map(one).collect::<Vec<_>>().join(",")
+}
+
 /// What the gate journals, in order, and what happens to this node's own rows.
 #[derive(Default)]
 struct ReshipPlan {
@@ -1305,6 +1315,9 @@ pub struct ReshipReport {
     /// Own rows that this gate left ahead of rows they followed, which it journaled
     /// again: the log may have the two in the wrong order. Must stay 0.
     pub left_ahead: usize,
+    /// This tenure had carried the same tails over before: the gate cleared the stored
+    /// ones and did nothing else, neither the strand (ADR-138).
+    pub carried_before: bool,
     /// ADR-59 part B (D2): transactions a `DropHeld` of the log retired
     /// (the drop rolled them back; a member's late copy of one is skipped,
     /// never re-shipped). Normal after a drop: no failure.
@@ -8913,6 +8926,42 @@ impl Meta {
         }
     }
 
+    /// Whether the tenure `epoch` has carried `tails` over already: they are carried
+    /// over once (ADR-138). What it carried may have shipped since, or stand in the
+    /// journal behind new rows, so a second time could not keep the order. Other tails
+    /// than those it carried: an error, and nothing changes.
+    fn carried_before_tx(
+        &self,
+        tx: &impl Readable,
+        epoch: u64,
+        tails: &[TailArgs],
+    ) -> Result<bool, MetaError> {
+        let noted = kv_get_tx(tx, &self.local, KV_TAILS_CARRIED)?;
+        let Some(before) = noted
+            .as_deref()
+            .and_then(|n| n.strip_prefix(&format!("{epoch}:")))
+        else {
+            return Ok(false);
+        };
+        let now = tails_text(tails);
+        if let Some(t) = tails.first().filter(|_| before != now) {
+            return Err(MetaError::TailDiverged {
+                prev: t.epoch,
+                first: 0,
+                last: t.through,
+                why: format!(
+                    "the tenure of epoch {epoch} carried the tails {before} over, not {now}"
+                ),
+            });
+        }
+        tracing::warn!(
+            epoch,
+            tails = now,
+            "this tenure read a tail again that it had carried over already; left out"
+        );
+        Ok(true)
+    }
+
     /// One attempt of [`Self::reship_epochs_at_takeover`], one transaction. An own
     /// append that does not apply and that no group confirmed is named in `stuck`.
     fn reship_epochs_once(
@@ -8952,6 +9001,17 @@ impl Meta {
         .then(|| self.hold_deleg_gate());
         let mut tx = self.db.write_tx();
         let held_since_ms = self.wait_clock_ms();
+        let tenure = strand.map_or_else(|| self.holder_epoch(), |args| args.epoch);
+        if !tails.is_empty() && tenure != 0 && self.carried_before_tx(&tx, tenure, tails)? {
+            crate::store::backup::backup_clear_tx(&mut tx, self)?;
+            tx.commit()?;
+            *lock(&self.backup_tail_floor) = None;
+            *lock(&self.backup_tail_top) = None;
+            return Ok(ReshipReport {
+                carried_before: true,
+                ..Default::default()
+            });
+        }
         let staged = UsageTracker::staging();
         let mut report = ReshipReport::default();
         let mut part = StrandPart::default();
@@ -9380,6 +9440,8 @@ impl Meta {
             self.release_reshipped_tx(&mut tx, &tail_idents)?;
             report.tail_applied = journaled.len();
             crate::store::backup::backup_clear_tx(&mut tx, self)?;
+            let carried = format!("{tenure}:{}", tails_text(tails));
+            kv_set_tx(&mut tx, &self.local, KV_TAILS_CARRIED, &carried);
         }
         // The streams this gate ended hold what the log holds of them from
         // here on (the tail's rows counted): no row past it stays in the

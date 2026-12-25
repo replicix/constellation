@@ -355,10 +355,10 @@ lose them. So a claimant of a `Backup` lease first asks the group:
    committed: then it is a row of the new tenure like any other.
    A moved change of a delegate may no longer apply, because what it stood on was
    confirmed nowhere and is gone. If a group confirmed it, or if that is not
-   known, the takeover stays shut (`status.reship.tail_diverged`) and the log names
+   known, the takeover stays shut (`status.reship.gate_shut` says why) and the log names
    the row. Otherwise it goes back to its stream with what rests on it, and the
    delegate sends it again (`status.reship.appends_returned`).
-   `stream_other_content` and `rows_left_ahead` there must stay 0.
+   `stream_other_content`, `rows_left_ahead` and `tails_read_again` there must stay 0.
 
 A member whose store cannot be read (what it holds, its tail, its seal, or
 whether its journal holds rows of the epoch) does not answer a seal at all.

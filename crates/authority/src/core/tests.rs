@@ -56009,7 +56009,10 @@ fn two_tags() -> (replicix_objcas::LeaseTag, replicix_objcas::LeaseTag) {
 /// object holds (epoch 3, unreleased) and the forward's actions (the job's
 /// lease read).
 fn readopt_started() -> (Harness, Lease, Vec<Action>) {
-    let mut h = Harness::new(1);
+    readopt_started_on(Harness::new(1))
+}
+
+fn readopt_started_on(mut h: Harness) -> (Harness, Lease, Vec<Action>) {
     let own = lease_of(1, 3, h.now.plus(30_000).0);
     h.core.lease.note_object(&own);
     let op = h.create("a");
@@ -56130,6 +56133,67 @@ fn a_readoption_that_loses_its_cas_to_a_wanted_by_edit_reads_and_writes_again() 
         h.core.lease.held.is_some() || h.core.lease.gate.is_some(),
         "the lease was not re-adopted"
     );
+}
+
+/// The gate of epoch 3 read a tail again that it had carried over. The same process
+/// lets go of the lease and adopts it again, at that epoch: it looks for no tail and the
+/// gate opens.
+#[test]
+fn a_tail_that_was_left_out_is_not_looked_for_at_the_next_adoption() {
+    let holder = Harness::new(2);
+    holder.meta.set_holder_epoch(2);
+    let rid = Rid {
+        node: 2,
+        incarnation: 1,
+        seq: 1,
+    };
+    constellation_meta::execute_mutate(&holder.meta, &holder.create("b"), Some(rid)).unwrap();
+    let txs = holder.meta.journal_txs_from(1, 1000).unwrap();
+    let mut h = Harness::new(1);
+    for again in 0..2 {
+        assert!(crate::Replica::backup_append(&h.meta, 2, &txs));
+        h.core.bk.role = Some(constellation_meta::BackupRole {
+            holder: 2,
+            epoch: 2,
+            config_version: 1,
+        });
+        h.core.bk.sealed = 2;
+        h.core.bk.tail_through = txs[0].last;
+        h.core.bk.gate_tails = vec![(2, txs[0].last)];
+        let gate = PendingGate {
+            epoch: 3,
+            takeover: true,
+            marker_shipped: true,
+            drained: true,
+            fast_prev: false,
+            backup_tail_epoch: Some(2),
+            shippable: false,
+            fence_only: false,
+        };
+        h.hold(3, Some(gate));
+        h.core.complete_gate(h.clk(), &h.meta, &mut Vec::new());
+        assert_eq!(h.core.stats.tails_read_again, again);
+        assert!(h.core.lease.gate.is_none(), "premise: pass {again} is done");
+        assert_eq!(h.core.bk.role, None);
+        assert!(h.core.bk.gate_tails.is_empty());
+    }
+
+    h.core.lease.held = None;
+    let (mut h, own, out) = readopt_started_on(h);
+    let (tag, new) = two_tags();
+    let (cas, _) = read_then_swap(&mut h, &out, &own, &tag);
+    h.step(Event::S3 {
+        op: cas,
+        result: S3Result::LeasePut(Ok(new)),
+    });
+    assert!(h.core.lease.held.is_some(), "premise: adopted again");
+    if let Some(gate) = h.core.lease.gate.as_mut() {
+        assert_eq!(gate.backup_tail_epoch, None);
+        gate.marker_shipped = true;
+    }
+    let step = h.core.complete_gate(h.clk(), &h.meta, &mut Vec::new());
+    assert!(!matches!(step, super::jobs::GateStep::Failed(_)));
+    assert_eq!(h.core.stats.tail_diverged, 0);
 }
 
 /// The re-read after a re-adoption's lost CAS that no longer names this node
@@ -77769,6 +77833,71 @@ mod c1_member_copy {
             crate::Replica::backup_tail(&h.meta, 1).map(|t| t.len()),
             Some(0)
         );
+    }
+
+    /// The gate reads the tail again that its tenure had carried over: it opens without
+    /// it, and says so. With another tail of that epoch it stays shut.
+    #[test]
+    fn a_tenure_carries_a_tail_over_once() {
+        let holder = Harness::new(1);
+        holder.meta.set_holder_epoch(1);
+        for (seq, name) in [(1, "a"), (2, "b")] {
+            let rid = Rid {
+                node: 1,
+                incarnation: 1,
+                seq,
+            };
+            let op = holder.create(name);
+            constellation_meta::execute_mutate(&holder.meta, &op, Some(rid)).unwrap();
+        }
+        let txs = holder.meta.journal_txs_from(1, 1000).unwrap();
+        let mut h = Harness::new(2);
+        let mut pass = |tail: &[constellation_meta::BackupTx]| {
+            assert!(crate::Replica::backup_append(&h.meta, 1, tail));
+            h.core.bk.tail_through = tail.last().unwrap().last;
+            let gate = PendingGate {
+                epoch: 2,
+                takeover: true,
+                marker_shipped: true,
+                drained: true,
+                fast_prev: false,
+                backup_tail_epoch: Some(1),
+                shippable: false,
+                fence_only: false,
+            };
+            h.hold(2, Some(gate));
+            let step = h.core.complete_gate(h.clk(), &h.meta, &mut Vec::new());
+            let left = crate::Replica::backup_tail(&h.meta, 1).unwrap().len();
+            let journal = h.meta.journal_txs_from(1, 1000).unwrap();
+            let stats = &h.core.stats;
+            let counted = (stats.tails_read_again, stats.tail_diverged);
+            let failed = matches!(step, super::jobs::GateStep::Failed(_));
+            (failed, h.core.lease.gate.is_some(), left, counted, journal)
+        };
+        let first = pass(&txs);
+        assert_eq!(first.4.len(), 2);
+        assert_eq!(
+            (first.0, first.1, first.2, first.3),
+            (false, false, 0, (0, 0))
+        );
+        let again = pass(&txs);
+        assert_eq!(
+            (again.0, again.1, again.2, again.3),
+            (false, false, 0, (1, 0))
+        );
+        assert_eq!(again.4, first.4);
+        let other = pass(&txs[..1]);
+        assert_eq!(
+            (other.0, other.1, other.2, other.3),
+            (true, true, 1, (1, 1))
+        );
+        assert_eq!(other.4, first.4);
+        let shut = h.core.ship().gate_shut.clone().unwrap();
+        let said = |what: String| assert!(shut.contains(&what), "{what}: {shut}");
+        said("epoch 2".into());
+        for tail in [&txs[..], &txs[..1]] {
+            said(format!("1-{}", tail.last().unwrap().last));
+        }
     }
 
     /// The identity is transitive: a tail whose transactions carry one

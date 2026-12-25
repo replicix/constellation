@@ -8076,6 +8076,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "gate_shut": {
+          "description": "Why this node's takeover stays shut now, so that it answers no change: the tail's\nepoch, its journal rows and what does not fit. Keep the state directory and stop\nthe node, so that another one takes over. `null`: nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "rows_left_ahead": {
           "description": "Changes of this node that a takeover could not keep in order. Must stay 0.",
           "format": "uint64",
@@ -8117,6 +8124,12 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "tails_read_again": {
+          "description": "Tails read again by the tenure that had carried them over: left out. Must stay 0.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -8127,6 +8140,7 @@
         "appends_returned",
         "stream_other_content",
         "rows_left_ahead",
+        "tails_read_again",
         "tail_diverged",
         "duration_ms_max",
         "sync_failed"

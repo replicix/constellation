@@ -3367,6 +3367,9 @@ pub struct Stats {
     /// Own rows that a takeover left ahead of rows they followed
     /// (`ReshipReport::left_ahead`). Must stay 0.
     pub own_rows_left_ahead: u64,
+    /// Tails that this node read again in the tenure that had carried them over
+    /// (`ReshipReport::carried_before`). Must stay 0.
+    pub tails_read_again: u64,
     /// ADR-59: tail transactions the applied log carries by identity (a row
     /// shipped ahead of a held one, its member copy outliving the epoch),
     /// not re-shipped.
@@ -3573,6 +3576,9 @@ pub struct ShipState {
     pub renew_after_cas: bool,
     /// The last round's error, if it failed (`SpoolInfo::last_error`).
     pub last_error: Option<String>,
+    /// Why the takeover gate stays shut: its last pass met a tail that does not
+    /// apply (`Core::reship_failed`). Says nothing once the gate is gone.
+    pub gate_shut: Option<String>,
     /// Plan 30 §M9: the next round must read this holder's own stream
     /// (a strict read was refused for stale S3 liveness).
     pub probe_now: bool,
@@ -3594,6 +3600,7 @@ impl Default for ShipState {
             renew_after_cas: false,
             last_ship_epoch: 0,
             last_error: None,
+            gate_shut: None,
             probe_now: false,
         }
     }
