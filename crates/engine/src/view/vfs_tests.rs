@@ -2934,3 +2934,59 @@ fn an_allocation_inside_a_file_grown_by_a_truncate_never_shrinks_it() {
     let committed = c.getattr(ino).unwrap().size;
     assert_eq!((pending / cs, committed / cs), (8, 8), "chunks");
 }
+
+/// A scratch directory `tmp` in the root.
+fn scratch_root(c: &Client) -> Ino {
+    let dir = c.mkdir(ROOT_INO, "tmp").unwrap().attr.ino;
+    let mark = SetXattrFlags::default();
+    c.setxattr(dir, constellation_meta::SCRATCH_XATTR, b"1", mark)
+        .unwrap();
+    dir
+}
+
+/// The whole content of `ino`, through a descriptor of its own.
+fn content_of(c: &Client, ino: Ino) -> Vec<u8> {
+    let o = c.open(ino, OpenFlags::READ).unwrap();
+    let data = c.read(ino, o.fh, 0, 1 << 20).unwrap();
+    c.close(ino, o.fh).unwrap();
+    data
+}
+
+/// A file renamed out of a scratch directory while a descriptor that wrote it
+/// is still open has all that was written, before the rename and after it, with
+/// an `fsync` after the rename and without. Fails before: it was published with
+/// the length of its last close, 0 for a new file, and the close after the
+/// rename had nothing left to publish.
+#[test]
+fn a_scratch_file_published_before_its_close_keeps_its_bytes() {
+    let c = client();
+    let tmp = scratch_root(&c);
+    let mut wrong = Vec::new();
+    for (writes_on, syncs) in [(false, false), (false, true), (true, false), (true, true)] {
+        let name = format!("out-{writes_on}-{syncs}");
+        let mut want = b"abcdef".to_vec();
+        let (e, o) = c.create(tmp, "f").unwrap();
+        let ino = e.attr.ino;
+        c.write(ino, o.fh, 0, &want).unwrap();
+        c.rename(tmp, "f", ROOT_INO, &name).unwrap();
+        let mut sizes = vec![c.lookup(ROOT_INO, &name).unwrap().attr.size];
+        if writes_on {
+            c.write(ino, o.fh, 6, b"ghi").unwrap();
+            want.extend(b"ghi");
+        }
+        if syncs {
+            c.fsync(ino, o.fh).unwrap();
+            // What the shared namespace has, whatever the session holds.
+            sizes.push(c._meta.getattr(ino).unwrap().unwrap().size);
+        }
+        c.close(ino, o.fh).unwrap();
+        sizes.push(c._meta.getattr(ino).unwrap().unwrap().size);
+        let mut all = vec![6];
+        all.resize(sizes.len(), u64::try_from(want.len()).unwrap());
+        let content = content_of(&c, ino);
+        if (&sizes, &content) != (&all, &want) {
+            wrong.push((name, sizes, content));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

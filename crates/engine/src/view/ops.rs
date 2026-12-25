@@ -1145,6 +1145,19 @@ impl Vfs for View {
                 r.done(err(error));
                 return;
             }
+            // As the flush left it: the row read above has the length and the
+            // mtime from before what was still only written.
+            let attr = match self.meta.scratch_getattr(attr.ino) {
+                Ok(Some(attr)) => attr,
+                Ok(None) => {
+                    r.done(err(Code::NotFound));
+                    return;
+                }
+                Err(error) => {
+                    r.done(err(error.code()));
+                    return;
+                }
+            };
             let manifest = match self.meta.scratch_manifest(attr.ino) {
                 Ok(Some(manifest)) => manifest,
                 Ok(None) => Manifest::empty(self.chunk_size).encode(),

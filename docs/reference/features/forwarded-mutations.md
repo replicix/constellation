@@ -739,10 +739,13 @@ to exactly one execution, never a repeat.
 The default request timeout is 500 ms
 (`CONSTELLATION_FORWARD_TIMEOUT_MS`). An op still in doubt at its client
 deadline (twice the lease TTL) is settled first (above) and fails with
-`EIO` when that finds no outcome; it is not retried by the requester. Only
-an unsettled one (no sequencer answered the settle) may still land: a
-stranded execution of it (an executor's journal row, queued for replay by
-rid after a takeover or a deposition) may be replayed after ops the client
+`EIO` when that finds no outcome; it is not retried by the requester. After an
+unsettled one (no sequencer answered the settle) no copy of the op executes
+either: a stranded row that nobody was answered for, or that is another node's,
+is only settled and never run
+([ADR-49](../../explanation/DECISIONS.md#adr-49-a-late-landing-is-bounded-by-what-the-executor-itself-can-see)).
+(An execution from before the `EIO` stands.) The exception is an S3 inbox batch
+whose tombstone could not be written: it may still run, after ops the client
 issued since. The rid executes once either way. Setting `CONSTELLATION_FORWARD=off`
 disables requester-side forwarding entirely: every non-holder mutation
 takes the lease-acquisition path (P2P handoff, then S3 CAS) directly, with
