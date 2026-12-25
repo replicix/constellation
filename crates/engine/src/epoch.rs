@@ -2528,10 +2528,13 @@ mod tests {
             let (key, _) = constellation_net::load_or_create(&dir.path().join(f)).unwrap();
             p2ps.push(constellation_net::P2p::spawn(key, topic).await.unwrap());
         }
-        let registry: Vec<_> = (1u64..)
-            .zip(&p2ps)
-            .map(|(id, p)| (id, p.pubkey_hex(), serde_json::to_value(p.addr()).unwrap()))
-            .collect();
+        // As a daemon publishes them. With every address of a host that has
+        // many, a connection can lose its last path and stay silent.
+        let mut registry = Vec::new();
+        for (id, p) in (1u64..).zip(&p2ps) {
+            let addr = serde_json::to_value(p.advertised_addr().await).unwrap();
+            registry.push((id, p.pubkey_hex(), addr));
+        }
         let mut nodes = Vec::new();
         for (id, p2p) in (1u64..).zip(p2ps) {
             let peers = constellation_net::Peers::new(p2p, id);
