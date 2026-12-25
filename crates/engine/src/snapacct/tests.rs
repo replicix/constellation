@@ -1285,3 +1285,30 @@ fn measure_footprint_and_apply_cost() {
     );
     ix.check_structure().unwrap();
 }
+
+/// An index that lost a file, or whose removal was killed at any step, is
+/// built again by itself.
+#[test]
+fn a_damaged_or_half_removed_index_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapacct");
+    let (db, aside) = (path.join("db"), path.join("db.deleting"));
+    let open = || SnapAcct::open(&path, "fs-a", PARAMS).unwrap().1;
+    assert!(matches!(open(), Opened::Fresh));
+    assert!(matches!(open(), Opened::Reused));
+    for lost in ["version", "keyspaces/0/current", "keyspaces/1/current"] {
+        std::fs::remove_file(db.join(lost)).unwrap();
+        assert!(matches!(open(), Opened::Rebuilt), "{lost}");
+        assert!(!aside.exists(), "{lost}");
+        assert!(matches!(open(), Opened::Reused), "{lost}");
+    }
+    // Killed after the rename, and in the middle of deleting.
+    for lost in [None, Some("version"), Some("keyspaces/1/current")] {
+        std::fs::rename(&db, &aside).unwrap();
+        if let Some(lost) = lost {
+            std::fs::remove_file(aside.join(lost)).unwrap();
+        }
+        assert!(matches!(open(), Opened::Fresh), "{lost:?}");
+        assert!(!aside.exists(), "{lost:?}");
+    }
+}

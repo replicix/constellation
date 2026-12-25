@@ -3957,7 +3957,7 @@ async fn without_daemon<T, F: std::future::Future<Output = Result<T>>>(
     let result = work(std::sync::Arc::new(meta)).await;
     let db = dir.join("meta.db");
     if loaded {
-        if let Err(e) = std::fs::remove_dir_all(&db) {
+        if let Err(e) = constellation_meta::removal::remove_store(&db) {
             tracing::error!("removing {}, loaded for this command: {e}", db.display());
         }
     }

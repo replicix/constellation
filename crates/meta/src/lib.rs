@@ -13,6 +13,7 @@ pub mod prune;
 pub mod readdeleg;
 pub mod record;
 pub mod reintegrate;
+pub mod removal;
 pub mod replay;
 pub mod rid;
 pub mod session;

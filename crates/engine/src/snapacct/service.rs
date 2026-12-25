@@ -2413,10 +2413,7 @@ fn open_index(
                 return Ok(None);
             }
         }
-        let db = dir.join("db");
-        if db.exists() {
-            std::fs::remove_dir_all(&db)?;
-        }
+        constellation_meta::removal::remove_store(&dir.join("db"))?;
         *last_refresh.lock().expect("refresh lock") = None;
         wipe.store(false, Ordering::Release);
     }

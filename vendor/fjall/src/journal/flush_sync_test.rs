@@ -673,3 +673,253 @@ fn a_cut_of_the_newest_journal_at_any_point_loses_only_a_whole_tail() -> crate::
     }
     Ok(())
 }
+
+/// Every file under `folder` with its bytes.
+fn contents(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    listing(folder)
+        .into_keys()
+        .map(|file| {
+            let bytes = std::fs::read(&file).expect("read");
+            (file, bytes)
+        })
+        .collect()
+}
+
+/// A table or a version file missing or empty after the journal that held its
+/// rows is gone: the store refuses, or has every row, never fewer.
+#[test]
+fn a_missing_or_empty_table_or_version_file_is_not_opened_with_fewer_rows() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = open(dir.path())?;
+    let (ns, local) = (keyspace(&db, "ns")?, keyspace(&db, "local")?);
+    for i in 1..=5 {
+        both(&db, &ns, &local, i)?;
+    }
+    ns.rotate_memtable_and_wait()?;
+    local.rotate_memtable_and_wait()?;
+    db.rotate_journal_and_evict()?;
+    wait_until("the old journal is gone", || {
+        let files = listing(dir.path()).into_keys();
+        files.filter(|f| f.extension().is_some_and(|e| e == "jnl")).count() == 1
+    });
+    db.persist(PersistMode::SyncAll)?;
+    drop((ns, local, db));
+
+    let want: Vec<u64> = (1..=5).collect();
+    // Control: a copy nothing was done to opens with every row.
+    let image = tempfile::tempdir()?;
+    copy_folder(dir.path(), image.path())?;
+    assert_eq!(Some([want.clone(), want.clone()]), opened(image.path()));
+    let mut silent = Vec::new();
+    for file in listing(dir.path()).into_keys() {
+        if file.extension().is_some_and(|e| e == "jnl") {
+            continue;
+        }
+        let relative = file.strip_prefix(dir.path()).expect("inside");
+        for gone in [true, false] {
+            let image = tempfile::tempdir()?;
+            copy_folder(dir.path(), image.path())?;
+            let target = image.path().join(relative);
+            if gone {
+                std::fs::remove_file(&target)?;
+            } else {
+                std::fs::write(&target, [])?;
+            }
+            let before = contents(image.path());
+            match opened(image.path()) {
+                Some(found) => {
+                    if found.iter().any(|rows| *rows != want) {
+                        silent.push((relative.to_path_buf(), gone, found));
+                    }
+                }
+                // A table that is missing or empty fails the open in the
+                // tree itself; what that open tidies is the trees' own.
+                None => match open(image.path()).map(drop) {
+                    Err(crate::Error::Damaged(error)) => {
+                        assert!(contents(image.path()) == before, "{error}");
+                    }
+                    _ => {
+                        let after = contents(image.path());
+                        let lost: Vec<&PathBuf> = before
+                            .keys()
+                            .filter(|file| !after.contains_key(*file))
+                            .filter(|file| !file.starts_with(image.path().join("keyspaces/0")))
+                            .filter(|file| {
+                                file.ends_with("current")
+                                    || file.parent().is_some_and(|p| p.ends_with("tables"))
+                            })
+                            .collect();
+                        assert!(lost.is_empty(), "{relative:?}, removed: {gone}: {lost:?}");
+                    }
+                },
+            }
+        }
+    }
+    assert!(silent.is_empty(), "opened with fewer rows (file, removed, found): {silent:#?}");
+    Ok(())
+}
+
+/// What was lost is named, with the folder, and nothing in the folder is
+/// deleted or changed.
+#[test]
+fn a_refused_database_says_which_file_it_lost() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = open(dir.path())?;
+    let (ns, local) = (keyspace(&db, "ns")?, keyspace(&db, "local")?);
+    both(&db, &ns, &local, 1)?;
+    ns.rotate_memtable_and_wait()?;
+    local.rotate_memtable_and_wait()?;
+    both(&db, &ns, &local, 2)?;
+    db.persist(PersistMode::SyncAll)?;
+    drop((ns, local, db));
+    // (what is removed, the file the error names)
+    for (lost, named) in [
+        ("version", "version"),
+        ("keyspaces/0/current", "keyspaces/0/current"),
+        ("keyspaces/1/current", "keyspaces/1/current"),
+        ("keyspaces/2", "keyspaces/2/current"),
+        ("keyspaces/0/tables", "keyspaces/0/tables"),
+        // The registry is gone with everything: the journal has records.
+        ("keyspaces", "keyspaces/0/current"),
+    ] {
+        let image = tempfile::tempdir()?;
+        copy_folder(dir.path(), image.path())?;
+        // Control: the copy as it is opens.
+        drop(open(image.path())?);
+        let path = image.path().join(lost);
+        if path.is_dir() {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+        // What an open of the list of keyspaces tidies away stays too.
+        let unused = ["keyspaces/0/v999999", "keyspaces/0/tables/999999"];
+        if image.path().join("keyspaces/0/tables").is_dir() {
+            for file in unused {
+                std::fs::write(image.path().join(file), "unused")?;
+            }
+        }
+        let before = contents(image.path());
+        let error = open(image.path()).map(drop).expect_err(lost).to_string();
+        assert!(error.contains(named), "{lost}: {error}");
+        assert!(error.contains(&image.path().display().to_string()), "{error}");
+        assert!(contents(image.path()) == before, "{lost}: the folder changed");
+        assert!(!image.path().join(lost).exists(), "{lost} was made anew");
+    }
+    Ok(())
+}
+
+/// What a kill leaves in the middle of the first creation of a database opens.
+#[test]
+fn a_killed_first_creation_opens() -> crate::Result<()> {
+    let full = tempfile::tempdir()?;
+    drop(open(full.path())?);
+    let marker = std::fs::read(full.path().join("version"))?;
+    // How far the creation got.
+    for step in 0..9 {
+        let dir = tempfile::tempdir()?;
+        let at = |file: &str| dir.path().join(file);
+        std::fs::write(at("lock"), [])?;
+        if step >= 1 {
+            std::fs::create_dir(at("keyspaces"))?;
+        }
+        if step >= 2 {
+            std::fs::write(at("0.jnl"), [])?;
+        }
+        if step >= 3 {
+            std::fs::write(at("0.jnl"), vec![0; 1 << 20])?;
+        }
+        if step >= 4 {
+            std::fs::write(at("version"), [])?;
+        }
+        if step == 5 {
+            std::fs::write(at("version"), &marker[..2])?;
+        }
+        if step >= 6 {
+            std::fs::write(at("version"), &marker)?;
+        }
+        if step >= 7 {
+            std::fs::create_dir_all(at("keyspaces/0/tables"))?;
+        }
+        if step >= 8 {
+            std::fs::write(at("keyspaces/0/v0"), b"half")?;
+        }
+        let db = open(dir.path()).unwrap_or_else(|e| panic!("step {step}: {e}"));
+        keyspace(&db, "ks")?.insert("a", "a")?;
+        db.persist(PersistMode::SyncAll)?;
+        drop(db);
+        assert!(keyspace(&open(dir.path())?, "ks")?.contains_key("a")?, "step {step}");
+    }
+    Ok(())
+}
+
+/// What a kill leaves in the middle of a keyspace's creation, of its removal
+/// and of a change of a version file opens, with every other row.
+#[test]
+fn a_killed_keyspace_creation_or_removal_opens() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = open(dir.path())?;
+    let kept = keyspace(&db, "kept")?;
+    kept.insert("a", "a")?;
+    let gone = keyspace(&db, "gone")?;
+    gone.insert("b", "b")?;
+    gone.rotate_memtable_and_wait()?;
+    let gone_folder = gone.tree.tree_config().path.clone();
+    let left = tempfile::tempdir()?;
+    copy_folder(&gone_folder, left.path())?;
+    db.delete_keyspace(gone)?;
+    db.persist(PersistMode::SyncAll)?;
+    drop((kept, db));
+
+    let at = |file: &str| dir.path().join("keyspaces").join(file);
+    // A creation: the folder, then the tables folder, a version, and the
+    // current version file, before the registration.
+    std::fs::create_dir(at("7"))?;
+    std::fs::create_dir_all(at("8/tables"))?;
+    std::fs::create_dir_all(at("9/tables"))?;
+    std::fs::write(at("9/v0"), b"half")?;
+    // A removal: unregistered, then the current version file, then the rest.
+    let _ = std::fs::remove_dir_all(&gone_folder);
+    copy_folder(left.path(), &gone_folder)?;
+    std::fs::remove_file(gone_folder.join("current"))?;
+    // A change of a version file: the next one, and a temporary file.
+    std::fs::write(at("1/v999"), b"half")?;
+    std::fs::write(at("1/.tmpAbCdEf"), b"half")?;
+
+    let db = open(dir.path())?;
+    assert!(keyspace(&db, "kept")?.contains_key("a")?);
+    assert!(!keyspace(&db, "gone")?.contains_key("b")?);
+    Ok(())
+}
+
+/// A rotated journal says the database was in use, blank as it may be.
+#[test]
+fn a_database_that_lost_every_keyspace_after_a_rotation_is_refused() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    drop(open(dir.path())?);
+    std::fs::remove_dir_all(dir.path().join("keyspaces"))?;
+    // Control: with only the first journal it is a first creation's rest.
+    let image = tempfile::tempdir()?;
+    copy_folder(dir.path(), image.path())?;
+    drop(open(image.path())?);
+    std::fs::rename(dir.path().join("0.jnl"), dir.path().join("1.jnl"))?;
+    let error = open(dir.path()).map(drop).expect_err("refused").to_string();
+    assert!(error.contains("keyspaces/0/current"), "{error}");
+    Ok(())
+}
+
+/// Control of the above: an open that is not refused does tidy them away.
+#[test]
+fn an_open_removes_what_the_list_of_keyspaces_no_longer_uses() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    keyspace(&open(dir.path())?, "ns")?;
+    let unused = ["keyspaces/0/v999999", "keyspaces/0/tables/999999"];
+    for file in unused {
+        std::fs::write(dir.path().join(file), "unused")?;
+    }
+    drop(open(dir.path())?);
+    for file in unused {
+        assert!(!dir.path().join(file).exists(), "{file}");
+    }
+    Ok(())
+}

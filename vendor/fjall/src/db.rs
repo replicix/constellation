@@ -591,10 +591,11 @@ impl Database {
     /// Should not be user-facing.
     #[doc(hidden)]
     pub fn create_or_recover(config: Config) -> crate::Result<Self> {
-        if config.path.join(VERSION_MARKER).try_exists()? {
-            Self::recover(config)
-        } else {
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 16).
+        if crate::damage::is_new(&config.path)? {
             Self::create_new(config)
+        } else {
+            Self::recover(config)
         }
     }
 
@@ -761,31 +762,15 @@ impl Database {
         // TODO:
         // let recovery_mode = config.journal_recovery_mode;
 
-        // Reload active journal
-        let journal_recovery = Journal::recover(
-            &config.path,
-            config.journal_compression_type,
-            config.journal_compression_threshold,
-        )?;
-        log::debug!("journal recovery result: {journal_recovery:#?}");
-
-        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 7): a
-        // crashed process may have left a sealed journal unsynced.
-        crate::journal::rotation::sync_sealed_journals(
-            journal_recovery.sealed.iter().map(|(_, path)| path),
-        )?;
-
-        let active_journal = Arc::new(journal_recovery.active);
-        active_journal.get_writer()?.persist(PersistMode::SyncAll)?;
-
-        let sealed_journals = journal_recovery.sealed;
-
-        let journal_manager = JournalManager::new();
-
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 16): the
+        // registry is read and held against the folders before recovery
+        // rewrites or deletes anything.
+        crate::damage::check_registry(&config.path)?;
         let seqno = SequenceNumberCounter::default();
         let visible_seqno = SequenceNumberCounter::default();
 
-        let meta_tree = lsm_tree::Config::new(
+        let meta_config = || {
+        lsm_tree::Config::new(
             config.path.join(KEYSPACES_FOLDER).join("0"),
             seqno.clone(),
             visible_seqno.clone(),
@@ -806,7 +791,41 @@ impl Database {
                 lsm_tree::config::BloomConstructionPolicy::FalsePositiveRate(0.01),
             ),
         ]))
-        .open()?;
+        };
+        // A first look that deletes nothing, so that a refused database
+        // stays as it was found.
+        if config
+            .path
+            .join(KEYSPACES_FOLDER)
+            .join("0")
+            .join(crate::file::LSM_CURRENT_VERSION_MARKER)
+            .try_exists()?
+        {
+            let registry = meta_config().keep_unused_files().open()?;
+            crate::damage::check_keyspaces(&config.path, &registry)?;
+        }
+        let meta_tree = meta_config().open()?;
+
+        // Reload active journal
+        let journal_recovery = Journal::recover(
+            &config.path,
+            config.journal_compression_type,
+            config.journal_compression_threshold,
+        )?;
+        log::debug!("journal recovery result: {journal_recovery:#?}");
+
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 7): a
+        // crashed process may have left a sealed journal unsynced.
+        crate::journal::rotation::sync_sealed_journals(
+            journal_recovery.sealed.iter().map(|(_, path)| path),
+        )?;
+
+        let active_journal = Arc::new(journal_recovery.active);
+        active_journal.get_writer()?.persist(PersistMode::SyncAll)?;
+
+        let sealed_journals = journal_recovery.sealed;
+
+        let journal_manager = JournalManager::new();
 
         let keyspaces = Arc::new(RwLock::default());
 
@@ -1028,6 +1047,9 @@ impl Database {
         let journal_folder_path = &config.path;
         let keyspaces_folder_path = config.path.join(KEYSPACES_FOLDER);
 
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 16).
+        crate::damage::clear_half_made(&config.path)?;
+
         std::fs::create_dir_all(&keyspaces_folder_path)?;
 
         let active_journal_path = journal_folder_path.join("0.jnl");
@@ -1071,6 +1093,9 @@ impl Database {
             ),
         ]))
         .open()?;
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 16): the
+        // registry's folder entry is durable before anything is registered.
+        fsync_directory(&keyspaces_folder_path)?;
 
         let keyspaces = Arc::new(RwLock::default());
 

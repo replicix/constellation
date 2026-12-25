@@ -2405,7 +2405,12 @@ async fn remove_spent(dir: &std::path::Path) -> Result<(), String> {
             "it holds changes that are not in the bucket ({})",
             s.unshipped
         )),
-        Ok(_) => std::fs::remove_dir_all(&path).map_err(|e| format!("removing it: {e}")),
+        // The stores first, each whole: one in part is refused at open.
+        Ok(_) => ["meta.db", "snapacct/db"]
+            .iter()
+            .try_for_each(|s| constellation_meta::removal::remove_store(&path.join(s)))
+            .and_then(|()| std::fs::remove_dir_all(&path))
+            .map_err(|e| format!("removing it: {e}")),
         Err(e) => Err(e.to_string()),
     })
     .await
@@ -3669,6 +3674,19 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// A removal of a spent identity that was killed after the rename of its
+    /// store, or while deleting it, is finished.
+    #[tokio::test]
+    async fn a_killed_removal_of_a_spent_identity_is_finished() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spent");
+        identity_with_unshipped(&dir);
+        std::fs::rename(dir.join("meta.db"), dir.join("meta.db.deleting")).unwrap();
+        std::fs::remove_file(dir.join("meta.db.deleting/version")).unwrap();
+        remove_spent(&dir).await.unwrap();
+        assert!(!dir.exists());
     }
 
     #[tokio::test]

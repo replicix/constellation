@@ -1958,7 +1958,11 @@ impl Meta {
             .cache_size(cache_bytes())
             .worker_threads(worker_threads())
             .max_journaling_size(MAX_JOURNALING_SIZE)
-            .open()?;
+            .open()
+            .map_err(|e| match e {
+                fjall::Error::Damaged(what) => MetaError::Damaged(what),
+                e => e.into(),
+            })?;
         Self::init(db, Some(path.to_path_buf()), path.to_path_buf(), recorded)
     }
 

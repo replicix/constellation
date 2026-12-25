@@ -67,9 +67,16 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
             .join(LSM_CURRENT_VERSION_MARKER)
             .try_exists()?
         {
-            log::debug!("Deleting uninitialized keyspace {keyspace_name:?}");
-            std::fs::remove_dir_all(keyspace_path)?;
-            continue;
+            // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 16):
+            // refused already, before anything was opened for writing; kept
+            // here so that this never deletes a registered keyspace.
+            log::error!("keyspace {keyspace_name:?} has no current version file");
+            let missing = format!("{KEYSPACES_FOLDER}/{keyspace_id}/{LSM_CURRENT_VERSION_MARKER}");
+            return Err(crate::damage::refuse(
+                &db.config.path,
+                &missing,
+                "No data was deleted",
+            ));
         }
 
         let path = keyspaces_folder.join(keyspace_id.to_string());

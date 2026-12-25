@@ -16,6 +16,10 @@ pub enum Error {
     /// I/O error
     Io(std::io::Error),
 
+    // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 16).
+    /// The database has lost a file and is refused; the text names both.
+    Damaged(String),
+
     /// Error during journal recovery
     JournalRecovery(JournalRecoveryError),
 

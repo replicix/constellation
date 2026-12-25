@@ -400,6 +400,9 @@ impl Keyspace {
             .join(keyspace_id.to_string());
 
         std::fs::create_dir_all(&base_folder)?;
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 16): the
+        // folder's own entry is durable before the keyspace is registered.
+        crate::file::fsync_directory(&db.config.path.join(KEYSPACES_FOLDER))?;
 
         let base_config = lsm_tree::Config::new(
             base_folder,

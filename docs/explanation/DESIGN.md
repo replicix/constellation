@@ -2399,6 +2399,14 @@ it, this node's unshipped changes queued for replay) repairs it. That does
 not help when this node published a commit after the tear, unless an older
 commit and the log since it are still there.
 
+A store that has lost a file (a version marker, a tree's current version,
+a keyspace's folder) is refused at open with the folder and the file named,
+and no data in it is deleted: opening it would drop data silently (the
+snapshot accounting index, all derived, is removed and built again instead). So a whole
+store is removed (to be loaded or rebuilt again) by renaming it aside and
+syncing the folder before anything in it is deleted; the start deletes what
+such a removal left.
+
 State that
 *safety* rests on is synced before it is
 acted on: a promise and the epoch join gate, an epoch's persisted state,

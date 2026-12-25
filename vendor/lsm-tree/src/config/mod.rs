@@ -238,6 +238,9 @@ pub struct Config {
     pub(crate) seqno: SequenceNumberCounter,
 
     pub(crate) visible_seqno: SequenceNumberCounter,
+
+    /// CONSTELLATION PATCH: recovery deletes no file.
+    pub(crate) keep_unused_files: bool,
 }
 
 // TODO: remove default?
@@ -248,6 +251,7 @@ impl Default for Config {
             descriptor_table: Some(Arc::new(DescriptorTable::new(256))),
             seqno: SequenceNumberCounter::default(),
             visible_seqno: SequenceNumberCounter::default(),
+            keep_unused_files: false,
 
             cache: Arc::new(Cache::with_capacity_bytes(
                 /* 16 MiB */ 16 * 1_024 * 1_024,
@@ -322,6 +326,15 @@ impl Config {
     #[must_use]
     pub fn use_cache(mut self, cache: Arc<Cache>) -> Self {
         self.cache = cache;
+        self
+    }
+
+    /// CONSTELLATION PATCH: opening an existing tree deletes none of its
+    /// unused files (old versions, orphaned tables and blob files). For
+    /// reading a tree while the folder must stay as it was found.
+    #[must_use]
+    pub fn keep_unused_files(mut self) -> Self {
+        self.keep_unused_files = true;
         self
     }
 

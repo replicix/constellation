@@ -365,6 +365,10 @@ fn remove_state_dir(dir: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(dir)?.is_symlink() {
         return std::fs::remove_file(dir);
     }
+    // The stores first, each whole: one in part is refused at open.
+    for store in ["meta.db", "snapacct/db"] {
+        constellation_meta::removal::remove_store(&dir.join(store))?;
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == "daemon.lock" {

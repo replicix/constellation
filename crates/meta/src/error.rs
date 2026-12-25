@@ -118,6 +118,13 @@ pub enum MetaError {
     #[error("the scratch file {0} is being published")]
     ScratchPublishing(u64),
 
+    /// The store has lost a file and was refused; nothing may be removed.
+    #[error(
+        "{0}. Change or delete nothing in this folder; put the file back from a backup if there \
+         is one. Other nodes go on"
+    )]
+    Damaged(String),
+
     #[error("fjall: {0}")]
     Fjall(#[from] fjall::Error),
 
@@ -170,6 +177,7 @@ impl MetaError {
             | InoReserveExhausted { .. }
             | InoExtension(_)
             | ScratchPublishing(_)
+            | Damaged(_)
             | TailDiverged { .. } => Code::Io,
             Fjall(_) | Io(_) | Record(_) | Key(_) | Json(_) | Postcard(_) => Code::Io,
         }

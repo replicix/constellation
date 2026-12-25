@@ -15,6 +15,7 @@
 
 use anyhow::{bail, Context, Result};
 use constellation_authority::segment::decode;
+use constellation_meta::removal::{delete_removed_store, remove_store};
 use constellation_meta::{Meta, MetaStore};
 use constellation_store_s3::log::PARTITION;
 use constellation_store_s3::LogStore;
@@ -98,6 +99,9 @@ async fn bootstrap_from_tree(db_path: &std::path::Path, log: &LogStore) -> Resul
 /// # Errors
 /// Any other failure to open the store.
 pub fn open_existing_replica(db_path: &std::path::Path) -> Result<Option<Meta>> {
+    if let Err(error) = delete_removed_store(db_path) {
+        tracing::warn!(%error, path = %db_path.display(), "a removed replica stays");
+    }
     if !db_path.exists() {
         return Ok(None);
     }
@@ -108,8 +112,7 @@ pub fn open_existing_replica(db_path: &std::path::Path) -> Result<Option<Meta>> 
             }
             drop(meta);
             tracing::info!("no node claimed the metadata replica; removing it to bootstrap again");
-            std::fs::remove_dir_all(db_path)
-                .with_context(|| format!("removing {}", db_path.display()))?;
+            remove_store(db_path).with_context(|| format!("removing {}", db_path.display()))?;
             Ok(None)
         }
         Err(constellation_meta::MetaError::BootstrapInterrupted) => {
@@ -120,7 +123,10 @@ pub fn open_existing_replica(db_path: &std::path::Path) -> Result<Option<Meta>> 
             remove_db(db_path);
             Ok(None)
         }
-        Err(e) => Err(e.into()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "opening {}: the replica was not removed. Another --state-dir loads the file system afresh",
+            db_path.display()
+        ))),
     }
 }
 
@@ -166,6 +172,9 @@ const SCRATCH: &str = "bootstrap-nodes";
 pub fn delete_leftover_rebuild(state_dir: &std::path::Path) {
     let side = state_dir.join(REBUILD_DB);
     let own = state_dir.join("meta.db");
+    if let Err(error) = delete_removed_store(&own) {
+        tracing::warn!(%error, path = %own.display(), "a removed replica stays");
+    }
     for left in [
         side.with_extension(SCRATCH),
         side,
@@ -184,7 +193,9 @@ pub fn delete_leftover_rebuild(state_dir: &std::path::Path) {
 /// `db_path` is an fjall database directory (plan 29 M1: no more
 /// `.db`/`-wal`/`-shm` sibling files to clean up).
 fn remove_db(db_path: &std::path::Path) {
-    let _ = std::fs::remove_dir_all(db_path);
+    if let Err(error) = remove_store(db_path) {
+        tracing::warn!(%error, path = %db_path.display(), "the replica stays");
+    }
 }
 
 /// Apply `part`'s contiguous log run after `start` and record where it
@@ -327,6 +338,48 @@ mod tests {
     use object_store::ObjectStore;
     use replicix_objcas::LeaseMode;
     use std::sync::Arc as StdArc;
+
+    /// A removal of the replica that was killed at any step leaves a state
+    /// the next start gets past by itself. A replica that lost a file in
+    /// place is refused and left.
+    #[test]
+    fn a_killed_removal_of_the_replica_is_finished_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let aside = dir.path().join("meta.db.deleting");
+        // Killed before the rename: unclaimed, so it goes now.
+        drop(Meta::open(&db).unwrap());
+        assert!(open_existing_replica(&db).unwrap().is_none());
+        assert!(!db.exists() && !aside.exists());
+        // Killed after the rename, and in the middle of deleting.
+        for gone in [
+            None,
+            Some("version"),
+            Some("keyspaces/1/current"),
+            Some("keyspaces/0"),
+        ] {
+            drop(Meta::open(&db).unwrap());
+            std::fs::rename(&db, &aside).unwrap();
+            if let Some(gone) = gone {
+                let gone = aside.join(gone);
+                if gone.is_dir() {
+                    std::fs::remove_dir_all(gone).unwrap();
+                } else {
+                    std::fs::remove_file(gone).unwrap();
+                }
+            }
+            assert!(open_existing_replica(&db).unwrap().is_none(), "{gone:?}");
+            assert!(!db.exists() && !aside.exists(), "{gone:?}");
+        }
+        // Lost in place: not ours to remove.
+        drop(Meta::open(&db).unwrap());
+        std::fs::remove_file(db.join("keyspaces/1/current")).unwrap();
+        let error = open_existing_replica(&db).map(drop).expect_err("refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("keyspaces/1/current"), "{text}");
+        assert!(text.contains(&db.display().to_string()), "{text}");
+        assert!(db.join("version").exists());
+    }
 
     /// A replica a crash left half-loaded is removed, so the node
     /// bootstraps it again; a complete one that a node claimed opens, and a

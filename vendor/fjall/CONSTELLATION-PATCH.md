@@ -10,7 +10,7 @@ and both texts stay here unchanged.
 
 ## What is changed
 
-There are fourteen changes, numbered 1-9 and 11-15 (10 was plan 41's journal write outside the writer lock, dropped: plan 41 §4 D8), each marked `CONSTELLATION PATCH`:
+There are fifteen changes, numbered 1-9 and 11-16 (10 was plan 41's journal write outside the writer lock, dropped: plan 41 §4 D8), each marked `CONSTELLATION PATCH`:
 
 1. **`src/db.rs`, `impl Drop for DatabaseInner`**: this is the fix. The
    worker shutdown loop never blocks now.
@@ -68,6 +68,10 @@ There are fourteen changes, numbered 1-9 and 11-15 (10 was plan 41's journal wri
     `src/keyspace/mod.rs`**: the journal is synced before a flush, an
     ingestion or a clear makes anything durable. See
     [Change 15](#change-15-no-table-before-its-journal).
+16. **`src/damage.rs` (new), `src/db.rs`, `src/recovery.rs`, `src/error.rs`,
+    `src/keyspace/mod.rs`**: a database that has lost a file is refused before
+    anything in it is deleted. See
+    [Change 16](#change-16-a-database-that-has-lost-a-file-is-refused).
 
 The directory is also listed in the workspace `exclude` list. That way it is
 built as a plain dependency, and `cargo clippy --workspace`, `cargo fmt --all`
@@ -688,6 +692,36 @@ whose partners in the other keyspaces were gone.
 Tests: `src/journal/flush_sync_test.rs`, and in the workspace the authority core's
 `tornflush_tests.rs`, whose power-loss helper hears of these syncs through
 `Database::set_journal_sync_hook_for_tests`.
+
+## Change 16: a database that has lost a file is refused
+
+Open fails with `Error::Damaged`, which names the folder and the file, before
+anything in the folder is deleted or rewritten (the meta tree is first opened
+with lsm-tree's `keep_unused_files`), when:
+
+- there is no whole `version` marker but there are keyspace folders or
+  journal records or a rotated journal (upstream started an empty database over it);
+- the meta tree (`keyspaces/0`) has no `current` file but there are tables in
+  it, other keyspace folders or journal records (upstream made an empty
+  registry and then deleted every keyspace folder as unnamed);
+- a registered keyspace has no (or an empty) `current` file, or no folder (upstream deleted
+  its tables, or started it empty).
+
+A kill or a power loss does not produce these states: each of these files is
+durable before anything depends on it, and `keyspaces/` is synced after the
+meta tree is created and after each keyspace folder is, before the keyspace
+is registered. What a killed first creation leaves (no whole marker, no
+keyspace folder, journals of zeros), which upstream could refuse for good, is
+created anew.
+
+Whoever removes a whole database must do it so that no part of it is ever
+found under its name: rename it aside first (`remove_store` in the metadata
+crate).
+
+Tests: `journal::flush_sync_test` (`a_missing_or_empty_table_..`,
+`a_refused_database_says_which_file_it_lost`,
+`a_killed_first_creation_opens`,
+`a_killed_keyspace_creation_or_removal_opens`).
 
 ## Tests
 

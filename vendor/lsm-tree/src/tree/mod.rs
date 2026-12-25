@@ -1174,6 +1174,12 @@ impl Tree {
 
         let version = Version::from_recovery(recovery, &tables, &blob_files)?;
 
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md): a look at a tree
+        // leaves its folder alone.
+        if config.keep_unused_files {
+            return Ok(version);
+        }
+
         // NOTE: Cleanup old versions
         // But only after we definitely recovered the latest version
         Self::cleanup_orphaned_version(tree_path, version.id())?;

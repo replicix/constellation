@@ -139,6 +139,7 @@ pub use service::{
 };
 
 use crate::snapwalk::{Delta, Occurrences};
+use constellation_meta::removal::{delete_removed_store, remove_store};
 use encoding::*;
 use fjall::{KeyspaceCreateOptions, Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace};
 use replicix_chunkfmt::ChunkHash;
@@ -333,7 +334,22 @@ impl SnapAcct {
             std::fs::create_dir_all(dir)?;
             std::fs::write(&marker, b"")?;
         }
-        let ix = Self::open_raw(dir, params)?;
+        let db = dir.join(DB_DIR);
+        if let Err(error) = delete_removed_store(&db) {
+            tracing::warn!(%error, path = %db.display(), "a removed accounting index stays");
+        }
+        let ix = match Self::open_raw(dir, params) {
+            Ok(ix) => ix,
+            // Everything in the index is derived: one that lost a file is
+            // built again.
+            Err(SnapAcctError::Store(fjall::Error::Damaged(what))) => {
+                tracing::warn!("{what}; building the accounting index again");
+                remove_store(&db)?;
+                let (ix, _) = Self::open(dir, fs_uuid, params)?;
+                return Ok((ix, Opened::Rebuilt));
+            }
+            Err(e) => return Err(e),
+        };
         let outcome = match ix.meta.get(META_HEADER)? {
             Some(v) => match from_postcard::<Header>(&v, "header") {
                 Ok(h) if h.format == FORMAT && h.fs_uuid == fs_uuid => {
@@ -349,10 +365,7 @@ impl SnapAcct {
         // the first commit): start over. The marker says the directory is
         // ours to wipe.
         drop(ix);
-        let db = dir.join(DB_DIR);
-        if db.exists() {
-            std::fs::remove_dir_all(&db)?;
-        }
+        remove_store(&dir.join(DB_DIR))?;
         let ix = Self::open_raw(dir, params)?;
         let mut tx = ix.db.write_tx();
         tx.insert(

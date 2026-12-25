@@ -1266,3 +1266,17 @@ fn export_of_a_name_a_daemon_is_starting_on_waits_for_it() {
     drop(held);
     f.export("fs", false, &gone()).unwrap();
 }
+
+/// A removal of a state directory's store that was killed after the rename, or
+/// while deleting, does not stop the directory from being removed.
+#[test]
+fn export_finishes_a_removal_of_the_store_that_was_killed() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    drop(constellation_meta::Meta::open(dir.join("meta.db")).unwrap());
+    std::fs::rename(dir.join("meta.db"), dir.join("meta.db.deleting")).unwrap();
+    std::fs::remove_file(dir.join("meta.db.deleting/version")).unwrap();
+    std::fs::create_dir_all(dir.join("snapacct/db.deleting/keyspaces")).unwrap();
+    f.export("fs", false, &gone()).unwrap();
+    assert!(!dir.exists());
+}

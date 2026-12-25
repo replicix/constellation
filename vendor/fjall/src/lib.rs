@@ -102,6 +102,8 @@ mod db_config;
 #[doc(hidden)]
 pub mod drop;
 
+// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 16).
+mod damage;
 mod db;
 
 #[cfg(test)]

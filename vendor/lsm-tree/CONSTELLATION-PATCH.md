@@ -52,6 +52,11 @@ The vendored fjall carries the matching call-site change (its change 6:
    `flush` is it with no bound. fjall syncs its journal through the first
    before it takes the flush lock (its change 15).
 
+Also, for fjall's change 16: **`src/config/mod.rs`, `src/tree/mod.rs`**:
+`Config::keep_unused_files` (new, off by default): recovery deletes no old
+version, orphaned table or blob file, so that a database that is then refused
+stays as it was found.
+
 ## The bug
 
 Under `stress-ng-fs-nodes` the meta store logged
