@@ -254,7 +254,10 @@ pub(super) mod pause {
 pub(super) struct Committed {
     /// `None`: a node-private scratch file, or no such inode.
     pub(super) attr: Option<FileAttr>,
+    /// Empty for no such inode, as for a file without content.
     pub(super) manifest: Manifest,
+    /// `false`: no such inode, shared or private.
+    pub(super) found: bool,
 }
 
 impl Committed {
@@ -280,12 +283,18 @@ impl View {
     /// one after the other, another node's commit can arrive in between, and
     /// what it wrote past the older manifest's end is taken for a hole.
     pub(super) fn load_committed(&self, ino: Ino) -> Result<Committed, Code> {
-        let (attr, manifest) = self.meta.attr_and_any_manifest(ino).map_err(|e| e.code())?;
+        let file = self.meta.attr_and_any_manifest(ino).map_err(|e| e.code())?;
+        let found = file.is_some();
+        let (attr, manifest) = file.unwrap_or((None, None));
         let manifest = match manifest {
             Some(bytes) => Manifest::decode(&bytes).map_err(|_| Code::Io)?,
             None => Manifest::empty(self.chunk_size),
         };
-        Ok(Committed { attr, manifest })
+        Ok(Committed {
+            attr,
+            manifest,
+            found,
+        })
     }
 
     /// Resolve the sparse data-chunk map (following manifest spill).

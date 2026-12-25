@@ -247,12 +247,13 @@ impl View {
     ) -> Result<ReadData, Code> {
         let committed = self.load_committed(ino)?;
         let file_len = ws.as_ref().map_or(committed.size(), |w| w.file_len);
-        let Committed { attr, manifest } = committed;
-        if attr.is_none() && ws.is_none() {
-            // Not an empty file: none at all (`View::gone`).
-            let private = self.meta.file_attr(ino).map_err(|e| e.code())?;
-            private.ok_or(Code::NotFound)?;
+        if !committed.found && ws.is_none() {
+            // Not an empty file: none at all (`View::gone`). Not asked again:
+            // a publish that was in doubt can arrive in between, and the file
+            // that is there then is not the empty one that was looked up.
+            return Err(Code::NotFound);
         }
+        let Committed { attr, manifest, .. } = committed;
         if offset >= file_len {
             return Ok(ReadData::default());
         }
@@ -1025,7 +1026,7 @@ impl View {
         }
         let _op = self.inode_ops.lock(ino);
         let committed = self.load_committed(ino)?;
-        let size = committed.size();
+        let (size, found) = (committed.size(), committed.found);
         let manifest = committed.manifest;
         let mut chunks = self.chunk_list(&manifest)?;
         let writes = self.writes.lock(ino);
@@ -1038,6 +1039,9 @@ impl View {
                 chunks.insert(index, ChunkHash([1; 32]));
             }
             state.file_len
+        } else if !found {
+            // None at all, as in a read.
+            return Err(Code::NotFound);
         } else {
             // A list of its own keeps the chunks a truncate cut off.
             let cs = u64::from(self.chunk_size);

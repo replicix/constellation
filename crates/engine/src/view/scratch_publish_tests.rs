@@ -927,6 +927,50 @@ fn a_truncate_by_path_cuts_what_is_not_saved_yet() {
     }
 }
 
+/// After a rename in doubt the private file has another number, and nothing has
+/// the old one until the publish arrives. A read or seek through a descriptor
+/// from before finds no file then, or the published one, also if it arrives
+/// while they look: never an empty file.
+#[test]
+fn a_read_that_a_late_publish_overtakes_is_not_of_an_empty_file() {
+    let content = b"published";
+    for seeks in [false, true] {
+        let look = |fs: &View, ino| {
+            if !seeks {
+                return try_read(fs, ino);
+            }
+            let data = fs.seek_sparse(ino, 0, constellation_vfs::SeekWhence::Data)?;
+            Ok(content[usize::try_from(data).unwrap()..].to_vec())
+        };
+        let node = Node::in_memory();
+        let ino = node.file(content);
+        let (publish, renamed) = node.publish(Ends::InDoubt { ran: false }, || {});
+        renamed.unwrap_err();
+        assert_ne!(node.private(), Some(ino), "setup: not in doubt");
+        assert_eq!(look(&node.b, ino), Err(Code::NotFound), "seeks: {seeks}");
+        // It arrives after they looked in the shared namespace.
+        let ((op, rid), meta) = (publish.unwrap(), node.meta.clone());
+        let arrives = move || drop(execute_mutate(&meta, &op, Some(rid)).unwrap());
+        before_read("scratch_manifest", 0, Box::new(arrives));
+        assert_eq!(look(&node.b, ino), Err(Code::NotFound), "seeks: {seeks}");
+        assert_eq!(node.published(), Some(ino), "setup: it did not arrive");
+        assert_eq!(look(&node.b, ino).unwrap(), content);
+    }
+}
+
+/// A private file without content is one: it reads as empty.
+#[test]
+fn an_empty_private_file_is_not_a_missing_one() {
+    let node = Node::in_memory();
+    let ino = node.meta.allocate_ino(node.tmp).unwrap();
+    let made = node.meta.scratch_create(node.tmp, "f", ino, 0o644, 0, 0);
+    made.unwrap();
+    assert_eq!(try_read(&node.b, ino), Ok(Vec::new()));
+    let hole = constellation_vfs::SeekWhence::Hole;
+    let seek = node.b.seek_sparse(ino, 0, hole);
+    assert_eq!(seek, Err(Code::NoDeviceOrAddress));
+}
+
 /// A `touch` by path of a file that has unsaved writes, when a rename has just
 /// begun: it waits. Before: `EIO`, as it held the lock that such a wait must not
 /// hold.

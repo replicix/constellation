@@ -54,6 +54,9 @@ pub fn content_stamp(rec: &InodeRecord) -> Option<u128> {
 /// [`Meta::attr_and_manifest`]'s answer.
 type AttrAndManifest = (FileAttr, Option<Vec<u8>>);
 
+/// [`Meta::attr_and_any_manifest`]'s answer.
+type AttrAndAnyManifest = (Option<FileAttr>, Option<Vec<u8>>);
+
 impl Meta {
     /// Plan 42 §5.1.1: [`crate::MetaStore::getattr`] and the inode's
     /// [`content_stamp`] from one record read (an open needs both).
@@ -154,20 +157,15 @@ impl Meta {
 
     /// The same for what a file's content is read by: a node-private scratch
     /// file (`scratch.rs`) has its manifest here, and no attributes, as from
-    /// [`crate::MetaStore::getattr`]. One read snapshot.
-    pub fn attr_and_any_manifest(
-        &self,
-        ino: Ino,
-    ) -> Result<(Option<FileAttr>, Option<Vec<u8>>), MetaError> {
+    /// [`crate::MetaStore::getattr`]. One read snapshot: `None` is no file at
+    /// all, not one that a rename out of a scratch directory moves just now.
+    pub fn attr_and_any_manifest(&self, ino: Ino) -> Result<Option<AttrAndAnyManifest>, MetaError> {
         let r = self.db.read_tx();
-        let (attr, manifest) = match self.attr_and_manifest_at(&r, ino)? {
-            Some((attr, manifest)) => (Some(attr), manifest),
-            None => (None, None),
-        };
-        if manifest.is_some() {
-            return Ok((attr, manifest));
+        if let Some((attr, manifest)) = self.attr_and_manifest_at(&r, ino)? {
+            return Ok(Some((Some(attr), manifest)));
         }
-        Ok((attr, self.scratch_manifest_at(&r, ino)?))
+        let private = self.scratch_manifest_at(&r, ino)?;
+        Ok(private.map(|manifest| (None, manifest)))
     }
 
     fn attr_and_manifest_at(

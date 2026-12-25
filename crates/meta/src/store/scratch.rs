@@ -521,19 +521,21 @@ impl Meta {
     }
 
     pub fn scratch_manifest(&self, ino: Ino) -> Result<Option<Vec<u8>>, MetaError> {
-        self.scratch_manifest_at(&self.db.read_tx(), ino)
+        let manifest = self.scratch_manifest_at(&self.db.read_tx(), ino)?;
+        Ok(manifest.flatten())
     }
 
+    /// `None`: there is no such private file. `Some(None)`: it has no content yet.
     pub(crate) fn scratch_manifest_at(
         &self,
         r: &impl Readable,
         ino: Ino,
-    ) -> Result<Option<Vec<u8>>, MetaError> {
+    ) -> Result<Option<Option<Vec<u8>>>, MetaError> {
         super::read_faults::check("scratch_manifest")?;
         let Some(rec) = self.scratch_record(r, ino)? else {
             return Ok(None);
         };
-        self.scratch_manifest_of(r, &rec)
+        self.scratch_manifest_of(r, &rec).map(Some)
     }
 
     /// The manifest in the scratch record of `ino`, also if the shared
