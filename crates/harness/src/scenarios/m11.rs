@@ -1986,11 +1986,16 @@ pub fn sticky_release_on_unmount(_seed: u64) -> Result<()> {
 /// mount every node locks and writes in the directory without a wait.
 pub fn unmount_together(_seed: u64) -> Result<()> {
     crate::verify::expect_compared_grants();
+    GRANTED_ALREADY.store(0, Ordering::SeqCst);
     for local in [false, true] {
         for names in [&["a", "b"][..], &["a", "b", "c"][..]] {
             unmount_together_with(local, names).with_context(|| format!("local store: {local}"))?;
         }
     }
+    eprintln!(
+        "    d1 was at the wanted node already by itself: {} time(s)",
+        GRANTED_ALREADY.load(Ordering::SeqCst)
+    );
     Ok(())
 }
 
@@ -2036,6 +2041,32 @@ fn unmount_together_with(local: bool, names: &[&str]) -> Result<()> {
     result
 }
 
+/// How often [`grant_d1`] found the grant made already.
+static GRANTED_ALREADY: AtomicUsize = AtomicUsize::new(0);
+
+/// The generation the root names in refusing to delegate `path`, if the node with
+/// the delegation status `wanted` has that very one installed for just that
+/// directory. (A root gives the directory of a silent delegate to its backup by
+/// itself, maybe just before it is asked to.) Any other generation is none.
+fn granted_already(refusal: &str, wanted: &serde_json::Value, path: &str) -> Option<u64> {
+    let (_, rest) = refusal.split_once("directory ")?;
+    let (dir, rest) = rest.split_once(" is under delegation ")?;
+    let (of, rest) = rest.split_once(" (gen ")?;
+    let gen: u64 = rest.split_once(')')?.0.parse().ok()?;
+    let dir: u64 = dir.parse().ok()?;
+    let entry = (wanted["table"].as_array()?.iter()).find(|e| e["path"] == path)?;
+    let installed = (wanted["mine"].as_array()?.iter()).any(|m| {
+        m[1] == gen
+            && m[3] == false
+            && m[2].as_i64().is_some_and(|until| until > 0)
+            && m[0]
+                .as_array()
+                .is_some_and(|dirs| dirs.iter().any(|d| *d == dir))
+    });
+    (of.parse() == Ok(dir) && entry["dir"] == dir && entry["gen"] == gen && installed)
+        .then_some(gen)
+}
+
 /// `root` delegates `/d1` to `holder`, which takes it up. The root has to take the
 /// request within the usual time. Only a grant that lapsed before the holder heard
 /// of it (a slow disk held the root up) is asked for again.
@@ -2045,9 +2076,23 @@ fn grant_d1(root: &Client, holder: &Client, sticky: bool) -> Result<()> {
     let lapsed = || Ok::<_, anyhow::Error>(n(&deleg_of(root)?, "reclaimed"));
     for more in (0..3).rev() {
         let before = lapsed()?;
+        let mut already = None;
         eventually("d1 delegated", Duration::from_secs(20), || {
-            (root.control("designation.delegate", args.clone())).map(|_| ())
+            let Err(refused) = root.control("designation.delegate", args.clone()) else {
+                return Ok(());
+            };
+            if !sticky {
+                already = granted_already(&format!("{refused:#}"), &deleg_of(holder)?, "/d1");
+            }
+            already.map(|_| ()).ok_or(refused)
         })?;
+        if let Some(gen) = already {
+            let nth = GRANTED_ALREADY.fetch_add(1, Ordering::SeqCst) + 1;
+            eprintln!(
+                "    d1 was at {} already by itself, generation {gen} ({nth} so far)",
+                holder.name
+            );
+        }
         match wait_installed(holder, "/d1", Duration::from_secs(20)) {
             Err(e) if more > 0 && lapsed()? > before => {
                 eprintln!("    the grant lapsed before {} had it: {e}", holder.name)
@@ -3918,5 +3963,63 @@ mod refused_lookup_tests {
         .concat();
         assert_eq!(super::strict_reads_refused(&log, 7), 1);
         assert_eq!(super::strict_reads_refused("", 7), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::granted_already;
+    use serde_json::json;
+
+    /// Only the generation that the refusal names counts, installed at the node
+    /// that was to get it, for that directory.
+    #[test]
+    fn only_the_named_generation_at_the_wanted_node_is_granted_already() {
+        const GEN: u64 = (11 << 32) | 1;
+        const OLDER: u64 = (10 << 32) | 1;
+        let says = |of: u64, gen: u64| {
+            format!("designation.delegate on a: directory 7 is under delegation {of} (gen {gen})")
+        };
+        let node = |entry: u64, mine: serde_json::Value| json!({"table": [{"dir": 7, "path": "/d1", "gen": entry}], "mine": mine});
+        let has = |gen: u64, until: i64, stopped: bool, dir: u64| {
+            json!([[[dir], gen, until, stopped, 0, 0, 0, "durable"]])
+        };
+        let good = node(GEN, has(GEN, 9, false, 7));
+        assert_eq!(granted_already(&says(7, GEN), &good, "/d1"), Some(GEN));
+        for (why, refusal, wanted) in [
+            ("at another node", says(7, GEN), node(GEN, json!([]))),
+            (
+                "only an older one",
+                says(7, GEN),
+                node(OLDER, has(OLDER, 9, false, 7)),
+            ),
+            (
+                "not taken up yet",
+                says(7, GEN),
+                node(GEN, has(OLDER, 9, false, 7)),
+            ),
+            (
+                "not in its table yet",
+                says(7, GEN),
+                node(OLDER, has(GEN, 9, false, 7)),
+            ),
+            ("a newer one is refused", says(7, GEN + 1), good.clone()),
+            ("ending", says(7, GEN), node(GEN, has(GEN, 9, true, 7))),
+            ("lapsed", says(7, GEN), node(GEN, has(GEN, 0, false, 7))),
+            (
+                "for another directory",
+                says(7, GEN),
+                node(GEN, has(GEN, 9, false, 8)),
+            ),
+            ("through a parent", says(1, GEN), good.clone()),
+            (
+                "another refusal",
+                "a directory under 7 is already delegated".into(),
+                good.clone(),
+            ),
+        ] {
+            assert_eq!(granted_already(&refusal, &wanted, "/d1"), None, "{why}");
+        }
+        assert_eq!(granted_already(&says(7, GEN), &good, "/d2"), None);
     }
 }
