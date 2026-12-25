@@ -1193,6 +1193,7 @@ impl Vfs for View {
             if let Some(attr) = &replaced {
                 self.unlinking(attr);
             }
+            let content = manifest.clone();
             let op = constellation_meta::MutateOp::Publish {
                 ino: attr.ino,
                 parent: newparent,
@@ -1206,7 +1207,7 @@ impl Vfs for View {
                 xattrs,
                 noreplace,
             };
-            return match self.mutate_op(newparent, op) {
+            return match self.mutate_op_rebasable(newparent, op) {
                 Ok(()) => {
                     if let Some(attr) = replaced {
                         self.reap_after_unlink(attr.ino);
@@ -1221,7 +1222,11 @@ impl Vfs for View {
                         Err(error) => r.done(err(error.code())),
                     }
                 }
-                Err(error) => {
+                Err(failure) => {
+                    if matches!(failure, super::write_gate::MutateFail::InDoubt { .. }) {
+                        self.keep_apart_from_publish(parent, &name, attr.ino, &content);
+                    }
+                    let error = self.not_asked_again(failure);
                     if let Some(attr) = replaced {
                         self.unlink_failed(attr.ino);
                     }

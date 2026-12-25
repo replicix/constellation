@@ -62,6 +62,15 @@ If the destination already contains a regular file with an identical
 manifest, Publish is treated as already satisfied. No duplicate namespace or
 manifest records are appended.
 
+A publish can end in doubt: the rename answers `EIO` because nobody could say
+whether it ran, and the file may be in the shared directory, now or later. The
+private file is then a file of its own, with another inode number: what is
+written to it does not reach the published one, and the other way round.
+Renaming it again publishes it in place of the first, or answers `EEXIST` with
+`RENAME_NOREPLACE` (`mv -n`) if the first is there. A descriptor that was
+open during the rename stays with the published file; as long as there is none,
+it answers `ESTALE`.
+
 ## Lifecycle and limits
 
 - All scratch inode and dentry rows are purged when the mount starts.

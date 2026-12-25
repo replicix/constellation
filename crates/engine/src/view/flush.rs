@@ -1025,6 +1025,39 @@ impl View {
         Ok(())
     }
 
+    /// The publish of the scratch file `name` (`ino`, with `manifest`) is in
+    /// doubt: it may be in the shared namespace, or get there later, under this
+    /// inode number. The private file goes on under another, so that nothing
+    /// written to either ends up in the other. A descriptor from before has the
+    /// published file, or a stale handle as long as there is none.
+    pub(super) fn keep_apart_from_publish(
+        &self,
+        parent: Ino,
+        name: &str,
+        ino: Ino,
+        manifest: &[u8],
+    ) {
+        let apart = || -> Result<(), Code> {
+            let names = self.named_by(&Manifest::decode(manifest).map_err(|_| Code::Io)?)?;
+            let holds: Vec<ChunkHold> = names.iter().map(|hash| self.name_chunk(hash)).collect();
+            let to = self.meta.allocate_ino(parent).map_err(|e| e.code())?;
+            self.meta
+                .scratch_renumber(parent, name, to)
+                .map_err(|e| e.code())?;
+            self.cache.keep_named(to, names.into_iter().collect());
+            drop(holds);
+            self.scratch_gone(ino);
+            Ok(())
+        };
+        if let Err(code) = apart() {
+            tracing::warn!(
+                ino,
+                ?code,
+                "a scratch file whose publish is in doubt keeps its inode number"
+            );
+        }
+    }
+
     /// The scratch file `ino` was removed or published.
     pub(super) fn scratch_gone(&self, ino: Ino) {
         self.cache.keep_named(ino, Vec::new());

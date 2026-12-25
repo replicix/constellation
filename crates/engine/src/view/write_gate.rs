@@ -109,20 +109,24 @@ impl View {
         op: constellation_meta::MutateOp,
     ) -> Result<(), Code> {
         self.mutate_op_rebasable(part_hint_ino, op)
-            .map_err(|failure| match failure {
-                MutateFail::Errno(e) => e,
-                // Callers that cannot rebase surface the conflict as a
-                // retryable error rather than losing the update.
-                MutateFail::Conflict { .. } => Code::Again,
-                MutateFail::LockLapsed => Code::Io,
-                // Its caller will not ask for it.
-                MutateFail::InDoubt { rid } => {
-                    if let Some(h) = &self.sync {
-                        drop(h.own_rid(rid));
-                    }
-                    Code::Io
+            .map_err(|failure| self.not_asked_again(failure))
+    }
+
+    /// What a caller answers for `failure` that asks for the op no more.
+    pub(super) fn not_asked_again(&self, failure: MutateFail) -> Code {
+        match failure {
+            MutateFail::Errno(e) => e,
+            // Callers that cannot rebase surface the conflict as a
+            // retryable error rather than losing the update.
+            MutateFail::Conflict { .. } => Code::Again,
+            MutateFail::LockLapsed => Code::Io,
+            MutateFail::InDoubt { rid } => {
+                if let Some(h) = &self.sync {
+                    drop(h.own_rid(rid));
                 }
-            })
+                Code::Io
+            }
+        }
     }
 
     /// As [`Self::mutate_op`], but reporting an optimistic-concurrency

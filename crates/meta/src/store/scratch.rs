@@ -18,7 +18,7 @@ use crate::{DirEntry, MetaStore, RawDirEntry, SetXattrMode};
 use constellation_fs_core::types::now_ns;
 use constellation_fs_core::{FileAttr, Ino};
 use constellation_mtree::keys;
-use constellation_mtree::record::{Attrs, Kind};
+use constellation_mtree::record::{Attrs, InodeRecord, Kind};
 use fjall::Readable;
 
 impl Meta {
@@ -206,10 +206,79 @@ impl Meta {
         ns::readdir_after_entries(&r, &self.scratch, parent, after, limit, &self.dentries_read)
     }
 
+    /// The scratch record of `ino`, unless the shared namespace has the inode:
+    /// it was published then, and that record is the file. A publish keeps the
+    /// inode number, so both can be there while its rename is not done.
+    fn scratch_record(
+        &self,
+        r: &impl Readable,
+        ino: Ino,
+    ) -> Result<Option<InodeRecord>, MetaError> {
+        let Some(rec) = ns::get_inode_record(r, &self.scratch, ino)? else {
+            return Ok(None);
+        };
+        let shared = ns::get_inode_any(r, &self.ns, &self.orphans, ino)?;
+        Ok(shared.is_none().then_some(rec))
+    }
+
+    /// Give the scratch file `name` under `parent` the inode number `to`, with
+    /// all it has. Its publish is in doubt: the inode may turn up in the shared
+    /// namespace at any time, or never, and what is written under this name
+    /// from now on belongs to neither outcome.
+    pub fn scratch_renumber(&self, parent: Ino, name: &str, to: Ino) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let Some(d) = ns::get_dentry_record(&tx, &self.scratch, parent, name)? else {
+            return Err(MetaError::NoEntry);
+        };
+        let Some(rec) = ns::get_inode_record(&tx, &self.scratch, d.ino)? else {
+            return Err(MetaError::NoEnt(d.ino));
+        };
+        if ns::get_inode_record(&tx, &self.scratch, to)?.is_some() {
+            return Err(MetaError::Exists);
+        }
+        let manifest = rec
+            .manifest
+            .as_ref()
+            .map(|p| ns::resolve_payload(&tx, &self.blobs, p))
+            .transpose()?;
+        let xattrs: Vec<(Vec<u8>, Vec<u8>)> =
+            ns::all_xattrs(&tx, &self.scratch, &self.blobs, &rec, d.ino)?
+                .into_iter()
+                .map(|(n, v)| (n.into_bytes(), v))
+                .collect();
+        let untracked = ns::Dirty::Untracked;
+        ns::remove_dentry(&mut tx, &self.scratch, untracked, parent, name, d.ino)?;
+        tx.remove(&self.scratch, keys::inode(d.ino));
+        ns::clear_spilled_xattrs(&mut tx, &self.scratch, untracked, d.ino)?;
+        ns::put_inode(
+            &mut tx,
+            &self.scratch,
+            untracked,
+            &self.blobs,
+            to,
+            rec.attrs,
+            manifest,
+            None,
+            &xattrs,
+            None,
+        )?;
+        ns::put_dentry(
+            &mut tx,
+            &self.scratch,
+            untracked,
+            parent,
+            name,
+            to,
+            rec.attrs,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn scratch_getattr(&self, ino: Ino) -> Result<Option<FileAttr>, MetaError> {
         super::read_faults::check("scratch_getattr")?;
         let r = self.db.read_tx();
-        let Some(rec) = ns::get_inode_record(&r, &self.scratch, ino)? else {
+        let Some(rec) = self.scratch_record(&r, ino)? else {
             return Ok(None);
         };
         Ok(Some(ns::attrs_to_fileattr(
@@ -265,7 +334,7 @@ impl Meta {
         r: &impl Readable,
         ino: Ino,
     ) -> Result<Option<Vec<u8>>, MetaError> {
-        let Some(rec) = ns::get_inode_record(r, &self.scratch, ino)? else {
+        let Some(rec) = self.scratch_record(r, ino)? else {
             return Ok(None);
         };
         match &rec.manifest {

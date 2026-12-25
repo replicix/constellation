@@ -9,7 +9,7 @@ use constellation_authority::ClientReply;
 use constellation_fs_core::types::ROOT_INO;
 use constellation_meta::{execute_mutate, MutateOp, MutateOutcome};
 use constellation_vfs::{
-    Blocking, Caller, CancelToken, Durability, FallocateMode, Fh, LockOwner, OpCtx, OpKind,
+    Blocking, Caller, CancelToken, Durability, FallocateMode, Fh, LockOwner, Name, OpCtx, OpKind,
     OpenFlags, SetAttr, Vfs, WriteData,
 };
 
@@ -904,4 +904,103 @@ fn a_length_that_the_last_close_cannot_publish_leaves_no_session() {
     assert!(!fs.writes.has_session(ino));
     elsewhere(&meta, ino, 1, 600);
     assert_eq!(size(&fs, ino), 600);
+}
+
+/// A rename out of a scratch directory is in doubt and runs, before the answer
+/// or later. The published file and the private one are two files from then on:
+/// what is written to one, also through a descriptor from before the rename, is
+/// not taken for the other's. Fails before: both had one inode number, and
+/// what was written to the published file went to the private one, with
+/// success, until the next mount dropped it.
+#[test]
+fn a_scratch_file_whose_publish_is_in_doubt_is_another_file() {
+    for ran_at_once in [true, false] {
+        let meta = Arc::new(Meta::open_in_memory().unwrap());
+        meta.set_node_prefix(1).unwrap();
+        let (mut fs, _dir, mut core) = holder_fs(meta.clone(), false);
+        let tmp = meta.mkdir(ROOT_INO, "tmp", 0o755, 0, 0).unwrap().ino;
+        let mark = constellation_meta::SetXattrMode::Set;
+        meta.set_xattr(tmp, constellation_meta::SCRATCH_XATTR, b"1", mark)
+            .unwrap();
+        let ino = meta.allocate_ino(tmp).unwrap();
+        meta.scratch_create(tmp, "f", ino, 0o644, 0, 0).unwrap();
+        fs.opens.lock().unwrap().insert(ino, 1);
+        fs.writers.lock().unwrap().insert(ino, 1);
+        write(&fs, ino, 0, b"first", Stop::Nothing).unwrap();
+        fs.sync.as_mut().unwrap().lease = Arc::new(crate::lease::LeaseView::default());
+        let fs = &fs;
+        let publish = std::thread::scope(|scope| {
+            let program = scope.spawn(move || {
+                let who = Caller::root();
+                let cx = OpCtx::new(OpKind::Rename, &who);
+                let (from, to) = (Name::new("f"), Name::new("out"));
+                let none = constellation_vfs::RenameFlags::empty();
+                Blocking::run(|r| {
+                    let r = constellation_vfs::Unit(r);
+                    fs.rename(&cx, tmp, from, ROOT_INO, to, none, r)
+                })
+                .map_err(|e| e.code())
+            });
+            let mut core = Sequencer(&mut core);
+            let started = std::time::Instant::now();
+            let publish = loop {
+                match core.try_recv() {
+                    Ok(SyncRequest::Submit { op, rid, reply, .. }) => {
+                        assert!(matches!(op, MutateOp::Publish { .. }), "{op:?}");
+                        if ran_at_once {
+                            execute_mutate(&meta, &op, Some(rid)).unwrap();
+                        }
+                        let _ = reply.send(ClientReply::InDoubt);
+                        break (op, rid);
+                    }
+                    Ok(SyncRequest::DrainInode { reply, .. }) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+                assert!(started.elapsed() < PATIENCE, "nothing asked");
+            };
+            assert_eq!(finished(program, core.0), Err(Code::Io));
+            publish
+        });
+
+        let private = meta.scratch_lookup(tmp, "f").unwrap().unwrap().ino;
+        assert_ne!(private, ino, "one inode number for two files");
+        assert_eq!(read(fs, private), b"first");
+        write(fs, private, 0, b"mine!", Stop::Nothing).unwrap();
+        fs.flush_inode(private, false).unwrap();
+        // The old number keeps nothing: only what was just written is named.
+        assert_eq!(fs.cache.named_chunks().len(), 1, "named for nobody");
+        if !ran_at_once {
+            let stale = fs.do_read(ino, 0, 9).map(|_| ());
+            assert_eq!(stale, Err(Code::NotFound), "read of no file");
+            execute_mutate(&meta, &publish.0, Some(publish.1)).unwrap();
+        }
+        assert_eq!(meta.lookup(ROOT_INO, "out").unwrap().unwrap().ino, ino);
+        assert_eq!(read(fs, ino), b"first", "published");
+
+        let asked = changes_of((fs, &mut core, &meta, ino), |fs, ino| {
+            write(fs, ino, 0, b"later", Stop::Nothing).unwrap();
+            close(fs, ino).unwrap();
+        });
+        assert_eq!(asked, ["manifest"], "published in the shared file");
+        assert_eq!(read(fs, ino), b"later");
+        assert_eq!(read(fs, private), b"mine!");
+    }
+}
+
+/// While both areas have an inode, the shared one is the file.
+#[test]
+fn the_shared_record_decides_over_a_scratch_one() {
+    let (fs, _dir, mut core, meta, ino) = on_a_peer();
+    meta.scratch_create(7_000_000, "f", ino, 0o600, 0, 0)
+        .unwrap();
+    assert!(meta.scratch_getattr(ino).unwrap().is_none());
+    assert!(meta.scratch_manifest(ino).unwrap().is_none());
+    let asked = changes_of((&fs, &mut core, &meta, ino), |fs, ino| {
+        write(fs, ino, 0, b"new", Stop::Nothing).unwrap();
+        close(fs, ino).unwrap();
+    });
+    assert_eq!(asked, ["manifest"]);
 }
