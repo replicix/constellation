@@ -603,6 +603,13 @@ impl Peers {
         inner.p2p.path_summary_now(id)
     }
 
+    /// How often this node closed a peer's live connections because its dial to
+    /// the peer was stuck behind them. For tests.
+    #[doc(hidden)]
+    pub fn live_cuts(&self) -> usize {
+        self.inner.as_ref().map_or(0, |inner| inner.p2p.live_cuts())
+    }
+
     /// [`crate::endpoint::P2p::watch_pooled_connection`] for `node_id`.
     /// For tests.
     #[doc(hidden)]
@@ -5846,6 +5853,319 @@ mod tests {
         );
         dialer.release_dials(1);
         let _ = asked.await;
+    }
+
+    /// Lets `dialer` look `looks` times, while the peer is heard on each of
+    /// `live` between the looks.
+    async fn look_while_heard(dialer: &P2p, live: &[&iroh::endpoint::Connection], looks: usize) {
+        for _ in 0..looks {
+            for conn in live.iter().filter(|c| c.close_reason().is_none()) {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                let ping = Payload::Ping { node_id: 2 };
+                write_payload(&mut send, &ping).await.unwrap();
+                send.finish().unwrap();
+                let answer = read_payload(&mut recv).await.unwrap();
+                assert!(matches!(answer, Payload::Pong { .. }));
+            }
+            let done = dialer.stuck_looks();
+            dialer.stuck_look();
+            assert!(wait_for(10, || dialer.stuck_looks() == done + 1).await);
+        }
+    }
+
+    /// Has `dialer` dial the holder, and keeps that dial from the network.
+    async fn held_dial(
+        dialer: &Arc<P2p>,
+        holder_addr: &iroh::EndpointAddr,
+    ) -> tokio::task::JoinHandle<anyhow::Result<Payload>> {
+        dialer.hold_dials();
+        let started = dialer.dials_started();
+        let asked = tokio::spawn({
+            let (dialer, holder_addr) = (dialer.clone(), holder_addr.clone());
+            let ping = Payload::Ping { node_id: 2 };
+            async move { dialer.request(holder_addr, &ping).await }
+        });
+        assert!(wait_for(10, || dialer.dials_started() == started + 1).await);
+        asked
+    }
+
+    /// Live connections, none of them with the selected path, keep every dial
+    /// stuck for as long as they live: iroh sends it to an address that is gone.
+    /// When one has timed out they go, chunk lanes too. Once, until a dial comes
+    /// through: where only the peer reaches us, it is not cut off for each dial.
+    #[tokio::test]
+    async fn a_dial_that_timed_out_behind_live_connections_closes_them_once() {
+        let (dialer, holder_addr, first, second) = stuck_dial_setup().await;
+        let lane = dialer.connect_lane_for_test(holder_addr.clone());
+        let lane = lane.await.unwrap();
+        let live = [&first, &second, &lane];
+        let closed = || live.map(|conn| conn.close_reason().is_some());
+        let dialer = Arc::new(dialer);
+        dialer.stick_dials_by_hand(None);
+        let asked = held_dial(&dialer, &holder_addr).await;
+        look_while_heard(&dialer, &live, 3).await;
+        assert_eq!(closed(), [false; 3], "closed before the dial had its time");
+        assert!(asked.await.unwrap().is_err());
+        // (iroh keeps the selection until the last one has closed.)
+        assert_eq!(closed(), [true; 3], "dials stay stuck behind them");
+        assert_eq!(dialer.live_cuts(), 1);
+
+        let next = || dialer.connect_for_test(holder_addr.clone());
+        let later = next().await.unwrap();
+        let asked = held_dial(&dialer, &holder_addr).await;
+        look_while_heard(&dialer, &[&later], 1).await;
+        assert!(asked.await.unwrap().is_err());
+        assert!(later.close_reason().is_none(), "the peer was cut off twice");
+        assert_eq!(dialer.live_cuts(), 1);
+
+        // After another address was lost, or a dial came through, they may.
+        dialer.reset_using_for_test().await;
+        let after_loss = next().await.unwrap();
+        let asked = held_dial(&dialer, &holder_addr).await;
+        look_while_heard(&dialer, &[&after_loss], 1).await;
+        assert!(asked.await.unwrap().is_err());
+        assert!(after_loss.close_reason().is_some());
+        assert_eq!(dialer.live_cuts(), 2);
+
+        let asked = held_dial(&dialer, &holder_addr).await;
+        dialer.release_dials(1);
+        asked.await.unwrap().unwrap();
+        dialer.evict_for_test(holder_addr.id).await;
+        let last = next().await.unwrap();
+        let asked = held_dial(&dialer, &holder_addr).await;
+        look_while_heard(&dialer, &[&last], 1).await;
+        assert!(asked.await.unwrap().is_err());
+        assert!(last.close_reason().is_some());
+        assert_eq!(dialer.live_cuts(), 3);
+    }
+
+    /// With only connections left that have no selected path, as those the peer
+    /// dialed, a dial that is slow and comes through closes none of them.
+    #[tokio::test]
+    async fn a_slow_dial_that_comes_through_closes_no_live_connection() {
+        let (dialer, holder_addr, first, second) = stuck_dial_setup().await;
+        let dialer = Arc::new(dialer);
+        dialer.stick_dials_by_hand(None);
+        let asked = held_dial(&dialer, &holder_addr).await;
+        // As many looks as in 3 s.
+        look_while_heard(&dialer, &[&first, &second], 5).await;
+        dialer.release_dials(1);
+        asked.await.unwrap().unwrap();
+        assert!(first.close_reason().is_none() && second.close_reason().is_none());
+        assert_eq!(dialer.live_cuts(), 0);
+    }
+
+    /// Runs each write it is asked for, and answers when let.
+    struct SlowWrites {
+        /// The rids, in the order they arrived.
+        asked: Mutex<Vec<(u64, u32, u64)>>,
+        go: tokio::sync::Semaphore,
+    }
+
+    impl PeerService for SlowWrites {
+        fn segment_published(&self, _: &str, _: u64, _: u64) {}
+        fn lease_requested(
+            &self,
+            part: String,
+            _: u64,
+            _: Option<u64>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
+            Box::pin(async move {
+                Payload::LeaseHandoff {
+                    part,
+                    epoch: 1,
+                    released: false,
+                    etag: None,
+                    head_seq: None,
+                }
+            })
+        }
+        fn node_id(&self) -> u64 {
+            1
+        }
+        fn mutate_requested(
+            &self,
+            _part: String,
+            _requester: u64,
+            req_id: u64,
+            _epoch_seen: u64,
+            _op: Vec<u8>,
+            rid: (u64, u32, u64),
+            _acked_through: u64,
+            _deps: Vec<u8>,
+            _pending: Vec<[u8; 32]>,
+            _proven_under: Option<(u64, i64)>,
+            _applied: u64,
+            _lock_tag: Vec<(u64, u64, i64, i64, u64, i64)>,
+            _settle: bool,
+            _routed_gen: u64,
+            _touched_gen: u64,
+            _inbox_ever: bool,
+            _echo: Option<crate::message::WireEcho>,
+            _df: crate::message::WireDoubtFence,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
+            self.asked.lock().unwrap().push(rid);
+            Box::pin(async move {
+                self.go.acquire().await.unwrap().forget();
+                Payload::MutateReply {
+                    req_id,
+                    outcome: vec![1],
+                    base: None,
+                    position_seq: 0,
+                    position_pending: None,
+                    position_streams: Vec::new(),
+                    gen: 0,
+                    own_chunks: 0,
+                    own_inos: Vec::new(),
+                    own_rows: Vec::new(),
+                    committed: false,
+                    non_stealable: false,
+                    stamp: None,
+                }
+            })
+        }
+    }
+
+    async fn ping_node_within(from: &Peers, to: u64) -> bool {
+        let ping = Payload::Ping {
+            node_id: from.inner.as_ref().unwrap().node_id,
+        };
+        let bound = Duration::from_secs(60);
+        let answer = from.request_to_node_timeout(to, &ping, bound).await;
+        matches!(answer, Ok(Payload::Pong { .. }))
+    }
+
+    /// A write of the peer that is under way on a connection a stuck dial
+    /// closes ends without an answer, as on any broken connection. It is not
+    /// refused: this node may have run it. Asked again under its id it goes over
+    /// a new connection.
+    #[tokio::test]
+    async fn a_write_under_way_on_a_connection_that_is_cut_gets_no_answer() {
+        let topic = crate::topic_for(Some(&[8u8; 32]), "fs");
+        let spawn = || P2p::spawn(iroh::SecretKey::generate(), topic);
+        let (here, there) = (spawn().await.unwrap(), spawn().await.unwrap());
+        let registry: Vec<_> = [(1, &here), (2, &there)]
+            .map(|(id, p2p)| {
+                let addr = serde_json::to_value(p2p.addr()).unwrap();
+                (id, p2p.pubkey_hex(), addr)
+            })
+            .into();
+        let (here, there) = (Peers::new(here, 1), Peers::new(there, 2));
+        here.refresh_registry(registry.clone());
+        there.refresh_registry(registry);
+        // From the start: this node may dial on its own when the peer has.
+        let p2p = &here.inner.as_ref().unwrap().p2p;
+        p2p.stick_dials_by_hand(None);
+        p2p.hold_dials();
+        let writes = Arc::new(SlowWrites {
+            asked: Mutex::default(),
+            go: tokio::sync::Semaphore::new(0),
+        });
+        tokio::spawn({
+            let (here, writes) = (here.clone(), writes.clone());
+            async move { here.serve(writes).await }
+        });
+        tokio::spawn({
+            let there = there.clone();
+            async move { there.serve(Arc::new(Recorder::default())).await }
+        });
+        let write = || {
+            let there = there.clone();
+            let payload = Payload::MutateRequest {
+                part: "p".into(),
+                requester: 2,
+                req_id: 7,
+                epoch_seen: 0,
+                op: vec![1],
+                rid: (2, 1, 9),
+                acked_through: 0,
+                deps: Vec::new(),
+                pending: Vec::new(),
+                proven_under: None,
+                applied: 0,
+                lock_tag: Vec::new(),
+                settle: false,
+                routed_gen: 0,
+                touched_gen: 0,
+                inbox_ever: false,
+                echo: None,
+                df: Default::default(),
+            };
+            tokio::spawn(async move {
+                let bound = Duration::from_secs(60);
+                there.request_to_node_timeout(1, &payload, bound).await
+            })
+        };
+        let first = write();
+        let asked = |n| {
+            let writes = writes.clone();
+            move || writes.asked.lock().unwrap().len() == n
+        };
+        assert!(wait_for(20, asked(1)).await, "the write never arrived");
+
+        // (A first dial may have begun before the peer's connection was there.)
+        let begin = Instant::now();
+        while p2p.live_cuts() == 0 && begin.elapsed() < Duration::from_secs(40) {
+            assert!(
+                !ping_node_within(&here, 2).await,
+                "a held dial came through"
+            );
+        }
+        assert_eq!(p2p.live_cuts(), 1);
+        let end = first.await.unwrap();
+        assert!(end.is_err(), "a write that was cut off got {end:?}");
+
+        let again = write();
+        assert!(wait_for(20, asked(2)).await, "it was not asked again");
+        writes.go.add_permits(2);
+        let end = again.await.unwrap();
+        assert!(matches!(end, Ok(Payload::MutateReply { .. })), "{end:?}");
+        assert_eq!(*writes.asked.lock().unwrap(), [(2, 1, 9); 2]);
+    }
+
+    /// A dial that timed out closes no live connection when one of them, or a
+    /// chunk lane, has the selected path, or when one came up during the dial.
+    /// The peer may also have none: it is switched off, or shares only the
+    /// bucket.
+    #[tokio::test]
+    async fn a_dial_that_timed_out_beside_a_good_path_closes_no_live_connection() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Case {
+            Selected,
+            SelectedByALane,
+            CameUp,
+            NoConnection,
+        }
+        async fn check(case: Case) {
+            let (dialer, holder_addr, first, second) = stuck_dial_setup().await;
+            let lane = dialer.connect_lane_for_test(holder_addr.clone());
+            let lane = lane.await.unwrap();
+            let mut live = vec![first, second, lane];
+            let dialer = Arc::new(dialer);
+            dialer.stick_dials_by_hand(match case {
+                Case::Selected => Some(live[1].stable_id()),
+                Case::SelectedByALane => Some(live[2].stable_id()),
+                Case::CameUp | Case::NoConnection => None,
+            });
+            if case == Case::NoConnection {
+                live.drain(..).for_each(|c| c.close(0u32.into(), b"test"));
+            }
+            let asked = held_dial(&dialer, &holder_addr).await;
+            if case == Case::CameUp {
+                live.push(dialer.connect_for_test(holder_addr).await.unwrap());
+                dialer.stuck_look();
+                assert!(wait_for(10, || dialer.stuck_looks() == 1).await);
+            }
+            assert!(asked.await.unwrap().is_err());
+            assert!(live.iter().all(|c| c.close_reason().is_none()), "{case:?}");
+            assert_eq!(dialer.live_cuts(), 0, "{case:?}");
+        }
+        tokio::join!(
+            check(Case::Selected),
+            check(Case::SelectedByALane),
+            check(Case::CameUp),
+            check(Case::NoConnection),
+        );
     }
 
     /// The same with iroh's real `paths()` / `is_selected()` check and no

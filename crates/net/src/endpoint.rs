@@ -116,6 +116,17 @@ fn path_idle_timeout() -> Duration {
 /// closing them first lets that retransmission through.
 const DIAL_STUCK_AFTER: Duration = Duration::from_millis(600);
 
+/// How long iroh gets to find the paths over a lost address dead, before their
+/// connections are closed. It hears of the change when we do, and needs well
+/// below a millisecond.
+const RESELECT_WAIT: Duration = Duration::from_millis(100);
+
+/// Whether iroh's selected path is one that iroh itself will find dead: only the
+/// end that dialed a connection gives up a path of it.
+fn selected_by_us(conn: &iroh::endpoint::Connection) -> bool {
+    conn.side().is_client() && conn.close_reason().is_none() && has_selected_path(conn)
+}
+
 /// Whether iroh has this connection on the peer's selected path.
 fn has_selected_path(conn: &iroh::endpoint::Connection) -> bool {
     conn.paths().iter().any(|path| path.is_selected())
@@ -529,6 +540,11 @@ struct Pool {
     probing: Mutex<HashSet<iroh::EndpointId>>,
     /// Probes started, for tests.
     probes: std::sync::atomic::AtomicUsize,
+    /// Peers whose live connections a stuck dial closed ([`Pool::cut_stuck`]),
+    /// until a dial to them comes through or an address of ours is lost.
+    cut: Mutex<HashSet<iroh::EndpointId>>,
+    /// How often that happened.
+    live_cuts: std::sync::atomic::AtomicUsize,
     /// Peers with a dial in flight (see [`P2p::connection`]): the dial
     /// runs on a task of its own, so a caller giving up on it does not
     /// abandon the handshake.
@@ -581,6 +597,8 @@ impl Pool {
             track_seq: std::sync::atomic::AtomicU64::new(0),
             probing: Mutex::new(HashSet::new()),
             probes: std::sync::atomic::AtomicUsize::new(0),
+            cut: Mutex::new(HashSet::new()),
+            live_cuts: std::sync::atomic::AtomicUsize::new(0),
             dialing: Mutex::new(HashMap::new()),
             epoch: std::sync::atomic::AtomicU64::new(0),
             peer_epochs: Mutex::new(HashMap::new()),
@@ -869,6 +887,12 @@ impl Pool {
             .collect()
     }
 
+    fn tracked_connections(&self) -> Vec<iroh::endpoint::Connection> {
+        let tracked = self.tracked.lock().unwrap();
+        let all = tracked.values().flatten();
+        all.filter_map(|weak| weak.upgrade()).collect()
+    }
+
     /// What a dial's stuck timer starts from: the connections open now and
     /// their [`Frames`].
     fn stuck_seen(&self, id: iroh::EndpointId) -> StuckSeen {
@@ -913,6 +937,8 @@ impl Pool {
     /// check waits for the dial to run long instead of running in
     /// `reset_using`: the peer resets within a moment of us, and closing
     /// what it dialed in between left it with a connection we had dropped.
+    /// Live connections that keep a lost selection go when the dial has timed
+    /// out ([`Pool::cut_stuck`]).
     fn unstick(
         &self,
         id: iroh::EndpointId,
@@ -962,6 +988,64 @@ impl Pool {
             }
         }
         stuck.len()
+    }
+
+    /// After a dial to the peer timed out: close its live connections too, chunk
+    /// lanes included, if none has iroh's selected path and none came up since
+    /// the dial began (`before`: those open then). Returns whether it did.
+    ///
+    /// They are what [`Pool::unstick`] keeps, and iroh keeps the selection as
+    /// long as one of them lives. When it is an address that is gone, no dial of
+    /// ours gets through for all that time (150 s and more in
+    /// `tests/addr_churn.rs`: each end had selected another address, and this
+    /// end's went away). A connection that comes up makes iroh select anew.
+    ///
+    /// iroh gives no path of its selection to a connection that the peer dialed.
+    /// So when only such ones are left, a good selection looks the same as a
+    /// lost one, and only a dial that had all its time tells them apart. A dial
+    /// that is slow and comes through closes nothing. One that times out over a
+    /// good address closes them as well: the peer's requests under way on them
+    /// then end without an answer, as on any broken connection, and are asked
+    /// again. Once, until a dial comes through: where the peer reaches us and we
+    /// never reach it, it must not be cut off again and again.
+    ///
+    /// Nothing gentler is public in iroh 1.1: closing some of them selects
+    /// nothing, and a dial to other addresses goes to the selected one all the
+    /// same.
+    fn cut_stuck(
+        &self,
+        id: iroh::EndpointId,
+        before: &HashSet<u64>,
+        selected: impl Fn(&iroh::endpoint::Connection) -> bool,
+    ) -> bool {
+        let live = self.live_connections(id);
+        let came_up = live.iter().any(|(seq, _)| !before.contains(seq));
+        if live.is_empty() || came_up || live.iter().any(|(_, conn)| selected(conn)) {
+            return false;
+        }
+        if !self.cut.lock().unwrap().insert(id) {
+            return false;
+        }
+        for (_, conn) in &live {
+            conn.close(
+                iroh::endpoint::VarInt::from_u32(0),
+                b"a dial to the peer is stuck behind this connection",
+            );
+        }
+        // (Not among the arguments below: they are evaluated only when logged.)
+        let cuts = (self.live_cuts).fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::warn!(
+            peer = %id.fmt_short(),
+            closed = live.len(),
+            cuts,
+            "a dial to the peer timed out and none of its connections has iroh's selected path; \
+             closed them all, the live ones too, so that the next dial tries every address"
+        );
+        let hook = self.on_evict.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(id);
+        }
+        true
     }
 
     /// Plan 31 C8: close every pooled and tracked connection.
@@ -1048,6 +1132,23 @@ impl Pool {
             // No path left at all, or one whose local end is unknown.
             paths.iter().next().is_none() || verdict.is_none()
         };
+        // Another address is gone, and with it a selection that was good so far.
+        self.cut.lock().unwrap().clear();
+        // iroh selects anew when it finds a path on the lost address dead, but
+        // not when we close the connection first ([`Pool::cut_stuck`]). (Told now
+        // which ones go: the path is no longer there afterwards.)
+        let lose: Vec<_> = (self.tracked_connections().into_iter())
+            .filter(|conn| conn.close_reason().is_none() && affected(conn))
+            .collect();
+        let _ = tokio::time::timeout(RESELECT_WAIT, async {
+            while lose.iter().any(selected_by_us) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        let affected = |conn: &iroh::endpoint::Connection| {
+            lose.iter().any(|c| c.stable_id() == conn.stable_id()) || affected(conn)
+        };
         let mut peers: HashSet<iroh::EndpointId> = HashSet::new();
         let (mut closed, mut kept) = (0usize, 0usize);
         let slots: Vec<(iroh::EndpointId, ConnectionSlot)> = self
@@ -1071,15 +1172,7 @@ impl Pool {
                 _ => {}
             }
         }
-        let tracked: Vec<iroh::endpoint::Connection> = self
-            .tracked
-            .lock()
-            .unwrap()
-            .values()
-            .flatten()
-            .filter_map(|weak| weak.upgrade())
-            .collect();
-        for conn in tracked {
+        for conn in self.tracked_connections() {
             if conn.close_reason().is_some() {
                 continue;
             }
@@ -3175,6 +3268,8 @@ impl P2p {
         #[cfg(not(test))]
         let stuck_after = DIAL_STUCK_AFTER;
         let mut seen = pool.stuck_seen(peer.id);
+        let open = pool.live_connections(peer.id).into_iter();
+        let open: HashSet<u64> = open.map(|(seq, _)| seq).collect();
         #[cfg(test)]
         let stuck_gate = test_dial.stuck_gate.lock().unwrap().clone();
         tokio::spawn(async move {
@@ -3225,10 +3320,23 @@ impl P2p {
             let outcome = match tokio::time::timeout(limit, dial).await {
                 Err(_) => {
                     watch.timed_out(Instant::now(), limit);
+                    let cut = pool.cut_stuck(peer.id, &open, |conn| {
+                        #[cfg(test)]
+                        if let Some(only) = *test_dial.selected_only.lock().unwrap() {
+                            return Some(conn.stable_id()) == only;
+                        }
+                        has_selected_path(conn)
+                    });
+                    if cut {
+                        // iroh drops the selection once it has seen them close:
+                        // before the caller dials again.
+                        tokio::time::sleep(PROBE_TICK).await;
+                    }
                     Err(format!("dialing peer timed out after {limit:?}"))
                 }
                 Ok(Ok(conn)) => {
                     watch.answered();
+                    pool.cut.lock().unwrap().remove(&peer.id);
                     #[cfg(test)]
                     test_dial.dialed.lock().unwrap().push(conn.clone());
                     let mut slot = gate.lock().await;
@@ -3667,6 +3775,22 @@ impl P2p {
     pub(crate) fn unstick_for_test(&self, id: iroh::EndpointId) -> usize {
         let mut seen = self.pool.stuck_seen(id);
         self.pool.unstick(id, &mut seen, has_selected_path)
+    }
+
+    /// A chunk lane of its own, not in the pool's lanes.
+    #[cfg(test)]
+    pub(crate) async fn connect_lane_for_test(
+        &self,
+        addr: EndpointAddr,
+    ) -> Result<iroh::endpoint::Connection> {
+        Ok(self.endpoint.connect(addr, BULK_ALPN).await?)
+    }
+
+    /// How often a stuck dial closed a peer's live connections.
+    pub(crate) fn live_cuts(&self) -> usize {
+        self.pool
+            .live_cuts
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A connection to `addr` dialed outside the pool (the handshake hook

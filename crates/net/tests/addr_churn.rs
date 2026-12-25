@@ -159,6 +159,10 @@ fn sudo_ok() -> bool {
     matches!(sudo, Ok(s) if s.success()) && matches!(iproute, Ok(o) if o.status.success())
 }
 
+/// A stuck dial times out after 5 s, and its successor connects at once. Unfixed,
+/// A has no way to B for as long as B's connections live.
+const STUCK_BOUND: Duration = Duration::from_secs(20);
+
 /// Deletes the namespace however the test ends.
 struct Netns(String);
 
@@ -172,6 +176,19 @@ impl Drop for Netns {
 
 #[test]
 fn a_link_recovers_within_seconds_when_its_address_disappears() {
+    run_in_netns("churn", "addr_churn_inner");
+}
+
+/// The address goes that only one end had selected: the peer's connections run
+/// over the other one and live on. iroh then sends each new dial of this end to
+/// the address that is gone, for as long as one of them lives.
+#[test]
+fn a_dial_is_not_stuck_behind_the_peers_connections() {
+    run_in_netns("stuck", "stuck_dial_inner");
+}
+
+/// Runs the test `inner` of this binary in a network namespace of its own.
+fn run_in_netns(tag: &str, inner: &str) {
     if std::env::var(INNER_ENV).is_ok() {
         return; // we are the inner run
     }
@@ -179,7 +196,7 @@ fn a_link_recovers_within_seconds_when_its_address_disappears() {
         eprintln!("SKIPPED: needs passwordless sudo and iproute2 for a private netns");
         return;
     }
-    let ns = Netns(format!("cnet-churn-{}", std::process::id()));
+    let ns = Netns(format!("cnet-{tag}-{}", std::process::id()));
     let added = Command::new("sudo")
         .args(["-n", "ip", "netns", "add", &ns.0])
         .status()
@@ -196,7 +213,7 @@ fn a_link_recovers_within_seconds_when_its_address_disappears() {
     }
     let status = cmd
         .arg(std::env::current_exe().unwrap())
-        .args(["addr_churn_inner", "--exact", "--nocapture"])
+        .args([inner, "--exact", "--nocapture"])
         .status()
         .unwrap();
     assert!(status.success(), "the in-netns run failed (see above)");
@@ -500,4 +517,92 @@ async fn addr_churn_inner() {
         loss <= BOUND,
         "the link took {loss:?} to recover after its address vanished (bound {BOUND:?})"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stuck_dial_inner() {
+    if std::env::var(INNER_ENV).is_err() {
+        return; // only inside the netns the outer test made
+    }
+    init_tracing();
+    start_shell();
+    ip("link set lo up");
+    ip("link add uplink type dummy");
+    ip("link set uplink up");
+    ip("route add default dev uplink");
+    for (name, addr) in STABLE {
+        add_stable(name, addr);
+    }
+    // Several rounds: iroh may find the path dead before its connection is
+    // closed even where nothing waits for that, and under load too late even
+    // where something does.
+    let mut cuts = 0;
+    for round in 0..6 {
+        cuts += stuck_dial_round(round).await;
+        add_stable(STABLE[0].0, STABLE[0].1);
+    }
+    println!("in {cuts} of 6 rounds A closed B's live connections");
+    assert!(
+        cuts <= 2,
+        "iroh had no time to select another address by itself"
+    );
+}
+
+/// How often A closed live connections of B.
+async fn stuck_dial_round(round: usize) -> usize {
+    let (a, b) = (node(A).await, node(B).await);
+    // Each selects among the addresses it knows of the other: A the one of the
+    // first interface, B the one of the second.
+    let ips = STABLE.map(|(_, net)| -> IpAddr { net.split('/').next().unwrap().parse().unwrap() });
+    let known_at = |node: &Node, ip: IpAddr| {
+        let mut record = enroll(&[node]).remove(0);
+        let mut addr = node.addr.clone();
+        addr.addrs
+            .retain(|a| matches!(a, iroh::TransportAddr::Ip(sa) if sa.ip() == ip));
+        assert_eq!(addr.addrs.len(), 1);
+        record.2 = serde_json::to_value(addr).unwrap();
+        record
+    };
+    let own = |node| enroll(&[node]).remove(0);
+    a.peers
+        .refresh_registry(vec![own(&a), known_at(&b, ips[0])]);
+    b.peers
+        .refresh_registry(vec![known_at(&a, ips[1]), own(&b)]);
+    let selected = |from: &Node, to| {
+        let path = from.peers.path_summary(to).and_then(|s| s.selected_addr);
+        path.map(|addr| addr.ip())
+    };
+    assert!(a.peers.ping_node(B).await || a.peers.ping_node(B).await);
+    let ba = Direction::watch("B -> A", &b, A);
+    let begin = Instant::now();
+    while (selected(&a, B), selected(&b, A)) != (Some(ips[0]), Some(ips[1])) {
+        assert!(
+            begin.elapsed() < Duration::from_secs(30),
+            "A selected {:?} and B {:?}",
+            a.peers.path_summary(B),
+            b.peers.path_summary(A)
+        );
+        a.peers.ping_node(B).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let all = enroll(&[&a, &b]);
+    a.peers.refresh_registry(all.clone());
+    b.peers.refresh_registry(all);
+    let gone = Instant::now();
+    ip(&format!("link del {}", STABLE[0].0));
+    // (The first ping may still go out before A has heard of it.)
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while !a.peers.ping_node(B).await && gone.elapsed() < Duration::from_secs(30) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let cut_off = gone.elapsed();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (peer, _) = ba.outage(gone, Instant::now());
+    println!(
+        "round {round}: A -> B back after {cut_off:?}; B -> A: longest without an answer {peer:?}"
+    );
+    assert!(cut_off < STUCK_BOUND, "A had no way to B for {cut_off:?}");
+    assert!(peer < STUCK_BOUND, "B had no way to A for {peer:?}");
+    a.peers.live_cuts()
 }
