@@ -2029,10 +2029,7 @@ impl Core {
         // goes once that CAS landed, or at a quarter of the TTL left
         // (`renew_waits_for_own_cas`): the wait is armed for then.
         if kind == Some(JobKind::Round) && self.renew_waits_for_own_cas(now) {
-            // `renew_due_in_ms` is `None` for a renewal brought forward
-            // (`renew_now`, `renew_early_of`): the wait is then a quarter
-            // of the TTL from the lease's honour end, so the lease does not
-            // lapse under a slow drain with no timer left.
+            // (Never without a timer: the lease would lapse under a slow drain.)
             let delay = self.renew_due_in_ms(now).unwrap_or_else(|| {
                 let left = self.lease.honour_left_ms(now, &self.cfg).unwrap_or(0);
                 (left - (self.cfg.ttl_ms / 4) as i64).max(1) as u64
@@ -3406,7 +3403,9 @@ impl Core {
 
     /// How long until [`Self::renew_due`] turns true by the clock alone
     /// (`None`: it never will, or it is due already). The poll is armed
-    /// for that moment (`next_poll_ms`). A due renewal that waits for the
+    /// for that moment (`next_poll_ms`), also when the renewal was brought
+    /// forward: what asked for it starts a round at once, but the renewal may
+    /// have to wait there like any other. A due renewal that waits for the
     /// holder's own other lease CAS ([`Self::renew_waits_for_own_cas`]) is
     /// due again when that wait ends by the clock, at a quarter of the TTL
     /// left: nothing else wakes the core for it while the CAS stays out.
@@ -3414,12 +3413,8 @@ impl Core {
         if self.renew_lane_out()
             || self.lease.lost
             || self.lease.epoch_held()
-            || self.ship.renew_now
+            || self.lease.held.is_none()
         {
-            return None;
-        }
-        let (lease, _) = self.lease.held.as_ref()?;
-        if self.ship.renew_early_of == Some(lease.expires_unix_ms) {
             return None;
         }
         // The honour remainder: a duration, armed as a wait-clock poll

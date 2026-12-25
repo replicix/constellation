@@ -78539,20 +78539,49 @@ fn a_due_renewal_waits_for_the_holders_own_reconfiguration_cas() {
 /// fire: the waiting arms the poll for that moment (`renew_due_in_ms`).
 /// Fail-before: nothing armed it, the next polls backed off, and the renewal
 /// went out at 1 s left of a 10 s lease against the 2.5 s guard (with 1 s
-/// lease GETs, a healthy holder's lease lapsed).
+/// lease GETs, a healthy holder's lease lapsed). The same for a renewal that was
+/// brought forward, for a short grant or a hint of a deposition: it waits as well.
 #[test]
 fn a_renewal_waiting_for_a_cas_that_never_lands_goes_at_the_guard() {
+    let mut wrong = Vec::new();
+    wrong.extend(renews_at_the_guard("regular", 6_000, |_, _| ()));
+    wrong.extend(renews_at_the_guard("short grant", 1_000, |h, out| {
+        h.core.lease_renew_for_grants(h.clk(), out);
+        assert_eq!(h.core.stats.lease_renewals_for_grants, 1, "premise");
+    }));
+    wrong.extend(renews_at_the_guard("hint", 1_000, |h, out| {
+        h.core.ship.renew_now = true;
+        h.core.nudge(h.clk(), out);
+    }));
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A 10 s lease is `age` ms old when `ask` brings its renewal forward, while a
+/// reconfiguration is out that never lands. What is wrong with when it went.
+fn renews_at_the_guard(
+    why: &str,
+    age: u64,
+    ask: impl Fn(&mut Harness, &mut Vec<Action>),
+) -> Option<String> {
     let mut h = Harness::new(1);
     h.hold(1, None);
+    // (No round reads the holder's own stream, which nobody here answers.)
+    h.core.cfg.held_tail_staleness_ms = 1_000_000;
     let mut out = Vec::new();
     h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
     assert!(
         swap_in(&out).is_some(),
         "the reconfiguration CAS, never answered"
     );
-    h.advance(6_000);
+    h.advance(age);
     let mut out = Vec::new();
     h.start_and_lead_on(&mut out);
+    let mut asked = Vec::new();
+    ask(&mut h, &mut asked);
+    if !asked.is_empty() {
+        // (It set the poll anew.)
+        out = asked;
+    }
     let left = |h: &Harness| {
         h.core
             .lease
@@ -78591,12 +78620,9 @@ fn a_renewal_waiting_for_a_cas_that_never_lands_goes_at_the_guard() {
             break;
         }
     }
-    let at = sent_at_left.expect("the renewal never went");
     let guard = (h.core.config().ttl_ms / 4) as i64;
-    assert!(
-        at >= guard - 50 && at <= guard,
-        "the renewal went at {at} ms left, the guard is {guard} ms"
-    );
+    let right = sent_at_left.is_some_and(|at| at >= guard - 50 && at <= guard);
+    (!right).then(|| format!("{why}: sent at {sent_at_left:?} ms left, the guard is {guard} ms"))
 }
 
 // ---- follow-ups of the takeover of a dead holder and the lease reads ----
