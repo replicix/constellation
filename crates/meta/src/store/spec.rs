@@ -9138,6 +9138,7 @@ impl Meta {
             );
         }
         let mut journaled: Vec<((u64, u64), local::JournaledTx)> = Vec::new();
+        let mut applied: Vec<&[LogRecord]> = Vec::new();
         let mut seen: HashSet<(u64, u64)> = HashSet::new();
         let mut in_stream: HashMap<(u64, u64), &[LogRecord]> = HashMap::new();
         let hold_of = |(_, txs): &(TailArgs, Vec<crate::BackupTx>)| {
@@ -9163,7 +9164,10 @@ impl Meta {
                         reappend_version,
                         &mut report,
                     ) {
-                        Ok(Some(one)) => journaled.push((row.origin, one)),
+                        Ok(Some(one)) => {
+                            journaled.push((row.origin, one));
+                            applied.push(&row.records);
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             if !row.confirmed {
@@ -9427,6 +9431,7 @@ impl Meta {
                     other => other,
                 })?;
             journaled.push((bt.origin, one));
+            applied.push(&bt.records);
             // This node's journal holds the row now; the group's copy
             // stays as a member copy until the log carries it.
             if bt.origin == (0, 0) {
@@ -9575,6 +9580,12 @@ impl Meta {
             );
             self.session.void_stream(gen, cut);
             self.session.note_void_cut(gen, cut);
+        }
+        // The predecessor's rows are in the namespace only now: a backup has
+        // them in its tail alone, and a holder applies no segment of its own
+        // tenure that would report them.
+        for records in applied {
+            self.tell_foreign_applied(records);
         }
         self.report_rolled_back();
         staged.drain_into(self.usage_tracker());

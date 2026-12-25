@@ -1403,6 +1403,9 @@ pub enum RolledBack {
         parent: constellation_fs_core::Ino,
         name: String,
     },
+    /// The whole namespace was replaced by one rebuilt from the log
+    /// ([`Meta::replace_ns_from_rebuilt`]): any row may differ.
+    Everything,
 }
 
 /// See [`Meta::set_snapshot_change_hook`].
@@ -1548,11 +1551,25 @@ impl Meta {
         }
     }
 
-    /// A foreign segment carrying `records` was applied to this replica.
-    pub fn note_foreign_applied(&self, records: &[crate::record::LogRecord]) {
+    /// A transaction that replaces the namespace is about to commit:
+    /// remembered as [`Self::note_rolled_back`] does.
+    pub(crate) fn note_replaced(&self) {
+        let me = std::thread::current().id();
+        let mut out = self.rolled_back.lock().unwrap();
+        out.push((me, RolledBack::Everything));
+    }
+
+    /// Tell the hook of `records`, another node's, now that the transaction
+    /// that applied them has committed.
+    pub(crate) fn tell_foreign_applied(&self, records: &[crate::record::LogRecord]) {
         if let Some(hook) = self.foreign_apply_hook.get() {
             hook(records);
         }
+    }
+
+    /// A foreign segment carrying `records` was applied to this replica.
+    pub fn note_foreign_applied(&self, records: &[crate::record::LogRecord]) {
+        self.tell_foreign_applied(records);
         // The segment's own stranding (on this thread), should a path
         // have missed it.
         self.report_rolled_back();

@@ -2719,6 +2719,12 @@ fn notifications_undelivered_ones_and_failed_writes_mark_the_pages() {
     }]);
     assert_eq!(open_flags_of(&mut k, 50) & FOPEN_KEEP_CACHE, 0, "S2");
     release(&mut k, 50, 9);
+    assert_ne!(open_flags_of(&mut k, 50) & FOPEN_KEEP_CACHE, 0);
+    release(&mut k, 50, 9);
+    // S2 for every file at once.
+    sink.suspect_all();
+    assert_eq!(open_flags_of(&mut k, 50) & FOPEN_KEEP_CACHE, 0, "all");
+    release(&mut k, 50, 9);
     // S3: an error, then a short count.
     for script in [Script::fail(Code::Io), Script::ok(2)] {
         current(&mut k);

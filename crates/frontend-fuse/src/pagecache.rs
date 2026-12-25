@@ -919,6 +919,17 @@ impl PageCacheTable {
         self.stats.suspect_marks[mark.index()].fetch_add(1, Relaxed);
     }
 
+    /// [`Self::mark`] for every inode with an entry.
+    pub(crate) fn mark_all(&self, mark: Mark) {
+        let mut marked = 0;
+        for shard in &self.shards {
+            let mut shard = shard.lock().unwrap();
+            shard.values_mut().for_each(|e| e.marks |= mark.bit());
+            marked += shard.len() as u64;
+        }
+        self.stats.suspect_marks[mark.index()].fetch_add(marked, Relaxed);
+    }
+
     /// A request carrying file handle `fh` of `ino` reached the adapter:
     /// the open that returned `fh` has been installed by the kernel, so its
     /// drop (if it dropped) is complete (rule 4).

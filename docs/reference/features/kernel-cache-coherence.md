@@ -51,7 +51,10 @@ drops them. Another node's change reaches the kernel as a notification
 a notification held back past its bound for a request in flight is
 dropped, which costs entries and attributes nothing (they have expired)
 but would leave pages stale — so a dropped data notification marks the
-file suspect, and its next open drops the pages.
+file suspect, and its next open drops the pages. A descriptor that stays open
+across such a drop, and a mapping of the file, keep the old pages until the
+kernel drops them for another reason; the bound is 1.5 s with a request on the
+file in flight all the time.
 
 ### Keeping a file's pages across opens (W1)
 
@@ -70,13 +73,17 @@ open keeps them (`FOPEN_KEEP_CACHE`) only when all of these hold:
 - the open is not a truncating `create`, not a passthrough open, and
   `CONSTELLATION_FUSE_KEEP_CACHE` is not `off`.
 
-The engine also reports what changes content under a kernel without
-changing the stamp or reaching that kernel: a write session dropped
-without a commit, a commit through another view of the same node, and a
-stranding rollback (a deposed holder's unshipped transactions restored
-from their before-images) — each a data invalidation, so the file is
-suspect. Under `--cto strict` no open keeps pages: every strict open drops
-them, as before.
+The engine also reports what changes content under a kernel without changing
+the stamp or reaching that kernel: a write session dropped without a commit,
+a commit through another view of the same node, and a stranding rollback (a
+deposed holder's unshipped transactions restored from their before-images),
+as well as the replay of a node's own operation after a rollback — each a
+data invalidation, so the file is suspect. A replica that is rebuilt from
+the log (after the log was pruned past it, or a deposition with changes that
+cannot be rolled back one by one) names no files: each file that is open
+gets a data invalidation, and every file whose pages a mount may have kept
+is suspect. Under `--cto strict` no open keeps pages: every strict open
+drops them, as before.
 
 ### Race 1 and the write-race repair (W2)
 

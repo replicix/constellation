@@ -280,3 +280,23 @@ fn a_rebuild_carries_the_requesters_floors_of_the_rebuilt_log() {
     assert!(meta.rid_is_dead(rid(3, 5)).unwrap());
     assert!(!meta.rid_is_dead(rid(3, 6)).unwrap());
 }
+
+/// A replaced namespace is reported, once and after it can be read: nobody lists
+/// what the part of the log changed that this replica never applied.
+#[test]
+fn a_rebuild_is_reported_once_it_can_be_read() {
+    let meta = std::sync::Arc::new(Meta::open_in_memory().unwrap());
+    let side = Meta::open_in_memory().unwrap();
+    side.create(ROOT_INO, "new", 0o644, 0, 0).unwrap();
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (hook, store) = (told.clone(), std::sync::Arc::downgrade(&meta));
+    meta.set_rollback_hook(Box::new(move |rows| {
+        let new = store.upgrade().unwrap().lookup(ROOT_INO, "new").unwrap();
+        let mut told = hook.lock().unwrap();
+        told.extend(rows.iter().map(|row| (row.clone(), new.is_some())));
+    }));
+    meta.replace_ns_from_rebuilt(&side, &HashSet::new())
+        .unwrap();
+    let everything = constellation_meta::RolledBack::Everything;
+    assert_eq!(*told.lock().unwrap(), vec![(everything, true)]);
+}

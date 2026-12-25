@@ -9669,6 +9669,68 @@ fn a_folded_truncate_refused_elsewhere_leaves_without_a_copy() {
     );
 }
 
+/// An own op whose first execution was rolled back runs again, at the gate or
+/// from the drain, or the gate finds it in the inbox when nobody here waits for
+/// it any more. The kernels here were told of the rollback and may have read
+/// the older content since, so they are told of this execution too; of a
+/// program's own new op they are not, it went through them.
+#[test]
+fn an_own_op_that_is_replayed_is_reported_to_the_kernels() {
+    for way in ["gate", "drain", "inbox", "new"] {
+        let mut h = Harness::new(1);
+        h.core.cfg.inbox = way == "inbox";
+        let before = h.meta.before_the_core_for_tests();
+        let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+        let base = manifest_of(b"payload-1");
+        constellation_meta::execute_mutate(&h.meta, &commit_of(file.ino, None, b"payload-1"), None)
+            .unwrap();
+        let rid = h.rid(5);
+        let op = commit_of(file.ino, Some(base), b"payload-two");
+        if ["gate", "drain"].contains(&way) {
+            h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        }
+        drop(before);
+        h.hold(2, None);
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = told.clone();
+        h.meta.set_foreign_apply_hook(Box::new(move |records| {
+            hook.lock().unwrap().extend_from_slice(records)
+        }));
+        let mut out = Vec::new();
+        match way {
+            "gate" => (h.core)
+                .replay_queue_locally(h.clk(), &h.meta, &mut out)
+                .unwrap(),
+            "drain" => h.core.on_drain_tick(h.clk(), &h.meta, &mut out),
+            "inbox" => {
+                let (now, batch) = (h.clk(), inbox_batch(1, 0, 1, &op));
+                let ran =
+                    (h.core).execute_inbox_batch(now, &batch, now.wait, true, &h.meta, &mut out);
+                assert!(ran.is_ok());
+            }
+            _ => {
+                out = h.step(Event::Submit {
+                    rid,
+                    op,
+                    policy: Policy::Client,
+                    tag: Default::default(),
+                })
+            }
+        }
+        assert_eq!(
+            content(&h.meta, file.ino),
+            (Some(manifest_of(b"payload-two")), 11),
+            "{way}: {out:?}"
+        );
+        let told = told
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, LogRecord::WriteManifest { ino, .. } if *ino == file.ino));
+        assert_eq!(told, way != "new", "{way}");
+    }
+}
+
 /// Load campaign seed 61, the refusal side of the same hole: the takeover
 /// gate's local replay refused a stranded commit on its base (a conflict
 /// copy), but recorded nothing for its rid, and the deposed root's copy of
@@ -119426,6 +119488,118 @@ mod late_landing_inbox {
         let out2 = h.step(Event::Timer { id });
         let op = tombstone_op(&out2).unwrap_or_else(|| panic!("no tombstone: {out2:?}"));
         (out, op, t_d)
+    }
+
+    /// The whole way of an own op to this node's takeover: a program commits
+    /// a file, the holder is not reachable, the op goes to the inbox, and this
+    /// node takes the lease over and runs the batch as it was put there. The
+    /// kernels here are told of it if the program's op has ended in doubt
+    /// meanwhile, and not while it waits: then the answer is still to come.
+    #[test]
+    fn an_own_batch_that_the_takeover_runs_is_reported_once_nobody_waits() {
+        for gave_up in [true, false] {
+            let mut h = Harness::new(1);
+            h.core.cfg.inbox = true;
+            let before = h.meta.before_the_core_for_tests();
+            let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+            let old = commit_of(file.ino, None, b"payload-1");
+            constellation_meta::execute_mutate(&h.meta, &old, None).unwrap();
+            drop(before);
+            let rid = h.rid(1);
+            h.core.lease.cached_holder = Some(2);
+            let mut out = h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op: commit_of(file.ino, Some(manifest_of(b"payload-1")), b"payload-two"),
+                tag: Default::default(),
+            });
+            h.core.inbox_enqueue(h.clk(), rid, 1, &h.meta, &mut out);
+            let (rest, puts) = land_inbox_puts(&mut h, out);
+            assert_eq!(puts.len(), 1);
+            let ops = |out: &[Action]| -> Vec<(OpId, S3Op)> {
+                (s3_ops(out).into_iter())
+                    .map(|(op, req)| (op, req.clone()))
+                    .collect()
+            };
+            // Asked of the store, not answered yet.
+            let mut asked = ops(&rest);
+            if gave_up {
+                h.advance(h.core.dl_t().attempts + 1);
+                let mut out = Vec::new();
+                h.core
+                    .client_deadline(h.clk(), rid, false, &h.meta, &mut out);
+                asked.extend(ops(&out));
+                h.advance(h.core.dl_t().inbox_read_fresh);
+                let withdraw = h.core.clients.get(&rid).unwrap().withdraw;
+                let id = withdraw.and_then(|w| w.retry).unwrap();
+                asked.extend(ops(&h.step(Event::Timer { id })));
+                for _ in 0..8 {
+                    if !h.core.clients.contains_key(&rid) {
+                        break;
+                    }
+                    h.advance(h.core.dl_t().settle_window);
+                    out.clear();
+                    h.core
+                        .client_deadline(h.clk(), rid, false, &h.meta, &mut out);
+                    asked.extend(ops(&out));
+                }
+                assert!(
+                    matches!(replies(&out).as_slice(), [(r, ClientReply::InDoubt)] if *r == rid),
+                    "{out:?}"
+                );
+            }
+            assert_eq!(h.core.clients.contains_key(&rid), !gave_up);
+            let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let hook = told.clone();
+            h.meta.set_foreign_apply_hook(Box::new(move |records| {
+                hook.lock().unwrap().extend_from_slice(records)
+            }));
+            let mut lease = lease_of(2, 1, h.now.0 - 1);
+            h.core.cfg.takeover_promise_check = false;
+            h.watch(&lease);
+            let mut out = Vec::new();
+            let acquire = super::super::jobs::JobReq::Acquire {
+                reason: "test",
+                ask_handoff: false,
+            };
+            h.core.enqueue_job(h.clk(), acquire, &h.meta, &mut out);
+            asked.extend(ops(&out));
+            let mut drained = false;
+            for _ in 0..32 {
+                if asked.is_empty() {
+                    break;
+                }
+                let (op, req) = asked.remove(0);
+                let result = match req {
+                    S3Op::LeaseGet => S3Result::LeaseGet(Ok(Some((lease.clone(), tag())))),
+                    S3Op::LeaseSwap { lease: ours, .. } => {
+                        lease = ours;
+                        S3Result::LeasePut(Ok(tag()))
+                    }
+                    S3Op::SegmentPut { .. } => S3Result::SegmentPut(Ok(())),
+                    S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                    S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                    S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+                    S3Op::InboxDrain { .. } => {
+                        drained = true;
+                        S3Result::InboxDrain(Ok(puts.clone()))
+                    }
+                    // No tombstone lands: the batch stays in the bucket.
+                    _ => continue,
+                };
+                out = h.step(Event::S3 { op, result });
+                asked.extend(ops(&out));
+            }
+            assert!(drained, "the gate read no inbox: {out:?}");
+            assert_eq!(h.core.stats.inbox_executed_ops, 1, "{out:?}");
+            assert_eq!(
+                content(&h.meta, file.ino),
+                (Some(manifest_of(b"payload-two")), 11),
+            );
+            let told = (told.lock().unwrap().iter())
+                .any(|r| matches!(r, LogRecord::WriteManifest { ino, .. } if *ino == file.ino));
+            assert_eq!(told, gave_up, "gave up: {gave_up}");
+        }
     }
 
     /// F1 (the bypassing route): the requester that is the root settles its

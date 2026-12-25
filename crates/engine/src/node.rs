@@ -253,6 +253,12 @@ impl FrontendEvents for DeferredEvents {
         }
     }
 
+    fn suspect_all(&self) {
+        if let Some(events) = self.events.get() {
+            events.suspect_all();
+        }
+    }
+
     /// ADR-92: before the frontend of a new mount exists its kernel holds no
     /// page of any file, so there is nothing to write back or drop. That of a
     /// resumed mount may have pages, dirty ones too, and nobody can tell it.
@@ -2009,7 +2015,8 @@ impl Engine {
             }));
             // Plan 42 §5.1.5: so does every row a stranding pass restores.
             if let Some(k) = &kernel_inval {
-                meta.set_rollback_hook(k.rollback_hook());
+                let open = hold_sources.clone();
+                meta.set_rollback_hook(k.rollback_hook(move || open.open_inos()));
             }
         }
         let kq_clearer = match (&kernel_inval, locks_cluster) {
@@ -3962,6 +3969,83 @@ mod tests {
         events.set(Arc::new(Told));
         assert_eq!(drop_pages(), Laundered::Delivered);
         assert_eq!(release(), Laundered::Delivered);
+    }
+
+    /// The engine passes a replaced namespace on to a mounted frontend: a
+    /// notification for the file that is open there, and all files suspect.
+    #[test]
+    fn a_rebuilt_replica_reaches_the_frontend_of_a_mount() {
+        use constellation_vfs::Invalidation;
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<Option<constellation_vfs::Ino>>>);
+        impl FrontendEvents for Told {
+            fn invalidate(&self, batch: &[Invalidation]) {
+                let files = batch.iter().filter_map(|i| match i {
+                    Invalidation::Data { ino, .. } => Some(Some(*ino)),
+                    _ => None,
+                });
+                self.0.lock().unwrap().extend(files);
+            }
+            fn suspect_all(&self) {
+                self.0.lock().unwrap().push(None);
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let engine = Engine::start(
+            config(&rt, &backend, root.path().join("state")),
+            HostServices::native(),
+            offline(),
+        )
+        .expect("Engine::start");
+        let events = DeferredEvents::new();
+        let told = Arc::new(Told::default());
+        events.set(told.clone());
+        let view = engine
+            .open_view(
+                ViewSpec::new("/"),
+                FrontendCaps::linux_fuse(false),
+                events.clone(),
+            )
+            .unwrap();
+        let caller = Caller::root();
+        let (open, _opened) = Blocking::run(|r| {
+            view.create(
+                &OpCtx::new(OpKind::Create, &caller),
+                ROOT_INO,
+                Name::new("open"),
+                0o644,
+                OpenFlags::WRITE,
+                OpenOwner::NONE,
+                r,
+            )
+        })
+        .unwrap();
+        assert!(engine
+            .kernel_inval
+            .as_ref()
+            .unwrap()
+            .wait_idle(Duration::from_secs(10)));
+        told.0.lock().unwrap().clear();
+        let side = Meta::open_in_memory().unwrap();
+        engine
+            .meta()
+            .replace_ns_from_rebuilt(&side, &std::collections::HashSet::from([open.attr.ino]))
+            .unwrap();
+        assert!(engine
+            .kernel_inval
+            .as_ref()
+            .unwrap()
+            .wait_idle(Duration::from_secs(10)));
+        let told = told.0.lock().unwrap().clone();
+        assert!(told.contains(&None), "all suspect: {told:?}");
+        assert!(told.contains(&Some(open.attr.ino)), "{told:?}");
     }
 
     /// `Engine::start` on a local backend, two views (the root and a

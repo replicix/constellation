@@ -1101,6 +1101,31 @@ fn a_release_whose_name_ended_is_shipped_once() {
     }
 }
 
+/// The kernel hears of a delegate's change that the gate took out and journals again in its
+/// place, as of the root's rows around it.
+#[test]
+fn a_moved_append_is_reported_like_a_carried_row() {
+    let (meta, tail) = stream_with_a_drop(ino(1));
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = told.clone();
+    meta.set_foreign_apply_hook(Box::new(move |records| {
+        hook.lock().unwrap().extend(records.to_vec());
+    }));
+    let report = gate_over(&meta, &[(1, tail.last().unwrap().last)]);
+    assert_eq!(report.own_moved, 3, "{report:?}");
+    let created = |records: &[LogRecord]| -> Vec<u64> {
+        let of = |r: &LogRecord| match r {
+            LogRecord::Create { ino, .. } => Some(*ino),
+            _ => None,
+        };
+        records.iter().filter_map(of).collect()
+    };
+    let rows: Vec<_> = journal(&meta).into_iter().flat_map(|t| t.records).collect();
+    assert_eq!(created(&rows), [ino(2), ino(11), ino(14)]);
+    let told = told.lock().unwrap();
+    assert_eq!(created(&told), created(&rows));
+}
+
 /// Two delegates refuse one request: each refusal has its place in its stream, though
 /// the first has the outcome.
 #[test]

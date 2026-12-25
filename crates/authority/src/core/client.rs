@@ -6361,6 +6361,9 @@ impl Core {
                     if policy == Policy::Client {
                         self.lease.touch(now);
                     }
+                    if self.kernel_lacks(rid) {
+                        replica.note_foreign_executed(&records);
+                    }
                     self.nudge(now, out);
                     // Plan 30 §M8: the sequencer's own writes recall read
                     // delegations too; `finish` parks the reply until done.

@@ -142,7 +142,7 @@ use constellation_fs_core::Ino;
 use constellation_meta::locks::GrantId;
 use constellation_meta::LogRecord;
 use constellation_vfs::{FrontendEvents, Invalidation, LaunderPurpose, Laundered, NameBuf};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -243,6 +243,10 @@ enum Msg {
     /// here — a commit through that view changed what the others' kernels
     /// may hold, while its own kernel holds what it wrote.
     BatchExcept(u64, Vec<Inval>),
+    /// The replica was replaced as a whole, and nobody lists what changed:
+    /// every page a frontend keeps is suspect. With it, the notifications of
+    /// the files open now, whose descriptors no next open comes to.
+    Replaced(Vec<Inval>),
     /// ADR-92: write back and drop every page of one inode, answering what
     /// the views' frontends reached. Never merged with another message.
     Launder(Ino, LaunderPurpose, mpsc::Sender<Laundered>),
@@ -252,7 +256,7 @@ impl Msg {
     /// The batch this message queues, if it is one.
     fn batch(&self) -> Option<&[Inval]> {
         match self {
-            Msg::Batch(b) | Msg::BatchExcept(_, b) => Some(b),
+            Msg::Batch(b) | Msg::BatchExcept(_, b) | Msg::Replaced(b) => Some(b),
             Msg::Launder(..) => None,
         }
     }
@@ -278,6 +282,9 @@ struct State {
     /// lowered by a thread that panicked in a sink, so a stuck pipeline
     /// leaves every later change pending ([`InFlight::data_pending`]).
     data_pending: HashMap<Ino, u32>,
+    /// [`Msg::Replaced`]s that the frontends have not heard of yet, those
+    /// about to be queued included: until then every inode counts as pending.
+    replaced: u32,
     /// ADR-92: page writebacks (`FUSE_WRITE_CACHE` writes) in flight per
     /// inode: what a launder's walk is waiting on and being answered by.
     wb_inflight: HashMap<Ino, u32>,
@@ -511,6 +518,7 @@ impl KernelInvalidator {
                 gated: false,
                 idle: true,
                 data_pending: HashMap::new(),
+                replaced: 0,
                 wb_inflight: HashMap::new(),
                 views: Vec::new(),
                 lock_waits: Vec::new(),
@@ -614,9 +622,27 @@ impl KernelInvalidator {
     /// every view as a foreign apply of the same records would have been
     /// (the row returned to a value an earlier open may have seen, while
     /// this node's kernels hold what the rolled-back transaction wrote).
-    pub fn rollback_hook(&self) -> constellation_meta::RollbackHook {
+    ///
+    /// A replaced namespace names no rows. The files that `open` lists, those
+    /// this node's views have open, are then invalidated, and the pages the
+    /// frontends keep of all others are marked suspect. (Names and attributes
+    /// expire within the TTL.)
+    pub fn rollback_hook(
+        &self,
+        open: impl Fn() -> HashSet<Ino> + Send + Sync + 'static,
+    ) -> constellation_meta::RollbackHook {
         let shared = self.shared.clone();
         Box::new(move |rows: &[constellation_meta::RolledBack]| {
+            if rows.contains(&constellation_meta::RolledBack::Everything) {
+                // Raised before the listing: an open that is not listed yet asks
+                // for its stamp (`InFlight::data_pending`) after this, and
+                // keeps no page.
+                shared.state.lock().unwrap().replaced += 1;
+                let open = open().into_iter();
+                shared.push(Msg::Replaced(
+                    open.map(|ino| Inval::Inode { ino, data: true }).collect(),
+                ));
+            }
             let batch = rollback_invalidations(rows);
             if !batch.is_empty() {
                 shared.stats.rollbacks.fetch_add(1, Ordering::Relaxed);
@@ -967,13 +993,8 @@ impl InFlight {
         if shared.closed.load(Ordering::SeqCst) {
             return true;
         }
-        shared
-            .state
-            .lock()
-            .unwrap()
-            .data_pending
-            .get(&ino)
-            .is_some_and(|c| *c > 0)
+        let st = shared.state.lock().unwrap();
+        st.replaced > 0 || st.data_pending.get(&ino).is_some_and(|c| *c > 0)
     }
 
     /// Plan 42 §5.1.5: drop every view's pages of `ino` (replica
@@ -1149,6 +1170,8 @@ fn rollback_invalidations(rows: &[constellation_meta::RolledBack]) -> Vec<Inval>
                     data: true,
                 });
             }
+            // `Msg::Replaced` (`KernelInvalidator::rollback_hook`).
+            constellation_meta::RolledBack::Everything => {}
         }
     }
     out.into_iter().collect()
@@ -1274,6 +1297,7 @@ fn run(shared: Arc<Shared>) {
         // Decide under the lock, act outside it: a FUSE worker's
         // `InFlightGuard` must never wait behind a notification that is
         // itself waiting for that worker's answer.
+        let mut replaced = 0;
         {
             let mut st = shared.state.lock().unwrap();
             loop {
@@ -1287,6 +1311,10 @@ fn run(shared: Arc<Shared>) {
                         Msg::Batch(batch) => merge(&mut st, &mut pending, batch, now, None),
                         Msg::BatchExcept(view, batch) => {
                             merge(&mut st, &mut pending, batch, now, Some(view))
+                        }
+                        Msg::Replaced(batch) => {
+                            merge(&mut st, &mut pending, batch, now, None);
+                            replaced += 1;
                         }
                         Msg::Launder(ino, purpose, done) => launders.push(PendingLaunder {
                             ino,
@@ -1327,7 +1355,8 @@ fn run(shared: Arc<Shared>) {
                         launders.push(l);
                     }
                 }
-                if !to_send.is_empty()
+                if replaced > 0
+                    || !to_send.is_empty()
                     || !to_drop.is_empty()
                     || !to_launder.is_empty()
                     || !launders_dropped.is_empty()
@@ -1347,6 +1376,12 @@ fn run(shared: Arc<Shared>) {
                     None => shared.wake.wait(st).unwrap(),
                 };
             }
+        }
+        if replaced > 0 {
+            for view in &views {
+                view.sink.suspect_all();
+            }
+            shared.state.lock().unwrap().replaced -= replaced;
         }
         for inval in to_send.drain(..) {
             // Checked again right before the write: the decision is as old
@@ -1633,6 +1668,11 @@ mod tests {
                 };
                 self.got.lock().unwrap().push(line);
             }
+        }
+
+        fn suspect_all(&self) {
+            self.wait_if_blocked();
+            self.got.lock().unwrap().push("all suspect".into());
         }
 
         fn undelivered(&self, batch: &[Invalidation]) {
@@ -2150,11 +2190,35 @@ mod tests {
             ]
         );
         let (k, rec) = started(DEFER_MAX);
-        (k.rollback_hook())(&[RolledBack::Inode(9)]);
+        (k.rollback_hook(HashSet::new))(&[RolledBack::Inode(9)]);
         assert_eq!(
             rec.wait_for(1, Duration::from_secs(5)),
             vec!["inode 9 data=true"]
         );
+    }
+
+    /// The namespace was replaced: the pages of the open files are dropped, each
+    /// once its requests are answered, and those of all others are suspect. No
+    /// open keeps a page before the frontends know. The caller waits for nothing.
+    #[test]
+    fn a_replaced_namespace_drops_open_files_and_suspects_all() {
+        let k = KernelInvalidator::start_with(Duration::from_secs(60));
+        let rec = Recorder::blocking();
+        k.register(1, Arc::new(rec.clone()), ROOT_INO);
+        let inflight = k.inflight();
+        let reading = inflight.enter(&[8]);
+        let hook = k.rollback_hook(|| HashSet::from([7, 8]));
+        hook(&[constellation_meta::RolledBack::Everything]);
+        assert!(inflight.data_pending(9), "a file nobody named");
+        rec.release();
+        let told = rec.wait_for(2, Duration::from_secs(5));
+        assert_eq!(told, ["all suspect", "inode 7 data=true"]);
+        assert!(inflight.data_pending(8), "a read is in flight");
+        drop(reading);
+        let told = rec.wait_for(3, Duration::from_secs(5));
+        assert_eq!(told[2..], ["inode 8 data=true"]);
+        assert!(k.wait_idle(Duration::from_secs(5)));
+        assert!(!inflight.data_pending(9));
     }
 
     /// Without an invalidator nothing reaches a kernel: every inode counts

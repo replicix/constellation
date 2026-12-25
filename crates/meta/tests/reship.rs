@@ -2573,3 +2573,50 @@ fn a_tail_that_its_own_epoch_shipped_is_in_the_log() {
     assert!(meta.log_carries_through(EPOCH_PREV, 4).unwrap());
     assert!(!meta.log_carries_through(EPOCH_PREV, 5).unwrap());
 }
+
+/// The rows of the predecessor's tail reach this namespace with the re-ship: a
+/// backup had them in its tail only, and no segment of its own tenure brings
+/// them again. The hook hears of them once they can be read, and of no row that
+/// was here already.
+#[test]
+fn a_reshipped_tail_is_reported_once_it_can_be_read() {
+    let meta = std::sync::Arc::new(Meta::open_in_memory().unwrap());
+    let here = MutateOp::Create {
+        parent: ROOT_INO,
+        name: "x".into(),
+        ino: ino(7),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    execute_mutate(&meta, &here, Some(rid(2, 1))).unwrap();
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (hook, store) = (told.clone(), std::sync::Arc::downgrade(&meta));
+    meta.set_foreign_apply_hook(Box::new(move |records| {
+        for record in records {
+            if let LogRecord::Create { ino, .. } = record {
+                let readable = store.upgrade().unwrap().getattr(*ino).unwrap().is_some();
+                hook.lock().unwrap().push((*ino, readable));
+            }
+        }
+    }));
+    let done = tx(
+        1,
+        2,
+        vec![
+            create(ROOT_INO, "x", ino(7)),
+            LogRecord::Completed { rid: rid(2, 1) },
+        ],
+    );
+    let new = tx(
+        3,
+        4,
+        vec![
+            create(ROOT_INO, "y", ino(8)),
+            LogRecord::Completed { rid: rid(2, 2) },
+        ],
+    );
+    let report = reship(&meta, &[done, new]).unwrap();
+    assert_eq!((report.tail_done, report.tail_applied), (1, 1));
+    assert_eq!(*told.lock().unwrap(), vec![(ino(8), true)]);
+}

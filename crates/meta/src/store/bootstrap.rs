@@ -858,12 +858,15 @@ impl Meta {
             self.deleg_any
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        self.note_replaced();
         tx.commit()?;
         let _ = self.refresh_member_copy_flag();
         self.usage_tracker()
             .reseat(usage_bytes.max(0) as u64, usage_files.max(0) as u64);
         // What the reset's strand rolled back, after the commit (the
-        // session voids it lifted, the rows the hook invalidates).
+        // session voids it lifted, the rows the hook invalidates), and that
+        // everything else may have changed too: no segment apply reports the
+        // part of the log that the rebuilt namespace brought.
         self.report_rolled_back();
         // ... and the session, as a restart would have seeded it from this
         // store (ADR-43, review S-1): the side replica's table is the

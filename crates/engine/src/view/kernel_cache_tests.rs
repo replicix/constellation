@@ -165,6 +165,30 @@ fn a_pending_data_notification_answers_no_stamp() {
     assert!(f.open(ino).cache.is_some(), "delivered");
 }
 
+/// The replica was replaced, and an open that read the old record enters the
+/// table of open files after that was listed: no notification reaches it, so it
+/// keeps no page. (Fails with the listing before the raise.)
+#[test]
+fn an_open_that_a_replaced_namespace_does_not_list_keeps_no_page() {
+    let (f, this, _) = fixture(true);
+    let ino = f.file("a");
+    assert!(f.open(ino).cache.is_some());
+    let f = Arc::new(f);
+    let answered = Arc::new(StdMutex::new(None));
+    let (late, answer) = (f.clone(), answered.clone());
+    let hook = f.k.as_ref().unwrap().rollback_hook(move || {
+        let listed = late.view.opens.lock().unwrap().keys().copied().collect();
+        *answer.lock().unwrap() = Some(late.open(ino));
+        listed
+    });
+    hook(&[constellation_meta::RolledBack::Everything]);
+    let opened = answered.lock().unwrap().take().unwrap();
+    assert_eq!(opened.cache, None);
+    f.settle();
+    assert_eq!(this.data_of(ino), 0, "setup: it was not listed");
+    assert!(f.open(ino).cache.is_some(), "the frontends know");
+}
+
 /// `--cto strict` answers no stamp, the lone sequencer included: every
 /// strict open drops the pages. (Fails with the strict check removed.)
 #[test]

@@ -86,6 +86,11 @@ pub trait FrontendEvents: Send + Sync + 'static {
         let _ = batch;
     }
 
+    /// Any file may have changed, and the engine cannot say which (its replica
+    /// was replaced as a whole): as [`Self::undelivered`] for every file. The
+    /// files that are open get a notification each besides.
+    fn suspect_all(&self) {}
+
     /// Write back and drop every page of `ino` (the kernel's dirty pages of
     /// a shared writable mapping are written back through the daemon as
     /// page writebacks, which the engine stamps with the lock grant held).

@@ -315,6 +315,10 @@ impl FrontendEvents for FuseNotifySink {
         }
     }
 
+    fn suspect_all(&self) {
+        self.gate.page_cache().mark_all(Mark::S2);
+    }
+
     /// ADR-92: the whole-file invalidation that writes the inode's dirty
     /// pages back (a `FUSE_WRITE_CACHE` write each, answered before the
     /// kernel drops the page) and drops them all; see [`launder_outcome`].

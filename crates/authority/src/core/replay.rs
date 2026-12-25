@@ -1967,7 +1967,9 @@ impl Core {
         match constellation_meta::locks::TokenPath::Replay
             .scope(|| replica.execute(&queued.op, Some(queued.rid), &queued.lock_tag, now))
         {
-            Ok(_) => {
+            Ok(records) => {
+                // (Also this node's own: `Self::kernel_lacks`.)
+                replica.note_foreign_executed(&records);
                 tracing::info!(node = self.cfg.node_id, rid = ?queued.rid, "stranded op replayed locally");
                 self.stats.stranded_replayed += 1;
                 replica.forget_replay(queued.queue_seq)?;
@@ -2018,6 +2020,20 @@ fn inodes_of(queued: &StrandedOp, replica: &dyn Replica) -> Vec<constellation_fs
     inos.sort_unstable();
     inos.dedup();
     inos
+}
+
+impl Core {
+    /// Whether this node's kernels may hold something else than what `rid`'s op
+    /// makes of the files, so that its execution here is reported to them
+    /// (`Replica::note_foreign_executed`). Only an op that a program here still
+    /// waits for is known to be in them. Another node's never passed through
+    /// them. An own op that is replayed did, but was rolled back since: they were
+    /// told to drop it, and may have read the older content again. So may they
+    /// once nobody waits for an own op any more, whose batch the takeover gate
+    /// finds in the inbox.
+    pub(super) fn kernel_lacks(&self, rid: Rid) -> bool {
+        !(self.clients.get(&rid)).is_some_and(|c| matches!(c.origin, super::client::Origin::Client))
+    }
 }
 
 /// The code a refused mutation is journaled under: its rid's outcome.

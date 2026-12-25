@@ -2166,7 +2166,14 @@ Two invariants define what "stale" can and cannot mean here:
    that applies another node's change to the replica
    (`FUSE_NOTIFY_INVAL_*`): a tailed or streamed segment, a forwarded op
    the holder or a delegate executed in place, a delegate transaction the
-   root appended, a transaction streamed ahead of S3. So caching adds no
+   root appended, a transaction streamed ahead of S3, the rows of its
+   predecessor that a new holder ships again at its takeover. Told too are a
+   rollback, the replay of an own op after one, and a replica that was rebuilt
+   from the log: nobody can list what changed there, so the pages of the open
+   files are dropped and all others are suspect. The step only queues the
+   notifications and never waits for the kernel, which may be waiting for this
+   node; one that a request in flight holds up for 1.5 s is given up, and the
+   next open drops the file's pages. So caching adds no
    staleness beyond propagation lag. (Contrast NFS-style TTL caches, which
    stay stale even after the server knows better.) Three races in Linux's
    FUSE client would break this on today's kernels (a page refetched under

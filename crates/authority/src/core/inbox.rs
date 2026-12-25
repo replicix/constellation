@@ -2873,7 +2873,7 @@ impl Core {
             match executed {
                 Ok(records) => {
                     replica.remember_outcome(rid, &records);
-                    if rid.node != self.cfg.node_id {
+                    if self.kernel_lacks(rid) {
                         replica.note_foreign_executed(&records);
                     }
                     if admitted {
