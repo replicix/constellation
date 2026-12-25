@@ -269,13 +269,9 @@ impl Committed {
 
 impl View {
     pub(super) fn load_manifest(&self, ino: Ino) -> Result<Manifest, Code> {
-        match self.meta.manifest(ino) {
+        match self.meta.file_manifest(ino) {
             Ok(Some(bytes)) => Manifest::decode(&bytes).map_err(|_| Code::Io),
-            Ok(None) => match self.meta.scratch_manifest(ino) {
-                Ok(Some(bytes)) => Manifest::decode(&bytes).map_err(|_| Code::Io),
-                Ok(None) => Ok(Manifest::empty(self.chunk_size)),
-                Err(e) => Err(e.code()),
-            },
+            Ok(None) => Ok(Manifest::empty(self.chunk_size)),
             Err(e) => Err(e.code()),
         }
     }
@@ -1127,7 +1123,7 @@ impl View {
         self.move_apart(ino)?;
         let mut until = None;
         loop {
-            match self.publish_unless_frozen(ino, force_through)? {
+            match self.publish_unless_frozen(ino, false, force_through)? {
                 Some(drain) => return Ok(drain),
                 // The writes are for the file that the rename leaves under this
                 // number, private or shared. (No lock is held here.)
@@ -1137,10 +1133,12 @@ impl View {
     }
 
     /// [`Self::publish_inode`], or `None`: a rename out of a scratch directory
-    /// has the file, and the session is still there.
+    /// has the file, and the session is still there. `by_name`: the session is
+    /// a request's that came without a descriptor ([`Self::file_now`]).
     pub(super) fn publish_unless_frozen(
         &self,
         ino: Ino,
+        by_name: bool,
         force_through: bool,
     ) -> Result<Option<bool>, Code> {
         // The inode's operation lock, not its shard lock, is what keeps
@@ -1218,7 +1216,7 @@ impl View {
                     ws: Some(Box::new(ws)),
                 })
             }
-            None => self.flush_detached(ino, ws, force_through),
+            None => self.flush_detached((ino, by_name), ws, force_through),
         };
         match flushed {
             Ok(drain) => {
@@ -1543,7 +1541,7 @@ impl View {
     /// the close returns (write-through).
     pub(super) fn flush_detached(
         &self,
-        ino: Ino,
+        (ino, by_name): (Ino, bool),
         mut ws: WriteState,
         force_through: bool,
     ) -> Result<bool, FlushFail> {
@@ -1580,10 +1578,17 @@ impl View {
             // `Staging::is_damaged`.)
             Err(errno) => return Err(kept(errno, ws)),
         };
+        let frozen = |ws| FlushFail {
+            errno: Code::Io,
+            frozen: true,
+            ws: Some(Box::new(ws)),
+        };
         // (Unreadable: the content could be committed to the wrong file.)
-        let scratch = match self.meta.scratch_getattr(ino) {
-            Ok(attr) => attr.is_some(),
-            Err(error) => return Err(kept(error.code(), ws)),
+        let scratch = match self.file_now(ino, by_name) {
+            Ok(FileOf::Private) => true,
+            Ok(FileOf::Shared) => false,
+            Ok(FileOf::Publishing) => return Err(frozen(ws)),
+            Err(errno) => return Err(kept(errno, ws)),
         };
         if scratch {
             let set = self
@@ -1596,11 +1601,7 @@ impl View {
                     ws.staging.discard();
                     Ok(force_through)
                 }
-                Ok(false) => Err(FlushFail {
-                    errno: Code::Io,
-                    frozen: true,
-                    ws: Some(Box::new(ws)),
-                }),
+                Ok(false) => Err(frozen(ws)),
                 Err(errno) => Err(kept(errno, ws)),
             };
         }

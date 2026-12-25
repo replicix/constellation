@@ -83,8 +83,9 @@ open during the rename stays with the published file; as long as there is none,
 it answers `ESTALE`.
 
 For two seconds after a publish in doubt, a request for the old inode number
-that may have come by the private name (an open, or a `truncate`, `chmod` or
-`setxattr` by path) answers `ESTALE`. The kernel then looks the path up again
+that may have come by the private name (an open, or a `truncate`, `chmod`,
+`setxattr` or `link` by path) answers `ESTALE`, also if it arrived before the
+doubt and waited for the rename. The kernel then looks the path up again
 and finds the private file. In that time an open of the published file on the
 same node can fail with `ESTALE` too.
 

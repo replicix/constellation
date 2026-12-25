@@ -3,12 +3,25 @@
 //! (`constellation_meta::store::scratch_publish` has the state).
 
 use super::*;
-use constellation_meta::{MetaStore, ScratchFrozen, ScratchPublish};
+use constellation_meta::{MetaStore, ScratchFrozen, ScratchPublish, SCRATCH_NAME_KNOWN};
 
-/// How long a kernel may still take a name of a scratch directory for the inode
-/// it led to: the entry's time in its cache, and as much again for an answer on
-/// its way.
-const NAME_KNOWN: Duration = TTL.saturating_mul(2);
+// The kernel knows the entry for its time to live, and an answer may be on its
+// way as long again.
+const _: () = assert!(SCRATCH_NAME_KNOWN.as_millis() >= 2 * TTL.as_millis());
+
+/// Which file an inode number means to a request ([`View::file_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileOf {
+    /// A private one, in a scratch directory. It can be published before the
+    /// request changes it: the store refuses the change then
+    /// ([`MetaError::ScratchPublishing`]), or has no such row any more
+    /// ([`MetaError::NoEnt`]), and the request asks again.
+    Private,
+    /// The shared namespace's, or none. That stays so.
+    Shared,
+    /// Not decided before the rename that publishes it is over.
+    Publishing,
+}
 
 /// A publish that is ready to be sent, or was.
 pub(super) struct ReadyPublish<'a> {
@@ -174,8 +187,58 @@ impl View {
         }
     }
 
+    /// Which file `ino` means to a request that came with this number, for a
+    /// change or an open: the one place that decides it. `by_name`: the request
+    /// has no descriptor, so it may have come by the private name, which leads
+    /// to another number if the publish ends in doubt. It then waits for a
+    /// rename that runs, and gets `Stale` when the number was given up a moment
+    /// ago: the kernel looks the path up again and finds the right one.
+    pub(super) fn file_now(&self, ino: Ino, by_name: bool) -> Result<FileOf, Code> {
+        use constellation_meta::ScratchStage;
+        self.move_apart(ino)?;
+        let private = self.meta.scratch_getattr(ino).map_err(|e| e.code())?;
+        // Read after the row: whatever takes a row away sets this first.
+        match self.meta.scratch_publish_stage(ino) {
+            Some(ScratchStage::Running) if by_name => Ok(FileOf::Publishing),
+            Some(ScratchStage::InDoubt { .. }) => Ok(FileOf::Publishing),
+            Some(ScratchStage::Apart(_)) if by_name => Err(Code::Stale),
+            Some(ScratchStage::Running | ScratchStage::Apart(_)) | None => {
+                Ok(if private.is_some() {
+                    FileOf::Private
+                } else {
+                    FileOf::Shared
+                })
+            }
+        }
+    }
+
+    /// [`Self::file_now`], after a rename that has to end first: whether the
+    /// file is private.
+    pub(super) fn is_private(
+        &self,
+        ino: Ino,
+        by_name: bool,
+        until: &mut Option<Instant>,
+    ) -> Result<bool, Code> {
+        loop {
+            match self.file_now(ino, by_name)? {
+                FileOf::Private => return Ok(true),
+                FileOf::Shared => return Ok(false),
+                FileOf::Publishing => self.await_publish(ino, until)?,
+            }
+        }
+    }
+
+    /// [`Self::is_private`] for a caller that only needs the number to lead to
+    /// one file; nothing is read while no file is being published.
+    pub(super) fn one_file(&self, ino: Ino, by_name: bool) -> Result<(), Code> {
+        if !self.meta.scratch_any_publish() {
+            return Ok(());
+        }
+        self.is_private(ino, by_name, &mut None).map(|_| ())
+    }
+
     /// `change` the scratch file `ino`; `Ok(false)`: it is none (any more).
-    /// `by_name`: as [`Self::names_one_file`].
     pub(super) fn on_scratch_file(
         &self,
         ino: Ino,
@@ -183,22 +246,16 @@ impl View {
         mut change: impl FnMut() -> Result<(), MetaError>,
     ) -> Result<bool, Code> {
         let mut until = None;
-        loop {
-            if by_name {
-                self.names_one_file(ino)?;
-            }
-            let private = self.meta.scratch_getattr(ino).map_err(|e| e.code())?;
-            if private.is_none() {
-                return Ok(false);
-            }
+        while self.is_private(ino, by_name, &mut until)? {
             match change() {
                 Ok(()) => return Ok(true),
                 Err(MetaError::ScratchPublishing(ino)) => self.await_publish(ino, &mut until)?,
-                // Published or removed since the read above.
+                // Published or removed since it was private.
                 Err(MetaError::NoEnt(gone)) if gone == ino => {}
                 Err(error) => return Err(error.code()),
             }
         }
+        Ok(false)
     }
 
     /// The rest of a `setattr` of the scratch file `ino`, its length apart. If
@@ -236,26 +293,24 @@ impl View {
         self.mutate_op(ino, op)
     }
 
-    /// For a request that may have come by a name (an open; a change without a
-    /// descriptor): `Stale` if a private file has just given up the number
-    /// `ino`. The name may be that file's, which the kernel still takes for the
-    /// published one; it looks the path up again and finds the right number.
-    pub(super) fn names_one_file(&self, ino: Ino) -> Result<(), Code> {
-        self.move_apart(ino)?;
-        if self.meta.scratch_lately_apart(ino, NAME_KNOWN) {
-            return Err(Code::Stale);
+    /// [`Self::one_file`] for an open by name that only reads: a file that
+    /// cannot have its own number now can be read as long as the published one
+    /// has the same content.
+    pub(super) fn reads_one_file(&self, ino: Ino) -> Result<(), Code> {
+        match self.meta.scratch_publish_stage(ino) {
+            Some(constellation_meta::ScratchStage::Running) => Ok(()),
+            _ => match self.one_file(ino, true) {
+                Err(Code::Io) => self.same_as_published(ino),
+                done => done,
+            },
         }
-        Ok(())
     }
 
-    /// [`Self::names_one_file`] for an open that only reads: a file that cannot
-    /// have its own number now can be read as long as the published one has the
-    /// same content.
-    pub(super) fn reads_one_file(&self, ino: Ino) -> Result<(), Code> {
-        match self.names_one_file(ino) {
-            Err(Code::Io) => self.same_as_published(ino),
-            done => done,
-        }
+    /// Whether a publish that was refused can be taken back: nothing of it is
+    /// in the shared namespace. (A store that failed at the commit is an error
+    /// like any other.)
+    pub(super) fn did_not_run(&self, ino: Ino) -> bool {
+        matches!(self.meta.getattr(ino), Ok(None))
     }
 
     fn same_as_published(&self, ino: Ino) -> Result<(), Code> {

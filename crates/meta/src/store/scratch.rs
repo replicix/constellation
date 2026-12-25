@@ -363,6 +363,33 @@ impl Meta {
         Ok(Some(ns::attrs_to_fileattr(ino, &rec.attrs, at)))
     }
 
+    /// The attributes of a file, shared or private.
+    pub fn file_attr(&self, ino: Ino) -> Result<Option<FileAttr>, MetaError> {
+        self.shared_or_scratch(|| self.getattr(ino), || self.scratch_getattr(ino))
+    }
+
+    /// The manifest of a file, shared or private.
+    pub fn file_manifest(&self, ino: Ino) -> Result<Option<Vec<u8>>, MetaError> {
+        self.shared_or_scratch(|| self.manifest(ino), || self.scratch_manifest(ino))
+    }
+
+    /// What `shared` finds, else `scratch`. A file that a rename publishes
+    /// between the two is in neither: it only goes that way, so `shared` has it
+    /// the second time.
+    pub fn shared_or_scratch<T>(
+        &self,
+        shared: impl Fn() -> Result<Option<T>, MetaError>,
+        scratch: impl FnOnce() -> Result<Option<T>, MetaError>,
+    ) -> Result<Option<T>, MetaError> {
+        if let Some(found) = shared()? {
+            return Ok(Some(found));
+        }
+        match scratch()? {
+            Some(found) => Ok(Some(found)),
+            None => shared(),
+        }
+    }
+
     /// The atime somebody set, else the mtime: reads do not move it.
     pub(super) fn scratch_atime(
         &self,
@@ -467,6 +494,7 @@ impl Meta {
         r: &impl Readable,
         ino: Ino,
     ) -> Result<Option<Vec<u8>>, MetaError> {
+        super::read_faults::check("scratch_manifest")?;
         let Some(rec) = self.scratch_record(r, ino)? else {
             return Ok(None);
         };
@@ -628,7 +656,7 @@ impl Meta {
 
     /// Drop the whole scratch area, at the start of a mount.
     pub fn scratch_purge_all(&self) -> Result<(), MetaError> {
-        for file in self.scratch_interrupted()? {
+        for file in self.scratch_interrupted() {
             tracing::warn!(
                 file,
                 "the node stopped while a rename published this scratch file: if the rename ran, \

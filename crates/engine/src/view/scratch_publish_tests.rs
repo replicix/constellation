@@ -29,12 +29,17 @@ fn code<T>(done: VfsResult<T>) -> Result<T, Code> {
 enum Ends {
     Runs,
     Refused,
-    InDoubt { ran: bool },
+    /// An error that a refusal can have too, but it ran.
+    RanWithAnError,
+    InDoubt {
+        ran: bool,
+    },
 }
 
-const ENDS: [Ends; 4] = [
+const ENDS: [Ends; 5] = [
     Ends::Runs,
     Ends::Refused,
+    Ends::RanWithAnError,
     Ends::InDoubt { ran: true },
     Ends::InDoubt { ran: false },
 ];
@@ -174,6 +179,10 @@ impl Node {
                             Ends::Refused => {
                                 ClientReply::Outcome(MutateOutcome::Errno(Code::NoSpace))
                             }
+                            Ends::RanWithAnError => {
+                                run();
+                                ClientReply::Outcome(MutateOutcome::Errno(Code::Io))
+                            }
                             Ends::InDoubt { ran } => {
                                 if ran {
                                     run();
@@ -245,8 +254,12 @@ fn close(fs: &View, ino: Ino) -> Result<(), Code> {
 }
 
 fn read(fs: &View, ino: Ino) -> Vec<u8> {
-    let read = fs.do_read(ino, 0, 1 << 20).unwrap();
-    read.contiguous().unwrap().to_vec()
+    try_read(fs, ino).unwrap()
+}
+
+fn try_read(fs: &View, ino: Ino) -> Result<Vec<u8>, Code> {
+    let read = fs.do_read(ino, 0, 1 << 20)?;
+    Ok(read.contiguous().unwrap().to_vec())
 }
 
 fn open(fs: &View, ino: Ino, flags: OpenFlags) -> Result<(), Code> {
@@ -324,7 +337,7 @@ fn an_fsync_during_a_publish_is_in_the_file_it_leaves() {
                 assert_eq!((private, out), (second, None), "{ends:?}");
             }
             // A descriptor from before has the published file.
-            Ends::InDoubt { ran: true } => {
+            Ends::RanWithAnError | Ends::InDoubt { ran: true } => {
                 assert_eq!((answer, synced), (Err(Code::Io), Ok(())), "{ends:?}");
                 assert_eq!((private, out), (first, second), "{ends:?}");
             }
@@ -554,6 +567,257 @@ fn the_private_name_does_not_lead_to_the_published_file() {
     open(&node.b, ino, RDWR).unwrap();
 }
 
+type ByPath = (&'static str, fn(&View, Ino) -> Result<(), Code>);
+
+/// Every change that names its file by the path, and an open for one.
+const BY_PATH: [ByPath; 10] = [
+    ("truncate", |fs, ino| setattr(fs, ino, None, &cut(2))),
+    ("chmod", |fs, ino| {
+        let mode = Some(0o600);
+        let set = SetAttr {
+            mode,
+            ..SetAttr::default()
+        };
+        setattr(fs, ino, None, &set)
+    }),
+    ("chown", |fs, ino| {
+        let uid = Some(7);
+        let set = SetAttr {
+            uid,
+            ..SetAttr::default()
+        };
+        setattr(fs, ino, None, &set)
+    }),
+    ("utimens", |fs, ino| {
+        let set = SetAttr {
+            mtime: Some(constellation_vfs::TimeSet::At(77_000_000_000)),
+            ..SetAttr::default()
+        };
+        setattr(fs, ino, None, &set)
+    }),
+    ("truncate and chmod", |fs, ino| {
+        let mode = Some(0o600);
+        setattr(fs, ino, None, &SetAttr { mode, ..cut(2) })
+    }),
+    ("setxattr", setxattr),
+    ("removexattr", |fs, ino| {
+        let who = Caller::root();
+        let cx = OpCtx::new(OpKind::Removexattr, &who);
+        let name = XattrName::new("user.old");
+        code(Blocking::run(|r| fs.removexattr(&cx, ino, name, r)))
+    }),
+    ("link", |fs, ino| {
+        let who = Caller::root();
+        let cx = OpCtx::new(OpKind::Link, &who);
+        let name = Name::new("second");
+        code(Blocking::run(|r| fs.link(&cx, ino, ROOT_INO, name, r))).map(drop)
+    }),
+    ("open", |fs, ino| open(fs, ino, RDWR)),
+    ("the truncate of a create", |fs, ino| {
+        let mut waiter = super::lock_gate::Waiter::cancel(None);
+        fs.setattr_size(ino, 0, &mut waiter)
+    }),
+];
+
+/// When the rename comes that overtakes a change.
+#[derive(Debug, Clone, Copy)]
+enum Overtakes {
+    /// The change arrives while it runs.
+    Runs,
+    /// All of it, right before the change reads the private row for this time
+    /// (after so many others).
+    Read(u32),
+    /// The same, for the private manifest.
+    Manifest(u32),
+}
+
+/// `change`, with a publish that `ends` so at `when`; `None`: it does not read
+/// the private row, or manifest, that often.
+fn overtaken<T: Send>(
+    node: &Node,
+    ino: Ino,
+    change: impl Fn(&View, Ino) -> T + Send + Sync,
+    ends: Ends,
+    when: Overtakes,
+) -> Option<T> {
+    fn before_read(what: &'static str, times: u32, then: Box<dyn FnOnce()>) {
+        let next: Box<dyn FnOnce()> = match times {
+            0 => then,
+            _ => Box::new(move || before_read(what, times - 1, then)),
+        };
+        constellation_meta::run_before_read_on_this_thread_for_tests(what, next);
+    }
+    let (b, change) = (&node.b, &change);
+    std::thread::scope(|scope| {
+        let (what, times) = match when {
+            Overtakes::Runs => {
+                let mut thread = None;
+                let _ = node.publish(ends, || {
+                    thread = Some(scope.spawn(move || change(b, ino)));
+                    std::thread::sleep(A_WHILE);
+                });
+                return Some(thread.unwrap().join().unwrap());
+            }
+            Overtakes::Read(times) => ("scratch_getattr", times),
+            Overtakes::Manifest(times) => ("scratch_manifest", times),
+        };
+        let (send, begin) = std::sync::mpsc::channel::<()>();
+        let (over, wait) = std::sync::mpsc::channel::<()>();
+        let thread = scope.spawn(move || {
+            let rename = move || {
+                send.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(20)).unwrap();
+            };
+            before_read(what, times, Box::new(rename));
+            change(b, ino)
+        });
+        if begin.recv().is_err() {
+            let _ = thread.join().unwrap();
+            return None;
+        }
+        let _ = node.publish(ends, || {});
+        over.send(()).unwrap();
+        Some(thread.join().unwrap())
+    })
+}
+
+/// A change by the private name, through another view, that a rename overtakes:
+/// it is sent back to look the name up, however late the doubt comes, and the
+/// published file stays as it is, unless the change was stored before the
+/// rename read the file. Before: a truncate that waited for the rename cut the
+/// published file, and answered success.
+#[test]
+fn a_change_by_path_does_not_follow_a_publish_in_doubt() {
+    let mut wrong = Vec::new();
+    for (what, change) in BY_PATH {
+        for ran in [true, false] {
+            for when in std::iter::once(Overtakes::Runs).chain((0..).map(Overtakes::Read)) {
+                let node = Node::in_memory();
+                let ino = node.file(b"first");
+                let set = constellation_meta::SetXattrMode::Set;
+                let meta = &node.meta;
+                meta.scratch_set_xattr(ino, "user.old", b"1", set).unwrap();
+                let ends = Ends::InDoubt { ran };
+                let Some(changed) = overtaken(&node, ino, change, ends, when) else {
+                    break;
+                };
+                // Content, mode, owner, names, whether the time was set, and
+                // the attributes.
+                let state = |ino, private| {
+                    let attr = if private {
+                        meta.scratch_getattr(ino).unwrap()?
+                    } else {
+                        meta.getattr(ino).unwrap()?
+                    };
+                    let xattr = |name| {
+                        if private {
+                            meta.scratch_get_xattr(ino, name).unwrap()
+                        } else {
+                            meta.get_xattr(ino, name).unwrap()
+                        }
+                    };
+                    let set = (attr.mode & 0o777, attr.uid, attr.nlink);
+                    let time = attr.mtime_ns == 77_000_000_000;
+                    let xattrs = (xattr("user.old"), xattr("user.x"));
+                    Some((read(&node.a, ino), set, time, xattrs))
+                };
+                let old = Some(b"1".to_vec());
+                let first = Some((b"first".to_vec(), (0o644, 0, 1), false, (old, None)));
+                let private = lookup(&node.b, node.tmp, "f").unwrap();
+                let (mine, out) = (state(private, true), state(ino, false));
+                let nothing = matches!(what, "open" | "link");
+                let stored = match changed {
+                    // Before the rename: both have it.
+                    Ok(()) => matches!(when, Overtakes::Read(_)) && (mine != first || nothing),
+                    Err(Code::CrossDevice) => what == "link" && mine == first,
+                    // Stored before the rename, and asked for again: the same.
+                    Err(Code::Stale) => mine == first || matches!(when, Overtakes::Read(_)),
+                    Err(_) => false,
+                };
+                let published = out == if ran { mine.clone() } else { None };
+                let session = node.b.writes.has_session(ino);
+                if !stored || !published || session {
+                    let left = if session { ", a session is left" } else { "" };
+                    wrong.push(format!(
+                        "{what}, ran: {ran}, {when:?}: {changed:?}, {mine:?}, {out:?}{left}"
+                    ));
+                    continue;
+                }
+                // The kernel looks the name up, and asks again.
+                let link = Err(Code::CrossDevice);
+                let expected = if what == "link" { link } else { Ok(()) };
+                if changed.is_err() {
+                    assert_eq!(change(&node.b, private), expected, "{what}: again");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The shared namespace has no such file yet, and then the private one is gone:
+/// a rename came in between. Before: a read answered zeros, and a `stat`, an
+/// open or a write that there is no such file.
+#[test]
+fn a_file_published_between_two_lookups_is_found() {
+    type Use = fn(&View, Ino) -> Result<Vec<u8>, Code>;
+    let uses: [(&str, Use, &[u8]); 4] = [
+        ("read", try_read, b"first"),
+        (
+            "stat",
+            |fs, ino| {
+                let attr = fs.current_attr(ino)?.ok_or(Code::NotFound)?;
+                Ok(vec![0; usize::try_from(attr.size).unwrap()])
+            },
+            &[0; 5],
+        ),
+        (
+            "open",
+            |fs, ino| open(fs, ino, OpenFlags::READ).map(|()| Vec::new()),
+            b"",
+        ),
+        (
+            "write",
+            |fs, ino| {
+                fs.do_write(ino, 1, b"XY")?;
+                fs.flush_inode(ino, false)?;
+                try_read(fs, ino)
+            },
+            b"fXYst",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, using, expected) in uses {
+        for when in [Overtakes::Read, Overtakes::Manifest] {
+            for when in (0..).map(when) {
+                let node = Node::in_memory();
+                let ino = node.file(b"first");
+                let Some(got) = overtaken(&node, ino, using, Ends::Runs, when) else {
+                    break;
+                };
+                if got.as_deref() != Ok(expected) {
+                    wrong.push(format!("{what}, {when:?}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// An error that says nothing about whether the publish ran, when it did.
+#[test]
+fn a_publish_that_ran_and_failed_leaves_two_files() {
+    let node = Node::in_memory();
+    let ino = node.file(b"first");
+    let (_, answer) = node.publish(Ends::RanWithAnError, || {});
+    assert_eq!(answer, Err(Code::Io));
+    let private = node.private().unwrap();
+    assert_ne!(private, ino, "one number for two files");
+    store(&node.b, private, b"mine!").unwrap();
+    assert_eq!(node.published(), Some(ino));
+    assert_eq!(read(&node.b, ino), b"first");
+}
+
 /// The node stops at each step of a publish and starts again: the published
 /// file is whole or not there, and nothing of the private one is left, which a
 /// mount drops. Until then the bytes are in the one or the other.
@@ -639,8 +903,8 @@ fn one_run(seed: u64) {
     meta.set_node_prefix(1).unwrap();
     let mut node = Node::new(meta, None);
     // What each file has, and a publish that has not landed yet.
-    let (mut private, mut out): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-    let mut late: Option<((MutateOp, Rid), Vec<u8>)> = None;
+    let (mut private, mut out): (Option<File>, Option<File>) = (None, None);
+    let mut late: Option<((MutateOp, Rid), File)> = None;
     let mut trace = Vec::new();
     for step in 0..40u32 {
         // (Of one length: a write replaces the whole content.)
@@ -654,19 +918,19 @@ fn one_run(seed: u64) {
                     Some(ino) => store(fs, ino, &new).unwrap(),
                     None => drop(node.file(&new)),
                 }
-                private = Some(new);
+                private.get_or_insert_default().data = new;
             }
             3 => {
                 if let Some(ino) = node.published() {
                     store(&node.b, ino, &new).unwrap();
-                    out = Some(new);
+                    out.as_mut().unwrap().data = new;
                 }
             }
             4 => {
                 // The publish in doubt arrives after all.
-                if let Some(((op, rid), content)) = late.take() {
+                if let Some(((op, rid), file)) = late.take() {
                     execute_mutate(&node.meta, &op, Some(rid)).unwrap();
-                    out = Some(content);
+                    lands(&node, &mut out, file);
                 }
             }
             5 => {
@@ -682,10 +946,11 @@ fn one_run(seed: u64) {
                     continue;
                 };
                 // (One in doubt at a time: the model has one place for it.)
-                let ends = match below(5) {
+                let ends = match below(6) {
                     0 | 1 => Ends::Runs,
                     2 => Ends::Refused,
                     3 => Ends::InDoubt { ran: true },
+                    4 => Ends::RanWithAnError,
                     _ if late.is_none() => Ends::InDoubt { ran: false },
                     _ => Ends::Refused,
                 };
@@ -701,73 +966,155 @@ fn one_run(seed: u64) {
                         fail_reads_on_this_thread_for_tests(what, 0, 1);
                     }
                 };
-                let during = below(2) == 0;
-                // Written before the rename and stored during it, or both then.
-                let written = below(2) == 0;
+                // What another program does during the rename.
+                let change = match below(6) {
+                    0 => Change::None,
+                    1 => Change::Written,
+                    2 => Change::WrittenThen,
+                    3 => Change::Truncate,
+                    4 => Change::Chmod(0o600 + u32::try_from(step).unwrap() % 0o77),
+                    _ => Change::TruncateOfCreate,
+                };
                 let b = &node.b;
-                let before = private.clone().unwrap();
-                if written {
+                if change == Change::Written {
                     write(b, ino, &new).unwrap();
                 }
-                let finish = |new: &[u8]| match written {
-                    true => b.flush_inode(ino, false),
-                    false => store(b, ino, new),
+                let before = private.clone().unwrap();
+                let finish = |new: &[u8]| match change {
+                    Change::None => Ok(()),
+                    // Written before the rename and stored during it, or both then.
+                    Change::Written => b.flush_inode(ino, false),
+                    Change::WrittenThen => store(b, ino, new),
+                    Change::Truncate => setattr(b, ino, None, &cut(4)),
+                    Change::TruncateOfCreate => {
+                        let mut waiter = super::lock_gate::Waiter::cancel(None);
+                        b.setattr_size(ino, 4, &mut waiter)
+                    }
+                    Change::Chmod(mode) => {
+                        let mode = Some(mode);
+                        let set = SetAttr {
+                            mode,
+                            ..SetAttr::default()
+                        };
+                        setattr(b, ino, None, &set)
+                    }
                 };
-                let (sent, answer, synced) = std::thread::scope(|scope| {
-                    let mut writer = None;
+                let (sent, answer, done) = std::thread::scope(|scope| {
+                    let mut other = None;
                     let (new, finish) = (&new, &finish);
                     let mut meanwhile = || {
-                        if during {
-                            writer = Some(scope.spawn(move || finish(new)));
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
+                        other = Some(scope.spawn(move || finish(new)));
+                        std::thread::sleep(Duration::from_millis(5));
                     };
                     let (sent, answer) = node.publish_with(arm, drains, ends, &mut meanwhile);
-                    (sent, answer, writer.map(|w| w.join().unwrap()))
+                    (sent, answer, other.map(|other| other.join().unwrap()))
                 });
-                let synced = synced.or_else(|| written.then(|| finish(&new)));
-                if synced.is_some_and(|synced| synced.is_err()) {
+                // (Not sent: it comes after the rename.)
+                let done = done.unwrap_or_else(|| finish(&new));
+                if done.is_err() {
                     // The descriptor's last close.
                     b.drop_writes(ino);
                 }
-                let ran = matches!(ends, Ends::Runs | Ends::InDoubt { ran: true });
+                let what =
+                    format!("seed {seed}, {trace:?}, {ends:?}, {fault:?}, {change:?}, {done:?}");
+                let ran = !matches!(ends, Ends::Refused | Ends::InDoubt { ran: false });
                 let landed = sent.is_some() && ran;
                 if landed {
-                    out = Some(before.clone());
+                    lands(&node, &mut out, before.clone());
                 }
                 if answer.is_ok() {
                     private = None;
                 }
-                if synced == Some(Ok(())) {
-                    // In the file that has the number the writer knew.
-                    match node.private() == Some(ino) {
-                        true => private = Some(new),
-                        false => out = Some(new),
+                // The file that has the number now. None: the publish found the
+                // same content there already.
+                let apart = answer.is_err() && node.private() != Some(ino);
+                let has = if node.private() == Some(ino) {
+                    private.as_mut()
+                } else if node.published() == Some(ino) {
+                    out.as_mut()
+                } else {
+                    None
+                };
+                match (change, done, has) {
+                    (Change::None, ..) => {}
+                    // By a descriptor.
+                    (Change::Written | Change::WrittenThen, Ok(()), Some(has)) => has.data = new,
+                    (Change::Written | Change::WrittenThen, Err(e), None) => {
+                        assert!([Code::Stale, Code::NotFound].contains(&e), "{what}");
                     }
+                    // By the name, which two files have had.
+                    (_, Err(Code::Stale), _) if apart => {}
+                    (Change::Chmod(mode), Ok(()), Some(has)) if !apart => has.mode = mode,
+                    (Change::Truncate | Change::TruncateOfCreate, Ok(()), Some(has)) if !apart => {
+                        has.data.truncate(4);
+                    }
+                    (_, Err(Code::Stale | Code::NotFound), None) => {}
+                    // Of no file, like one that was unlinked and reaped: the
+                    // create finds no attributes then and begins again.
+                    (Change::TruncateOfCreate, Ok(()), None) => {
+                        assert_eq!(b.current_attr(ino), Ok(None), "{what}");
+                        b.drop_writes(ino);
+                    }
+                    _ => panic!("{what}, apart: {apart}"),
                 }
                 if ends == (Ends::InDoubt { ran: false }) {
                     late = sent.map(|publish| (publish, before));
                 }
-                let what = format!("seed {seed}, {trace:?}, {ends:?}, {fault:?}, {synced:?}");
                 let ended = fault != Some("scratch publish end");
-                assert_eq!(
-                    answer.is_ok(),
-                    landed && ends == Ends::Runs && ended,
-                    "{what}"
-                );
-                let refused = [Code::Io, Code::Stale, Code::NotFound];
-                assert!(
-                    synced.is_none_or(|synced| synced.err().is_none_or(|e| refused.contains(&e))),
-                    "{what}"
-                );
+                let runs = landed && ends == Ends::Runs && ended;
+                assert_eq!(answer.is_ok(), runs, "{what}");
             }
         }
         // (Reading the names lets a file that waits for its number have it.)
         let what = format!("seed {seed}, {trace:?}");
-        let name = |parent, name: &str| lookup(&node.b, parent, name).ok();
-        let got = name(node.tmp, "f").map(|ino| read(&node.b, ino));
+        let file = |ino, attr: Option<FileAttr>| File {
+            data: read(&node.b, ino),
+            mode: attr.unwrap().mode & 0o777,
+        };
+        let named = lookup(&node.b, node.tmp, "f")
+            .ok()
+            .filter(|_| node.private().is_some());
+        let got = named.map(|ino| file(ino, node.meta.scratch_getattr(ino).unwrap()));
         assert_eq!(got, private, "private, {what}");
-        let got = node.published().map(|ino| read(&node.b, ino));
+        let got = node
+            .published()
+            .map(|ino| file(ino, node.meta.getattr(ino).unwrap()));
         assert_eq!(got, out, "published, {what}");
     }
+}
+
+/// The publish of `file` runs. Over the same content it may leave what is there.
+fn lands(node: &Node, out: &mut Option<File>, mut file: File) {
+    if let Some(old) = out.as_ref().filter(|old| old.data == file.data) {
+        let attr = node.meta.lookup(ROOT_INO, "out").unwrap().unwrap();
+        if attr.mode & 0o777 == old.mode {
+            file.mode = old.mode;
+        }
+    }
+    *out = Some(file);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct File {
+    data: Vec<u8>,
+    mode: u32,
+}
+
+impl Default for File {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            mode: 0o644,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    None,
+    Written,
+    WrittenThen,
+    Truncate,
+    TruncateOfCreate,
+    Chmod(u32),
 }

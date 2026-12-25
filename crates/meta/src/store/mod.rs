@@ -168,7 +168,7 @@ pub use local::{DelegateTx, LogPrefixView, PublishBasis};
 #[cfg(any(test, feature = "test-util"))]
 pub use misc::fail_next_epoch_sync_on_this_thread_for_tests;
 pub use misc::{EpochEnd, EpochFate};
-pub use scratch_publish::{ScratchFrozen, ScratchPublish};
+pub use scratch_publish::{ScratchFrozen, ScratchPublish, ScratchStage, SCRATCH_NAME_KNOWN};
 pub use snapshot::{parse_quota_record, parse_snapshot_record, quota_record, snapshot_record};
 
 use crate::error::MetaError;

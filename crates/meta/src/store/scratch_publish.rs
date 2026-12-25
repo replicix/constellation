@@ -46,15 +46,29 @@ struct Publish {
     to: Ino,
 }
 
+/// Where the publish of a scratch file is.
 #[derive(Debug, Clone)]
-enum Stage {
+pub enum ScratchStage {
+    /// Its rename runs.
     Running,
-    InDoubt {
-        parent: Ino,
-        name: String,
-    },
-    /// The number is the published file's alone, since then.
+    /// The number is that of two files: the private one, with this directory
+    /// and name, and one that the publish made or may still make.
+    InDoubt { parent: Ino, name: String },
+    /// The number is the published file's alone, since then
+    /// ([`Meta::scratch_move_apart`]). Kept for [`SCRATCH_NAME_KNOWN`].
     Apart(Instant),
+}
+
+use ScratchStage as Stage;
+
+/// How long a kernel may still take a name of a scratch directory for the inode
+/// number that it led to.
+pub const SCRATCH_NAME_KNOWN: Duration = Duration::from_secs(2);
+
+impl ScratchStage {
+    fn over(&self) -> bool {
+        matches!(self, Stage::Apart(since) if since.elapsed() >= SCRATCH_NAME_KNOWN)
+    }
 }
 
 #[derive(Default)]
@@ -71,7 +85,10 @@ impl Publishes {
         if self.count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.by_ino.lock().unwrap().get(&ino).cloned()
+        let mut by_ino = self.by_ino.lock().unwrap();
+        by_ino.retain(|_, stage| !stage.over());
+        self.count.store(by_ino.len(), Ordering::Release);
+        by_ino.get(&ino).cloned()
     }
 
     fn set(&self, ino: Ino, stage: Option<Stage>) {
@@ -80,6 +97,7 @@ impl Publishes {
             Some(stage) => by_ino.insert(ino, stage),
             None => by_ino.remove(&ino),
         };
+        by_ino.retain(|_, stage| !stage.over());
         self.count.store(by_ino.len(), Ordering::Release);
         self.ended.notify_all();
     }
@@ -122,9 +140,11 @@ impl ScratchPublish<'_> {
         let mut tx = self.meta.db.write_tx();
         then(&mut tx)?;
         tx.remove(&self.meta.scratch, key(self.ino));
+        // While this is the only writer: another rename of the file can begin
+        // right after the commit. (That failing, it is in doubt.)
+        self.meta.scratch_publishes.set(self.ino, None);
         tx.commit()?;
         self.ended = true;
-        self.meta.scratch_publishes.set(self.ino, None);
         Ok(())
     }
 }
@@ -178,7 +198,11 @@ impl Meta {
         // one in doubt.
         self.scratch_publishes.set(ino, Some(Stage::Running));
         if let Err(error) = tx.commit() {
-            self.scratch_publishes.set(ino, None);
+            // (Unless another rename has begun since.)
+            let tx = self.db.write_tx();
+            if self.scratch_not_publishing(&tx, ino).is_ok() {
+                self.scratch_publishes.set(ino, None);
+            }
             return Err(error.into());
         }
         let publish = ScratchPublish {
@@ -240,17 +264,13 @@ impl Meta {
             .collect()
     }
 
-    /// Whether a private file had the number `ino` until less than `within`
-    /// ago ([`Self::scratch_move_apart`]).
-    pub fn scratch_lately_apart(&self, ino: Ino, within: Duration) -> bool {
-        match self.scratch_publishes.get(ino) {
-            Some(Stage::Apart(since)) if since.elapsed() < within => true,
-            Some(Stage::Apart(_)) => {
-                self.scratch_publishes.set(ino, None);
-                false
-            }
-            Some(Stage::Running | Stage::InDoubt { .. }) | None => false,
-        }
+    pub fn scratch_publish_stage(&self, ino: Ino) -> Option<ScratchStage> {
+        self.scratch_publishes.get(ino)
+    }
+
+    /// Whether any file is at any stage.
+    pub fn scratch_any_publish(&self) -> bool {
+        self.scratch_publishes.count.load(Ordering::Acquire) > 0
     }
 
     /// Give the private file of the publish in doubt `ino` the number that was
@@ -279,15 +299,25 @@ impl Meta {
     /// The files, by their paths, that a rename was publishing when the node
     /// stopped. Such a publish is in doubt, like any without a rename that runs,
     /// and what it left private goes with the scratch area.
-    pub(super) fn scratch_interrupted(&self) -> Result<Vec<String>, MetaError> {
+    /// What cannot be read is named by what can: only a log line needs it.
+    pub(super) fn scratch_interrupted(&self) -> Vec<String> {
         let r = self.db.read_tx();
-        let mut files = Vec::new();
-        for record in r.prefix(&self.scratch, PUBLISH) {
-            let (_, record) = record.into_inner()?;
-            let Publish { parent, name, .. } = postcard::from_bytes(&record)?;
-            files.push(self.scratch_path(&r, parent, name)?);
-        }
-        Ok(files)
+        let named = |key: &[u8], record: &[u8]| {
+            let Publish { parent, name, .. } = match postcard::from_bytes(record) {
+                Ok(publish) => publish,
+                Err(error) => return format!("scratch record {key:02x?} ({error})"),
+            };
+            match self.scratch_path(&r, parent, name.clone()) {
+                Ok(path) => path,
+                Err(error) => format!("{name} in inode {parent} ({error})"),
+            }
+        };
+        r.prefix(&self.scratch, PUBLISH)
+            .map(|entry| match entry.into_inner() {
+                Ok((key, record)) => named(&key, &record),
+                Err(error) => format!("a scratch file ({error})"),
+            })
+            .collect()
     }
 
     /// `name` in the directory `dir`, which may be a scratch one.
@@ -348,9 +378,40 @@ mod tests {
             std::mem::forget(begun.expect("the file is there").1);
         }
         let meta = Meta::open(dir.path()).unwrap();
-        assert_eq!(meta.scratch_interrupted().unwrap(), ["/tmp/sub/f"]);
+        let mut broken = meta.db.write_tx();
+        broken.insert(&meta.scratch, key(7), vec![0xff]);
+        broken.commit().unwrap();
+        let named = meta.scratch_interrupted();
+        assert_eq!(named.len(), 2);
+        assert!(named[0].starts_with("scratch record"), "{named:?}");
+        assert_eq!(named[1], "/tmp/sub/f");
         meta.scratch_purge_all().unwrap();
-        assert!(meta.scratch_interrupted().unwrap().is_empty());
+        assert!(meta.scratch_interrupted().is_empty());
         assert_eq!(meta.db.read_tx().iter(&meta.scratch).count(), 0);
+    }
+    /// One rename after the other, and a number given up is forgotten: what an
+    /// ordinary write looks at first is empty again.
+    #[test]
+    fn nothing_is_left_of_a_publish() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_node_prefix(1).unwrap();
+        let ino = || meta.allocate_ino(ROOT_INO).unwrap();
+        let (f, to) = (ino(), ino());
+        meta.scratch_create(ROOT_INO, "f", f, 0o644, 0, 0).unwrap();
+        let begin = |ino, to| {
+            let begun = meta.scratch_publish_begin(ROOT_INO, "f", ino, to).unwrap();
+            begun.expect("the file is there").1
+        };
+        begin(f, to).withdraw().unwrap();
+        assert!(!meta.scratch_any_publish());
+        drop(begin(f, to));
+        assert!(meta.scratch_in_doubt(f));
+        meta.scratch_move_apart(f).unwrap().unwrap();
+        assert!(meta.scratch_any_publish());
+        std::thread::sleep(SCRATCH_NAME_KNOWN);
+        assert!(meta.scratch_publish_stage(ino()).is_none());
+        assert!(!meta.scratch_any_publish(), "kept for ever");
+        begin(to, ino()).done().unwrap();
+        assert!(!meta.scratch_any_publish());
     }
 }

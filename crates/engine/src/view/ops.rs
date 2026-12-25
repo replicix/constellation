@@ -291,10 +291,7 @@ impl Vfs for View {
                         r.done(err(code));
                         return;
                     }
-                    self.meta.getattr(ino).and_then(|attr| match attr {
-                        Some(attr) => Ok(Some(attr)),
-                        None => self.meta.scratch_getattr(ino),
-                    })
+                    self.meta.file_attr(ino)
                 }
                 Ok(None) => Ok(None),
                 Err(code) => {
@@ -521,11 +518,7 @@ impl Vfs for View {
         not_frozen!(r, ino);
         let _inflight = self.inflight.enter(&[ino]);
         let by_name = fh_of_setattr.is_none();
-        let one_file = || match by_name {
-            true => self.names_one_file(ino),
-            false => self.move_apart(ino),
-        };
-        if let Err(code) = one_file() {
+        if let Err(code) = self.one_file(ino, by_name) {
             return r.done(self.ino_err(ino, code));
         }
         // An mtime set (`utimes`, `futimens`, `touch`) of a file with a
@@ -608,8 +601,7 @@ impl Vfs for View {
             }
             let begun =
                 self.lock_and_begin_truncate(ino, new_size, cx.deadline, &mut waiter!(cx, r));
-            // (Again: it may have waited for a rename.)
-            match begun.and_then(|begun| one_file().map(|()| begun)) {
+            match begun {
                 // The sequencer cuts it, with no lock held meanwhile.
                 Ok((_, Some(begun))) => truncating = Some(begun),
                 // Cut here, once the other attributes are set (nothing can
@@ -628,9 +620,10 @@ impl Vfs for View {
             && mtime_ns.is_none();
         let only_cut_here = set.size.is_some() && size.is_none() && nothing_else;
         let mut orphan = false;
-        let scratch = match self.meta.scratch_getattr(ino) {
-            Ok(attr) => attr.is_some(),
-            Err(error) => return r.done(self.ino_err(ino, error.code())),
+        // (Nothing is cut or set yet.)
+        let scratch = match self.is_private(ino, by_name, &mut None) {
+            Ok(private) => private,
+            Err(code) => return r.done(self.ino_err(ino, code)),
         };
         let set_here = if only_cut_here || scratch {
             Ok(())
@@ -663,7 +656,7 @@ impl Vfs for View {
             if scratch {
                 match (set.size, truncating) {
                     (Some(size), Some(truncating)) => {
-                        self.end_scratch_truncate(truncating, ino, size)?
+                        self.end_scratch_truncate(truncating, (ino, by_name), size)?
                     }
                     (Some(size), None) => self.truncate(ino, size)?,
                     (None, _) => {}
@@ -940,12 +933,11 @@ impl Vfs for View {
         let _inflight = self.inflight.enter(&[ino, new_parent]);
         let name = checked_name!(self, new_name, r);
         // A scratch file has one name, and a shared one none in scratch.
-        let scratch = |ino| self.meta.in_scratch(ino);
-        match scratch(new_parent).and_then(|to| Ok(to || self.meta.scratch_getattr(ino)?.is_some()))
-        {
+        let to_scratch = self.meta.in_scratch(new_parent).map_err(|e| e.code());
+        match to_scratch.and_then(|to| Ok(to || self.is_private(ino, true, &mut None)?)) {
             Ok(false) => {}
             Ok(true) => return r.done(err(Code::CrossDevice)),
-            Err(e) => return r.done(err(e.code())),
+            Err(code) => return r.done(self.ino_err(ino, code)),
         }
         // §6.12 `confine_links`: a second name only within one of the
         // inode's link domains (the view module doc's "Link domains").
@@ -1283,7 +1275,7 @@ impl Vfs for View {
                 }
                 Err(failure) => {
                     let in_doubt = matches!(failure, super::write_gate::MutateFail::InDoubt { .. });
-                    if in_doubt || fault.is_some() {
+                    if in_doubt || fault.is_some() || !self.did_not_run(attr.ino) {
                         self.publish_in_doubt(ready);
                     } else {
                         self.publish_withdrawn(ready);
@@ -1456,7 +1448,7 @@ impl Vfs for View {
             return;
         }
         let one_file = match flags.intersects(OpenFlags::WRITE | OpenFlags::TRUNC) {
-            true => self.names_one_file(ino),
+            true => self.one_file(ino, true),
             false => self.reads_one_file(ino),
         };
         if let Err(code) = one_file {
@@ -1472,10 +1464,10 @@ impl Vfs for View {
             }
             // Plan 42 §5.1.1: the record read answers the cache stamp too
             // (a node-local scratch file has none).
-            let attr = self.meta.getattr_stamped(ino).and_then(|attr| match attr {
-                Some(stamped) => Ok(Some(stamped)),
-                None => Ok(self.meta.scratch_getattr(ino)?.map(|attr| (attr, None))),
-            });
+            let attr = self.meta.shared_or_scratch(
+                || self.meta.getattr_stamped(ino),
+                || Ok(self.meta.scratch_getattr(ino)?.map(|attr| (attr, None))),
+            );
             if !self.meta.hold_raced(epoch, &[ReadKey::Ino(ino)]) {
                 break attr;
             }
@@ -1506,7 +1498,11 @@ impl Vfs for View {
                     cache: self.open_stamp(ino, stamp),
                 }))
             }
-            Ok(None) => r.done(self.ino_err(ino, Code::NotFound)),
+            Ok(None) => {
+                // (Its private file has another number since a moment ago.)
+                let gone = self.one_file(ino, true).err().unwrap_or(Code::NotFound);
+                r.done(self.ino_err(ino, gone))
+            }
             Err(e) => r.done(self.ino_err(ino, e.code())),
         }
     }

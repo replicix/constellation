@@ -302,8 +302,9 @@ impl View {
             return self.truncate(ino, size);
         };
         drop(op);
-        if (self.meta.scratch_getattr(ino).map_err(|e| e.code())?).is_some() {
-            return self.end_scratch_truncate(truncating, ino, size);
+        // (Its caller has a name, no descriptor.)
+        if self.is_private(ino, true, &mut None)? {
+            return self.end_scratch_truncate(truncating, (ino, true), size);
         }
         match self.mutate_op(
             ino,

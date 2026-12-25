@@ -221,6 +221,7 @@ mod zero_copy_tests;
 pub(crate) use flush::SessionFate;
 use kernel_cache::Retired;
 use passthrough::PassthroughHandle;
+use scratch_publish::FileOf;
 use shards::*;
 pub(crate) use subtree_quota::is_internal_xattr;
 pub use subtree_quota::SUBTREE_QUOTA_XATTR;
@@ -1303,10 +1304,7 @@ impl View {
     pub(super) fn current_attr(&self, ino: Ino) -> Result<Option<FileAttr>, Code> {
         let writes = self.writes.lock(ino);
         constellation_vfs::watch::stage("meta read");
-        let current = match self.meta.getattr(ino).map_err(|e| e.code())? {
-            Some(attr) => Some(attr),
-            None => self.meta.scratch_getattr(ino).map_err(|e| e.code())?,
-        };
+        let current = self.meta.file_attr(ino).map_err(|e| e.code())?;
         Ok(current.map(|mut attr| {
             if let Some(pending) = self.writes.pending(&writes, ino) {
                 pending.overlay(&mut attr);

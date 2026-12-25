@@ -250,8 +250,8 @@ impl View {
         let Committed { attr, manifest } = committed;
         if attr.is_none() && ws.is_none() {
             // Not an empty file: none at all (`View::gone`).
-            let scratch = self.meta.scratch_getattr(ino).map_err(|e| e.code())?;
-            scratch.ok_or(Code::NotFound)?;
+            let private = self.meta.file_attr(ino).map_err(|e| e.code())?;
+            private.ok_or(Code::NotFound)?;
         }
         if offset >= file_len {
             return Ok(ReadData::default());

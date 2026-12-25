@@ -931,7 +931,7 @@ impl View {
     pub(super) fn end_scratch_truncate(
         &self,
         truncating: Truncating<'_>,
-        ino: Ino,
+        (ino, by_name): (Ino, bool),
         size: u64,
     ) -> Result<(), Code> {
         let mut op = self.inode_ops.lock(ino);
@@ -950,6 +950,9 @@ impl View {
             if !self.writes.has_session(ino) {
                 // Somebody else's flush had it during the wait. (Or it was
                 // dropped with theirs: then the file is not cut.)
+                if self.file_now(ino, by_name)? == FileOf::Publishing {
+                    return Err(Code::Io);
+                }
                 let attr = self.current_attr(ino)?.ok_or(Code::Stale)?;
                 return if attr.size == size {
                     Ok(())
@@ -957,7 +960,7 @@ impl View {
                     Err(Code::Io)
                 };
             }
-            match self.publish_unless_frozen(ino, false) {
+            match self.publish_unless_frozen(ino, by_name, false) {
                 Ok(Some(drain)) => {
                     drop(op);
                     return if drain { self.drain_inode(ino) } else { Ok(()) };
