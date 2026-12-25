@@ -401,6 +401,9 @@ pub(crate) struct JournalTx {
     /// deposition carries it, so a replay under a grant that ended is
     /// rejected as the first execution would have been.
     pub lock_tag: crate::locks::LockTag,
+    /// The replay queue had this op, and forgot it because of this row: its program may
+    /// have been answered long ago, and nothing else here has the change.
+    pub left_queue: bool,
 }
 
 /// The leading fields of a [`JournalTx`], decoded without the (possibly
@@ -670,6 +673,21 @@ pub(crate) fn load_origin_floors(
 }
 
 impl Meta {
+    /// The paths of the names that `op` changes (of its inodes, if it changes no
+    /// name), as they are now. What has no path is given by its inode number.
+    pub(crate) fn paths_of_op(&self, op: &MutateOp) -> Vec<String> {
+        let path = |ino| self.path_of(ino).unwrap_or_else(|_| format!("inode {ino}"));
+        let touched = crate::replay::TouchSet::from_op(op);
+        if touched.dentries.is_empty() {
+            return touched.inos.into_iter().map(path).collect();
+        }
+        touched
+            .dentries
+            .iter()
+            .map(|(parent, name)| format!("{}/{name}", path(*parent).trim_end_matches('/')))
+            .collect()
+    }
+
     fn lock_origin_floors(&self) -> std::sync::MutexGuard<'_, OriginFloors> {
         self.origin_floors.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1279,6 +1297,7 @@ impl Meta {
                 deps,
                 observed: journal::PendingObserved::take().unwrap_or_default(),
                 lock_tag: journal::PendingLockTag::current().unwrap_or_default(),
+                left_queue: false,
             },
         )?;
         put_journal_origin(tx, self, gen, idx, local.start);

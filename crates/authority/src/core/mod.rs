@@ -2137,8 +2137,11 @@ pub struct Stats {
     pub deleg_dropped: u64,
     /// An own `Archive` row of an older epoch that the log did not carry,
     /// dropped by this node's own takeover gate instead of kept as a member
-    /// copy (`Stranded::archive_dropped`).
+    /// copy (`Stranded::archive_dropped`, `speculation.archive_dropped`).
     pub archive_dropped: u64,
+    /// Changes that a client was told of, or may have been, that left the journal and do
+    /// not run again (`Stranded::answered_lost`, `speculation.answered_lost`).
+    pub answered_lost: u64,
     /// Plan 43 C2 (Q1): seals asked again because the recorded backup had
     /// not answered (the generation is not ended without its tail).
     pub deleg_seal_waits: u64,

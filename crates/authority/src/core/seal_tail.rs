@@ -2097,6 +2097,7 @@ impl Core {
         self.stats.deleg_append_queued += s.deleg_append_queued as u64;
         self.stats.deleg_dropped += s.deleg_dropped as u64;
         self.stats.archive_dropped += s.archive_dropped as u64;
+        self.stats.answered_lost += s.answered_lost as u64;
     }
 }
 

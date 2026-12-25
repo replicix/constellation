@@ -10642,6 +10642,18 @@
     "SpeculationStatus": {
       "description": "Plan 30 §M3a: this node's speculation log (`constellation_meta::\nstore::spec`) — effects applied ahead of the durable log, and the\nstranded ops being replayed by rid.",
       "properties": {
+        "answered_lost": {
+          "description": "Changes that are gone although a program had been told that they were saved, or may\nhave been: a takeover took them back, and this node does not run them again. Such a\nchange had been taken back once before and ran again here, and the lease ended before\nits upload. Counted only if this node itself takes the lease next, not if another\nnode does: 0 does not prove that nothing was lost. Since start; the log names each\none counted, with its paths.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "archive_dropped": {
+          "description": "Changes given up at a takeover that no program had been told were saved, since\nstart. The program that asked for one still waits for its answer: its node asks again.\nIt can be too high: a change counted here may still turn up in the log, with a late\nupload of the node that had it first.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "committed_rolled_back": {
           "description": "Plan 43 C1-4: committed entries (answered or streamed as held by the\ngroup or the archive) rolled back and replayed, since start. Only an\noperator's `repair abandon` may raise it.",
           "format": "uint64",
@@ -10712,7 +10724,7 @@
           "type": "integer"
         },
         "pending_replay": {
-          "description": "Stranded ops queued for replay by rid.",
+          "description": "Changes that a takeover took back and that wait to run again.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -10765,7 +10777,9 @@
         "committed_rolled_back",
         "member_copied",
         "committed_superseded",
-        "deleg_dropped"
+        "deleg_dropped",
+        "archive_dropped",
+        "answered_lost"
       ],
       "type": "object"
     },

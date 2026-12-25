@@ -687,7 +687,8 @@ speculation log's rollback assumes shadows were captured in it.
 - `placement_reason`: the last holder placement recommendation.
 - `speculation.outstanding`: shadows and hints not yet confirmed by the
   log. While non-zero, this node does not publish commits.
-- `speculation.pending_replay`: stranded ops queued for replay by rid.
+- `speculation.pending_replay`: changes that a takeover took back and that wait to run
+  again.
 - `speculation.rolled_back`: shadows and hints rolled back because a later
   epoch stranded them.
 - `speculation.stranded_replayed`: stranded ops replayed and accepted.
@@ -697,6 +698,14 @@ speculation log's rollback assumes shadows were captured in it.
   speculation (a holder's journal). These do not stop a publish.
 - `speculation.local_rolled_back`: own transactions rolled back after a
   deposition.
+- `speculation.archive_dropped`: changes given up at a takeover that no program had
+  been told were saved. The program that asked for one still waits for its answer:
+  its node asks again.
+- `speculation.answered_lost`: changes that are gone although a program had been told
+  that they were saved, or may have been. Such a change had been taken back by a
+  takeover once and ran again on this node, and the lease ended before its upload. Counted
+  only if this node itself takes the lease next, not if another node does: 0 does not
+  prove that nothing was lost. The daemon's log names each one counted, with its paths.
 - `speculation.depositions`: deposition recoveries run.
 - `speculation.epoch_markers`: epoch-marker segments shipped after a
   takeover.

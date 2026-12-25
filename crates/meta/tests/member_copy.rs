@@ -958,6 +958,130 @@ fn the_takeover_gate_keeps_no_copy_of_an_own_archive_row_of_an_older_epoch() {
     assert!(meta.member_copy_epochs().unwrap().is_empty());
 }
 
+/// An answered change that ran again from the queue in a tenure that ended before the row was
+/// uploaded: the gate drops the row and the queue still has the change. It does not count as
+/// one that nobody had been told of.
+#[test]
+fn a_dropped_row_whose_change_is_still_queued_is_not_counted_as_unanswered() {
+    let meta = Meta::open_in_memory().unwrap();
+    meta.set_holder_epoch(1);
+    holder_create(&meta, RowCommit::LONE, "a", 1, 1);
+    meta.set_holder_epoch(0);
+    assert_eq!(meta.strand_below_epoch(2).unwrap().locals, 1, "setup");
+    meta.set_holder_epoch(3);
+    holder_create(&meta, RowCommit::group(3, GroupOn::Archive), "a", 1, 1);
+    holder_create(&meta, RowCommit::group(3, GroupOn::Archive), "b", 2, 2);
+    meta.set_holder_epoch(0);
+    let stranded = meta.strand_for_takeover(4, &[], None).unwrap();
+    assert_eq!((stranded.locals, stranded.archive_dropped), (1, 1));
+    let queue = meta.pending_replays().unwrap();
+    let rids: Vec<_> = queue.iter().map(|q| q.rid).collect();
+    assert_eq!(rids, [rid(1)]);
+}
+
+/// The same once the queue has forgotten the change, because it ran or because its outcome
+/// was found here: its program may have been answered long ago, so it counts as a loss, also
+/// after a restart. The row beside it, which never was in the queue, does not.
+#[test]
+fn a_dropped_row_whose_change_left_the_queue_counts_as_lost() {
+    for (accepted, restart) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let mut meta = Meta::open(&db).unwrap();
+        meta.set_holder_epoch(1);
+        holder_create(&meta, RowCommit::LONE, "a", 1, 1);
+        meta.set_holder_epoch(0);
+        assert_eq!(meta.strand_below_epoch(2).unwrap().locals, 1, "setup");
+        meta.set_holder_epoch(3);
+        holder_create(&meta, RowCommit::group(3, GroupOn::Archive), "a", 1, 1);
+        holder_create(&meta, RowCommit::group(3, GroupOn::Archive), "b", 2, 2);
+        let entry = meta.pending_replays().unwrap()[0].queue_seq;
+        if accepted {
+            assert!(meta.forget_accepted_replay(entry).unwrap());
+        } else {
+            meta.forget_replay(entry).unwrap();
+        }
+        meta.set_holder_epoch(0);
+        if restart {
+            meta.close().unwrap();
+            drop(meta);
+            meta = Meta::open(&db).unwrap();
+        }
+        let stranded = meta.strand_for_takeover(4, &[], None).unwrap();
+        let counts = (stranded.answered_lost, stranded.archive_dropped);
+        assert_eq!(counts, (1, 1), "accepted: {accepted}, restart: {restart}");
+        assert_eq!(stranded.locals, 0);
+        assert!(meta.pending_replays().unwrap().is_empty());
+    }
+}
+
+/// This node takes its own lease back with its sealed tail, which has the row: the change is
+/// in the journal again, so it is neither lost nor dropped. If the tail lacks the row, or has a
+/// refusal of the change in its place, it is lost.
+#[test]
+fn a_change_that_the_own_tail_brings_back_is_not_lost() {
+    for (brought, refused) in [(true, false), (false, false), (false, true)] {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        holder_create(&meta, RowCommit::LONE, "a", 1, 1);
+        meta.set_holder_epoch(0);
+        assert_eq!(meta.strand_below_epoch(2).unwrap().locals, 1, "setup");
+        meta.set_holder_epoch(3);
+        holder_create(&meta, RowCommit::group(3, GroupOn::Archive), "b", 2, 2);
+        holder_create(&meta, RowCommit::group(3, GroupOn::Archive), "a", 1, 1);
+        let entry = meta.pending_replays().unwrap()[0].queue_seq;
+        meta.forget_replay(entry).unwrap();
+        let rows = meta.journal_txs_from(0, usize::MAX).unwrap();
+        // (A hole for the row that the strand took, then "b" and "a".)
+        assert_eq!(rows.len(), 3, "setup: {rows:?}");
+        let mut tail = rows[..rows.len() - usize::from(!brought)].to_vec();
+        if refused {
+            let first = rows[2].first;
+            tail.push(BackupTx {
+                first,
+                last: first,
+                records: vec![LogRecord::Refused {
+                    rid: rid(1),
+                    code: constellation_types::Code::Exists,
+                }],
+                origin: rows[2].origin,
+            });
+        }
+        meta.backup_append(3, &tail).unwrap();
+        meta.set_holder_epoch(0);
+        let (carried, proof) = Default::default();
+        let report = meta
+            .reship_at_takeover(
+                Some(constellation_meta::StrandArgs {
+                    epoch: 4,
+                    own_gens: &[],
+                    abandoned: None,
+                    carried: &carried,
+                    proof: &proof,
+                    marker: &[],
+                    own_lost_from: &Default::default(),
+                    reappend_version: 0,
+                }),
+                Some(constellation_meta::TailArgs {
+                    epoch: 3,
+                    through: tail.last().unwrap().last,
+                    config_version: 3,
+                    class: None,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            report.stranded.answered_lost,
+            usize::from(!brought),
+            "{report:?}"
+        );
+        // ("b", which the strand cannot tell from one that no tail has.)
+        assert_eq!(report.stranded.archive_dropped, 1, "{report:?}");
+        let there = meta.lookup(ROOT_INO, "a").unwrap().is_some();
+        assert_eq!(there, brought, "{report:?}");
+    }
+}
+
 /// Control: the gate still copies an own root-group row (kept until
 /// coverage; it may be the inherited tail of a tenure that has not shipped).
 #[test]

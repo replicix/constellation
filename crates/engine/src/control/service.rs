@@ -590,6 +590,8 @@ impl EngineControl {
                     member_copied: stats.rows_member_copied,
                     committed_superseded: stats.committed_superseded,
                     deleg_dropped: stats.deleg_dropped,
+                    archive_dropped: stats.archive_dropped,
+                    answered_lost: stats.answered_lost,
                 }
             },
             held: {

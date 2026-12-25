@@ -227,6 +227,10 @@ pub(crate) fn sample_of(status: &StatusReport) -> StatsSample {
         status.speculation.committed_rolled_back,
     );
     c(
+        "speculation_answered_lost_total",
+        status.speculation.answered_lost,
+    );
+    c(
         "speculation_replay_conflicts_total",
         status.speculation.replay_conflicts,
     );

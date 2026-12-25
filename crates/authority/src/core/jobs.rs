@@ -2420,13 +2420,16 @@ impl Core {
                             member_copied = stranded.member_copied,
                             superseded = stranded.superseded,
                             archive_dropped = stranded.archive_dropped,
+                            answered_lost = stranded.answered_lost,
                             "takeover stranded speculative state; rolled back, replaying"
                         );
                         self.stats.speculation_rolled_back +=
                             (stranded.shadows + stranded.hints) as u64;
-                        self.stats.local_rolled_back +=
-                            (stranded.locals + stranded.member_copied + stranded.archive_dropped)
-                                as u64;
+                        self.stats.local_rolled_back += (stranded.locals
+                            + stranded.member_copied
+                            + stranded.archive_dropped
+                            + stranded.answered_lost)
+                            as u64;
                         self.note_committed_stranded(&stranded);
                     }
                     // A generation that lost rows here never executes

@@ -1359,6 +1359,7 @@ struct StrandPart {
     first_marker: Option<bool>,
     /// What this node's own earlier markers did to its member copies.
     member: super::member::MemberOutcome,
+    left_queue: Vec<LeftQueue>,
 }
 
 /// One of this node's own journal transactions as the delegate of a
@@ -1420,8 +1421,18 @@ pub struct Stranded {
     /// epoch that the log does not carry: it was never committed nor
     /// answered, so it is neither kept as a member copy nor queued (the
     /// requester retries by rid). Not in `locals`, not in
-    /// `committed_rolled_back`.
+    /// `committed_rolled_back`. A row whose op the replay queue still has is
+    /// not one of these, it counts in `locals`, and so does one that changes nothing for a
+    /// program (the end of a delegation). Nor is one that the queue has forgotten
+    /// (`answered_lost`).
     pub archive_dropped: usize,
+    /// A change that a client was told of, or may have been, left the journal and does not
+    /// run again: it is lost. One that ran from the replay queue in a tenure that ended
+    /// before the upload ([`local::JournalTx::left_queue`]), if this node itself claims
+    /// next: after another node's claim it goes with the member copy, uncounted. Or one answered from this disk
+    /// alone of which nothing says how to run it again, which cannot arise: every record
+    /// that changes something does ([`runs_again`]).
+    pub answered_lost: usize,
 }
 
 impl Stranded {
@@ -1434,6 +1445,7 @@ impl Stranded {
             + self.superseded
             + self.deleg_dropped
             + self.archive_dropped
+            + self.answered_lost
             > 0
     }
 
@@ -1446,6 +1458,7 @@ impl Stranded {
             + self.superseded
             + self.deleg_dropped
             + self.archive_dropped
+            + self.answered_lost
     }
 }
 
@@ -1462,6 +1475,7 @@ impl std::ops::AddAssign for Stranded {
         self.deleg_member_copied += other.deleg_member_copied;
         self.deleg_append_queued += other.deleg_append_queued;
         self.archive_dropped += other.archive_dropped;
+        self.answered_lost += other.answered_lost;
         self.member_copied_epoch = self.member_copied_epoch.max(other.member_copied_epoch);
     }
 }
@@ -1633,7 +1647,7 @@ pub(crate) struct OwnMarkers {
 /// What [`strand_local_tx`] did with a transaction.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stranding {
-    /// Its op (if any) was queued for replay.
+    /// Its op (if any) was queued for replay, or is still in the queue.
     Queued,
     /// A gated row, moved to the member copy of its epoch (the epoch).
     Member(u64),
@@ -1652,6 +1666,9 @@ enum Stranding {
     /// The takeover gate dropped an own `Archive` row of an older epoch the
     /// log does not carry (`Stranded::archive_dropped`).
     ArchiveDropped,
+    /// A change that was answered, or may have been, and does not run again
+    /// (`Stranded::answered_lost`).
+    AnsweredLost,
 }
 
 /// Plan 43 C1-4: how a stranding pass treats the committed work it meets.
@@ -1698,8 +1715,9 @@ struct Strand<'a> {
     /// The pass is the claimant's own takeover gate at this epoch, after its
     /// marker landed (`strand_part_tx`): an own `Archive` row of an older
     /// epoch that the log does not carry is dropped, not kept (see
-    /// [`strand_local_tx`]). `None` for every other pass.
-    gate_epoch: Option<u64>,
+    /// [`strand_local_tx`]). `None` for every other pass. With it, where such rows go
+    /// whose change the replay queue had forgotten ([`Meta::note_lost_tx`]).
+    gate: Option<(u64, &'a RefCell<Vec<LeftQueue>>)>,
     /// ADR-59: collects the `spec_seq`s of this node's own transactions
     /// that the pass redid in place (they stood) but one of whose records
     /// applied as a skip. Its effect then differs from the one the
@@ -1716,9 +1734,18 @@ impl Strand<'static> {
         hold: false,
         deps_of: None,
         superseded: false,
-        gate_epoch: None,
+        gate: None,
         redo_skipped: None,
     };
+}
+
+/// An own row that the gate dropped although no queue has its change any more
+/// ([`local::JournalTx::left_queue`]).
+struct LeftQueue {
+    rid: Rid,
+    place: (u64, u64),
+    paths: Option<Vec<String>>,
+    records: Vec<LogRecord>,
 }
 
 /// What [`Meta::apply_segment`] did besides applying the records.
@@ -2488,7 +2515,8 @@ fn remove_queued_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, key: u64) -> Resu
 
 /// The entry of `rid` at `key` leaves the queue. The row that has its effect here,
 /// if the log does not have it yet, takes over the place: stranded later, it is
-/// queued there again, ahead of the entries that were behind it.
+/// queued there again, ahead of the entries that were behind it. An own row says from
+/// now on that the queue had it ([`local::JournalTx::left_queue`]).
 ///
 /// `false`: there is no such row, nor is it in the log.
 fn hand_on_place_tx(
@@ -2498,9 +2526,14 @@ fn hand_on_place_tx(
     key: u64,
 ) -> Result<bool, MetaError> {
     let own = match super::inbox::outcome_row_tx(&*tx, meta, rid)? {
-        Some((first, ..)) => {
-            local::get_journal_tx_head(&*tx, meta, first)?.and_then(|head| head.spec_seq)
-        }
+        Some((first, ..)) => match local::get_journal_tx(&*tx, meta, first)? {
+            Some(mut row) => {
+                row.left_queue = true;
+                local::put_journal_tx(tx, meta, first, &row)?;
+                row.spec_seq
+            }
+            None => None,
+        },
         // (The log has its outcome.)
         None if tx.contains_key(&meta.completed, rid.to_key())? => None,
         None => match answered_elsewhere_tx(&*tx, meta, rid)? {
@@ -2816,6 +2849,53 @@ pub(crate) fn runs_again(rec: &LogRecord) -> bool {
     }
 }
 
+/// Whether a program loses something if `rec` leaves the journal and does not run again.
+/// It says the same as [`runs_again`], and is listed once more on purpose: a type that is
+/// listed wrongly there is found by this one ([`Stranding::AnsweredLost`]).
+fn changes_something(rec: &LogRecord) -> bool {
+    match rec {
+        LogRecord::Mkdir { .. }
+        | LogRecord::Create { .. }
+        | LogRecord::Symlink { .. }
+        | LogRecord::Mknod { .. }
+        | LogRecord::Link { .. }
+        | LogRecord::Unlink { .. }
+        | LogRecord::Rmdir { .. }
+        | LogRecord::Rename { .. }
+        | LogRecord::Exchange { .. }
+        | LogRecord::Setattr { .. }
+        | LogRecord::WriteManifest { .. }
+        | LogRecord::SetXattr { .. }
+        | LogRecord::RemoveXattr { .. }
+        | LogRecord::Clone { .. }
+        | LogRecord::SnapCreate { .. }
+        | LogRecord::SnapCreate2 { .. }
+        | LogRecord::SnapDelete { .. }
+        | LogRecord::SnapHold { .. }
+        | LogRecord::SetQuota { .. } => true,
+        // Reads, outcomes without an effect, and a drop, which then never happened.
+        LogRecord::Atime { .. }
+        | LogRecord::Completed { .. }
+        | LogRecord::Refused { .. }
+        | LogRecord::InboxAck { .. }
+        | LogRecord::RequesterFloor { .. }
+        | LogRecord::Unvouched { .. }
+        | LogRecord::DropHeld { .. }
+        // What the tenure that ended had decided for itself.
+        | LogRecord::DelegateNode { .. }
+        | LogRecord::SubtreeReleased { .. }
+        | LogRecord::StreamReleased { .. }
+        | LogRecord::ReleaseCut { .. }
+        | LogRecord::DelegateNodeEnded { .. }
+        | LogRecord::DelegateNodeGroup { .. }
+        | LogRecord::NodeLeaving { .. }
+        | LogRecord::TailOf { .. }
+        | LogRecord::TailFollows { .. }
+        | LogRecord::TailFollowsThrough { .. }
+        | LogRecord::GroupAbandoned { .. } => false,
+    }
+}
+
 /// The rid that the transaction `records` completes.
 pub(crate) fn completed_rid(records: &[LogRecord]) -> Option<Rid> {
     records.iter().find_map(|rec| match rec {
@@ -3077,7 +3157,7 @@ fn strand_local_tx(
     // the copy for good). Rolled back above, neither kept nor queued: the
     // requester retries by rid.
     if member
-        && strand.gate_epoch.is_some_and(|g| row.epoch < g)
+        && strand.gate.is_some_and(|(g, _)| row.epoch < g)
         && row.class.is_archive()
         && row.gen == 0
         && row.epoch > 0
@@ -3089,6 +3169,30 @@ fn strand_local_tx(
                 && !super::member::log_named_tx(&*tx, meta, (row.epoch, first))?,
             "the takeover gate strands an own row the log carries"
         );
+        // (One whose op the queue still has runs again.)
+        if let Some(rid) = row.rid.or_else(|| completed_rid(&records)) {
+            if place_in_queue(&*tx, meta, rid)?.is_some() {
+                return Ok(Stranding::Queued);
+            }
+        }
+        // (The root's own bookkeeping: no program asked for it.)
+        if row.op.is_none() && !records.iter().any(changes_something) {
+            return Ok(Stranding::Queued);
+        }
+        // (The queue forgot it as it ran, or as its outcome was found here: its client may
+        // have been answered in an earlier tenure, and nothing here runs it again. It is
+        // lost unless a tail brings it back in this transaction.)
+        let rid = row.rid.or_else(|| completed_rid(&records));
+        if let (true, Some((_, left)), Some(rid)) = (row.left_queue, strand.gate, rid) {
+            if records.iter().any(changes_something) {
+                left.borrow_mut().push(LeftQueue {
+                    rid,
+                    place: (row.epoch, first),
+                    paths: row.op.as_ref().map(|op| meta.paths_of_op(op)),
+                    records,
+                });
+            }
+        }
         return Ok(Stranding::ArchiveDropped);
     }
     if member && row.class.gated() && row.gen == 0 && row.epoch > 0 {
@@ -3166,6 +3270,15 @@ fn strand_local_tx(
             false,
         )?;
         mark_queued_class_tx(tx, meta, key, row.class)?;
+    } else if row.gen == 0 && !row.class.gated() && records.iter().any(changes_something) {
+        tracing::error!(
+            epoch = row.epoch,
+            first,
+            rid = ?completed_rid(&records),
+            ?records,
+            "a change that a program had been told was saved is gone: this node took it back, and cannot run it again"
+        );
+        return Ok(Stranding::AnsweredLost);
     }
     Ok(if row.gen != 0 && row.appended {
         Stranding::AppendQueued
@@ -3579,6 +3692,7 @@ fn redo_row_tx(
                     }
                     Stranding::Dropped => out.deleg_dropped += 1,
                     Stranding::ArchiveDropped => out.archive_dropped += 1,
+                    Stranding::AnsweredLost => out.answered_lost += 1,
                 }
             }
             SpecKind::Streamed { gated, .. } if quiet => {
@@ -4694,7 +4808,7 @@ fn strand_tx(
     member: bool,
     recall: bool,
     hold: bool,
-    gate_epoch: Option<u64>,
+    gate: Option<(u64, &RefCell<Vec<LeftQueue>>)>,
     quiet: impl Fn(&LiveEntry) -> bool,
 ) -> Result<Stranded, MetaError> {
     let live: HashMap<u64, LiveEntry> = read_live(tx, meta)?.into_iter().collect();
@@ -4718,7 +4832,7 @@ fn strand_tx(
         hold,
         deps_of: None,
         superseded: false,
-        gate_epoch,
+        gate,
         redo_skipped: None,
     };
     Ok(rewind_tx(tx, meta, staged, &live, &stranded, cutoff, strand, None)?.0)
@@ -5325,7 +5439,7 @@ pub(crate) fn reset_for_rebuilt_ns_tx(
                 hold: true,
                 deps_of: Some(&deps_of),
                 superseded: false,
-                gate_epoch: None,
+                gate: None,
                 redo_skipped: None,
             },
         )?;
@@ -9534,6 +9648,7 @@ impl Meta {
             // Nothing to strand and no tail: nothing to commit.
             return Ok(report);
         }
+        self.note_lost_tx(&tx, &part.left_queue, &mut report.stranded)?;
         let from = journal_from(&tx, self)?;
         compact_tx(&mut tx, self, from)?;
         let (bytes, files) = staged.raw_delta();
@@ -9867,6 +9982,34 @@ impl Meta {
         local::end_own_streams_at_log_tx(tx, &self.local, &gens)
     }
 
+    /// Which of the `dropped` rows are lost, now that the tails are in the journal: those
+    /// that are not done. The strand counted them all in `archive_dropped`.
+    fn note_lost_tx(
+        &self,
+        r: &impl Readable,
+        dropped: &[LeftQueue],
+        stranded: &mut Stranded,
+    ) -> Result<(), MetaError> {
+        for row in dropped {
+            stranded.archive_dropped -= 1;
+            let outcome = crate::store::inbox::completed_outcome_tx(r, self, row.rid)?;
+            if let Some(crate::store::inbox::CompletedOutcome::Executed { .. }) = outcome {
+                continue;
+            }
+            stranded.answered_lost += 1;
+            tracing::error!(
+                place = ?row.place,
+                rid = ?row.rid,
+                paths = ?row.paths,
+                records = ?row.records,
+                "a change that a program may have been told was saved is gone: it had been \
+                 taken back once and ran again here, and its upload did not come through \
+                 before the lease ended"
+            );
+        }
+        Ok(())
+    }
+
     /// The strand of [`Self::reship_at_takeover`], in the caller's
     /// transaction (everything [`Self::strand_for_takeover`] documents).
     fn strand_part_tx(
@@ -9917,6 +10060,7 @@ impl Meta {
         let abandons = |entry: &LiveEntry| {
             abandoned.is_some_and(|a| entry.stranded_by_abandon(a, proof.upto_through, tail_idents))
         };
+        let left_queue = RefCell::default();
         let stranded = strand_tx(
             tx,
             self,
@@ -9933,7 +10077,7 @@ impl Meta {
             true,
             false,
             true,
-            Some(epoch),
+            Some((epoch, &left_queue)),
             // (An append that moves is dropped from the journal, not copied:
             // the gate journals this node's copy of it again.)
             |entry| {
@@ -10055,6 +10199,7 @@ impl Meta {
         }
         if !stranded.any() && own_gens.is_empty() && orphan_cuts.is_empty() {
             return Ok(StrandPart {
+                left_queue: Vec::new(),
                 stranded,
                 orphan_cuts,
                 work: own_markers.any,
@@ -10086,6 +10231,7 @@ impl Meta {
         ended.sort_unstable();
         ended.dedup();
         Ok(StrandPart {
+            left_queue: left_queue.into_inner(),
             stranded,
             orphan_cuts,
             work: true,
@@ -11039,6 +11185,7 @@ mod replay_destination_tests {
 mod rid_of_every_kind_tests {
     use super::*;
     use crate::store::journal;
+    use crate::MetaStore;
 
     /// One record of every kind there is. (Ones decode as names and lists of one
     /// byte: a kind that is added is here by itself.)
@@ -11076,12 +11223,17 @@ mod rid_of_every_kind_tests {
                 .unwrap();
             return meta;
         }
+        journal_alone(&meta, rec);
+        meta
+    }
+
+    /// `rec` journaled as a transaction of its own.
+    fn journal_alone(meta: &Meta, rec: &LogRecord) {
         let mut tx = meta.db.write_tx();
         let local = meta.begin_local(&tx).unwrap();
         journal::append_tx(&mut tx, &meta.journal_ks, &meta.local, &meta.completed, rec).unwrap();
         meta.finish_local(&mut tx, local).unwrap();
         tx.commit().unwrap();
-        meta
     }
 
     /// The only transaction that `meta` has journaled.
@@ -11138,6 +11290,38 @@ mod rid_of_every_kind_tests {
         meta.strand_deposed(9).unwrap();
         let queued = meta.pending_replays().unwrap();
         queued.into_iter().map(|q| q.rid).collect()
+    }
+
+    /// The two lists agree for every type, so nothing that changes something can leave
+    /// the journal unqueued and unnamed.
+    #[test]
+    fn whatever_changes_something_runs_again() {
+        for rec in every_kind() {
+            assert_eq!(changes_something(&rec), runs_again(&rec), "{rec:?}");
+        }
+    }
+
+    /// The takeover gate drops an own row that waited for the upload. Only one that some
+    /// program asked for counts as given up, not the root's own bookkeeping.
+    #[test]
+    fn only_a_dropped_change_counts_as_given_up() {
+        for rec in every_kind() {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_node_prefix(3).unwrap();
+            meta.set_holder_epoch(1);
+            {
+                let class = RowCommit::group(3, GroupOn::Archive);
+                let _class = journal::PendingClass::set(class);
+                journal_alone(&meta, &rec);
+            }
+            meta.set_holder_epoch(0);
+            let stranded = meta.strand_for_takeover(2, &[], None).unwrap();
+            let counts = (stranded.archive_dropped, stranded.locals);
+            let expected = if runs_again(&rec) { (1, 0) } else { (0, 1) };
+            assert_eq!(counts, expected, "{rec:?}");
+            assert_eq!(stranded.answered_lost, 0, "{rec:?}");
+            assert_eq!(meta.journal_len().unwrap(), 0, "{rec:?}");
+        }
     }
 
     /// Whatever can run again has a rid in its row, and runs again by that one; also

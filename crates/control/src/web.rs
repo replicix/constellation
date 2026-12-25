@@ -533,6 +533,11 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.speculation.committed_rolled_back
     );
     gauge!(
+        "constellation_speculation_answered_lost_total",
+        "Changes that programs had been told were saved, or may have been, and that a takeover lost.",
+        status.speculation.answered_lost
+    );
+    gauge!(
         "constellation_fsync_waiting",
         "fsyncs waiting out an unreachable S3 after a failed attempt (plan 39).",
         status.fsync.waiting

@@ -2045,7 +2045,7 @@ pub struct SpeculationStatus {
     /// yet confirmed by the log. While non-zero this node does not publish
     /// commits.
     pub outstanding: u64,
-    /// Stranded ops queued for replay by rid.
+    /// Changes that a takeover took back and that wait to run again.
     pub pending_replay: u64,
     /// Speculative entries rolled back because a later epoch stranded
     /// them, since start.
@@ -2102,6 +2102,18 @@ pub struct SpeculationStatus {
     /// answered) dropped at the end of their generation instead of replayed,
     /// since start.
     pub deleg_dropped: u64,
+    /// Changes given up at a takeover that no program had been told were saved, since
+    /// start. The program that asked for one still waits for its answer: its node asks again.
+    /// It can be too high: a change counted here may still turn up in the log, with a late
+    /// upload of the node that had it first.
+    pub archive_dropped: u64,
+    /// Changes that are gone although a program had been told that they were saved, or may
+    /// have been: a takeover took them back, and this node does not run them again. Such a
+    /// change had been taken back once before and ran again here, and the lease ended before
+    /// its upload. Counted only if this node itself takes the lease next, not if another
+    /// node does: 0 does not prove that nothing was lost. Since start; the log names each
+    /// one counted, with its paths.
+    pub answered_lost: u64,
 }
 
 /// Plan 30 §M13: the S3 inbox — a non-holder's forwarded mutations
