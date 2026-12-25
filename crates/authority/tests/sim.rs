@@ -379,6 +379,8 @@ fn replay_seed() {
         Ok("far-root-deposed-held-rows") => far_root_deposed_with_held_rows_config(),
         Ok("far-root-own-appends-dark") => far_root_own_appends_dark_config(),
         Ok("root-busy-backup-gap") => root_busy_backup_gap_config(),
+        Ok("root-busy-backup-gap-gone") => root_busy_backup_gap_gone_config(),
+        Ok("root-busy-backup-gap-gone-random") => root_busy_backup_gap_gone_random_config(),
         Ok("far-root-writes-shared") => far_root_writes_shared_config(),
         Ok("far-root-writes-shared-designee-runs") => far_root_writes_shared_designee_runs_config(),
         Ok("far-root-writes-cross") => far_root_writes_cross_config(),
@@ -2390,6 +2392,52 @@ fn root_busy_backup_gap_config() -> SimConfig {
         faults,
         ..far_root_writes_config()
     }
+}
+
+/// `root-busy-backup-gap`, and the root does not come back: its network is cut at
+/// 8.6 s, when it has listed its backup again, and it is gone for good 0.4 s
+/// later. What it confirmed beside the backup, in that time too, must be with the
+/// nodes that are left. (Without the cut its changes are in S3 too soon to be
+/// lost.) No clock mix (it also reboots and suspends nodes): the lost root is
+/// the first one, which had a backup.
+fn root_busy_backup_gap_gone_config() -> SimConfig {
+    let mut c = root_busy_backup_gap_gone_random_config();
+    c.clock_faults = false;
+    let cut = 8_600;
+    for f in &mut c.faults {
+        if matches!(f.kind, FaultKind::CrashHolder { .. }) {
+            f.at_ms = cut + 400;
+        }
+    }
+    let links = [2, 3].map(|b| FaultKind::Partition {
+        a: 1,
+        b,
+        for_ms: 1_000,
+    });
+    let s3 = FaultKind::CutS3 {
+        node: 1,
+        for_ms: 1_000,
+    };
+    let cuts = links.into_iter().chain([s3]);
+    c.faults
+        .extend(cuts.map(|kind| ScheduledFault { at_ms: cut, kind }));
+    c
+}
+
+/// `root-busy-backup-gap` without the root's return, no cut before it and with the
+/// clock mix, to hunt with, not for a gate: it has seeds
+/// that wait on purpose. Seed 110: the first root reboots at 1.1 s, node 2 takes
+/// over and is gone for good at 10 s, inside its quarantine, before it lists a
+/// backup. It was the only holder of its epoch's rows, so the claim waits for it
+/// or for an operator, and the run fails as a client op without an answer.
+fn root_busy_backup_gap_gone_random_config() -> SimConfig {
+    let mut c = root_busy_backup_gap_config();
+    for f in &mut c.faults {
+        if let FaultKind::CrashHolder { restart_ms, .. } = &mut f.kind {
+            *restart_ms = None;
+        }
+    }
+    c
 }
 
 /// Plan 46 M1.3 step 9 (ADR-55 R-H (b)), the sim control's workload:
@@ -10288,6 +10336,8 @@ fn base_config(label: &str) -> SimConfig {
         "far-root-deposed-held-rows" => far_root_deposed_with_held_rows_config(),
         "far-root-own-appends-dark" => far_root_own_appends_dark_config(),
         "root-busy-backup-gap" => root_busy_backup_gap_config(),
+        "root-busy-backup-gap-gone" => root_busy_backup_gap_gone_config(),
+        "root-busy-backup-gap-gone-random" => root_busy_backup_gap_gone_random_config(),
         "far-root-writes-shared" => far_root_writes_shared_config(),
         "far-root-writes-shared-designee-runs" => far_root_writes_shared_designee_runs_config(),
         "far-root-writes-cross" => far_root_writes_cross_config(),
@@ -13634,6 +13684,9 @@ struct FloorSums {
     chunk_lost_seeds: u64,
     /// Seeds in which a handover request met a held row (`+lost-chunk-held`).
     handover_over_held_seeds: u64,
+    /// Seeds whose dead root's lease was taken over with changes it had
+    /// confirmed beside a backup (`lost_with_the_root`).
+    gone_root_judged_seeds: u64,
 }
 
 /// The variants of a label that are for a chunk lost with the only disk that
@@ -13659,6 +13712,7 @@ impl FloorSums {
         self.r2_dark += r.landings_r2_dark_holder as u64;
         self.chunk_lost_seeds += u64::from(r.chunks_lost > 0);
         self.handover_over_held_seeds += u64::from(r.handovers_over_held > 0);
+        self.gone_root_judged_seeds += u64::from(r.gone_root_judged > 0);
         self.unsettled_nonstealable += r.unsettled_nonstealable_holder as u64;
         for st in r.stats.values() {
             self.held_for_holder_commit += st.unsettled_held_for_holder_commit;
@@ -13736,6 +13790,9 @@ fn floor_bounds(label: &str) -> Vec<(&'static str, Bound)> {
         // steals the generation and decides the rid, 0 of 200 seeds, main's
         // answers or the fix's.)
         "delegated-backup-and-delegate-die" => return vec![("unsettled_eio", Bound::Floor(1))],
+        "root-busy-backup-gap-gone" | "root-busy-backup-gap-gone-random" => {
+            return vec![("gone_root_judged_seeds", Bound::Floor(1))]
+        }
         // Q-STALE-ROOT-ANSWER: the directed chain reaches the dedup of a root
         // row (the floor), and no path but the delegate path's own decision
         // lets such an answer reach the emission gate at a node with a tenure.
@@ -13794,6 +13851,7 @@ impl FloorSums {
             "stale_root_gate_holding" => self.stale_root_gate_holding,
             "chunk_lost_seeds" => self.chunk_lost_seeds,
             "handover_over_held_seeds" => self.handover_over_held_seeds,
+            "gone_root_judged_seeds" => self.gone_root_judged_seeds,
             other => panic!("unknown floor {other}"),
         }
     }
@@ -28635,6 +28693,22 @@ fn a_busy_root_confirms_nothing_on_its_disk_alone_beside_a_backup() {
         skipped += r.root_own_core[5];
     }
     assert!(skipped > 0, "the placement never met a gap");
+}
+
+/// The same root dies and stays away: what it confirmed beside its backup is in
+/// the log or with a node that is left (`lost_with_the_root` fails the run).
+#[test]
+fn a_root_gone_for_good_takes_no_change_its_backup_was_to_keep() {
+    let mut judged = 0;
+    for seed in 0..12 {
+        let r = run_seed(seed, root_busy_backup_gap_gone_config())
+            .unwrap_or_else(|e| panic!("root-busy-backup-gap-gone seed {seed}: {e}"));
+        judged += r.gone_root_judged;
+    }
+    assert!(
+        judged > 0,
+        "no lost root had confirmed a change beside a backup"
+    );
 }
 
 /// ADR-55 amended: the root's own stream answers no op that rests on another

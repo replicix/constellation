@@ -3967,6 +3967,19 @@ impl Driver {
                 }
             }
             let j = committed_at_answer(&self.oracles, self.id, &st, rid, outcome);
+            if kind == super::oracle::OutcomeKind::Ok {
+                let lease = self.oracles.bucket.peek_lease();
+                if let Some(l) = lease.filter(|l| l.holder == self.id && !l.backups.is_empty()) {
+                    let ack = super::oracle::BesideBackup {
+                        node: self.id,
+                        rid,
+                        at_ms,
+                        backups: l.backups,
+                        judged: j.class,
+                    };
+                    self.oracles.beside_backup.lock().unwrap().push(ack);
+                }
+            }
             if reply {
                 // ADR-87 (I1r): what another node is told is final rests on
                 // the log.
@@ -6092,6 +6105,79 @@ pub fn is_quiescent(meta: &Meta) -> bool {
             .pending_replays()
             .map(|q| q.is_empty())
             .unwrap_or(false)
+}
+
+/// Whether `meta` has a copy of the change of `rid`, wherever one can be. Unlike
+/// [`meta_holds_rid`] not of a refusal: that is no copy of a change that was
+/// confirmed. (A delegation's tail is found by its generation, which has its
+/// root's epoch in the high half.)
+pub fn meta_completes_rid(meta: &Meta, rid: Rid) -> bool {
+    use constellation_meta::{CompletedOutcome, LogRecord};
+    match Replica::completed_outcome(meta, rid).expect("the outcome") {
+        Some(CompletedOutcome::Executed { .. }) => return true,
+        Some(CompletedOutcome::Refused { .. }) => return false,
+        None => {}
+    }
+    let completes = |txs: &[constellation_meta::BackupTx]| {
+        (txs.iter().flat_map(|t| &t.records))
+            .any(|r| matches!(r, LogRecord::Completed { rid: x } if *x == rid))
+    };
+    let delegated = meta.deleg_backup_tail_all().expect("the delegated tails");
+    let mut epochs: Vec<u64> = (1..=64).collect();
+    epochs.extend(Replica::member_copy_epochs(meta));
+    completes(&Replica::journal_txs_from(meta, 0, usize::MAX))
+        || (delegated.iter().flat_map(|(_, t)| &t.records))
+            .any(|r| matches!(r, LogRecord::Completed { rid: x } if *x == rid))
+        || epochs.into_iter().any(|e| {
+            completes(&Replica::backup_tail(meta, e).unwrap_or_default())
+                || Replica::member_copy(meta, e).is_some_and(|(_, txs)| completes(&txs))
+        })
+}
+
+#[cfg(test)]
+mod meta_completes_rid_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_no_copy_of_the_change() {
+        let rid = |seq| Rid {
+            node: 1,
+            incarnation: 1,
+            seq,
+        };
+        let (done, refused, tail) = (rid(1), rid(2), rid(3));
+        let mkdir = |name: &str, ino| MutateOp::Mkdir {
+            parent: constellation_fs_core::types::ROOT_INO,
+            name: name.into(),
+            ino,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        let run = |meta: &Meta, name, ino, rid| {
+            constellation_meta::execute_mutate(meta, &mkdir(name, ino), Some(rid)).unwrap();
+        };
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        run(&meta, "done", 9, done);
+        meta.journal_refusal(refused, constellation_types::Code::ReadOnly, None)
+            .unwrap();
+        assert!(meta_completes_rid(&meta, done));
+        assert!(meta_holds_rid(&meta, refused), "premise");
+        assert!(!meta_completes_rid(&meta, refused));
+        // (In a backup's tail.)
+        let root = Meta::open_in_memory().unwrap();
+        root.set_holder_epoch(1);
+        run(&root, "tail", 10, tail);
+        root.journal_refusal(refused, constellation_types::Code::ReadOnly, None)
+            .unwrap();
+        let backup = Meta::open_in_memory().unwrap();
+        let rows = root.journal_txs_from(1, usize::MAX).unwrap();
+        backup.backup_append(1, &rows).unwrap();
+        assert!(meta_completes_rid(&backup, tail));
+        assert!(meta_holds_rid(&backup, refused), "premise");
+        assert!(!meta_completes_rid(&backup, refused));
+    }
 }
 
 /// Plan 43 C1-3: whether `meta` carries `rid`'s outcome anywhere a copy

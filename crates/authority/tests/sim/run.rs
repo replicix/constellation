@@ -1809,6 +1809,9 @@ pub struct Report {
     /// acknowledged rid must be held somewhere instead
     /// (`acked_held_somewhere`).
     pub waiting_for_group: bool,
+    /// The changes `lost_with_the_root` judged in a run whose dead root's
+    /// lease another node took over.
+    pub gone_root_judged: usize,
     /// Plan 43 C2e: acknowledged rows missing from the log in a run where
     /// the operator abandoned a delegation's group (`abandon_after_ms`).
     pub operator_lost: usize,
@@ -4119,6 +4122,101 @@ fn journal_rows<'a>(
         }
     }
     out
+}
+
+/// A root that is gone for good takes no change with it that it confirmed
+/// while its lease listed a backup. Asked however the run ended: the checks
+/// of a run that waits count a dead node's disk as a copy, and with no new
+/// holder there are none.
+async fn root_took_changes(
+    cluster: &Cluster,
+    bucket: &Bucket,
+    oracles: &super::oracle::Oracles,
+    history: &History,
+    oracle: &check::Oracle,
+    report: &mut Report,
+) -> Option<String> {
+    let up = |id: NodeId| cluster.ids().contains(&id) && cluster.get(id).alive();
+    let ok: HashSet<Rid> = history
+        .returned()
+        .into_iter()
+        .filter(|(_, ret)| *ret == NsRet::Ok)
+        .map(|(rid, _)| rid)
+        .collect();
+    // (With whatever code; `Oracle::refused_at` has only two of them.)
+    let refused: HashSet<Rid> = (oracle.unfenced.values())
+        .flat_map(|seg| &seg.records)
+        .filter_map(|r| match r {
+            LogRecord::Refused { rid, .. } => Some(*rid),
+            _ => None,
+        })
+        .collect();
+    let kept = |rid: Rid| {
+        oracle.completed_at.contains_key(&rid)
+            || !refused.contains(&rid)
+                && (cluster.ids().into_iter().filter(|id| up(*id)))
+                    .any(|id| super::node::meta_completes_rid(&cluster.get(id).meta, rid))
+    };
+    let (judged, lost) = super::oracle::gone_with_the_root(
+        &oracles.beside_backup.lock().unwrap(),
+        up,
+        |rid| ok.contains(&rid),
+        kept,
+    );
+    let taken_over = read_lease(bucket).await.is_some_and(|l| up(l.holder));
+    report.gone_root_judged = if taken_over { judged } else { 0 };
+    let first = lost.first()?;
+    Some(format!(
+        "lost_with_the_root: {} of {judged} change(s) a root confirmed while its lease \
+         listed a backup are in no log and on no node that is up, the root gone for good; \
+         the first: {:?} of node {}, confirmed at {} ms beside backup(s) {:?}, judged {:?}",
+        lost.len(),
+        first.rid,
+        first.node,
+        first.at_ms,
+        first.backups,
+        first.judged,
+    ))
+}
+
+/// With `AUTHORITY_SIM_ORACLE_DEBUG`: the ops without an answer, and what each
+/// node that is up holds and waits for at the end of the run.
+fn print_end_views(cluster: &Cluster, history: &History) {
+    use super::history::HistEvt;
+    if std::env::var_os("AUTHORITY_SIM_ORACLE_DEBUG").is_none() {
+        return;
+    }
+    let events = history.events();
+    let answered: HashSet<Rid> = (events.iter())
+        .filter_map(|e| match e {
+            HistEvt::Return { rid, .. } => Some(*rid),
+            _ => None,
+        })
+        .collect();
+    for e in &events {
+        if matches!(e, HistEvt::Invoke { rid, .. } if !answered.contains(rid)) {
+            eprintln!("END-OPEN {e:?}");
+        }
+    }
+    for id in cluster.ids() {
+        let n = cluster.get(id);
+        if n.alive() {
+            let v = n.view();
+            eprintln!(
+                "END-VIEW node {id}: gens {:?} lease-wait {:?} held_epoch {:?} lost {} s3_held {:?} table {:?}",
+                v.delegation.gens,
+                v.ack.waiting_for_group,
+                v.held_epoch,
+                v.lost,
+                v.s3_held,
+                n.meta
+                    .delegation_table()
+                    .iter()
+                    .map(|d| (d.gen, d.node))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }
 
 /// The execution identity of every completed rid and every `Refused` row
@@ -8718,8 +8816,18 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             );
         }
     }
-    if let Some(f) = failures.lock().unwrap().first() {
-        return Err(format!("{f}\n  faults: {:?}", report.faults));
+    let failed = failures.lock().unwrap().first().cloned();
+    if let Some(f) = failed {
+        print_end_views(&cluster, &history);
+        // (An op without an answer may only be the sign of it.)
+        let oracle = check::replay_log(bucket.raw(), &BTreeSet::new()).await;
+        let took = root_took_changes(&cluster, &bucket, &oracles, &history, &oracle, &mut report);
+        let took = took.await.map_or(String::new(), |e| format!("{e}\n  and "));
+        let judged = report.gone_root_judged;
+        return Err(format!(
+            "{took}{f}\n  changes of a root gone for good judged: {judged}\n  faults: {:?}",
+            report.faults
+        ));
     }
     // Plan 30 §M9: under a durable acknowledgement policy an acknowledged
     // op is never exempt — a rollback of one is exactly what the backup
@@ -9012,33 +9120,18 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             ));
         }
     }
+    if let Some(e) =
+        root_took_changes(&cluster, &bucket, &oracles, &history, &oracle, &mut report).await
+    {
+        return Err(format!("{e}\n  faults: {:?}", report.faults));
+    }
     // Plan 43 C1-3 (G4): a claim that still waits for the tail of a group
     // none of whose members answers (no operator abandoned it, or none
     // could): the cluster is not meant to converge. What is owed instead:
     // every rid a client was acknowledged is carried by the log, a
     // journal, a backup tail or a member copy somewhere — nothing was
     // answered that no copy holds.
-    if std::env::var_os("AUTHORITY_SIM_ORACLE_DEBUG").is_some() {
-        for id in cluster.ids() {
-            let n = cluster.get(id);
-            if n.alive() {
-                let v = n.view();
-                eprintln!(
-                    "END-VIEW node {id}: gens {:?} lease-wait {:?} held_epoch {:?} lost {} s3_held {:?} table {:?}",
-                    v.delegation.gens,
-                    v.ack.waiting_for_group,
-                    v.held_epoch,
-                    v.lost,
-                    v.s3_held,
-                    n.meta
-                        .delegation_table()
-                        .iter()
-                        .map(|d| (d.gen, d.node))
-                        .collect::<Vec<_>>()
-                );
-            }
-        }
-    }
+    print_end_views(&cluster, &history);
     let waiting_for_group = cluster
         .ids()
         .into_iter()

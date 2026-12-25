@@ -5917,7 +5917,14 @@ operator abandon a group a claim has waited for that long
 (`repair abandon`); a run that ends with a claim still waiting
 (`Report::waiting_for_group`) skips the convergence checks and owes instead
 that every acknowledged rid is held somewhere (`acked_held_somewhere`: the
-log, a journal, a backup tail or a member copy). New configurations:
+log, a journal, a backup tail or a member copy). A dead node's disk counts there.
+What a root that is gone for good confirmed while its lease listed a backup that
+is still up must be in the log or on a node that is up, however the run ends
+(`lost_with_the_root`; `root-busy-backup-gap-gone`, with a floor on the seeds
+that judged one). `root-busy-backup-gap-gone-random` has the clock mix and no
+network cut before the end, to hunt
+with, not for a gate: it has seeds that wait on purpose, as 110 does (the only
+holder of the rows is gone for good). New configurations:
 `backup-group-cut-ttl` (the holder and its backup cut from S3 and from the
 third node for a lease TTL and four takeover windows; `-holder-only` and
 `-backup-only` also lose the other member for good) and `backup-chain-ttl`

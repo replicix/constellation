@@ -229,6 +229,8 @@ pub struct Oracles {
     /// archive carries the rid with the answer's outcome, unless an
     /// operator's `GroupAbandoned` names the epoch.
     pub root_group_by_epoch: Mutex<Vec<EpochGroupAnswer>>,
+    /// The changes a lease holder confirmed while its lease listed a backup.
+    pub beside_backup: Mutex<Vec<BesideBackup>>,
     /// ADR-47, check 1: the root's refusals of ops under a non-stealable
     /// grant, the executions of non-stealable generations and every client
     /// submission, each with the tick it happened at.
@@ -1076,6 +1078,7 @@ impl Oracles {
             refusal_crosscheck: AtomicBool::new(false),
             i1_violations: Mutex::new(Vec::new()),
             root_group_by_epoch: Mutex::new(Vec::new()),
+            beside_backup: Mutex::new(Vec::new()),
             fence_audit: Mutex::new(FenceAudit::default()),
             claim_violations: Mutex::new(Vec::new()),
             appended: Mutex::new(HashMap::new()),
@@ -2744,6 +2747,76 @@ pub struct AckEntry {
     /// no source).
     pub claimed: Option<RowCommit>,
     pub judged: Option<Judgement>,
+}
+
+/// A change the lease holder `node` confirmed while the lease object listed
+/// `backups`, whatever class the answer claimed or was judged.
+#[derive(Debug, Clone)]
+pub struct BesideBackup {
+    pub node: NodeId,
+    pub rid: Rid,
+    pub at_ms: u64,
+    pub backups: Vec<NodeId>,
+    pub judged: Option<Judged>,
+}
+
+/// Of the confirmed changes `acks`, those of a node that is gone for good
+/// while a backup listed at the answer is up: how many there are, and the
+/// ones not `kept` (in the log or on a node that is up). The backup was there
+/// to survive exactly this.
+pub fn gone_with_the_root(
+    acks: &[BesideBackup],
+    up: impl Fn(NodeId) -> bool,
+    returned_ok: impl Fn(Rid) -> bool,
+    kept: impl Fn(Rid) -> bool,
+) -> (usize, Vec<BesideBackup>) {
+    let judged: BTreeMap<Rid, &BesideBackup> = acks
+        .iter()
+        .filter(|a| !up(a.node) && a.backups.iter().any(|b| up(*b)))
+        .filter(|a| returned_ok(a.rid))
+        .map(|a| (a.rid, a))
+        .collect();
+    let lost = judged
+        .values()
+        .filter(|a| !kept(a.rid))
+        .map(|a| (*a).clone())
+        .collect();
+    (judged.len(), lost)
+}
+
+#[cfg(test)]
+mod gone_with_the_root_tests {
+    use super::*;
+
+    /// Only a change of a node that is gone, beside a backup that is not,
+    /// which its client heard, is judged; and it is lost if nothing keeps it.
+    #[test]
+    fn a_change_kept_nowhere_is_lost_with_its_root() {
+        let ack = |seq, node, backup| BesideBackup {
+            node,
+            rid: Rid {
+                node,
+                incarnation: 1,
+                seq,
+            },
+            at_ms: 0,
+            backups: vec![backup],
+            judged: Some(Judged::Final),
+        };
+        // Nodes 1 and 4 are gone. (3: a root that is up; 4: the backup is
+        // gone too; 5: not heard.)
+        let acks = [
+            ack(1, 1, 2),
+            ack(2, 1, 2),
+            ack(3, 2, 3),
+            ack(4, 1, 4),
+            ack(5, 1, 2),
+        ];
+        let (judged, lost) =
+            gone_with_the_root(&acks, |n| n == 2 || n == 3, |r| r.seq != 5, |r| r.seq == 2);
+        assert_eq!(judged, 2);
+        assert_eq!(lost.iter().map(|a| a.rid.seq).collect::<Vec<_>>(), [1]);
+    }
 }
 
 impl AckEntry {
