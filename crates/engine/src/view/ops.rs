@@ -738,11 +738,23 @@ impl Vfs for View {
                 return;
             }
         };
+        // A scratch directory holds files and directories.
+        let in_scratch = match self.meta.in_scratch(parent) {
+            Ok(true) if kind != InodeKind::File => return r.done(err(Code::NotSupported)),
+            Ok(in_scratch) => in_scratch,
+            Err(e) => return r.done(err(e.code())),
+        };
         let ino = match self.meta.allocate_ino(parent) {
             Ok(ino) => ino,
             Err(e) => return r.done(err(e.code())),
         };
         let (uid, gid, mode) = self.new_owner(cx.caller, parent, mode & 0o7777, false);
+        if in_scratch {
+            return match self.meta.scratch_create(parent, &name, ino, mode, uid, gid) {
+                Ok(attr) => r.done(Ok(self.entry_out(&attr))),
+                Err(e) => r.done(err(e.code())),
+            };
+        }
         let op = if kind == InodeKind::File {
             constellation_meta::MutateOp::Create {
                 parent,
@@ -840,6 +852,11 @@ impl Vfs for View {
         not_frozen!(r, parent);
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
+        match self.meta.in_scratch(parent) {
+            Ok(false) => {}
+            Ok(true) => return r.done(err(Code::NotSupported)),
+            Err(e) => return r.done(err(e.code())),
+        }
         let target = constellation_vfs::name::stored_form(target);
         let ino = match self.meta.allocate_ino(parent) {
             Ok(ino) => ino,
@@ -881,6 +898,14 @@ impl Vfs for View {
         not_frozen!(r, ino, new_parent);
         let _inflight = self.inflight.enter(&[ino, new_parent]);
         let name = checked_name!(self, new_name, r);
+        // A scratch file has one name, and a shared one none in scratch.
+        let scratch = |ino| self.meta.in_scratch(ino);
+        match scratch(new_parent).and_then(|to| Ok(to || self.meta.scratch_getattr(ino)?.is_some()))
+        {
+            Ok(false) => {}
+            Ok(true) => return r.done(err(Code::CrossDevice)),
+            Err(e) => return r.done(err(e.code())),
+        }
         // §6.12 `confine_links`: a second name only within one of the
         // inode's link domains (the view module doc's "Link domains").
         if self.confine_links {
@@ -1005,6 +1030,12 @@ impl Vfs for View {
                 Err(e) => Err(e.code()),
             }
         } else {
+            // The sequencer knows the shared entries only.
+            if let Ok(Some(attr)) = &target {
+                if let Err(code) = self.no_private_entries(attr) {
+                    return r.done(err(code));
+                }
+            }
             if let Ok(Some(attr)) = &target {
                 self.unlinking(attr);
             }
@@ -1297,6 +1328,9 @@ impl Vfs for View {
             self.meta.lookup(newparent, &newname).ok().flatten()
         };
         if let Some(attr) = &replaced {
+            if let Err(code) = self.no_private_entries(attr) {
+                return r.done(err(code));
+            }
             self.unlinking(attr);
         }
         let op = if exchange {

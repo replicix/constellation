@@ -3108,3 +3108,55 @@ fn attributes_and_length_of_a_scratch_file_can_be_set() {
         (0o600, 7, 2_000)
     );
 }
+
+/// A scratch directory that holds private files is not empty, for `rmdir` and
+/// for a rename over it. Fails before: only the shared entries counted, and
+/// the files were gone with it.
+#[test]
+fn a_scratch_directory_with_private_files_is_not_removed() {
+    let c = client();
+    let tmp = scratch_root(&c);
+    let f = c.put(tmp, "f", b"x");
+    c.mkdir(ROOT_INO, "other").unwrap();
+    assert_eq!(code(c.rmdir(ROOT_INO, "tmp")), Code::NotEmpty);
+    let over = c.rename(ROOT_INO, "other", ROOT_INO, "tmp");
+    assert_eq!(code(over), Code::NotEmpty);
+    assert_eq!(content_of(&c, f), b"x");
+    c.unlink(tmp, "f").unwrap();
+    c.rename(ROOT_INO, "other", ROOT_INO, "tmp").unwrap();
+    c.rmdir(ROOT_INO, "tmp").unwrap();
+}
+
+/// Links and special files are refused in a scratch directory. Fails before:
+/// they were made in the shared directory, where no listing showed them, and
+/// kept it from being removed.
+#[test]
+fn a_scratch_directory_takes_no_links_and_special_files() {
+    let c = client();
+    let tmp = scratch_root(&c);
+    let sub = c.mkdir(tmp, "sub").unwrap().attr.ino;
+    let shared = c.put(ROOT_INO, "shared", b"x");
+    let private = c.put(tmp, "private", b"x");
+    let link = |ino, parent| {
+        let cx = c.cx(OpKind::Link);
+        Blocking::run(|r| c.view.link(&cx, ino, parent, Name::new("l"), r))
+    };
+    let mknod = |parent, mode| {
+        let cx = c.cx(OpKind::Mknod);
+        let rdev = constellation_types::Rdev::default();
+        Blocking::run(|r| c.view.mknod(&cx, parent, Name::new("n"), mode, rdev, r))
+    };
+    for dir in [tmp, sub] {
+        let cx = c.cx(OpKind::Symlink);
+        let symlink = Blocking::run(|r| c.view.symlink(&cx, dir, Name::new("s"), b"to", r));
+        assert_eq!(code(symlink), Code::NotSupported);
+        assert_eq!(code(mknod(dir, 0o010_644)), Code::NotSupported);
+        assert_eq!(code(link(shared, dir)), Code::CrossDevice);
+        assert_eq!(code(link(private, dir)), Code::CrossDevice);
+        let file = mknod(dir, 0o100_644).unwrap().attr.ino;
+        assert!(c._meta.scratch_getattr(file).unwrap().is_some());
+        c.unlink(dir, "n").unwrap();
+    }
+    assert_eq!(code(link(private, ROOT_INO)), Code::CrossDevice);
+    assert!(c._meta.readdir(tmp).unwrap().is_empty(), "shared");
+}

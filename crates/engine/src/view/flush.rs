@@ -1325,6 +1325,19 @@ impl View {
         Ok(self.meta.getattr(ino)?.is_some_and(|attr| attr.nlink == 0))
     }
 
+    /// `NotEmpty` if the shared directory `attr`, about to be removed, holds
+    /// private entries of this node.
+    pub(super) fn no_private_entries(&self, attr: &FileAttr) -> Result<(), Code> {
+        if attr.kind != InodeKind::Dir {
+            return Ok(());
+        }
+        match self.meta.scratch_has_children(attr.ino) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(Code::NotEmpty),
+            Err(e) => Err(e.code()),
+        }
+    }
+
     /// Whether `name` under `parent` is an entry of the node-private scratch
     /// area.
     pub(super) fn scratch_has(&self, parent: Ino, name: &str) -> Result<bool, Code> {

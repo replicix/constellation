@@ -250,6 +250,11 @@ impl Meta {
         Ok(replaced)
     }
 
+    /// Whether this node has private entries under `ino`.
+    pub fn scratch_has_children(&self, ino: Ino) -> Result<bool, MetaError> {
+        ns::has_children(&self.db.read_tx(), &self.scratch, ino)
+    }
+
     pub fn scratch_readdir(&self, parent: Ino) -> Result<Vec<DirEntry>, MetaError> {
         let r = self.db.read_tx();
         ns::readdir_entries(&r, &self.scratch, parent, &self.dentries_read)

@@ -46,8 +46,10 @@ node sees the marked scratch root but not these entries.
 | scratch directory or special file → shared rename | `EXDEV` |
 | shared → scratch rename | `EXDEV` |
 | shared → shared rename | Normal shared mutation |
-| hard link involving scratch | Unsupported across the boundary (`EXDEV`) |
-| create/write/unlink below scratch | Local only |
+| hard link involving scratch | Unsupported (`EXDEV`) |
+| symbolic link or special file below scratch | Unsupported (`EOPNOTSUPP`) |
+| create/write/truncate/chmod/chown/utimes/unlink below scratch | Local only |
+| `rmdir` of, or a rename over, a scratch root with entries of this node | `ENOTEMPTY` |
 
 Publish is intentionally rename-only. Copying a file into a shared path is an
 ordinary shared write, not promotion of its scratch inode.
