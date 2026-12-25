@@ -91,7 +91,7 @@ pub enum StoreError {
     #[error(
         "this state directory carries node id {node} but has never mounted, and node {node} has \
          mounted from another directory (the bucket's record: {record}). Refusing to mount it; \
-         the bucket was not changed. Mount node {node} with the directory it ran on, or use an \
+         no file or change in the bucket was touched. Mount node {node} with the directory it ran on, or use an \
          empty --state-dir: it gets a node id of its own. Never copy a directory, or set a node \
          id in one, to create a node"
     )]

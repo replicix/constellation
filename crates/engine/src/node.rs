@@ -866,7 +866,19 @@ impl Engine {
             read_only_member,
             crate::mount_record::arbitration(backend_info.kind),
             &rt,
-        ))?;
+        ));
+        let adopted = adopted.map_err(|e| match e.downcast_ref() {
+            Some(constellation_store_s3::StoreError::StateDirNeverMounted { .. })
+                if first_mount =>
+            {
+                e.context(format!(
+                    "the registry had no nodes/{node_id:08x}.json, so this start took node id \
+                     {node_id} and wrote that record anew, and nothing else in the bucket; a \
+                     node {node_id} that is running stops writing until it is mounted again"
+                ))
+            }
+            _ => e,
+        })?;
         let node_id = adopted.node_id;
         let incarnation = adopted.incarnation;
         let claim = if adopted.reenrolled {

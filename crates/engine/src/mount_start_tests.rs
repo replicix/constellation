@@ -880,13 +880,22 @@ fn a_number_given_away_again_is_guarded_by_the_mount_record() {
     let f = Fixture::new();
     f.run("state");
     let id = f.node_id("state");
-    std::fs::remove_file(f.bucket().join(format!("nodes/{id:08x}.json"))).unwrap();
-    for _ in 0..2 {
-        // (Not `refused`: the registry record is made again.)
-        let said = f.start(&f.rt, "new").err().expect("refused");
-        let said = format!("{said:#}");
-        assert!(said.contains("has never mounted"), "{said}");
-    }
+    let name = format!("nodes/{id:08x}.json");
+    let record = f.bucket().join(&name);
+    std::fs::remove_file(&record).unwrap();
+    let mut before = files(&f.bucket());
+    let said = f.start(&f.rt, "new").err().expect("refused");
+    let said = format!("{said:#}");
+    assert!(said.contains("has never mounted"), "{said}");
+    // The registry record is made again, nothing else, and the refusal says so.
+    before.insert(record.clone(), std::fs::read(&record).unwrap());
+    assert_eq!(files(&f.bucket()), before);
+    assert!(said.contains(&name), "{said}");
+    assert!(!said.contains("bucket was not changed"), "{said}");
+    // The number is the directory's now: the next start writes nothing.
+    let said = f.refused("new");
+    assert!(said.contains("has never mounted"), "{said}");
+    assert!(!said.contains(&name), "{said}");
     assert_eq!(
         f.node_id("new"),
         id,
