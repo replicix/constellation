@@ -1081,6 +1081,10 @@ struct OwnAppend {
     /// Its identity, the journal that first held it, and its last seq there.
     ident: (u64, u64),
     ident_last: u64,
+    /// The identity it has in the last tail that carries a copy of it, and its last seq
+    /// there. Another one if the row stayed in the journal over a takeover without a
+    /// tail: the next tenure's group then got it under that tenure's epoch.
+    held_as: Option<((u64, u64), u64)>,
     /// The first and the last seq in this journal, and the epoch there.
     first: u64,
     last: u64,
@@ -7428,12 +7432,28 @@ impl Meta {
                 && reship_announced.is_some_and(|t| ident.1 <= t)
                 && reship_reached.is_none_or(|m| m < ident.1)
         };
+        // (Not a streamed entry that this segment's claim carries, whichever epoch was given up.)
+        let carries = super::member::CarriedEnds::of(records);
+        let carried = |entry: &LiveEntry| match entry {
+            LiveEntry::Streamed {
+                epoch, ident, last, ..
+            } => {
+                // (The identity of a row that the holder had taken over is of an older epoch.)
+                let place = if ident.0 == *epoch { ident.1 } else { *last };
+                carries.has((*epoch, place), *ident)
+            }
+            _ => false,
+        };
+        let given_up = |entry: &LiveEntry| {
+            !carried(entry)
+                && abandoned
+                    .iter()
+                    .any(|(a, known)| entry.stranded_by_abandon(*a, *known, &tail_ids))
+        };
         let strands = |entry: &LiveEntry| {
             (entry.stranded_by(epoch)
                 && !matches!(entry, LiveEntry::Shadow { rid, .. } if completes.contains(rid)))
-                || abandoned
-                    .iter()
-                    .any(|(a, known)| entry.stranded_by_abandon(*a, *known, &tail_ids))
+                || given_up(entry)
                 || matches!(entry, LiveEntry::Shadow { rid, .. } if refused.contains(rid))
                 || matches!(entry, LiveEntry::Streamed { ident, .. } if rolled.contains(ident))
                 || matches!(entry, LiveEntry::Local { first, .. } if superseded_appends.contains(first))
@@ -8469,9 +8489,10 @@ impl Meta {
             let ident_last = named.map_or(j.last, |(_, last)| last);
             let head = local::get_journal_tx(tx, self, first)?
                 .ok_or_else(|| MetaError::Invalid(format!("journal row {first} without a head")))?;
-            let row = OwnAppend {
+            let mut row = OwnAppend {
                 ident,
                 ident_last,
+                held_as: None,
                 first,
                 last: j.last,
                 epoch: j.epoch,
@@ -8493,6 +8514,12 @@ impl Meta {
                     note_other_content(report, row.origin, t.epoch, bt.first);
                 }
                 same
+            });
+            row.held_as = same.iter().rev().find_map(|at| {
+                let (ti, i) = order[*at];
+                let (t, bt) = (&tails[ti].0, &tails[ti].1[i]);
+                let last = named_last(&bt.records).map_or(bt.last, |(_, last)| last);
+                (bt.last <= t.through).then(|| (ident_of(t, bt), last))
             });
             behind = behind.max(same.first().map_or(0, |at| at + 1));
             rows.push((row, behind, same));
@@ -8637,9 +8664,14 @@ impl Meta {
     /// generation's, as at its first append. `None`: the log has its outcome.
     ///
     /// It keeps its identity, by which other copies of it are known, unless the claim's
-    /// `marker` or the log declares that one never committed. Then it is a row of this
-    /// tenure like any other: under the old name, the members would drop their copies
-    /// of what this tenure's group confirms.
+    /// `marker` or the log declares that one never committed, and neither carries the row by
+    /// its place in a later epoch. Then it takes the one that a carried copy has, if any,
+    /// and is else a row of this tenure like any other.
+    ///
+    /// (Copies may know one row by both: an earlier claim carried its place, and it then stayed
+    /// here over a claim without a tail, whose group got it under that epoch. It ships under the
+    /// first name. A copy under the other goes by the row's outcome, and stays if it has none,
+    /// a release: kept too long, and that node's `leave` waits.)
     fn journal_own_append_tx(
         &self,
         tx: &mut SingleWriterWriteTx,
@@ -8677,11 +8709,15 @@ impl Meta {
                 return Ok(None);
             }
         }
-        let (epoch, jseq) = row.ident;
         let mut records = Vec::with_capacity(row.records.len() + 1);
-        if !crate::store::member::ident_ended_tx(&*tx, self, row.ident, marker)? {
-            let last = row.ident_last;
-            records.push(LogRecord::TailOf { epoch, jseq, last });
+        let place = (row.epoch, row.first);
+        let names = std::iter::once((row.ident, row.ident_last)).chain(row.held_as);
+        for (ident, last) in names {
+            if !crate::store::member::ident_ended_tx(&*tx, self, ident, place, marker)? {
+                let (epoch, jseq) = ident;
+                records.push(LogRecord::TailOf { epoch, jseq, last });
+                break;
+            }
         }
         let named = |r: &&LogRecord| !matches!(r, LogRecord::TailOf { .. });
         records.extend(row.records.iter().filter(named).cloned());

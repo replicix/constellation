@@ -723,6 +723,384 @@ fn a_name_that_the_last_claim_ends_is_not_used_again() {
     assert_eq!(kept.count(), 3, "{copy:?} of {rows:?}");
 }
 
+/// The same with nothing in the journal but a stream's release, which only its name
+/// tells the members about.
+#[test]
+fn a_release_alone_does_not_keep_a_name_that_the_last_claim_ends() {
+    let meta = store(&[mkdir(ROOT_INO, "d", ino(1)), grant()]);
+    meta.set_holder_epoch(1);
+    let appended = meta.apply_delegate_tx(&[release()], None, GEN, 1, Default::default());
+    assert!(appended.unwrap());
+    let rows = journal(&meta);
+    meta.backup_append(1, &rows).unwrap();
+    let first = [(1, rows[0].last)];
+    gate_marked(&meta, &first, &marker(&first)).unwrap();
+    let rows = journal(&meta);
+    let name = &rows[0].records[0];
+    assert!(
+        matches!(name, LogRecord::TailOf { epoch: 1, .. }),
+        "premise: {rows:?}"
+    );
+    meta.backup_append(2, &rows).unwrap();
+    let held = [(2, rows[0].last)];
+    let said = marker(&[(1, 0), held[0]]);
+    gate_marked(&meta, &held, &said).unwrap();
+    let rows = journal(&meta);
+    assert_eq!(stream_places(&meta), [1], "{rows:?}");
+    let copy = copy_of_a_member(&[(2, marker(&first)), (3, said)], 3, &rows);
+    assert_eq!(copy.len(), 1, "{copy:?} of {rows:?}");
+    assert!(copy[0].records.contains(&release()), "{copy:?}");
+}
+
+/// A release that stayed in the journal over a takeover without a tail, whose marker ends
+/// its first name. The next tenure's group confirms it under that tenure's epoch, and the
+/// next takeover ships it under the name that these copies have.
+#[test]
+fn a_release_that_waited_in_the_journal_takes_the_name_of_its_copies() {
+    let base = [mkdir(ROOT_INO, "d", ino(1)), grant()];
+    let meta = store(&base);
+    meta.set_holder_epoch(1);
+    let appended = meta.apply_delegate_tx(&[release()], None, GEN, 1, Default::default());
+    assert!(appended.unwrap());
+    let first = marker(&[(1, 0)]);
+    gate_marked(&meta, &[(1, 0)], &first).unwrap();
+    let two = journal(&meta);
+    assert_eq!(two[0].records, [release()], "premise: it kept its place");
+    meta.backup_append(2, &two).unwrap();
+    let held = [(2, two[0].last)];
+    let said = marker(&[(1, 0), held[0]]);
+    gate_marked(&meta, &held, &said).unwrap();
+    let three = journal(&meta);
+    let member = store(&base);
+    member.member_copy_put(2, 3, &two).unwrap();
+    member.member_copy_put(3, 3, &three).unwrap();
+    read_marker(&member, 3, &(2, first));
+    read_marker(&member, 4, &(3, said));
+    assert_eq!(member.member_copy_epochs().unwrap(), [2, 3], "{three:?}");
+    segment(&member, 5, (3, three[0].last), &three[0]);
+    let left = member.held_for_others().unwrap();
+    assert_eq!(left.total(), 0, "{three:?}");
+}
+
+/// A create of the root, and a delegate's change and release (which answers no request), of
+/// epoch 1. Two claims of one node carry them. The second one's marker says that nothing of
+/// epoch 1 comes under its own name, and carries epoch 2 whole. The node, the markers of
+/// epochs 2 and 3, and the journals of both.
+#[allow(clippy::type_complexity)] // of one fixture
+fn name_ended_but_place_carried() -> (Meta, [(u64, Vec<LogRecord>); 2], [Vec<BackupTx>; 2]) {
+    let meta = store(&[mkdir(ROOT_INO, "d", ino(1)), grant()]);
+    meta.set_holder_epoch(1);
+    let done = |node, seq| LogRecord::Completed {
+        rid: Rid {
+            node,
+            incarnation: 1,
+            seq,
+        },
+    };
+    let own = [create(ino(1), "a", ino(2), 5), done(2, 1)];
+    run_own(&meta, RowCommit::ROOT_GROUP, &own);
+    let stream = [vec![chmod(ino(2), 0o600, 20), done(B, 1)], vec![release()]];
+    for (idx, row) in (1..).zip(&stream) {
+        let deps = Default::default();
+        let appended = meta.apply_delegate_tx(row, rid_of(row), GEN, idx, deps);
+        assert!(appended.unwrap());
+    }
+    let one = journal(&meta);
+    meta.backup_append(1, &one).unwrap();
+    let held = [(1, one.last().unwrap().last)];
+    let first = marker(&held);
+    gate_marked(&meta, &held, &first).unwrap();
+    let two = journal(&meta);
+    let named = |t: &BackupTx| matches!(t.records[0], LogRecord::TailOf { epoch: 1, .. });
+    assert!(two.len() == 3 && two.iter().all(named), "premise: {two:?}");
+    meta.backup_append(2, &two).unwrap();
+    let held = [(2, two.last().unwrap().last)];
+    let said = marker(&[(1, 0), held[0]]);
+    gate_marked(&meta, &held, &said).unwrap();
+    let three = journal(&meta);
+    assert_eq!(three.len(), 3);
+    (meta, [(2, first), (3, said)], [two, three])
+}
+
+/// A segment with a claim's marker, and no row of the journal.
+fn read_marker(meta: &Meta, seq: u64, (epoch, records): &(u64, Vec<LogRecord>)) {
+    let marker = BackupTx {
+        first: 1,
+        last: 0,
+        records: records.clone(),
+        origin: OWN,
+    };
+    segment(meta, seq, (*epoch, 0), &marker);
+}
+
+/// A member has the journals of both tenures. It keeps every row until the log has it, and
+/// none longer, whether it gets the copies ahead of the markers or behind them.
+#[test]
+fn copies_of_a_change_whose_name_ended_stay_until_it_ships() {
+    let (_meta, markers, [two, three]) = name_ended_but_place_carried();
+    for behind in [false, true] {
+        let member = store(&[mkdir(ROOT_INO, "d", ino(1)), grant()]);
+        let put = || {
+            member.member_copy_put(2, 3, &two).unwrap();
+            member.member_copy_put(3, 3, &three).unwrap();
+        };
+        if !behind {
+            put();
+        }
+        for (seq, marker) in (3..).zip(&markers) {
+            read_marker(&member, seq, marker);
+        }
+        if behind {
+            put();
+        }
+        let live = |epoch| {
+            let copy = member.member_copy(epoch).unwrap();
+            let rows = copy.map_or(Vec::new(), |(_, rows)| rows);
+            rows.iter().filter(|t| !t.records.is_empty()).count()
+        };
+        assert_eq!((live(2), live(3)), (3, 3), "behind: {behind}");
+        for (n, tx) in (1..).zip(&three) {
+            segment(&member, 4 + n, (3, tx.last), tx);
+            let left = three.len() - n as usize;
+            assert_eq!((live(2), live(3)), (left, left), "behind: {behind}");
+        }
+        let left = member.member_copy_epochs().unwrap();
+        assert_eq!(left, Vec::<u64>::new(), "behind: {behind}");
+        // (No later claim came: the node may leave.)
+        let held = member.held_for_others().unwrap();
+        assert_eq!(held.total(), 0, "behind: {behind}");
+    }
+}
+
+/// The next claims say how far they carry epoch 3, and die ahead of their uploads. What they
+/// carry of it stays until the log has it: at the marker, in a copy made after it, and at a
+/// rebuild. The rest goes at the marker. A copy that is judged later keeps it too: of an
+/// epoch the store knows the farthest end that any claim named, and the first claim had
+/// carried all of epoch 1.
+#[test]
+fn a_later_marker_judges_such_a_copy_by_its_place() {
+    let (_meta, markers, [_, three]) = name_ended_but_place_carried();
+    let base = [mkdir(ROOT_INO, "d", ino(1)), grant()];
+    for (carried, claims) in [(3, 1), (3, 2), (1, 1), (1, 2)] {
+        let through = three[carried - 1].last;
+        let mut log = markers.to_vec();
+        log.push((4, marker(&[(1, 0), (3, through)])));
+        if claims == 2 {
+            log.push((5, marker(&[(1, 0), (3, through), (4, 0)])));
+        }
+        for how in ["marker", "put", "rebuild"] {
+            let member = store(&base);
+            let read = |meta: &Meta| {
+                for (seq, marker) in (3..).zip(&log) {
+                    read_marker(meta, seq, marker);
+                }
+            };
+            if how != "put" {
+                member.member_copy_put(3, 3, &three).unwrap();
+            }
+            if how == "rebuild" {
+                let side = store(&base);
+                read(&side);
+                member
+                    .replace_ns_from_rebuilt(&side, &Default::default())
+                    .unwrap();
+            } else {
+                read(&member);
+            }
+            if how == "put" {
+                member.member_copy_put(3, 3, &three).unwrap();
+            }
+            let live = || {
+                let copy = member.member_copy(3).unwrap();
+                let rows = copy.map_or(Vec::new(), |(_, rows)| rows);
+                let live = rows.iter().filter(|t| !t.records.is_empty());
+                live.map(|t| t.first).collect::<Vec<_>>()
+            };
+            let what = format!("{carried} carried, {claims} claims, {how}");
+            let kept = if how == "marker" { carried } else { 3 };
+            let want: Vec<_> = three[..kept].iter().map(|t| t.first).collect();
+            assert_eq!(live(), want, "{what}");
+            let at = 3 + log.len() as u64;
+            let epoch = log.last().unwrap().0;
+            for (seq, tx) in (at..).zip(&three[..kept]) {
+                segment(&member, seq, (epoch, tx.last), tx);
+            }
+            let left = member.member_copy_epochs().unwrap();
+            assert_eq!(left, Vec::<u64>::new(), "{what}");
+        }
+    }
+}
+
+/// A claim carried epoch 3 whole and died ahead of its upload. The next one's marker names
+/// that epoch with less. The rows it had taken over from epoch 1 stay until the log has them,
+/// as long as the marker does not name epoch 1 itself: the farther word about epoch 3 stands.
+#[test]
+fn a_marker_that_names_less_of_an_epoch_drops_no_older_row_that_was_carried() {
+    let (_meta, markers, [_, three]) = name_ended_but_place_carried();
+    for less in [0, three[0].last] {
+        let member = store(&[mkdir(ROOT_INO, "d", ino(1)), grant()]);
+        member.member_copy_put(3, 3, &three).unwrap();
+        // (Without the first claim's marker, which carried all of epoch 1: the store knows
+        // the farthest end that any claim named.)
+        let log = [
+            markers[1].clone(),
+            (4, marker(&[(1, 0), (3, three[2].last)])),
+            (5, marker(&[(3, less), (4, 0)])),
+        ];
+        for (seq, marker) in (3..).zip(&log) {
+            read_marker(&member, seq, marker);
+        }
+        let (_, copy) = member.member_copy(3).unwrap().expect("the copy");
+        let live = copy.iter().filter(|t| !t.records.is_empty());
+        assert_eq!(live.count(), 3, "less: {less}, {copy:?}");
+        for (seq, tx) in (7..).zip(&three) {
+            segment(&member, seq, (5, tx.last), tx);
+        }
+        let left = member.member_copy_epochs().unwrap();
+        assert_eq!(left, Vec::<u64>::new(), "less: {less}");
+    }
+}
+
+/// A claim without a tail names only the epoch before its own. It ends the ones below too:
+/// their copies go, those made later as well, also if no marker ever named their epoch.
+#[test]
+fn a_claim_without_a_tail_ends_an_epoch_that_no_marker_names() {
+    let (_meta, markers, [_, three]) = name_ended_but_place_carried();
+    let (_, said) = &markers[1];
+    for before in [None, Some((3, said.clone()))] {
+        for behind in [false, true] {
+            let member = store(&[mkdir(ROOT_INO, "d", ino(1)), grant()]);
+            let put = || member.member_copy_put(3, 3, &three).unwrap();
+            if let Some(before) = &before {
+                read_marker(&member, 4, before);
+            }
+            if !behind {
+                put();
+                assert_eq!(member.member_copy_epochs().unwrap(), [3]);
+            }
+            read_marker(&member, 5, &(5, marker(&[(4, 0)])));
+            if behind {
+                put();
+            }
+            let left = member.held_for_others().unwrap();
+            assert_eq!(left.total(), 0, "{before:?}, behind: {behind}");
+        }
+    }
+}
+
+/// Another node's claim carried the place of a delegate's release and uploaded nothing. This
+/// node still has the row in its journal, and takes the lease with a marker that ends the
+/// name of epoch 1 and says nothing of epoch 2. It ships the release under that name all the
+/// same: a member kept its copy for the first claim, and knows the row by nothing else.
+#[test]
+fn a_release_keeps_the_name_that_an_earlier_claim_kept_in_the_copies() {
+    let base = [mkdir(ROOT_INO, "d", ino(1)), grant()];
+    let meta = store(&base);
+    meta.set_holder_epoch(1);
+    let appended = meta.apply_delegate_tx(&[release()], None, GEN, 1, Default::default());
+    assert!(appended.unwrap());
+    let rows = journal(&meta);
+    meta.backup_append(1, &rows).unwrap();
+    let first = [(1, rows[0].last)];
+    gate_marked(&meta, &first, &marker(&first)).unwrap();
+    let two = journal(&meta);
+    let name = &two[0].records[0];
+    assert!(
+        matches!(name, LogRecord::TailOf { epoch: 1, .. }),
+        "premise: {two:?}"
+    );
+    let member = store(&base);
+    member.member_copy_put(2, 3, &two).unwrap();
+    let theirs = (3, marker(&[(1, 0), (2, two[0].last)]));
+    let ours = (4, marker(&[(1, 0), (3, 0)]));
+    read_marker(&meta, 3, &theirs);
+    read_marker(&member, 3, &theirs);
+    gate_marked(&meta, &[(3, 0)], &ours.1).unwrap();
+    let four = journal(&meta);
+    assert_eq!(four.len(), 1, "premise: {four:?}");
+    read_marker(&member, 4, &ours);
+    assert_eq!(member.member_copy_epochs().unwrap(), [2], "{four:?}");
+    segment(&member, 5, (4, four[0].last), &four[0]);
+    let left = member.held_for_others().unwrap();
+    assert_eq!(left.total(), 0, "{four:?}");
+}
+
+/// The same if the row does not stay where it is: the tail of epoch 3 has another change,
+/// and lacks the release. This node's journal gets both anew. No ordinary run gets here: the
+/// claim of epoch 3 journals the release ahead of its own rows, so its tail lacks it only if
+/// copies were lost.
+#[test]
+fn a_release_that_is_journaled_again_keeps_that_name_too() {
+    let base = [mkdir(ROOT_INO, "d", ino(1)), grant()];
+    let meta = store(&base);
+    meta.set_holder_epoch(1);
+    let appended = meta.apply_delegate_tx(&[release()], None, GEN, 1, Default::default());
+    assert!(appended.unwrap());
+    let rows = journal(&meta);
+    meta.backup_append(1, &rows).unwrap();
+    let first = [(1, rows[0].last)];
+    gate_marked(&meta, &first, &marker(&first)).unwrap();
+    let two = journal(&meta);
+    let name = &two[0].records[0];
+    let named = |r: &LogRecord| matches!(r, LogRecord::TailOf { epoch: 1, .. });
+    assert!(named(name), "premise: {two:?}");
+    let rid = Rid {
+        node: 3,
+        incarnation: 1,
+        seq: 1,
+    };
+    let other = BackupTx {
+        first: 1,
+        last: 2,
+        records: vec![chmod(ino(1), 0o700, 30), LogRecord::Completed { rid }],
+        origin: OWN,
+    };
+    let member = store(&base);
+    member.member_copy_put(2, 3, &two).unwrap();
+    let theirs = (3, marker(&[(1, 0), (2, two[0].last)]));
+    let ours = (4, marker(&[(1, 0), (3, other.last)]));
+    read_marker(&meta, 3, &theirs);
+    read_marker(&member, 3, &theirs);
+    meta.backup_append(3, std::slice::from_ref(&other)).unwrap();
+    gate_marked(&meta, &[(3, other.last)], &ours.1).unwrap();
+    let four = journal(&meta);
+    assert_eq!(four.len(), 2, "premise: {four:?}");
+    let again = four.iter().find(|t| t.records.contains(&release()));
+    let again = again.expect("the release");
+    assert_eq!(again.records[0], *name, "{four:?}");
+    read_marker(&member, 4, &ours);
+    assert_eq!(member.member_copy_epochs().unwrap(), [2], "{four:?}");
+    for (seq, tx) in (5..).zip(&four) {
+        segment(&member, seq, (4, tx.last), tx);
+    }
+    let left = member.held_for_others().unwrap();
+    assert_eq!(left.total(), 0, "{four:?}");
+}
+
+/// The claimant dies, ahead of its upload or behind it. The next claim has the copies of
+/// both tenures: the log gets each change once, also the release.
+#[test]
+fn a_release_whose_name_ended_is_shipped_once() {
+    let (_meta, markers, [two, three]) = name_ended_but_place_carried();
+    for shipped in 0..=three.len() {
+        let next = store(&[mkdir(ROOT_INO, "d", ino(1)), grant()]);
+        for (seq, marker) in (3..).zip(&markers) {
+            read_marker(&next, seq, marker);
+        }
+        for (seq, tx) in (5..).zip(&three[..shipped]) {
+            segment(&next, seq, (3, tx.last), tx);
+        }
+        next.backup_append(2, &two).unwrap();
+        next.backup_append(3, &three).unwrap();
+        let held = [2, 3].map(|e| (e, [&two, &three][e as usize - 2].last().unwrap().last));
+        gate_marked(&next, &held, &marker(&held)).unwrap();
+        let again = journal(&next);
+        let left: Vec<_> = again.iter().map(|t| t.origin).collect();
+        let want: Vec<_> = three[shipped..].iter().map(|t| t.origin).collect();
+        assert_eq!(left, want, "{shipped} shipped: {again:?}");
+    }
+}
+
 /// Two delegates refuse one request: each refusal has its place in its stream, though
 /// the first has the outcome.
 #[test]
@@ -1018,6 +1396,12 @@ fn random_takeovers(seed: u64) -> (usize, bool) {
         drops,
     };
     let mut tails: Vec<(u64, u64, Vec<BackupTx>)> = Vec::new();
+    // (Of its own, so that a seed keeps its history.) The epochs that the lease names no
+    // node for any more.
+    let (words, mut unnamed) = (&mut Dice(!seed), Vec::new());
+    let mut holes = false;
+    // The backup of the round before, its epoch, and what it confirmed then.
+    let mut before = (0, 0, Vec::new());
     let mut log = Log {
         segments: Vec::new(),
         base: base.len() as u64,
@@ -1085,6 +1469,27 @@ fn random_takeovers(seed: u64) -> (usize, bool) {
                 history.find(tx)
             );
         }
+        // Its copy of the epoch before has what that one confirmed, too: the last claim
+        // carries it, and may have uploaded a part of it since.
+        // (Not an undecided drop: no claim ships one, the marker that names its epoch ends it
+        // in every copy, and the delegate sends it again.)
+        let earlier = std::mem::replace(&mut before, (1 - root, epoch, rows[..cut].to_vec()));
+        if (earlier.0, earlier.1 + 1) == (1 - root, epoch) && !holes {
+            let kept = backup.member_copy(earlier.1).unwrap();
+            let kept = kept.map_or(Vec::new(), |c| c.1);
+            let drop = |t: &&BackupTx| matches!(t.records.last(), Some(LogRecord::DropHeld { .. }));
+            for tx in earlier.2.iter().filter(|t| !drop(t)) {
+                let there = (kept.iter()).any(|t| t.first == tx.first && !t.records.is_empty());
+                let mut shipped = log.segments.iter().filter(|(_, t)| t.first <= t.last);
+                assert!(
+                    there || shipped.any(|(_, t)| history.find(t) == history.find(tx)),
+                    "the backup's copy of epoch {} lost the change {}: seed {seed} epoch \
+                     {epoch}{trail}\n{tx:?}",
+                    earlier.1,
+                    history.find(tx)
+                );
+            }
+        }
         if rows.is_empty() {
             meta.set_holder_epoch(epoch + 1);
             continue;
@@ -1105,6 +1510,7 @@ fn random_takeovers(seed: u64) -> (usize, bool) {
             let from = needed.map_or(0, |i| i + 1);
             for tx in copy[from..].iter_mut().filter(|t| t.origin.0 != 0) {
                 tx.records.clear();
+                holes = true;
             }
         }
         let mut lost = false;
@@ -1119,7 +1525,7 @@ fn random_takeovers(seed: u64) -> (usize, bool) {
             }
         }
         if dice.roll(2) == 0 {
-            tails.clear();
+            unnamed.extend(tails.drain(..).map(|(epoch, ..)| (epoch, 0)));
         }
         let copied = |t: &BackupTx| match t.records.is_empty() {
             true => "-".to_string(),
@@ -1143,7 +1549,14 @@ fn random_takeovers(seed: u64) -> (usize, bool) {
         }
         let meta = &nodes[root];
         let held: Vec<_> = tails.iter().map(|(e, through, _)| (*e, *through)).collect();
-        let marker = marker(&held);
+        // (The marker may name an epoch of which nothing comes under its own name.)
+        let mut said = held.clone();
+        if words.roll(2) == 0 {
+            said.extend(&unnamed);
+            said.sort_unstable();
+        }
+        trail += &format!("\nmarker {said:?}");
+        let marker = marker(&said);
         // (No row of the journal, and so no span.)
         let segment = BackupTx {
             first: 1,
@@ -1209,6 +1622,23 @@ fn random_takeovers(seed: u64) -> (usize, bool) {
     for tx in journal(meta) {
         log.segments.push(((rounds + 1, tx.last), tx));
     }
+    // The backup keeps no row that the log has. (Not judged where a claim had a hole for a
+    // delegate's row: the delegate sends it again, and it ships under no name. The backup
+    // then keeps its copy of a release for good, with or without the names.)
+    let backup = &nodes[1 - root];
+    log.read(backup, 1 - root);
+    let kept = backup.member_copy_epochs().unwrap().into_iter().map(|e| {
+        let rows = backup.member_copy(e).unwrap().map_or(Vec::new(), |c| c.1);
+        (e, rows)
+    });
+    let kept: Vec<_> = kept
+        .filter(|(_, rows)| rows.iter().any(|t| !t.records.is_empty()))
+        .collect();
+    assert!(
+        holes || kept.is_empty(),
+        "copies for good: seed {seed}{trail}\n{kept:?}\nlog: {:#?}",
+        log.segments
+    );
     let changes = log.segments.iter().filter(|(_, tx)| tx.first <= tx.last);
     let mut order: Vec<usize> = Vec::new();
     for (_, tx) in changes {

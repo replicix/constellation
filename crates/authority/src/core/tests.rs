@@ -95618,6 +95618,207 @@ mod kept_fetch {
         go_on(h, out, lease, peers, uploads)
     }
 
+    /// The mode of the root directory at the member `h`, which reads the segments of `log` it
+    /// lacks and takes the lease: before and after its drain ran the replay queue.
+    fn modes_behind(log: &[(Epoch, Vec<LogRecord>)], h: &mut Harness) -> [String; 2] {
+        let mode = |h: &Harness| {
+            let root = h.meta.getattr(ROOT_INO).unwrap();
+            format!("{:o}", root.expect("the root").mode & 0o7777)
+        };
+        for (seq, (epoch, records)) in (1..).zip(log).skip(1) {
+            let origins = Default::default();
+            let read = h
+                .meta
+                .apply_segment_rows(seq, *epoch, 0, &[], &[], records, &origins);
+            read.unwrap();
+        }
+        let before = mode(h);
+        h.hold(log.last().expect("a segment").0 + 1, None);
+        for _ in 0..5 {
+            h.core.on_drain_tick(h.clk(), &h.meta, &mut Vec::new());
+            // (What it ran is in the log at once.)
+            let rows = Replica::take_journal(&h.meta, 100).unwrap();
+            let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
+            if let Some(tip) = seqs.last() {
+                h.core.note_shipped(&seqs, *tip);
+                let origins = Replica::journal_origins(&h.meta, &seqs);
+                let at = Replica::applied_seq(&h.meta).unwrap() + 1;
+                Replica::ack_journal(&h.meta, &seqs, &origins, at, None).unwrap();
+            }
+            h.advance(h.core.cfg.replay_drain_ms);
+        }
+        [before, mode(h)]
+    }
+
+    /// Nodes 1 and 2 have the journal of epoch 3, the lease's: a change of epoch 1 that its
+    /// holder had taken over (mode 700), and a later one of its own (mode 755). Node 4 is the
+    /// only one that the lease names for the older change. It is down and the operator gives
+    /// the group up, or it `left` the cluster. The claim of node 7 carries both changes. Its
+    /// marker is in the log, it dies before the rows are, and the operator gives it up. The
+    /// members keep both copies, the next claim carries both in their order, and the later
+    /// mode stands.
+    fn an_older_change_that_a_claim_carries(left: bool) {
+        let set = |seq: u64, mode: u32| {
+            let rid = Rid {
+                node: 50,
+                incarnation: 1,
+                seq,
+            };
+            let set = LogRecord::Setattr {
+                ino: ROOT_INO,
+                mode: Some(mode),
+                uid: None,
+                gid: None,
+                size: None,
+                atime_ns: None,
+                mtime_ns: None,
+                time_ns: 10 + i64::try_from(seq).unwrap(),
+            };
+            vec![set, LogRecord::Completed { rid }]
+        };
+        let row = |first, records| BackupTx {
+            first,
+            last: first + 1,
+            records,
+            origin: (0, 0),
+        };
+        let mut older = set(1, 0o700);
+        older.insert(
+            0,
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 1,
+                last: 2,
+            },
+        );
+        let journal = [row(1, older), row(3, set(2, 0o755))];
+        let mut lease = lease_of(6, 3, 0);
+        lease.inherited_tail = Some(Box::new(InheritedTail {
+            epoch: 1,
+            config_version: 1,
+            members: vec![4],
+            through: 2,
+            kept: true,
+            holder: 5,
+        }));
+        if left {
+            lease.retired.push(4);
+        }
+        lease = lease.fenced_for_retirement(6, 0);
+        let mut peers = Vec::from([1, 2].map(|n| {
+            let mut h = Harness::new(n);
+            let carrier = Some((6, 3));
+            h.meta
+                .persist_epoch("6-1", &[1, 2, 4], &Default::default(), 7, "closed", carrier)
+                .unwrap();
+            assert!(Replica::member_copy_put(&h.meta, 3, 1, &journal));
+            restarted(&mut h);
+            (n, h)
+        }));
+        let claim = |h: &mut Harness, lease: &Lease, peers: &mut [(NodeId, Harness)]| {
+            let mut all = claims(h, lease, peers, Uploads::Land);
+            for _ in 0..12 {
+                if cas(&all).is_some() {
+                    break;
+                }
+                // (The window of the attempt ends, and the operator gives node 4 up.)
+                h.advance(h.core.cfg.backup_takeover_ms + 1);
+                let now = h.clk().wait;
+                let timers = h.core.timers.iter();
+                let due = timers.filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now));
+                let due: Vec<TimerId> = due.map(|(id, _)| *id).collect();
+                for id in due {
+                    let out = h.step(Event::Timer { id });
+                    all.extend(go_on(h, out, lease, peers, Uploads::Land));
+                }
+                if cas(&all).is_none() && h.core.bk.group_wait.is_some() {
+                    let kept = h.core.bk.group_wait.as_ref().and_then(|w| w.kept);
+                    let target = crate::AbandonTarget::Epoch(kept.unwrap_or(lease.epoch));
+                    let req = Control::Abandon {
+                        target,
+                        force: true,
+                    };
+                    let out = h.step(Event::Control { op: OpId(701), req });
+                    all.extend(go_on(h, out, lease, peers, Uploads::Land));
+                }
+                if cas(&all).is_none() && h.core.job().is_none() {
+                    let req = Control::Acquire;
+                    let out = h.step(Event::Control { op: OpId(700), req });
+                    all.extend(go_on(h, out, lease, peers, Uploads::Land));
+                }
+            }
+            all
+        };
+        let segments = |all: &[Action]| -> Vec<Vec<LogRecord>> {
+            let puts = s3_ops(all).into_iter().filter_map(|(_, r)| match r {
+                S3Op::SegmentPut { payload, .. } => crate::segment::decode(payload).ok(),
+                _ => None,
+            });
+            puts.map(|s| s.records).collect()
+        };
+
+        let mut seven = Harness::new(7);
+        let all = claim(&mut seven, &lease, &mut peers);
+        let written = cas(&all).expect("a claim");
+        assert_eq!(reshipped(&seven), vec![(1, 1), (3, 3)]);
+        let marker = segments(&all).swap_remove(0);
+        let gives_up = |r: &LogRecord| matches!(r, LogRecord::GroupAbandoned { epoch: 3, .. });
+        assert_eq!(marker.iter().any(gives_up), !left, "{marker:?}");
+        let carries = |r: &LogRecord| matches!(r, LogRecord::TailOf { .. });
+        assert!(!marker.iter().any(carries), "{marker:?}");
+        let mut log = vec![(written.epoch, marker)];
+        let origins = Default::default();
+        let reads = |h: &Harness| {
+            let (epoch, records) = &log[0];
+            let read = h
+                .meta
+                .apply_segment_rows(1, *epoch, 0, &[], &[], records, &origins);
+            read.unwrap();
+        };
+        let mut kept = Vec::new();
+        for (n, p) in &mut peers {
+            reads(p);
+            restarted(p);
+            let copy = Replica::member_copy(&p.meta, 3).map_or(Vec::new(), |(_, txs)| txs);
+            let copy: Vec<_> = copy.iter().map(|t| (t.first, t.records.len())).collect();
+            let queued = p.meta.pending_replays().unwrap().len();
+            kept.push((*n, copy, queued));
+        }
+
+        let mut nine = Harness::new(9);
+        reads(&nine);
+        nine.advance(120_000);
+        let all = claim(&mut nine, &left_behind(written), &mut peers);
+        let next = cas(&all).expect("the next claim");
+        log.extend(segments(&all).into_iter().map(|s| (next.epoch, s)));
+        let rows = nine.meta.journal_txs_from(0, 1000).unwrap();
+        log.push((
+            next.epoch,
+            rows.into_iter().flat_map(|t| t.records).collect(),
+        ));
+        let modes = modes_behind(&log, &mut peers[0].1);
+        let got = (reshipped(&nine), modes, kept);
+        let whole = vec![(1, 3), (3, 2)];
+        let members = vec![(1, whole.clone(), 0), (2, whole, 0)];
+        assert_eq!(
+            got,
+            (vec![(1, 1), (3, 3)], ["755".into(), "755".into()], members)
+        );
+    }
+
+    /// Fails before: at the marker the members queued the older change, which then ran again
+    /// on top of the later one.
+    #[test]
+    fn an_older_change_that_a_claim_carries_does_not_run_again_after_an_abandon() {
+        an_older_change_that_a_claim_carries(false);
+    }
+
+    /// Fails before: at the marker the members dropped the older change for good.
+    #[test]
+    fn an_older_change_that_a_claim_carries_stays_when_its_only_named_node_left() {
+        an_older_change_that_a_claim_carries(true);
+    }
+
     /// Node 4 seals node 1, which holds `written`, and does not get the lease.
     /// Node 1's upload in `all` fails, or the node starts again (`again`); it
     /// recovers.

@@ -1344,6 +1344,347 @@ fn a_returning_member_keeps_tail_named_copies_after_a_partial_abandon() {
     );
 }
 
+/// A copy of epoch 3 begins with rows of epoch 1 that its holder had taken over. The claim
+/// gives epoch 3's group up and carries the first two rows: its marker says so by their place
+/// in epoch 3's journal, or by epoch 1's own record. They stay until the log has them, also
+/// the one that names no request and cannot run again; the rest runs again. Fails before:
+/// they went at once, as rows of another epoch than the marker names.
+#[test]
+fn an_abandon_keeps_the_older_rows_of_a_copy_that_the_claim_carries() {
+    let of = |jseq| LogRecord::TailOf {
+        epoch: 1,
+        jseq,
+        last: jseq,
+    };
+    let done = |n| LogRecord::Completed { rid: rid(1, n) };
+    let set = |n: u64| vec![create(ROOT_INO, &format!("o{n}"), ino(n)), done(n)];
+    let taken_over = |n: u64, records: Vec<LogRecord>| {
+        let records = std::iter::once(of(n)).chain(records);
+        tx(n, n, records.collect())
+    };
+    let released = LogRecord::StreamReleased {
+        node: 50,
+        gen: 1,
+        through: 1,
+    };
+    let copy = [
+        taken_over(1, vec![released]),
+        taken_over(2, set(2)),
+        taken_over(3, set(3)),
+        tx(5, 5, set(5)),
+    ];
+    let given_up = |through_known| LogRecord::GroupAbandoned {
+        epoch: 3,
+        gen: 0,
+        through_known,
+    };
+    let older = LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 2,
+    };
+    for marker in [vec![given_up(2)], vec![older, given_up(0)]] {
+        let member = Meta::open_in_memory().unwrap();
+        member.member_copy_put(3, 1, &copy).unwrap();
+        let streamed = Meta::open_in_memory().unwrap();
+        for t in &copy {
+            streamed
+                .install_streamed_committed(3, 1, t.first, t.last, &t.records, true, (0, 0))
+                .unwrap();
+        }
+        for meta in [&member, &streamed] {
+            meta.apply_segment_rows(1, 4, 0, &[], &[], &marker, &Default::default())
+                .unwrap();
+            let queued = meta.pending_replays().unwrap();
+            let rids: Vec<_> = queued.iter().map(|q| q.rid).collect();
+            assert_eq!(rids, vec![rid(1, 3), rid(1, 5)], "{marker:?}");
+        }
+        let firsts = |txs: &[BackupTx]| -> Vec<u64> {
+            let live = txs.iter().filter(|t| !t.records.is_empty());
+            live.map(|t| t.first).collect()
+        };
+        let (_, left) = member.member_copy(3).unwrap().expect("the copy");
+        assert_eq!(firsts(&left), vec![1, 2], "{marker:?}");
+        let left = streamed.kept_streamed(3, 1).unwrap();
+        assert_eq!(firsts(&left), vec![1, 2], "{marker:?}");
+    }
+}
+
+/// A copy of epoch 3 with a row of epoch 1 that its holder had taken over, and one of its own.
+/// The claim carries epoch 3 whole, so the copy keeps both and none runs again: neither if the
+/// marker says that nothing of epoch 1 comes under its own name (the node that had it was
+/// retired), nor if the operator gave up the group of a later epoch. Fails before: the first
+/// marker made a member's copy drop the older row for good, the second made a node that
+/// follows the stream run both again.
+#[test]
+fn a_copy_keeps_the_older_rows_of_an_epoch_that_the_claim_carries_whole() {
+    let copy = |older: bool| {
+        let row = |n: u64| {
+            vec![
+                create(ROOT_INO, &format!("w{n}"), ino(n)),
+                LogRecord::Completed { rid: rid(1, n) },
+            ]
+        };
+        let mut taken_over = row(1);
+        let of = LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 2,
+        };
+        if older {
+            taken_over.insert(0, of);
+        }
+        [tx(1, 2, taken_over), tx(3, 4, row(3))]
+    };
+    let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
+        prev_epoch,
+        through,
+    };
+    let given_up = |epoch| LogRecord::GroupAbandoned {
+        epoch,
+        gen: 0,
+        through_known: 0,
+    };
+    // (The last two say both of epoch 3: the larger end counts.)
+    let markers = [
+        (4, vec![carries(1, 0), carries(2, 0), carries(3, 4)]),
+        (5, vec![carries(3, 4), carries(4, 0), given_up(4)]),
+        (4, vec![carries(3, 4), given_up(3)]),
+        (4, vec![given_up(3), carries(3, 4)]),
+    ];
+    let mut wrong = Vec::new();
+    for (epoch, marker) in &markers {
+        for older in [false, true] {
+            let copy = copy(older);
+            let member = Meta::open_in_memory().unwrap();
+            member.member_copy_put(3, 1, &copy).unwrap();
+            let streamed = Meta::open_in_memory().unwrap();
+            for t in &copy {
+                streamed
+                    .install_streamed_committed(3, 1, t.first, t.last, &t.records, true, (0, 0))
+                    .unwrap();
+            }
+            for (what, meta) in [("member", &member), ("streamed", &streamed)] {
+                meta.apply_segment_rows(1, *epoch, 0, &[], &[], marker, &Default::default())
+                    .unwrap();
+                let queued = meta.pending_replays().unwrap().len();
+                let left = if what == "member" {
+                    let copy = meta.member_copy(3).unwrap();
+                    copy.map_or(Vec::new(), |(_, txs)| txs)
+                } else {
+                    meta.kept_streamed(3, 1).unwrap()
+                };
+                let left = left.iter().filter(|t| !t.records.is_empty()).count();
+                if (left, queued) != (2, 0) {
+                    wrong.push(format!(
+                        "marker of {epoch}, {marker:?}, {what}, older row: {older}: keeps {left}, runs {queued} again"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The place counts, not the number the older row had in its own epoch: one that lies past the
+/// end of what the claim carries is given up with the group, and runs again.
+#[test]
+fn an_older_row_past_the_end_that_a_claim_carries_runs_again_after_an_abandon() {
+    let row = |n: u64| {
+        vec![
+            create(ROOT_INO, &format!("p{n}"), ino(n)),
+            LogRecord::Completed { rid: rid(1, n) },
+        ]
+    };
+    let mut older = row(3);
+    older.insert(
+        0,
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
+    );
+    let copy = [tx(1, 1, row(1)), tx(2, 2, row(2)), tx(3, 3, older)];
+    let marker = [LogRecord::GroupAbandoned {
+        epoch: 3,
+        gen: 0,
+        through_known: 2,
+    }];
+    let member = Meta::open_in_memory().unwrap();
+    member.member_copy_put(3, 1, &copy).unwrap();
+    let streamed = Meta::open_in_memory().unwrap();
+    for t in &copy {
+        streamed
+            .install_streamed_committed(3, 1, t.first, t.last, &t.records, true, (0, 0))
+            .unwrap();
+    }
+    for meta in [&member, &streamed] {
+        meta.apply_segment_rows(1, 4, 0, &[], &[], &marker, &Default::default())
+            .unwrap();
+        let queued = meta.pending_replays().unwrap();
+        let rids: Vec<_> = queued.iter().map(|q| q.rid).collect();
+        assert_eq!(rids, vec![rid(1, 3)]);
+    }
+}
+
+/// The same for what a node keeps after it has read the marker: a copy that it makes only
+/// then, and one that a rebuild of its namespace judges by the rebuilt log. The older row
+/// stays until the log has it. Fails before: both dropped it.
+#[test]
+fn a_copy_made_or_rebuilt_after_the_marker_keeps_the_older_rows_too() {
+    let row = |n: u64| {
+        vec![
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: n,
+                last: n,
+            },
+            create(ROOT_INO, &format!("k{n}"), ino(n)),
+            LogRecord::Completed { rid: rid(1, n) },
+        ]
+    };
+    let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
+        prev_epoch,
+        through,
+    };
+    let read = |meta: &Meta, seq, records: &[LogRecord]| {
+        meta.apply_segment_rows(seq, 4, 0, &[], &[], records, &Default::default())
+            .unwrap();
+    };
+    let live = |meta: &Meta| -> Vec<u64> {
+        let copy = meta.member_copy(3).unwrap();
+        let rows = copy.map_or(Vec::new(), |(_, txs)| txs);
+        let live = rows.iter().filter(|t| !t.records.is_empty());
+        live.map(|t| t.first).collect()
+    };
+    // (The second marker is of a claim that says nothing of epoch 1, above a floor. The last
+    // claim did not have the second row.)
+    let markers = [
+        (vec![vec![carries(1, 0), carries(3, 2)]], vec![1, 2]),
+        (vec![vec![carries(2, 0)], vec![carries(3, 2)]], vec![1, 2]),
+        (vec![vec![carries(2, 0)], vec![carries(3, 1)]], vec![1]),
+    ];
+    for (markers, stay) in &markers {
+        for rebuilt in [false, true] {
+            let meta = Meta::open_in_memory().unwrap();
+            let copy = [tx(1, 1, row(1)), tx(2, 2, row(2))];
+            if rebuilt {
+                meta.member_copy_put(3, 1, &copy).unwrap();
+                let side = Meta::open_in_memory().unwrap();
+                for (seq, marker) in (1..).zip(markers) {
+                    read(&side, seq, marker);
+                }
+                meta.replace_ns_from_rebuilt(&side, &Default::default())
+                    .unwrap();
+            } else {
+                for (seq, marker) in (1..).zip(markers) {
+                    read(&meta, seq, marker);
+                }
+                meta.member_copy_put(3, 1, &copy).unwrap();
+            }
+            let what = format!("{markers:?}, rebuilt: {rebuilt}");
+            assert_eq!(live(&meta), *stay, "{what}");
+            let next = markers.len() as u64 + 1;
+            read(&meta, next, &row(1));
+            assert_eq!(live(&meta), stay[1..], "{what}");
+        }
+    }
+}
+
+/// The log tells the end of epoch 1, by a marker that names it or by a claim without a tail,
+/// and nothing yet of the end of epoch 3, whose holder may be the one that carries the older
+/// rows. A copy of epoch 3 keeps them until the log has them, whether it was there before the
+/// marker, was made after it, or is judged by a rebuild.
+#[test]
+fn a_copy_keeps_its_older_rows_while_the_end_of_its_own_tenure_is_not_told() {
+    let row = |n: u64| {
+        vec![
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: n,
+                last: n,
+            },
+            create(ROOT_INO, &format!("u{n}"), ino(n)),
+            LogRecord::Completed { rid: rid(1, n) },
+        ]
+    };
+    let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
+        prev_epoch,
+        through,
+    };
+    let read = |meta: &Meta, seq, records: &[LogRecord]| {
+        meta.apply_segment_rows(seq, 3, 0, &[], &[], records, &Default::default())
+            .unwrap();
+    };
+    let live = |meta: &Meta| -> Vec<u64> {
+        let copy = meta.member_copy(3).unwrap();
+        let rows = copy.map_or(Vec::new(), |(_, txs)| txs);
+        let live = rows.iter().filter(|t| !t.records.is_empty());
+        live.map(|t| t.first).collect()
+    };
+    let copy = [tx(1, 1, row(1)), tx(2, 2, row(2))];
+    for marker in [vec![carries(1, 0), carries(2, 2)], vec![carries(2, 0)]] {
+        for how in ["before", "after", "rebuild"] {
+            let meta = Meta::open_in_memory().unwrap();
+            if how != "after" {
+                meta.member_copy_put(3, 1, &copy).unwrap();
+            }
+            if how == "rebuild" {
+                let side = Meta::open_in_memory().unwrap();
+                read(&side, 1, &marker);
+                meta.replace_ns_from_rebuilt(&side, &Default::default())
+                    .unwrap();
+            } else {
+                read(&meta, 1, &marker);
+            }
+            if how == "after" {
+                meta.member_copy_put(3, 1, &copy).unwrap();
+            }
+            assert_eq!(live(&meta), [1, 2], "{marker:?}, {how}");
+            read(&meta, 2, &row(1));
+            assert_eq!(live(&meta), [2], "{marker:?}, {how}");
+        }
+    }
+}
+
+/// A node was down while a claim went on without the row of epoch 1 that only this node's copy
+/// of epoch 3 has: the lease said that an earlier claim had carried it. The node returns and
+/// reads the log: the marker, the rows that the claim carried, and the marker of the next
+/// claim, which has no tail. Its row stays and does not run, and it counts among what the node
+/// holds for others, which refuses its `leave`.
+#[test]
+fn a_row_that_a_claim_left_out_stays_in_the_copy_of_a_returning_node() {
+    let row = |n: u64, of: Option<(u64, u64, u64)>| {
+        let of = of.map(|(epoch, jseq, last)| LogRecord::TailOf { epoch, jseq, last });
+        let mut records = Vec::from_iter(of);
+        records.push(create(ROOT_INO, &format!("l{n}"), ino(n)));
+        records.push(LogRecord::Completed { rid: rid(1, n) });
+        records
+    };
+    let copy = [tx(1, 2, row(1, Some((1, 1, 2)))), tx(3, 4, row(3, None))];
+    let back = Meta::open_in_memory().unwrap();
+    back.member_copy_put(3, 1, &copy).unwrap();
+    let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
+        prev_epoch,
+        through,
+    };
+    let log = [
+        (4, vec![carries(1, 0), carries(3, 4)]),
+        (4, row(3, Some((3, 3, 4)))),
+        (5, vec![carries(4, 0)]),
+        (6, vec![carries(5, 0)]),
+    ];
+    for (seq, (epoch, records)) in (1..).zip(&log) {
+        back.apply_segment_rows(seq, *epoch, 0, &[], &[], records, &Default::default())
+            .unwrap();
+        assert_eq!(back.pending_replays().unwrap(), vec![], "segment {seq}");
+    }
+    let (_, left) = back.member_copy(3).unwrap().expect("the copy");
+    let live = left.iter().filter(|t| !t.records.is_empty());
+    assert_eq!(live.map(|t| t.first).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(back.held_for_others().unwrap().total(), 1);
+}
+
 /// ADR-57: the takeover gate rolls back this node's own acknowledged row of
 /// an older tenure into its member copy, and the namespace lacks it until the
 /// log or a tail carries it again: reads of its keys are held, and the gate's

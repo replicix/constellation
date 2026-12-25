@@ -4824,7 +4824,14 @@ lease shape.
   tail_idents)` strands a committed copy only if it is of an earlier epoch,
   or of `e` past the record's `through_known` and not named by the carried
   tail. The claimant's strand, a returning member's segment apply and the
-  member copy rules all use it. Q1: the operator's `repair abandon --epoch`
+  member copy rules all use it. A copy of `e` may begin with rows of an older epoch
+  that its holder had taken over. The marker may speak of such a row by its place in
+  `e` or by its own epoch, and it stays if either is covered, by `TailFollowsThrough`
+  or by `through_known`, also when another epoch is given up, or none
+  (`member::CarriedEnds`). (Before, the marker could say that the claim carries `e`
+  whole and nothing under the older epoch's own name, because the only node named for
+  that one was retired or given up. The members then dropped the row, or queued it to
+  run again on top of later changes.) Q1: the operator's `repair abandon --epoch`
   is accepted after partial answers: the claim completes with what
   answered, the marker writes `TailFollowsThrough` and `GroupAbandoned` with
   that `through_known`, and what the missing member kept above it replays by rid

@@ -710,7 +710,9 @@ fn log_settled_backup_tx(
         return Ok(Some(false));
     }
     let (ie, ij) = tail_identity(&row.records).unwrap_or((epoch, first));
-    if kv_u64(r, meta, &through_key(ie))?.is_some_and(|t| ij > t) {
+    let judged = !place_carried_tx(r, meta, epoch, first)?
+        && (ie == epoch || end_told_tx(r, meta, epoch, None)?);
+    if judged && kv_u64(r, meta, &through_key(ie))?.is_some_and(|t| ij > t) {
         return Ok(Some(false));
     }
     // (A record-less hole is not judged by an identity: it holds nothing, but
@@ -721,20 +723,52 @@ fn log_settled_backup_tx(
     if carried {
         return Ok(Some(false));
     }
-    Ok(below_settled_floor_tx(r, meta, ie, None)?.then_some(true))
+    Ok(below_settled_floor_tx(r, meta, (epoch, first), ie, None)?.then_some(true))
 }
 
-/// Whether identity epoch `ie` is below the floor a claim without a tail
-/// set, and no marker named it with a `through`. `also` is the floor of the
-/// segment being applied, whose facts are not in the store yet.
+/// Whether a claim whose marker is in the log carries the journal of `epoch` as far as
+/// `place`, whatever it says of the own epoch of the row there ([`CarriedEnds::has`]).
+fn place_carried_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    place: u64,
+) -> Result<bool, MetaError> {
+    Ok(kv_u64(r, meta, &through_key(epoch))?.is_some_and(|t| place <= t))
+}
+
+/// Whether the log says how far the tenure of `epoch` got: a marker names it, or a claim
+/// without a tail settled it. Until then no word on an older epoch settles a row that the
+/// holder of `epoch` had taken over from there: the word may be of the very claim that
+/// carries the row, and this tenure's group confirmed it. `also` as in
+/// [`below_settled_floor_tx`].
+fn end_told_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    also: Option<u64>,
+) -> Result<bool, MetaError> {
+    let floor = kv_u64(r, meta, settled_below_key())?.max(also);
+    Ok(floor.is_some_and(|b| epoch < b) || kv_u64(r, meta, &through_key(epoch))?.is_some())
+}
+
+/// Whether the row at `place` of `epoch`'s journal, whose identity is of epoch `ie`, is
+/// settled by the floor a claim without a tail set: `ie` is below it, no marker named `ie`
+/// with a `through`, none covers `place`, and the log says how far `epoch` got
+/// ([`end_told_tx`]). `also` is the floor of the segment being applied, whose facts are not
+/// in the store yet.
 fn below_settled_floor_tx(
     r: &impl Readable,
     meta: &Meta,
+    (epoch, place): (u64, u64),
     ie: u64,
     also: Option<u64>,
 ) -> Result<bool, MetaError> {
     let floor = kv_u64(r, meta, settled_below_key())?.max(also);
-    Ok(floor.is_some_and(|b| ie < b) && kv_u64(r, meta, &through_key(ie))?.is_none())
+    Ok(floor.is_some_and(|b| ie < b)
+        && kv_u64(r, meta, &through_key(ie))?.is_none()
+        && !place_carried_tx(r, meta, epoch, place)?
+        && (ie == epoch || end_told_tx(r, meta, epoch, also)?))
 }
 
 /// Whether the log this replica applied carries row `ident` of `epoch`'s
@@ -795,13 +829,21 @@ pub(crate) fn log_passed_tx(
 }
 
 /// Whether the log, or the claim whose `marker` goes into it next, says that the row
-/// first held as `ident` was never committed: no copy that names it stays.
+/// first held as `ident`, now at `place` of a later epoch's journal, was never committed:
+/// no copy that names it stays. Not if either says that the place is carried: the members
+/// keep those copies, and know only by the name that the log has the row.
 pub(crate) fn ident_ended_tx(
     r: &impl Readable,
     meta: &Meta,
     (epoch, jseq): (u64, u64),
+    place: (u64, u64),
     marker: &[LogRecord],
 ) -> Result<bool, MetaError> {
+    if CarriedEnds::of(marker).has(place, (epoch, jseq))
+        || place_carried_tx(r, meta, place.0, place.1)?
+    {
+        return Ok(false);
+    }
     // (A member that applies the marker goes by what that says, whatever an earlier one
     // said.)
     let mut said = marker.iter().filter_map(|rec| match rec {
@@ -818,7 +860,10 @@ pub(crate) fn ident_ended_tx(
     match kv_u64(r, meta, &through_key(epoch))? {
         Some(through) => Ok(jseq > through),
         None if first.is_some() => Ok(false),
-        None => below_settled_floor_tx(r, meta, epoch, no_tail_floor(marker)),
+        None => {
+            let floor = no_tail_floor(marker);
+            below_settled_floor_tx(r, meta, (epoch, jseq), epoch, floor)
+        }
     }
 }
 
@@ -2415,6 +2460,41 @@ fn drop_epoch_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, epoch: u64) -> Resul
     Ok(())
 }
 
+/// How far the claim whose marker is in `records` carries each epoch that the marker names:
+/// what it re-ships, or what it had of a group that the operator gave up. The larger counts.
+pub(crate) struct CarriedEnds(std::collections::BTreeMap<u64, u64>);
+
+impl CarriedEnds {
+    pub(crate) fn of(records: &[LogRecord]) -> Self {
+        let mut ends = std::collections::BTreeMap::new();
+        for rec in records {
+            let (epoch, end) = match rec {
+                LogRecord::TailFollowsThrough {
+                    prev_epoch,
+                    through,
+                } => (*prev_epoch, *through),
+                LogRecord::GroupAbandoned {
+                    epoch,
+                    gen: 0,
+                    through_known,
+                } => (*epoch, *through_known),
+                _ => continue,
+            };
+            let known = ends.entry(epoch).or_default();
+            *known = end.max(*known);
+        }
+        CarriedEnds(ends)
+    }
+
+    /// Whether the claim carries the row at `place` of epoch `epoch`'s journal. A row that
+    /// the holder of `epoch` had taken over has the identity `ident` of an older epoch, and
+    /// the marker may say it of either.
+    pub(crate) fn has(&self, (epoch, place): (u64, u64), ident: (u64, u64)) -> bool {
+        let within = |(e, seq): (u64, u64)| self.0.get(&e).is_some_and(|end| seq <= *end);
+        within((epoch, place)) || within(ident)
+    }
+}
+
 /// The drop rules (module doc) for one segment the log delivered, or one
 /// run of this node's own rows that shipped, in the caller's transaction.
 pub(crate) fn member_rules_tx(
@@ -2429,7 +2509,7 @@ pub(crate) fn member_rules_tx(
     let mut tail_ids: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut through_of: std::collections::BTreeMap<u64, u64> = Default::default();
     let mut follows: BTreeSet<u64> = BTreeSet::new();
-    let mut abandoned: std::collections::BTreeMap<u64, u64> = Default::default();
+    let mut abandoned: BTreeSet<u64> = BTreeSet::new();
     for rec in f.records {
         match rec {
             LogRecord::TailOf { epoch, jseq, .. } => {
@@ -2445,12 +2525,8 @@ pub(crate) fn member_rules_tx(
             LogRecord::TailFollows { prev_epoch } => {
                 follows.insert(*prev_epoch);
             }
-            LogRecord::GroupAbandoned {
-                epoch,
-                gen: 0,
-                through_known,
-            } => {
-                abandoned.insert(*epoch, *through_known);
+            LogRecord::GroupAbandoned { epoch, gen: 0, .. } => {
+                abandoned.insert(*epoch);
             }
             _ => {}
         }
@@ -2460,6 +2536,7 @@ pub(crate) fn member_rules_tx(
     // `note_log_tail_tx` put it (and from this segment's records, for a
     // caller that has not noted them yet).
     let floor_here = no_tail_floor(f.records);
+    let ends = CarriedEnds::of(f.records);
     for e in epochs_in(&*tx, meta)? {
         let mut left = 0usize;
         // Holes no row with records stays above, and the highest row with
@@ -2490,7 +2567,7 @@ pub(crate) fn member_rules_tx(
                         || f.rows.contains(&first)
                         || (f.through > 0 && last <= f.through)))
                 || (!row.tx.records.is_empty()
-                    && !abandoned.contains_key(&e)
+                    && !abandoned.contains(&e)
                     && log_carries_tx(&*tx, meta, e, ident, last, &row.tx.records)?);
             if covered {
                 meta.release_row_tx(tx, member_epoch(e), first);
@@ -2540,11 +2617,12 @@ pub(crate) fn member_rules_tx(
                 }
                 continue;
             }
-            if let Some(known) = abandoned.get(&e) {
+            let carried = ends.has((e, first), ident);
+            if abandoned.contains(&e) {
                 // ADR-51 (M5): a copy at or below what the claim carried is
                 // in the tail the segments that follow name: it stays and
                 // retires on carry; only a copy past it replays by rid.
-                if ident.0 == e && ident.1 <= *known {
+                if carried {
                     // (A hole goes once no row with records stays above it.)
                     if row.tx.records.is_empty() {
                         retire_holes.push((key, first));
@@ -2577,14 +2655,29 @@ pub(crate) fn member_rules_tx(
                 retire_holes.push((key, first));
                 continue;
             }
-            if through_of.get(&ident.0).is_some_and(|th| ident.1 > *th) {
+            let judged = !carried
+                && (ident.0 == e
+                    || through_of.contains_key(&e)
+                    || (end_told_tx(&*tx, meta, e, floor_here)?
+                        && !place_carried_tx(&*tx, meta, e, first)?));
+            // (What an earlier claim said of the older epoch counts from the marker on that
+            // tells the end of this one, unless that marker carries the row by its place: it
+            // stays until the log has it, whatever other rows the log gets first.)
+            let end = match through_of.get(&ident.0) {
+                Some(through) => Some(*through),
+                None if judged && ident.0 != e && !place_carried_tx(&*tx, meta, e, first)? => {
+                    kv_u64(&*tx, meta, &through_key(ident.0))?
+                }
+                None => None,
+            };
+            if judged && end.is_some_and(|through| ident.1 > through) {
                 tx.remove(&meta.backup_tail, key);
                 meta.release_row_tx(tx, member_epoch(e), first);
                 out.dropped += 1;
                 continue;
             }
             if !through_of.contains_key(&ident.0)
-                && below_settled_floor_tx(&*tx, meta, ident.0, floor_here)?
+                && below_settled_floor_tx(&*tx, meta, (e, first), ident.0, floor_here)?
             {
                 tx.remove(&meta.backup_tail, key);
                 if row.class.gated() {
