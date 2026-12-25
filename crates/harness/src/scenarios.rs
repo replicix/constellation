@@ -9080,6 +9080,8 @@ fn scratch_publish(_seed: u64) -> Result<()> {
     let c0_key = &scenario_key(root.path(), "scratch-c0");
     let c1_key = &scenario_key(root.path(), "scratch-c1");
     let doubt = &root.path().join("publish-doubt");
+    // No backup: it takes a frozen node's lease within seconds, and
+    // `publish_in_doubt_then_not_replacing` needs a rename nobody can decide.
     let mut c0 = Client::new(root.path(), "c0", &env.endpoint, &backend)?
         .with_env("CONSTELLATION_NODE_KEY", c0_key)
         .with_env(
@@ -9087,11 +9089,13 @@ fn scratch_publish(_seed: u64) -> Result<()> {
             &doubt.to_string_lossy(),
         )
         .with_env("REPLICIX_LEASE_TTL_MS", "20000")
-        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000");
+        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000")
+        .with_env("CONSTELLATION_BACKUPS", "0");
     let mut c1 = Client::new(root.path(), "c1", &env.endpoint, &backend)?
         .with_env("CONSTELLATION_NODE_KEY", c1_key)
         .with_env("REPLICIX_LEASE_TTL_MS", "20000")
-        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000");
+        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000")
+        .with_env("CONSTELLATION_BACKUPS", "0");
     c0.fs_create()?;
     c0.mount()?;
     c1.mount()?;
@@ -9345,6 +9349,10 @@ fn publish_in_doubt_then_not_replacing(
 ) -> Result<()> {
     let (obj, name) = (c1.mnt.join("tmp/once"), c1.mnt.join("once"));
     std::fs::write(&obj, b"first")?;
+    // (`c1` must have to ask: a node that holds the lease runs its own rename.)
+    hold_lease_before_cut(c0)?;
+    let own = lease_of(c1)?;
+    anyhow::ensure!(own["held"] == false, "c1 holds the lease too: {own}");
     c0.pause()?;
     let first = std::thread::scope(|threads| -> Result<_> {
         let rename = threads.spawn(|| rename_noreplace(&obj, &name));
@@ -9356,6 +9364,11 @@ fn publish_in_doubt_then_not_replacing(
             .join()
             .map_err(|_| anyhow::anyhow!("the rename's thread"))
     })?;
+    let own = lease_of(c1)?;
+    anyhow::ensure!(
+        own["held"] == false,
+        "c1 took the lease during the rename ({first:?}): {own}"
+    );
     proxy.heal()?;
     c0.resume()?;
     let error = first.err().context("the rename is not in doubt")?;
