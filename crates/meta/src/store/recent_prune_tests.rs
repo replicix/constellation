@@ -461,14 +461,17 @@ fn a_write_after_the_remember_is_noted_by_the_writer() {
 /// one prune leaves what the walk would have left.
 #[test]
 fn prune_under_concurrent_writers() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let meta = std::sync::Arc::new(Meta::open_in_memory().expect("open"));
     let stop = AtomicBool::new(false);
+    // What the pruner has dropped so far: the writers go on until it is
+    // some, so that the two have run side by side.
+    let pruned = AtomicU64::new(0);
+    let started = std::time::Instant::now();
     std::thread::scope(|s| {
         let pruner = s.spawn(|| {
             let mut rng = Rng(0x1234_5678_9abc_def1);
             let mut runs = 0u64;
-            let mut dropped = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 let tip = meta.journal_tip().expect("tip");
                 let upto = if rng.below(4) == 0 {
@@ -476,18 +479,25 @@ fn prune_under_concurrent_writers() {
                 } else {
                     tip
                 };
-                dropped += meta.prune_recent_shipped(upto).expect("prune");
+                let dropped = meta.prune_recent_shipped(upto).expect("prune");
+                pruned.fetch_add(dropped, Ordering::Relaxed);
                 runs += 1;
             }
-            (runs, dropped)
+            runs
         });
         let writers: Vec<_> = (0..4u64)
             .map(|t| {
                 let meta = meta.clone();
+                let pruned = &pruned;
                 s.spawn(move || {
                     let mut rng = Rng(0xfeed_0000 + t * 7919);
                     let mut mine: Vec<Rid> = Vec::new();
-                    for seq in 1..=150u64 {
+                    // (Below 50 000: the second create's number.)
+                    for seq in 1..50_000u64 {
+                        let waited = started.elapsed() > std::time::Duration::from_secs(30);
+                        if seq > 150 && (pruned.load(Ordering::Relaxed) > 0 || waited) {
+                            break;
+                        }
                         let r = Rid {
                             node: 20 + t,
                             incarnation: 1,
@@ -520,10 +530,11 @@ fn prune_under_concurrent_writers() {
             w.join().expect("writer");
         }
         stop.store(true, Ordering::Relaxed);
-        let (runs, dropped) = pruner.join().expect("pruner");
+        let runs = pruner.join().expect("pruner");
+        let dropped = pruned.load(Ordering::Relaxed);
         assert!(
             runs > 0 && dropped > 0,
-            "the pruner ran and dropped entries"
+            "the pruner ran and dropped entries: runs {runs}, dropped {dropped}"
         );
     });
     checked_prune(&meta, u64::MAX);
