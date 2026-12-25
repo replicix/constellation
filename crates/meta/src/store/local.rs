@@ -3073,9 +3073,9 @@ impl Meta {
         records: &[LogRecord],
         rid: Option<Rid>,
         (gen, idx): (u64, u64),
+        deps: crate::session::Position,
     ) -> Result<JournaledTx, MetaError> {
-        let _d = (gen != 0)
-            .then(|| journal::PendingDelegate::set(gen, Some(idx), crate::session::Position::ZERO));
+        let _d = (gen != 0).then(|| journal::PendingDelegate::set(gen, Some(idx), deps));
         let done = self.journal_records_tx(tx, records, rid, Journaled::Tail)?;
         if gen != 0 {
             bump_log_idx_tx(tx, self, gen, idx)?;
@@ -6263,6 +6263,16 @@ pub(crate) fn note_stream_fill_tx(
     Ok(())
 }
 
+/// Whether a `DropHeld` of the log fills the position `(gen, idx)`.
+pub(crate) fn is_stream_fill_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    gen: u64,
+    idx: u64,
+) -> Result<bool, MetaError> {
+    Ok(r.get(&meta.local, deleg_fill_key(gen, idx))?.is_some())
+}
+
 /// The highest index reached from `idx` over the consecutive fills of `gen`
 /// above it.
 fn past_stream_fills(r: &impl Readable, meta: &Meta, gen: u64, idx: u64) -> Result<u64, MetaError> {
@@ -7541,7 +7551,7 @@ mod verbatim_append_tests {
                 proof: &proof,
                 marker: &[],
                 own_lost_from: &Default::default(),
-                reappend_version: 0,
+                reappend_version: class.and_then(RowCommit::config_version).unwrap_or(0),
             }),
             Some(crate::store::spec::TailArgs {
                 epoch: 1,
@@ -7950,6 +7960,218 @@ mod verbatim_append_tests {
         assert_eq!(row_c.class, tail_class);
     }
 
+    /// Without a tail nothing is journaled again, so an own append stays where it is,
+    /// under the name its copies have.
+    #[test]
+    fn without_a_tail_an_append_stays() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        let b = vec![create("b", 2), LogRecord::Completed { rid: rid(16) }];
+        assert!(meta
+            .apply_delegate_tx(&b, Some(rid(16)), 9, 1, Default::default())
+            .unwrap());
+        assert!(row_of(&meta, rid(16)).1.spec_seq.is_some(), "it could move");
+        let before = first_of(&meta, rid(16));
+        meta.set_holder_epoch(2);
+        let strand = crate::store::spec::StrandArgs {
+            epoch: 2,
+            own_gens: &[],
+            abandoned: None,
+            carried: &Default::default(),
+            proof: &Default::default(),
+            marker: &[],
+            own_lost_from: &Default::default(),
+            reappend_version: 0,
+        };
+        let report = meta.reship_at_takeover(Some(strand), None).unwrap();
+        assert_eq!(
+            (report.own_moved, report.own_returned),
+            (0, 0),
+            "{report:?}"
+        );
+        assert_eq!(first_of(&meta, rid(16)), before);
+        assert_eq!(row_of(&meta, rid(16)).1.epoch, 1);
+    }
+
+    /// A release has no rid: a member knows by its identity alone that the log has what
+    /// it holds a copy of. So the append of one is journaled again under that name, also
+    /// when it is ahead of all that the gate journals. (`root-takes-its-lease-back`,
+    /// seed 29: it kept its place and shipped without the name, and the members kept
+    /// their copies for good.) Until a segment brings it, a claimant gets the copy.
+    #[test]
+    fn a_release_at_the_head_of_the_journal_ships_under_its_name() {
+        let release = LogRecord::StreamReleased {
+            node: 3,
+            gen: 9,
+            through: 0,
+        };
+        let times = |rows: &[LogRecord]| rows.iter().filter(|r| **r == release).count();
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        let row = std::slice::from_ref(&release);
+        assert!(meta
+            .apply_delegate_tx(row, None, 9, 1, Default::default())
+            .unwrap());
+        own_row(&meta, "a", 14, RowCommit::ROOT_GROUP);
+        let sealed = meta.journal_txs_from(1, usize::MAX).unwrap();
+        let through = sealed.iter().map(|t| t.last).max().unwrap();
+
+        // Two members: one applies the segment, one claims before it is there.
+        let members = [(); 2].map(|()| {
+            let member = Meta::open_in_memory().unwrap();
+            for t in &sealed {
+                member
+                    .install_streamed_committed(1, 1, t.first, t.last, &t.records, true, t.origin)
+                    .unwrap();
+            }
+            member.member_copy_put(1, 1, &sealed).unwrap();
+            member
+        });
+        let copies = |member: &Meta| {
+            let copies = member.member_copy_rows(1).unwrap();
+            let rows = copies.map_or_else(Vec::new, |(_, rows)| rows);
+            let whole = rows.into_iter().filter(|c| !c.tx.records.is_empty());
+            whole.map(|c| c.tx).collect::<Vec<_>>()
+        };
+        let held = |member: &Meta| {
+            let streamed = member.kept_streamed(1, 1).unwrap();
+            (streamed.len(), copies(member).len())
+        };
+        seal_and_reclaim(&meta, |_| through);
+        let marker = [LogRecord::TailFollowsThrough {
+            prev_epoch: 1,
+            through,
+        }];
+        for member in &members {
+            assert_eq!(held(member), (2, 2), "setup");
+            member
+                .apply_segment_rows(1, 2, 0, &[], &[], &marker, &Default::default())
+                .unwrap();
+            assert_eq!(held(member), (2, 2), "announced is not carried");
+        }
+        let [member, claimant] = members;
+
+        let (mut rows, mut origins, mut records) = (Vec::new(), Vec::new(), Vec::new());
+        let shipped = meta.journal_txs_from(1, usize::MAX).unwrap();
+        for t in shipped.into_iter().filter(|t| !t.records.is_empty()) {
+            rows.extend(t.first..=t.last);
+            origins.extend(t.records.iter().map(|_| t.origin));
+            records.extend(t.records);
+        }
+        assert_eq!(times(&records), 1, "journaled once: {records:?}");
+        let last = *rows.last().unwrap();
+        member
+            .apply_segment_rows(2, 2, last, &rows, &origins, &records, &Default::default())
+            .unwrap();
+        assert_eq!(held(&member), (0, 0), "the log has both: {records:?}");
+
+        claimant.backup_append(1, &copies(&claimant)).unwrap();
+        claimant.set_holder_epoch(3);
+        let (carried, proof) = Default::default();
+        let strand = crate::store::spec::StrandArgs {
+            epoch: 3,
+            own_gens: &[],
+            abandoned: None,
+            carried: &carried,
+            proof: &proof,
+            marker: &[],
+            own_lost_from: &Default::default(),
+            reappend_version: 0,
+        };
+        let tail = crate::store::spec::TailArgs {
+            epoch: 1,
+            through,
+            config_version: 1,
+            class: None,
+        };
+        claimant
+            .reship_at_takeover(Some(strand), Some(tail))
+            .unwrap();
+        let claimed = claimant.journal_txs_from(0, usize::MAX).unwrap();
+        let claimed: Vec<_> = claimed.into_iter().flat_map(|t| t.records).collect();
+        assert_eq!(times(&claimed), 1, "carried by the claim: {claimed:?}");
+    }
+
+    /// Rows without a rid between others, of one stream: each is in the journal once and
+    /// where it was, whether the gate has a row of its own to journal among them or not.
+    #[test]
+    fn releases_between_other_appends_keep_the_order() {
+        for with_own_row in [false, true] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_holder_epoch(1);
+            for idx in 1..=7 {
+                let rid = (idx % 2 == 1).then(|| rid(20 + idx));
+                let row = match rid {
+                    Some(rid) => vec![
+                        create(&format!("f{idx}"), 20 + idx),
+                        LogRecord::Completed { rid },
+                    ],
+                    None => vec![LogRecord::StreamReleased {
+                        node: 3,
+                        gen: 9,
+                        through: idx - 1,
+                    }],
+                };
+                assert!(meta
+                    .apply_delegate_tx(&row, rid, 9, idx, Default::default())
+                    .unwrap());
+                if with_own_row && idx == 4 {
+                    own_row(&meta, "a", 14, RowCommit::ROOT_GROUP);
+                }
+            }
+            let rows = || -> Vec<LogRecord> {
+                let txs = meta.journal_txs_from(0, usize::MAX).unwrap();
+                let rows = txs.into_iter().flat_map(|t| t.records);
+                rows.filter(|r| !matches!(r, LogRecord::TailOf { .. }))
+                    .collect()
+            };
+            let before = rows();
+            let report = seal_and_reclaim(&meta, |txs| txs.iter().map(|t| t.last).max().unwrap());
+            assert_eq!(rows(), before, "{report:?}");
+            assert_eq!(report.own_moved, 6, "all but the first: {report:?}");
+            assert_eq!((report.left_ahead, report.other_content), (0, 0));
+        }
+    }
+
+    /// A moved append names the configuration of the journal it is in now, not the one
+    /// that was replaced (`rows-wait-over-two-takeovers`, seed 13): the lease's for one
+    /// that an earlier claim put on the root's group, else its generation's.
+    #[test]
+    fn a_moved_append_takes_the_version_in_force() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        own_row(&meta, "a", 14, RowCommit::ROOT_GROUP);
+        let b = vec![create("b", 2), LogRecord::Completed { rid: rid(16) }];
+        {
+            let _class = journal::PendingClass::set(RowCommit::group(1, GroupOn::Root));
+            assert!(meta
+                .apply_delegate_tx(&b, Some(rid(16)), 9, 1, Default::default())
+                .unwrap());
+        }
+        let c = vec![create("c", 3), LogRecord::Completed { rid: rid(17) }];
+        assert!(meta
+            .apply_delegate_tx(&c, Some(rid(17)), 8, 1, Default::default())
+            .unwrap());
+        let first = row_of(&meta, rid(16)).1.class;
+        assert_eq!(first, RowCommit::group(1, GroupOn::Root));
+        assert_eq!(row_of(&meta, rid(17)).1.class, RowCommit::LONE);
+        let in_force = RowCommit::group(3, GroupOn::Root);
+        let tip = |txs: &[crate::BackupTx]| txs.iter().map(|t| t.last).max().unwrap();
+        let report = seal_and_reclaim_as(&meta, tip, Some(in_force), |meta| {
+            let group = LogRecord::DelegateNodeGroup {
+                node: 3,
+                gen: 8,
+                version: 2,
+                backups: vec![2],
+            };
+            meta.apply_records(&[group]).unwrap();
+        });
+        assert_eq!(report.own_moved, 2, "{report:?}");
+        assert_eq!(row_of(&meta, rid(16)).1.class, in_force);
+        let of_stream = RowCommit::Singleton { config_version: 2 };
+        assert_eq!(row_of(&meta, rid(17)).1.class, of_stream);
+    }
+
     /// Negative control: an own append past `through` with no committed own
     /// row before it stays in place.
     #[test]
@@ -8011,6 +8233,51 @@ mod verbatim_append_tests {
         let (_, _, recs) = row_of(&meta, rid(16));
         assert_eq!(first_of(&meta, rid(16)), first_before);
         assert!(!matches!(recs.first(), Some(LogRecord::TailOf { .. })));
+    }
+
+    /// An own row that was answered from this disk alone, and behind it the append of a
+    /// delegate's row that removes what it made: the sealed hold reaches both, and the
+    /// gate keeps their order.
+    #[test]
+    fn an_append_behind_an_answered_own_row_stays_behind_it_within_the_hold() {
+        let meta = Meta::open_in_memory().unwrap();
+        let gen = 9;
+        meta.set_holder_epoch(1);
+        own_row(&meta, "f", 14, RowCommit::LONE);
+        let unlink = LogRecord::Unlink {
+            parent: ROOT_INO,
+            name: "f".into(),
+            time_ns: 5,
+        };
+        let d = vec![unlink, LogRecord::Completed { rid: rid(16) }];
+        assert!(meta
+            .apply_delegate_tx(&d, Some(rid(16)), gen, 1, Default::default())
+            .unwrap());
+        assert!(
+            crate::MetaStore::lookup(&meta, ROOT_INO, "f")
+                .unwrap()
+                .is_none(),
+            "setup"
+        );
+        let report = seal_and_reclaim(&meta, |txs| txs[1].last);
+        let mut done = Vec::new();
+        for t in meta.journal_txs_from(0, usize::MAX).unwrap() {
+            done.extend(t.records.iter().filter_map(|r| match r {
+                LogRecord::Completed { rid } => Some(rid.seq),
+                _ => None,
+            }));
+        }
+        let first = |s: u64| done.iter().position(|d| *d == s);
+        assert!(
+            first(16).is_none() || (first(14).is_some() && first(14) < first(16)),
+            "{report:?}"
+        );
+        assert!(
+            crate::MetaStore::lookup(&meta, ROOT_INO, "f")
+                .unwrap()
+                .is_none(),
+            "{report:?}"
+        );
     }
 
     /// W6 (review): the replay must be the strand's own, in this very

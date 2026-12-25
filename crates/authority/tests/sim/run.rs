@@ -256,6 +256,18 @@ pub enum FaultKind {
     /// operator (`SimConfig::drop_held_after_ms`) drops them with whatever
     /// depends on them.
     LoseDirtyChunks { node: NodeId },
+    /// For `for_ms`, no node but the `uploader`, which put them there,
+    /// can tell whether S3 still has the chunks that its unshipped rows name;
+    /// `None`: S3 has lost them (bucket GC, while no log row named them). A
+    /// run with this fault asks at every ship (`store::ship_gate`). `then`
+    /// happens, all at once, `after_ms` after a row began to wait for its chunk
+    /// elsewhere (within 10 s).
+    ChunksUnproven {
+        uploader: NodeId,
+        for_ms: Option<u64>,
+        after_ms: u64,
+        then: Vec<FaultKind>,
+    },
     /// Plan 46 M0.2 (`drop-held-chain-requester-dies`): kill the highest
     /// live node that is not the lease holder (a requester of the
     /// holder's), and restart it with its disk after `restart_ms` (`None`:
@@ -6804,6 +6816,41 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 world.gone.lock().unwrap().insert(node);
             }
         }
+        FaultKind::ChunksUnproven {
+            uploader,
+            for_ms,
+            after_ms,
+            then,
+        } => {
+            note(format!(
+                "t={} chunks unproven for {for_ms:?} ms",
+                fault.at_ms
+            ));
+            let unproven = &cluster.env.world.unproven;
+            *unproven.lock().unwrap() = Some((uploader, for_ms.is_none()));
+            let proven = async {
+                if let Some(ms) = for_ms {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    *unproven.lock().unwrap() = None;
+                }
+            };
+            let next = async {
+                let waits = |id| id != uploader && cluster.get(id).meta.held_summary().deferred > 0;
+                for _ in 0..1_000 {
+                    if cluster.ids().into_iter().any(waits) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                let then = then.into_iter().map(|kind| {
+                    let fault = ScheduledFault { at_ms: 0, kind };
+                    Box::pin(run_fault(cluster.clone(), fault, log.clone()))
+                });
+                futures::future::join_all(then).await;
+            };
+            tokio::join!(proven, next);
+        }
         FaultKind::LoseDirtyChunks { node } => {
             let node = if node == 0 {
                 match read_lease(&cluster.env.bucket).await {
@@ -7766,6 +7813,12 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     env.world
         .look_ms
         .store(cfg.look_ms, std::sync::atomic::Ordering::Relaxed);
+    env.world.gated.store(
+        cfg.faults
+            .iter()
+            .any(|f| matches!(f.kind, FaultKind::ChunksUnproven { .. })),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let history = Arc::new(History::default());
     let cluster = Arc::new(Cluster {
         nodes: Mutex::new(BTreeMap::new()),

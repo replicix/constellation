@@ -95437,6 +95437,137 @@ mod kept_fetch {
         }
     }
 
+    /// The create of `d1/f`, which node 1 ran in epoch 1 and only the group kept, and
+    /// node 3's unlink of it, the first row of its stream (generation 7) for `d1`.
+    fn create_then_a_delegates_unlink() -> (Vec<LogRecord>, Vec<BackupTx>, Vec<LogRecord>) {
+        let (dir, f) = ((1 << 40) | 900, (1 << 40) | 901);
+        let mkdir = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "d1".into(),
+            ino: dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let grant = LogRecord::DelegateNode {
+            node: 3,
+            gen: 7,
+            dirs: vec![constellation_meta::SubtreeGrant {
+                dir,
+                kind: constellation_meta::SubtreeKind::Placed,
+            }],
+        };
+        let create = LogRecord::Create {
+            parent: dir,
+            name: "f".into(),
+            ino: f,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 2,
+        };
+        let done = |node| LogRecord::Completed {
+            rid: Rid {
+                node,
+                incarnation: 1,
+                seq: 1,
+            },
+        };
+        let kept = BackupTx {
+            records: vec![create, done(1)],
+            ..rows(1).remove(0)
+        };
+        let unlink = LogRecord::Unlink {
+            parent: dir,
+            name: "f".into(),
+            time_ns: 3,
+        };
+        (vec![mkdir, grant], vec![kept], vec![unlink, done(3)])
+    }
+
+    /// Node 1 took a tail over and appended a delegate's row behind it, neither
+    /// uploaded. It starts again, node 4 seals its epoch and does not get the lease,
+    /// and node 1 takes it back with the grant still held. The log has the delegate's
+    /// unlink behind the create. Fails before: the unlink stayed in its place, the
+    /// create went behind it, and the removed file was back on every node.
+    #[test]
+    fn a_lease_taken_back_uploads_a_delegates_row_behind_the_tail_it_followed() {
+        let (in_log, kept, unlink) = create_then_a_delegates_unlink();
+        let dir = (1 << 40) | 900;
+        let mut one = Harness::new(1);
+        one.core.cfg.delegation = true;
+        one.meta.apply_records(&in_log).unwrap();
+        let through = kept[0].last;
+        let mut peers = [2, 4].map(|n| {
+            let h = Harness::new(n);
+            assert!(Replica::member_copy_put(&h.meta, 1, 1, &kept));
+            (n, h)
+        });
+        let mut lease = left_by_6(true);
+        lease.inherited_tail = Some(Box::new(InheritedTail {
+            through,
+            ..older_tail(true)
+        }));
+        let all = claims(&mut one, &lease, &mut peers, Uploads::Land);
+        let written = cas(&all).expect("node 1 claims");
+        assert_eq!(reshipped(&one), [(1, kept[0].first)], "not uploaded yet");
+        assert!(one.meta.child_ino(dir, "f").unwrap().is_some());
+        let rid = Rid {
+            node: 3,
+            incarnation: 1,
+            seq: 1,
+        };
+        let none = constellation_meta::Position::ZERO;
+        let appended = one.meta.apply_delegate_tx(&unlink, Some(rid), 7, 1, none);
+        assert!(appended.unwrap());
+
+        restarted(&mut one);
+        one.advance(60_000);
+        let out = one.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::SealTail {
+                req: OpId(41),
+                epoch: written.epoch,
+                config_version: written.config_version,
+                from: 0,
+                key: written.renewal_key(),
+                kept: false,
+                tenure: (0, 0),
+                closed_hold: false,
+            },
+        });
+        assert_eq!(one.core.stats.seal_tail_holder, 1, "{out:?}");
+        assert!(!one.core.lease.lost, "it held nothing to lose");
+
+        let mut all = claims(&mut one, &left_behind(written), &mut [], Uploads::Land);
+        let back = cas(&all).expect("it takes its lease back");
+        assert_eq!(back.epoch, one.core.bk.sealed + 1);
+        assert!(one.meta.child_ino(dir, "f").unwrap().is_none());
+        let mut log = Vec::new();
+        for _ in 0..6 {
+            for (_, op) in s3_ops(&all) {
+                if let S3Op::SegmentPut { payload, .. } = op {
+                    log.extend(crate::segment::decode(payload).unwrap().records);
+                }
+            }
+            if Replica::journal_len(&one.meta).unwrap() == 0 {
+                break;
+            }
+            let out = poll_round(&mut one, &all);
+            all = go_on(&mut one, out, &back, &mut [], Uploads::Land);
+        }
+        let at = |rec: &LogRecord| log.iter().position(|r| r == rec);
+        let (created, removed) = (at(&kept[0].records[0]), at(&unlink[0]));
+        assert!(created.is_some() && removed.is_some(), "{log:?}");
+        assert!(
+            created < removed,
+            "the unlink is ahead of the create: {log:?}"
+        );
+        assert_eq!(one.core.stats.own_appends_moved, 1);
+        assert_eq!(one.core.stats.own_rows_left_ahead, 0);
+    }
+
     /// The upload landed, and only the lease still names the older tail: the
     /// node takes it back without a question to anybody, and names no tail.
     #[test]

@@ -42,11 +42,12 @@
 
 use constellation_authority::{segment, NodeId};
 use constellation_fs_core::{ChunkInfo, Ino, Manifest};
+use constellation_meta::store::ship_gate::{ShipGate, TestGate};
 use constellation_meta::{LogRecord, Meta, TouchSet};
 use constellation_store_s3::LogStore;
 use replicix_chunkfmt::{ChunkHash, ChunkLayout};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One chunk per write, one write per file: 4 KiB.
@@ -197,6 +198,11 @@ pub struct ChunkWorld {
     pub proofs_expired: AtomicU64,
     /// Times the run saw a grant wait behind such a row (sampled).
     pub grants_kept_seen: AtomicU64,
+    /// `FaultKind::ChunksUnproven`: the uploader, and whether S3 has lost the
+    /// chunks (then an upload pass finds them nowhere).
+    pub unproven: Mutex<Option<(NodeId, bool)>>,
+    /// Whether the nodes ask at a ship ([`Self::gate`]).
+    pub gated: AtomicBool,
     /// Own chunks a round's pass left held.
     pub held_back: AtomicU64,
     /// Own chunks `Action::UploadAwaited` put up past the hold.
@@ -220,6 +226,21 @@ impl ChunkWorld {
             chunks: ChunkInfo::Inline(BTreeMap::from([(0u64, hash)])),
         }
         .encode()
+    }
+
+    /// Whether `node` can tell that a chunk is in S3 which it finds there.
+    fn proven_at(&self, node: NodeId) -> bool {
+        let unproven = *self.unproven.lock().unwrap();
+        unproven.is_none_or(|(uploader, _)| uploader == node)
+    }
+
+    /// What says, when `node` ships a row, that S3 has its chunks
+    /// (`store::ship_gate`).
+    pub fn gate(self: &Arc<Self>, node: NodeId) -> Arc<dyn ShipGate> {
+        let world = self.clone();
+        Arc::new(TestGate(move |hash: &ChunkHash| {
+            world.in_s3(hash) && world.proven_at(node)
+        }))
     }
 
     /// `node` wrote `hash`: dirty there, nowhere else.
@@ -431,6 +452,14 @@ impl ChunkWorld {
                     self.awaited_uploaded.fetch_add(1, Ordering::Relaxed);
                 } else {
                     self.held_back.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            let unproven = *self.unproven.lock().unwrap();
+            if let (Some((uploader, lost)), false) = (unproven, on_disk) {
+                if lost {
+                    self.s3.lock().unwrap().remove(&hash);
+                } else if uploader != node {
                     continue;
                 }
             }

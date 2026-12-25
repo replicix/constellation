@@ -1147,6 +1147,9 @@ impl NodeHandle {
             );
         }
         env.world.register(id, meta.clone());
+        if env.world.gated.load(std::sync::atomic::Ordering::Relaxed) {
+            meta.set_ship_gate(env.world.gate(id));
+        }
         if env.ignore_unshipped_appends {
             meta.set_append_rule_off_for_tests();
         }

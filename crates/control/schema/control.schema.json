@@ -8051,8 +8051,32 @@
     "ReshipStatus": {
       "description": "Plan 46 M1.2 step 5 (c3-spec D3, §4.2): the takeover's re-ship of the\npredecessor's sealed tail, one store transaction with the strand, since\nstart.",
       "properties": {
+        "appends_moved": {
+          "description": "This node's own appends of delegates' rows journaled again, behind the rows\nthey followed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "appends_returned": {
+          "description": "Of those appends, the ones no backup had confirmed and that no longer applied:\nthey went back to their stream, and its delegate sends them again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "duration_ms_max": {
           "description": "The longest one takeover's re-ship held the store's writer lock\n(ms).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows_left_ahead": {
+          "description": "Changes of this node that a takeover could not keep in order. Must stay 0.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stream_other_content": {
+          "description": "Positions of a delegate's stream of which two copies had different rows. Must\nstay 0.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -8092,6 +8116,10 @@
         "superseded",
         "tail_applied",
         "tail_rid_done",
+        "appends_moved",
+        "appends_returned",
+        "stream_other_content",
+        "rows_left_ahead",
         "tail_diverged",
         "duration_ms_max",
         "sync_failed"

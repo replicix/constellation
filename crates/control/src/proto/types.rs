@@ -1976,6 +1976,17 @@ pub struct ReshipStatus {
     /// Tail transactions skipped because their rid already had an outcome
     /// here. Must stay 0.
     pub tail_rid_done: u64,
+    /// This node's own appends of delegates' rows journaled again, behind the rows
+    /// they followed.
+    pub appends_moved: u64,
+    /// Of those appends, the ones no backup had confirmed and that no longer applied:
+    /// they went back to their stream, and its delegate sends them again.
+    pub appends_returned: u64,
+    /// Positions of a delegate's stream of which two copies had different rows. Must
+    /// stay 0.
+    pub stream_other_content: u64,
+    /// Changes of this node that a takeover could not keep in order. Must stay 0.
+    pub rows_left_ahead: u64,
     /// Passes of a takeover gate held closed by a tail that does not apply
     /// (`TailDiverged`). Must stay 0; non-zero: the node holds the lease
     /// with its gate closed until an operator stops it (another claimant

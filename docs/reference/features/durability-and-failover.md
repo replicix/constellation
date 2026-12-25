@@ -346,12 +346,19 @@ lose them. So a claimant of a `Backup` lease first asks the group:
    (`backup_claim_grace_ms`) when it sits at one, after a TTL when the holder
    has restarted and forgot its sealers. A holder whose renewal has landed
    with a newer key than the claimant read refuses the seal.
-   At that self-reclaim the takeover gate re-journals the holder's committed
-   own rows at the journal's end, together with every own append of a
-   delegate's row behind the first of them, at any position and past the
-   tail's `through` too, so the log carries them in the tenure's order
-   (a delegate's program order holds); each moved row keeps the class it
-   was journaled with (`Singleton`, not the tail's `Group`).
+   At that self-reclaim the takeover gate journals the holder's rows again, in
+   the order in which they ran: its committed own rows and the delegates' rows that
+   it appended. The tails say where each row goes, and no row moves ahead of one
+   that preceded it in the holder's journal. A moved row keeps its class
+   (`Singleton`, not the tail's `Group`), what it rests on in other streams, and its
+   name (`TailOf`), unless the claim's marker says that this name was never
+   committed: then it is a row of the new tenure like any other.
+   A moved change of a delegate may no longer apply, because what it stood on was
+   confirmed nowhere and is gone. If a group confirmed it, or if that is not
+   known, the takeover stays shut (`status.reship.tail_diverged`) and the log names
+   the row. Otherwise it goes back to its stream with what rests on it, and the
+   delegate sends it again (`status.reship.appends_returned`).
+   `stream_other_content` and `rows_left_ahead` there must stay 0.
 
 A member whose store cannot be read (what it holds, its tail, its seal, or
 whether its journal holds rows of the epoch) does not answer a seal at all.

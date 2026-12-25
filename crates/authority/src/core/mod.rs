@@ -3354,6 +3354,19 @@ pub struct Stats {
     /// Tail transactions that are this node's own journal rows still (its
     /// own sealed tail read back), left to ship as they are.
     pub tail_same_row: u64,
+    /// This node's own appends of delegates' rows that a takeover journaled again,
+    /// behind the rows they followed (`ReshipReport::own_moved`).
+    pub own_appends_moved: u64,
+    /// Those that no longer applied and that no backup had confirmed: they went back
+    /// to their stream, whose delegate sends them again
+    /// (`ReshipReport::own_returned`).
+    pub own_appends_returned: u64,
+    /// Positions of a delegate's stream at which this node's journal and a sealed
+    /// tail had different rows. Must stay 0.
+    pub stream_other_content: u64,
+    /// Own rows that a takeover left ahead of rows they followed
+    /// (`ReshipReport::left_ahead`). Must stay 0.
+    pub own_rows_left_ahead: u64,
     /// ADR-59: tail transactions the applied log carries by identity (a row
     /// shipped ahead of a held one, its member copy outliving the epoch),
     /// not re-shipped.

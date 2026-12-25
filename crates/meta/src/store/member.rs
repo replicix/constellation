@@ -626,7 +626,53 @@ pub(crate) fn log_passed_tx(
     Ok(kv_u64(r, meta, &shipped_key(epoch))?.is_some_and(|s| last <= s))
 }
 
-/// Whether an applied segment of the log named exactly `ident` (`TailOf`).
+/// Whether the log, or the claim whose `marker` goes into it next, says that the row
+/// first held as `ident` was never committed: no copy that names it stays.
+pub(crate) fn ident_ended_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    (epoch, jseq): (u64, u64),
+    marker: &[LogRecord],
+) -> Result<bool, MetaError> {
+    // (A member that applies the marker goes by what that says, whatever an earlier one
+    // said.)
+    let mut said = marker.iter().filter_map(|rec| match rec {
+        LogRecord::TailFollowsThrough {
+            prev_epoch,
+            through,
+        } if *prev_epoch == epoch => Some(*through),
+        _ => None,
+    });
+    let first = said.next();
+    if first.into_iter().chain(said).any(|through| jseq > through) {
+        return Ok(true);
+    }
+    match kv_u64(r, meta, &through_key(epoch))? {
+        Some(through) => Ok(jseq > through),
+        None if first.is_some() => Ok(false),
+        None => below_settled_floor_tx(r, meta, epoch, no_tail_floor(marker)),
+    }
+}
+
+/// Notes the grants among `rows` (seqs of `epoch`'s journal) that the log has though
+/// its position in that journal, `through`, is not there yet: they shipped ahead of a
+/// held row, and only the session knows of that. A grant has no rid, and carried twice
+/// it would undo the release behind it.
+pub(crate) fn note_grants_ahead_tx<'a>(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    (epoch, through): (u64, u64),
+    rows: impl Iterator<Item = (u64, &'a LogRecord)>,
+) {
+    for (seq, rec) in rows {
+        if seq > through && matches!(rec, LogRecord::DelegateNode { .. }) {
+            kv_set_tx(tx, &meta.local, &named_key(epoch, seq), "1");
+        }
+    }
+}
+
+/// Whether an applied segment of the log named exactly `ident` (`TailOf`), or brought
+/// that grant ahead of a held row ([`note_grants_ahead_tx`]).
 pub(crate) fn log_named_tx(
     r: &impl Readable,
     meta: &Meta,

@@ -8366,6 +8366,10 @@ impl Core {
         self.stats.tail_retired += report.tail_retired as u64;
         self.stats.tail_drop_fenced += report.tail_drop_fenced as u64;
         self.stats.tail_same_row += report.tail_same_row as u64;
+        self.stats.own_appends_moved += report.own_moved as u64;
+        self.stats.own_appends_returned += report.own_returned as u64;
+        self.stats.stream_other_content += report.other_content as u64;
+        self.stats.own_rows_left_ahead += report.left_ahead as u64;
         self.stats.tail_in_log += report.tail_in_log as u64;
         self.stats.reship_sync_failed += u64::from(report.sync_failed);
         self.stats.reship_duration_ms_max = self.stats.reship_duration_ms_max.max(report.hold_ms);

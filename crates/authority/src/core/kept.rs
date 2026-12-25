@@ -1091,7 +1091,9 @@ impl Core {
         }
         // What the union an earlier claim inherited carried of its epoch: in
         // the log under the claimant's `TailOf` identity, which the log's
-        // native rows do not show.
+        // native rows do not show, or (a row that still waited for its chunk)
+        // in the tail of the claimant's own epoch, which the gate goes by for
+        // the order (`reship_epochs_at_takeover`).
         let carried_through = |e: Epoch| -> u64 {
             u.targets
                 .iter()

@@ -1146,6 +1146,64 @@ fn a_re_shipped_copy_without_a_rid_is_in_the_log_by_its_position() {
     assert!(report.beyond_gap_live.is_empty(), "{report:?}");
 }
 
+/// The tails of two epochs. The later one begins with the earlier one's rows, as
+/// its holder re-shipped them; the copy of the earlier one lacks some by now
+/// (`end-waits-regranted` seed 99: the claimant left out what it held as the
+/// delegate). Every row goes where it was: here `x` is made, removed and made again.
+#[test]
+fn a_tail_that_lacks_rows_does_not_go_ahead_of_the_later_tail_that_has_them() {
+    let meta = Meta::open_in_memory().unwrap();
+    let done = |seq| LogRecord::Completed { rid: rid(2, seq) };
+    let unlink = LogRecord::Unlink {
+        parent: ROOT_INO,
+        name: "x".into(),
+        time_ns: 11,
+    };
+    let rows = [
+        vec![create(ROOT_INO, "x", ino(1)), done(1)],
+        vec![unlink, done(2)],
+        vec![create(ROOT_INO, "x", ino(2)), done(3)],
+        vec![create(ROOT_INO, "only-in-the-earlier", ino(3)), done(4)],
+    ];
+    let first = |i: usize| 2 * i as u64 + 1;
+    let earlier = [2, 3].map(|i| tx(first(i), first(i) + 1, rows[i].clone()));
+    let mut later: Vec<BackupTx> = (0..3)
+        .map(|i| {
+            let mut records = vec![LogRecord::TailOf {
+                epoch: EPOCH_PREV,
+                jseq: first(i),
+                last: first(i) + 1,
+            }];
+            records.extend(rows[i].clone());
+            tx(3 * i as u64 + 1, 3 * i as u64 + 3, records)
+        })
+        .collect();
+    // (A hole says nothing of where the earlier rows go.)
+    later.insert(1, tx(4, 4, vec![]));
+    for t in &mut later[2..] {
+        (t.first, t.last) = (t.first + 1, t.last + 1);
+    }
+    later.push(tx(11, 12, vec![create(ROOT_INO, "y", ino(4)), done(5)]));
+    let tails = [(EPOCH_PREV, &earlier[..]), (2, &later[..])].map(|(epoch, txs)| {
+        assert!(meta.backup_append(epoch, txs).is_ok());
+        constellation_meta::TailArgs {
+            epoch,
+            through: txs.iter().map(|t| t.last).max().unwrap(),
+            config_version: 3,
+            class: None,
+        }
+    });
+    let report = meta.reship_epochs_at_takeover(None, &tails).unwrap();
+    assert_eq!((report.tail_applied, report.tail_dedup), (5, 1));
+    let journal = meta.journal_txs_from(1, 1000).unwrap();
+    let order: Vec<_> = (journal.iter())
+        .map(|t| constellation_meta::tail_identity(&t.records).unwrap())
+        .collect();
+    assert_eq!(order, [(1, 1), (1, 3), (1, 5), (1, 7), (2, 11)]);
+    let x = meta.lookup(ROOT_INO, "x").unwrap().unwrap();
+    assert_eq!(x.ino, ino(2));
+}
+
 /// W6 T2: the contiguous hold bridges no gap. A row past a real gap is live
 /// and not held; the one under a contiguous hold is held; the spans past
 /// `through` list every stored transaction there, holes included.

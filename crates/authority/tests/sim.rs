@@ -475,6 +475,8 @@ fn replay_seed() {
         Ok("backup-hot") => backup_hot_config(),
         Ok("placement-hot") => placement_hot_config(),
         Ok("reclaimed-before-the-ship") => reclaimed_before_the_ship_config(),
+        Ok("rows-wait-over-two-takeovers") => rows_wait_over_two_takeovers_config(),
+        Ok("root-takes-its-lease-back") => root_takes_its_lease_back_config(),
         // `long_backup`'s odd seeds: the same, under `ack=s3`.
         Ok("long-acks3") => SimConfig {
             core: std::sync::Arc::new(sim::run::ack_s3_core_config),
@@ -7916,6 +7918,119 @@ fn reclaimed_before_the_ship_config() -> SimConfig {
     }
 }
 
+/// Two takeovers, with rows of the first tenure that no root could ship yet: node 4
+/// holds `d1` and writes files there, nobody else can tell whether S3 has their
+/// chunks, and the root crashes just after it has ended the stream. The next root
+/// re-ships what it can and keeps the rest back. It restarts when it is out of ops
+/// and time, and the one after it takes over both tenures' tails.
+fn rows_wait_over_two_takeovers_config() -> SimConfig {
+    let at = |at_ms, kind| ScheduledFault { at_ms, kind };
+    let crash_root = FaultKind::CrashHolder {
+        restart_ms: Some(20_000),
+        keep_journal: true,
+    };
+    SimConfig {
+        nodes: 4,
+        clients_per_node: 3,
+        ops_per_client: 80,
+        names: 4,
+        random_faults: 0,
+        dirs: vec!["d1".into(), "d2".into()],
+        delegations: vec![("d1".into(), 4)],
+        cross_ratio: 0.0,
+        chunk_writes: 0.6,
+        chunk_write_nodes: vec![4],
+        core: std::sync::Arc::new(sim::run::deleg_backup_core_config),
+        faults: vec![
+            // (Its last rows are on its backups only.)
+            at(
+                2_500,
+                FaultKind::S3RuleFor {
+                    rule: Rule::new(
+                        Some(1),
+                        OpKind::Put,
+                        "log/",
+                        When::From(1),
+                        Fault::Status(500),
+                    ),
+                    for_ms: 2_500,
+                },
+            ),
+            at(
+                3_000,
+                FaultKind::ChunksUnproven {
+                    uploader: 4,
+                    for_ms: Some(20_000),
+                    after_ms: 300,
+                    then: vec![crash_root],
+                },
+            ),
+            at(
+                3_000,
+                FaultKind::UndelegateDir {
+                    dir: "d1".into(),
+                    within_ms: 1_500,
+                },
+            ),
+        ],
+        ..SimConfig::default()
+    }
+}
+
+/// The root cannot upload, and its journal has its own rows and those that it appended
+/// for node 2, which holds `d1`. It restarts and cannot read its lease, so a claimant
+/// asks it for its rows and it gives its epoch up; no claimant can write the lease.
+/// Then the root takes it back, at the next epoch, and journals all of it again.
+fn root_takes_its_lease_back_config() -> SimConfig {
+    let cut = |at_ms, node, op, pattern, for_ms| {
+        let rule = Rule::new(Some(node), op, pattern, When::From(1), Fault::Status(500));
+        let kind = FaultKind::S3RuleFor { rule, for_ms };
+        ScheduledFault { at_ms, kind }
+    };
+    let restart = FaultKind::CrashNode {
+        node: 1,
+        restart_ms: Some(500),
+        keep_journal: true,
+    };
+    SimConfig {
+        nodes: 3,
+        clients_per_node: 2,
+        ops_per_client: 60,
+        names: 3,
+        random_faults: 0,
+        clock_faults: false,
+        dirs: vec!["d1".into(), "d2".into()],
+        delegations: vec![("d1".into(), 2)],
+        cross_ratio: 0.2,
+        core: std::sync::Arc::new(sim::run::deleg_backup_core_config),
+        faults: vec![
+            cut(1_500, 1, OpKind::Put, "log/", 13_000),
+            cut(1_500, 2, OpKind::Put, "leases/", 18_000),
+            cut(1_500, 3, OpKind::Put, "leases/", 18_000),
+            ScheduledFault {
+                at_ms: 3_000,
+                kind: restart,
+            },
+            cut(3_000, 1, OpKind::Get, "leases/", 9_000),
+        ],
+        ..SimConfig::default()
+    }
+}
+
+/// What waited for its chunk over two takeovers is in the log in the order in which
+/// it ran. (Each of these seeds failed before: a create of a name that was there,
+/// an unlink of one that was not, a row of a stream ahead of an earlier one.)
+#[test]
+fn rows_that_waited_over_two_takeovers_keep_their_order() {
+    for seed in [40, 50, 72, 84, 91, 99] {
+        let report = run_seed(seed, rows_wait_over_two_takeovers_config())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        // (A row that the tails of both epochs have.)
+        let in_both: u64 = report.stats.values().map(|s| s.tail_dedup).sum();
+        assert!(in_both > 0, "seed {seed}: vacuous");
+    }
+}
+
 /// `backup-hot` with the placement on over two directories the four
 /// nodes share unevenly (renames crossing between them): the root
 /// executes names in a directory before the placement delegates it, and
@@ -10459,6 +10574,8 @@ fn base_config(label: &str) -> SimConfig {
         "delegated-core-stall-root-recall-open" => delegated_core_stall_root_recall_open_config(),
         "placement-hot" => placement_hot_config(),
         "reclaimed-before-the-ship" => reclaimed_before_the_ship_config(),
+        "rows-wait-over-two-takeovers" => rows_wait_over_two_takeovers_config(),
+        "root-takes-its-lease-back" => root_takes_its_lease_back_config(),
         "delegated-fast-path" => delegated_fast_path_config(),
         "delegated-fast-path-unchecked" => delegated_fast_path_unchecked_config(),
         "backup-hot" => backup_hot_config(),
@@ -11272,6 +11389,9 @@ fn sweep_config() {
         std::sync::atomic::AtomicU64::new(0),
     ]);
     let guard_base_rises = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Own appends that a takeover moved, seeds with one, and those it gave back
+    // (`SWEEP-ORDER`).
+    let order_totals: std::sync::Arc<[std::sync::atomic::AtomicU64; 3]> = Default::default();
     // ADR-51 (keptfix): over the sweep's nodes, [kept unions installed, gates
     // rebuilt from the store at a re-adoption, seeds with one, tail rows
     // dropped past through (all), kept rows past a gap, then the tail rows by
@@ -11311,6 +11431,7 @@ fn sweep_config() {
         let guard_rises = guard_rises.clone();
         let probe_races = probe_races.clone();
         let kept_totals = kept_totals.clone();
+        let order_totals = order_totals.clone();
         let held_totals = held_totals.clone();
         let guard_base_rises = guard_base_rises.clone();
         let superseded = superseded.clone();
@@ -11583,6 +11704,10 @@ fn sweep_config() {
                         let sum = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
                             report.stats.values().map(f).sum()
                         };
+                        let moved = sum(|s| s.own_appends_moved);
+                        order_totals[0].fetch_add(moved, ord);
+                        order_totals[1].fetch_add((moved > 0) as u64, ord);
+                        order_totals[2].fetch_add(sum(|s| s.own_appends_returned), ord);
                         let readoptions = sum(|s| s.kept_readoptions);
                         let beyond = sum(|s| s.tail_beyond_gap_dropped);
                         kept_totals[0].fetch_add(sum(|s| s.kept_fetches_completed), ord);
@@ -12034,6 +12159,12 @@ fn sweep_config() {
         held_totals[8].load(ord),
         held_totals[9].load(ord),
         held_totals[10].load(ord),
+    );
+    eprintln!(
+        "SWEEP-ORDER {label}: own appends moved {} (in {} seeds), returned {}",
+        order_totals[0].load(ord),
+        order_totals[1].load(ord),
+        order_totals[2].load(ord),
     );
     eprintln!(
         "SWEEP-KEPT {label} seeds {}/{seeds}: unions installed {}, gates rebuilt at a re-adoption {} \
@@ -16086,7 +16217,7 @@ fn locks_client_rechecks_its_fence_after_the_watermark_wait_directed() {
 /// left the delegate's row in place, so the log shipped the later row first and
 /// broke node 3's program order. Fixed: the gate takes an own append that sits
 /// above such a row out as well, and the tail re-journals both in order
-/// (`Meta::appends_behind_own_committed_tx`).
+/// (`Meta::reship_plan_tx`).
 #[test]
 fn regression_a_self_reclaimed_tail_ships_in_the_tenures_order_seed_876() {
     let cfg = SimConfig {

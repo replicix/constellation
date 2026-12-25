@@ -958,3 +958,67 @@ impl Meta {
         Ok(new)
     }
 }
+
+/// A gate for tests: `proven` says which chunks S3 has, asked at each ship. The
+/// replica always counts as read to the log's head.
+#[cfg(any(test, feature = "test-util"))]
+pub struct TestGate<F>(pub F);
+
+#[cfg(any(test, feature = "test-util"))]
+impl<F: Fn(&ChunkHash) -> bool + Send + Sync> ShipGate for TestGate<F> {
+    fn proof(&self, hash: &ChunkHash) -> Proof {
+        match self.0(hash) {
+            true => Proof::Good(HonourMs(0)),
+            false => Proof::None,
+        }
+    }
+    fn proven(&self, _: &ChunkHash, _: HonourMs) {}
+    fn vouch(&self, _: &HashSet<ChunkHash>) -> Option<Round> {
+        None
+    }
+    fn vouched(&self, _: &HashSet<ChunkHash>, _: Round) {}
+    fn want_round(&self) {}
+    fn wants_round(&self) -> bool {
+        false
+    }
+    fn observed(&self, _: Round, _: Arc<HashSet<String>>, _: HonourMs) {}
+    fn look_failed(&self) {}
+    fn tailed(&self, _: u64) -> Option<HonourMs> {
+        Some(HonourMs(0))
+    }
+    fn note_tail(&self, _: HonourMs, _: u64) {}
+    fn chunk_list(&self, _: &ChunkHash) -> Option<Arc<Vec<ChunkHash>>> {
+        None
+    }
+    fn want_list(&self, _: &ChunkHash, _: WantList) {}
+    fn wanted_lists(&self) -> Vec<(ChunkHash, WantList)> {
+        Vec::new()
+    }
+    fn list_read(&self, _: &ChunkHash, _: Vec<ChunkHash>) {}
+    fn set_ship_bound(&self, _: Option<HonourMs>) {}
+    fn take_put_deadline(&self) -> Option<HonourMs> {
+        None
+    }
+    fn checks(&self) -> Vec<ChunkHash> {
+        Vec::new()
+    }
+    fn checked(&self, _: &ChunkHash) {}
+    fn held_back(&self, _: &[(Ino, ChunkHash)]) {}
+    fn pass_begins(&self) {}
+    fn can_ship(&self) {}
+    fn passed(&self, _: &[Ino]) {}
+    fn waiting(&self) -> Vec<Waiting> {
+        Vec::new()
+    }
+    fn hold(&self, _: Holder, _: ToHold) {}
+    fn unlisted(&self) -> Vec<Holder> {
+        Vec::new()
+    }
+    fn overdue(&self) -> Vec<(Holder, Vec<(Ino, ChunkHash)>)> {
+        Vec::new()
+    }
+    fn release(&self, _: Vec<Holder>) {}
+    fn holders(&self) -> Vec<Holder> {
+        Vec::new()
+    }
+}
