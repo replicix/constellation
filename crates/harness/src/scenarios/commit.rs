@@ -71,7 +71,7 @@ use super::m8::pct;
 use super::m9::{ack_of, cluster, node_id, unmount_all, wait_for_backup};
 use super::{eventually, lease_of};
 use crate::client::Client;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -85,10 +85,24 @@ fn samples() -> usize {
 
 /// `ACK_LATENCY_TOPOLOGIES` (e.g. `2,3`): run only these topologies, by
 /// number (G1 compares topology 3's delegate with topology 2's holder);
-/// unset, every topology the load profile allows.
-fn topologies() -> Option<Vec<u32>> {
-    let v = std::env::var("ACK_LATENCY_TOPOLOGIES").ok()?;
-    Some(v.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+/// unset, every topology the load profile allows. A name that isn't a number
+/// of `known`, the profile's topologies, or an empty list, is an error: the run
+/// would pass without having measured what was asked for.
+fn topologies(named: Option<&str>, known: &[u32]) -> Result<Option<Vec<u32>>> {
+    let Some(named) = named else {
+        return Ok(None);
+    };
+    named
+        .split(',')
+        .map(|t| match t.trim().parse() {
+            Ok(n) if known.contains(&n) => Ok(n),
+            _ => bail!(
+                "ACK_LATENCY_TOPOLOGIES={named:?}: {t:?} is not a topology of this load \
+                 profile, which has {known:?}"
+            ),
+        })
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 /// A topology's run: its rows for `n` samples per op and actor.
@@ -298,7 +312,13 @@ pub fn ack_latency(_seed: u64) -> Result<()> {
     let n = samples();
     let load = crate::load::label();
     let wan = load.as_deref() == Some("net-wan");
-    let only = topologies();
+    let known: &[u32] = if wan {
+        &[5, 7, 8]
+    } else {
+        &[1, 2, 3, 4, 6, 7, 9, 10]
+    };
+    let named = std::env::var("ACK_LATENCY_TOPOLOGIES").ok();
+    let only = topologies(named.as_deref(), known)?;
     let want = |t: u32| only.as_ref().is_none_or(|o| o.contains(&t));
     let mut all: Vec<Rows> = Vec::new();
     if wan {
@@ -917,4 +937,21 @@ fn topology_ack_s3(n: usize) -> Result<Rows> {
     })();
     unmount_all(&mut clients);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::topologies;
+
+    /// Fails before: a topology the load profile doesn't have was dropped, and
+    /// the scenario passed without a measurement.
+    #[test]
+    fn a_topology_that_would_not_run_is_an_error() {
+        let known = [1, 2, 7];
+        assert_eq!(topologies(None, &known).unwrap(), None);
+        assert_eq!(topologies(Some("2, 7"), &known).unwrap(), Some(vec![2, 7]));
+        for named in ["8", "2,8", "", "2,", "two"] {
+            assert!(topologies(Some(named), &known).is_err(), "{named:?}");
+        }
+    }
 }

@@ -642,6 +642,10 @@ pub fn run_matrix() -> Result<(Vec<MetaBenchReport>, Vec<RawS3Timing>)> {
     // without paying for the whole ~20-config matrix each attempt.
     if let Ok(only) = std::env::var("CONSTELLATION_METABENCH_ONLY") {
         configs.retain(|c| c.label.contains(&only));
+        anyhow::ensure!(
+            !configs.is_empty(),
+            "CONSTELLATION_METABENCH_ONLY={only:?} selects nothing"
+        );
     }
     let mut reports = Vec::with_capacity(configs.len());
     for cfg in &configs {

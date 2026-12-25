@@ -108,10 +108,14 @@ pub const LINUX_6_9: &str = "linux>=6.9";
 /// whose mount did not get `uring_zc` fails with the reason it logged.
 pub const FUSE_URING_ZERO_COPY: &str = "fuse-uring-zc";
 
+/// The far links of `CONSTELLATION_HARNESS_LOAD=net-wan` (a sticky grant goes to
+/// a far writer only).
+pub const NET_WAN: &str = "net-wan";
+
 /// Why a scenario's `requires` entry is not met on this host, or `None`.
 /// A binary is looked up on `PATH`; [`FUSE_URING`], [`FUSE_URING_ZERO_COPY`],
-/// [`CAP_SYS_ADMIN`] and [`LINUX_6_9`] are checked as what they name. Either way the scenario SKIPs loudly,
-/// naming the reason.
+/// [`CAP_SYS_ADMIN`], [`LINUX_6_9`] and [`NET_WAN`] are checked as what they name.
+/// Either way the scenario SKIPs loudly, naming the reason.
 pub fn missing(req: &str) -> Option<String> {
     match req {
         FUSE_URING => fuse_uring_unavailable(),
@@ -136,6 +140,8 @@ pub fn missing(req: &str) -> Option<String> {
         )),
         CAP_SYS_ADMIN => (!has_cap_sys_admin())
             .then(|| "requires CAP_SYS_ADMIN (run the harness as root)".to_string()),
+        NET_WAN => (crate::load::label().as_deref() != Some(NET_WAN))
+            .then(|| "requires CONSTELLATION_HARNESS_LOAD=net-wan".to_string()),
         LINUX_6_9 => {
             let release = kernel_release();
             (!kernel_at_least(&release, 6, 9))

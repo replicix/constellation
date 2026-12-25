@@ -777,13 +777,16 @@ lock scenarios (`ClusterLocks`), `fuse-inval-storm` and
 `git-under-flock-faults` (`FuseAbort`), `xattr-roundtrip` (`Xattrs`),
 `fallocate-sparse` (`Fallocate`, `SeekHole`), the open-orphan scenarios
 (`KeepOpenUnlinked`), `subtree-confinement` (`HardLinks`, `Xattrs`).
-`--without-cap <Cap>` (repeatable) runs as a frontend lacking that
+A run in which no scenario ran (an empty `--shard`, everything excluded or
+skipped) fails, whatever the reason, as does a scenario whose own filter
+(`ACK_LATENCY_TOPOLOGIES`, `NONOWNER_ONLY`, `NONOWNER_NODES`) names nothing to
+measure. `--without-cap <Cap>` (repeatable) runs as a frontend lacking that
 capability, to exercise the skip path and the parity wildcard without a
 second frontend:
 
 ```sh
 target/release/harness run xattr-roundtrip --without-cap Xattrs \
-    --results-json /tmp/r.json      # skipped: "requires capability Xattrs"
+    --results-json /tmp/r.json      # skipped: "requires capability Xattrs"; nothing ran: exit 1
 ```
 
 `Client` no longer shells out to `fusermount3` or calls `kill(2)`: unmount,

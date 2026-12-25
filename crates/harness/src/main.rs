@@ -650,6 +650,9 @@ fn run(opts: RunOpts) -> Result<()> {
         }
         None => selected,
     };
+    if selected.is_empty() {
+        bail!("no scenario selected: a run of none is not a pass");
+    }
 
     let mut report = RunResults::new(&lane, seed, shard).with_setup(backend, &frontend);
     report.load = constellation_harness::load::label();
@@ -808,6 +811,12 @@ fn run(opts: RunOpts) -> Result<()> {
         );
     } else if skipped.is_empty() {
         eprintln!("ALL SCENARIOS PASSED");
+    } else if skipped.len() == order.len() {
+        bail!(
+            "no scenario ran, {} skipped: {}",
+            skipped.len(),
+            skipped.join(", ")
+        );
     } else {
         eprintln!(
             "ALL RUN SCENARIOS PASSED ({} skipped: {})",

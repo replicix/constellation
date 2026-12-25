@@ -3377,16 +3377,6 @@ const HANDOVER_ENV: &[(&str, &str)] = &[
     ("CONSTELLATION_BACKUPS", "0"),
 ];
 
-/// The handover scenarios need the far links of `CONSTELLATION_HARNESS_LOAD=net-wan`
-/// (a sticky grant goes to a far writer only); off it they say so and pass.
-fn handover_needs_wan(name: &str) -> bool {
-    let wan = crate::load::label().as_deref() == Some("net-wan");
-    if !wan {
-        eprintln!("    {name}: runs only under CONSTELLATION_HARNESS_LOAD=net-wan (a sticky grant goes to a far writer); skipped");
-    }
-    wan
-}
-
 /// What one writing phase of [`sticky_handover_alternating`] saw: the files
 /// written, the latencies of the writes before the root's table named the new
 /// holder and after, and the time that took.
@@ -3426,9 +3416,6 @@ fn handovers_of(clients: &[Client]) -> Result<serde_json::Value> {
 /// write to its install are printed.
 pub fn sticky_handover_alternating(_seed: u64) -> Result<()> {
     const NAME: &str = "sticky-handover-alternating";
-    if !handover_needs_wan(NAME) {
-        return Ok(());
-    }
     let (_env, _root, mut clients, _) = cluster(NAME, &["a", "b", "c"], HANDOVER_ENV, 0)?;
     let result = (|| -> Result<()> {
         let (a, b, c) = (&clients[0], &clients[1], &clients[2]);
@@ -3612,9 +3599,6 @@ pub fn sticky_handover_alternating(_seed: u64) -> Result<()> {
 /// root asks nobody to hand `/h` over, however long it waits.
 pub fn sticky_handover_one_off(_seed: u64) -> Result<()> {
     const NAME: &str = "sticky-handover-one-off";
-    if !handover_needs_wan(NAME) {
-        return Ok(());
-    }
     let (_env, _root, mut clients, _) = cluster(NAME, &["a", "b", "c"], HANDOVER_ENV, 0)?;
     let result = (|| -> Result<()> {
         let (a, b, c) = (&clients[0], &clients[1], &clients[2]);

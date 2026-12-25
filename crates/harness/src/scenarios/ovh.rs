@@ -770,6 +770,10 @@ fn op_latency(name: &'static str, delegated: bool) -> Result<()> {
                 }
             }
         }
+        anyhow::ensure!(
+            !table.is_empty(),
+            "{name}: NONOWNER_ONLY and NONOWNER_NODES select nothing"
+        );
         for row in &table {
             eprintln!("    {name}: {row}");
         }
@@ -1099,10 +1103,6 @@ pub fn visibility_s3_latency(_seed: u64) -> Result<()> {
 /// may fail, and every database holds both rows on every node.
 pub fn sqlite_first_touch_latency(_seed: u64) -> Result<()> {
     const NAME: &str = "sqlite-first-touch-latency";
-    if !sqlite_available() {
-        eprintln!("    {NAME}: no sqlite3 on the host; skipped");
-        return Ok(());
-    }
     let lat = knob("SQLITE_LAT_MS", 150);
     let rounds = knob("SQLITE_ROUNDS", 50) as usize;
     let mut extra = PRODUCT_DEFAULTS.to_vec();
