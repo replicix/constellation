@@ -373,7 +373,10 @@ fn replay_seed() {
         Ok("barrier-forwarded-b") => barrier_forwarded_b_config(),
         Ok("barrier-forwarded-c") => barrier_forwarded_c_config(),
         Ok("far-root-writes-paused") => far_root_writes_paused_config(),
+        Ok("sticky-handover-cut") => sticky_handover_cut_config(),
         Ok("far-root-own-appends") => far_root_own_appends_config(),
+        Ok("far-root-deposed-own-rows") => far_root_deposed_with_own_rows_config(),
+        Ok("far-root-deposed-held-rows") => far_root_deposed_with_held_rows_config(),
         Ok("far-root-own-appends-dark") => far_root_own_appends_dark_config(),
         Ok("root-busy-backup-gap") => root_busy_backup_gap_config(),
         Ok("far-root-writes-shared") => far_root_writes_shared_config(),
@@ -2269,6 +2272,76 @@ fn far_root_own_appends_config() -> SimConfig {
     }
 }
 
+/// `config` with its clients and faults 3 s later. By then the root has measured
+/// its far peers for the whole far dwell, before which it takes no grant of its own
+/// (ADR-132), so its own stream runs in most seeds. The variant `+measured`. It does
+/// not move `writer_phases` or `trickle`: not for a handover configuration.
+fn once_measured(mut config: SimConfig) -> SimConfig {
+    const LATER_MS: u64 = 3_000;
+    let old = std::mem::take(&mut config.client_plan);
+    config.client_plan = (1..=config.nodes)
+        .map(|n| {
+            let (start, ops) = old
+                .iter()
+                .find(|(node, ..)| *node == n)
+                .map_or((0, usize::MAX), |(_, start, ops)| (*start, *ops));
+            (n, start + LATER_MS, ops)
+        })
+        .collect();
+    for fault in &mut config.faults {
+        fault.at_ms += LATER_MS;
+    }
+    config
+}
+
+/// The root alone writes `d1`, in its own stream, until it is cut off at 6 s; then
+/// the others write too, and one of them takes the lease. S3 is back at 15 s and
+/// the links at 20 s: the old root learns of the new one while rows of its own
+/// stream are still with it.
+fn far_root_deposed_with_own_rows_config() -> SimConfig {
+    let cut_link = |b| ScheduledFault {
+        at_ms: 6_000,
+        kind: FaultKind::Partition {
+            a: 1,
+            b,
+            for_ms: 14_000,
+        },
+    };
+    SimConfig {
+        dirs: vec!["d1".into()],
+        sticky_delegations: Vec::new(),
+        names: 12,
+        clients_per_node: 4,
+        ops_per_client: 60,
+        client_plan: vec![(1, 3_000, 60), (2, 7_000, 12), (3, 7_000, 12)],
+        faults: vec![
+            ScheduledFault {
+                at_ms: 6_000,
+                kind: FaultKind::CutS3 {
+                    node: 1,
+                    for_ms: 9_000,
+                },
+            },
+            cut_link(2),
+            cut_link(3),
+        ],
+        ..far_root_writes_config()
+    }
+}
+
+/// The same with few names and with chunks whose upload takes 12 s: rows of the
+/// root's own journal wait for them while its stream goes on under the same names,
+/// and the takeover rolls those rows back.
+fn far_root_deposed_with_held_rows_config() -> SimConfig {
+    SimConfig {
+        names: 4,
+        chunk_writes: 0.6,
+        chunk_write_nodes: vec![1],
+        upload_hold_ms: 12_000,
+        ..far_root_deposed_with_own_rows_config()
+    }
+}
+
 /// `far-root-own-appends` with S3 gone for every node, for longer than an
 /// op's deadline: nobody can take the lease over, no append ships, and an
 /// own-stream op that waits for one ends at its deadline.
@@ -2528,6 +2601,27 @@ fn sticky_handover_busy_patient_config() -> SimConfig {
     SimConfig {
         fast_inflight_ms: 3_000,
         ..sticky_handover_busy_config()
+    }
+}
+
+/// ADR-56: node 2 holds the subtree and goes on writing it a little while node 3
+/// comes to dominate it, and is cut off from the root for 3 s about when the root
+/// asks for the handover: what it answers meanwhile reaches the root afterwards. A
+/// root that grants node 3 the subtree without waiting for node 2's release row
+/// then has rows of two streams for it.
+fn sticky_handover_cut_config() -> SimConfig {
+    SimConfig {
+        writer_phases: vec![(3, 4_500, 14_000)],
+        trickle: vec![(2, 1_000, 14_000, 250)],
+        faults: vec![ScheduledFault {
+            at_ms: 6_500,
+            kind: FaultKind::Partition {
+                a: 1,
+                b: 2,
+                for_ms: 3_000,
+            },
+        }],
+        ..sticky_handover_ping_pong_config()
     }
 }
 
@@ -10188,7 +10282,10 @@ fn base_config(label: &str) -> SimConfig {
         "far" | "backup-far" => far_config(),
         "far-root-writes" => far_root_writes_config(),
         "far-root-writes-paused" => far_root_writes_paused_config(),
+        "sticky-handover-cut" => sticky_handover_cut_config(),
         "far-root-own-appends" => far_root_own_appends_config(),
+        "far-root-deposed-own-rows" => far_root_deposed_with_own_rows_config(),
+        "far-root-deposed-held-rows" => far_root_deposed_with_held_rows_config(),
         "far-root-own-appends-dark" => far_root_own_appends_dark_config(),
         "root-busy-backup-gap" => root_busy_backup_gap_config(),
         "far-root-writes-shared" => far_root_writes_shared_config(),
@@ -19500,6 +19597,7 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
             cross_ratio: 0.0,
             ..cfg
         },
+        "measured" => once_measured(cfg),
         // ADR-69: the table of streams a position can name is lowered to 1
         // or 2, so the sims' two or three delegates reach the nine-generation
         // overflow (`SimConfig::deps_cap`), and `depsnohold` is the negative
@@ -23727,43 +23825,45 @@ fn regression_locks_root_own_unlinked_partition_seed_1404() {
     });
 }
 
-/// `locks-root-own-unlinked-partition` seed 128 with the idle release on
-/// (`AUTHORITY_SIM_STICKY_IDLE_MS=1200`): the root took its own sticky stream
-/// on `d1` and moved node 1's exclusive grant on `lk1` into it; the stream
-/// grew by `d2`, and the root's move at the grow took every record of the
-/// generation from the table it shares with the stream (the grant again).
-/// The stream had installed that id once already and skipped the re-sent
-/// handoff: the grant was in no table, and the same step granted node 3
-/// `lk1` beside node 1's section (two exclusive holders).
-/// (ADR-87: with main's answers (`main_answers`): the fix moves seed 128 off the grow
-/// path, and no seed of 0..299 reaches it by default.)
-/// (The lease looks of a waiting lock request moved 23152 off the path: of
-/// 0..3,999 only 647 reaches it.)
-/// (The second recall of a lock grant whose record comes back took 647 off it,
-/// and 128 is on it again: one record is kept, and without the filter the run
-/// fails with a record taken from an inode the node's own stream serves. The lock,
-/// lease and epoch changes of 2026-12-24 moved 128 off: 647 is the only one of
-/// 0..3,999 on the path, and it fails without the filter.)
+/// The root writes `d1` and `d2`; the other nodes only take turns at one lock in
+/// `d1`. Every peer is far, so the root takes a grant of its own on one of the
+/// two and grows it by the other one, mostly while a lock in `d1` is held.
+fn locks_root_own_grows_config() -> SimConfig {
+    SimConfig {
+        clients_per_node: 3,
+        ops_per_client: 40,
+        dirs: vec!["d1".into(), "d2".into()],
+        sticky_delegations: Vec::new(),
+        lock_files: 1,
+        lock_ratio: 1.0,
+        lock_dir: Some("d1".into()),
+        lock_nodes: vec![2, 3],
+        lock_ios: (6, 20),
+        lock_io_ms: (40, 200),
+        faults: Vec::new(),
+        ..far_root_writes_config()
+    }
+}
+
+/// The root took its own sticky stream on `d1` and moved another node's
+/// exclusive lock in it into the stream; then the stream grew by `d2`, and the
+/// root's move at the grow took every record of the generation from the table
+/// it shares with the stream, that lock again. The stream had installed it once
+/// already and skipped the re-sent handoff: the lock was in no table, and the
+/// same step granted it to a second node. The move leaves the stream's own
+/// records in place now (`LockTables::take_where_outside_not_of_gen`). Without
+/// that, the seeds that reach the case (17 of these 30) end with two holders.
 #[test]
-fn regression_locks_root_own_unlinked_partition_idle_seed_647() {
-    // (s4fence: the simulation's renewal cap of non-stealable generations is
-    // off here, the schedule seed 647 reaches the path on. That configuration
-    // violates check D20 (the renewal period equals the fence's window), which
-    // no label may: do not copy `uncapped_renewals` for a new pin.)
-    let config = main_answers(uncapped_renewals(SimConfig {
-        sticky_idle_ms: Some(1_200),
-        ..locks_root_own_unlinked_partition_config(true)
-    }));
-    let report = run_seed(647, config).unwrap_or_else(|e| {
-        panic!(
-            "locks-root-own-unlinked-partition seed 647: {e}\n  replay with \
-             AUTHORITY_SIM_CONFIG=locks-root-own-unlinked-partition \
-             AUTHORITY_SIM_STICKY_IDLE_MS=1200"
-        )
-    });
-    // The grow's take left the stream's own record in place: the path ran.
-    let kept: u64 = report.stats.values().map(|s| s.lock_move_kept_of_gen).sum();
-    assert!(kept >= 1, "the grow kept no record of the stream: {kept}");
+fn a_root_that_grows_its_own_grant_keeps_the_locks_in_it() {
+    let mut reached = 0;
+    for seed in 0..30 {
+        let report = run_seed(seed, locks_root_own_grows_config())
+            .unwrap_or_else(|e| panic!("locks_root_own_grows_config, seed {seed}: {e}"));
+        // The grow's take left the stream's own record in place.
+        let kept: u64 = report.stats.values().map(|s| s.lock_move_kept_of_gen).sum();
+        reached += u32::from(kept > 0);
+    }
+    assert!(reached >= 5, "only {reached} of 30 seeds reached the case");
 }
 
 /// Every operation is a lock turn on a file of `d1` (node 2's). The root takes
@@ -28538,29 +28638,40 @@ fn a_busy_root_confirms_nothing_on_its_disk_alone_beside_a_backup() {
 }
 
 /// ADR-55 amended: the root's own stream answers no op that rests on another
-/// stream's row before that row has shipped. On these seeds of
-/// `far-root-own-appends` it did, and the next root refused the stream for
-/// lacking the row (the causal cut); with the rule taken out they still do.
+/// stream's row before that row has shipped. With the rule taken out it does, and
+/// the next root refuses the stream for lacking the row (the causal cut), in 16 of
+/// the seeds 0..100 of this arrangement; these are some of them.
 #[test]
-fn the_own_stream_rests_on_no_unshipped_append_seeds_23_27_40_46() {
-    let mut held = 0;
-    for seed in [23, 27, 40, 46] {
-        let r = run_seed(seed, far_root_own_appends_config()).unwrap_or_else(|e| {
-            panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG=far-root-own-appends")
-        });
-        assert!(
-            r.root_own_core[1] > 0,
-            "seed {seed}: the root answered nothing in its own stream"
-        );
-        held += r.stats.values().map(|st| st.deps_capped).sum::<u64>();
+fn the_own_stream_rests_on_no_unshipped_append() {
+    let (mut reached, mut held, mut caught) = (0, 0, 0);
+    for seed in [19, 23, 24, 27, 35, 40, 45, 48] {
+        let config = once_measured(far_root_own_appends_config());
         let without = SimConfig {
             ignore_unshipped_appends: true,
-            ..far_root_own_appends_config()
+            ..config.clone()
         };
-        let e = run_seed(seed, without).expect_err("the control passes");
-        assert!(e.contains("causal cut:"), "seed {seed}, the control: {e}");
+        let r = run_seed(seed, config).unwrap_or_else(|e| {
+            panic!(
+                "seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=far-root-own-appends+measured"
+            )
+        });
+        reached += u32::from(r.root_own_core[1] > 0);
+        held += r.stats.values().map(|st| st.deps_capped).sum::<u64>();
+        if let Err(e) = run_seed(seed, without) {
+            assert!(e.contains("causal cut:"), "seed {seed}, the control: {e}");
+            caught += 1;
+        }
     }
+    assert!(
+        reached >= 5,
+        "the root answered in its own stream in {reached} of 8 seeds only"
+    );
     assert!(held > 0, "the rule never held an op");
+    assert!(
+        caught >= 3,
+        "only {caught} of 8 seeds fail without the rule"
+    );
 }
 
 /// S3 gone for longer than an op's deadline: the held ops end, each at its
@@ -28580,140 +28691,155 @@ fn an_own_op_held_for_an_append_ends_at_its_deadline() {
     assert!(held > 0, "the rule never held an op");
 }
 
+/// A fault planted in the root's own stream, and the check written for it.
+struct RootOwnControl {
+    name: &'static str,
+    /// The arrangement, without the fault.
+    clean: SimConfig,
+    plant: fn(&mut SimConfig),
+    seeds: &'static [u64],
+    /// So many of the seeds at least fail with the fault.
+    caught: usize,
+    /// The checks that may name it.
+    expect: &'static [&'static str],
+}
+
 /// Plan 46 M1.3 step 9, the negative controls (test 19): each fault fails the
-/// oracle it is written for.
-/// - `root_sticky_on_slash`: `no_grant_on_root_dir`.
-/// - `deposed_root_strands_own_stream`: a deposed root's takeover strands the
-///   rows of its own stream; I5 keys a rolled-back `Final` row on its origin
-///   `(gen, idx)` of the root's own generation, replayed by rid or not (the
-///   meta-level store test `a_deposed_roots_own_stream_rows_are_neither_stranded_nor_member_copied`
-///   pins the same fault at the store).
-/// - `root_executes_under_own_grant`: the root's own path runs a key of its
-///   live stream in its own journal beside the stream's.
-/// - `own_stream_honours_on_record`: R-H without part (b), on
-///   `far-root-writes-held-own`: the deposed root resumes a stream row whose
-///   root-row premise the takeover rolled back; the witnessed check or
-///   `own_stream_observed_rolled_back` fails the run.
+/// check it is written for, and without it every seed passes and most use the
+/// root's own stream. The root takes a grant of its own only once it has measured
+/// all its peers as far (ADR-132), so every arrangement starts after that
+/// ([`once_measured`], or its own start). How many of the seeds 0..100 fail:
+/// - `root_sticky_on_slash`, the placement may grant `/`: 100.
+/// - `root_executes_under_own_grant`, the root's own path runs a key of its live
+///   stream in its own journal beside the stream's: 92, all that have a grant.
+/// - `deposed_root_strands_own_stream`, a deposed root rolls back the answered
+///   rows of its own stream with the root's: 81, all in which it still has such
+///   rows when it recovers (the store test
+///   `a_deposed_roots_own_stream_rows_are_neither_stranded_nor_member_copied`
+///   pins the same fault).
+/// - `own_stream_honours_on_record`, R-H without part (b): the stream answers on a
+///   row of the root's that the takeover rolls back: 6, the seeds here.
 ///
-/// (ADR-87: `deposed_root_strands_own_stream` and `own_stream_honours_on_record` run
-/// with main's answers (`main_answers`): the answers a peer gets before the log has
-/// the row are what the deposed root's rolled-back rows are seen through, and the
-/// new peer-answer oracles would otherwise speak first.)
-///
-/// The two ADR-55 controls set `echo_scope_before_adr88` too: ADR-88 binds
-/// every executor by the echo, the root's own stream among them, which
-/// closes the window both need (without it, none of seeds 0..250 fails
-/// either control on the ADR-88 tree).
+/// They run with the answers of the product. `main_answers` and
+/// `echo_scope_before_adr88`, which the last two needed on their old arrangements,
+/// change none of the seeds that fail here.
 #[test]
 fn the_root_own_controls_fail_the_oracles() {
-    let controls: [(&str, SimConfig, &[&str]); 4] = [
-        (
-            "root_sticky_on_slash",
-            SimConfig {
-                root_sticky_on_slash: true,
+    let controls = [
+        RootOwnControl {
+            name: "root_sticky_on_slash",
+            clean: once_measured(SimConfig {
                 // (Nodes 2 and 3 only read: the root dominates `/`.)
                 reader_nodes: vec![2, 3],
                 client_plan: vec![(2, 500, 12), (3, 500, 12)],
                 sticky_delegations: Vec::new(),
                 ..far_root_writes_config()
-            },
-            &["no_grant_on_root_dir", "no_grant_on_root_dir"],
-        ),
-        (
-            "deposed_root_strands_own_stream",
-            main_answers(SimConfig {
-                deposed_root_strands_own_stream: true,
-                echo_scope_before_adr88: true,
-                ..far_root_writes_paused_config()
             }),
-            &[
-                "deposed_root_strands_own_stream",
-                "deposed_root_strands_own_stream",
-            ],
-        ),
-        (
-            "root_executes_under_own_grant",
-            SimConfig {
-                root_executes_under_own_grant: true,
-                ..far_root_writes_shared_config()
-            },
-            &[
-                "root_path_executes_own_stream",
-                "root_path_executes_own_stream",
-                "I2",
-                "I1",
-            ],
-        ),
-        (
-            "own_stream_honours_on_record",
-            main_answers(SimConfig {
-                own_stream_honours_on_record: true,
-                echo_scope_before_adr88: true,
-                ..far_root_writes_held_own_config()
-            }),
-            &[
+            plant: |c| c.root_sticky_on_slash = true,
+            seeds: &[0, 1, 2, 3, 4, 5],
+            caught: 4,
+            expect: &["no_grant_on_root_dir"],
+        },
+        RootOwnControl {
+            name: "root_executes_under_own_grant",
+            clean: once_measured(far_root_writes_shared_config()),
+            plant: |c| c.root_executes_under_own_grant = true,
+            seeds: &[0, 1, 2, 3, 4, 5],
+            caught: 4,
+            expect: &["root_path_executes_own_stream"],
+        },
+        RootOwnControl {
+            name: "deposed_root_strands_own_stream",
+            clean: far_root_deposed_with_own_rows_config(),
+            plant: |c| c.deposed_root_strands_own_stream = true,
+            seeds: &[1, 2, 3, 5, 6, 7, 8, 9, 10],
+            caught: 5,
+            expect: &["acked_at_or_below_cut", "acked_never_replayed"],
+        },
+        RootOwnControl {
+            name: "own_stream_honours_on_record",
+            clean: far_root_deposed_with_held_rows_config(),
+            plant: |c| c.own_stream_honours_on_record = true,
+            seeds: &[3, 13, 41, 44, 45, 54],
+            caught: 2,
+            expect: &[
                 "took effect in the log but the spec refuses it",
                 "own_stream_observed_rolled_back",
-                "but no state in its window",
             ],
-        ),
+        },
     ];
-    for (name, config, expect) in controls {
-        let (mut failed, mut named) = (0, 0);
-        // (ADR-88's stamps before the first forward: no seed of 0..250 fails the
-        // deposed control any more, with the knob too; 507 is the first of
-        // 250..4,000 that does. A stranded sticky holder's lease read moved the
-        // schedules again: 131 was the first of 0..4,000 that did; with own ops
-        // that wait for the root's unshipped appends, 56 is.)
-        let seeds = if name == "deposed_root_strands_own_stream" {
-            56..57
-        } else {
-            0..250
-        };
-        for seed in seeds {
-            if let Err(e) = run_seed(seed, config.clone()) {
+    for control in controls {
+        let RootOwnControl { name, clean, .. } = &control;
+        let (mut reached, mut caught) = (0, 0);
+        for &seed in control.seeds {
+            let r = run_seed(seed, clean.clone())
+                .unwrap_or_else(|e| panic!("{name} seed {seed} fails without the fault: {e}"));
+            reached += usize::from(r.root_own_core[1] > 0);
+            let mut planted = clean.clone();
+            (control.plant)(&mut planted);
+            if let Err(e) = run_seed(seed, planted) {
                 assert!(
-                    expect.iter().any(|x| e.contains(x)),
+                    control.expect.iter().any(|x| e.contains(x)),
                     "{name} seed {seed} failed something else: {e}"
                 );
-                failed += 1;
-                // (The first oracle named is the one the fault is written for;
-                // for the loss of an answered row, any of its forms.)
-                named += usize::from(e.contains(expect[0]) || e.contains(expect[1]));
+                caught += 1;
             }
         }
-        assert!(failed > 0, "{name}: no seed failed an oracle");
-        assert!(named > 0, "{name}: no seed failed {}", expect[0]);
+        assert!(
+            2 * reached > control.seeds.len(),
+            "{name}: the root answered in its own stream in {reached} seeds only"
+        );
+        assert!(
+            caught >= control.caught,
+            "{name}: caught in {caught} seeds only"
+        );
     }
 }
 
+/// I5's own check of the root's stream (`I5 deposed_root_strands_own_stream`): the
+/// checks on the peers' answers and on the cut find the same rows first, so they
+/// only count here.
+#[test]
+fn the_rollback_check_names_a_deposed_roots_own_rows() {
+    let config = SimConfig {
+        deposed_root_strands_own_stream: true,
+        peer_answer_oracles_report_only: true,
+        cut_mode: sim::cut::CutMode::Report,
+        ..far_root_deposed_with_own_rows_config()
+    };
+    let mut named = 0;
+    for seed in [1, 2, 3, 5, 6, 7] {
+        if let Err(e) = run_seed(seed, config.clone()) {
+            named += u32::from(e.contains("I5 deposed_root_strands_own_stream"));
+        }
+    }
+    assert!(
+        named >= 2,
+        "I5 named the rolled back rows in {named} of 6 seeds"
+    );
+}
+
 /// The oracle `own_stream_observed_rolled_back` itself: with the control
-/// `own_stream_honours_on_record`, seeds 1029 and 1496 of
-/// `far-root-writes-held-own` fail by it (a `Final` answer of the root's own
-/// stream saw an effect the deposition rolled back), and the same seeds pass
-/// without the knob. The control sets `echo_scope_before_adr88` too: ADR-88's
-/// echo at the root's own stream closes the window it needs (4 of seeds
-/// 0..100,000 failed without it on the ADR-88 tree).
+/// `own_stream_honours_on_record` this seed fails by it (a `Final` answer of the
+/// root's own stream saw an effect the deposition rolled back), and passes without
+/// the knob.
 #[test]
 fn the_own_stream_observer_oracle_fails_the_control_seeds() {
-    for seed in [1029u64, 1496] {
-        let e = run_seed(
-            seed,
-            main_answers(SimConfig {
-                own_stream_honours_on_record: true,
-                echo_scope_before_adr88: true,
-                ..far_root_writes_held_own_config()
-            }),
-        )
-        .err()
-        .unwrap_or_else(|| panic!("seed {seed} passed with the knob"));
-        assert!(
-            e.contains("own_stream_observed_rolled_back"),
-            "seed {seed} failed something else: {e}"
-        );
-        run_seed(seed, far_root_writes_held_own_config())
-            .unwrap_or_else(|e| panic!("seed {seed} fails without the knob: {e}"));
-    }
+    let seed = 13;
+    let clean = far_root_deposed_with_held_rows_config();
+    let e = run_seed(
+        seed,
+        SimConfig {
+            own_stream_honours_on_record: true,
+            ..clean.clone()
+        },
+    )
+    .expect_err("passes with the knob");
+    assert!(
+        e.contains("own_stream_observed_rolled_back"),
+        "seed {seed} failed something else: {e}"
+    );
+    run_seed(seed, clean).unwrap_or_else(|e| panic!("seed {seed} fails without the knob: {e}"));
 }
 
 /// ADR-55 D3: a refusal of the root's own stream that rests only on rows an
@@ -32787,27 +32913,16 @@ fn ackfix_loss_cells_fire_under_the_negative_control() {
     }
 }
 
-/// ADR-87 (review S-4): the controls whose arm above runs `main_answers` fire
-/// on the DEFAULT config too, on other seeds: the injected bug is not hidden
-/// by the fix's answers. Pinned from the finder over seeds 0..2000 with the
-/// knob and no `main_answers` (hits out of 2,000, each seed failing the
-/// oracle named and passing without the knob):
-/// - `handover_grants_before_release`: 3 (864, 1917, 1997; none of the seeds
-///   0..120 the control's own test runs),
-/// - `deposed_root_strands_own_stream`: 4 (1043, 1289, 1656, 1979),
-/// - `own_stream_honours_on_record`: 9 (95, 223, 594, 997, ...; 3 more seeds
-///   fail `acked_never_replayed` first),
-/// - `root_ignores_touched` (`sticky-ttl`): 1,111.
+/// ADR-87 (review S-4): the controls whose own test runs `main_answers` fire on
+/// the product's answers too: the injected bug is not hidden by the fix's answers.
+/// Each seed passes without the knob. How many fail with it:
+/// - `handover_grants_before_release`: 32 of the seeds 0..100 of
+///   [`sticky_handover_cut_config`] (3 of 2,000 on the ping-pong of its own test,
+///   and those moved with every change of the schedules),
+/// - `root_ignores_touched` (`sticky-ttl`): 1,111 of 2,000.
 ///
-/// A control that fires on no seed of 2,000 under the fix would be recorded as
-/// "masked by ADR-87, count N/2000" and not weakened; none is.
-/// (the rebase onto ADR-87's answers and ADR-88 moved seeds 1043 and 1289 of
-/// `deposed_root_strands_own_stream` off the path: 60 and 215 of 0 to 1,499
-/// took their places; it moved seed 1 of `root_ignores_touched` to an I1r
-/// failure no expected oracle names: 2 of 0 to 119 took its place.)
-/// (A lease read for the rows of a restarted holder moved seed 215 of
-/// `deposed_root_strands_own_stream` off the path: 930 takes its place. Of 0 to
-/// 3,999 the oracle fired in 4 seeds before and in 5 after.)
+/// The controls of the root's own stream run on the product's answers alone
+/// ([`the_root_own_controls_fail_the_oracles`]).
 #[test]
 fn the_controls_also_fire_under_the_fixes_answers() {
     type Pin = (
@@ -32817,15 +32932,15 @@ fn the_controls_also_fire_under_the_fixes_answers() {
         &'static [u64],
         &'static [&'static str],
     );
-    let pins: [Pin; 4] = [
+    let pins: [Pin; 2] = [
         (
             "handover_grants_before_release",
             SimConfig {
                 handover_grants_before_release: true,
-                ..sticky_handover_ping_pong_config()
+                ..sticky_handover_cut_config()
             },
-            sticky_handover_ping_pong_config(),
-            &[864, 1997],
+            sticky_handover_cut_config(),
+            &[2, 5, 10, 11, 15],
             // (A debug build trips `Meta`'s `debug_assert` on the same
             // condition, shipping a row of an unlisted generation, before
             // the oracle reads it: `I2c unjustified_ships` in release.)
@@ -32834,26 +32949,6 @@ fn the_controls_also_fire_under_the_fixes_answers() {
                 "shipping own delegate row",
                 "did not reach quiescence",
             ],
-        ),
-        (
-            "deposed_root_strands_own_stream",
-            SimConfig {
-                deposed_root_strands_own_stream: true,
-                ..far_root_writes_paused_config()
-            },
-            far_root_writes_paused_config(),
-            &[525, 930],
-            &["deposed_root_strands_own_stream"],
-        ),
-        (
-            "own_stream_honours_on_record",
-            SimConfig {
-                own_stream_honours_on_record: true,
-                ..far_root_writes_held_own_config()
-            },
-            far_root_writes_held_own_config(),
-            &[95, 223],
-            &["took effect in the log but the spec refuses it"],
         ),
         (
             "root_ignores_touched",

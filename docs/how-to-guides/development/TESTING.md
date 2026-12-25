@@ -6336,13 +6336,14 @@ demonstrates is the one that speaks. The pinned seeds and expected error text
 are unchanged; no oracle is relaxed in a default configuration. Use it for
 any new control of this kind rather than setting the knob alone.
 
-Each of these controls also fires on the default configuration, on other
-seeds, so the fix's answers do not hide the injected bug
+Each of these controls also fires on the default configuration, so the fix's
+answers do not hide the injected bug
 (`the_controls_also_fire_under_the_fixes_answers`: `handover_grants_before_release`
-3 of 2,000 seeds, `deposed_root_strands_own_stream` 4, `own_stream_honours_on_record`
-9, `root_ignores_touched` 1,111; each pinned seed
-passes without the knob). A control that fired on no seed of 2,000 would be
-recorded as "masked by ADR-87" with its count, not weakened. When the client cap
+in 32 of 100 seeds of `sticky-handover-cut`, `root_ignores_touched` in 1,111 of
+2,000 of `sticky-ttl`; `the_root_own_controls_fail_the_oracles` for the root's own
+stream; each pinned seed passes without the knob). A control that fired on no
+seed of 2,000 would be recorded as "masked by ADR-87" with its count, not
+weakened. When the client cap
 ("a client op was never answered ...") is what ends a run, its failure carries
 what the leave and operator oracles had already recorded ("already recorded:
 ..."), so `a_leave_that_keeps_the_grants_fails_the_run` fails by the oracle's own
@@ -6859,11 +6860,10 @@ splice lines under threads).
 
 Control arm knob: `Config::echo_scope_before_adr88` (test-only; the sim's
 `AUTHORITY_SIM_ECHO_SCOPE_BEFORE_ADR88`; the engine never sets it) makes the
-echo bind only what it bound before DF4. The ADR-55 controls
-(`the_root_own_controls_fail_the_oracles`' deposed-root and own-stream arms,
-`the_own_stream_observer_oracle_fails_the_control_seeds`) set it: DF4's echo
-masks the fault they inject, and the control arm exists to prove the oracle
-still detects that fault.
+echo bind only what it bound before DF4. The two ADR-55 controls that used it
+(a deposed root that strands its own stream, a stream honoured on its record
+alone) no longer need it: `the_root_own_controls_fail_the_oracles` runs them on
+arrangements of their own, with the product's answers.
 
 ### Own-stream ops beside appends that cannot ship (ADR-55 amendment)
 
@@ -6879,6 +6879,12 @@ still detects that fault.
   client never gets the reply. (Each failing seed attributed by its trace; the
   schedules move with every change of the rule, and a few seeds with them.) Until
   they are fixed, judge this label by failure class.
+- `far-root-deposed-own-rows`: the root alone writes `d1` in its own stream, then
+  loses S3 for 9 s and its links for 14 s, and a peer takes the lease: it learns of
+  the new root while answered rows of its stream are still with it (100 of 100
+  seeds use the stream). `far-root-deposed-held-rows` is the same with chunks that
+  take 12 s to upload, so rows of the root's own journal are rolled back beside the
+  stream.
 - `far-root-own-appends-dark`: S3 is gone for every node for longer than an op's
   deadline, so a waiting op ends at its deadline. Not green either: the same
   19 of 2,000 seeds fail before and after the rule, all by that missing reply.
@@ -6886,7 +6892,7 @@ still detects that fault.
 `SimConfig::ignore_unshipped_appends` takes the rule out (the control). Every run
 also fails if a node holds an own op by the rule that no armed deadline ends.
 
-Tests: `the_own_stream_rests_on_no_unshipped_append_seeds_23_27_40_46` (with the
+Tests: `the_own_stream_rests_on_no_unshipped_append` (with the
 control) and `an_own_op_held_for_an_append_ends_at_its_deadline` (sim);
 `root_own_sticky::*append*` and
 `a_deposition_takes_back_no_answered_op_of_the_own_stream` (core);

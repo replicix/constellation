@@ -830,13 +830,11 @@ pub struct Config {
     /// (R-H without its second half). A deposition then rolls such a row
     /// back after the stream's rows: I5 / the per-key order must fail the run.
     pub own_stream_honours_on_record: bool,
-    /// Fault injection for the simulation's negative controls (never set by
-    /// the engine): the echo binds only what it bound before ADR-88 (DF4), a
-    /// peer's forward under this node's non-stealable designation while it
-    /// holds no unexpired lease. ADR-88 binds every executor, the root's
-    /// own sticky stream among them, which takes away the window the
-    /// ADR-55 controls (`deposed_root_strands_own_stream`,
-    /// `own_stream_honours_on_record`) need; they set this as well.
+    /// Fault injection for the simulation (never set by the engine): the echo
+    /// binds only what it bound before ADR-88 (DF4), a peer's forward under this
+    /// node's non-stealable designation while it holds no unexpired lease. ADR-88
+    /// binds every executor, the root's own sticky stream among them. No test sets
+    /// it any more: the ADR-55 controls reach their case without it.
     pub echo_scope_before_adr88: bool,
 }
 
