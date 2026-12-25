@@ -1252,6 +1252,74 @@ fn a_scratch_file_renamed_over_the_same_content_keeps_its_mode() {
     assert_eq!(code(c.lookup(scratch, "f")), Code::NotFound);
 }
 
+/// `mv -n tmp/f out` ended in doubt, and its publish had run: `tmp/f` has a
+/// number of its own then. More is written to it, and it is moved again, twice:
+/// `out` is there, and both files keep what they have. (The number is what keeps
+/// them apart here. That a publish with the number of `out` does not take a
+/// changed file for its own work is tested with the store.)
+#[test]
+fn a_scratch_file_written_since_its_failed_rename_is_not_dropped_by_the_next() {
+    let c = client();
+    let scratch = c.mkdir(ROOT_INO, "tmp").unwrap().attr.ino;
+    let mark = SetXattrFlags::default();
+    c.setxattr(scratch, constellation_meta::SCRATCH_XATTR, b"1", mark)
+        .unwrap();
+    let (e, o) = c.create(scratch, "f").unwrap();
+    let ino = e.attr.ino;
+    c.write(ino, o.fh, 0, b"first").unwrap();
+    c.close(ino, o.fh).unwrap();
+    // The first rename: its publish runs, and it does not hear of that.
+    let to = c._meta.allocate_ino(scratch).unwrap();
+    let begun = c._meta.scratch_publish_begin(scratch, "f", ino, to);
+    let (frozen, publish) = begun.unwrap().unwrap();
+    let published = frozen.manifest.unwrap();
+    (c._meta)
+        .publish_file(
+            ROOT_INO,
+            "out",
+            ino,
+            0o644,
+            1000,
+            1000,
+            1,
+            &published,
+            5,
+            &[],
+            true,
+        )
+        .unwrap();
+    drop(publish);
+
+    let private = c.lookup(scratch, "f").unwrap().attr.ino;
+    assert_ne!(private, ino, "one number for two files");
+    let o = c.open(private, OpenFlags::WRITE).unwrap();
+    c.write(private, o.fh, 5, b" and more").unwrap();
+    c.close(private, o.fh).unwrap();
+    let written = c._meta.scratch_manifest(private).unwrap();
+    assert_ne!(written.as_ref(), Some(&published), "setup: nothing new");
+    for time in ["second", "third"] {
+        let again = Blocking::run(|r| {
+            c.view.rename(
+                &c.cx(OpKind::Rename),
+                scratch,
+                Name::new("f"),
+                ROOT_INO,
+                Name::new("out"),
+                RenameFlags::NOREPLACE,
+                constellation_vfs::Unit(r),
+            )
+        });
+        assert_eq!(code(again), Code::Exists, "{time}");
+        let kept = c._meta.scratch_lookup(scratch, "f").unwrap();
+        let kept = kept.expect("the written file is gone").ino;
+        assert_ne!(kept, ino, "{time}: one number for two files");
+        assert_eq!(c._meta.scratch_manifest(kept).unwrap(), written, "{time}");
+        let out = c._meta.lookup(ROOT_INO, "out").unwrap().unwrap().ino;
+        assert_eq!(out, ino, "{time}");
+        assert_eq!(c._meta.manifest(ino).unwrap().as_ref(), Some(&published));
+    }
+}
+
 /// Whether a directory is a scratch one cannot be read: the op fails, in
 /// neither namespace. Fails before: it ran in the shared one, for every node.
 #[test]

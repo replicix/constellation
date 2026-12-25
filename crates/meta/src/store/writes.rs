@@ -808,13 +808,8 @@ impl Meta {
         let mut delta_bytes: i64 = 0;
         let mut delta_files: i64 = 0;
         if let Some(old) = ns::get_dentry_record(&tx, &self.ns, parent, name)? {
-            if noreplace {
-                // This very publish, already executed (a retry): done.
-                return if old.ino == ino {
-                    Ok(())
-                } else {
-                    Err(MetaError::Exists)
-                };
+            if noreplace && old.ino != ino {
+                return Err(MetaError::Exists);
             }
             let Some(old_rec) = ns::get_inode_record(&tx, &self.ns, old.ino)? else {
                 return Err(MetaError::NoEnt(old.ino));
@@ -840,9 +835,18 @@ impl Meta {
                 let mut wanted = xattrs.to_vec();
                 have.sort();
                 wanted.sort();
-                if have == wanted {
+                // (Under `noreplace` it is this very file, already published:
+                // done, unless it has been touched since.)
+                if have == wanted && (!noreplace || old_rec.attrs.mtime_ns == mtime_ns) {
                     return Ok(());
                 }
+            }
+            if noreplace {
+                // Written to since, there or in the scratch directory: two
+                // files by now. The caller keeps its own. (A second barrier:
+                // a publish in doubt gives the private file an inode number
+                // of its own.)
+                return Err(MetaError::Exists);
             }
             let t = now_ns();
             ns::remove_dentry(&mut tx, &self.ns, dirty, parent, name, old.ino)?;

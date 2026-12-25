@@ -1462,6 +1462,48 @@ mod tests {
         assert_eq!(ino_at(&m, ROOT_INO, "free"), Some(ino));
     }
 
+    /// The publish of a `mv -n` had run though the `mv` failed. Sent again
+    /// with a file that is not the same any more, it finds the name taken, and
+    /// changes nothing.
+    #[test]
+    fn publish_noreplace_does_not_take_a_changed_file_for_its_own_retry() {
+        let m = Meta::open_in_memory().unwrap();
+        let publish_as = |ino: Ino, mode: u32, mtime_ns: i64, manifest: &[u8], xattrs: &[&str]| {
+            let op = MutateOp::Publish {
+                ino,
+                parent: ROOT_INO,
+                name: "f".into(),
+                mode,
+                uid: 0,
+                gid: 0,
+                mtime_ns,
+                manifest: manifest.to_vec(),
+                size: manifest.len() as u64,
+                xattrs: (xattrs.iter().map(|k| (k.to_string(), b"1".to_vec()))).collect(),
+                noreplace: true,
+            };
+            execute(&m, &op, None).map(|records| records.len())
+        };
+        let ino = (1 << 40) | 7;
+        let publish = |mode, mtime_ns, manifest: &[u8], xattrs: &[&str]| {
+            publish_as(ino, mode, mtime_ns, manifest, xattrs)
+        };
+        assert!(publish(0o644, 1, b"M", &["user.a"]).unwrap() > 0);
+        assert_eq!(publish(0o644, 1, b"M", &["user.a"]).unwrap(), 0);
+        for changed in [
+            publish(0o644, 1, b"MORE", &["user.a"]),
+            publish(0o600, 1, b"M", &["user.a"]),
+            publish(0o644, 2, b"M", &["user.a"]),
+            publish(0o644, 1, b"M", &[]),
+            // Another file is another file, also if nothing tells them apart.
+            publish_as(ino + 1, 0o644, 1, b"M", &["user.a"]),
+        ] {
+            assert_eq!(changed.unwrap_err().code(), Code::Exists);
+        }
+        assert_eq!(ino_at(&m, ROOT_INO, "f"), Some(ino));
+        assert_eq!(m.manifest(ino).unwrap().as_deref(), Some(&b"M"[..]));
+    }
+
     /// A file published over one with the same content is skipped only if the
     /// owner, the mode and the xattrs are the same too. Else it takes the
     /// place of the other, as after any rename.
