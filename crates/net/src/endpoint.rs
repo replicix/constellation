@@ -51,6 +51,19 @@ pub(crate) const PROBE_WINDOW: Duration = Duration::from_secs(3);
 /// provably up right now, so its QUIC stack answers on a live old
 /// connection well within this.
 const RESTART_PROBE_WINDOW: Duration = Duration::from_secs(2);
+/// Path ids of a connection: one for each of the 32 addresses a peer may
+/// name (iroh's limit, a test compares the two), the relay, and a reserve. The
+/// ids are then all known to both ends from the start. With iroh's own 8,
+/// two hosts with 8 or more addresses use them up; the selected path then
+/// takes an id that has just become free, and iroh closes the last working
+/// path before the peer knows how to answer on it. The connection stays
+/// silent.
+///
+/// Both ends need it: the smaller number counts. A new connection sends
+/// 5 KB more in each direction for it (the first answer comes about 100 ms
+/// later at 256 kbit/s and 0.6 s later at 64 kbit/s, and no later from
+/// 1 Mbit/s up) and holds 58 KB more memory at each end.
+const MAX_PATHS: u32 = 40;
 /// How long a connection may be without an open path before it is closed,
 /// so that the next request dials afresh. Its last path was ended by the
 /// peer, and nothing can be sent or received until a new one is open,
@@ -131,6 +144,7 @@ fn ms_knob(name: &str, default: Duration) -> Duration {
 /// timeout (it sets one per relay path).
 fn transport_config(path_idle: Duration) -> iroh::endpoint::QuicTransportConfig {
     iroh::endpoint::QuicTransportConfig::builder()
+        .max_concurrent_multipath_paths(MAX_PATHS)
         .default_path_keep_alive_interval(path_idle / 3)
         .default_path_max_idle_timeout(path_idle)
         .build()
@@ -3729,6 +3743,25 @@ mod tests {
             "another incarnation's address"
         );
         assert!(!live_elsewhere(&[], &addrs), "no other connection");
+    }
+
+    /// iroh's limit on a peer's addresses is not public: both numbers are read
+    /// from the configuration as it is printed.
+    #[test]
+    fn a_connection_has_a_path_id_for_every_address_of_a_peer() {
+        let config = format!("{:?}", transport_config(Duration::from_secs(15)));
+        let number = |field: &str| -> u32 {
+            let (_, rest) = config.split_once(&format!("{field}: Some(")).expect(field);
+            let (number, _) = rest.split_once(')').expect(field);
+            number.parse().expect(field)
+        };
+        let ids = number("max_concurrent_multipath_paths");
+        let addresses = number("max_remote_nat_traversal_addresses");
+        assert_eq!(ids, MAX_PATHS);
+        assert!(
+            ids > addresses,
+            "{ids} path ids for {addresses} addresses and the relay"
+        );
     }
 
     /// A connection counts as left without a path only if none opens within
