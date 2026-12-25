@@ -93879,6 +93879,55 @@ mod kept_fetch {
         assert!(!t10(true));
     }
 
+    /// Node 1 takes over the lease of `carrier`, whose hold `owner` had been given: the lease
+    /// it writes names the node that wrote the rows, which a later claimant asks for.
+    fn the_named_holder_of_a_handed_over_hold(carrier: NodeId, owner: NodeId) -> (u64, NodeId) {
+        let mut h = Harness::new(1);
+        h.core.cfg.kept_fetch_skipped = false;
+        h.core.cfg.takeover_promise_check = false;
+        h.core.cfg.epoch_slack = 1;
+        let lease = lease_of(carrier, 3, h.now.0 - 1_000);
+        h.watch(&lease);
+        h.step(roster_ev(vec![1, 2, 3, 4], h.clk().wait));
+        h.advance(10);
+        let out = acquire(&mut h, &lease);
+        let a = asks(&out);
+        let _ = win(&mut h, out, &lease);
+        let members = vec![vec![2, 3, 4]];
+        for (n, req, e) in a.iter().filter(|x| x.0 == 3) {
+            let rows = if *e == 4 {
+                named_rows("t", 2)
+            } else {
+                Vec::new()
+            };
+            let mut answer = answer_at(*n, *req, *e, rows, members.clone());
+            if let Event::Peer {
+                msg: PeerMsg::SealedTail { sealed, .. },
+                ..
+            } = &mut answer
+            {
+                *sealed = if *e == 4 {
+                    vec![(4, owner)]
+                } else {
+                    Vec::new()
+                };
+            }
+            h.step(answer);
+        }
+        let out = answer_all(&mut h, &a, owner, 4, Vec::new(), members);
+        let lease = cas(&win(&mut h, out, &lease)).expect("the claim lands");
+        let tail = lease.inherited_tail.expect("the lease names the tail");
+        (tail.epoch, tail.holder)
+    }
+
+    /// The lower id of the two was named: with node 2 as the carrier, a later claimant asked for
+    /// node 2's rows of an epoch in which only node 4 had written, and heard that there are none.
+    #[test]
+    fn a_lease_names_the_writer_of_a_handed_over_hold_as_the_holder_of_its_tail() {
+        assert_eq!(the_named_holder_of_a_handed_over_hold(2, 4), (4, 4));
+        assert_eq!(the_named_holder_of_a_handed_over_hold(4, 2), (4, 2));
+    }
+
     // ---- T8 ----
 
     /// T8: the operator abandons the sources of a kept fetch that have not

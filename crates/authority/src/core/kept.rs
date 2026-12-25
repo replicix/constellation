@@ -1126,7 +1126,9 @@ impl Core {
                 if !t.epochs().contains(e) {
                     continue;
                 }
-                owner_of.entry(*e).or_insert(t.tenure.0);
+                if *e == t.tenure.1 {
+                    owner_of.entry(*e).or_insert(t.tenure.0);
+                }
                 for ((i, node, ae), a) in &u.answers {
                     if *i != ti || ae != e {
                         continue;
@@ -1318,8 +1320,10 @@ impl Core {
         }
         // The source of a stream with rows owns its epoch's tail (a hold
         // handed to a transferee journaled under the epoch above the
-        // tenure's, as the transferee's stream); and the claim lands above
-        // every epoch a hold journaled under.
+        // tenure's, as the transferee's stream, never the tenure's holder's:
+        // the next claimant asks the members for the rows of the node that the
+        // lease names); and the claim lands above every epoch a hold journaled
+        // under.
         let mut floor = 0;
         for a in u.answers.values() {
             for (e, s) in &a.sealed {
