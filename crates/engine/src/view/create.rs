@@ -297,8 +297,8 @@ impl View {
         // lock grant).
         self.lock_fenced(ino, w)?;
         self.lock_discard_tainted_for_write(ino, w)?;
-        let op = self.lock_for_change(ino, None, w)?;
-        let Some(truncating) = self.begin_truncate(ino, size)? else {
+        let (op, truncating) = self.lock_and_begin_truncate(ino, size, None, w)?;
+        let Some(truncating) = truncating else {
             return self.truncate(ino, size);
         };
         drop(op);
@@ -341,9 +341,8 @@ impl View {
         w: &mut super::lock_gate::Waiter<'_>,
     ) -> Result<Option<FileAttr>, Code> {
         let found = if scratch {
-            self.meta
-                .scratch_lookup(parent, name)
-                .map_err(|e| e.code())?
+            let write = flags.intersects(OpenFlags::WRITE | OpenFlags::TRUNC);
+            self.scratch_entry(parent, name, write)?
         } else {
             // The lookup's read wait (and under `--cto strict` its
             // freshness): the refusal raised this node's read floor to

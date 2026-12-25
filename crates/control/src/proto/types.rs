@@ -2827,6 +2827,12 @@ pub struct HeldStatus {
     /// They hold no other operation back.
     #[serde(default)]
     pub set_aside: Vec<SetAsideStatus>,
+    /// Private files in scratch directories that still have the inode number of
+    /// the file their rename published, or may yet publish. They can be read
+    /// and take no change (`EIO`) until they have a number of their own, which
+    /// every use tries to give them.
+    #[serde(default)]
+    pub scratch_in_doubt: Vec<ScratchFileStatus>,
     /// Why `set_aside` could not be read; it is empty then.
     #[serde(default)]
     pub set_aside_error: Option<String>,
@@ -2897,6 +2903,15 @@ pub struct UnreadListStatus {
     pub damaged: bool,
     /// The list's object in the bucket, and why the last try to read it failed.
     pub error: String,
+}
+
+/// One private file in a scratch directory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScratchFileStatus {
+    pub ino: u64,
+    /// Its directory's inode, and its name there.
+    pub parent: u64,
+    pub name: String,
 }
 
 /// One operation kept aside because it may have run before.

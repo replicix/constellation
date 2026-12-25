@@ -93,6 +93,18 @@ pub fn sync_held() -> bool {
     true
 }
 
+/// `CONSTELLATION_FAULT_PUBLISH_DOUBT_FILE=<path>`: while that file exists, a
+/// rename out of a scratch directory ends in doubt. `Some(true)` (the file
+/// says `ran`): it ran all the same.
+pub fn publish_doubt() -> Option<bool> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        std::env::var_os("CONSTELLATION_FAULT_PUBLISH_DOUBT_FILE").map(PathBuf::from)
+    });
+    let says = std::fs::read(path.as_ref()?).ok()?;
+    Some(says == b"ran")
+}
+
 /// `CONSTELLATION_FAULT_HOLD_DRAIN_FILE=<path>`: while that file exists,
 /// a clean shutdown's drain waits before it uploads or ships anything,
 /// and writes `<path>.held` once it does — a long clean-unmount drain

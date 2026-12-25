@@ -135,19 +135,25 @@ impl Meta {
         let Some(d) = ns::get_dentry_record(&tx, &self.scratch, parent, name)? else {
             return Err(MetaError::NoEntry);
         };
-        ns::remove_dentry(
-            &mut tx,
-            &self.scratch,
-            ns::Dirty::Untracked,
-            parent,
-            name,
-            d.ino,
-        )?;
-        tx.remove(&self.scratch, keys::inode(d.ino));
-        ns::clear_spilled_xattrs(&mut tx, &self.scratch, ns::Dirty::Untracked, d.ino)?;
-        self.drop_scratch_atime_tx(&mut tx, d.ino)?;
+        self.scratch_not_publishing(&tx, d.ino)?;
+        self.scratch_unlink_tx(&mut tx, parent, name, d.ino)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The name, and the file with all it has.
+    pub(super) fn scratch_unlink_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        parent: Ino,
+        name: &str,
+        ino: Ino,
+    ) -> Result<(), MetaError> {
+        let untracked = ns::Dirty::Untracked;
+        ns::remove_dentry(tx, &self.scratch, untracked, parent, name, ino)?;
+        tx.remove(&self.scratch, keys::inode(ino));
+        ns::clear_spilled_xattrs(tx, &self.scratch, untracked, ino)?;
+        self.drop_scratch_atime_tx(tx, ino)
     }
 
     /// Remove the name `name` of a scratch file. The file itself, `nlink` 0
@@ -158,6 +164,7 @@ impl Meta {
         let Some(d) = ns::get_dentry_record(&tx, &self.scratch, parent, name)? else {
             return Err(MetaError::NoEntry);
         };
+        self.scratch_not_publishing(&tx, d.ino)?;
         self.scratch_unname_tx(&mut tx, parent, name, d.ino)?;
         tx.commit()?;
         Ok(())
@@ -211,12 +218,14 @@ impl Meta {
         let Some(d) = ns::get_dentry_record(&tx, &self.scratch, parent, name)? else {
             return Err(MetaError::NoEntry);
         };
+        self.scratch_not_publishing(&tx, d.ino)?;
         let (attrs, _) = ns::dentry_attrs(&tx, &self.scratch, &d)?;
         let mut replaced = None;
         if let Some(old) = ns::get_dentry_record(&tx, &self.scratch, new_parent, new_name)? {
             if old.ino == d.ino {
                 return Ok(None);
             }
+            self.scratch_not_publishing(&tx, old.ino)?;
             let (target, _) = ns::dentry_attrs(&tx, &self.scratch, &old)?;
             match (attrs.kind == Kind::Dir, target.kind == Kind::Dir) {
                 (true, false) => return Err(MetaError::NotDir),
@@ -276,7 +285,7 @@ impl Meta {
     /// The scratch record of `ino`, unless the shared namespace has the inode:
     /// it was published then, and that record is the file. A publish keeps the
     /// inode number, so both can be there while its rename is not done.
-    fn scratch_record(
+    pub(super) fn scratch_record(
         &self,
         r: &impl Readable,
         ino: Ino,
@@ -288,38 +297,35 @@ impl Meta {
         Ok(shared.is_none().then_some(rec))
     }
 
-    /// Give the scratch file `name` under `parent` the inode number `to`, with
-    /// all it has. Its publish is in doubt: the inode may turn up in the shared
-    /// namespace at any time, or never, and what is written under this name
-    /// from now on belongs to neither outcome.
-    pub fn scratch_renumber(&self, parent: Ino, name: &str, to: Ino) -> Result<(), MetaError> {
-        let mut tx = self.db.write_tx();
-        let Some(d) = ns::get_dentry_record(&tx, &self.scratch, parent, name)? else {
-            return Err(MetaError::NoEntry);
+    /// Give the scratch file `name` (`ino`) under `parent` the inode number
+    /// `to`, with all it has. Its publish is in doubt: the inode may turn up in
+    /// the shared namespace at any time, or never, and what is written under
+    /// this name from now on belongs to neither outcome.
+    pub(super) fn scratch_renumber_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        parent: Ino,
+        name: &str,
+        (ino, to): (Ino, Ino),
+    ) -> Result<(), MetaError> {
+        let Some(rec) = ns::get_inode_record(tx, &self.scratch, ino)? else {
+            return Err(MetaError::NoEnt(ino));
         };
-        let Some(rec) = ns::get_inode_record(&tx, &self.scratch, d.ino)? else {
-            return Err(MetaError::NoEnt(d.ino));
-        };
-        if ns::get_inode_record(&tx, &self.scratch, to)?.is_some() {
+        if ns::get_inode_record(tx, &self.scratch, to)?.is_some() {
             return Err(MetaError::Exists);
         }
-        let manifest = rec
-            .manifest
-            .as_ref()
-            .map(|p| ns::resolve_payload(&tx, &self.blobs, p))
-            .transpose()?;
+        let manifest = self.scratch_manifest_of(tx, &rec)?;
         let xattrs: Vec<(Vec<u8>, Vec<u8>)> =
-            ns::all_xattrs(&tx, &self.scratch, &self.blobs, &rec, d.ino)?
+            ns::all_xattrs(tx, &self.scratch, &self.blobs, &rec, ino)?
                 .into_iter()
                 .map(|(n, v)| (n.into_bytes(), v))
                 .collect();
-        let untracked = ns::Dirty::Untracked;
-        ns::remove_dentry(&mut tx, &self.scratch, untracked, parent, name, d.ino)?;
-        tx.remove(&self.scratch, keys::inode(d.ino));
-        ns::clear_spilled_xattrs(&mut tx, &self.scratch, untracked, d.ino)?;
+        let at = atime::get_atime(tx, &self.atime, ino)?;
+        self.scratch_unlink_tx(tx, parent, name, ino)?;
+        let (scratch, untracked) = (&self.scratch, ns::Dirty::Untracked);
         ns::put_inode(
-            &mut tx,
-            &self.scratch,
+            tx,
+            scratch,
             untracked,
             &self.blobs,
             to,
@@ -329,22 +335,22 @@ impl Meta {
             &xattrs,
             None,
         )?;
-        ns::put_dentry(
-            &mut tx,
-            &self.scratch,
-            untracked,
-            parent,
-            name,
-            to,
-            rec.attrs,
-        )?;
-        let at = atime::get_atime(&tx, &self.atime, d.ino)?;
+        ns::put_dentry(tx, scratch, untracked, parent, name, to, rec.attrs)?;
         if at != 0 {
-            atime::set_atime_tx(&mut tx, &self.atime, to, at);
+            atime::set_atime_tx(tx, &self.atime, to, at);
         }
-        self.drop_scratch_atime_tx(&mut tx, d.ino)?;
-        tx.commit()?;
         Ok(())
+    }
+
+    pub(super) fn scratch_manifest_of(
+        &self,
+        r: &impl Readable,
+        rec: &InodeRecord,
+    ) -> Result<Option<Vec<u8>>, MetaError> {
+        rec.manifest
+            .as_ref()
+            .map(|p| ns::resolve_payload(r, &self.blobs, p))
+            .transpose()
     }
 
     pub fn scratch_getattr(&self, ino: Ino) -> Result<Option<FileAttr>, MetaError> {
@@ -358,7 +364,12 @@ impl Meta {
     }
 
     /// The atime somebody set, else the mtime: reads do not move it.
-    fn scratch_atime(&self, r: &impl Readable, ino: Ino, attrs: &Attrs) -> Result<i64, MetaError> {
+    pub(super) fn scratch_atime(
+        &self,
+        r: &impl Readable,
+        ino: Ino,
+        attrs: &Attrs,
+    ) -> Result<i64, MetaError> {
         Ok(match atime::get_atime(r, &self.atime, ino)? {
             0 => attrs.mtime_ns,
             set => set,
@@ -393,6 +404,7 @@ impl Meta {
         let Some(mut rec) = ns::get_inode_record(&tx, &self.scratch, ino)? else {
             return Err(MetaError::NoEnt(ino));
         };
+        self.scratch_not_publishing(&tx, ino)?;
         let before = rec.attrs;
         rec.attrs.mode = mode.map_or(before.mode, |mode| mode & 0o7777);
         rec.attrs.uid = uid.unwrap_or(before.uid);
@@ -420,6 +432,7 @@ impl Meta {
         let Some(rec) = ns::get_inode_record(&tx, &self.scratch, ino)? else {
             return Err(MetaError::NoEnt(ino));
         };
+        self.scratch_not_publishing(&tx, ino)?;
         let mut attrs = rec.attrs;
         let t = now_ns();
         attrs.size = size;
@@ -457,8 +470,15 @@ impl Meta {
         let Some(rec) = self.scratch_record(r, ino)? else {
             return Ok(None);
         };
-        match &rec.manifest {
-            Some(p) => Ok(Some(ns::resolve_payload(r, &self.blobs, p)?)),
+        self.scratch_manifest_of(r, &rec)
+    }
+
+    /// The manifest in the scratch record of `ino`, also if the shared
+    /// namespace has the inode.
+    pub fn scratch_own_manifest(&self, ino: Ino) -> Result<Option<Vec<u8>>, MetaError> {
+        let r = self.db.read_tx();
+        match ns::get_inode_record(&r, &self.scratch, ino)? {
+            Some(rec) => self.scratch_manifest_of(&r, &rec),
             None => Ok(None),
         }
     }
@@ -507,7 +527,10 @@ impl Meta {
             return Err(MetaError::NoEnt(ino));
         }
         let mut tx = self.db.write_tx();
-        let rec = ns::get_inode_record(&tx, &self.scratch, ino)?.unwrap();
+        let Some(rec) = ns::get_inode_record(&tx, &self.scratch, ino)? else {
+            return Err(MetaError::NoEnt(ino));
+        };
+        self.scratch_not_publishing(&tx, ino)?;
         let existing =
             crate::store::misc::get_one_xattr(&tx, &self.scratch, &self.blobs, ino, name)?;
         match mode {
@@ -559,7 +582,10 @@ impl Meta {
             return Err(MetaError::NoEnt(ino));
         }
         let mut tx = self.db.write_tx();
-        let rec = ns::get_inode_record(&tx, &self.scratch, ino)?.unwrap();
+        let Some(rec) = ns::get_inode_record(&tx, &self.scratch, ino)? else {
+            return Err(MetaError::NoEnt(ino));
+        };
+        self.scratch_not_publishing(&tx, ino)?;
         let existing =
             crate::store::misc::get_one_xattr(&tx, &self.scratch, &self.blobs, ino, name)?;
         if existing.is_none() {
@@ -600,15 +626,25 @@ impl Meta {
         Ok(())
     }
 
+    /// Drop the whole scratch area, at the start of a mount.
     pub fn scratch_purge_all(&self) -> Result<(), MetaError> {
+        for file in self.scratch_interrupted()? {
+            tracing::warn!(
+                file,
+                "the node stopped while a rename published this scratch file: if the rename ran, \
+                 the file is where it was renamed to, and if not, it is gone"
+            );
+        }
         let mut tx = self.db.write_tx();
         let keys: Vec<Vec<u8>> = tx
             .iter(&self.scratch)
             .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
             .collect::<Result<_, _>>()?;
         for k in keys {
-            if let Key::Inode { ino } = Key::parse(&k)? {
-                self.drop_scratch_atime_tx(&mut tx, ino)?;
+            if !Self::is_scratch_publish(&k) {
+                if let Key::Inode { ino } = Key::parse(&k)? {
+                    self.drop_scratch_atime_tx(&mut tx, ino)?;
+                }
             }
             tx.remove(&self.scratch, k);
         }

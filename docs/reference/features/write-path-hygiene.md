@@ -134,6 +134,7 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `remote[]` | each chunk another node is expected to upload: `ino`, `path`, `node`, `chunk` (hex), `age_s` |
 | `set_aside[]` | each acknowledged operation of this node that may have run before and whose outcome is no longer kept (only after an upgrade from a version whose requesters did not pin such operations): `rid`, `op`, `reason`, `age_s`. It is never run again and holds nothing back; compare it with the file system and repeat it by hand if it is missing |
 | `set_aside_error` | why `set_aside[]` could not be read (it is empty then) |
+| `scratch_in_doubt[]` | each private file of a scratch directory that still has the inode number of the file its rename published, or may yet publish (`ino`, `parent`, `name`). It can be read and takes no change (`EIO`) until it has a number of its own, which every use tries to give it ([scratch directories](scratch-directories.md#publish-and-deduplication)) |
 | `awaiting[]` | each row of another node that `repair drop-held` rolled back and whose answer was never given, waiting for its requester's retry (see below): `node`, `rid`, `age_s`, `keys` |
 | `waiting` | operations in a directory this node orders itself that wait until an earlier change is in the log (ADR-101), absent when none does: `ops`, `oldest_ms`, the oldest such change (`row`, `node`, `rid`, `paths`) and `repair`, what to do about it. An operation that waits past its deadline fails with `EIO`, not executed, and the log says why |
 

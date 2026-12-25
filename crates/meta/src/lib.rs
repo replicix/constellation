@@ -136,7 +136,7 @@ pub use store::{
 pub use store::{
     BootstrapIndexBuilder, ChangedOutcomes, DelegateTx, ForeignApplyHook, JournalBatch,
     LoadedFacts, LogFacts, LogPrefixView, Meta, PrimaryRun, PublishBasis, RollbackHook, RolledBack,
-    SnapshotChangeHook, SCRATCH_XATTR,
+    ScratchFrozen, ScratchPublish, SnapshotChangeHook, SCRATCH_XATTR,
 };
 pub use store::{INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 

@@ -4767,6 +4767,14 @@
           },
           "type": "array"
         },
+        "scratch_in_doubt": {
+          "default": [],
+          "description": "Private files in scratch directories that still have the inode number of\nthe file their rename published, or may yet publish. They can be read\nand take no change (`EIO`) until they have a number of their own, which\nevery use tries to give them.",
+          "items": {
+            "$ref": "#/$defs/ScratchFileStatus"
+          },
+          "type": "array"
+        },
         "set_aside": {
           "default": [],
           "description": "ADR-88: acknowledged operations of this node that may have run before\nand whose outcome is no longer kept: never run again, kept here whole.\nThey hold no other operation back.",
@@ -8451,6 +8459,31 @@
         "last_answered_unix_ms",
         "last_unanswered_unix_ms",
         "outstanding"
+      ],
+      "type": "object"
+    },
+    "ScratchFileStatus": {
+      "description": "One private file in a scratch directory.",
+      "properties": {
+        "ino": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent": {
+          "description": "Its directory's inode, and its name there.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ino",
+        "parent",
+        "name"
       ],
       "type": "object"
     },

@@ -115,6 +115,7 @@ mod lock_handles;
 pub mod ops;
 mod passthrough;
 mod plus;
+mod scratch_publish;
 mod shards;
 mod spec;
 mod synthetic;
@@ -195,6 +196,8 @@ mod read_pair_tests;
 mod refused_truncate_tests;
 #[cfg(test)]
 mod rw_snapshot_tests;
+#[cfg(test)]
+mod scratch_publish_tests;
 #[cfg(test)]
 mod sealed_chunk_tests;
 #[cfg(test)]

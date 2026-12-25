@@ -703,6 +703,9 @@ impl WriteShards {
 /// (`None`: it is gone, which only an injected fault does).
 pub(super) struct FlushFail {
     pub(super) errno: Code,
+    /// A rename is publishing the scratch file: the flush is to be tried again
+    /// once that is over.
+    pub(super) frozen: bool,
     pub(super) ws: Option<Box<WriteState>>,
 }
 
@@ -750,7 +753,8 @@ impl Drop for Truncating<'_> {
 
 impl View {
     /// The operation lock of `ino` for a change of its content: once no
-    /// truncate of it is at the sequencer. That wait holds no lock, so
+    /// truncate of it is at the sequencer, and no rename is publishing it out
+    /// of a scratch directory. That wait holds no lock, so
     /// reads, closes and a lock's release go on; it ends with the caller's
     /// signal (`EINTR`), and at `deadline` or the default wait of a
     /// held-back op (`EIO`).
@@ -761,17 +765,38 @@ impl View {
         w: &mut super::lock_gate::Waiter<'_>,
     ) -> Result<InodeOpGuard<'_>, Code> {
         let mut until = deadline;
+        let busy = || self.truncates.running(ino) || self.meta.scratch_publish_runs(ino);
         loop {
+            self.move_apart(ino)?;
             let op = self.inode_ops.lock(ino);
-            if !self.truncates.running(ino) {
+            if !busy() {
                 return Ok(op);
             }
             drop(op);
             let until = *until.get_or_insert_with(super::admission::default_deadline);
-            constellation_vfs::watch::stage("truncate at the sequencer");
-            let waited = w.wait_while(until, || self.truncates.running(ino));
+            constellation_vfs::watch::stage("truncate or publish at the sequencer");
+            let waited = w.wait_while(until, busy);
             constellation_vfs::watch::stage("running");
             waited?;
+        }
+    }
+
+    /// [`Self::lock_for_change`], then [`Self::begin_truncate`]: again if a
+    /// rename out of a scratch directory got in between.
+    pub(super) fn lock_and_begin_truncate(
+        &self,
+        ino: Ino,
+        size: u64,
+        deadline: Option<Instant>,
+        w: &mut super::lock_gate::Waiter<'_>,
+    ) -> Result<(InodeOpGuard<'_>, Option<Truncating<'_>>), Code> {
+        let until = deadline.unwrap_or_else(super::admission::default_deadline);
+        loop {
+            let op = self.lock_for_change(ino, Some(until), w)?;
+            match self.begin_truncate(ino, size) {
+                Err(_) if self.meta.scratch_publish_runs(ino) => {}
+                begun => return begun.map(|begun| (op, begun)),
+            }
         }
     }
 
@@ -909,15 +934,50 @@ impl View {
         ino: Ino,
         size: u64,
     ) -> Result<(), Code> {
-        let _op = self.inode_ops.lock(ino);
+        let mut op = self.inode_ops.lock(ino);
         drop(truncating);
-        let cut = self.truncate(ino, size);
-        if self.writers.lock().unwrap().contains_key(&ino) {
-            return cut;
+        if let Err(code) = self.truncate(ino, size) {
+            if !self.writers.lock().unwrap().contains_key(&ino) {
+                self.drop_writes(ino);
+            }
+            return Err(code);
         }
-        let stored = cut.and_then(|()| self.flush_inode(ino, false));
-        self.drop_writes(ino);
-        stored
+        let (mut until, mut waited) = (None, Ok(()));
+        loop {
+            if self.writers.lock().unwrap().contains_key(&ino) {
+                return Ok(());
+            }
+            if !self.writes.has_session(ino) {
+                // Somebody else's flush had it during the wait. (Or it was
+                // dropped with theirs: then the file is not cut.)
+                let attr = self.current_attr(ino)?.ok_or(Code::Stale)?;
+                return if attr.size == size {
+                    Ok(())
+                } else {
+                    Err(Code::Io)
+                };
+            }
+            match self.publish_unless_frozen(ino, false) {
+                Ok(Some(drain)) => {
+                    drop(op);
+                    return if drain { self.drain_inode(ino) } else { Ok(()) };
+                }
+                Ok(None) if waited.is_ok() => {}
+                // No close will come that publishes the cut.
+                Ok(None) => {
+                    self.drop_writes(ino);
+                    return waited;
+                }
+                Err(code) => {
+                    self.drop_writes(ino);
+                    return Err(code);
+                }
+            }
+            // (Never with the operation lock.)
+            drop(op);
+            waited = self.await_publish(ino, &mut until);
+            op = self.inode_ops.lock(ino);
+        }
     }
 
     /// `ino` is unlinked, and `size` long by its record here: the content is
@@ -995,6 +1055,13 @@ impl InodeOps {
             }
         }
         InodeOpGuard { ops: self, ino }
+    }
+
+    /// Whether this thread holds `ino`.
+    pub(super) fn held_here(&self, ino: Ino) -> bool {
+        let (m, _) = &self.shards[ino as usize % 64];
+        let held = m.lock().unwrap_or_else(|e| e.into_inner());
+        (held.get(&ino)).is_some_and(|(owner, _)| *owner == std::thread::current().id())
     }
 
     /// [`Self::lock`] if it would not wait: `None` while another thread

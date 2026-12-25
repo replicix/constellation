@@ -37,6 +37,32 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Tests: called at each step of a rename out of a scratch directory.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct PublishSteps(std::cell::RefCell<Option<StepHook>>);
+
+#[cfg(test)]
+type StepHook = Box<dyn FnMut(&'static str)>;
+
+#[cfg(test)]
+impl PublishSteps {
+    pub(super) fn set(&self, hook: StepHook) {
+        *self.0.borrow_mut() = Some(hook);
+    }
+
+    pub(super) fn meet(&self, step: &'static str) {
+        if let Some(hook) = self.0.borrow_mut().as_mut() {
+            hook(step);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PUBLISH_STEPS: PublishSteps = PublishSteps::default();
+}
+
 #[cfg(test)]
 pub(super) fn run_hook(hook: &std::cell::RefCell<Option<Box<dyn FnOnce()>>>) {
     let hook = hook.borrow_mut().take();
@@ -302,7 +328,7 @@ impl Vfs for View {
             }
         };
         let scratch = scratch_parent
-            .then(|| self.meta.scratch_lookup(parent, &name))
+            .then(|| self.scratch_entry(parent, &name, false))
             .transpose();
         match scratch {
             Ok(Some(Some(attr))) => {
@@ -316,8 +342,8 @@ impl Vfs for View {
                 return;
             }
             Ok(_) => {}
-            Err(e) => {
-                r.done(err(e.code()));
+            Err(code) => {
+                r.done(err(code));
                 return;
             }
         }
@@ -494,6 +520,14 @@ impl Vfs for View {
         let ino = enter!(self, ino, r);
         not_frozen!(r, ino);
         let _inflight = self.inflight.enter(&[ino]);
+        let by_name = fh_of_setattr.is_none();
+        let one_file = || match by_name {
+            true => self.names_one_file(ino),
+            false => self.move_apart(ino),
+        };
+        if let Err(code) = one_file() {
+            return r.done(self.ino_err(ino, code));
+        }
         // An mtime set (`utimes`, `futimens`, `touch`) of a file with a
         // write session on this node changes the session, so it is one
         // of the operations [`InodeOps`] orders: it holds the inode's
@@ -572,9 +606,10 @@ impl Vfs for View {
                 r.done(self.ino_err(ino, code));
                 return;
             }
-            let locked = self.lock_for_change(ino, cx.deadline, &mut waiter!(cx, r));
-            let begun = locked.and_then(|locked| Ok((locked, self.begin_truncate(ino, new_size)?)));
-            match begun {
+            let begun =
+                self.lock_and_begin_truncate(ino, new_size, cx.deadline, &mut waiter!(cx, r));
+            // (Again: it may have waited for a rename.)
+            match begun.and_then(|begun| one_file().map(|()| begun)) {
                 // The sequencer cuts it, with no lock held meanwhile.
                 Ok((_, Some(begun))) => truncating = Some(begun),
                 // Cut here, once the other attributes are set (nothing can
@@ -625,24 +660,30 @@ impl Vfs for View {
             }
         };
         let result = set_here.and_then(|()| {
+            if scratch {
+                match (set.size, truncating) {
+                    (Some(size), Some(truncating)) => {
+                        self.end_scratch_truncate(truncating, ino, size)?
+                    }
+                    (Some(size), None) => self.truncate(ino, size)?,
+                    (None, _) => {}
+                }
+                drop(op);
+                // (After the cut, whose flush stores a time of its own.)
+                if !nothing_else {
+                    self.set_scratch_attrs(ino, by_name, set, atime_ns, mtime_ns)?;
+                }
+                return self.current_attr(ino)?.ok_or(Code::NotFound);
+            }
             // (Against a flush: the session and its times change together.)
             let _op = op.or_else(|| set.size.map(|_| self.inode_ops.lock(ino)));
             match (set.size, truncating) {
-                (Some(size), Some(truncating)) if scratch => {
-                    self.end_scratch_truncate(truncating, ino, size)?
-                }
                 (Some(size), Some(truncating)) if orphan => {
                     self.end_orphan_truncate(truncating, ino, size)?
                 }
                 (Some(size), Some(truncating)) => self.end_truncate(truncating, ino, size)?,
                 (Some(size), None) => self.truncate(ino, size)?,
                 (None, _) => {}
-            }
-            // (After the cut, whose flush stores a time of its own.)
-            if scratch && !nothing_else {
-                self.meta
-                    .scratch_setattr(ino, set.mode, set.uid, set.gid, atime_ns, mtime_ns)
-                    .map_err(|error| error.code())?;
             }
             // An mtime set goes into the session too: its flush commits the
             // session's mtime, which must now be this one. The session is
@@ -956,16 +997,15 @@ impl Vfs for View {
             // (the two branches were swapped from the scratch area's
             // start, f11c20e: `unlink` removed an empty scratch directory
             // and `rmdir` of one answered `EISDIR`).
-            match self.meta.scratch_lookup(parent, &name) {
-                Ok(Some(attr)) if attr.kind == InodeKind::Dir => Err(Code::IsDir),
-                Ok(Some(attr)) => self
-                    .meta
-                    .scratch_remove_name(parent, &name)
-                    .map(|()| self.scratch_unnamed(attr.ino))
-                    .map_err(|e| e.code()),
-                Ok(None) => Err(Code::NotFound),
-                Err(e) => Err(e.code()),
-            }
+            let removed = self.on_scratch(|| match self.meta.scratch_lookup(parent, &name)? {
+                Some(attr) if attr.kind == InodeKind::Dir => Err(MetaError::IsDir),
+                Some(attr) => {
+                    self.meta.scratch_remove_name(parent, &name)?;
+                    Ok(attr.ino)
+                }
+                None => Err(MetaError::NoEntry),
+            });
+            removed.map(|ino| self.scratch_unnamed(ino))
         } else {
             if let Ok(Some(attr)) = &target {
                 self.unlinking(attr);
@@ -1124,42 +1164,33 @@ impl Vfs for View {
             return;
         }
         if src_scratch && dst_scratch {
-            if noreplace {
+            let renamed = self.on_scratch(|| {
                 // The scratch area is node-local: its entries change only
                 // through this node's own ops, and a kernel frontend holds
                 // both directories' `i_rwsem` for the length of a rename,
                 // so no other node can race this check (the scratch
                 // namespace has no sequencer to decide it).
-                match self.meta.scratch_lookup(newparent, &newname) {
-                    Ok(None) => {}
-                    Ok(Some(_)) => {
-                        r.done(err(Code::Exists));
-                        return;
-                    }
-                    Err(error) => {
-                        r.done(err(error.code()));
-                        return;
-                    }
+                if noreplace && self.meta.scratch_lookup(newparent, &newname)?.is_some() {
+                    return Err(MetaError::Exists);
                 }
-            }
-            // Plan 42 §5.3.1: the inode moved, for the frontend's kernel.
-            let moved = self
-                .meta
-                .scratch_lookup(parent, &name)
-                .ok()
-                .flatten()
-                .map(|a| self.out_ino(a.ino));
-            return match self.meta.scratch_rename(parent, &name, newparent, &newname) {
-                Ok(replaced) => {
+                // Plan 42 §5.3.1: the inode moved, for the frontend's kernel.
+                let moved = self.meta.scratch_lookup(parent, &name)?;
+                let replaced = self
+                    .meta
+                    .scratch_rename(parent, &name, newparent, &newname)?;
+                Ok((moved, replaced))
+            });
+            return match renamed {
+                Ok((moved, replaced)) => {
                     if let Some(ino) = replaced {
                         self.scratch_unnamed(ino);
                     }
                     r.done(Ok(Renamed {
-                        moved,
+                        moved: moved.map(|attr| self.out_ino(attr.ino)),
                         exchanged: None,
                     }))
                 }
-                Err(error) => r.done(err(error.code())),
+                Err(code) => r.done(err(code)),
             };
         }
         if dst_scratch {
@@ -1167,14 +1198,14 @@ impl Vfs for View {
             return;
         }
         if src_scratch {
-            let attr = match self.meta.scratch_lookup(parent, &name) {
+            let attr = match self.scratch_entry(parent, &name, true) {
                 Ok(Some(attr)) => attr,
                 Ok(None) => {
                     r.done(err(Code::NotFound));
                     return;
                 }
-                Err(error) => {
-                    r.done(err(error.code()));
+                Err(code) => {
+                    r.done(err(code));
                     return;
                 }
             };
@@ -1194,43 +1225,13 @@ impl Vfs for View {
                 r.done(err(error));
                 return;
             }
-            // As the flush left it: the row read above has the length and the
-            // mtime from before what was still only written.
-            let attr = match self.meta.scratch_getattr(attr.ino) {
-                Ok(Some(attr)) => attr,
-                Ok(None) => {
-                    r.done(err(Code::NotFound));
-                    return;
-                }
-                Err(error) => {
-                    r.done(err(error.code()));
-                    return;
-                }
+            // As the flush left it, or a later one: the file as it is now goes
+            // out, and does not change until the publish is over.
+            let ready = match self.ready_publish(parent, &name, attr.ino) {
+                Ok(ready) => ready,
+                Err(code) => return r.done(err(code)),
             };
-            let manifest = match self.meta.scratch_manifest(attr.ino) {
-                Ok(Some(manifest)) => manifest,
-                Ok(None) => Manifest::empty(self.chunk_size).encode(),
-                Err(error) => {
-                    r.done(err(error.code()));
-                    return;
-                }
-            };
-            // The file's chunks may have gone up long ago, and no log record
-            // names a scratch file: GC may have collected them since.
-            let enrolled = Manifest::decode(&manifest)
-                .map_err(|_| Code::Io)
-                .and_then(|manifest| self.enrol_unproven_chunks(attr.ino, &manifest));
-            if let Err(error) = enrolled.and_then(|()| self.drain_inode(attr.ino)) {
-                r.done(err(error));
-                return;
-            }
-            let xattrs = match self.meta.scratch_xattrs(attr.ino) {
-                Ok(xattrs) => xattrs,
-                Err(error) => {
-                    r.done(err(error.code()));
-                    return;
-                }
-            };
+            let attr = ready.frozen.attr.clone();
             // The file the publish replaces, as a rename's below: its last
             // name goes, and it is an orphan kept for the kernel's
             // reference to it, else reaped now.
@@ -1242,7 +1243,6 @@ impl Vfs for View {
             if let Some(attr) = &replaced {
                 self.unlinking(attr);
             }
-            let content = manifest.clone();
             let op = constellation_meta::MutateOp::Publish {
                 ino: attr.ino,
                 parent: newparent,
@@ -1251,29 +1251,42 @@ impl Vfs for View {
                 uid: attr.uid,
                 gid: attr.gid,
                 mtime_ns: attr.mtime_ns,
-                manifest,
+                manifest: ready.manifest.clone(),
                 size: attr.size,
-                xattrs,
+                xattrs: ready.frozen.xattrs.clone(),
                 noreplace,
             };
-            return match self.mutate_op_rebasable(newparent, op) {
+            let fault = crate::fault::publish_doubt();
+            let answer = match fault {
+                None => self.mutate_op_rebasable(newparent, op),
+                Some(ran) => {
+                    if ran {
+                        let _ = self.mutate_op_rebasable(newparent, op);
+                    }
+                    Err(super::write_gate::MutateFail::Errno(Code::Io))
+                }
+            };
+            #[cfg(test)]
+            PUBLISH_STEPS.with(|steps| steps.meet("answered"));
+            return match answer {
                 Ok(()) => {
                     if let Some(attr) = replaced {
                         self.reap_after_unlink(attr.ino);
                     }
-                    // The log names its chunks now.
-                    self.scratch_gone(attr.ino);
-                    match self.meta.scratch_unlink(parent, &name) {
+                    match self.publish_done(ready) {
                         Ok(()) => r.done(Ok(Renamed {
                             moved: Some(self.out_ino(attr.ino)),
                             exchanged: None,
                         })),
-                        Err(error) => r.done(err(error.code())),
+                        Err(code) => r.done(err(code)),
                     }
                 }
                 Err(failure) => {
-                    if matches!(failure, super::write_gate::MutateFail::InDoubt { .. }) {
-                        self.keep_apart_from_publish(parent, &name, attr.ino, &content);
+                    let in_doubt = matches!(failure, super::write_gate::MutateFail::InDoubt { .. });
+                    if in_doubt || fault.is_some() {
+                        self.publish_in_doubt(ready);
+                    } else {
+                        self.publish_withdrawn(ready);
                     }
                     let error = self.not_asked_again(failure);
                     if let Some(attr) = replaced {
@@ -1441,6 +1454,13 @@ impl Vfs for View {
                 r.done(self.ino_err(ino, Code::IsDir));
             }
             return;
+        }
+        let one_file = match flags.intersects(OpenFlags::WRITE | OpenFlags::TRUNC) {
+            true => self.names_one_file(ino),
+            false => self.reads_one_file(ino),
+        };
+        if let Err(code) = one_file {
+            return r.done(self.ino_err(ino, code));
         }
         // Plan 30 §M8: under `--cto strict`, the close-to-open point.
         let attr = loop {
@@ -2738,11 +2758,11 @@ impl Vfs for View {
         // live outside the shared inode/xattr tables until `Publish`, so
         // their xattrs are staged locally here rather than mutated
         // through the lease-gated shared path.
-        if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
-            return match self.meta.scratch_set_xattr(ino, &name, value, mode) {
-                Ok(()) => r.done(Ok(())),
-                Err(error) => r.done(self.ino_err(ino, error.code())),
-            };
+        let set = || self.meta.scratch_set_xattr(ino, &name, value, mode);
+        match self.on_scratch_file(ino, true, set) {
+            Ok(true) => return r.done(Ok(())),
+            Ok(false) => {}
+            Err(code) => return r.done(self.ino_err(ino, code)),
         }
         let op = constellation_meta::MutateOp::SetXattr {
             ino,
@@ -2820,11 +2840,11 @@ impl Vfs for View {
             r.done(self.ino_err(ino, Code::ReadOnly));
             return;
         }
-        if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
-            return match self.meta.scratch_remove_xattr(ino, &name) {
-                Ok(()) => r.done(Ok(())),
-                Err(error) => r.done(self.ino_err(ino, error.code())),
-            };
+        let remove = || self.meta.scratch_remove_xattr(ino, &name);
+        match self.on_scratch_file(ino, true, remove) {
+            Ok(true) => return r.done(Ok(())),
+            Ok(false) => {}
+            Err(code) => return r.done(self.ino_err(ino, code)),
         }
         let op = constellation_meta::MutateOp::RemoveXattr {
             ino,

@@ -168,6 +168,17 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         awaiting,
         set_aside,
         set_aside_error,
+        scratch_in_doubt: meta
+            .scratch_all_in_doubt()
+            .into_iter()
+            .map(
+                |(ino, parent, name)| constellation_control::proto::types::ScratchFileStatus {
+                    ino,
+                    parent,
+                    name,
+                },
+            )
+            .collect(),
         inodes: inodes
             .into_iter()
             .map(

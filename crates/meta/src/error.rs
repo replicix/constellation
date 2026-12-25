@@ -112,6 +112,12 @@ pub enum MetaError {
     #[error("{0}")]
     UnreadableRecord(String),
 
+    /// The private file with this inode number is being published, or nobody
+    /// could say whether it was (`store::scratch_publish`): nothing changes it
+    /// until that is over.
+    #[error("the scratch file {0} is being published")]
+    ScratchPublishing(u64),
+
     #[error("fjall: {0}")]
     Fjall(#[from] fjall::Error),
 
@@ -163,6 +169,7 @@ impl MetaError {
             | UnreadableRecord(_)
             | InoReserveExhausted { .. }
             | InoExtension(_)
+            | ScratchPublishing(_)
             | TailDiverged { .. } => Code::Io,
             Fjall(_) | Io(_) | Record(_) | Key(_) | Json(_) | Postcard(_) => Code::Io,
         }

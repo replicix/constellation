@@ -997,7 +997,7 @@ impl View {
 
     /// Every chunk object `manifest` needs in S3: its chunks, and the blob
     /// its chunk list spilled into, which is stored as a chunk too.
-    fn named_by(&self, manifest: &Manifest) -> Result<BTreeSet<ChunkHash>, Code> {
+    pub(super) fn named_by(&self, manifest: &Manifest) -> Result<BTreeSet<ChunkHash>, Code> {
         let mut named: BTreeSet<ChunkHash> = self.chunk_list(manifest)?.into_values().collect();
         if let ChunkInfo::Spilled(blob) = &manifest.chunks {
             named.insert(*blob);
@@ -1009,12 +1009,21 @@ impl View {
     /// names, are held until the file goes or is published
     /// ([`Self::scratch_gone`]), and those of its old manifest until the new
     /// one is in place.
-    fn set_scratch_manifest(&self, ino: Ino, manifest: &[u8], ws: &WriteState) -> Result<(), Code> {
+    /// `Ok(false)`: it is not a private file any more, or being published.
+    fn set_scratch_manifest(
+        &self,
+        ino: Ino,
+        manifest: &[u8],
+        ws: &WriteState,
+    ) -> Result<bool, Code> {
         let names = self.named_by(&Manifest::decode(manifest).map_err(|_| Code::Io)?)?;
         let holds: Vec<ChunkHold> = names.iter().map(|hash| self.name_chunk(hash)).collect();
-        self.meta
-            .scratch_set_manifest(ino, manifest, ws.file_len, ws.mtime_ns, ws.commit_ctime())
-            .map_err(|error| error.code())?;
+        let (len, mtime, ctime) = (ws.file_len, ws.mtime_ns, ws.commit_ctime());
+        match (self.meta).scratch_set_manifest(ino, manifest, len, mtime, ctime) {
+            Ok(()) => {}
+            Err(MetaError::ScratchPublishing(_) | MetaError::NoEnt(_)) => return Ok(false),
+            Err(error) => return Err(error.code()),
+        }
         self.cache.keep_named(ino, names.into_iter().collect());
         drop(holds);
         // Unlinked since, perhaps through another view: whoever did it may
@@ -1022,40 +1031,7 @@ impl View {
         if !matches!(self.meta.scratch_getattr(ino), Ok(Some(_)) | Err(_)) {
             self.scratch_gone(ino);
         }
-        Ok(())
-    }
-
-    /// The publish of the scratch file `name` (`ino`, with `manifest`) is in
-    /// doubt: it may be in the shared namespace, or get there later, under this
-    /// inode number. The private file goes on under another, so that nothing
-    /// written to either ends up in the other. A descriptor from before has the
-    /// published file, or a stale handle as long as there is none.
-    pub(super) fn keep_apart_from_publish(
-        &self,
-        parent: Ino,
-        name: &str,
-        ino: Ino,
-        manifest: &[u8],
-    ) {
-        let apart = || -> Result<(), Code> {
-            let names = self.named_by(&Manifest::decode(manifest).map_err(|_| Code::Io)?)?;
-            let holds: Vec<ChunkHold> = names.iter().map(|hash| self.name_chunk(hash)).collect();
-            let to = self.meta.allocate_ino(parent).map_err(|e| e.code())?;
-            self.meta
-                .scratch_renumber(parent, name, to)
-                .map_err(|e| e.code())?;
-            self.cache.keep_named(to, names.into_iter().collect());
-            drop(holds);
-            self.scratch_gone(ino);
-            Ok(())
-        };
-        if let Err(code) = apart() {
-            tracing::warn!(
-                ino,
-                ?code,
-                "a scratch file whose publish is in doubt keeps its inode number"
-            );
-        }
+        Ok(true)
     }
 
     /// The scratch file `ino` lost its name, or its last descriptor in this
@@ -1147,6 +1123,26 @@ impl View {
     /// `lock_traffic_concurrent_with_io`: four threads opening, writing
     /// and closing one file ran one close's upload at a time).
     pub(super) fn publish_inode(&self, ino: Ino, force_through: bool) -> Result<bool, Code> {
+        // Nothing is confirmed for a number that two files have.
+        self.move_apart(ino)?;
+        let mut until = None;
+        loop {
+            match self.publish_unless_frozen(ino, force_through)? {
+                Some(drain) => return Ok(drain),
+                // The writes are for the file that the rename leaves under this
+                // number, private or shared. (No lock is held here.)
+                None => self.await_publish(ino, &mut until)?,
+            }
+        }
+    }
+
+    /// [`Self::publish_inode`], or `None`: a rename out of a scratch directory
+    /// has the file, and the session is still there.
+    pub(super) fn publish_unless_frozen(
+        &self,
+        ino: Ino,
+        force_through: bool,
+    ) -> Result<Option<bool>, Code> {
         // The inode's operation lock, not its shard lock, is what keeps
         // per-inode request order across the publication: the session is
         // detached from its shard (its size stays visible to `getattr`
@@ -1154,7 +1150,7 @@ impl View {
         // with no shard held (EC2 finding 1).
         let _op = self.inode_ops.lock(ino);
         let Some(ws) = self.writes.detach(ino) else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         // Nothing to publish: no manifest commit, which would stamp both
         // times with its own (whatever the write that failed staged is
@@ -1162,7 +1158,7 @@ impl View {
         if ws.changed_nothing() {
             ws.staging.discard();
             self.retire_writes(ino, Retired::NothingChanged);
-            return Ok(false);
+            return Ok(Some(false));
         }
         // Written, then unlinked while still open (here or on another
         // node): there is no name to publish the content under, and the
@@ -1183,7 +1179,11 @@ impl View {
             // Reads of it answered `EIO` already: so does this.
             let damaged = ws.staging.is_damaged();
             self.writes.reattach(ino, ws);
-            return if damaged { Err(Code::Io) } else { Ok(false) };
+            return if damaged {
+                Err(Code::Io)
+            } else {
+                Ok(Some(false))
+            };
         }
         constellation_vfs::watch::stage("flush: compose and commit");
         // ADR-91 (M2 option A, N2): here, whoever publishes (a close, an
@@ -1207,12 +1207,14 @@ impl View {
         let flushed = match crate::fault::commit_fault(|| self.path_below_view_root(ino)) {
             Some(crate::fault::CommitFault::Fail) => Err(FlushFail {
                 errno: Code::Io,
+                frozen: false,
                 ws: None,
             }),
             Some(crate::fault::CommitFault::Lapse) => {
                 crate::locks::note_lapsed();
                 Err(FlushFail {
                     errno: Code::Io,
+                    frozen: false,
                     ws: Some(Box::new(ws)),
                 })
             }
@@ -1221,11 +1223,20 @@ impl View {
         match flushed {
             Ok(drain) => {
                 self.retire_writes(ino, Retired::Committed);
-                Ok(drain)
+                Ok(Some(drain))
+            }
+            Err(FlushFail {
+                ws: Some(ws),
+                frozen: true,
+                ..
+            }) => {
+                self.writes.reattach(ino, *ws);
+                Ok(None)
             }
             Err(FlushFail {
                 errno,
                 ws: Some(ws),
+                ..
             }) if crate::locks::take_lapsed() => {
                 // Plan 30 §M14 phase 2: the sequencer refused the commit —
                 // the lock grant these writes were made under had ended
@@ -1276,6 +1287,7 @@ impl View {
             Err(FlushFail {
                 errno,
                 ws: Some(ws),
+                ..
             }) => {
                 self.writes.reattach(ino, *ws);
                 // (A `syncfs`' or a handover's flush: no close will come.)
@@ -1289,7 +1301,7 @@ impl View {
                     // holds leaves the orphan record.
                     self.session_wait(&[ReadKey::Ino(ino)])?;
                     if self.orphaned(ino) {
-                        return Ok(false);
+                        return Ok(Some(false));
                     }
                     // An inode this replica never held, or held only
                     // through speculation that was rolled back (a
@@ -1302,7 +1314,9 @@ impl View {
                 }
                 Err(errno)
             }
-            Err(FlushFail { errno, ws: None }) => {
+            Err(FlushFail {
+                errno, ws: None, ..
+            }) => {
                 self.retire_writes(ino, Retired::Uncommitted);
                 Err(errno)
             }
@@ -1537,6 +1551,7 @@ impl View {
         // next flush publishes it.
         let kept = |errno, ws| FlushFail {
             errno,
+            frozen: false,
             ws: Some(Box::new(ws)),
         };
         // What became of the commit before comes first: laid over the file a
@@ -1565,17 +1580,29 @@ impl View {
             // `Staging::is_damaged`.)
             Err(errno) => return Err(kept(errno, ws)),
         };
-        if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
+        // (Unreadable: the content could be committed to the wrong file.)
+        let scratch = match self.meta.scratch_getattr(ino) {
+            Ok(attr) => attr.is_some(),
+            Err(error) => return Err(kept(error.code(), ws)),
+        };
+        if scratch {
             let set = self
                 .meta
                 .add_pending_uploads(&dirty_hashes, ino)
                 .map_err(|e| e.code())
                 .and_then(|()| self.set_scratch_manifest(ino, &manifest_bytes, &ws));
-            if let Err(errno) = set {
-                return Err(kept(errno, ws));
-            }
-            ws.staging.discard();
-            return Ok(force_through);
+            return match set {
+                Ok(true) => {
+                    ws.staging.discard();
+                    Ok(force_through)
+                }
+                Ok(false) => Err(FlushFail {
+                    errno: Code::Io,
+                    frozen: true,
+                    ws: Some(Box::new(ws)),
+                }),
+                Err(errno) => Err(kept(errno, ws)),
+            };
         }
         let floor = ws.floor;
         let mut done = self.finish_flush(
@@ -1904,6 +1931,7 @@ impl View {
                 Err(errno) => {
                     return Err(FlushFail {
                         errno,
+                        frozen: false,
                         ws: Some(Box::new(ws)),
                     });
                 }
@@ -1949,6 +1977,7 @@ impl View {
             if let Err(errno) = done {
                 return Err(FlushFail {
                     errno,
+                    frozen: false,
                     ws: Some(Box::new(ws)),
                 });
             }
@@ -1963,6 +1992,7 @@ impl View {
         ) {
             return Err(FlushFail {
                 errno,
+                frozen: false,
                 ws: Some(Box::new(ws)),
             });
         }

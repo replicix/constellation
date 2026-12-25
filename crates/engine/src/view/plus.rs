@@ -202,6 +202,10 @@ impl PlusPage<'_> {
             return None;
         }
         let name = std::str::from_utf8(name).ok()?;
+        if self.scratch && view.meta.scratch_in_doubt(child) {
+            // The lookup gives it a number of its own first.
+            return None;
+        }
         let dir = self.dir;
         let scratch = self.scratch;
         let read_dentry = || -> Result<Option<constellation_fs_core::FileAttr>, MetaError> {

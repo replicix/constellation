@@ -9062,8 +9062,13 @@ fn scratch_publish(_seed: u64) -> Result<()> {
     let backend = format!("s3://{BUCKET}/scratch-publish-{}", ts());
     let c0_key = &scenario_key(root.path(), "scratch-c0");
     let c1_key = &scenario_key(root.path(), "scratch-c1");
+    let doubt = &root.path().join("publish-doubt");
     let mut c0 = Client::new(root.path(), "c0", &env.endpoint, &backend)?
-        .with_env("CONSTELLATION_NODE_KEY", c0_key);
+        .with_env("CONSTELLATION_NODE_KEY", c0_key)
+        .with_env(
+            "CONSTELLATION_FAULT_PUBLISH_DOUBT_FILE",
+            &doubt.to_string_lossy(),
+        );
     let mut c1 = Client::new(root.path(), "c1", &env.endpoint, &backend)?
         .with_env("CONSTELLATION_NODE_KEY", c1_key);
     c0.fs_create()?;
@@ -9113,9 +9118,73 @@ fn scratch_publish(_seed: u64) -> Result<()> {
         std::fs::read(c0.mnt.join("tmp/local-only"))? == b"private",
         "local scratch content changed"
     );
+    for says in ["ran", "lost"] {
+        publish_in_doubt(&c0, &scratch, doubt, says)
+            .with_context(|| format!("a publish in doubt that {says}"))?;
+    }
     ensure_no_conflicts(&[&c0, &c1])?;
     c0.unmount()?;
     c1.unmount()?;
+    Ok(())
+}
+
+/// A rename out of a scratch directory ends in doubt on a real mount. What a
+/// program does next by the private name, at once, reaches the private file: the
+/// kernel, which still has that name for the published file, looks it up again.
+fn publish_in_doubt(
+    c0: &Client,
+    scratch: &std::path::Path,
+    doubt: &std::path::Path,
+    says: &str,
+) -> Result<()> {
+    type By = fn(&std::path::Path) -> std::io::Result<()>;
+    let ways: [(&str, By); 4] = [
+        ("open and truncate", |path| std::fs::write(path, b"mine")),
+        ("open and append", |path| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+            std::io::Write::write_all(&mut file, b" and mine")
+        }),
+        ("truncate by path", |path| {
+            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+            // SAFETY: `path` is a NUL-terminated string that outlives the call.
+            match unsafe { libc::truncate(path.as_ptr(), 4) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }),
+        ("chmod by path", |path| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+            std::fs::set_permissions(path, mode)
+        }),
+    ];
+    let expected: [&[u8]; 4] = [b"mine", b"original and mine", b"orig", b"original"];
+    for (i, ((way, change), expected)) in ways.into_iter().zip(expected).enumerate() {
+        let private = scratch.join(format!("{says}-{i}"));
+        let out = c0.mnt.join(format!("doubt-{says}-{i}"));
+        std::fs::write(&private, b"original")?;
+        // (The kernel knows the name now.)
+        std::fs::metadata(&private)?;
+        std::fs::write(doubt, says)?;
+        let renamed = std::fs::rename(&private, &out);
+        std::fs::remove_file(doubt)?;
+        let errno = renamed.err().and_then(|e| e.raw_os_error());
+        anyhow::ensure!(errno == Some(libc::EIO), "{way}: the rename: {errno:?}");
+        change(&private).with_context(|| way.to_string())?;
+        let got = std::fs::read(&private)?;
+        anyhow::ensure!(got == expected, "{way}: private file: {got:?}");
+        std::thread::sleep(Duration::from_millis(2100));
+        if says == "ran" {
+            let (got, mode) = (std::fs::read(&out)?, std::fs::metadata(&out)?);
+            let mode = std::os::unix::fs::PermissionsExt::mode(&mode.permissions());
+            anyhow::ensure!(got == b"original", "{way}: published file: {got:?}");
+            anyhow::ensure!(mode & 0o777 != 0o600, "{way}: published file's mode");
+        } else {
+            anyhow::ensure!(!out.exists(), "{way}: published");
+        }
+        // And again, for good.
+        std::fs::rename(&private, &out)?;
+        anyhow::ensure!(std::fs::read(&out)? == expected, "{way}: published again");
+    }
     Ok(())
 }
 

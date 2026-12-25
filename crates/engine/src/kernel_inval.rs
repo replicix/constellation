@@ -1008,6 +1008,14 @@ impl InFlight {
         }
     }
 
+    /// Have every kernel look `name` in `parent` up again: this node gave it
+    /// another inode on its own. Not waited for, as above.
+    pub fn forget_name(&self, parent: Ino, name: String) {
+        if let Some(shared) = &self.0 {
+            shared.push(Msg::Batch(vec![Inval::Entry { parent, name }]));
+        }
+    }
+
     /// Plan 42 §5.1.5 (Q3): [`InodeInvalidator::invalidate_others`].
     pub fn invalidate_others(&self, view: u64, ino: Ino) {
         if let Some(shared) = &self.0 {

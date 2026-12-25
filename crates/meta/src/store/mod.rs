@@ -151,6 +151,7 @@ mod recent_prune_perf_tests;
 mod recent_prune_tests;
 pub mod remote;
 mod scratch;
+pub(crate) mod scratch_publish;
 pub mod ship_gate;
 pub(crate) mod snapshot;
 pub mod spec;
@@ -167,6 +168,7 @@ pub use local::{DelegateTx, LogPrefixView, PublishBasis};
 #[cfg(any(test, feature = "test-util"))]
 pub use misc::fail_next_epoch_sync_on_this_thread_for_tests;
 pub use misc::{EpochEnd, EpochFate};
+pub use scratch_publish::{ScratchFrozen, ScratchPublish};
 pub use snapshot::{parse_quota_record, parse_snapshot_record, quota_record, snapshot_record};
 
 use crate::error::MetaError;
@@ -804,6 +806,8 @@ pub struct Meta {
     /// kept by the `ns` funnel ([`primaries`]). Local derived state.
     pub(crate) primaries: SingleWriterTxKeyspace,
     pub(crate) scratch: SingleWriterTxKeyspace,
+    /// The publishes out of `scratch` that are not over.
+    scratch_publishes: scratch_publish::Publishes,
     /// Plan 29 M2: `key -> counter: u64 BE`, the set of `ns` keys changed
     /// since the last publish observed them. Every write to `ns` records
     /// its key here in the same transaction (centralised in the `ns`
@@ -2024,6 +2028,7 @@ impl Meta {
             xattr_by_name,
             primaries,
             scratch,
+            scratch_publishes: Default::default(),
             dirty,
             pins,
             epochs,
@@ -2604,6 +2609,7 @@ impl Meta {
         &self,
         dir: constellation_fs_core::Ino,
     ) -> Result<constellation_fs_core::Ino, MetaError> {
+        read_faults::check("allocate ino")?;
         // The mount's range may be used up: take the next one from the
         // registry (no store lock is held here) and draw again. A writer that
         // went first can take the new block too, so this asks again, a

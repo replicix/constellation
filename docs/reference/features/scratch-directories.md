@@ -62,7 +62,16 @@ Chunk keys are content-addressed, so bytes already present in S3 are reused.
 
 If the destination already contains a regular file with an identical
 manifest, Publish is treated as already satisfied. No duplicate namespace or
-manifest records are appended.
+manifest records are appended. The scratch file's inode number then belongs to
+no file: a descriptor that was open during the rename answers `ESTALE` for what
+is written through it afterwards.
+
+While the rename runs, the file does not change. A write, truncate, `fsync`,
+close, `chmod` or `setxattr` of it, through any mount of the node, waits for the
+rename and then acts on the file it left, private or shared. The wait is bounded
+(30 seconds by default); at its end the call answers `EIO` and confirms nothing.
+Everything the rename needs is fetched before the publish is sent: if that
+fails, the rename fails and the file is private as before.
 
 A publish can end in doubt: the rename answers `EIO` because nobody could say
 whether it ran, and the file may be in the shared directory, now or later. The
@@ -73,10 +82,25 @@ Renaming it again publishes it in place of the first, or answers `EEXIST` with
 open during the rename stays with the published file; as long as there is none,
 it answers `ESTALE`.
 
+For two seconds after a publish in doubt, a request for the old inode number
+that may have come by the private name (an open, or a `truncate`, `chmod` or
+`setxattr` by path) answers `ESTALE`. The kernel then looks the path up again
+and finds the private file. In that time an open of the published file on the
+same node can fail with `ESTALE` too.
+
+If the local store cannot give the private file its new number, the file can be
+read and nothing else: every change through either name on this node answers
+`EIO`. Each use tries again, and `node.status` lists the file under
+`held.scratch_in_doubt` until it worked.
+
 ## Lifecycle and limits
 
 - All scratch inode and dentry rows are purged when the mount starts.
 - Scratch state is node-private and is not restored after a crash or remount.
+  `fsync` in a scratch directory therefore does not outlive the mount: it only
+  confirms the write on the running node. A node that stops while a publish has
+  not run, or is in doubt and never runs, loses the file; if it ran, the file is
+  in the shared directory.
 - A crash before Publish cannot leave a shared-log orphan.
 - Only regular files can be published.
 - A scratch root, or anything below one, cannot carry an automatic snapshot
