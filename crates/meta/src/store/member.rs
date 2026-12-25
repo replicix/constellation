@@ -1883,8 +1883,9 @@ impl Meta {
         self.flush_held_releases();
     }
 
-    /// Load the persisted holds into the in-memory index: the open does, and
-    /// a test drives it to model a process restart over the same store.
+    /// Load the persisted holds into the in-memory index, as of now: the open does, and
+    /// a start again once the node's clock is set. A test models a process restart over
+    /// the same store with it.
     pub fn reload_read_holds(&self) -> Result<(), MetaError> {
         self.load_read_holds()
     }

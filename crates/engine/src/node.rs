@@ -923,6 +923,8 @@ impl Engine {
         // holds the store's writer lock, on this clock read there — the
         // one every other lock decision of this node reads.
         meta.locks().set_clock(Arc::new(crate::locks::now));
+        // The open dated the stored read holds by another clock.
+        meta.reload_read_holds().context("reading the read holds")?;
         tracing::info!(node_id, "node identity");
 
         // Mirror the creation-time cap from meta.json into node-local kv.

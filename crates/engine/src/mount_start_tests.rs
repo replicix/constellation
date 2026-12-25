@@ -922,3 +922,30 @@ fn a_running_node_that_is_retired_stops_for_good() {
     let left = f.closed("state").kv_get("left").unwrap();
     assert_eq!(left.as_deref(), Some("1"));
 }
+
+/// `status` says how long reads of a key have been held back. A hold from before a restart
+/// counts from the start: it was read before the node had its clock, which runs since the
+/// machine booted, and looked as old as the machine.
+#[test]
+fn a_read_hold_that_a_start_finds_is_as_old_as_the_start() {
+    let f = Fixture::new();
+    f.run("node");
+    let meta = f.closed("node");
+    meta.test_hold_ino_committed(5, 1, 1 << 50).unwrap();
+    meta.close().unwrap();
+    drop(meta);
+
+    // (On a machine that has only just booted both clocks say about the same.)
+    let started = std::time::Instant::now();
+    let rt = runtime();
+    let engine = f.start(&rt, "node").unwrap();
+    let held = engine.meta().read_hold_stats();
+    let most = u64::try_from(started.elapsed().as_millis()).unwrap();
+    assert_eq!(held.holds, 1, "setup: the hold is there");
+    assert!(
+        held.oldest_ms <= most,
+        "{} ms after {most} ms",
+        held.oldest_ms
+    );
+    engine.shutdown().unwrap();
+}
