@@ -4860,11 +4860,12 @@ For scratch changes, mark a shared directory with
 cross-node invisibility, regular-file Publish, `EXDEV` boundary failures,
 identical-manifest dedupe, and purge after remount.
 
-There are currently no dedicated forwarded-mutation, placement, or
-scratch-directory scenarios in `constellation-harness`; its existing
-multi-client and P2P-invalidation scenarios test adjacent fallback and
-convergence behavior only. Add a named harness scenario before relying on
-fault-injection coverage for holder crash-after-ack or Publish crash windows.
+`scratch-publish` checks privacy and a publishing rename on two mounts, and
+`scratch-programs` runs ordinary programs (`touch`, `cp -p`, `tar`, `rsync`,
+`sed -i`, `rm`) in a scratch directory and compares each with the same command
+in a local one. `forwarded-mutations` covers forwarding to a sticky holder.
+Neither scratch scenario injects faults: add one before relying on coverage of
+Publish crash windows.
 
 ## Named filesystems and the shared mount daemon (plan 21)
 

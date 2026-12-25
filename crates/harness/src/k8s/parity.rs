@@ -255,6 +255,10 @@ pub const SKIPPED: &[(&str, Skip)] = &[
         "scratch-publish",
         Skip::Unported("two mounts, the user.constellation.scratch marker and a publishing rename"),
     ),
+    (
+        "scratch-programs",
+        Skip::Unported("one mount and the user.constellation.scratch marker, compared with a local directory"),
+    ),
     ("p2p-partition-tolerance", Skip::Local(&[P2P_OFF])),
     ("p2p-same-identity-restart", Skip::Local(&[KILL, NODES3])),
     (

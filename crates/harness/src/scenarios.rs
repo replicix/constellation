@@ -335,6 +335,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: scratch_publish,
     },
     Scenario {
+        name: "scratch-programs",
+        desc: "touch, cp -p, tar, rsync, sed -i and rm in a scratch dir do what they do in a local directory",
+        requires: &["tar", "rsync"],
+        caps: &[],
+        run: scratch_programs,
+    },
+    Scenario {
         name: "p2p-partition-tolerance",
         desc: "with P2P disabled on one node, shared-filesystem correctness still holds on the S3 slow path",
         requires: &[],
@@ -9109,6 +9116,94 @@ fn scratch_publish(_seed: u64) -> Result<()> {
     ensure_no_conflicts(&[&c0, &c1])?;
     c0.unmount()?;
     c1.unmount()?;
+    Ok(())
+}
+
+/// Ordinary programs in a scratch directory: each one's exit status and what
+/// it left behind are those of the same command in a local directory. All of
+/// them run, so a failure names every program that differs.
+fn scratch_programs(_seed: u64) -> Result<()> {
+    const PROGRAMS: &[(&str, &str)] = &[
+        (
+            "touch",
+            "touch new && touch -d 2001-02-03T04:05:06 old && stat -c '%n %a %s %Y %X' old && stat -c '%n %a %s' new",
+        ),
+        (
+            "cp -p",
+            "echo one > src && chmod 640 src && touch -d 2002-02-02T02:02:02 src && cp -p src copy && stat -c '%n %a %u:%g %s %Y' copy && cat copy",
+        ),
+        (
+            "overwrite",
+            "echo longer than one > over && echo two > over && stat -c '%n %s' over && cat over",
+        ),
+        (
+            "truncate",
+            "echo abcdef > cut && truncate -s 3 cut && truncate -s 5 cut && od -c cut",
+        ),
+        (
+            "tar",
+            "mkdir -p tree/sub && echo x > tree/sub/f && chmod 750 tree/sub && touch -d 2003-03-03T03:03:03 tree/sub/f tree/sub && tar cf t.tar tree && mkdir out && tar xf t.tar -C out && stat -c '%n %a %u:%g %Y' out/tree/sub out/tree/sub/f && cat out/tree/sub/f",
+        ),
+        (
+            "rsync",
+            "mkdir -p from && echo first > from/f && touch -d 2004-04-04T04:04:04 from/f && rsync -a from/ to/ && echo second > from/f && rsync -a from/ to/ && cat to/f && ls -A to && echo gone > to/extra && rsync -a --delete from/ to/ && ls -A to",
+        ),
+        (
+            "sed -i",
+            "echo old > edit && sed -i s/old/new/ edit && cat edit && ls -A | grep -c '^sed'",
+        ),
+        (
+            "unlinked",
+            "echo kept > open && exec 3< open && rm open && cat <&3 && ls open",
+        ),
+        ("rm -r", "mkdir -p gone/a/b && echo x > gone/a/f && rm -r gone && ls gone"),
+    ];
+    let run = |dir: &std::path::Path, script: &str| -> Result<(Option<i32>, String, String)> {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .env("LC_ALL", "C");
+        let child = constellation_platform::drain::DrainedChild::spawn(&mut cmd)?;
+        let out = bounded_output(child, script, Duration::from_secs(60))?;
+        Ok((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    };
+
+    let (env, root) = setup("scratch-programs")?;
+    let _proxy = env.s3_proxy()?;
+    let backend = format!("s3://{BUCKET}/scratch-programs-{}", ts());
+    let mut c0 = Client::new(root.path(), "c0", &env.endpoint, &backend)?;
+    c0.fs_create()?;
+    c0.mount()?;
+    let scratch = c0.mnt.join("tmp");
+    std::fs::create_dir(&scratch)?;
+    set_xattr(&scratch, "user.constellation.scratch", b"1")?;
+    let local = root.path().join("local");
+    std::fs::create_dir(&local)?;
+
+    let mut differ = Vec::new();
+    for (name, script) in PROGRAMS {
+        let (want_status, want, _) = run(&local, script)?;
+        let (status, got, stderr) = run(&scratch, script)?;
+        if (status, &got) != (want_status, &want) {
+            differ.push(format!(
+                "{name}: status {status:?}, expected {want_status:?}\n{got}{stderr}expected\n{want}"
+            ));
+        }
+    }
+    anyhow::ensure!(
+        differ.is_empty(),
+        "{} of {} programs differ in a scratch directory:\n{}",
+        differ.len(),
+        PROGRAMS.len(),
+        differ.join("\n")
+    );
+    ensure_no_conflicts(&[&c0])?;
+    c0.unmount()?;
     Ok(())
 }
 

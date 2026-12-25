@@ -154,6 +154,12 @@ outcome = "skipped"
 reason = "Not yet ported (F6): two mounts, the scratch marker xattr and a publishing rename; portable to two pods with the pod tool."
 
 [[expect]]
+scenario = "scratch-programs"
+lanes = ["linux-csi"]
+outcome = "skipped"
+reason = "Not yet ported (F6): one mount, the scratch marker xattr and ordinary programs compared with a local directory; portable to one pod with the pod tool."
+
+[[expect]]
 scenario = "e2e-basic"
 lanes = ["linux-csi"]
 outcome = "skipped"
