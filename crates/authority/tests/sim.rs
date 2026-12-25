@@ -373,7 +373,7 @@ fn replay_seed() {
         Ok("barrier-forwarded-b") => barrier_forwarded_b_config(),
         Ok("barrier-forwarded-c") => barrier_forwarded_c_config(),
         Ok("far-root-writes-paused") => far_root_writes_paused_config(),
-        Ok("sticky-handover-cut") => sticky_handover_cut_config(),
+        Ok("sticky-handover-from-root") => sticky_handover_from_root_config(),
         Ok("far-root-own-appends") => far_root_own_appends_config(),
         Ok("far-root-deposed-own-rows") => far_root_deposed_with_own_rows_config(),
         Ok("far-root-deposed-held-rows") => far_root_deposed_with_held_rows_config(),
@@ -2652,23 +2652,15 @@ fn sticky_handover_busy_patient_config() -> SimConfig {
     }
 }
 
-/// ADR-56: node 2 holds the subtree and goes on writing it a little while node 3
-/// comes to dominate it, and is cut off from the root for 3 s about when the root
-/// asks for the handover: what it answers meanwhile reaches the root afterwards. A
-/// root that grants node 3 the subtree without waiting for node 2's release row
-/// then has rows of two streams for it.
-fn sticky_handover_cut_config() -> SimConfig {
+/// ADR-56: the root itself holds the subtree, in its own stream, and goes on writing
+/// it a little while node 3 comes to dominate it. A root that grants node 3 the
+/// subtree before the release row of its own stream has rows of the old generation
+/// left to ship under a table that no longer lists it.
+fn sticky_handover_from_root_config() -> SimConfig {
     SimConfig {
-        writer_phases: vec![(3, 4_500, 14_000)],
-        trickle: vec![(2, 1_000, 14_000, 250)],
-        faults: vec![ScheduledFault {
-            at_ms: 6_500,
-            kind: FaultKind::Partition {
-                a: 1,
-                b: 2,
-                for_ms: 3_000,
-            },
-        }],
+        writer_phases: vec![(1, 3_000, 7_000), (3, 7_500, 14_000)],
+        trickle: vec![(1, 3_000, 14_000, 100)],
+        one_off_nodes: Vec::new(),
         ..sticky_handover_ping_pong_config()
     }
 }
@@ -10330,7 +10322,7 @@ fn base_config(label: &str) -> SimConfig {
         "far" | "backup-far" => far_config(),
         "far-root-writes" => far_root_writes_config(),
         "far-root-writes-paused" => far_root_writes_paused_config(),
-        "sticky-handover-cut" => sticky_handover_cut_config(),
+        "sticky-handover-from-root" => sticky_handover_from_root_config(),
         "far-root-own-appends" => far_root_own_appends_config(),
         "far-root-deposed-own-rows" => far_root_deposed_with_own_rows_config(),
         "far-root-deposed-held-rows" => far_root_deposed_with_held_rows_config(),
@@ -28894,26 +28886,27 @@ fn the_rollback_check_names_a_deposed_roots_own_rows() {
 }
 
 /// The oracle `own_stream_observed_rolled_back` itself: with the control
-/// `own_stream_honours_on_record` this seed fails by it (a `Final` answer of the
-/// root's own stream saw an effect the deposition rolled back), and passes without
+/// `own_stream_honours_on_record` these seeds fail by it (a `Final` answer of the
+/// root's own stream saw an effect the deposition rolled back), and pass without
 /// the knob.
 #[test]
 fn the_own_stream_observer_oracle_fails_the_control_seeds() {
-    let seed = 13;
-    let clean = far_root_deposed_with_held_rows_config();
-    let e = run_seed(
-        seed,
-        SimConfig {
-            own_stream_honours_on_record: true,
-            ..clean.clone()
-        },
-    )
-    .expect_err("passes with the knob");
-    assert!(
-        e.contains("own_stream_observed_rolled_back"),
-        "seed {seed} failed something else: {e}"
-    );
-    run_seed(seed, clean).unwrap_or_else(|e| panic!("seed {seed} fails without the knob: {e}"));
+    for seed in [13, 750, 793] {
+        let clean = far_root_deposed_with_held_rows_config();
+        let e = run_seed(
+            seed,
+            SimConfig {
+                own_stream_honours_on_record: true,
+                ..clean.clone()
+            },
+        )
+        .expect_err("passes with the knob");
+        assert!(
+            e.contains("own_stream_observed_rolled_back"),
+            "seed {seed} failed something else: {e}"
+        );
+        run_seed(seed, clean).unwrap_or_else(|e| panic!("seed {seed} fails without the knob: {e}"));
+    }
 }
 
 /// ADR-55 D3: a refusal of the root's own stream that rests only on rows an
@@ -32990,9 +32983,10 @@ fn ackfix_loss_cells_fire_under_the_negative_control() {
 /// ADR-87 (review S-4): the controls whose own test runs `main_answers` fire on
 /// the product's answers too: the injected bug is not hidden by the fix's answers.
 /// Each seed passes without the knob. How many fail with it:
-/// - `handover_grants_before_release`: 32 of the seeds 0..100 of
-///   [`sticky_handover_cut_config`] (3 of 2,000 on the ping-pong of its own test,
-///   and those moved with every change of the schedules),
+/// - `handover_grants_before_release`: 13 of the seeds 0..100 of
+///   [`sticky_handover_from_root_config`], all by `I2c`; it has a test of its own,
+///   [`the_shipping_oracle_names_a_handover_before_the_release`] (3 of 2,000 on the
+///   ping-pong, and those moved with every change of the schedules),
 /// - `root_ignores_touched` (`sticky-ttl`): 1,111 of 2,000.
 ///
 /// The controls of the root's own stream run on the product's answers alone
@@ -33006,43 +33000,24 @@ fn the_controls_also_fire_under_the_fixes_answers() {
         &'static [u64],
         &'static [&'static str],
     );
-    let pins: [Pin; 2] = [
-        (
-            "handover_grants_before_release",
-            SimConfig {
-                handover_grants_before_release: true,
-                ..sticky_handover_cut_config()
-            },
-            sticky_handover_cut_config(),
-            &[2, 5, 10, 11, 15],
-            // (A debug build trips `Meta`'s `debug_assert` on the same
-            // condition, shipping a row of an unlisted generation, before
-            // the oracle reads it: `I2c unjustified_ships` in release.)
-            &[
-                "I2c unjustified_ships",
-                "shipping own delegate row",
-                "did not reach quiescence",
-            ],
-        ),
-        (
-            "root_ignores_touched",
-            SimConfig {
-                root_ignores_touched: true,
-                ..sticky_ttl_config()
-            },
-            sticky_ttl_config(),
-            &[2, 3, 4],
-            // (A debug build trips the core's own `debug_assert` on such an
-            // answer before an oracle reads it.)
-            &[
-                "an answer disagrees with its rid's row",
-                "nonholder_refused_a_designee_ran",
-                "refused_and_completed",
-                "was refused (Erofs) but completed",
-                "acked_implies_committed",
-            ],
-        ),
-    ];
+    let pins: [Pin; 1] = [(
+        "root_ignores_touched",
+        SimConfig {
+            root_ignores_touched: true,
+            ..sticky_ttl_config()
+        },
+        sticky_ttl_config(),
+        &[2, 3, 4],
+        // (A debug build trips the core's own `debug_assert` on such an
+        // answer before an oracle reads it.)
+        &[
+            "an answer disagrees with its rid's row",
+            "nonholder_refused_a_designee_ran",
+            "refused_and_completed",
+            "was refused (Erofs) but completed",
+            "acked_implies_committed",
+        ],
+    )];
     for (name, knob, clean, seeds, expect) in pins {
         for &seed in seeds {
             let e = run_seed(seed, knob.clone()).err().unwrap_or_else(|| {
@@ -33055,6 +33030,34 @@ fn the_controls_also_fire_under_the_fixes_answers() {
             run_seed(seed, clean.clone())
                 .unwrap_or_else(|e| panic!("{name} seed {seed} fails without the knob: {e}"));
         }
+    }
+}
+
+/// The oracle `I2c unjustified_ships` itself: with `handover_grants_before_release`
+/// the root ships a row of its own stream after the subtree went to node 3. Of the
+/// seeds 0..100 of [`sticky_handover_from_root_config`] it names 13, no other check
+/// speaks in the rest, and all pass without the knob.
+#[test]
+fn the_shipping_oracle_names_a_handover_before_the_release() {
+    // (A debug build trips `Meta`'s `debug_assert` on the same condition before the
+    // oracle reads it.)
+    let expect = if cfg!(debug_assertions) {
+        "shipping own delegate row"
+    } else {
+        "I2c unjustified_ships"
+    };
+    for seed in [8, 23, 28, 29, 35, 40] {
+        let clean = sticky_handover_from_root_config();
+        let e = run_seed(
+            seed,
+            SimConfig {
+                handover_grants_before_release: true,
+                ..clean.clone()
+            },
+        )
+        .expect_err("passes with the knob");
+        assert!(e.contains(expect), "seed {seed} failed something else: {e}");
+        run_seed(seed, clean).unwrap_or_else(|e| panic!("seed {seed} fails without the knob: {e}"));
     }
 }
 

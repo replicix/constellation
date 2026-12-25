@@ -6345,10 +6345,12 @@ any new control of this kind rather than setting the knob alone.
 
 Each of these controls also fires on the default configuration, so the fix's
 answers do not hide the injected bug
-(`the_controls_also_fire_under_the_fixes_answers`: `handover_grants_before_release`
-in 32 of 100 seeds of `sticky-handover-cut`, `root_ignores_touched` in 1,111 of
-2,000 of `sticky-ttl`; `the_root_own_controls_fail_the_oracles` for the root's own
-stream; each pinned seed passes without the knob). A control that fired on no
+(`the_shipping_oracle_names_a_handover_before_the_release`:
+`handover_grants_before_release` in 13 of 100 seeds of `sticky-handover-from-root`,
+all by `I2c`; `the_controls_also_fire_under_the_fixes_answers`:
+`root_ignores_touched` in 1,111 of 2,000 of `sticky-ttl`;
+`the_root_own_controls_fail_the_oracles` for the root's own stream; each pinned
+seed passes without the knob). A control that fired on no
 seed of 2,000 would be recorded as "masked by ADR-87" with its count, not
 weakened. When the client cap
 ("a client op was never answered ...") is what ends a run, its failure carries
