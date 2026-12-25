@@ -65,6 +65,11 @@ const CHANGED_MAX: usize = 1 << 16;
 pub(crate) const KV_LOG_FACTS: &str = "log_facts";
 pub(crate) const WHOLE: &str = "whole";
 
+/// [`Meta::log_facts_whole`] in the caller's transaction.
+pub(crate) fn whole_tx(r: &impl Readable, meta: &Meta) -> Result<bool, MetaError> {
+    Ok(super::kv_get_tx(r, &meta.local, KV_LOG_FACTS)?.as_deref() == Some(WHOLE))
+}
+
 /// The `local` rows a commit carries, by key prefix.
 const CARRIED: [&[u8]; 18] = [
     b"deleg_fill:",
@@ -560,7 +565,7 @@ impl Meta {
     /// # Errors
     /// A store error.
     pub fn log_facts_whole(&self) -> Result<bool, MetaError> {
-        Ok(self.kv_get(KV_LOG_FACTS)?.as_deref() == Some(WHOLE))
+        whole_tx(&self.db.read_tx(), self)
     }
 
     /// Give a replica being loaded from a commit ([`Meta::begin_bootstrap`],

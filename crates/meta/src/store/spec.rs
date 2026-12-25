@@ -8956,6 +8956,12 @@ impl Meta {
         };
         let marker = strand.map_or(&[][..], |args| args.marker);
         let reappend_version = strand.map_or(0, |args| args.reappend_version);
+        if !tails.is_empty() && !super::facts::whole_tx(&tx, self)? {
+            tracing::warn!(
+                "this node does not know all that the log said before it was loaded: a row of the \
+                 tail that the log has already may not be recognised (see `status`)"
+            );
+        }
         let mut journaled: Vec<((u64, u64), local::JournaledTx)> = Vec::new();
         let mut seen: HashSet<(u64, u64)> = HashSet::new();
         let mut in_stream: HashMap<(u64, u64), &[LogRecord]> = HashMap::new();
