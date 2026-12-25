@@ -915,8 +915,9 @@ async fn mark_chunks(
 ///
 /// A node that keeps running breaks the first point: its round could go on
 /// deleting what the new, empty list does not name. So this refuses while any
-/// node's lease or heartbeat is recent. That finds a node that runs, not one
-/// that is suspended or cut off.
+/// node's lease or heartbeat is recent. That does not find a node that runs
+/// without a lease (heartbeats are written on demand only), is suspended or is
+/// cut off: ADR-95 names it as a condition for any DELETE.
 ///
 /// Returns the grace it wrote.
 pub async fn restore_condemned_pointer(
@@ -1785,6 +1786,62 @@ mod tests {
         assert_eq!((pointer.epoch, pointer.hashes), (0, vec![]));
         assert_eq!(pointer.grace_ms, Some(90_000));
         gc_lease(&store, 1).await;
+    }
+
+    /// A node that runs without the root lease writes no heartbeat, so the pointer's
+    /// restore does not see it. A production round still keeps a chunk only that node
+    /// knows, whatever its age. A round that may delete would take it: then the age
+    /// limit and the node's own look at the chunk before its row leaves must hold.
+    #[tokio::test]
+    async fn a_quiet_node_is_not_seen_and_a_production_round_keeps_its_chunk() {
+        let store = bucket().await;
+        let quiet = ChunkHash::of(b"of a quiet node");
+        ChunkStore::new(store.clone())
+            .put_chunk(
+                &quiet,
+                b"of a quiet node",
+                replicix_chunkfmt::CompressionSetting::RAW,
+            )
+            .await
+            .unwrap();
+        // Node 9 runs, and its row that names the chunk is not in the log yet.
+        let _running = replica_with_live(9, Some(quiet));
+        let mut beat = constellation_store_s3::Promise::decode(
+            br#"{"v":1,"node":9,"epoch_slack":0,"written_unix_ms":0}"#,
+        )
+        .unwrap();
+        beat.written_unix_ms = replicix_objcas::lease::now_unix_ms() - 8 * 86_400_000;
+        constellation_store_s3::HeartbeatStore::new(store.clone())
+            .put(&beat)
+            .await
+            .unwrap();
+        store
+            .delete(&constellation_store_s3::layout::gc_condemned())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        restore_with_ttl(store.clone(), LeaseMode::Cas, 60_000)
+            .await
+            .expect("node 9 is not seen");
+        tokio::time::resume();
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let key = constellation_store_s3::layout::chunk_key(&quiet);
+        let production = GcConfig {
+            deletes: Deletes::production(),
+            ..fast_config()
+        };
+        let report = round_for_test(store.clone(), replica_with_live(1, None), &production)
+            .await
+            .unwrap();
+        assert!(report.deleted.is_empty(), "{:?}", report.deleted);
+        assert_eq!(report.deletion.chunks.objects, 1, "it waits as garbage");
+        store.head(&key).await.expect("kept");
+
+        let report = round_for_test(store.clone(), replica_with_live(1, None), &fast_config())
+            .await
+            .unwrap();
+        assert_eq!(report.deleted, [key.to_string()]);
     }
 
     /// A `_gc` lease for a test round, with an explicit TTL.

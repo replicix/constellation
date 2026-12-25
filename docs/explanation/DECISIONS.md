@@ -11627,6 +11627,12 @@ objects that wait are a count (`waiting_orphans`), not issues. fsck does not
 read bucket lifecycle rules (the object store interface has no request for
 them): **the bucket must have none that expires or deletes objects**.
 
+**Before any class is switched on**, `fs restore-gc-pointer` must ask the
+registered nodes whether they are stopped. It looks for a held lease or a recent
+heartbeat, but heartbeats are written on demand only, so it does not see a node
+that runs without a lease. Today that does no harm: the pointer only announces
+deletions, and there are none.
+
 **Rejected**: relying on the GC horizon or completion retention (clocks,
 which a suspended machine outlives); shipping one class's fix at a time
 while the others keep deleting.
