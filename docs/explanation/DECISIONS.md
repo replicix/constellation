@@ -12971,7 +12971,8 @@ ships a segment, which rows of an epoch the log has above the epoch's position
 passes them; what is left of an epoch that is over stays. A metadata commit
 carries them. A takeover re-ships no row that is in the log by the session, by
 the position, or by these ranges, nor a row without an outcome that the log
-named as a re-ship (`TailOf`). If the ranges cannot be read, the takeover fails
+named as a re-ship (`TailOf`) or that lies at or below what the log has of its
+delegate's stream. If the ranges cannot be read, the takeover fails
 and is tried again: unreadable is never "not in the log".
 
 A store that was loaded from a commit without these facts does not know what
@@ -12983,12 +12984,10 @@ rows are in the log, so they are in effect there and are known. A row of it that
 the node's journal still has (of its own stream, or journaled without a lease)
 was never taken back: it retires, as shipped, and is not applied again.
 
-**Limit**: one way to a second copy is left. A node journals such a row again if
-its journal still has it: its own append of a delegate's release, when it reads
-its own sealed tail back, or a row that it carried over and had not shipped when
-it restarted. Both copies ship in the tail's order, one round of it after the
-other. The second round ends as the first one did, so no case is known where
-that leaves another state.
+A row that the node's own journal still has is not journaled a second time: it
+stays, or moves to its place in the order of the tails if a row has to go ahead
+of it or if the members know it only by its name. That order counts here: the later
+of two copies is no longer there to repair a release that came before its grant.
 
 Every node applies the log as it is: a second copy that gets there all the same
 is not dropped, because a reader that skips a row the others apply diverges from

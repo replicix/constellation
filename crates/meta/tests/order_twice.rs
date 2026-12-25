@@ -130,3 +130,69 @@ fn a_release_stays_behind_the_grant_that_it_ends() {
     };
     order_after_two_takeovers(vec![grant], vec![release]);
 }
+
+/// A grant and its release over three takeovers. The node of the first two may have uploaded
+/// the first row or both before it was lost, the third may have restarted since, and it reads
+/// the first tail again or the last one: the log gets each once, in this order.
+#[test]
+fn three_takeovers_put_a_grant_and_its_release_into_the_log_once() {
+    let grant = vec![LogRecord::delegate_one(
+        4,
+        GEN,
+        ROOT_INO,
+        SubtreeKind::Sticky,
+    )];
+    let release = vec![LogRecord::SubtreeReleased {
+        node: 4,
+        gen: GEN,
+        dir: ROOT_INO,
+        at: 0,
+    }];
+    let rows = [
+        tx(1, grant.clone(), (0, 0)),
+        tx(2, release.clone(), (GEN, 1)),
+    ];
+    let mut wrong = Vec::new();
+    for case in 0..12 {
+        let (uploaded, restart, last_tail) = (case / 4, case % 4 / 2 == 1, case % 2 == 1);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("second.db");
+        let second = Meta::open(&db).unwrap();
+        takes_over(&second, 2, 1, &rows);
+        second.sync().unwrap();
+        drop(second);
+        let second = Meta::open(&db).unwrap();
+        takes_over(&second, 3, 1, &rows);
+        let held = journal(&second);
+        assert_eq!(held.len(), 2, "{held:?}");
+
+        let db = dir.path().join("third.db");
+        let mut third = Meta::open(&db).unwrap();
+        let mut log: Vec<Vec<LogRecord>> = Vec::new();
+        for (row, seq) in held.iter().take(uploaded).zip(1..) {
+            let seqs: Vec<u64> = (row.first..=row.last).collect();
+            let origins = vec![row.origin; seqs.len()];
+            let none = Default::default();
+            (third.apply_segment_rows(seq, 3, row.last, &seqs, &origins, &row.records, &none))
+                .unwrap();
+            log.push(row.records.clone());
+        }
+        if restart {
+            third.sync().unwrap();
+            drop(third);
+            third = Meta::open(&db).unwrap();
+        }
+        let report = match last_tail {
+            true => takes_over(&third, 4, 3, &held),
+            false => takes_over(&third, 4, 1, &rows),
+        };
+        log.extend(journal(&third).into_iter().map(|t| t.records));
+        let once = log.len() == 2 && log[0].ends_with(&grant) && log[1].ends_with(&release);
+        if !once {
+            wrong.push(format!(
+                "uploaded {uploaded}, restart {restart}, last tail {last_tail}:\n{log:#?}\n{report}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}

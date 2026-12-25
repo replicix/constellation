@@ -400,3 +400,57 @@ fn a_takeover_that_cannot_read_what_the_log_has_fails() {
     take_over().unwrap();
     assert_eq!(journal(&meta).len(), 1);
 }
+
+fn takes_over(
+    meta: &Meta,
+    epoch: u64,
+    rows: &[BackupTx],
+) -> Result<constellation_meta::ReshipReport, constellation_meta::MetaError> {
+    assert!(meta.backup_append(1, rows).is_ok());
+    let (proof, carried) = (Default::default(), Default::default());
+    meta.set_holder_epoch(epoch);
+    meta.reship_at_takeover(
+        Some(constellation_meta::StrandArgs {
+            epoch,
+            own_gens: &[],
+            abandoned: None,
+            carried: &carried,
+            proof: &proof,
+            marker: &[],
+            own_lost_from: &Default::default(),
+            reappend_version: 0,
+        }),
+        Some(constellation_meta::TailArgs {
+            epoch: 1,
+            through: rows.last().unwrap().last,
+            config_version: 3,
+            class: None,
+        }),
+    )
+}
+
+/// A root appended a delegate's release and did not ship it. It takes over from itself and reads
+/// its own rows back: the journal has the release once.
+#[test]
+fn a_release_that_the_root_appended_itself_stays_in_the_journal_once() {
+    let release = LogRecord::SubtreeReleased {
+        node: 4,
+        gen: GEN,
+        dir: ROOT_INO,
+        at: 0,
+    };
+    let meta = Meta::open_in_memory().unwrap();
+    let grant = LogRecord::delegate_one(4, GEN, ROOT_INO, SubtreeKind::Sticky);
+    meta.apply_segment(1, 1, &[grant], &Default::default())
+        .unwrap();
+    meta.set_holder_epoch(1);
+    let at = constellation_meta::Position::ZERO;
+    meta.apply_delegate_tx(std::slice::from_ref(&release), None, GEN, 1, at)
+        .unwrap();
+    let rows = meta.journal_txs_from(1, 1000).unwrap();
+    assert_eq!((rows.len(), rows[0].origin), (1, (GEN, 1)));
+    takes_over(&meta, 2, &rows).unwrap();
+    let journal = journal(&meta);
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert!(journal[0].ends_with(&[release]), "{journal:?}");
+}
