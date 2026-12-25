@@ -17,7 +17,7 @@
 //! and the file the publish made, or still makes, are two.
 //!
 //! In memory there is only what the record cannot say: whether its rename still
-//! runs, and which numbers were given up a moment ago. A mount drops the
+//! runs, and which numbers were given up, and when. A mount drops the
 //! records with the scratch files.
 
 use super::{ns, Meta};
@@ -54,9 +54,6 @@ pub enum ScratchStage {
     /// The number is that of two files: the private one, with this directory
     /// and name, and one that the publish made or may still make.
     InDoubt { parent: Ino, name: String },
-    /// The number is the published file's alone, since then
-    /// ([`Meta::scratch_move_apart`]). Kept for [`SCRATCH_NAME_KNOWN`].
-    Apart(Instant),
 }
 
 use ScratchStage as Stage;
@@ -65,40 +62,75 @@ use ScratchStage as Stage;
 /// number that it led to.
 pub const SCRATCH_NAME_KNOWN: Duration = Duration::from_secs(2);
 
-impl ScratchStage {
-    fn over(&self) -> bool {
-        matches!(self, Stage::Apart(since) if since.elapsed() >= SCRATCH_NAME_KNOWN)
-    }
-}
+/// As many numbers that were given up are remembered one by one.
+const GIVEN_UP_MAX: usize = 4096;
 
 #[derive(Default)]
 pub(crate) struct Publishes {
-    /// As many as `by_ino` holds, for the calls that find none.
+    /// How many numbers `state` knows of: none on a node whose scratch
+    /// directories are not used, and an open or a flush does not lock then.
     count: AtomicUsize,
     /// (Taken after the store's write transaction, never before it.)
-    by_ino: Mutex<BTreeMap<Ino, Stage>>,
+    state: Mutex<State>,
     ended: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    stages: BTreeMap<Ino, Stage>,
+    /// The numbers that are the published file's alone, and since when
+    /// ([`Meta::scratch_move_apart`]). For as long as the node runs: a request
+    /// that had the number before can wait for any time.
+    given_up: BTreeMap<Ino, Instant>,
+    /// The latest of those that did not fit. A request from before it may have
+    /// any of them.
+    forgotten: Option<Instant>,
+}
+
+impl State {
+    fn give_up(&mut self, ino: Ino, at: Instant) {
+        self.given_up.insert(ino, at);
+        if self.given_up.len() > GIVEN_UP_MAX {
+            let oldest = self.given_up.iter().min_by_key(|(_, at)| **at);
+            if let Some((ino, at)) = oldest.map(|(ino, at)| (*ino, *at)) {
+                self.given_up.remove(&ino);
+                self.forgotten = self.forgotten.max(Some(at));
+            }
+        }
+    }
+
+    fn given_up_at(&self, ino: Ino) -> Option<Instant> {
+        self.given_up.get(&ino).copied().or(self.forgotten)
+    }
 }
 
 impl Publishes {
     fn get(&self, ino: Ino) -> Option<Stage> {
+        self.stage_and_given_up(ino).0
+    }
+
+    fn stage_and_given_up(&self, ino: Ino) -> (Option<Stage>, Option<Instant>) {
         if self.count.load(Ordering::Acquire) == 0 {
-            return None;
+            return (None, None);
         }
-        let mut by_ino = self.by_ino.lock().unwrap();
-        by_ino.retain(|_, stage| !stage.over());
-        self.count.store(by_ino.len(), Ordering::Release);
-        by_ino.get(&ino).cloned()
+        let state = self.state.lock().unwrap();
+        (state.stages.get(&ino).cloned(), state.given_up_at(ino))
     }
 
     fn set(&self, ino: Ino, stage: Option<Stage>) {
-        let mut by_ino = self.by_ino.lock().unwrap();
-        match stage {
-            Some(stage) => by_ino.insert(ino, stage),
-            None => by_ino.remove(&ino),
-        };
-        by_ino.retain(|_, stage| !stage.over());
-        self.count.store(by_ino.len(), Ordering::Release);
+        self.change(|state| {
+            match stage {
+                Some(stage) => state.stages.insert(ino, stage),
+                None => state.stages.remove(&ino),
+            };
+        });
+    }
+
+    fn change(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.state.lock().unwrap();
+        change(&mut state);
+        let known = state.stages.len() + state.given_up.len();
+        self.count.store(known, Ordering::Release);
         self.ended.notify_all();
     }
 }
@@ -193,16 +225,25 @@ impl Meta {
             name: name.to_owned(),
             to,
         };
-        tx.insert(&self.scratch, key(ino), postcard::to_allocvec(&file)?);
+        let stored = postcard::to_allocvec(&file)?;
+        tx.insert(&self.scratch, key(ino), stored.clone());
         // Before anybody can read the record: without a running rename it is
         // one in doubt.
         self.scratch_publishes.set(ino, Some(Stage::Running));
         if let Err(error) = tx.commit() {
-            // (Unless another rename has begun since.)
+            // As the only writer again: another rename may have begun since,
+            // and has a record then.
             let tx = self.db.write_tx();
-            if self.scratch_not_publishing(&tx, ino).is_ok() {
-                self.scratch_publishes.set(ino, None);
-            }
+            let stage = match tx.get(&self.scratch, key(ino)) {
+                Ok(None) => None,
+                Ok(Some(record)) if record != stored => return Err(error.into()),
+                // It is there after all, or may be.
+                Ok(Some(_)) | Err(_) => Some(Stage::InDoubt {
+                    parent,
+                    name: name.to_owned(),
+                }),
+            };
+            self.scratch_publishes.set(ino, stage);
             return Err(error.into());
         }
         let publish = ScratchPublish {
@@ -235,13 +276,13 @@ impl Meta {
     /// Wait until it does not: `false` if it still does at `until`.
     pub fn scratch_publish_wait(&self, ino: Ino, until: Instant) -> bool {
         let publishes = &self.scratch_publishes;
-        let mut by_ino = publishes.by_ino.lock().unwrap();
-        while matches!(by_ino.get(&ino), Some(Stage::Running)) {
+        let mut state = publishes.state.lock().unwrap();
+        while matches!(state.stages.get(&ino), Some(Stage::Running)) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
             }
-            by_ino = publishes.ended.wait_timeout(by_ino, left).unwrap().0;
+            state = publishes.ended.wait_timeout(state, left).unwrap().0;
         }
         true
     }
@@ -254,23 +295,20 @@ impl Meta {
 
     /// Every such file: its number, its directory and its name.
     pub fn scratch_all_in_doubt(&self) -> Vec<(Ino, Ino, String)> {
-        let by_ino = self.scratch_publishes.by_ino.lock().unwrap();
-        by_ino
-            .iter()
+        let state = self.scratch_publishes.state.lock().unwrap();
+        (state.stages.iter())
             .filter_map(|(ino, stage)| match stage {
                 Stage::InDoubt { parent, name } => Some((*ino, *parent, name.clone())),
-                Stage::Running | Stage::Apart(_) => None,
+                Stage::Running => None,
             })
             .collect()
     }
 
-    pub fn scratch_publish_stage(&self, ino: Ino) -> Option<ScratchStage> {
-        self.scratch_publishes.get(ino)
-    }
-
-    /// Whether any file is at any stage.
-    pub fn scratch_any_publish(&self) -> bool {
-        self.scratch_publishes.count.load(Ordering::Acquire) > 0
+    /// Where the publish of `ino` is, and when that number was given up, if
+    /// ever. For a number that is not remembered any more, the latest time it
+    /// can have been.
+    pub fn scratch_publish_stage(&self, ino: Ino) -> (Option<ScratchStage>, Option<Instant>) {
+        self.scratch_publishes.stage_and_given_up(ino)
     }
 
     /// Give the private file of the publish in doubt `ino` the number that was
@@ -280,19 +318,20 @@ impl Meta {
         super::read_faults::check("scratch move apart")?;
         let mut tx = self.db.write_tx();
         let Some(file) = tx.get(&self.scratch, key(ino))? else {
+            // (Nor in doubt, whatever was noted: no rename begins meanwhile.)
+            self.scratch_publishes.set(ino, None);
             return Ok(None);
         };
         let Publish { parent, name, to } = postcard::from_bytes(&file)?;
         self.scratch_renumber_tx(&mut tx, parent, &name, (ino, to))?;
         tx.remove(&self.scratch, key(ino));
-        // (Before the commit: whoever finds no record finds this.)
-        let apart = Stage::Apart(Instant::now());
-        self.scratch_publishes.set(ino, Some(apart));
-        if let Err(error) = tx.commit() {
-            let stage = Stage::InDoubt { parent, name };
-            self.scratch_publishes.set(ino, Some(stage));
-            return Err(error.into());
-        }
+        // Before the commit: whoever finds the private row gone finds this. (If
+        // the commit fails, a request by name looks its file up again for
+        // nothing.)
+        let given_up = |state: &mut State| state.give_up(ino, Instant::now());
+        self.scratch_publishes.change(given_up);
+        tx.commit()?;
+        self.scratch_publishes.set(ino, None);
         Ok(Some((parent, name)))
     }
 
@@ -389,10 +428,11 @@ mod tests {
         assert!(meta.scratch_interrupted().is_empty());
         assert_eq!(meta.db.read_tx().iter(&meta.scratch).count(), 0);
     }
-    /// One rename after the other, and a number given up is forgotten: what an
-    /// ordinary write looks at first is empty again.
+
+    /// One rename after the other: nothing is known of any number after each
+    /// (what an open or a flush looks at first), only that one was given up.
     #[test]
-    fn nothing_is_left_of_a_publish() {
+    fn what_is_left_of_a_publish() {
         let meta = Meta::open_in_memory().unwrap();
         meta.set_node_prefix(1).unwrap();
         let ino = || meta.allocate_ino(ROOT_INO).unwrap();
@@ -402,16 +442,47 @@ mod tests {
             let begun = meta.scratch_publish_begin(ROOT_INO, "f", ino, to).unwrap();
             begun.expect("the file is there").1
         };
+        let known = || meta.scratch_publishes.count.load(Ordering::Acquire);
         begin(f, to).withdraw().unwrap();
-        assert!(!meta.scratch_any_publish());
+        assert_eq!(known(), 0);
         drop(begin(f, to));
         assert!(meta.scratch_in_doubt(f));
+        let before = Instant::now();
         meta.scratch_move_apart(f).unwrap().unwrap();
-        assert!(meta.scratch_any_publish());
-        std::thread::sleep(SCRATCH_NAME_KNOWN);
-        assert!(meta.scratch_publish_stage(ino()).is_none());
-        assert!(!meta.scratch_any_publish(), "kept for ever");
+        assert_eq!(known(), 1);
+        let (stage, given_up) = meta.scratch_publish_stage(f);
+        assert!(stage.is_none() && given_up.is_some_and(|at| at >= before));
+        assert_eq!(meta.scratch_publish_stage(to).1, None);
         begin(to, ino()).done().unwrap();
-        assert!(!meta.scratch_any_publish());
+        assert_eq!(known(), 1);
+        // In doubt without a record: over, and nobody waits for it.
+        let (parent, name) = (ROOT_INO, "f".to_owned());
+        let stage = Stage::InDoubt { parent, name };
+        meta.scratch_publishes.set(to, Some(stage));
+        assert!(meta.scratch_move_apart(to).unwrap().is_none());
+        assert_eq!(known(), 1);
+    }
+
+    /// More numbers were given up than are remembered: every other number may be
+    /// one of those, for a request from that time.
+    #[test]
+    fn a_number_that_is_not_remembered_may_have_been_given_up() {
+        let mut state = State::default();
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_secs(n);
+        let max = u64::try_from(GIVEN_UP_MAX).unwrap();
+        for n in 0..max {
+            state.give_up(n, at(n));
+        }
+        assert_eq!(state.given_up_at(max + 7), None);
+        for n in max..max + 3 {
+            state.give_up(n, at(n));
+        }
+        assert_eq!(state.given_up.len(), GIVEN_UP_MAX);
+        // 0, 1 and 2 are forgotten.
+        for ino in [0, 2, max + 7] {
+            assert_eq!(state.given_up_at(ino), Some(at(2)));
+        }
+        assert_eq!(state.given_up_at(3), Some(at(3)));
     }
 }

@@ -240,6 +240,9 @@ pub struct OpCtx<'a> {
     pub op: OpId,
     pub kind: OpKind,
     pub caller: &'a Caller,
+    /// When the frontend got the request. An op that is run again later keeps
+    /// this: an inode number it came with may lead to another file since.
+    pub arrived: Instant,
     /// The kernel's lock owner of the request, where it says (FUSE: a
     /// direct-I/O read or write; the POSIX owner, the caller's file
     /// table): an `fcntl` lock owner whose cluster-lock grant lapsed is
@@ -303,6 +306,7 @@ impl<'a> OpCtx<'a> {
             op: OpId::next(),
             kind,
             caller,
+            arrived: Instant::now(),
             lock_owner: None,
             page_writeback: false,
             deadline: None,

@@ -781,21 +781,28 @@ impl View {
         }
     }
 
-    /// [`Self::lock_for_change`], then [`Self::begin_truncate`]: again if a
-    /// rename out of a scratch directory got in between.
+    /// [`Self::lock_for_change`], then [`Self::begin_truncate`], and whether
+    /// the file is private: again if a rename out of a scratch directory got in
+    /// between.
     pub(super) fn lock_and_begin_truncate(
         &self,
-        ino: Ino,
+        file: FileRef,
         size: u64,
         deadline: Option<Instant>,
         w: &mut super::lock_gate::Waiter<'_>,
-    ) -> Result<(InodeOpGuard<'_>, Option<Truncating<'_>>), Code> {
+    ) -> Result<(InodeOpGuard<'_>, Option<Truncating<'_>>, bool), Code> {
+        let ino = file.ino;
         let until = deadline.unwrap_or_else(super::admission::default_deadline);
         loop {
             let op = self.lock_for_change(ino, Some(until), w)?;
-            match self.begin_truncate(ino, size) {
-                Err(_) if self.meta.scratch_publish_runs(ino) => {}
-                begun => return begun.map(|begun| (op, begun)),
+            let begun = match self.begin_truncate(ino, size) {
+                Err(_) if self.meta.scratch_publish_runs(ino) => continue,
+                begun => begun?,
+            };
+            match self.file_now(file)? {
+                FileOf::Private => return Ok((op, begun, true)),
+                FileOf::Shared => return Ok((op, begun, false)),
+                FileOf::Publishing => {}
             }
         }
     }
@@ -926,17 +933,18 @@ impl View {
         published
     }
 
-    /// The truncate of a scratch file, which no sequencer decides: cut here,
-    /// and stored by the close of a descriptor that can write, else now.
+    /// The truncate through a descriptor of a scratch file, which no sequencer
+    /// decides: cut here, and stored by the close of a descriptor that can
+    /// write, else now.
     pub(super) fn end_scratch_truncate(
         &self,
         truncating: Truncating<'_>,
-        (ino, by_name): (Ino, bool),
+        ino: Ino,
         size: u64,
     ) -> Result<(), Code> {
         let mut op = self.inode_ops.lock(ino);
         drop(truncating);
-        if let Err(code) = self.truncate(ino, size) {
+        if let Err(code) = self.cut(FileRef::exact(ino), size) {
             if !self.writers.lock().unwrap().contains_key(&ino) {
                 self.drop_writes(ino);
             }
@@ -950,9 +958,6 @@ impl View {
             if !self.writes.has_session(ino) {
                 // Somebody else's flush had it during the wait. (Or it was
                 // dropped with theirs: then the file is not cut.)
-                if self.file_now(ino, by_name)? == FileOf::Publishing {
-                    return Err(Code::Io);
-                }
                 let attr = self.current_attr(ino)?.ok_or(Code::Stale)?;
                 return if attr.size == size {
                     Ok(())
@@ -960,7 +965,7 @@ impl View {
                     Err(Code::Io)
                 };
             }
-            match self.publish_unless_frozen(ino, by_name, false) {
+            match self.publish_unless_frozen(FileRef::exact(ino), false) {
                 Ok(Some(drain)) => {
                     drop(op);
                     return if drain { self.drain_inode(ino) } else { Ok(()) };
@@ -983,6 +988,63 @@ impl View {
         }
     }
 
+    /// The truncate by its name of a scratch file. It is stored before it is
+    /// confirmed, also if a descriptor could write it later: a rename that ends
+    /// in doubt leaves that descriptor to the published file, and the name to
+    /// the private one. Until then the session has nothing but the cut, and is
+    /// dropped if the file is another one by now.
+    pub(super) fn truncate_by_name(
+        &self,
+        mut truncating: Option<Truncating<'_>>,
+        file: FileRef,
+        size: u64,
+    ) -> Result<(), Code> {
+        let (ino, mut until) = (file.ino, None);
+        #[cfg(test)]
+        ops::PUBLISH_STEPS.with(|steps| steps.meet("truncate by name"));
+        loop {
+            let op = self.inode_ops.lock(ino);
+            drop(truncating.take());
+            // What the descriptors wrote goes where they lead to.
+            let written = || {
+                let writes = self.writes.lock(ino);
+                writes.get(&ino).is_some_and(|ws| !ws.changed_nothing())
+            };
+            let own = FileRef::exact(ino);
+            if !written() || self.publish_unless_frozen(own, false)?.is_some() {
+                if written() {
+                    // Published and unlinked since: the writes are only for
+                    // those descriptors, and the name is gone.
+                    return Err(Code::Stale);
+                }
+                self.drop_writes(ino);
+                let done = match self.file_now(file) {
+                    Ok(FileOf::Private | FileOf::Shared) => self
+                        .cut(file, size)
+                        .and_then(|()| self.publish_unless_frozen(file, false)),
+                    Ok(FileOf::Publishing) => Ok(None),
+                    Err(code) => Err(code),
+                };
+                match done {
+                    Ok(Some(drain)) => {
+                        drop(op);
+                        return if drain { self.drain_inode(ino) } else { Ok(()) };
+                    }
+                    Ok(None) => {
+                        self.drop_writes(ino);
+                    }
+                    Err(code) => {
+                        self.drop_writes(ino);
+                        return Err(code);
+                    }
+                }
+            }
+            // (Never with the operation lock.)
+            drop(op);
+            self.await_publish(ino, &mut until)?;
+        }
+    }
+
     /// `ino` is unlinked, and `size` long by its record here: the content is
     /// cut in a session, which this node's reads see and nobody publishes.
     pub(super) fn end_orphan_truncate(
@@ -993,7 +1055,7 @@ impl View {
     ) -> Result<(), Code> {
         let _op = self.inode_ops.lock(ino);
         drop(truncating);
-        self.truncate(ino, size)
+        self.cut(FileRef::exact(ino), size)
     }
 }
 

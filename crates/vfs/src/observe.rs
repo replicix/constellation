@@ -142,6 +142,7 @@ impl<'o> ObservedOp<'o> {
             op: self.id,
             kind: self.kind,
             caller,
+            arrived: self.started,
             lock_owner: None,
             page_writeback: false,
             deadline: None,

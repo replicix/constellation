@@ -373,6 +373,41 @@ impl Meta {
         self.shared_or_scratch(|| self.manifest(ino), || self.scratch_manifest(ino))
     }
 
+    /// The value of an attribute of a file, private or shared.
+    pub fn file_xattr(&self, ino: Ino, name: &str) -> Result<Option<Vec<u8>>, MetaError> {
+        let private = || self.scratch_get_xattr(ino, name);
+        match self.of_private(ino, private, Option::is_none)? {
+            Some(found) => Ok(found),
+            None => self.get_xattr(ino, name),
+        }
+    }
+
+    /// The names of the attributes of a file, private or shared.
+    pub fn file_xattrs(&self, ino: Ino) -> Result<Vec<String>, MetaError> {
+        match self.of_private(ino, || self.scratch_list_xattrs(ino), Vec::is_empty)? {
+            Some(found) => Ok(found),
+            None => self.list_xattrs(ino),
+        }
+    }
+
+    /// What `read` finds of the private file `ino`; `None`: it is none, or was
+    /// published before the answer, which then says `nothing`.
+    fn of_private<T>(
+        &self,
+        ino: Ino,
+        read: impl FnOnce() -> Result<T, MetaError>,
+        nothing: impl FnOnce(&T) -> bool,
+    ) -> Result<Option<T>, MetaError> {
+        if self.scratch_getattr(ino)?.is_none() {
+            return Ok(None);
+        }
+        match read() {
+            Ok(found) if nothing(&found) && self.scratch_getattr(ino)?.is_none() => Ok(None),
+            Err(MetaError::NoEnt(gone)) if gone == ino => Ok(None),
+            done => done.map(Some),
+        }
+    }
+
     /// What `shared` finds, else `scratch`. A file that a rename publishes
     /// between the two is in neither: it only goes that way, so `shared` has it
     /// the second time.
@@ -517,6 +552,7 @@ impl Meta {
     }
 
     pub fn scratch_get_xattr(&self, ino: Ino, name: &str) -> Result<Option<Vec<u8>>, MetaError> {
+        super::read_faults::check("scratch xattrs")?;
         if !self.scratch_exists(ino)? {
             return Err(MetaError::NoEnt(ino));
         }
@@ -525,11 +561,12 @@ impl Meta {
     }
 
     pub fn scratch_list_xattrs(&self, ino: Ino) -> Result<Vec<String>, MetaError> {
+        super::read_faults::check("scratch xattrs")?;
         if !self.scratch_exists(ino)? {
             return Err(MetaError::NoEnt(ino));
         }
         let r = self.db.read_tx();
-        let rec = ns::get_inode_record(&r, &self.scratch, ino)?.unwrap();
+        let rec = ns::get_inode_record(&r, &self.scratch, ino)?.ok_or(MetaError::NoEnt(ino))?;
         Ok(ns::all_xattrs(&r, &self.scratch, &self.blobs, &rec, ino)?
             .into_iter()
             .map(|(n, _)| n)

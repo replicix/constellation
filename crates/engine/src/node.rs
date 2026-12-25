@@ -3818,7 +3818,7 @@ fn remove_live_subtree(meta: &Meta, view: &View, path: &str) -> Result<()> {
         if started.elapsed() > EPHEMERAL_REMOVE_MAX {
             bail!("still deleting {path} after {EPHEMERAL_REMOVE_MAX:?}");
         }
-        view.mutate_op(ino, op)
+        view.change(crate::view::FileRef::exact(ino), op)
             .map_err(|code| anyhow::anyhow!("removing an entry of {path}: {code:?}"))
     };
     fn clear(meta: &Meta, ino: u64, run: &impl Fn(MutateOp) -> Result<()>) -> Result<()> {

@@ -87,7 +87,7 @@ impl View {
                 }
             }
         };
-        self.mutate_op(ino, op)?;
+        self.change(FileRef::exact(ino), op)?;
         self.nudge_sync();
         Self::invalidate_quota_cache(&self.subtree_quota_cache);
         Ok(())

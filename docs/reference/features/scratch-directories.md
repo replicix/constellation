@@ -82,12 +82,21 @@ Renaming it again publishes it in place of the first, or answers `EEXIST` with
 open during the rename stays with the published file; as long as there is none,
 it answers `ESTALE`.
 
-For two seconds after a publish in doubt, a request for the old inode number
-that may have come by the private name (an open, or a `truncate`, `chmod`,
-`setxattr` or `link` by path) answers `ESTALE`, also if it arrived before the
-doubt and waited for the rename. The kernel then looks the path up again
-and finds the private file. In that time an open of the published file on the
-same node can fail with `ESTALE` too.
+After a publish in doubt the old inode number is the published file's alone. A
+request that came by the private name (an open, or a `truncate`, `chmod`,
+`setxattr` or `link` by path) and has the old number gets `ESTALE` and changes
+nothing, however long it waited. The kernel then looks the path up again and
+finds the private file. It may keep a name for a moment, so every request without
+a descriptor that arrives within two seconds after the doubt counts as one from
+before. In that time an open of the published file on the same node can fail with
+`ESTALE` too, and so can `fchmod`, `fchown` and `futimens`, which reach the node
+without their descriptor and are not repeated by the kernel.
+
+One gap is left. The node knows when a request reached it, not how long the
+kernel held it before. A change through the private name goes to the published
+file if a publish of that file ends in doubt while the request is still in the
+kernel, because every thread of the mount is busy or because another call on the
+same file holds it up, and it only reaches the node more than two seconds later.
 
 If the local store cannot give the private file its new number, the file can be
 read and nothing else: every change through either name on this node answers

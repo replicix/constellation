@@ -140,7 +140,7 @@ impl View {
     pub(super) fn make(&self, parent: Ino, op: MutateOp) -> Result<(FileAttr, Making<'_>), Code> {
         let new = attr_of_new(&op).ok_or(Code::Invalid)?;
         let mut making = self.making(new.ino);
-        self.mutate_op(parent, op)?;
+        self.change(FileRef::exact(parent), op)?;
         #[cfg(test)]
         run_hook(&AFTER_MAKE);
         // (No record at all: this replica was rebuilt since, without the
@@ -285,29 +285,30 @@ impl View {
         }
     }
 
-    /// `setattr(size)` alone — what `ftruncate` and an `O_TRUNC` open
-    /// send (`setattr` with only a size does exactly this).
+    /// `setattr(size)` alone, for an open with `O_TRUNC` (`setattr` with only a
+    /// size does exactly this).
     pub(super) fn setattr_size(
         &self,
-        ino: Ino,
+        file: FileRef,
         size: u64,
         w: &mut super::lock_gate::Waiter<'_>,
     ) -> Result<(), Code> {
+        let ino = file.ino;
         // Plan 30 §M14: a truncation is a write (fenced under a lapsed
         // lock grant).
         self.lock_fenced(ino, w)?;
         self.lock_discard_tainted_for_write(ino, w)?;
-        let (op, truncating) = self.lock_and_begin_truncate(ino, size, None, w)?;
+        let (op, truncating, private) = self.lock_and_begin_truncate(file, size, None, w)?;
+        if private {
+            drop(op);
+            return self.truncate_by_name(truncating, file, size);
+        }
         let Some(truncating) = truncating else {
-            return self.truncate(ino, size);
+            return self.cut(file, size);
         };
         drop(op);
-        // (Its caller has a name, no descriptor.)
-        if self.is_private(ino, true, &mut None)? {
-            return self.end_scratch_truncate(truncating, (ino, true), size);
-        }
-        match self.mutate_op(
-            ino,
+        match self.change(
+            file,
             constellation_meta::MutateOp::Setattr {
                 ino,
                 mode: None,
@@ -341,6 +342,7 @@ impl View {
         scratch: bool,
         w: &mut super::lock_gate::Waiter<'_>,
     ) -> Result<Option<FileAttr>, Code> {
+        let began = Instant::now();
         let found = if scratch {
             let write = flags.intersects(OpenFlags::WRITE | OpenFlags::TRUNC);
             self.scratch_entry(parent, name, write)?
@@ -368,17 +370,23 @@ impl View {
             return Err(Code::Access);
         }
         let ino = attr.ino;
+        let file = FileRef::found(ino, began);
         if !scratch {
             // The close-to-open point, as `open` has it.
             self.strict_read(ino, false, None, &[ReadKey::Ino(ino)])?;
         }
         if flags.contains(OpenFlags::TRUNC) {
             // What the kernel's `handle_truncate` would have sent.
-            self.setattr_size(ino, 0, w)?;
+            self.setattr_size(file, 0, w)?;
         }
         // The current attributes, a pending write's size included (as a
         // lookup reports them).
-        self.current_attr(ino)
+        let attr = self.current_attr(ino)?;
+        match flags.contains(OpenFlags::WRITE) {
+            true => self.one_file(file)?,
+            false => self.still_named(file)?,
+        }
+        Ok(attr)
     }
 }
 

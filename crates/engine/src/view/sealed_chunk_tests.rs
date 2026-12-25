@@ -50,7 +50,9 @@ impl Nodes {
 
     fn cut_there(&self, size: u64) {
         let mut w = super::lock_gate::Waiter::cancel(None);
-        self.there.setattr_size(self.ino, size, &mut w).unwrap();
+        self.there
+            .setattr_size(FileRef::found(self.ino, Instant::now()), size, &mut w)
+            .unwrap();
         self.there.flush_inode(self.ino, false).unwrap();
     }
 

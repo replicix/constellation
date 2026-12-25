@@ -222,6 +222,7 @@ pub(crate) use flush::SessionFate;
 use kernel_cache::Retired;
 use passthrough::PassthroughHandle;
 use scratch_publish::FileOf;
+pub(crate) use scratch_publish::FileRef;
 use shards::*;
 pub(crate) use subtree_quota::is_internal_xattr;
 pub use subtree_quota::SUBTREE_QUOTA_XATTR;

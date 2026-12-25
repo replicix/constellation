@@ -103,13 +103,21 @@ impl View {
     /// Execute a namespace mutation locally when we hold the partition,
     /// otherwise ask the holder to validate and journal it. Busy or stale
     /// holder information falls back to the ordinary lease acquisition path.
-    pub(crate) fn mutate_op(
+    ///
+    /// `file`: what `op` changes, or the directory it changes something in.
+    pub(crate) fn change(
         &self,
-        part_hint_ino: Ino,
+        file: FileRef,
         op: constellation_meta::MutateOp,
     ) -> Result<(), Code> {
-        self.mutate_op_rebasable(part_hint_ino, op)
+        self.still_named(file)?;
+        self.mutate_op_rebasable(file.ino, op)
             .map_err(|failure| self.not_asked_again(failure))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mutate_op(&self, ino: Ino, op: constellation_meta::MutateOp) -> Result<(), Code> {
+        self.change(FileRef::exact(ino), op)
     }
 
     /// What a caller answers for `failure` that asks for the op no more.

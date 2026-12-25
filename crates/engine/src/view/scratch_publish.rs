@@ -9,7 +9,71 @@ use constellation_meta::{MetaStore, ScratchFrozen, ScratchPublish, SCRATCH_NAME_
 // way as long again.
 const _: () = assert!(SCRATCH_NAME_KNOWN.as_millis() >= 2 * TTL.as_millis());
 
-/// Which file an inode number means to a request ([`View::file_of`]).
+/// A file that a request changes or opens, and how it came by the number. What
+/// changes a file by its number takes this and not the number alone, so that
+/// nobody forgets the question.
+///
+/// A name in a scratch directory leads to another number once a publish of the
+/// file ended in doubt, and the number it led to before is the published file's
+/// alone. So a request by name whose number was given up after the name was
+/// looked up means another file than the one it would change: it gets `Stale`,
+/// changes nothing, and the kernel looks the path up again. How long it waited
+/// does not matter.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileRef {
+    pub(crate) ino: Ino,
+    /// Its name was looked up at this time or later. `None`: it did not come by
+    /// a name that a publish can take away.
+    looked_up: Option<LookedUp>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LookedUp {
+    /// By the kernel, which had the number at this time and may have kept the
+    /// name for [`SCRATCH_NAME_KNOWN`].
+    Kernel(Instant),
+    /// By this request itself.
+    Here(Instant),
+}
+
+impl FileRef {
+    /// A descriptor's file, which stays the same, a directory, or a file that
+    /// has no private side.
+    pub(crate) fn exact(ino: Ino) -> Self {
+        let looked_up = None;
+        Self { ino, looked_up }
+    }
+
+    /// The kernel sent the number, at `arrived` ([`OpCtx::arrived`]), without a
+    /// descriptor.
+    pub(crate) fn by_name(ino: Ino, arrived: Instant) -> Self {
+        let looked_up = Some(LookedUp::Kernel(arrived));
+        Self { ino, looked_up }
+    }
+
+    /// The request itself looked the name up, after `began`.
+    pub(crate) fn found(ino: Ino, began: Instant) -> Self {
+        let looked_up = Some(LookedUp::Here(began));
+        Self { ino, looked_up }
+    }
+
+    pub(super) fn is_by_name(self) -> bool {
+        self.looked_up.is_some()
+    }
+
+    /// Whether its name may have led to the number before that was `given_up`.
+    fn is_from_before(self, given_up: Option<Instant>) -> bool {
+        let (Some(looked_up), Some(given_up)) = (self.looked_up, given_up) else {
+            return false;
+        };
+        match looked_up {
+            LookedUp::Kernel(arrived) => arrived <= given_up + SCRATCH_NAME_KNOWN,
+            LookedUp::Here(began) => began <= given_up,
+        }
+    }
+}
+
+/// Which file an inode number means to a request ([`View::file_now`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileOf {
     /// A private one, in a scratch directory. It can be published before the
@@ -187,95 +251,135 @@ impl View {
         }
     }
 
-    /// Which file `ino` means to a request that came with this number, for a
-    /// change or an open: the one place that decides it. `by_name`: the request
-    /// has no descriptor, so it may have come by the private name, which leads
-    /// to another number if the publish ends in doubt. It then waits for a
-    /// rename that runs, and gets `Stale` when the number was given up a moment
-    /// ago: the kernel looks the path up again and finds the right one.
-    pub(super) fn file_now(&self, ino: Ino, by_name: bool) -> Result<FileOf, Code> {
-        use constellation_meta::ScratchStage;
-        self.move_apart(ino)?;
-        let private = self.meta.scratch_getattr(ino).map_err(|e| e.code())?;
-        // Read after the row: whatever takes a row away sets this first.
-        match self.meta.scratch_publish_stage(ino) {
-            Some(ScratchStage::Running) if by_name => Ok(FileOf::Publishing),
-            Some(ScratchStage::InDoubt { .. }) => Ok(FileOf::Publishing),
-            Some(ScratchStage::Apart(_)) if by_name => Err(Code::Stale),
-            Some(ScratchStage::Running | ScratchStage::Apart(_)) | None => {
-                Ok(if private.is_some() {
-                    FileOf::Private
-                } else {
-                    FileOf::Shared
-                })
-            }
+    /// `Stale` if `file` is not the file that the request means any more.
+    pub(super) fn still_named(&self, file: FileRef) -> Result<(), Code> {
+        if !file.is_by_name() {
+            return Ok(());
         }
+        let (_, given_up) = self.meta.scratch_publish_stage(file.ino);
+        match file.is_from_before(given_up) {
+            true => Err(Code::Stale),
+            false => Ok(()),
+        }
+    }
+
+    /// Which file `file` is now, for a change or an open. A request by name
+    /// waits for a rename that runs, and gets `Stale` as [`FileRef`] says.
+    pub(super) fn file_now(&self, file: FileRef) -> Result<FileOf, Code> {
+        use constellation_meta::ScratchStage;
+        self.move_apart(file.ino)?;
+        let private = self.meta.scratch_getattr(file.ino).map_err(|e| e.code())?;
+        // Read after the row: whatever takes a row away notes this first.
+        let (stage, given_up) = self.meta.scratch_publish_stage(file.ino);
+        if file.is_from_before(given_up) {
+            return Err(Code::Stale);
+        }
+        Ok(match stage {
+            Some(ScratchStage::InDoubt { .. }) => FileOf::Publishing,
+            Some(ScratchStage::Running) if file.is_by_name() => FileOf::Publishing,
+            Some(ScratchStage::Running) | None if private.is_some() => FileOf::Private,
+            Some(ScratchStage::Running) | None => FileOf::Shared,
+        })
     }
 
     /// [`Self::file_now`], after a rename that has to end first: whether the
-    /// file is private.
+    /// file is private. (If not, it stays so.)
     pub(super) fn is_private(
         &self,
-        ino: Ino,
-        by_name: bool,
+        file: FileRef,
         until: &mut Option<Instant>,
     ) -> Result<bool, Code> {
         loop {
-            match self.file_now(ino, by_name)? {
+            match self.file_now(file)? {
                 FileOf::Private => return Ok(true),
                 FileOf::Shared => return Ok(false),
-                FileOf::Publishing => self.await_publish(ino, until)?,
+                FileOf::Publishing => self.await_publish(file.ino, until)?,
             }
         }
     }
 
-    /// [`Self::is_private`] for a caller that only needs the number to lead to
-    /// one file; nothing is read while no file is being published.
-    pub(super) fn one_file(&self, ino: Ino, by_name: bool) -> Result<(), Code> {
-        if !self.meta.scratch_any_publish() {
-            return Ok(());
+    /// For a change of attributes: the inode's operation lock, if an mtime is
+    /// set (`times`) and there is a session, and whether the file is private. A
+    /// rename that has to end first is waited for without the lock.
+    pub(super) fn lock_to_set(
+        &self,
+        file: FileRef,
+        times: bool,
+    ) -> Result<(Option<InodeOpGuard<'_>>, bool), Code> {
+        let mut until = None;
+        loop {
+            let op =
+                (times && self.writes.has_session(file.ino)).then(|| self.inode_ops.lock(file.ino));
+            match self.file_now(file)? {
+                FileOf::Private => return Ok((op, true)),
+                FileOf::Shared => return Ok((op, false)),
+                FileOf::Publishing => {}
+            }
+            drop(op);
+            self.await_publish(file.ino, &mut until)?;
         }
-        self.is_private(ino, by_name, &mut None).map(|_| ())
     }
 
-    /// `change` the scratch file `ino`; `Ok(false)`: it is none (any more).
+    /// Wait until the number of `file` leads to one file, the one it means.
+    pub(super) fn one_file(&self, file: FileRef) -> Result<(), Code> {
+        use constellation_meta::ScratchStage;
+        let mut until = None;
+        loop {
+            self.move_apart(file.ino)?;
+            let (stage, given_up) = self.meta.scratch_publish_stage(file.ino);
+            if file.is_from_before(given_up) {
+                return Err(Code::Stale);
+            }
+            match stage {
+                Some(ScratchStage::Running) if !file.is_by_name() => return Ok(()),
+                Some(ScratchStage::Running | ScratchStage::InDoubt { .. }) => {
+                    self.await_publish(file.ino, &mut until)?;
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// `change` the scratch file `file`; `Ok(false)`: it is none (any more).
     pub(super) fn on_scratch_file(
         &self,
-        ino: Ino,
-        by_name: bool,
+        file: FileRef,
         mut change: impl FnMut() -> Result<(), MetaError>,
     ) -> Result<bool, Code> {
         let mut until = None;
-        while self.is_private(ino, by_name, &mut until)? {
+        while self.is_private(file, &mut until)? {
             match change() {
                 Ok(()) => return Ok(true),
                 Err(MetaError::ScratchPublishing(ino)) => self.await_publish(ino, &mut until)?,
                 // Published or removed since it was private.
-                Err(MetaError::NoEnt(gone)) if gone == ino => {}
+                Err(MetaError::NoEnt(gone)) if gone == file.ino => {}
                 Err(error) => return Err(error.code()),
             }
         }
         Ok(false)
     }
 
-    /// The rest of a `setattr` of the scratch file `ino`, its length apart. If
+    /// The rest of a `setattr` of the scratch file `file`, its length apart. If
     /// it was published meanwhile, the shared file's.
     pub(super) fn set_scratch_attrs(
         &self,
-        ino: Ino,
-        by_name: bool,
+        file: FileRef,
         set: &constellation_vfs::SetAttr,
         atime_ns: Option<i64>,
         mtime_ns: Option<i64>,
     ) -> Result<(), Code> {
+        let ino = file.ino;
         let (mode, uid, gid) = (set.mode, set.uid, set.gid);
-        let private = self.on_scratch_file(ino, by_name, || {
-            // (Against a flush: the session and its times change together.)
-            let _op = self.inode_ops.lock(ino);
-            (self.meta).scratch_setattr(ino, mode, uid, gid, atime_ns, mtime_ns)?;
+        let to_session = || {
             if let (Some(mtime), Some(ws)) = (mtime_ns, self.writes.lock(ino).get_mut(&ino)) {
                 ws.times_set(mtime);
             }
+        };
+        let private = self.on_scratch_file(file, || {
+            // (Against a flush: the session and its times change together.)
+            let _op = self.inode_ops.lock(ino);
+            (self.meta).scratch_setattr(ino, mode, uid, gid, atime_ns, mtime_ns)?;
+            to_session();
             Ok(())
         })?;
         if private {
@@ -290,19 +394,23 @@ impl View {
             atime_ns,
             mtime_ns,
         };
-        self.mutate_op(ino, op)
+        let _op = mtime_ns.map(|_| self.inode_ops.lock(ino));
+        self.change(file, op)?;
+        to_session();
+        Ok(())
     }
 
     /// [`Self::one_file`] for an open by name that only reads: a file that
     /// cannot have its own number now can be read as long as the published one
-    /// has the same content.
-    pub(super) fn reads_one_file(&self, ino: Ino) -> Result<(), Code> {
-        match self.meta.scratch_publish_stage(ino) {
-            Some(constellation_meta::ScratchStage::Running) => Ok(()),
-            _ => match self.one_file(ino, true) {
-                Err(Code::Io) => self.same_as_published(ino),
-                done => done,
-            },
+    /// has the same content, and a rename that runs does not matter.
+    pub(super) fn reads_one_file(&self, file: FileRef) -> Result<(), Code> {
+        self.still_named(file)?;
+        if self.meta.scratch_publish_runs(file.ino) {
+            return Ok(());
+        }
+        match self.one_file(file) {
+            Err(Code::Io) => self.same_as_published(file.ino),
+            done => done,
         }
     }
 

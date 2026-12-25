@@ -139,6 +139,7 @@ pub(crate) struct OwnedCx {
     op: OpId,
     kind: OpKind,
     caller: constellation_vfs::Caller,
+    arrived: Instant,
     lock_owner: Option<u64>,
     page_writeback: bool,
     deadline: Option<Instant>,
@@ -152,6 +153,7 @@ impl OwnedCx {
             op: cx.op,
             kind: cx.kind,
             caller: constellation_vfs::Caller::new(cx.caller.uid, cx.caller.gid, cx.caller.pid),
+            arrived: cx.arrived,
             lock_owner: cx.lock_owner,
             page_writeback: cx.page_writeback,
             deadline: cx.deadline,
@@ -165,6 +167,7 @@ impl OwnedCx {
             op: self.op,
             kind: self.kind,
             caller: &self.caller,
+            arrived: self.arrived,
             lock_owner: self.lock_owner,
             page_writeback: self.page_writeback,
             deadline: self.deadline,
@@ -951,5 +954,21 @@ impl View {
             }
             constellation_vfs::Laundered::NotDelivered => KernelState::Unlaundered,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A parked op runs again as the request it was: an inode number it came
+    /// with is judged by when it came ([`FileRef::by_name`]).
+    #[test]
+    fn a_parked_op_keeps_its_arrival() {
+        let caller = constellation_vfs::Caller::new(0, 0, None);
+        let cx = OpCtx::new(OpKind::Setattr, &caller);
+        std::thread::sleep(Duration::from_millis(2));
+        let parked = OwnedCx::of(&cx, None);
+        assert_eq!(parked.cx().arrived, cx.arrived);
     }
 }

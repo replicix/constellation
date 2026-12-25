@@ -517,8 +517,11 @@ impl Vfs for View {
         let ino = enter!(self, ino, r);
         not_frozen!(r, ino);
         let _inflight = self.inflight.enter(&[ino]);
-        let by_name = fh_of_setattr.is_none();
-        if let Err(code) = self.one_file(ino, by_name) {
+        let file = match fh_of_setattr {
+            Some(_) => FileRef::exact(ino),
+            None => FileRef::by_name(ino, cx.arrived),
+        };
+        if let Err(code) = self.one_file(file) {
             return r.done(self.ino_err(ino, code));
         }
         // An mtime set (`utimes`, `futimens`, `touch`) of a file with a
@@ -548,8 +551,13 @@ impl Vfs for View {
         // ctime and the row's (`WriteState::changed`).
         //
         // A truncate has a lock of its own, below.
-        let mut op = (set.mtime.is_some() && set.size.is_none() && self.writes.has_session(ino))
-            .then(|| self.inode_ops.lock(ino));
+        let (mut op, mut private) = (None, None);
+        if set.size.is_none() {
+            match self.lock_to_set(file, set.mtime.is_some()) {
+                Ok((locked, of_scratch)) => (op, private) = (locked, Some(of_scratch)),
+                Err(code) => return r.done(self.ino_err(ino, code)),
+            }
+        }
         let atime_ns = set.atime.map(time_ns);
         // `TimeSet::Now` read once ordered: the set's time, not a wait's.
         let mtime_ns = set.mtime.map(time_ns);
@@ -600,13 +608,17 @@ impl Vfs for View {
                 return;
             }
             let begun =
-                self.lock_and_begin_truncate(ino, new_size, cx.deadline, &mut waiter!(cx, r));
+                self.lock_and_begin_truncate(file, new_size, cx.deadline, &mut waiter!(cx, r));
             match begun {
                 // The sequencer cuts it, with no lock held meanwhile.
-                Ok((_, Some(begun))) => truncating = Some(begun),
+                Ok((_, Some(begun), of_scratch)) => {
+                    (truncating, private) = (Some(begun), Some(of_scratch));
+                }
                 // Cut here, once the other attributes are set (nothing can
                 // be brought back if that fails); one step for a flush.
-                Ok((locked, None)) => op = Some(locked),
+                Ok((locked, None, of_scratch)) => {
+                    (op, private) = (Some(locked), Some(of_scratch));
+                }
                 Err(error) => {
                     r.done(self.ino_err(ino, error));
                     return;
@@ -621,15 +633,16 @@ impl Vfs for View {
         let only_cut_here = set.size.is_some() && size.is_none() && nothing_else;
         let mut orphan = false;
         // (Nothing is cut or set yet.)
-        let scratch = match self.is_private(ino, by_name, &mut None) {
+        let private = private.map_or_else(|| self.is_private(file, &mut None), Ok);
+        let scratch = match private {
             Ok(private) => private,
             Err(code) => return r.done(self.ino_err(ino, code)),
         };
         let set_here = if only_cut_here || scratch {
             Ok(())
         } else {
-            match self.mutate_op(
-                ino,
+            match self.change(
+                file,
                 constellation_meta::MutateOp::Setattr {
                     ino,
                     mode: set.mode,
@@ -655,16 +668,22 @@ impl Vfs for View {
         let result = set_here.and_then(|()| {
             if scratch {
                 match (set.size, truncating) {
-                    (Some(size), Some(truncating)) => {
-                        self.end_scratch_truncate(truncating, (ino, by_name), size)?
+                    (Some(size), truncating) if file.is_by_name() => {
+                        drop(op);
+                        self.truncate_by_name(truncating, file, size)?
                     }
-                    (Some(size), None) => self.truncate(ino, size)?,
-                    (None, _) => {}
+                    (Some(size), Some(truncating)) => {
+                        self.end_scratch_truncate(truncating, ino, size)?
+                    }
+                    (Some(size), None) => {
+                        self.cut(file, size)?;
+                        drop(op);
+                    }
+                    (None, _) => drop(op),
                 }
-                drop(op);
                 // (After the cut, whose flush stores a time of its own.)
                 if !nothing_else {
-                    self.set_scratch_attrs(ino, by_name, set, atime_ns, mtime_ns)?;
+                    self.set_scratch_attrs(file, set, atime_ns, mtime_ns)?;
                 }
                 return self.current_attr(ino)?.ok_or(Code::NotFound);
             }
@@ -675,7 +694,7 @@ impl Vfs for View {
                     self.end_orphan_truncate(truncating, ino, size)?
                 }
                 (Some(size), Some(truncating)) => self.end_truncate(truncating, ino, size)?,
-                (Some(size), None) => self.truncate(ino, size)?,
+                (Some(size), None) => self.cut(file, size)?,
                 (None, _) => {}
             }
             // An mtime set goes into the session too: its flush commits the
@@ -934,7 +953,9 @@ impl Vfs for View {
         let name = checked_name!(self, new_name, r);
         // A scratch file has one name, and a shared one none in scratch.
         let to_scratch = self.meta.in_scratch(new_parent).map_err(|e| e.code());
-        match to_scratch.and_then(|to| Ok(to || self.is_private(ino, true, &mut None)?)) {
+        match to_scratch
+            .and_then(|to| Ok(to || self.is_private(FileRef::by_name(ino, cx.arrived), &mut None)?))
+        {
             Ok(false) => {}
             Ok(true) => return r.done(err(Code::CrossDevice)),
             Err(code) => return r.done(self.ino_err(ino, code)),
@@ -953,7 +974,7 @@ impl Vfs for View {
             name: name.into_owned(),
         };
         let _making = self.making(ino);
-        let linked = self.mutate_op(new_parent, op);
+        let linked = self.change(FileRef::exact(new_parent), op);
         #[cfg(test)]
         super::create::run_hook(&super::create::AFTER_MAKE);
         match linked {
@@ -1002,8 +1023,8 @@ impl Vfs for View {
             if let Ok(Some(attr)) = &target {
                 self.unlinking(attr);
             }
-            self.mutate_op(
-                parent,
+            self.change(
+                FileRef::exact(parent),
                 constellation_meta::MutateOp::Unlink {
                     parent,
                     name: name.into_owned(),
@@ -1071,8 +1092,8 @@ impl Vfs for View {
             if let Ok(Some(attr)) = &target {
                 self.unlinking(attr);
             }
-            self.mutate_op(
-                parent,
+            self.change(
+                FileRef::exact(parent),
                 constellation_meta::MutateOp::Rmdir {
                     parent,
                     name: name.into_owned(),
@@ -1354,7 +1375,7 @@ impl Vfs for View {
                 noreplace,
             }
         };
-        match self.mutate_op(parent, op) {
+        match self.change(FileRef::exact(parent), op) {
             Ok(()) => {
                 // Like `unlink`'s: the target's last name went with no
                 // open handle in any view of this node, so reap it now
@@ -1447,11 +1468,12 @@ impl Vfs for View {
             }
             return;
         }
-        let one_file = match flags.intersects(OpenFlags::WRITE | OpenFlags::TRUNC) {
-            true => self.one_file(ino, true),
-            false => self.reads_one_file(ino),
+        let file = FileRef::by_name(ino, cx.arrived);
+        let one_file = || match flags.intersects(OpenFlags::WRITE | OpenFlags::TRUNC) {
+            true => self.one_file(file),
+            false => self.reads_one_file(file),
         };
-        if let Err(code) = one_file {
+        if let Err(code) = one_file() {
             return r.done(self.ino_err(ino, code));
         }
         // Plan 30 §M8: under `--cto strict`, the close-to-open point.
@@ -1472,6 +1494,10 @@ impl Vfs for View {
                 break attr;
             }
         };
+        // (Again: what was found may be the file that a rename made of it.)
+        if let Err(code) = one_file() {
+            return r.done(self.ino_err(ino, code));
+        }
         match attr {
             Ok(Some((attr, stamp))) => {
                 *self.opens.lock().unwrap().entry(ino).or_insert(0) += 1;
@@ -1498,11 +1524,7 @@ impl Vfs for View {
                     cache: self.open_stamp(ino, stamp),
                 }))
             }
-            Ok(None) => {
-                // (Its private file has another number since a moment ago.)
-                let gone = self.one_file(ino, true).err().unwrap_or(Code::NotFound);
-                r.done(self.ino_err(ino, gone))
-            }
+            Ok(None) => r.done(self.ino_err(ino, Code::NotFound)),
             Err(e) => r.done(self.ino_err(ino, e.code())),
         }
     }
@@ -2629,14 +2651,9 @@ impl Vfs for View {
                 let result = if View::is_synthetic(ino) {
                     self.synthetic_xattrs(ino)
                         .map(|attrs| attrs.into_iter().find(|(key, _)| key == &name).map(|x| x.1))
-                } else if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
-                    self.meta
-                        .scratch_get_xattr(ino, &name)
-                        .map_err(|error| error.code())
                 } else {
-                    self.meta
-                        .get_xattr(ino, &name)
-                        .map_err(|error| error.code())
+                    let value = self.meta.file_xattr(ino, &name);
+                    value.map_err(|error| error.code())
                 };
                 match result {
                     Ok(Some(value)) => value,
@@ -2754,8 +2771,9 @@ impl Vfs for View {
         // live outside the shared inode/xattr tables until `Publish`, so
         // their xattrs are staged locally here rather than mutated
         // through the lease-gated shared path.
+        let file = FileRef::by_name(ino, cx.arrived);
         let set = || self.meta.scratch_set_xattr(ino, &name, value, mode);
-        match self.on_scratch_file(ino, true, set) {
+        match self.on_scratch_file(file, set) {
             Ok(true) => return r.done(Ok(())),
             Ok(false) => {}
             Err(code) => return r.done(self.ino_err(ino, code)),
@@ -2766,7 +2784,7 @@ impl Vfs for View {
             value: value.to_vec(),
             mode: wire_mode,
         };
-        match self.mutate_op(ino, op) {
+        match self.change(file, op) {
             Ok(()) => {
                 self.nudge_sync();
                 r.done(Ok(()))
@@ -2800,12 +2818,8 @@ impl Vfs for View {
             let names = if View::is_synthetic(ino) {
                 self.synthetic_xattrs(ino)
                     .map(|attrs| attrs.into_iter().map(|(name, _)| name).collect())
-            } else if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
-                self.meta
-                    .scratch_list_xattrs(ino)
-                    .map_err(|error| error.code())
             } else {
-                self.meta.list_xattrs(ino).map_err(|error| error.code())
+                self.meta.file_xattrs(ino).map_err(|error| error.code())
             };
             if View::is_synthetic(ino) || !self.meta.hold_raced(epoch, &[ReadKey::Ino(ino)]) {
                 break names;
@@ -2836,8 +2850,9 @@ impl Vfs for View {
             r.done(self.ino_err(ino, Code::ReadOnly));
             return;
         }
+        let file = FileRef::by_name(ino, cx.arrived);
         let remove = || self.meta.scratch_remove_xattr(ino, &name);
-        match self.on_scratch_file(ino, true, remove) {
+        match self.on_scratch_file(file, remove) {
             Ok(true) => return r.done(Ok(())),
             Ok(false) => {}
             Err(code) => return r.done(self.ino_err(ino, code)),
@@ -2846,7 +2861,7 @@ impl Vfs for View {
             ino,
             name: name.clone(),
         };
-        match self.mutate_op(ino, op) {
+        match self.change(file, op) {
             Ok(()) => {
                 self.nudge_sync();
                 r.done(Ok(()))

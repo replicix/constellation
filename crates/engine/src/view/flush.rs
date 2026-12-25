@@ -1123,7 +1123,7 @@ impl View {
         self.move_apart(ino)?;
         let mut until = None;
         loop {
-            match self.publish_unless_frozen(ino, false, force_through)? {
+            match self.publish_unless_frozen(FileRef::exact(ino), force_through)? {
                 Some(drain) => return Ok(drain),
                 // The writes are for the file that the rename leaves under this
                 // number, private or shared. (No lock is held here.)
@@ -1133,14 +1133,13 @@ impl View {
     }
 
     /// [`Self::publish_inode`], or `None`: a rename out of a scratch directory
-    /// has the file, and the session is still there. `by_name`: the session is
-    /// a request's that came without a descriptor ([`Self::file_now`]).
+    /// has the file, and the session is still there.
     pub(super) fn publish_unless_frozen(
         &self,
-        ino: Ino,
-        by_name: bool,
+        file: FileRef,
         force_through: bool,
     ) -> Result<Option<bool>, Code> {
+        let ino = file.ino;
         // The inode's operation lock, not its shard lock, is what keeps
         // per-inode request order across the publication: the session is
         // detached from its shard (its size stays visible to `getattr`
@@ -1216,7 +1215,7 @@ impl View {
                     ws: Some(Box::new(ws)),
                 })
             }
-            None => self.flush_detached((ino, by_name), ws, force_through),
+            None => self.flush_detached(file, ws, force_through),
         };
         match flushed {
             Ok(drain) => {
@@ -1541,10 +1540,11 @@ impl View {
     /// the close returns (write-through).
     pub(super) fn flush_detached(
         &self,
-        (ino, by_name): (Ino, bool),
+        file: FileRef,
         mut ws: WriteState,
         force_through: bool,
     ) -> Result<bool, FlushFail> {
+        let ino = file.ino;
         // Nothing is committed yet: the session is put back as it was, and the
         // next flush publishes it.
         let kept = |errno, ws| FlushFail {
@@ -1584,7 +1584,7 @@ impl View {
             ws: Some(Box::new(ws)),
         };
         // (Unreadable: the content could be committed to the wrong file.)
-        let scratch = match self.file_now(ino, by_name) {
+        let scratch = match self.file_now(file) {
             Ok(FileOf::Private) => true,
             Ok(FileOf::Shared) => false,
             Ok(FileOf::Publishing) => return Err(frozen(ws)),

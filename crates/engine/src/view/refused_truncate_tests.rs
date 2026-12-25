@@ -44,7 +44,11 @@ enum Way {
 fn truncate(fs: &View, ino: Ino, size: u64, way: Way) -> Result<(), Code> {
     let who = Caller::root();
     match way {
-        Way::OpenTrunc => fs.setattr_size(ino, size, &mut super::lock_gate::Waiter::cancel(None)),
+        Way::OpenTrunc => fs.setattr_size(
+            FileRef::found(ino, Instant::now()),
+            size,
+            &mut super::lock_gate::Waiter::cancel(None),
+        ),
         Way::Ftruncate => {
             let set = SetAttr {
                 size: Some(size),
@@ -365,7 +369,10 @@ fn a_truncate_at_the_sequencer_holds_back_changes_only() {
         let punched = Blocking::run(|r| fs.fallocate(&cx, ino, Fh(0), 0, 9, punch, r));
         assert_eq!(punched.map_err(|e| e.code()), Err(Code::Intr));
         let mut stopped = super::lock_gate::Waiter::cancel(Some(&signal));
-        assert_eq!(fs.setattr_size(ino, 0, &mut stopped), Err(Code::Intr));
+        assert_eq!(
+            fs.setattr_size(FileRef::found(ino, Instant::now()), 0, &mut stopped),
+            Err(Code::Intr)
+        );
         assert!(!fs.writes.has_session(ino), "a change did not wait");
 
         let writer = scope.spawn(move || write(fs, ino, 3, b"new", Stop::Nothing));

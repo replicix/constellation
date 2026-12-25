@@ -710,11 +710,19 @@ impl View {
         Ok(data.len() as u32)
     }
 
-    pub(super) fn truncate(&self, ino: Ino, new_size: u64) -> Result<(), Code> {
+    /// Cut the content of `file`, or make it longer, in its write session.
+    pub(super) fn cut(&self, file: FileRef, new_size: u64) -> Result<(), Code> {
+        let ino = file.ino;
         let _op = self.inode_ops.lock(ino);
+        self.still_named(file)?;
         let manifest = self.load_manifest(ino)?;
         let mut writes = self.writes.lock(ino);
         self.truncate_locked(&mut writes, ino, new_size, &manifest)
+    }
+
+    #[cfg(test)]
+    pub(super) fn truncate(&self, ino: Ino, new_size: u64) -> Result<(), Code> {
+        self.cut(FileRef::exact(ino), new_size)
     }
 
     pub(super) fn truncate_locked(

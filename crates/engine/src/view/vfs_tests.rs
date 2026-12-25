@@ -1794,7 +1794,9 @@ fn an_unlinked_open_file_stays_cut() {
         for size in [3, 8] {
             if by_path {
                 let mut waiter = super::lock_gate::Waiter::cancel(None);
-                c.view.setattr_size(ino, size, &mut waiter).unwrap();
+                c.view
+                    .setattr_size(FileRef::found(ino, Instant::now()), size, &mut waiter)
+                    .unwrap();
             } else {
                 let set = SetAttr {
                     size: Some(size),
@@ -3096,7 +3098,9 @@ fn attributes_and_length_of_a_scratch_file_can_be_set() {
     assert_eq!(c.getattr(f).unwrap().mtime_ns, 2_000);
     // `O_TRUNC` of a create that finds the name.
     let mut now = super::lock_gate::Waiter::cancel(None);
-    c.view.setattr_size(f, 0, &mut now).unwrap();
+    c.view
+        .setattr_size(FileRef::found(f, Instant::now()), 0, &mut now)
+        .unwrap();
     assert_eq!(content_of(&c, f), b"");
 
     // It is published with them.
