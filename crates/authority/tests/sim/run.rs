@@ -7606,13 +7606,14 @@ pub fn run_seed(seed: u64, mut cfg: SimConfig) -> Result<Report, String> {
         .start_paused(true)
         .build()
         .expect("runtime");
+    let mut findings = Vec::new();
     let result = rt.block_on(async {
         // Biased: the unbiased form draws its branch order from tokio's
         // per-runtime RNG, which is randomly seeded, and reorders the panic
         // watch's timer registration against `run_inner`'s.
         let result = tokio::select! {
             biased;
-            r = run_inner(seed, cfg) => r,
+            r = run_inner(seed, cfg, &mut findings) => r,
             msg = panic_watch() => Err(format!("a task panicked: {msg}")),
         };
         // The simulated time the run took, success or failure.
@@ -7622,7 +7623,7 @@ pub fn run_seed(seed: u64, mut cfg: SimConfig) -> Result<Report, String> {
         LAST_RUN_SIM_MS.with(|m| m.set(took));
         result
     });
-    result.map_err(|e| {
+    with_findings(findings, result).map_err(|e| {
         format!(
             "{e}\n  replay: AUTHORITY_SIM_SEED={seed} cargo test -p constellation-authority --test sim replay_seed -- --nocapture --exact"
         )
@@ -7664,7 +7665,49 @@ impl Drop for MintLog {
     }
 }
 
-async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
+/// The result of a run that went on after `findings`: it failed, and its first line has
+/// the first line of each, then what ended the run or that nothing else did.
+fn with_findings(findings: Vec<String>, result: Result<Report, String>) -> Result<Report, String> {
+    if findings.is_empty() {
+        return result;
+    }
+    let nothing_else = "no finding by the checks after these".to_string();
+    let mut all = findings;
+    all.push(result.err().unwrap_or(nothing_else));
+    let heads: Vec<&str> = all.iter().filter_map(|e| e.lines().next()).collect();
+    let rests: Vec<&str> = (all.iter())
+        .filter_map(|e| e.split_once('\n').map(|(_, rest)| rest))
+        .collect();
+    Err(format!(
+        "{}\n{}",
+        heads.join(" || also: "),
+        rests.join("\n")
+    ))
+}
+
+#[test]
+fn a_run_with_a_finding_fails_and_names_every_one() {
+    let all = |findings: &[&str], result| {
+        let findings = findings.iter().map(|f| f.to_string()).collect();
+        with_findings(findings, result).map(|_| ())
+    };
+    assert_eq!(all(&[], Ok(Report::default())), Ok(()));
+    assert_eq!(all(&[], Err("a".into())), Err("a".into()));
+    let one = all(&["a\n  of a"], Ok(Report::default()));
+    let text = "a || also: no finding by the checks after these\n  of a";
+    assert_eq!(one, Err(text.into()));
+    let two = all(&["a\n  of a", "b"], Err("c\n  of c\n  more".into()));
+    let text = "a || also: b || also: c\n  of a\n  of c\n  more";
+    assert_eq!(two, Err(text.into()));
+}
+
+/// `findings`: failures after which the run goes on to its later checks
+/// (`with_findings`). Any other failure ends it.
+async fn run_inner(
+    seed: u64,
+    cfg: SimConfig,
+    findings: &mut Vec<String>,
+) -> Result<Report, String> {
     let floor_join_before = constellation_meta::locks::floor_join_truncated_here();
     let mut rng = StdRng::seed_from_u64(seed);
     let mint_log = MintLog::install();
@@ -10220,15 +10263,26 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             .map(|n| n.meta.read_hold_stats().abandoned)
             .sum();
         if !holds.is_empty() {
-            return Err(lin_context(format!(
+            findings.push(lin_context(format!(
                 "read_holds_gone: read holds outlive the run at convergence: {holds:?}"
             )));
         }
         report.member_copy_rows_left = left.len();
         if !left.is_empty() && (cfg.strict_durability || cfg.strict_verbatim) {
-            return Err(lin_context(format!(
+            findings.push(lin_context(format!(
                 "member_copies_drained: member copies outlive the archive at convergence: {left:?}"
             )));
+        }
+        if !findings.is_empty() {
+            // (Printed here too: a panic in a check below would hide them.)
+            for finding in findings.iter().filter_map(|f| f.lines().next()) {
+                eprintln!("SWEEP-FINDING seed {seed}: {finding}");
+            }
+            // (A log check below may end the run before it says this.)
+            findings.push(match history_err.take() {
+                Some(e) => e,
+                None => "the history is in order so far".into(),
+            });
         }
     } else if !quiescent {
         // What keeps each node from quiescence (phase 2b diagnostics).
