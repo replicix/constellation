@@ -89,6 +89,21 @@ fn a_stopped_stream_with_an_unanswered_batch_is_not_released() {
     assert!(d.release.is_none() && !d.dirs.is_empty());
 }
 
+/// A batch the root refused is not with the root either.
+#[test]
+fn a_stopped_stream_with_a_refused_batch_is_not_released() {
+    let (mut h, _dir) = holder(SubtreeKind::Sticky);
+    h.meta.strand_for_takeover(2, &[7], None).unwrap();
+    let d = h.core.dl.mine.get_mut(&7).unwrap();
+    (d.stopped, d.refused) = (true, true);
+    let mut out = Vec::new();
+    h.core.deleg_on_lease_gone(h.clk(), &h.meta, &mut out);
+    out.extend(poke(&mut h));
+    assert!(release_note_to(&out, 1).is_none(), "released: {out:?}");
+    h.core.dl.mine.get_mut(&7).unwrap().refused = false;
+    assert!(release_note_to(&poke(&mut h), 1).is_some());
+}
+
 /// A stream the gate did not end (no mark) is not the holder's to release on
 /// a deposition: the claim or the root's own end covers it.
 #[test]

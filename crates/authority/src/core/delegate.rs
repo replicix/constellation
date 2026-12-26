@@ -20728,7 +20728,8 @@ impl Core {
         // release (`release_subtrees` hands every parked op of a subtree it
         // gives up to `answer_not_owner`, once). Nor those of a stopped stream:
         // it takes none up again (`stream_honoured`), so the release would wait
-        // for them for ever. None of them ran.
+        // for them for ever. No parked attempt ran; an op that ran earlier under
+        // the same rid is a row, which the drain below waits for.
         let busy =
             !d.stopped && self.own_honoured(gen) && d.parked.iter().any(|p| {
                 !p.held

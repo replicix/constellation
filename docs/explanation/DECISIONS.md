@@ -4295,8 +4295,9 @@ or lost dependency), rowless at the cut the counter names, to the lease holder
 it learned; a stopped stream's release is rowless and whole. An op parked in
 the stopped stream is not in flight: the stream takes no op up again, so a
 release that waited for one waited for ever, and the subtree was blocked for
-all nodes (sim `root-busy-backup-gap` at the lease-reads arm, seed 22). It
-never ran, and the release hands it to the root: this node's own is asked
+all nodes (sim `root-busy-backup-gap` at the lease-reads arm, seed 22). The
+parked attempt never ran (an earlier one of the same rid is a row, which the
+drain waits for), and the release hands it to the root: this node's own is asked
 there with what it follows, another node's is told who the root is. The note is
 offered again, with a back-off, to the root the holder names until the root
 ends the generation (the first note may reach a node that is not the lease
