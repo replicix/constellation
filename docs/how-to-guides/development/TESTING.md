@@ -5812,8 +5812,8 @@ scenarios of the sticky grants are `sticky-release-on-unmount`,
 `sticky-release-cmd`, `sticky-suspend-inhibitor` (a fake logind),
 `sticky-leave`, `sticky-abandon`, `sticky-holder-restart`,
 `sticky-handover-alternating` and `sticky-handover-one-off` (both under
-`CONSTELLATION_HARNESS_LOAD=net-wan`), `root-own-sticky` and
-`root-own-sticky-unmount`.
+`CONSTELLATION_HARNESS_LOAD=net-wan`), `root-own-sticky`,
+`root-own-sticky-bounded` and `root-own-sticky-unmount`.
 
 ### Commit-rule oracles (plan 43 C0)
 

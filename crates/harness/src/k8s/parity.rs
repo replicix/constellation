@@ -564,6 +564,7 @@ pub const SKIPPED: &[(&str, Skip)] = &[
     ("sticky-abandon", Skip::Local(&[KILL, CTO_STRICT, ADMIN, NODES3])),
     ("sticky-leave", Skip::Local(&[KILL, CTO_STRICT, ADMIN, NODES3])),
     ("root-own-sticky", Skip::Local(&[STOP, P2P_CUT, CTO_STRICT, PLACEMENT])),
+    ("root-own-sticky-bounded", Skip::Local(&[STOP, P2P_CUT, PLACEMENT])),
     (
         "root-own-sticky-unmount",
         Skip::Local(&[CTO_STRICT, PLACEMENT, "unmounts a local daemon and reads its log"]),

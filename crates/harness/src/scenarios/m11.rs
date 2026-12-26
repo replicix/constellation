@@ -1718,9 +1718,50 @@ fn root_takes_own_grant(a: &Client, a_id: u64) -> Result<Vec<String>> {
 /// TTL, `b` takes the lease; `a` is continued and keeps writing `/r` with no
 /// error; `b` reads every row `a` acknowledged; `b`'s write into `/r` is
 /// forwarded to `a` and final.
+///
+/// In the partition phase `b`'s strict creates end `EIO`: each looks its name
+/// up first, and a strict read that no root answers fails within the read
+/// budget (ADR-90). They never reach the root's inbox.
 pub fn root_own_sticky(_seed: u64) -> Result<()> {
-    const NAME: &str = "root-own-sticky";
-    let (_env, root, mut clients, _) = cluster(NAME, &["a", "b"], ROOT_OWN_ENV, 0)?;
+    root_own_sticky_in("root-own-sticky", true)
+}
+
+/// [`root_own_sticky`] with `cto=bounded`: `b`'s reads are answered in the
+/// cut, so its creates go through the root's inbox. Whatever they end with, a
+/// create that failed leaves no file, then or later.
+pub fn root_own_sticky_bounded(_seed: u64) -> Result<()> {
+    root_own_sticky_in("root-own-sticky-bounded", false)
+}
+
+/// The longest a strict create may take to fail in a cut: the read budget
+/// (2 s) and room for a loaded host.
+const STRICT_CUT_MAX: Duration = Duration::from_secs(10);
+
+/// No name in `failed` exists on any client. A look-up that fails is an
+/// error too: it would check nothing.
+fn ensure_absent(clients: &[Client], failed: &[String], when: &str) -> Result<()> {
+    for name in failed {
+        for c in clients {
+            let there = c
+                .mnt
+                .join(name)
+                .try_exists()
+                .with_context(|| format!("looking up {name} on {} {when}", c.name))?;
+            anyhow::ensure!(!there, "{name} failed and exists on {} {when}", c.name);
+        }
+    }
+    Ok(())
+}
+
+fn root_own_sticky_in(name: &'static str, strict: bool) -> Result<()> {
+    let extra: Vec<_> = ROOT_OWN_ENV
+        .iter()
+        .map(|&(k, v)| match k {
+            "CONSTELLATION_CTO" if !strict => (k, "bounded"),
+            _ => (k, v),
+        })
+        .collect();
+    let (_env, root, mut clients, _) = cluster(name, &["a", "b"], &extra, 0)?;
     let result = (|| -> Result<()> {
         let a_id = node_id(&clients[0])?;
         std::fs::create_dir(clients[0].mnt.join("r"))?;
@@ -1746,7 +1787,7 @@ pub fn root_own_sticky(_seed: u64) -> Result<()> {
             )?);
         }
         eprintln!(
-            "    {NAME}: a's ops in /r p50 {:?} p90 {:?}; in / p50 {:?} p90 {:?}; root_own {}",
+            "    {name}: a's ops in /r p50 {:?} p90 {:?}; in / p50 {:?} p90 {:?}; root_own {}",
             pct(&lat_r, 50),
             pct(&lat_r, 90),
             pct(&lat_root, 50),
@@ -1761,10 +1802,11 @@ pub fn root_own_sticky(_seed: u64) -> Result<()> {
         );
         let b_id = node_id(&clients[1])?;
         // A partition phase (fence C9.2, the inbox rule): b has no P2P path
-        // to the root, and its writes into `/r` go through the inbox. The root
-        // is the holder of `/r`: it refuses a rid that was ever in an inbox
-        // in its own stream (`EROFS`, final), never runs it. A write that
-        // came back `EROFS` left no file; one that went through is on a.
+        // to the root. Strict: its creates end `EIO` within the read budget
+        // and never reach the inbox. Bounded: they go through the inbox. The
+        // root is the holder of `/r`: it refuses a rid that was ever in an
+        // inbox in its own stream (`EROFS`, final), never runs it. A write
+        // that failed left no file; one that went through is on a.
         // Writes after the heal are forwarded routed by the grant and final.
         std::fs::write(
             deny_path(root.path(), &clients[0].name),
@@ -1775,18 +1817,20 @@ pub fn root_own_sticky(_seed: u64) -> Result<()> {
             format!("{a_id}\n"),
         )?;
         let refusals_before = n(&deleg_of(&clients[0])?["root_own"], "inbox_refusals");
-        let (mut erofs, mut through) = (Vec::new(), Vec::new());
+        let (mut erofs, mut eio, mut through) = (Vec::new(), Vec::new(), Vec::new());
         {
             let b_mnt = clients[1].mnt.clone();
-            let writer = std::thread::spawn(move || -> Vec<(String, std::io::Result<()>)> {
-                (0..4)
-                    .map(|i| {
-                        let name = format!("r/b-cut-{i}");
-                        let r = std::fs::write(b_mnt.join(&name), name.as_bytes());
-                        (name, r)
-                    })
-                    .collect()
-            });
+            let writer =
+                std::thread::spawn(move || -> Vec<(String, std::io::Result<()>, Duration)> {
+                    (0..4)
+                        .map(|i| {
+                            let name = format!("r/b-cut-{i}");
+                            let t = Instant::now();
+                            let r = std::fs::write(b_mnt.join(&name), name.as_bytes());
+                            (name, r, t.elapsed())
+                        })
+                        .collect()
+                });
             // (The writer is given time to meet the cut and the inbox's poll.)
             let t = Instant::now();
             while !writer.is_finished() && t.elapsed() < Duration::from_secs(45) {
@@ -1794,14 +1838,27 @@ pub fn root_own_sticky(_seed: u64) -> Result<()> {
             }
             let _ = std::fs::remove_file(deny_path(root.path(), &clients[0].name));
             let _ = std::fs::remove_file(deny_path(root.path(), &clients[1].name));
-            for (name, r) in writer
+            for (file, r, took) in writer
                 .join()
                 .map_err(|_| anyhow::anyhow!("b's partition writer panicked"))?
             {
                 match r {
-                    Ok(()) => through.push(name),
-                    Err(e) if e.raw_os_error() == Some(libc::EROFS) => erofs.push(name),
-                    Err(e) => anyhow::bail!("b's write of {name} in the cut failed with {e}"),
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                        eprintln!(
+                            "    {name}: b's create of {file} in the cut: EIO after {took:?}"
+                        );
+                        anyhow::ensure!(
+                            !strict || took <= STRICT_CUT_MAX,
+                            "{file} failed only after {took:?}"
+                        );
+                        eio.push(file);
+                    }
+                    r if strict => {
+                        anyhow::bail!("b's strict create of {file} in the cut ended {r:?}, not EIO")
+                    }
+                    Ok(()) => through.push(file),
+                    Err(e) if e.raw_os_error() == Some(libc::EROFS) => erofs.push(file),
+                    Err(e) => anyhow::bail!("b's write of {file} in the cut failed with {e}"),
                 }
             }
         }
@@ -1811,12 +1868,7 @@ pub fn root_own_sticky(_seed: u64) -> Result<()> {
                 Ok(())
             })?;
         }
-        for name in &erofs {
-            anyhow::ensure!(
-                !clients[0].mnt.join(name).exists(),
-                "{name} came back EROFS and exists"
-            );
-        }
+        let cut_ended = Instant::now();
         let refusals = n(&deleg_of(&clients[0])?["root_own"], "inbox_refusals") - refusals_before;
         let mut healed = Vec::new();
         eventually(
@@ -1843,11 +1895,29 @@ pub fn root_own_sticky(_seed: u64) -> Result<()> {
                 Ok(())
             },
         )?;
+        // No create that failed shows up later, on either node.
+        let failed: Vec<String> = erofs.iter().chain(&eio).cloned().collect();
+        loop {
+            ensure_absent(&clients, &failed, "after the heal")?;
+            if cut_ended.elapsed() >= Duration::from_secs(60) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let refusals_late =
+            n(&deleg_of(&clients[0])?["root_own"], "inbox_refusals") - refusals_before;
+        anyhow::ensure!(
+            !strict || refusals_late == 0,
+            "the root refused {refusals_late} strict creates of the cut in its stream: they \
+             reached its inbox"
+        );
         eprintln!(
-            "    {NAME}: partition phase: b's inbox writes into /r: {} through, {} EROFS; the \
-             root refused {refusals} in its stream; {} writes after the heal, all final",
+            "    {name}: partition phase: b's creates in /r: {} through, {} EROFS, {} EIO; the \
+             root refused {refusals} in its stream ({refusals_late} after 60 s); {} writes after \
+             the heal, all final",
             through.len(),
             erofs.len(),
+            eio.len(),
             healed.len()
         );
         acked.extend(through);
@@ -1916,14 +1986,15 @@ pub fn root_own_sticky(_seed: u64) -> Result<()> {
             Ok(())
         })?;
         eprintln!(
-            "    {NAME}: b took the lease {claimed:?} after a was stopped; b's write into /r \
+            "    {name}: b took the lease {claimed:?} after a was stopped; b's write into /r \
              took {b_wrote:?}; a: {} b: {}",
             deleg_of(&clients[0])?["root_own"],
             deleg_of(&clients[1])?["root_own"]
         );
+        ensure_absent(&clients, &failed, "after b took the lease")?;
         ensure_no_conflicts(&[&clients[0], &clients[1]])
     })();
-    dump_logs_on_failure(NAME, &clients, &result);
+    dump_logs_on_failure(name, &clients, &result);
     unmount_all(&mut clients);
     result
 }
