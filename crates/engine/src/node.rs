@@ -4729,6 +4729,9 @@ mod tests {
             Blocking::run(|r| view.write(&cx, ino, fh, 0, data, flags, r)).unwrap();
             Blocking::run(|r| view.flush(&cx, ino, fh, LockOwner(0), r))
         };
+        // (Or a background upload that has listed the chunk already could send it
+        // again after it is lost.)
+        engine.upload.hold.set(true);
         write(&[1; 5000]).unwrap();
         let manifest = constellation_meta::MetaStore::manifest(&*engine.meta, ino)
             .unwrap()
@@ -4751,6 +4754,7 @@ mod tests {
         let hash = chunks[&0];
         engine.cache.remove(&hash).unwrap();
         lose_object(&root.join("backend"), &hash.to_hex().to_string());
+        engine.upload.hold.set(false);
 
         write(b"new").expect_err("published without its base");
         Blocking::run(|r| view.release(&cx(OpKind::Release), ino, fh, flags, None, r))
