@@ -1205,6 +1205,46 @@ fn an_operators_leave_waits_for_the_groups_that_name_the_node() {
     }
 }
 
+/// A listing of node 3 is out when an operator retires node 3, and then the
+/// lease lapses. The listing may have landed: until the root has read the lease
+/// again, the leave does not end. Ended, the node would be gone while the lease
+/// names it, and who takes over from this root waits for it.
+#[test]
+fn an_operators_leave_does_not_end_while_a_lapsed_lease_may_name_the_node() {
+    let (mut h, _) = super::c1_counted::listed_holder();
+    h.core.cfg.held_tail_staleness_ms = 1_000_000;
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.advance(400);
+    let mut out = Vec::new();
+    h.core
+        .issue_reconfig(h.clk(), vec![2, 3], &h.meta, &mut out);
+    let (before, at) = h.core.lease.held.clone().unwrap();
+    assert!(h.core.ack.reconfig.is_some(), "the listing is out");
+    let out = h.step(Event::Control {
+        op: OpId(9),
+        req: Control::EndGrantsOf { node: 3 },
+    });
+    assert_eq!(control_answer(&out, 9), None, "{out:?}");
+    let tip = h.meta.journal_tip().unwrap();
+    h.core.note_shipped(&[], tip);
+    // The wait outlasts the lapse.
+    for w in &mut h.core.dl.leave_waits {
+        w.deadline = w.deadline.plus(600_000);
+    }
+    super::c1_counted::lapse(&mut h);
+    let waits = |h: &Harness| h.core.dl.leave_waits.len();
+    assert_eq!(waits(&h), 1, "S3 may name the node");
+    let out = leave_tick(&mut h, 500);
+    assert_eq!(control_answer(&out, 9), None, "S3 may name the node");
+    // It did not land: the renewal says so, and the leave ends.
+    let (_, mut out) = super::c1_counted::renew_against(&mut h, before, at);
+    let tip = h.meta.journal_tip().unwrap();
+    h.core.note_shipped(&[], tip);
+    out.extend(leave_tick(&mut h, 500));
+    assert_eq!(control_answer(&out, 9), Some(Ok(())));
+}
+
 /// A backup that sealed its root's epoch claims it, and the root comes back
 /// with its lease and without that backup: the watch, which looked while the
 /// claim was collecting, looks again after it lost, and the role ends. Kept,

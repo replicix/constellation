@@ -71813,7 +71813,7 @@ mod c1_counted {
     }
 
     /// The lease runs out unrenewed; nobody has taken it.
-    fn lapse(h: &mut Harness) {
+    pub(super) fn lapse(h: &mut Harness) {
         h.advance(60_000);
         h.step(Event::Control {
             op: OpId(980),
@@ -72131,30 +72131,14 @@ mod c1_counted {
         );
     }
 
-    /// The late answer says that the older change landed, and nothing else is
-    /// out: it is ignored, and what it says isn't lost. The renewal is
-    /// conditioned on the version before the change, so it conflicts, and the
-    /// lease is read before the holder is one again. At no time does it hold
-    /// with the set that S3 no longer has.
-    #[test]
-    fn a_change_whose_late_success_is_ignored_is_found_by_the_renewal() {
-        let (mut h, _) = listed_holder();
-        h.core.cfg.held_tail_staleness_ms = 1_000_000;
-        h.advance(400);
-        let mut out = Vec::new();
-        h.core
-            .issue_reconfig(h.clk(), Vec::new(), &h.meta, &mut out);
-        let change = swap_op(&out);
-        let landed = h.core.ack.reconfig.as_ref().unwrap().lease.clone();
-        lapse(&mut h);
-        h.step(Event::S3 {
-            op: change,
-            result: S3Result::LeasePut(Ok(tag2())),
-        });
-        assert_eq!(h.core.lease.backups(), &[2], "ignored");
-        assert!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_none());
-        // S3 from here on: the lease and its tag, and what was asked of it.
-        let (mut object, mut at) = (landed, tag2());
+    /// Let a holder whose lease lapsed renew it, against an S3 that has
+    /// `object` under the tag `at`. Ends when it holds again: what it asked of
+    /// the lease, and what it did besides.
+    pub(super) fn renew_against(
+        h: &mut Harness,
+        mut object: Lease,
+        mut at: replicix_objcas::LeaseTag,
+    ) -> (Vec<&'static str>, Vec<Action>) {
         let mut asked = Vec::new();
         let mut out = Vec::new();
         h.start_and_lead_on(&mut out);
@@ -72208,16 +72192,68 @@ mod c1_counted {
             };
             out.extend(h.step(next));
             if h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_some() {
-                assert!(
-                    h.core.lease.backups().is_empty(),
-                    "holds with a set S3 no longer has: {asked:?}"
-                );
                 break;
             }
         }
         assert!(
             h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_some(),
             "renewed: {asked:?}"
+        );
+        (asked, out)
+    }
+
+    /// A listing of node 3 is out when the lease lapses. The change is
+    /// forgotten, but it may have landed: until the lease is read again, node 3
+    /// may be named in it, and then it is what S3 says.
+    /// Fails before: nothing remembered it, so node 3 counted as not named.
+    #[test]
+    fn a_listing_forgotten_at_a_lapse_stays_in_doubt_until_the_renewal() {
+        for landed in [false, true] {
+            let (mut h, _) = listed_holder();
+            h.core.cfg.held_tail_staleness_ms = 1_000_000;
+            h.advance(400);
+            let mut out = Vec::new();
+            h.core
+                .issue_reconfig(h.clk(), vec![2, 3], &h.meta, &mut out);
+            swap_op(&out);
+            let sent = h.core.ack.reconfig.as_ref().unwrap().lease.clone();
+            let (before, at) = h.core.lease.held.clone().unwrap();
+            assert!(!before.backups.contains(&3));
+            lapse(&mut h);
+            assert!(h.core.ack.reconfig.is_none(), "forgotten");
+            assert!(h.core.lease_may_name(3), "S3 may name it");
+            let (object, at) = if landed { (sent, tag2()) } else { (before, at) };
+            let (asked, _) = renew_against(&mut h, object, at);
+            assert_eq!(h.core.lease_may_name(3), landed, "{asked:?}");
+        }
+    }
+
+    /// The late answer says that the older change landed, and nothing else is
+    /// out: it is ignored, and what it says isn't lost. The renewal is
+    /// conditioned on the version before the change, so it conflicts, and the
+    /// lease is read before the holder is one again. At no time does it hold
+    /// with the set that S3 no longer has.
+    #[test]
+    fn a_change_whose_late_success_is_ignored_is_found_by_the_renewal() {
+        let (mut h, _) = listed_holder();
+        h.core.cfg.held_tail_staleness_ms = 1_000_000;
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core
+            .issue_reconfig(h.clk(), Vec::new(), &h.meta, &mut out);
+        let change = swap_op(&out);
+        let landed = h.core.ack.reconfig.as_ref().unwrap().lease.clone();
+        lapse(&mut h);
+        h.step(Event::S3 {
+            op: change,
+            result: S3Result::LeasePut(Ok(tag2())),
+        });
+        assert_eq!(h.core.lease.backups(), &[2], "ignored");
+        assert!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_none());
+        let (asked, _) = renew_against(&mut h, landed, tag2());
+        assert!(
+            h.core.lease.backups().is_empty(),
+            "holds with a set S3 no longer has: {asked:?}"
         );
         assert!(asked.contains(&"read"), "{asked:?}");
         assert_eq!(asked.last(), Some(&"swap"), "{asked:?}");

@@ -4930,7 +4930,11 @@ impl Core {
                 self.ack.peers.clear();
                 self.ack.refused_by.clear();
                 self.ack.candidate = None;
-                self.ack.reconfig = None;
+                // Forgotten, but it may have landed or still may: until the
+                // lease is adopted again, S3 may hold that version.
+                if let Some(r) = self.ack.reconfig.take() {
+                    self.doubt_reconfig(&r.lease);
+                }
                 self.ack.reconfig_wanted = None;
                 self.ack.removal_wait = None;
             }
