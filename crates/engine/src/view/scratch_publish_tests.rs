@@ -874,6 +874,40 @@ fn a_change_by_path_is_in_the_file_of_that_name() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// A create that found the private name, whose publish then ends in doubt before
+/// the create uses the file: it is sent back, and the published file is not cut.
+#[test]
+fn a_create_whose_name_a_rename_took_away_is_sent_back() {
+    let node = Node::in_memory();
+    let ino = node.file(b"first");
+    let opened = std::thread::scope(|scope| {
+        let (send, begin) = std::sync::mpsc::channel::<()>();
+        let (over, wait) = std::sync::mpsc::channel::<()>();
+        let (b, tmp) = (&node.b, node.tmp);
+        let create = scope.spawn(move || {
+            let hook = move |step| {
+                if step == "looked up" {
+                    send.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(20)).unwrap();
+                }
+            };
+            PUBLISH_STEPS.with(|steps| steps.set(Box::new(hook)));
+            let flags = OpenFlags::WRITE | OpenFlags::TRUNC;
+            let mut waiter = super::lock_gate::Waiter::cancel(None);
+            b.open_existing(tmp, "f", flags, &Caller::root(), true, &mut waiter)
+        });
+        begin.recv_timeout(Duration::from_secs(20)).unwrap();
+        let (_, answer) = node.publish(Ends::InDoubt { ran: true }, || {});
+        assert_eq!(answer, Err(Code::Io));
+        over.send(()).unwrap();
+        create.join().unwrap()
+    });
+    assert_eq!(opened.map(drop), Err(Code::Stale));
+    assert_eq!(node.published(), Some(ino));
+    assert_eq!(read(&node.b, ino), b"first", "the published file was cut");
+    assert_eq!(read(&node.b, node.private().unwrap()), b"first");
+}
+
 /// A truncate by path that a rename and the removal of the new name overtake:
 /// a program that still has the file open keeps what it wrote. Before: it was
 /// taken for stored, and dropped.
@@ -1262,6 +1296,9 @@ fn one_run(seed: u64) {
                     write(b, ino, &new).unwrap();
                 }
                 let before = private.clone().unwrap();
+                // (Not in the thread, which may start after the rename: the name
+                // led to `ino` before it.)
+                let looked_up = Instant::now();
                 let finish = |new: &[u8]| match change {
                     Change::None => Ok(()),
                     // Written before the rename and stored during it, or both then.
@@ -1270,7 +1307,7 @@ fn one_run(seed: u64) {
                     Change::Truncate => setattr(b, ino, None, &cut(4)),
                     Change::TruncateOfCreate => {
                         let mut waiter = super::lock_gate::Waiter::cancel(None);
-                        b.setattr_size(FileRef::found(ino, Instant::now()), 4, &mut waiter)
+                        b.setattr_size(FileRef::found(ino, looked_up), 4, &mut waiter)
                     }
                     Change::Chmod(mode) => {
                         let mode = Some(mode);

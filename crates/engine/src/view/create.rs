@@ -361,6 +361,8 @@ impl View {
         let Some(attr) = found else {
             return Ok(None);
         };
+        #[cfg(test)]
+        super::ops::PUBLISH_STEPS.with(|steps| steps.meet("looked up"));
         match attr.kind {
             InodeKind::File => {}
             InodeKind::Dir => return Err(Code::IsDir),
