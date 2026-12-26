@@ -8113,10 +8113,13 @@ fn root_takes_its_lease_back_config() -> SimConfig {
 
 /// What waited for its chunk over two takeovers is in the log in the order in which
 /// it ran. (Each of these seeds failed before: a create of a name that was there,
-/// an unlink of one that was not, a row of a stream ahead of an earlier one.)
+/// an unlink of one that was not, a row of a stream ahead of an earlier one.
+/// 10096 and 10163 replace 40 and 91, in which no row is in both tails any more
+/// since a backup stays in the lease across a lapse. They fail like the others if
+/// the tails are journaled one after the other.)
 #[test]
 fn rows_that_waited_over_two_takeovers_keep_their_order() {
-    for seed in [40, 50, 72, 84, 91, 99] {
+    for seed in [50, 72, 84, 99, 10_096, 10_163] {
         let report = run_seed(seed, rows_wait_over_two_takeovers_config())
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         // (A row that the tails of both epochs have.)
@@ -8186,9 +8189,11 @@ fn regression_a_delegate_taking_the_root_over_re_appends_its_rows() {
     // own tenure committed, plan 43 Q16, ADR-41; that moved the three
     // trajectories off the takeover that re-appends. Plan 46 D5 deleted the
     // placement's hash-range splits, which moved the trajectories again:
-    // seeds 15, 311, 590 and 39 no longer re-append; 746 re-appends one row
-    // and 879 five.)
-    for seed in [503, 1155] {
+    // seeds 15, 311, 590 and 39 no longer re-append. Seed 503 did until a
+    // backup stayed in the lease across a lapse: the rows were in the log at
+    // its takeover. In none of these four does a lease lapse. Each re-appends
+    // one to three rows, and fails if they are not.)
+    for seed in [10_396, 10_476, 10_556, 10_576] {
         let report = run_seed(seed, placement_hot_config()).unwrap_or_else(|e| {
             panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG=placement-hot")
         });
@@ -28872,39 +28877,25 @@ fn a_resumed_own_stream_row_keeps_its_tenures_order() {
 /// covers the copy. Nothing is re-shipped or lost: the merge skips every
 /// copy the log carries, whichever it keeps. Pinned: the run passes, no
 /// operator force is needed, and the counter is what the sweeps report.
-/// (`drop-held-chain-backed` 1529 and `metered-shared+links` 266 were the
-/// pins with 259 until plan 46 M1.4 step 6's harness clock fix moved their
-/// schedules; searched again then: `metered-shared+links` 0 to 3,999 shows
-/// the shape on 259 only, `drop-held-chain-backed` 0 to 5,999 on 3022, 3063
-/// and 5172, `metered-shared` 0 to 1,999 on 359 and 1892.)
-/// (ADR-88's stamps before the first forward moved `metered-shared` 6351 off
-/// the shape: 359, the first of 0 to 3,999 that shows it, took its place.)
+/// (Pins searched again when a lapsed lease stopped forgetting what its backup
+/// may lack: the seeds of `drop-held-chain-backed` 0 to 5,999 and three of
+/// `metered-shared` 0 to 3,999 had the shape only through such a lapse; these two
+/// reach it without one.)
 #[test]
 fn a_hole_and_a_logged_copy_at_one_seq_only_delay_the_claim() {
-    // (W2 C4: `metered-shared+links` 259 no longer shows the shape, and no
-    // seed of 0..1,199 does; the other two cases keep it.)
-    let cases: [(&str, SimConfig, u64); 2] = [
-        (
-            "drop-held-chain-backed",
-            drop_held_chain_backed_config(),
-            3022,
-        ),
-        ("metered-shared", metered_shared_config(), 359),
-    ];
-    for (label, cfg, seed) in cases {
-        let r = run_seed(seed, cfg).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+    for seed in [1256, 3400] {
+        let r = run_seed(seed, metered_shared_config())
+            .unwrap_or_else(|e| panic!("metered-shared seed {seed}: {e}"));
         let st = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
             r.stats.values().map(f).sum()
         };
+        // (Before the shape: a copy the log carries that is taken for a gap
+        // ends the claim before it compares the copies.)
+        assert_eq!(st(|s| s.kept_past_gap + s.kept_gap_waits), 0, "seed {seed}");
+        assert_eq!(st(|s| s.kept_forced), 0, "seed {seed}");
         assert!(
             st(|s| s.kept_diverged) > 0,
-            "{label} seed {seed}: the shape is gone"
-        );
-        assert_eq!(st(|s| s.kept_forced), 0, "{label} seed {seed}");
-        assert_eq!(
-            st(|s| s.kept_past_gap + s.kept_gap_waits),
-            0,
-            "{label} seed {seed}"
+            "seed {seed}: the shape is gone"
         );
     }
 }
