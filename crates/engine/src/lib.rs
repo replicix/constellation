@@ -90,6 +90,7 @@ pub mod staging;
 mod store_io;
 pub mod sync;
 pub mod target;
+mod unsent;
 pub mod upload;
 pub mod view;
 pub mod writeback;

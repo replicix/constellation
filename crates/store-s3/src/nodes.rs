@@ -73,10 +73,25 @@ pub struct NodeInfo {
     /// hostname and a seconds timestamp alone could repeat across hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
-    /// Written by [`settle_retirement`]: a nonce that makes this version of
-    /// the record one no earlier write was made over. Later writes keep it.
+    /// Written by [`settle_retirement`], [`note_unsent`] and [`take_back_unsent`]:
+    /// a nonce that makes this version of the record one no earlier write was
+    /// made over. Later writes keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled: Option<String>,
+    /// The node stopped with changes that only its disk had ([`note_unsent`]).
+    /// Absent, it says nothing: a node that crashed, or could not reach S3 as it
+    /// stopped, wrote none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<Unsent>,
+}
+
+/// See [`NodeInfo::unsent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unsent {
+    /// The node's incarnation that stopped.
+    pub incarnation: u32,
+    pub stopped_unix: i64,
+    pub changes: u64,
 }
 
 impl NodeInfo {
@@ -149,6 +164,7 @@ pub async fn claim_node_id_as(
             retired_unix: None,
             claim: Some(claim.clone()),
             settled: None,
+            unsent: None,
         };
         let body = serde_json::to_vec(&info)?;
         // Plan 30 §M4 item 1 (`replicix_objcas::cas`): a 409 retries this candidate;
@@ -323,6 +339,64 @@ pub async fn settle_retirement(
     }
 }
 
+/// Set [`NodeInfo::unsent`], of a retired node too. A record of another claim
+/// than `claim` is an error.
+pub async fn note_unsent(
+    store: Arc<dyn ObjectStore>,
+    node_id: u64,
+    claim: Option<&str>,
+    unsent: Unsent,
+) -> Result<(), StoreError> {
+    let noted = replace_note(store, node_id, claim, Some(unsent), |_| true).await?;
+    if noted {
+        return Ok(());
+    }
+    Err(StoreError::Registry(format!(
+        "node {node_id} has no registry record"
+    )))
+}
+
+/// Take back [`NodeInfo::unsent`] if an incarnation before `incarnation` wrote it:
+/// a later one is of a stop that is under way.
+pub async fn take_back_unsent(
+    store: Arc<dyn ObjectStore>,
+    node_id: u64,
+    claim: Option<&str>,
+    incarnation: u32,
+) -> Result<(), StoreError> {
+    let earlier = |note: &Unsent| note.incarnation < incarnation;
+    replace_note(store, node_id, claim, None, earlier).await?;
+    Ok(())
+}
+
+/// Write `next` in the place of a note that `replaces` accepts, or of none.
+/// `false`: there is no record.
+async fn replace_note(
+    store: Arc<dyn ObjectStore>,
+    node_id: u64,
+    claim: Option<&str>,
+    next: Option<Unsent>,
+    replaces: impl Fn(&Unsent) -> bool,
+) -> Result<bool, StoreError> {
+    let key = node_key(node_id);
+    loop {
+        let Some((mut record, meta)) = read_record(store.as_ref(), &key).await? else {
+            return Ok(false);
+        };
+        check_claim(&record, claim)?;
+        if record.unsent == next || !record.unsent.as_ref().is_none_or(&replaces) {
+            return Ok(true);
+        }
+        record.unsent = next.clone();
+        // Without it the record could have an earlier version's body and ETag
+        // again, and a write sent over that version could still land.
+        record.settled = Some(uuid::Uuid::new_v4().to_string());
+        if replace_record(store.as_ref(), &key, &meta, &record).await? {
+            return Ok(true);
+        }
+    }
+}
+
 /// Write `next` over the version `over` of a record. `false`: the record had
 /// moved, and this write can't land any more. A store without conditional
 /// updates is the local directory (a mount on S3 requires them,
@@ -365,7 +439,7 @@ fn tombstone(existing: NodeInfo) -> NodeInfo {
 /// What one registry scan found for one listed object.
 #[derive(Debug, Clone)]
 pub enum RecordRead {
-    Info(NodeInfo),
+    Info(Box<NodeInfo>),
     /// Listed, then gone before it could be read.
     Missing,
     /// Listed but not parseable (a corrupt or future-format record).
@@ -516,12 +590,46 @@ impl RegistryScan {
             .records
             .iter()
             .filter_map(|(_, read)| match read {
-                RecordRead::Info(info) if info.is_live() => Some(info.clone()),
+                RecordRead::Info(info) if info.is_live() => Some(info.as_ref().clone()),
                 _ => None,
             })
             .collect();
         out.sort_by_key(|n| n.node_id);
         out
+    }
+
+    fn unsent(&self) -> impl Iterator<Item = (&NodeInfo, &Unsent)> {
+        self.records.iter().filter_map(|(_, read)| match read {
+            RecordRead::Info(info) => Some((info.as_ref(), info.unsent.as_ref()?)),
+            _ => None,
+        })
+    }
+
+    /// Whether the record of `id` has [`NodeInfo::unsent`].
+    pub fn has_unsent(&self, id: u64) -> bool {
+        self.unsent().any(|(info, _)| info.node_id == id)
+    }
+
+    /// The nodes other than `id` with [`NodeInfo::unsent`], retired ones too, one
+    /// line each for an operator to read.
+    pub fn unsent_of_others(&self, id: u64) -> Vec<String> {
+        let others = self.unsent().filter(|(info, _)| info.node_id != id);
+        others
+            .map(|(info, unsent)| {
+                let next = if info.retired {
+                    "It has left the cluster since; keep its state directory"
+                } else {
+                    "They are sent once it runs again; keep its state directory until then"
+                };
+                format!(
+                    "node {} ({}) stopped at {} with {} change(s) that only its disk had. {next}",
+                    info.node_id,
+                    info.hostname,
+                    crate::mount::utc(unsent.stopped_unix),
+                    unsent.changes
+                )
+            })
+            .collect()
     }
 }
 
@@ -576,7 +684,7 @@ pub async fn registry_scan(store: &dyn ObjectStore) -> Result<RegistryScan, Stor
         if let Some(info) =
             record_key(store, &m).and_then(|k| record_cache().lock().unwrap().get(&k).cloned())
         {
-            records.push((key, RecordRead::Info(info)));
+            records.push((key, RecordRead::Info(Box::new(info))));
             continue;
         }
         // A torn read is re-read (`crate::control`).
@@ -603,7 +711,7 @@ pub async fn registry_scan(store: &dyn ObjectStore) -> Result<RegistryScan, Stor
                     }
                     cache.insert(k, info.clone());
                 }
-                RecordRead::Info(info)
+                RecordRead::Info(Box::new(info))
             }
             Ok(None) => RecordRead::Missing,
             Err(StoreError::Json(e)) => RecordRead::Unparseable(e.to_string()),
@@ -980,6 +1088,72 @@ mod tests {
         let writer = claim_node_id(store.clone()).await.unwrap();
         claim_node_id_as(store.clone(), true).await.unwrap();
         assert_eq!(write_eligible_roster(store).await.unwrap(), [writer]);
+    }
+
+    /// The note of what only a node's disk has stays through a new start of the
+    /// node and its retirement, until it is taken back.
+    #[tokio::test]
+    async fn a_note_of_unsent_changes_stays_until_it_is_taken_back() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let id = claim_node_id(store.clone()).await.unwrap();
+        let claim = get_node(store.clone(), id).await.unwrap().unwrap().claim;
+        let claim = claim.as_deref();
+        let unsent = Unsent {
+            incarnation: 2,
+            stopped_unix: 1_798_288_110,
+            changes: 14,
+        };
+        note_unsent(store.clone(), id, Some("other"), unsent.clone())
+            .await
+            .expect_err("another claim's record");
+        note_unsent(store.clone(), id, claim, unsent).await.unwrap();
+        // Not by the incarnation that wrote it.
+        take_back_unsent(store.clone(), id, claim, 2).await.unwrap();
+        let lines = || async {
+            let scan = registry_scan(store.as_ref()).await.unwrap();
+            assert!(scan.unsent_of_others(id).is_empty(), "its own");
+            let lines = scan.unsent_of_others(id + 1);
+            assert_eq!(scan.has_unsent(id), !lines.is_empty());
+            lines
+        };
+        publish_p2p(store.clone(), id, "aa", serde_json::json!({}), "t")
+            .await
+            .unwrap();
+        let said = lines().await;
+        assert_eq!(said.len(), 1);
+        for part in [
+            "stopped at 2026-12-26",
+            "with 14 change(s)",
+            "once it runs again",
+        ] {
+            assert!(said[0].contains(part), "{said:?}");
+        }
+        leave_node(store.clone(), id).await.unwrap();
+        let said = lines().await;
+        assert!(said[0].contains("has left the cluster since"), "{said:?}");
+        take_back_unsent(store.clone(), id, claim, 3).await.unwrap();
+        assert!(lines().await.is_empty());
+        let record = get_node(store.clone(), id).await.unwrap().unwrap();
+        assert!(record.retired);
+    }
+
+    /// A retirement sent over the record as it was before the note can't land
+    /// once the note is taken back: the record has not that version's body again.
+    #[tokio::test]
+    async fn a_note_taken_back_leaves_no_earlier_version() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let id = claim_node_id(store.clone()).await.unwrap();
+        let before = get_node(store.clone(), id).await.unwrap().unwrap();
+        let unsent = Unsent {
+            incarnation: 1,
+            stopped_unix: 1,
+            changes: 1,
+        };
+        note_unsent(store.clone(), id, None, unsent).await.unwrap();
+        take_back_unsent(store.clone(), id, None, 2).await.unwrap();
+        let after = get_node(store, id).await.unwrap().unwrap();
+        assert_eq!(after.unsent, None);
+        assert_ne!(after.settled, before.settled);
     }
 
     #[tokio::test]

@@ -55,7 +55,7 @@ pub use record::{
 };
 pub use reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 pub use replay::{NamePrefix, TouchSet};
-pub use rid::{Rid, INC_LIMIT};
+pub use rid::{Rid, INC_LIMIT, SYSTEM_RID_FLAG};
 #[cfg(any(test, feature = "test-util"))]
 pub use session::set_durable_wait_hook_for_tests;
 pub use session::{
@@ -85,7 +85,7 @@ pub use store::held::{
 };
 pub use store::inbox::{CompletedOutcome, InboxAck, InboxAckArmed, OutcomeRow};
 pub use store::inspect::{
-    inspect_store, HeldForOthers, InspectError, StoreSummary, StreamedExtent, Unshipped,
+    inspect_store, HeldForOthers, InspectError, StartMark, StoreSummary, StreamedExtent, Unshipped,
     LEAVE_UNSETTLED,
 };
 #[cfg(any(test, feature = "test-util"))]

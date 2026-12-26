@@ -230,9 +230,10 @@ mod tests {
 
     #[test]
     fn another_nodes_record_says_nothing() {
-        let RecordRead::Info(mut info) = other(7) else {
+        let RecordRead::Info(info) = other(7) else {
             unreachable!()
         };
+        let mut info = *info;
         info.retired = true;
         let read = |id, claim| verdict((id, claim), None, Ok(Some(info.clone())));
         // (A record without a claim is taken as it is.)

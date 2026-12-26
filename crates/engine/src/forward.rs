@@ -34,10 +34,7 @@ pub fn forwarding_enabled() -> bool {
     })
 }
 
-/// Set in the `Rid::incarnation` of every [`ForwardState::next_system_rid`]:
-/// a namespace no mount incarnation reaches (they stay below
-/// `constellation_meta::INC_LIMIT`, 22 bits), one per mount.
-pub const SYSTEM_RID_FLAG: u32 = 1 << 31;
+pub use constellation_meta::SYSTEM_RID_FLAG;
 
 /// Forward round-trip counters for `status`, and the system-rid allocator.
 pub struct ForwardState {

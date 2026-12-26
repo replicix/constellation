@@ -219,6 +219,13 @@ pub enum FwdKind {
     Hint,
 }
 
+impl FwdKind {
+    /// Another node answered it, and it is not queued here.
+    pub(super) fn awaits_log(&self) -> bool {
+        matches!(self, FwdKind::Shadow | FwdKind::StreamedOwn)
+    }
+}
+
 /// What [`Meta::install_speculative_tx`] does when the replay skips a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnSkip {

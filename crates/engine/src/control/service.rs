@@ -774,6 +774,7 @@ impl EngineControl {
             pins: self.list_pins(),
             designations,
             damaged_designations: self.designations.damaged(),
+            unsent_nodes: self.unsent_nodes.lock().unwrap().clone(),
             epoch,
             reintegration: self.reintegration.snapshot(
                 if matches!(

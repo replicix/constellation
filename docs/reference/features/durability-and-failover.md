@@ -942,6 +942,19 @@ recalling: only a root with a usable lease can take the delegate's last rows.
 every other case nothing is shipped: the rows stay on
 this node's disk for its next start, and the unmount does not answer clean.
 
+A node that stops with changes that only its disk has writes a note of it into
+its registry record: `status` on the other nodes shows it under `unsent_nodes`,
+with the time and the number of changes. A crash, or S3 being away as the node
+stops, can leave such changes without this note. The node takes the note back
+once it runs again and the changes are in S3; a node that is retired meanwhile
+keeps it. The next start of the node (also the one of an in-place upgrade) warns
+that it carried these changes over and is sending them, and logs a line once S3
+has them. While they cannot be sent it says so after a minute, and then every
+ten. If one of them had to be run again (it may be a conflict copy now), the note
+stays until a moment in which none of the daemon's own operations (access times,
+snapshots) waits for S3: on a node that never has such a moment it stays,
+although the changes are in S3.
+
 The floor survives a restart (plan 43 C7a, Appendix B row 14). It counts
 from the marker and used to live in memory, so a successor that stopped
 inside it re-adopted its own lease with none and answered, granted and

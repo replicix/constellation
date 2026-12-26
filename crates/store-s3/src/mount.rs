@@ -120,7 +120,7 @@ pub fn judge(known: &LocalNonces, record: Option<&MountRecord>) -> Standing {
 }
 
 /// `unix` seconds as UTC, for an operator to read.
-fn utc(unix: i64) -> String {
+pub(crate) fn utc(unix: i64) -> String {
     // Days to a civil date (Howard Hinnant's algorithm).
     let (days, secs) = (unix.div_euclid(86_400), unix.rem_euclid(86_400));
     let z = days.saturating_add(719_468);

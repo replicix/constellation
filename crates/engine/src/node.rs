@@ -344,6 +344,8 @@ struct Left {
     what: String,
     /// What this node's next start does about it.
     then: &'static str,
+    /// The changes of files among it that only this node has.
+    changes: u64,
 }
 
 /// One node (see the module doc).
@@ -405,6 +407,7 @@ pub struct Engine {
     forward: Arc<forward::ForwardState>,
     placement: Arc<placement::Placement>,
     departed: Arc<AtomicBool>,
+    unsent_nodes: crate::unsent::UnsentNodes,
     /// Node-level read-time atime accumulator (plan 20), shared by every
     /// view and drained by the flush ticker.
     atime: Arc<crate::atime::AtimeAccumulator>,
@@ -906,6 +909,14 @@ impl Engine {
         let first_mount = first_mount || adopted.reenrolled;
         tracing::info!(node_id, incarnation, "node incarnation");
         crate::mount_record::note_file_system(&meta, &fsmeta)?;
+        let unsent_nodes = crate::unsent::UnsentNodes::default();
+        let mut unsent = crate::unsent::UnsentWatch::start(
+            node_id,
+            claim.clone(),
+            store.inner().clone(),
+            meta.clone(),
+            unsent_nodes.clone(),
+        )?;
         let registry = store.inner().clone();
         rt.block_on(crate::mount_record::scope_trims(
             registry,
@@ -1786,6 +1797,7 @@ impl Engine {
                             .await;
                         }
                         own_record.check(scan.as_ref()).await;
+                        unsent.tick(scan.as_ref()).await;
                     }
                 });
             }
@@ -1814,6 +1826,7 @@ impl Engine {
                         let _ = sync_tx_roster.send(req);
                     }
                     own_record.check(scan.as_ref()).await;
+                    unsent.tick(scan.as_ref()).await;
                 }
             });
         }
@@ -2103,6 +2116,7 @@ impl Engine {
             forward,
             placement,
             departed,
+            unsent_nodes,
             atime,
             prune_stats,
             snapsched_stats,
@@ -2844,7 +2858,9 @@ impl Engine {
         lost.extend(self.unpublished.lock().unwrap().values().flatten().cloned());
         // The store says what is left, whatever the drain answered.
         let drained = self.drain_for_shutdown(withdraw_holds);
-        let result = match (drained, self.left_unshipped(withdraw_holds)) {
+        let left = self.left_unshipped(withdraw_holds);
+        let changes = left.as_ref().map_or(0, |left| left.changes);
+        let result = match (drained, left) {
             (Ok(()), None) => Ok(()),
             (Err(error), None) if self.release_left() => {
                 tracing::info!(
@@ -2861,7 +2877,12 @@ impl Engine {
                 );
                 Ok(())
             }
-            (drained, Some(Left { what: left, then })) => {
+            (
+                drained,
+                Some(Left {
+                    what: left, then, ..
+                }),
+            ) => {
                 let why = match drained {
                     Err(error) => format!("final flush failed: {error:#}"),
                     Ok(()) => "the final flush did not ship everything".to_string(),
@@ -2905,6 +2926,8 @@ impl Engine {
         if let Err(error) = &result {
             *self.shutdown_error.lock().unwrap() = Some(format!("{error:#}"));
         }
+        // Beside the flush of the replica below, to add little to the exit.
+        let note = (withdraw_holds && changes > 0).then(|| self.note_unsent(changes));
         // The final exit (not a handover: its successor opens this very
         // state dir, and the handover's window is not the place for a
         // flush): flush the replica's memtables so the next mount replays
@@ -2927,7 +2950,19 @@ impl Engine {
                 ),
             }
         }
+        if let Some(note) = note.flatten() {
+            let _ = self.rt.block_on(note);
+        }
         result
+    }
+
+    /// Tells the other nodes that this one stops with `changes` only it has.
+    fn note_unsent(&self, changes: u64) -> Option<tokio::task::JoinHandle<()>> {
+        let claim = self.meta.kv_get(crate::leave::CLAIM).ok()?;
+        let store = self.store.inner().clone();
+        let stop = (self.node_id, self.incarnation);
+        let note = crate::unsent::note_at_stop(store, stop, claim, changes);
+        Some(self.rt.spawn(note))
     }
 
     /// Why the node-wide shutdown left something unshipped, if it did.
@@ -2962,6 +2997,7 @@ impl Engine {
                         "whether changes are only on this node's disk cannot be read ({e})"
                     ),
                     then: "it ships them then",
+                    changes: 0,
                 })
             }
         };
@@ -3047,6 +3083,7 @@ impl Engine {
         (!left.is_empty()).then(|| Left {
             what: left.join("; "),
             then,
+            changes: held.own_file_changes(),
         })
     }
 
@@ -3412,6 +3449,9 @@ impl Engine {
     }
     pub fn departed(&self) -> &Arc<AtomicBool> {
         &self.departed
+    }
+    pub(crate) fn unsent_nodes(&self) -> &crate::unsent::UnsentNodes {
+        &self.unsent_nodes
     }
     pub fn atime(&self) -> &Arc<crate::atime::AtimeAccumulator> {
         &self.atime
@@ -4237,6 +4277,14 @@ mod tests {
         }
         assert_eq!(node.shutdown_error(), Some(said));
         assert_eq!(node.meta().unshipped().unwrap(), left);
+        // The other nodes are told, by its record.
+        let scan = constellation_store_s3::registry_scan(holder.store().inner().as_ref());
+        let told = rt
+            .block_on(scan)
+            .unwrap()
+            .unsent_of_others(holder.node_id());
+        let changes = format!("with {} change(s) that only its disk had", left.journal);
+        assert!(told.len() == 1 && told[0].contains(&changes), "{told:?}");
         holder.shutdown().expect("a clean shutdown");
     }
 

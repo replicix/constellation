@@ -883,6 +883,14 @@ pub async fn finish_leave(
     node_id: u64,
 ) -> Result<(), LeaveError> {
     let claim = known_claim(meta)?;
+    // The retired record keeps a note of changes that only this node has
+    // (`NodeInfo::unsent`): not one that is over.
+    if meta.unshipped().map_err(persisting)?.own_file_changes() == 0 {
+        let any = u32::MAX;
+        constellation_store_s3::take_back_unsent(store.clone(), node_id, claim.as_deref(), any)
+            .await
+            .map_err(|e| LeaveError::Other(format!("retiring node {node_id}: {e}")))?;
+    }
     let retirement =
         constellation_store_s3::leave_node_noting(store, node_id, claim.as_deref(), &|| {
             meta.kv_set_durable(UNSETTLED, "1").map_err(|e| {
@@ -1190,6 +1198,33 @@ mod tests {
         assert_eq!(write_eligible_roster(store.clone()).await.unwrap(), [a]);
         assert!(get_node(store, b).await.unwrap().unwrap().retired);
         assert_eq!(meta.kv_get("left").unwrap().as_deref(), Some("1"));
+    }
+
+    /// The note of what only a node's disk has stays in its retired record while
+    /// that is so, and is taken back by a leave with nothing left.
+    #[tokio::test]
+    async fn a_leave_keeps_the_note_of_unsent_changes_while_there_are_any() {
+        use constellation_store_s3::{note_unsent, registry_scan, Unsent};
+        for sent in [false, true] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let id = claim_node_id(store.clone()).await.unwrap();
+            let meta = open_meta();
+            meta.set_node_prefix(id).unwrap();
+            let root = constellation_fs_core::types::ROOT_INO;
+            meta.mkdir(root, "d", 0o755, 0, 0).unwrap();
+            let note = Unsent {
+                incarnation: 1,
+                stopped_unix: 1,
+                changes: 1,
+            };
+            note_unsent(store.clone(), id, None, note).await.unwrap();
+            if sent {
+                meta.ack_journal(u64::MAX).unwrap();
+            }
+            finish_leave(store.clone(), &meta, id).await.unwrap();
+            let scan = registry_scan(store.as_ref()).await.unwrap();
+            assert_eq!(scan.has_unsent(id), !sent);
+        }
     }
 
     /// The retirement's answer is lost. Whether it landed or not, the leave

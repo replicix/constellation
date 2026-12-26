@@ -16,6 +16,11 @@ use serde::{Deserialize, Serialize};
 /// the node re-enrolls under a new id (`constellation_store_s3::mount`).
 pub const INC_LIMIT: u32 = (1 << 22) - 1;
 
+/// Set in the `Rid::incarnation` of what the daemon runs for itself
+/// (`engine::forward`, `next_system_rid`): a namespace no mount incarnation
+/// reaches, one per mount.
+pub const SYSTEM_RID_FLAG: u32 = 1 << 31;
+
 /// The highest incarnation a node id may reach is [`INC_LIMIT`], inclusive:
 /// the mount that would pass it refuses.
 ///
@@ -38,6 +43,12 @@ pub struct Rid {
 }
 
 impl Rid {
+    /// The mount that allocated it: the incarnation without the flags
+    /// ([`SYSTEM_RID_FLAG`], [`crate::LOCAL_REPLAY_FLAG`]).
+    pub fn mount(self) -> u32 {
+        self.incarnation & INC_LIMIT
+    }
+
     /// Big-endian key for the `completed` keyspace: `node(8) ++
     /// incarnation(4) ++ seq(8)`. Big-endian throughout so a range scan
     /// over one node's rids (used by GC/retention) sorts by

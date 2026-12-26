@@ -4,11 +4,12 @@
 //! nothing is lost with it; every error means "keep it".
 
 use super::local::{decode_tx_key, read_journal_txs, sticky_released_tx, tx_key, JournalTx};
-use super::spec::{self, FwdKind, SpecKind};
-use super::{read_faults, Meta};
+use super::spec::{self, SpecKind};
+use super::{counter_get, read_faults, Meta, KV_PENDING_REPLAY_GEN};
 use crate::delegation::DelegationTable;
 use crate::error::MetaError;
 use crate::record::{LogRecord, SubtreeKind};
+use crate::rid::{Rid, SYSTEM_RID_FLAG};
 use constellation_fs_core::Ino;
 use fjall::Readable;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +55,15 @@ pub struct Unshipped {
     pub kept: u64,
 }
 
+/// Where a store stood as a start of the node began ([`Meta::start_mark`]).
+#[derive(Debug, Clone, Copy)]
+pub struct StartMark {
+    /// The journal's last row.
+    tip: u64,
+    /// `KV_PENDING_REPLAY_GEN`, which every change of the replay queue moves.
+    queue: u64,
+}
+
 impl Unshipped {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -69,6 +79,11 @@ impl Unshipped {
     /// which belong to them).
     pub fn own_changes(&self) -> u64 {
         self.journal + self.replays
+    }
+
+    /// Those of them that change a file: without the ends of its delegations.
+    pub fn own_file_changes(&self) -> u64 {
+        self.own_changes().saturating_sub(self.releases)
     }
 
     /// Nothing of this node's own is left that only it has.
@@ -277,7 +292,6 @@ impl Meta {
         self.forwarded_live(&r, 0, &mut answered)?;
         read_faults::check("replay queue")?;
         let replays = spec::read_pending_replays(&r, self)?;
-        let awaiting = |kind: &FwdKind| matches!(kind, FwdKind::Shadow | FwdKind::StreamedOwn);
         let held = self.held_for_others_at(&r)?;
         let unshipped = Unshipped {
             journal: self.journal_len_at(&r)?,
@@ -286,7 +300,10 @@ impl Meta {
             replays: replays.len() as u64,
             held_for_others: streamed.count() as u64 + held.total(),
             held_releases: held.placed_ends + held.sticky_ends.values().sum::<u64>(),
-            awaiting_log: answered.iter().filter(|(_, kind)| awaiting(kind)).count() as u64,
+            awaiting_log: answered
+                .iter()
+                .filter(|(_, kind)| kind.awaits_log())
+                .count() as u64,
             kept: self
                 .kept_aside_count_at(&r)?
                 .saturating_add(self.kept_aside_waiting_at(&r)?.0),
@@ -315,6 +332,47 @@ impl Meta {
         let rows = super::local::journal_records(r, self, first, tx.last)?;
         let all = rows.iter().all(|(_, record)| record.is_release_class());
         Ok(if all { rows.len() as u64 } else { 0 })
+    }
+
+    /// For [`Self::unsent_from_before`], before this start of the node writes.
+    pub fn start_mark(&self) -> Result<StartMark, MetaError> {
+        let r = self.db.read_tx();
+        Ok(StartMark {
+            tip: super::journal::peek_next_seq(&r, &self.local)?.saturating_sub(1),
+            queue: counter_get(&r, &self.local, KV_PENDING_REPLAY_GEN)?,
+        })
+    }
+
+    /// Whether the log lacks something that was here when this start of the node
+    /// began. Such a change can leave its row, be answered by another node or be
+    /// journaled again behind `start.tip`: all of that under its rid, which an
+    /// earlier mount allocated. Or it is refused and goes on in a conflict copy,
+    /// which the daemon makes under rids of this start: once the replay queue has
+    /// moved, everything the daemon did itself counts. (An operation of this start
+    /// that waits to run again counts until it has run.)
+    pub fn unsent_from_before(&self, start: StartMark) -> Result<bool, MetaError> {
+        let r = self.db.read_tx();
+        if !spec::read_pending_replays(&r, self)?.is_empty() {
+            return Ok(true);
+        }
+        let from = super::journal::acked_watermark(&r, &self.local)?.saturating_add(1);
+        if let Some(first) = r.range(&self.journal_tx, tx_key(from)..).next() {
+            if decode_tx_key(&first.into_inner()?.0)? <= start.tip {
+                return Ok(true);
+            }
+        }
+        let node = super::prefix_of(&r, &self.local)?;
+        let mount = super::mount::incarnation_at(&r, self)?;
+        let copies = counter_get(&r, &self.local, KV_PENDING_REPLAY_GEN)? != start.queue;
+        let counts = |rid: &Rid| {
+            let system = rid.incarnation & SYSTEM_RID_FLAG != 0;
+            rid.node == node && (rid.mount() < mount || copies && system)
+        };
+        let mut answered = Vec::new();
+        self.forwarded_live(&r, 0, &mut answered)?;
+        let rows = super::local::read_journal_tx_rids(&r, self, 0)?;
+        Ok(rows.iter().any(counts)
+            || (answered.iter()).any(|(rid, kind)| kind.awaits_log() && counts(rid)))
     }
 
     /// Whether the journal holds the end of a delegation of this node's that the
@@ -540,7 +598,7 @@ impl Meta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MetaStore;
+    use crate::{MetaStore, MutateOp};
     use constellation_fs_core::types::ROOT_INO;
 
     fn read(db: &Path) -> StoreSummary {
@@ -887,6 +945,126 @@ mod tests {
             .unwrap();
         drop(meta);
         assert_eq!(read(&db).unshipped.uploads, 1);
+    }
+
+    fn mkdir(meta: &Meta, name: &str) -> MutateOp {
+        MutateOp::Mkdir {
+            parent: ROOT_INO,
+            name: name.into(),
+            ino: meta.allocate_ino(ROOT_INO).unwrap(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        }
+    }
+
+    /// Another node answered `op`, whose outcome is not in the log.
+    fn answered_elsewhere(meta: &Meta, op: &MutateOp, rid: Rid) {
+        let MutateOp::Mkdir { name, ino, .. } = op else {
+            unreachable!()
+        };
+        let records = [
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: name.clone(),
+                ino: *ino,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::Completed { rid },
+        ];
+        let shadow = meta.install_shadow(rid, 1, op, &records).unwrap();
+        assert!(shadow.installed());
+    }
+
+    /// The second start of node 3.
+    fn second_start() -> (Meta, StartMark) {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_node_prefix(3).unwrap();
+        meta.kv_set(super::super::KV_INCARNATION, "2").unwrap();
+        let start = meta.start_mark().unwrap();
+        (meta, start)
+    }
+
+    fn rid(node: u64, incarnation: u32, seq: u64) -> Rid {
+        Rid {
+            node,
+            incarnation,
+            seq,
+        }
+    }
+
+    /// A row from before the start counts, whatever its rid says.
+    #[test]
+    fn a_row_from_before_the_start_is_unsent_until_the_log_has_it() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.mkdir(ROOT_INO, "a", 0o755, 0, 0).unwrap();
+        let start = meta.start_mark().unwrap();
+        assert!(meta.unsent_from_before(start).unwrap());
+        meta.ack_journal(u64::MAX).unwrap();
+        meta.mkdir(ROOT_INO, "b", 0o755, 0, 0).unwrap();
+        assert!(!meta.unsent_from_before(start).unwrap());
+    }
+
+    /// A change from before the start is told by its rid, journaled again or
+    /// answered by another node, from what this start did and from another
+    /// node's: also under the rids that the node makes up itself.
+    #[test]
+    fn what_was_here_before_the_start_is_found_wherever_it_went() {
+        for flag in [0, crate::LOCAL_REPLAY_FLAG, SYSTEM_RID_FLAG] {
+            for (node, mount, counts) in [(3, 2, false), (4, 1, false), (3, 1, true)] {
+                let rid = rid(node, flag | mount, 7);
+                let (meta, start) = second_start();
+                let op = mkdir(&meta, "row");
+                crate::mutate::execute(&meta, &op, Some(rid)).unwrap();
+                assert_eq!(meta.unsent_from_before(start).unwrap(), counts, "{rid:?}");
+                meta.ack_journal(u64::MAX).unwrap();
+                assert!(!meta.unsent_from_before(start).unwrap(), "{rid:?}");
+                if node == 3 {
+                    let (meta, start) = second_start();
+                    answered_elsewhere(&meta, &mkdir(&meta, "answered"), rid);
+                    assert_eq!(meta.unsent_from_before(start).unwrap(), counts, "{rid:?}");
+                }
+            }
+        }
+    }
+
+    /// A change from before the start is refused, and the daemon has made its
+    /// conflict copy under a rid of this start: the copy counts, a program's
+    /// operation of this start does not.
+    #[test]
+    fn a_conflict_copy_of_what_was_here_before_the_start_counts() {
+        for elsewhere in [false, true] {
+            for (flag, counts) in [(0, false), (SYSTEM_RID_FLAG, true)] {
+                let (meta, start) = second_start();
+                let old = rid(3, 1, 1);
+                meta.queue_replay(old, &mkdir(&meta, "f"), &Default::default())
+                    .unwrap();
+                assert!(meta.unsent_from_before(start).unwrap(), "queued");
+                let (op, copy) = (mkdir(&meta, "copy"), rid(3, flag | 2, 1));
+                if elsewhere {
+                    answered_elsewhere(&meta, &op, copy);
+                } else {
+                    crate::mutate::execute(&meta, &op, Some(copy)).unwrap();
+                }
+                let queued = meta.pending_replays().unwrap();
+                meta.forget_replay(queued[0].queue_seq).unwrap();
+                let left = meta.unsent_from_before(start).unwrap();
+                assert_eq!(left, counts, "{copy:?} elsewhere {elsewhere}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_ends_of_delegations_change_no_file() {
+        let held = Unshipped {
+            journal: 3,
+            releases: 3,
+            ..Default::default()
+        };
+        assert_eq!(held.own_file_changes(), 0);
     }
 
     #[test]
