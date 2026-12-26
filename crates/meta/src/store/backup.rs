@@ -57,7 +57,18 @@ const KV_DEPOSED_SEAL: &str = "deposed_seal_mark";
 /// kept fetch, as `holder:epoch` pairs joined by commas.
 const KV_SEALED_TENURES: &str = "sealed_tenures";
 
-/// The outcome of [`Meta::backup_append_contiguous`].
+/// What an append does about a gap, and about a hole over a row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Append {
+    /// A holder's stream: its holes count, as its journal has those rows no longer.
+    Stream,
+    /// The same, and nothing is written if a gap would be left.
+    StreamWithoutGap,
+    /// A tail that a claim adopts: without a gap, and a row counts, not a hole.
+    Adopt,
+}
+
+/// The outcome of [`Meta::backup_append_contiguous`] and [`Meta::backup_adopt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum TailAppend {
@@ -278,6 +289,37 @@ pub fn rows_in_doubt(txs: &[BackupTx]) -> Vec<(u64, u64)> {
     rows
 }
 
+/// Whether `tx` has no content: at most the name (`TailOf`) under which the log knows the row.
+fn is_hole(tx: &BackupTx) -> bool {
+    let names = |r: &LogRecord| matches!(r, LogRecord::TailOf { .. });
+    tx.records.iter().all(names)
+}
+
+/// What is left of `hole` outside of `rows`, spans in ascending order.
+fn outside_of(hole: &BackupTx, rows: &[(u64, u64)]) -> Vec<BackupTx> {
+    let mut parts = Vec::new();
+    let mut from = hole.first;
+    for (first, last) in rows {
+        if *last < from || *first > hole.last {
+            continue;
+        }
+        if *first > from {
+            parts.push((from, first - 1));
+        }
+        from = last + 1;
+    }
+    if from <= hole.last {
+        parts.push((from, hole.last));
+    }
+    let part = |(first, last)| BackupTx {
+        first,
+        last,
+        records: Vec::new(),
+        origin: hole.origin,
+    };
+    parts.into_iter().map(part).collect()
+}
+
 impl Meta {
     // ---------------------------------------------------------- holder
 
@@ -372,10 +414,11 @@ impl Meta {
     /// before returning: the acknowledgement the caller sends means
     /// exactly this.
     pub fn backup_append(&self, epoch: u64, txs: &[BackupTx]) -> Result<(), MetaError> {
-        self.backup_append_inner(epoch, txs, false).map(|_| ())
+        self.backup_append_inner(epoch, txs, Append::Stream)
+            .map(|_| ())
     }
 
-    /// [`Meta::backup_append`] for a tail a claim adopts: the append's own
+    /// [`Meta::backup_append`] that leaves no gap: the append's own
     /// merge (holes, late copies and all) is run in the write transaction,
     /// and the transaction commits only when the epoch's hold, contiguous
     /// from its oldest span, reaches the tip of `txs`. Else nothing is
@@ -386,18 +429,87 @@ impl Meta {
         epoch: u64,
         txs: &[BackupTx],
     ) -> Result<TailAppend, MetaError> {
-        self.backup_append_inner(epoch, txs, true)
+        self.backup_append_inner(epoch, txs, Append::StreamWithoutGap)
+    }
+
+    /// [`Meta::backup_append_contiguous`] for a tail that a claim adopts: of a row and a hole
+    /// the row counts, whichever is stored ([`Self::rows_over_holes_tx`]).
+    pub fn backup_adopt(&self, epoch: u64, txs: &[BackupTx]) -> Result<TailAppend, MetaError> {
+        self.backup_append_inner(epoch, txs, Append::Adopt)
+    }
+
+    /// Where a tail that a claim adopts (`txs`) and what is stored have a row in one and a hole
+    /// in the other, the row counts: a hole only says that its source had no row there. Cuts
+    /// such rows out of the stored holes, and returns `txs` with those cut out of its holes.
+    ///
+    /// (Not a row that the log has. One that the log took back is stored as a hole anyway. And
+    /// a holder's own stream has another rule: its journal had the row, and has it no longer.)
+    fn rows_over_holes_tx(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx,
+        epoch: u64,
+        txs: &[BackupTx],
+    ) -> Result<Vec<BackupTx>, MetaError> {
+        let mut stored: Vec<BackupTx> = Vec::new();
+        for guard in tx.range(
+            &self.backup_tail,
+            tail_key(epoch, 0)..=tail_key(epoch, u64::MAX),
+        ) {
+            let (_, v) = guard.into_inner()?;
+            stored.push(crate::record::from_bytes_exact(&v)?);
+        }
+        let brought = self.rows_not_in_log_tx(&*tx, epoch, txs)?;
+        for hole in stored.iter().filter(|t| is_hole(t)) {
+            let parts = outside_of(hole, &brought);
+            if parts[..] == [hole.clone()] {
+                continue;
+            }
+            tx.remove(&self.backup_tail, tail_key(epoch, hole.first));
+            for part in parts {
+                let key = tail_key(epoch, part.first);
+                tx.insert(&self.backup_tail, key, postcard::to_allocvec(&part)?);
+            }
+        }
+        let kept = self.rows_not_in_log_tx(&*tx, epoch, &stored)?;
+        let mut adopted = Vec::new();
+        for t in txs {
+            if is_hole(t) {
+                adopted.extend(outside_of(t, &kept));
+            } else {
+                adopted.push(t.clone());
+            }
+        }
+        Ok(adopted)
+    }
+
+    /// The spans of the rows among `txs`, of `epoch`'s journal, that the log does not have.
+    fn rows_not_in_log_tx(
+        &self,
+        tx: &impl Readable,
+        epoch: u64,
+        txs: &[BackupTx],
+    ) -> Result<Vec<(u64, u64)>, MetaError> {
+        let mut rows = Vec::new();
+        for t in txs.iter().filter(|t| !is_hole(t)) {
+            if !self.tail_row_in_log(tx, epoch, t)? {
+                rows.push((t.first, t.last));
+            }
+        }
+        Ok(rows)
     }
 
     fn backup_append_inner(
         &self,
         epoch: u64,
         txs: &[BackupTx],
-        contiguous: bool,
+        how: Append,
     ) -> Result<TailAppend, MetaError> {
         if txs.is_empty() {
             return Ok(TailAppend::Held);
         }
+        let contiguous = how != Append::Stream;
+        // (Of `txs` as given: a hole at its end may go to a stored row, below which is a gap.)
+        let tip = txs.iter().map(|t| t.last).max().unwrap_or(0);
         #[cfg(any(test, feature = "test-util"))]
         if contiguous {
             read_fault::check().inspect_err(|_| read_fault::note_append_hit())?;
@@ -428,6 +540,12 @@ impl Meta {
             return Ok(TailAppend::Gap { acked });
         }
         let mut tx = self.db.write_tx();
+        let adopted = if how == Append::Adopt {
+            Some(self.rows_over_holes_tx(&mut tx, epoch, txs)?)
+        } else {
+            None
+        };
+        let txs = adopted.as_deref().unwrap_or(txs);
         // ADR-59 part B (D2): what a `DropHeld` retired is stored as a hole,
         // where it lands on no stored span (the gate's `tail_retired` rule
         // covers the rest).
@@ -490,16 +608,7 @@ impl Meta {
                     || inside.iter().any(|(_, o)| o.records.is_empty()))
             {
                 // A late copy of rows a stored hole already spans.
-                // (A holder's resend brings them all the time; to a claim they
-                // are rows that it will not carry.)
-                if contiguous {
-                    tracing::warn!(
-                        epoch,
-                        first = t.first,
-                        last = t.last,
-                        "a claim drops a row of the tail it adopts: a stored hole lies over it"
-                    );
-                }
+                // (Of a tail that a claim adopts: one that the log has.)
                 debug_assert!(
                     reaches.is_none_or(|o| o.records.is_empty() && o.last >= t.last)
                         && inside
@@ -608,7 +717,6 @@ impl Meta {
         if contiguous {
             // The hold the merge left, walked as `backup_acked` does, in the
             // same transaction: a gap drops it (nothing was written).
-            let tip = txs.iter().map(|t| t.last).max().unwrap_or(0);
             let mut acked = 0;
             let mut prev: Option<u64> = None;
             for guard in tx.range(
@@ -1312,7 +1420,7 @@ pub fn fail_store_reads_after_on_this_thread_for_tests(skip: u32, n: u32) {
 
 /// How many injected read faults, since the last
 /// [`fail_store_reads_after_on_this_thread_for_tests`], hit
-/// [`Meta::backup_append_contiguous`]'s own read (and no other).
+/// the own read of [`Meta::backup_append_contiguous`] or [`Meta::backup_adopt`] (and no other).
 #[cfg(any(test, feature = "test-util"))]
 pub fn append_contiguous_read_faults_on_this_thread_for_tests() -> u32 {
     read_fault::APPEND_HITS.with(|c| c.get())
@@ -1555,6 +1663,144 @@ mod tests {
         // Dropping the member copy leaves the delegate's rows.
         meta.member_copy_drop(1).unwrap();
         assert!(meta.deleg_backup_holds_any(gen + 1).unwrap());
+    }
+
+    /// Of a stored tail and one that a claim adopts, a row of either stays where the other has
+    /// a hole, and the rest of a wider hole stays around it. Fails before: a stored hole
+    /// swallowed the row that the claim brought, one that it brought replaced a stored row, and
+    /// the tail counted as held.
+    #[test]
+    fn a_row_stays_where_the_other_tail_has_a_hole() {
+        let row = |seq| BackupTx {
+            first: seq,
+            last: seq,
+            records: vec![LogRecord::Completed {
+                rid: Rid {
+                    node: 1,
+                    incarnation: 1,
+                    seq,
+                },
+            }],
+            origin: (0, 0),
+        };
+        let one = vec![row(1), hole_tx(2, 2), row(3)];
+        let wide = vec![hole_tx(1, 4), row(5)];
+        // (A hole may have the name of the row.)
+        let mut named = one.clone();
+        named[1].records.push(LogRecord::TailOf {
+            epoch: 1,
+            jseq: 2,
+            last: 2,
+        });
+        let all = vec![row(1), row(2), row(3)];
+        let cases = [
+            (one, all.clone(), all.clone()),
+            (named, all.clone(), all),
+            (
+                wide,
+                vec![row(2), row(3)],
+                vec![hole_tx(1, 1), row(2), row(3), hole_tx(4, 4), row(5)],
+            ),
+        ];
+        for (holed, whole, want) in cases {
+            for (stored, adopted) in [(&holed, &whole), (&whole, &holed)] {
+                let meta = Meta::open_in_memory().unwrap();
+                meta.backup_append(1, stored).unwrap();
+                let held = meta.backup_adopt(1, adopted).unwrap();
+                assert_eq!(held, TailAppend::Held);
+                assert_eq!(
+                    meta.backup_tail(1).unwrap(),
+                    want,
+                    "{stored:?} and {adopted:?}"
+                );
+            }
+        }
+    }
+
+    /// A stored row above a gap is no hold, also when the tail that comes ends in a hole over
+    /// it: nothing is written, whether a claim adopts the tail or a holder streams it. Fails
+    /// before: the claim cut the hole away and took the tail for held.
+    #[test]
+    fn a_hole_over_a_stored_row_above_a_gap_is_not_held() {
+        let row = |seq| BackupTx {
+            first: seq,
+            last: seq,
+            records: vec![LogRecord::TailFollows { prev_epoch: seq }],
+            origin: (0, 0),
+        };
+        let hole = hole_tx(3, 3);
+        let cases = [
+            (vec![row(1), row(3)], vec![hole.clone()]),
+            (vec![row(3)], vec![row(1), hole]),
+        ];
+        for (stored, brought) in cases {
+            for append in [Meta::backup_adopt, Meta::backup_append_contiguous] {
+                let meta = Meta::open_in_memory().unwrap();
+                meta.backup_append(1, &stored).unwrap();
+                let got = append(&meta, 1, &brought).unwrap();
+                assert_eq!(got, TailAppend::Gap { acked: 1 }, "{brought:?}");
+                assert_eq!(meta.backup_tail(1).unwrap(), stored);
+            }
+        }
+    }
+
+    /// The hole of a holder's own stream counts, also where the store takes no gap: the row
+    /// left its journal.
+    #[test]
+    fn a_hole_of_the_holders_stream_replaces_a_stored_row() {
+        let holder = Meta::open_in_memory().unwrap();
+        holder.set_holder_epoch(1);
+        create(&holder, "a", 1);
+        let tail = holder.journal_txs_from(1, 1000).unwrap();
+        let hole = hole_tx(tail[0].first, tail[0].last);
+        let meta = Meta::open_in_memory().unwrap();
+        meta.backup_append(1, &tail).unwrap();
+        let held = meta.backup_append_contiguous(1, std::slice::from_ref(&hole));
+        assert_eq!(held.unwrap(), TailAppend::Held);
+        assert_eq!(meta.backup_tail(1).unwrap(), [hole]);
+    }
+
+    /// A row that the log has does not come back over a stored hole: a fetched tail may have
+    /// rows that shipped.
+    #[test]
+    fn a_stored_hole_stays_over_a_row_that_the_log_has() {
+        let holder = Meta::open_in_memory().unwrap();
+        holder.set_holder_epoch(1);
+        create(&holder, "a", 1);
+        let tail = holder.journal_txs_from(1, 1000).unwrap();
+        let hole = hole_tx(tail[0].first, tail[0].last);
+        let meta = Meta::open_in_memory().unwrap();
+        let seqs: Vec<u64> = (hole.first..=hole.last).collect();
+        let places = vec![(0, 0); seqs.len()];
+        let records = &tail[0].records;
+        meta.apply_segment_rows(1, 1, 0, &seqs, &places, records, &Default::default())
+            .unwrap();
+        meta.backup_append(1, std::slice::from_ref(&hole)).unwrap();
+        let held = meta.backup_adopt(1, &tail).unwrap();
+        assert_eq!(held, TailAppend::Held);
+        assert_eq!(meta.backup_tail(1).unwrap(), [hole]);
+    }
+
+    /// Nor does a row that a `DropHeld` of the log took back, of whichever tail it is.
+    #[test]
+    fn a_hole_stays_over_a_row_that_was_taken_back() {
+        let holder = Meta::open_in_memory().unwrap();
+        holder.set_holder_epoch(1);
+        create(&holder, "a", 1);
+        let tail = holder.journal_txs_from(1, 1000).unwrap();
+        let hole = hole_tx(tail[0].first, tail[0].last);
+        let holes = std::slice::from_ref(&hole);
+        let taken_back = std::collections::BTreeSet::from([(1, hole.first)]);
+        for (stored, adopted) in [(holes, &tail[..]), (&tail[..], holes)] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.backup_append(1, stored).unwrap();
+            let mut tx = meta.db.write_tx();
+            meta.retire_and_hole_tx(&mut tx, &taken_back).unwrap();
+            tx.commit().unwrap();
+            let held = meta.backup_adopt(1, adopted).unwrap();
+            assert_eq!(held, TailAppend::Held);
+            assert_eq!(meta.backup_tail(1).unwrap(), holes);
+        }
     }
 
     /// A tail in which a hole lies over a row is not held, whichever begins first and

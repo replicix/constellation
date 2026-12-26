@@ -1158,11 +1158,18 @@ pub trait Replica {
     /// Backup side: persist the holder's transactions (`true` when
     /// committed — the acknowledgement's meaning).
     fn backup_append(&self, epoch: Epoch, txs: &[BackupTx]) -> bool;
-    /// [`Replica::backup_append`] for a tail a claim adopts, committed only
+    /// [`Replica::backup_append`], committed only
     /// when the epoch's contiguous hold then reaches the tip of `txs` (the
     /// store's own merge decides, in one transaction); `Gap` leaves nothing
     /// written. `None`: the store failed (nothing written).
     fn backup_append_contiguous(
+        &self,
+        epoch: Epoch,
+        txs: &[BackupTx],
+    ) -> Option<constellation_meta::TailAppend>;
+    /// [`Replica::backup_append_contiguous`] for a tail that a claim adopts: of a row and a
+    /// hole the row counts, whichever is stored.
+    fn backup_adopt(
         &self,
         epoch: Epoch,
         txs: &[BackupTx],
@@ -2967,6 +2974,18 @@ impl Replica for Meta {
         txs: &[BackupTx],
     ) -> Option<constellation_meta::TailAppend> {
         Meta::backup_append_contiguous(self, epoch, txs)
+            .inspect_err(|error| {
+                tracing::warn!(%error, epoch, "persisting the holder's rows failed: not acknowledged");
+            })
+            .ok()
+    }
+
+    fn backup_adopt(
+        &self,
+        epoch: Epoch,
+        txs: &[BackupTx],
+    ) -> Option<constellation_meta::TailAppend> {
+        Meta::backup_adopt(self, epoch, txs)
             .inspect_err(|error| {
                 tracing::warn!(%error, epoch, "persisting an adopted tail failed; the claim ends");
             })

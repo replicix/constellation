@@ -8863,7 +8863,7 @@ impl Meta {
     /// after it. One without an outcome, a grant or a release, is in the log when that
     /// named its identity or, of a delegate's stream, reached its index: carried twice,
     /// it would undo what came between.
-    fn tail_row_in_log(
+    pub(super) fn tail_row_in_log(
         &self,
         tx: &impl Readable,
         epoch: u64,

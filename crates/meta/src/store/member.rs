@@ -22,8 +22,8 @@
 //! rows out of the journal into this copy, and queues or drops others. So no two
 //! rows of a copy lie over each other: a hole takes only seqs the copy has nothing
 //! for, and a row with records takes its seqs from the holes. (A claimant drops
-//! what lies under a hole as a late copy; it does not take a tail in which one lies
-//! over a row: [`Meta::backup_append_contiguous`].)
+//! what lies under a hole only if the log has it; it does not take a tail in which
+//! one lies over a row: [`Meta::backup_adopt`].)
 //!
 //! # When a row leaves (plan 43 §5.6, the drop rules)
 //!

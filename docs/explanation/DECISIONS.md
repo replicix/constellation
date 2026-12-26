@@ -4853,8 +4853,7 @@ lease shape.
   another member's copy if one answers. `status` names the node, says to keep it,
   and names the rows; it offers no abandon, which would give them up. A claim
   concludes "nobody has anything" only when every member it asked said so: one that
-  is silent, or whose copy is in doubt, may have something. Open: the kept phase
-  still skips a row under a hole in a copy stored before this rule. Two cases stay
+  is silent, or whose copy is in doubt, may have something. Two cases stay
   open in which a claim leaves out confirmed rows of an older tail: the older group
   answers before the holder of the tenure after it, or that holder died before it
   took the older tail over.
@@ -4896,6 +4895,23 @@ lease shape.
   owner's disk and streams as before. A node that leaves the roster is
   gated and never resent to (a resend is committed).
 
+**Amended 2026-12-26**: of the copies of one place that a claim gathers, the one
+with the row counts, never the hole. A hole only says that its source has no row
+there. A claim that lost its lease write leaves the tail it had gathered in its own
+store, with the holes. If the next attempt heard another node that had such a row,
+the hole won twice: in the merge, where the claimant's own copy came first, and in the
+store, which took the row for a late copy and still said that it holds the tail. The
+claim went on without a confirmed change and without a word. Now the merge takes the
+row (`merge_copies`), and so does the store where it adopts a tail
+(`backup_adopt`), in both directions: a hole of the new tail does not
+replace a stored row either. A wider hole keeps what is left of it. A row that the
+log has, or that a `DropHeld` took back, stays a hole. The stream of a living holder
+keeps the opposite rule: its journal had the row, and has it no longer. A claim also
+no longer counts a hole beside a live row as a divergence. Not covered: a row for
+which every copy that answers has only a hole; and, as before, a change that its
+client has run again under another identity, whose outcome has been trimmed since:
+an old copy of it that a claim gets is journaled late.
+
 **Amended 2026-12-24**: the tail that a claim collected stays with it when a
 segment of an epoch between the tail's and the claim's arrives. Before, that ended
 its hold on the tail as it does for a backup, and the takeover went on without the
@@ -4928,7 +4944,7 @@ Amended by the kept-union adoption fix (2026-11-18). The merge skips every copy 
 the middle of the union left a gap in the stored tail, and the store's contiguous hold (`backup_acked`) stopped below the union's tip;
 correctness then rested on the in-memory `bk.fetched`. `kept_install` now stores each epoch's union contiguous to its tip: record-less
 filler spans (the shape of the holder's own sealed tail, which the re-ship skips) cover the seqs the log carries between copies, and
-the store's own append decides whether the hold reaches the tip (`Replica::backup_append_contiguous`, the m12tail transaction-level check: the
+the store's own append decides whether the hold reaches the tip (`Replica::backup_adopt`, the m12tail transaction-level check: the
 merge runs inside the write transaction, so no kept-local copy of it can disagree with the store). It runs for each epoch before any role or
 seal, and on `Gap` nothing is written, the error is logged, `kept_install_gaps` counts it (a sim-failing seed) and the attempt ends in every
 build; an unreadable stored tail is counted apart (`kept_install_unreadable`). The gate no longer depends on `bk.fetched` for a union this
@@ -6532,19 +6548,15 @@ seeds shifted from `quiescence` to `stream_log_contiguous` as part B and its
 fixes landed: the run's quiescence check returns before the oracles, so a seed
 that stopped short of quiescence never reached the stream check; the fixes that
 let it quiesce exposed the hole the drop had left all along (the contiguity
-follow-up above closes it). The `kept_diverged` counter of
-`drop-held-chain-backed` 1529 and `metered-shared+links` 259 and 266 is benign:
-at one seq of the tenure the holder's sealed tail serves a hole (rows it shipped
-ahead of a held one) and the claimant's own member copy a live transaction, both
-of rows the log carries; the attempt ends and the next one completes once a ship
-covers the copy. With a holder that dies right after that ship nothing covers
-the claimant's copy and the claim needs `--force`. A merge rule that takes two
-copies of logged rows as no divergence completes such a claim at once, but in
-1529 the claimant's gate then meets its own predecessor-epoch backup tail rows
-the log already carries, before they are trimmed (`tail_done`): open, with the
-dead-holder test, for a follow-up. The merge skips every copy the log carries, whichever it keeps,
-so nothing is re-shipped or lost; only the claim waits (pinned by
-`a_hole_and_a_logged_copy_at_one_seq_only_delay_the_claim`).
+follow-up above closes it). A claim can meet, at
+one seq of the tenure, a hole in the holder's sealed tail (rows it shipped
+ahead of a held one) and a live transaction in the claimant's own member copy,
+both of rows the log carries. The merge counted that as a divergence
+(`kept_diverged`) and the claim waited until a ship covered the copy; with a
+holder that died right after that ship it needed `--force`. Since the
+amendment of 2026-12-26 to ADR-51 the row wins over the hole, and the claim
+goes on (pinned by
+`a_hole_and_a_logged_copy_at_one_seq_do_not_delay_the_claim`).
 
 A drop's effect waits for its record to be archived, one
 archive round trip after an operator command, bounded by the existing

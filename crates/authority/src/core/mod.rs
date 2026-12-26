@@ -57,6 +57,7 @@ pub use client::MAX_LATE_REQS;
 pub fn refused_outcome(error: &constellation_meta::MetaError) -> constellation_meta::MutateOutcome {
     client::refused_as_outcome(replay::refusal_code(error))
 }
+mod copies;
 mod deleg_windows;
 mod delegate;
 mod hold;
@@ -3118,6 +3119,9 @@ pub struct Stats {
     /// claim would write (another claimant won the lease meanwhile).
     pub kept_overtaken: u64,
     pub kept_diverged: u64,
+    /// Rows that the log has, of which a claim found one copy with the row and one with a hole
+    /// that begins at its number (not those further inside the hole).
+    pub kept_logged_beside_hole: u64,
     pub kept_forced: u64,
     pub kept_uncarried_replayed: u64,
     /// Reads of the persisted backup seal that failed after a start that

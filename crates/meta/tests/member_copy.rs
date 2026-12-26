@@ -3518,7 +3518,7 @@ fn a_copy_with_a_lone_row_between_group_rows_is_contiguous() {
     // And a claim can adopt it as a tail in one append.
     let adopter = Meta::open_in_memory().unwrap();
     assert!(matches!(
-        adopter.backup_append_contiguous(1, &txs).unwrap(),
+        adopter.backup_adopt(1, &txs).unwrap(),
         constellation_meta::TailAppend::Held
     ));
 }

@@ -2092,7 +2092,7 @@ impl Core {
     /// keeps the spans it shipped): a violation is a bug, counted
     /// in `tail_answer_gaps` (the sim fails a seed that has one).
     ///
-    /// Writes the tail through `Replica::backup_append_contiguous`: the store
+    /// Writes the tail through `Replica::backup_adopt`: the store
     /// commits only when the hold reaches the tip, so a gap leaves nothing
     /// behind. Returns whether the tail was written; the caller ends its
     /// claim on `false`, in every build.
@@ -2111,7 +2111,7 @@ impl Core {
                 self.trim_stored(epoch, logged, &[], replica);
             }
         }
-        match replica.backup_append_contiguous(epoch, txs) {
+        match replica.backup_adopt(epoch, txs) {
             Some(TailAppend::Held) => true,
             Some(TailAppend::Gap { acked }) => {
                 let tip = txs.iter().map(|t| t.last).max().unwrap_or(0);

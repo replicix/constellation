@@ -28869,34 +28869,33 @@ fn a_resumed_own_stream_row_keeps_its_tenures_order() {
     }
 }
 
-/// ADR-59 part B, the `kept_diverged` residual (benign): a claim's kept merge
-/// met, at one journal seq of the tenure, a hole from the holder's sealed tail
-/// (the rows it shipped ahead of a held one) and a live copy from the
-/// claimant's own member copy, both of rows the log carries. It counts a
-/// divergence and ends the attempt; the next attempt completes once a ship
-/// covers the copy. Nothing is re-shipped or lost: the merge skips every
-/// copy the log carries, whichever it keeps. Pinned: the run passes, no
-/// operator force is needed, and the counter is what the sweeps report.
+/// ADR-59 part B: a claim's kept merge meets, at one journal seq of the
+/// tenure, a hole from the holder's sealed tail (the rows it shipped ahead of a
+/// held one) and a live copy from the claimant's own member copy, both of rows
+/// the log carries. The row wins over the hole, and the claim goes on. Fails
+/// before: the merge counted a divergence and ended the attempt, until a ship
+/// covered the copy.
 /// (Pins searched again when a lapsed lease stopped forgetting what its backup
 /// may lack: the seeds of `drop-held-chain-backed` 0 to 5,999 and three of
 /// `metered-shared` 0 to 3,999 had the shape only through such a lapse; these two
 /// reach it without one.)
 #[test]
-fn a_hole_and_a_logged_copy_at_one_seq_only_delay_the_claim() {
+fn a_hole_and_a_logged_copy_at_one_seq_do_not_delay_the_claim() {
     for seed in [1256, 3400] {
         let r = run_seed(seed, metered_shared_config())
             .unwrap_or_else(|e| panic!("metered-shared seed {seed}: {e}"));
         let st = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
             r.stats.values().map(f).sum()
         };
-        // (Before the shape: a copy the log carries that is taken for a gap
-        // ends the claim before it compares the copies.)
-        assert_eq!(st(|s| s.kept_past_gap + s.kept_gap_waits), 0, "seed {seed}");
-        assert_eq!(st(|s| s.kept_forced), 0, "seed {seed}");
         assert!(
-            st(|s| s.kept_diverged) > 0,
+            st(|s| s.kept_logged_beside_hole) > 0,
             "seed {seed}: the shape is gone"
         );
+        assert_eq!(st(|s| s.kept_past_gap + s.kept_gap_waits), 0, "seed {seed}");
+        assert_eq!(st(|s| s.kept_diverged), 0, "seed {seed}");
+        assert_eq!(st(|s| s.kept_forced), 0, "seed {seed}");
+        // (The run checked that the log has each answered change once, and all nodes its content.)
+        assert!(r.converged_checked, "seed {seed}");
     }
 }
 

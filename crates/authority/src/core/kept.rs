@@ -32,6 +32,7 @@
 //! (`InheritedTail::kept`) is collected the same way by a later claimant,
 //! from every member it names.
 
+use super::copies::{is_hole, merge_copies, same_place, Diverged};
 use super::lease::Plan;
 use super::seal_tail::{FetchedTail, KeptFields, KeptSeal};
 use super::Core;
@@ -1110,7 +1111,8 @@ impl Core {
         let mut lacking: Vec<(Epoch, u64)> = Vec::new();
         let mut forced = false;
         for e in &epochs {
-            let mut all: BTreeMap<u64, std::borrow::Cow<'_, BackupTx>> = BTreeMap::new();
+            let mut copies: Vec<(NodeId, BackupTx)> = Vec::new();
+            let mut holes: BTreeSet<u64> = BTreeSet::new();
             // Another node has the change that a backup lost: what that one stored above it
             // counts again, as far as the rows follow one another. These copies were
             // compared by nobody before, so all of the epoch must be the same.
@@ -1140,108 +1142,46 @@ impl Core {
                     let loose = a.loose.iter().filter(|t| t.last <= end);
                     for tx in a.txs.iter().chain(loose) {
                         // ADR-59 part B (D2): a copy of a transaction a
-                        // `DropHeld` of the log retired is served as a hole,
-                        // as a member that applied the record serves it (a
-                        // copy is a hole wherever it is served): the sources
-                        // do not disagree about a row that was never to
-                        // land, and its span, which a retired identity of
-                        // another epoch (`TailOf`) does not show to the gap
-                        // rule, is present as the record-less span it is.
+                        // `DropHeld` of the log retired is a hole, as a member
+                        // that applied the record serves it: its span, which a
+                        // retired identity of another epoch (`TailOf`) does not
+                        // show to the gap rule, is present.
                         let Some(tx) = self.kept_row(*e, tx, replica) else {
                             self.end_tail_fetch_attempt(now, replica, out);
                             return false;
                         };
-                        match all.get(&tx.first) {
-                            // Two record-less spans from one seq (a sealed
-                            // tail's journal gap, a member copy's hole of one
-                            // retired row): both say "no live row here", the
-                            // wider one says it of more seqs. Not a divergence
-                            // (a hole never covers a live row: the check
-                            // below).
-                            // (Whatever origin each carries: a hole says only
-                            // that no row is live there.)
-                            Some(old) if old.records.is_empty() && tx.records.is_empty() => {
-                                if tx.last > old.last {
-                                    all.insert(tx.first, tx);
-                                }
-                            }
-                            // A hole from one source and a live copy from another
-                            // at one seq, both of rows the log carries (the
-                            // holder's sealed tail holes the rows it shipped
-                            // ahead of a held one; the claimant's member copy
-                            // still has the transaction until a ship covers
-                            // it), are counted here too, and the attempt ends
-                            // and is retried. Benign: the merge below skips
-                            // every copy the log carries, whichever is kept, so
-                            // nothing is re-shipped or lost; only the claim
-                            // waits for the next attempt (ADR-59 part B's
-                            // `kept_diverged` residual: `drop-held-chain-backed`
-                            // 1529, `metered-shared+links` 259 and 266).
-                            Some(old)
-                                if old.last != tx.last
-                                    || old.origin != tx.origin
-                                    || constellation_meta::tail_identity(&old.records)
-                                        != constellation_meta::tail_identity(&tx.records)
-                                    || (strict
-                                        && !old.same_change(&tx)
-                                        && !replica.row_in_log(*e, tx.last)) =>
-                            {
-                                if u.force {
-                                    forced = true;
-                                    self.stats.kept_forced += 1;
-                                    if tx.last > old.last {
-                                        all.insert(tx.first, tx);
-                                    }
-                                    continue;
-                                }
-                                self.stats.kept_diverged += 1;
-                                tracing::error!(
-                                    node = me,
-                                    from = node,
-                                    epoch = e,
-                                    first = tx.first,
-                                    "two sources kept different transactions at the same journal \
-                                     seq: the claim does not complete (operator: keep every \
-                                     node and its data folder, and report it)"
-                                );
-                                self.bk.kept_force_wanted = Some(u.targets[0].tenure.1);
-                                self.end_tail_fetch_attempt(now, replica, out);
-                                return false;
-                            }
-                            Some(old) if strict && tx.tells_more_than(old) => {
-                                all.insert(tx.first, tx);
-                            }
-                            Some(_) => {}
-                            None => {
-                                all.insert(tx.first, tx);
-                            }
+                        if is_hole(&tx) {
+                            holes.insert(tx.first);
                         }
+                        copies.push((*node, tx.into_owned()));
                     }
                 }
             }
-            // A hole covers no live row: every copy that starts inside one is
-            // in the log or was retired by a `DropHeld`.
-            #[cfg(debug_assertions)]
-            for (hf, h) in all.iter().filter(|(_, t)| t.records.is_empty()) {
-                if h.last <= *hf {
-                    continue;
+            let same = |a: &BackupTx, b: &BackupTx| {
+                same_place(a, b) && (!strict || a.same_change(b) || replica.row_in_log(*e, a.last))
+            };
+            let all = match merge_copies(copies, same, u.force) {
+                Ok(merged) => {
+                    forced |= merged.forced > 0;
+                    self.stats.kept_forced += merged.forced;
+                    merged.txs
                 }
-                for (_, t) in all.range(hf + 1..=h.last) {
-                    if !t.records.is_empty() {
-                        let ident =
-                            constellation_meta::tail_identity(&t.records).unwrap_or((*e, t.first));
-                        debug_assert!(
-                            replica.row_in_log(*e, t.last)
-                                || replica.row_retired(ident.0, ident.1).unwrap_or(true)
-                                || t.last <= carried_through(*e),
-                            "a hole {hf}..={} of epoch {e} covers the live copy {}..={}",
-                            h.last,
-                            t.first,
-                            t.last
-                        );
-                    }
+                Err(Diverged { first, sources }) => {
+                    self.stats.kept_diverged += 1;
+                    tracing::error!(
+                        node = me,
+                        ?sources,
+                        epoch = e,
+                        first,
+                        "two sources kept different transactions at the same journal seq: the \
+                         claim does not complete (operator: keep every node and its data \
+                         folder, and report it)"
+                    );
+                    self.bk.kept_force_wanted = Some(u.targets[0].tenure.1);
+                    self.end_tail_fetch_attempt(now, replica, out);
+                    return false;
                 }
-            }
+            };
             // The rows past the log, from the lowest seq of the epoch the log
             // lacks, in order, up to the first seq no answer covers.
             let mut merged: Vec<BackupTx> = Vec::new();
@@ -1253,12 +1193,15 @@ impl Core {
             // retired copy is a record-less span among the copies: it covers
             // its seqs there).
             let present = |s: u64| -> bool { replica.row_in_log(*e, s) };
-            for (first, tx) in all {
+            for tx in all {
+                let first = tx.first;
                 if gap {
                     above.push((first, tx.last));
                     continue;
                 }
                 if replica.row_in_log(*e, tx.last) {
+                    let beside = !is_hole(&tx) && holes.contains(&first);
+                    self.stats.kept_logged_beside_hole += u64::from(beside);
                     next = Some(tx.last + 1);
                     continue;
                 }
@@ -1298,7 +1241,7 @@ impl Core {
                     }
                 }
                 next = Some(tx.last + 1);
-                merged.push(tx.into_owned());
+                merged.push(tx);
             }
             // The group's tail, fetched before, may have stored them here: the claim
             // carries it, as nothing of this union takes its place.
@@ -1396,7 +1339,7 @@ impl Core {
         }
         // Write each epoch's tail before any role or seal: the store's own
         // append decides, in its transaction, whether the hold reaches the
-        // union's tip (`backup_append_contiguous`: the merge there, not a copy
+        // union's tip (`backup_adopt`: the merge there, not a copy
         // of it here), and writes nothing on a gap, so the attempt ends and
         // retries. (A two-epoch union's lower epoch may already be written
         // when the upper one ends the attempt: no role, no seal, idempotent on
@@ -1437,7 +1380,7 @@ impl Core {
                     continue;
                 }
             }
-            match replica.backup_append_contiguous(*e, &filled) {
+            match replica.backup_adopt(*e, &filled) {
                 Some(TailAppend::Held) => {}
                 Some(TailAppend::Gap { acked }) => {
                     self.stats.kept_install_gaps += 1;

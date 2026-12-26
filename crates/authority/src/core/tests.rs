@@ -94823,6 +94823,73 @@ mod kept_fetch {
         assert_eq!(h.core.stats.kept_install_gaps, 0);
     }
 
+    /// The first attempt of a claim stores a tail that has a hole without a place over a
+    /// change (`first`), and its lease write loses. Node 4 has the change and answers the
+    /// next attempt, with or without `--force`, with `second`. What the claim does, and
+    /// should: whether it takes the lease, and the changes that it ships again.
+    #[track_caller]
+    fn assert_carried_after_a_lost_claim(
+        first: &[BackupTx],
+        second: &[BackupTx],
+        carried: &[BackupTx],
+    ) {
+        let want: Vec<(u64, u64)> = carried.iter().map(|t| (1, t.first)).collect();
+        let claim = |force: bool| {
+            let (mut h, out) = start(3, &fenced(), &[1, 2, 3, 4], 1, false);
+            let a = asks(&out);
+            let out = win(&mut h, out, &fenced());
+            assert!(cas(&out).is_none());
+            let out = answer_all(&mut h, &a, 2, 1, first.to_vec(), vec![vec![1, 2]]);
+            win_until_cas_fails(&mut h, out, &fenced(), crate::event::CasFailure::Conflict);
+            assert_eq!(h.meta.backup_tail(1).unwrap(), first);
+
+            h.advance(h.core.cfg.backup_takeover_ms);
+            h.core.bk.kept_force = force;
+            let out = acquire(&mut h, &fenced());
+            let a = asks(&out);
+            assert!(a.iter().any(|(node, ..)| *node == 4), "{out:?}");
+            let _ = win(&mut h, out, &fenced());
+            let out = answer_all(&mut h, &a, 4, 1, second.to_vec(), vec![vec![1, 4]]);
+            let written = finish(&mut h, out, &fenced());
+            let mut got = reshipped(&h);
+            got.sort_unstable();
+            (written.is_some(), got)
+        };
+        let [plain, forced] = [false, true]
+            .map(|force| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| claim(force))));
+        assert!(
+            [&plain, &forced]
+                .iter()
+                .all(|c| c.as_ref().is_ok_and(|c| *c == (true, want.clone()))),
+            "want {want:?}; claimed and shipped again: plain {plain:?}, with --force {forced:?}"
+        );
+    }
+
+    fn hole_over(first: u64, last: u64) -> BackupTx {
+        BackupTx {
+            first,
+            last,
+            records: Vec::new(),
+            origin: (0, 0),
+        }
+    }
+
+    #[test]
+    fn a_claim_carries_a_change_that_only_its_next_attempt_hears_of() {
+        let txs = rows(3);
+        let hole = hole_over(txs[1].first, txs[1].last);
+        let first = [txs[0].clone(), hole, txs[2].clone()];
+        assert_carried_after_a_lost_claim(&first, &txs, &txs);
+    }
+
+    /// The hole begins before the change.
+    #[test]
+    fn a_claim_carries_a_change_inside_a_wider_hole_of_its_last_attempt() {
+        let txs = rows(3);
+        let first = [hole_over(txs[0].first, txs[1].last), txs[2].clone()];
+        assert_carried_after_a_lost_claim(&first, &txs[1..], &txs[1..]);
+    }
+
     /// The claim's CAS applied but answered `Conflict`: `bk.fetched` is gone
     /// and the node re-adopts its own lease, which names the kept union. The
     /// gate rebuilds the tails from the store and re-ships the rows past the
