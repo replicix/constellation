@@ -5807,12 +5807,14 @@ impl Core {
             S3For::Reconfig => self.on_reconfig_put(now, op, result, replica, out),
             S3For::ReconfigReread => self.on_reconfig_reread(now, op, result, replica, out),
             S3For::TakeoverGet => self.on_takeover_get(now, result, replica, out),
-            S3For::MarkGranting => self.on_mark_granting_put(now, result, replica, out),
-            S3For::MarkGrantingReread => self.on_mark_granting_reread(now, result, replica, out),
+            S3For::MarkGranting => self.on_mark_granting_put(now, op, result, replica, out),
+            S3For::MarkGrantingReread => {
+                self.on_mark_granting_reread(now, op, result, replica, out)
+            }
             S3For::ClearMark => self.on_clear_mark_put(now, op, result, out),
             S3For::ClearMarkReread => self.on_clear_mark_reread(now, op, result, replica, out),
-            S3For::Heartbeats => self.on_heartbeats(now, result, replica, out),
-            S3For::KeptSlack => self.on_kept_heartbeats(now, result, replica, out),
+            S3For::Heartbeats => self.on_heartbeats(now, op, result, replica, out),
+            S3For::KeptSlack => self.on_kept_heartbeats(now, op, result, replica, out),
             S3For::HeartbeatPut(slack) => self.on_heartbeat_put(slack, result),
             S3For::PromiseWatch => {
                 if let S3Result::LeaseGet(Ok(Some((lease, _)))) = result {

@@ -126,6 +126,8 @@ pub(crate) struct KeptFetch {
     /// `f`, from the promise check or a heartbeat read of its own (`None`:
     /// not known).
     pub slack: Option<u32>,
+    /// That heartbeat read: an earlier attempt's says nothing here.
+    pub slack_read: Option<OpId>,
     /// The operator abandoned the sources that have not answered: the fetch
     /// completes with what answered, once this node's own copy is in.
     pub abandon: bool,
@@ -308,6 +310,7 @@ impl Core {
             asked: BTreeMap::new(),
             answers: BTreeMap::new(),
             slack,
+            slack_read: None,
             abandon,
             force,
             timer: None,
@@ -405,7 +408,10 @@ impl Core {
         }
         if needs_slack {
             // No promise check ran: one heartbeat read of its own for `f`.
-            self.issue_s3(S3Op::HeartbeatRead, super::S3For::KeptSlack, out);
+            let read = self.issue_s3(S3Op::HeartbeatRead, super::S3For::KeptSlack, out);
+            if let Some(k) = self.bk.kept.as_mut() {
+                k.slack_read = Some(read);
+            }
         }
     }
 
@@ -489,11 +495,13 @@ impl Core {
     pub(crate) fn on_kept_heartbeats(
         &mut self,
         now: Now,
+        op: OpId,
         result: crate::S3Result,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let Some(k) = self.bk.kept.as_mut() else {
+        let read = Some(op);
+        let Some(k) = self.bk.kept.as_mut().filter(|k| k.slack_read == read) else {
             return;
         };
         if let crate::S3Result::Heartbeats(Ok(hb)) = &result {

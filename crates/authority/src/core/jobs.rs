@@ -5964,6 +5964,7 @@ impl Core {
         self.ack.inherited_last = None;
         self.ack.mark_own = lease.granted_delegations && (self.cfg.strict_mounts || own_carry);
         self.ack.mark_inherited = lease.granted_delegations && !self.ack.mark_own;
+        self.ack.marking = None;
         self.ack.unmarking = None;
         self.ack.unmark_unsettled = false;
         let epoch = lease.epoch;

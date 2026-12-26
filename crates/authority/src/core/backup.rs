@@ -662,7 +662,8 @@ pub(crate) struct AckState {
     /// first): what a handoff's successor needs to claim the lease
     /// scales with it (`Core::begin_handoff_pause`).
     pub s3_rtt_ms: u64,
-    /// The `MarkGranting` CAS in flight.
+    /// The `MarkGranting` CAS in flight, or its re-read. It is the tenure's:
+    /// an answer that comes after its end says nothing of the next one.
     pub(crate) marking: Option<OpId>,
     /// `LeaseState::held_gen` when the re-read of `marking`'s loss was sent.
     marking_gen: u64,
@@ -4171,11 +4172,14 @@ impl Core {
     pub(crate) fn on_mark_granting_put(
         &mut self,
         now: Now,
+        op: OpId,
         result: S3Result,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        self.ack.marking = None;
+        if self.ack.marking.take_if(|m| *m == op).is_none() {
+            return;
+        }
         match result {
             S3Result::LeasePut(Ok(tag)) => {
                 // The body that was sent, and only while it is the newer: a
@@ -4206,11 +4210,14 @@ impl Core {
     pub(crate) fn on_mark_granting_reread(
         &mut self,
         now: Now,
+        op: OpId,
         result: S3Result,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        self.ack.marking = None;
+        if self.ack.marking.take_if(|m| *m == op).is_none() {
+            return;
+        }
         let Some((mine, _)) = self.lease.held.clone() else {
             return;
         };
@@ -4732,6 +4739,7 @@ impl Core {
         // The marks belong to the tenure that ended.
         self.ack.mark_inherited = false;
         self.ack.mark_own = false;
+        self.ack.marking = None;
         self.ack.unmarking = None;
         self.ack.unmark_unsettled = false;
     }

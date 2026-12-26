@@ -19779,6 +19779,67 @@ mod m10 {
         assert_eq!(h.core.stats.takeovers_refused_promises, 1);
     }
 
+    /// The first check ended while its heartbeat read was out; since then node 3
+    /// advertises a slack. The old read's answer shows none, and says nothing
+    /// for the check that runs now.
+    /// Fails before: taken by its kind, it let the claim take over at once,
+    /// while a continuation epoch may hold the lease.
+    #[test]
+    fn a_heartbeat_read_of_an_earlier_check_does_not_pass_the_next_one() {
+        let mut h = flex(0);
+        let lease = lease_of(2, 3, h.now.0 - 1_000);
+        let out = acquire_against(&mut h, lease.clone());
+        let old = heartbeat_read(&out);
+        let mut out = Vec::new();
+        h.core.promise_check_abandon(&mut out);
+        h.core.promise_check_begin(h.clk(), &lease, &mut out);
+        let new = heartbeat_read(&out);
+        assert_ne!(old, new);
+        let out = h.step(Event::S3 {
+            op: old,
+            result: S3Result::Heartbeats(Ok(Vec::new())),
+        });
+        assert_eq!(tails(&out), 0, "took over on the old read: {out:?}");
+        let out = h.step(Event::S3 {
+            op: new,
+            result: S3Result::Heartbeats(Ok(vec![(3, Promise::new(3, None, 0, 1, 0))])),
+        });
+        assert_eq!(tails(&out), 0, "{out:?}");
+        assert_eq!(promise_requests(&out).len(), 2, "asks for promises");
+    }
+
+    /// The same for the slack of a kept fetch, which counts how many nodes may
+    /// stay silent.
+    #[test]
+    fn a_heartbeat_read_of_an_earlier_kept_fetch_sets_no_slack() {
+        let mut h = flex(1);
+        let (old, new) = (OpId(9_001), OpId(9_002));
+        h.core.bk.kept = Some(crate::core::kept::KeptFetch {
+            prev: lease_of(2, 3, h.now.0 - 1_000),
+            targets: vec![crate::core::kept::Target {
+                tenure: (2, 3),
+                union: None,
+                own: false,
+            }],
+            sources: [3].into(),
+            asked: Default::default(),
+            answers: Default::default(),
+            slack: None,
+            slack_read: Some(new),
+            abandon: false,
+            force: false,
+            timer: None,
+        });
+        let mut out = Vec::new();
+        let none = || S3Result::Heartbeats(Ok(Vec::new()));
+        h.core
+            .on_kept_heartbeats(h.clk(), old, none(), &h.meta, &mut out);
+        assert_eq!(h.core.bk.kept.as_ref().unwrap().slack, None);
+        h.core
+            .on_kept_heartbeats(h.clk(), new, none(), &h.meta, &mut out);
+        assert!(h.core.bk.kept.as_ref().unwrap().slack.is_some());
+    }
+
     #[test]
     fn a_larger_advertised_slack_is_honoured_at_f_0() {
         let mut h = flex(0);
@@ -79501,6 +79562,37 @@ fn a_mark_re_read_served_before_a_renewal_settles_no_reconfig_doubt() {
         "a read served before the renewal settled the doubt"
     );
     assert!(get_in(&out).is_some(), "asked for again: {out:?}");
+}
+
+/// The read after a lost mark is served in one tenure and answered in the
+/// next: it names the old epoch, and says nothing against the lease held now.
+/// Fails before: the node took itself for deposed, stopped serving and failed
+/// what was waiting, though nobody else had the lease.
+#[test]
+fn a_mark_re_read_of_an_ended_tenure_does_not_depose_the_next_one() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    h.core.lease.held.as_mut().unwrap().0.granted_delegations = false;
+    let old = h.core.lease.held.as_ref().unwrap().0.clone();
+    let mut out = Vec::new();
+    h.core.ensure_granting_marked(&mut out);
+    let (mark, _) = swap_in(&out).expect("the mark CAS");
+    let out = h.step(Event::S3 {
+        op: mark,
+        result: S3Result::LeasePut(Err(CasFailure::Conflict)),
+    });
+    let reread = get_in(&out).expect("the mark CAS re-reads");
+    // The tenure ends, and this node wins the lease again.
+    h.core.lease.mark_lost(3, 2, 1);
+    h.core.end_takeover_floor();
+    h.core.lease.clear_lost();
+    h.hold(3, None);
+    h.step(Event::S3 {
+        op: reread,
+        result: S3Result::LeaseGet(Ok(Some((old, tag())))),
+    });
+    assert!(!h.core.lease.lost, "deposed by a read of its old tenure");
+    assert_eq!(h.core.lease.epoch(), Some(3));
 }
 
 /// A node whose own S3 is stalled does not skip the forward to a live

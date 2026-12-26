@@ -349,6 +349,9 @@ pub(crate) struct Check {
     pub asked: BTreeMap<OpId, NodeId>,
     /// Answers received over P2P: node → (granted, its slack).
     pub replies: BTreeMap<NodeId, (bool, u32)>,
+    /// The heartbeat read this check sent. An earlier check's answer may
+    /// predate a slack that was raised since.
+    pub read: OpId,
     /// The heartbeat read's result (`None` while outstanding).
     pub heartbeats: Option<Result<Vec<(NodeId, Promise)>, String>>,
     pub timer: Option<TimerId>,
@@ -1950,18 +1953,19 @@ impl Core {
             carried = ?self.pr.carried,
             "takeover needs the promise check"
         );
+        let read = self.issue_s3(S3Op::HeartbeatRead, S3For::Heartbeats, out);
         let mut check = Check {
             key: prev.renewal_key(),
             fresh: self.lease.obs_passed_for(prev, now, &self.cfg, 0),
             asked: BTreeMap::new(),
             replies: BTreeMap::new(),
+            read,
             heartbeats: None,
             timer: None,
             timed_out: false,
             asked_any: false,
             silent: BTreeSet::new(),
         };
-        self.issue_s3(S3Op::HeartbeatRead, S3For::Heartbeats, out);
         // At `f = 0` only the heartbeat read (a larger advertised slack
         // would show there); the requests go out only if it does.
         if self.cfg.epoch_slack > 0 {
@@ -2010,11 +2014,12 @@ impl Core {
     pub(crate) fn on_heartbeats(
         &mut self,
         now: Now,
+        op: OpId,
         result: S3Result,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let Some(check) = self.pr.check.as_mut() else {
+        let Some(check) = self.pr.check.as_mut().filter(|c| c.read == op) else {
             return;
         };
         check.heartbeats = Some(match result {
