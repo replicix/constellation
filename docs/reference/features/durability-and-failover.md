@@ -935,6 +935,14 @@ a node that starts without it (a released lease is no fast takeover), and
 a lease released inside the gate left the log naming the releaser root of
 delegations its delegates could no longer use.
 
+A shutdown that has rows to ship and finds its lease too close to the end to
+ship under it (within the expiry margin: the renewal was late) renews it first,
+in the same epoch. When the CAS loses, the lease is read once: with nothing but
+another node's wish for the lease (`wanted_by`) or this node's own change of the
+backup set or a mark added, the CAS goes once more and keeps both. In every
+other case nothing is shipped: the rows stay on
+this node's disk for its next start, and the unmount does not answer clean.
+
 The floor survives a restart (plan 43 C7a, Appendix B row 14). It counts
 from the marker and used to live in memory, so a successor that stopped
 inside it re-adopted its own lease with none and answered, granted and

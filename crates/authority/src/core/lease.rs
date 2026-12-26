@@ -325,6 +325,13 @@ pub(super) fn same_but_for_names(a: &Lease, b: &Lease) -> bool {
     a.renewal_key() == b.renewal_key() && a.config_version == b.config_version
 }
 
+/// Whether `read` is `body`, or `body` after changes that are no renewal, claim
+/// or release: names ([`same_but_for_names`]), and the holder's own, which raise
+/// `config_version` (no other node does).
+pub(super) fn not_renewed_since(read: &Lease, body: &Lease) -> bool {
+    read.renewal_key() == body.renewal_key() && read.config_version >= body.config_version
+}
+
 impl LeaseState {
     /// `sent`, a change of the held lease with a new `config_version` (a
     /// reconfiguration, a mark's clear), may still land: the held version is

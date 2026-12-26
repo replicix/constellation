@@ -12,7 +12,7 @@
 //! are the same slot, and a forwarded or local mutation never needs the
 //! slot at all (see the module doc of `core`).
 
-use super::lease::{honour_end_of, wait_end_of, PendingGate, Plan};
+use super::lease::{honour_end_of, not_renewed_since, wait_end_of, PendingGate, Plan};
 use super::promise::ReleaseRecord;
 use super::{Core, HoldRecord, S3For, Stats};
 use crate::action::{Action, ControlOk, S3Op};
@@ -443,6 +443,9 @@ enum What {
         control: OpId,
         stop: bool,
         published: bool,
+        /// How often it has asked S3 to renew the lease
+        /// ([`Core::stop_flush_renews`]).
+        renewals: u8,
     },
 }
 
@@ -6709,6 +6712,7 @@ impl Core {
                 control,
                 stop,
                 published: false,
+                renewals: 0,
             },
             phase: Phase::Upload,
             op: Some(op),
@@ -6733,6 +6737,9 @@ impl Core {
     ) {
         match self.issue_ship(now, attempts, replica, out) {
             Ok(true) => {}
+            Ok(false) if self.stop_flush_lease_over(now, replica) => {
+                self.stop_flush_renews(now, replica, out);
+            }
             Ok(false) => {
                 let holder = self.lease.ship_epoch(now, &self.cfg);
                 let ready = holder.is_some() && self.own_markers_applied(replica);
@@ -6850,6 +6857,105 @@ impl Core {
                 self.finish_flush_job(now, false, replica, out);
             }
         }
+    }
+
+    /// A shutdown flush has rows to ship, and the lease this node holds is too
+    /// close to its end to ship them under: its renewal was late, and none
+    /// comes in the flush.
+    fn stop_flush_lease_over(&self, now: Now, replica: &dyn Replica) -> bool {
+        self.job_is_stop_flush()
+            && self.lease.held.is_some()
+            && !self.lease.lost
+            && self.lease.gate.is_none()
+            && !self.lease.usable(now, &self.cfg)
+            // (Unread is not empty. The release would refuse as well.)
+            && !matches!(replica.journal_is_empty(), Ok(true))
+    }
+
+    /// Renews the lease of [`Self::stop_flush_lease_over`] by the ordinary CAS
+    /// over the object it holds: where that lands nobody has taken over, and the
+    /// rows ship in the same epoch. If it does not land, or the renewed lease is
+    /// over as well, nothing ships: the rows stay for the next mount, the lease
+    /// runs out by itself, and the unmount is not clean.
+    fn stop_flush_renews(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+        if self.stop_flush_renewals() == 0 {
+            self.stop_flush_renewal(now, out);
+        } else {
+            self.finish_flush_job(now, false, replica, out);
+        }
+    }
+
+    fn stop_flush_renewals(&self) -> u8 {
+        match self.job.as_ref().map(|j| &j.what) {
+            Some(What::Flush { renewals, .. }) => *renewals,
+            _ => 0,
+        }
+    }
+
+    fn stop_flush_renewal(&mut self, now: Now, out: &mut Vec<Action>) {
+        if let Some(Job {
+            what: What::Flush { renewals, .. },
+            ..
+        }) = self.job.as_mut()
+        {
+            if *renewals == 0 {
+                self.stats.lease_renewals_at_stop += 1;
+            }
+            *renewals += 1;
+        }
+        self.issue_renew(now, false, out);
+    }
+
+    /// S3 answered the renewal of [`Self::stop_flush_renews`] or the read after
+    /// it. The first CAS that lost is followed by one read: another node's name
+    /// in `wanted_by` changes the object too, and so does this node's own change
+    /// of the backup set or a mark, sent before the flush. Neither is a takeover.
+    /// The second CAS is made from what was read.
+    fn stop_flush_renew_answered(
+        &mut self,
+        now: Now,
+        sent: Box<Lease>,
+        answer: S3Result,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let held = self.lease.held.as_ref().filter(|_| !self.lease.lost);
+        let mine = held.map(|(lease, _)| lease.clone());
+        match (answer, mine) {
+            (S3Result::LeasePut(Ok(tag)), Some(_)) => {
+                self.lease.renewed(now, *sent, tag);
+                self.flush_continue(now, 0, replica, out);
+                return;
+            }
+            (S3Result::LeasePut(Err(CasFailure::Conflict)), Some(_))
+                if self.stop_flush_renewals() == 1 =>
+            {
+                let op = self.issue_s3(S3Op::LeaseGet, S3For::Job, out);
+                let reread = Phase::Renew {
+                    retry: true,
+                    mid_ship: false,
+                    sent,
+                };
+                self.set_phase(reread, Some(op));
+                return;
+            }
+            // (`sent`: the CAS landed, and the answer is that of a request the
+            // store's client sent again.)
+            (S3Result::LeaseGet(Ok(Some((cur, tag)))), Some(mine))
+                if !cur.released
+                    && (not_renewed_since(&cur, &mine) || not_renewed_since(&cur, &sent)) =>
+            {
+                self.lease.renewed(now, cur, tag);
+                self.stop_flush_renewal(now, out);
+                return;
+            }
+            (answer, _) => tracing::warn!(
+                node = self.cfg.node_id,
+                ?answer,
+                "the lease ran out before the last flush and was not renewed: nothing is shipped"
+            ),
+        }
+        self.finish_flush_job(now, false, replica, out);
     }
 
     pub(crate) fn on_flush_publish_done(
@@ -6997,6 +7103,9 @@ impl Core {
                 }
             }
             // ---- renewal ----
+            (Phase::Renew { sent, .. }, answer) if kind == JobKind::Flush => {
+                self.stop_flush_renew_answered(now, sent, answer, replica, out);
+            }
             (
                 Phase::Renew {
                     ref sent, mid_ship, ..

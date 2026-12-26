@@ -136839,6 +136839,8 @@ mod ackfix_mut;
 mod ackfix_req;
 #[path = "coldcopy_tests.rs"]
 mod coldcopy;
+#[path = "flushrenew_tests.rs"]
+mod flushrenew;
 #[path = "lockspan_model_tests.rs"]
 mod lockspan_model;
 #[path = "notholder_tests.rs"]

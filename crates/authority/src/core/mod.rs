@@ -2544,6 +2544,9 @@ pub struct Stats {
     /// was capped by the lease below what its holder needs
     /// (`Core::lease_renew_for_grants`).
     pub lease_renewals_for_grants: u64,
+    /// Shutdown flushes that renewed the lease before they shipped: it was too
+    /// close to its end (`Core::stop_flush_renews`).
+    pub lease_renewals_at_stop: u64,
     /// Holder: due lease renewals that waited for its own other lease CAS
     /// (a reconfiguration, a mark's clear) to land rather than race it
     /// (`Core::renew_waits_for_own_cas`).
