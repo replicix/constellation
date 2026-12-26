@@ -138198,6 +138198,8 @@ mod flushrenew;
 mod lockspan_model;
 #[path = "notholder_tests.rs"]
 mod notholder;
+#[path = "releasekept_tests.rs"]
+mod releasekept;
 #[path = "sealedbackup_tests.rs"]
 mod sealedbackup;
 #[path = "stale_root_tests.rs"]

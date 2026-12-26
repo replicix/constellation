@@ -3386,7 +3386,8 @@ impl Core {
     /// (minted or granted here) or a remnant (a claim's row,
     /// [`Self::claim_releases`], or one a restart installed again): a
     /// stealable stream's recall is outwaited by the root's expiry whatever
-    /// its row did, and its ended state is the table's to drop, as before.
+    /// its row did, and its ended state is the table's to drop
+    /// (`delegation_sync` keeps it until a root has acknowledged the row).
     /// Kept for a stealable stream too, the state would outlive its end and
     /// move the `long-delegated` schedules (the sweep numbers are in
     /// PROGRESS).
@@ -4002,14 +4003,18 @@ impl Core {
             .collect();
         // A stream whose every subtree this node released is no entry of
         // `table.iter()` (its own journal applied the release row), but it
-        // is live in the table until the root ends it. Until the log has
-        // the release row the state of a non-stealable stream stays:
-        // the row is shipped by it (plan 46 M1.3 step 5; a sync between the
-        // row and the root's acknowledgement dropped the state, and the row
-        // was never streamed: a sticky holder's answers are final, so its
-        // rows are the root's only copy). A stealable stream's recall is
-        // outwaited by the root's expiry whatever its row did, and is left
-        // as it was. The remnant a restart installed again for the row
+        // is live in the table until the root ends it. Until a root has
+        // acknowledged the release row the state of its stream stays: the row is shipped by
+        // it, and so are the rows before it (plan 46 M1.3 step 5; a sync
+        // between the row and the root's acknowledgement dropped the state, and
+        // the row was never streamed: a sticky holder's answers are final, so
+        // its rows are the root's only copy). A placed stream too, also when
+        // its grant has run out: a root that is about to release, or a new one
+        // whose gate is not open yet, refuses the batch, and the rows have to
+        // go to the next one that takes it. Dropped, they stayed on this disk
+        // until its next start. The state executes nothing any more: this
+        // node's own table has the subtree back at the root. The remnant a
+        // restart installed again for the row
         // (`DelegateState::remnant`) stays whatever its kind: it has no
         // subtree to tell it by, and a sticky stream's row that never ships
         // is never ended by the root's expiry either (sim `sticky-idle-release`
@@ -4045,9 +4050,8 @@ impl Core {
                 // ([`Self::release_row_unshipped`]).
                 // (Kept for its row alone, the state is let go once the row
                 // has shipped: [`Self::kept_row_progress`].)
-                let listed = (d.non_stealable || d.remnant)
-                    && unlogged
-                    && (streams_mine.contains(g) || self.dl.own_minted.contains(g));
+                let listed =
+                    unlogged && (streams_mine.contains(g) || self.dl.own_minted.contains(g));
                 if listed {
                     return false;
                 }
