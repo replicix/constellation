@@ -712,7 +712,10 @@ fn a_store_without_the_index_marker_is_refused() {
     }
     match Meta::open(dir.path()) {
         Err(MetaError::Invalid(msg)) => {
-            assert!(msg.contains("predates the primaries index"), "{msg}")
+            assert!(
+                msg.contains("no primaries index") && msg.contains("Keep this folder"),
+                "{msg}"
+            )
         }
         Err(other) => panic!("not the marker refusal: {other}"),
         Ok(_) => panic!("a store without the marker opened"),

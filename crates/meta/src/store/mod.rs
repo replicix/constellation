@@ -2429,7 +2429,11 @@ impl Meta {
                 && tx.get(&self.ns, keys::inode(ROOT_INO))?.is_some()
             {
                 return Err(MetaError::Invalid(
-                    "the store predates the primaries index: re-bootstrap it".into(),
+                    "the store was written by an older version (it has no primaries index). \
+                     Nothing was changed. Keep this folder: it may hold changes that no other \
+                     node has. Start the version that wrote it, until its status shows nothing \
+                     pending"
+                        .into(),
                 ));
             }
             return self.check_records(&tx);
@@ -2437,10 +2441,10 @@ impl Meta {
         let found = found.map_or_else(|| "unreadable".to_string(), |f| f.to_string());
         let at = self.shown_path();
         Err(MetaError::Invalid(format!(
-            "metadata store {at} has on-disk format {found}, this binary reads only \
-             format {META_FORMAT} and has no migration: stop the node cleanly on the \
-             binary that wrote it (its journal shipped), remove the store, and start \
-             it again to rebuild from the log"
+            "metadata store {at} was written by another version: it has on-disk format \
+             {found}, this version reads only format {META_FORMAT} and has no migration. \
+             Nothing was changed. Keep this folder: it may hold changes that no other node \
+             has. Start the version that wrote it, until its status shows nothing pending"
         )))
     }
 
@@ -4910,7 +4914,9 @@ mod format_tests {
         }
         let msg = refusal(dir.path());
         assert!(
-            msg.contains("on-disk format 1") && msg.contains("no migration"),
+            msg.contains("on-disk format 1")
+                && msg.contains("Keep this folder")
+                && !msg.contains("remove"),
             "{msg}"
         );
     }
@@ -4952,7 +4958,7 @@ mod format_tests {
         let msg = refusal(dir.path());
         assert!(
             msg.contains(&format!(
-                "on-disk format {}, this binary reads only format {META_FORMAT}",
+                "on-disk format {}, this version reads only format {META_FORMAT}",
                 META_FORMAT + 1
             )),
             "{msg}"
