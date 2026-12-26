@@ -719,7 +719,7 @@ pub enum SyncRequest {
         epoch: u64,
         base: u64,
         txs: Vec<constellation_meta::BackupTx>,
-        committed: bool,
+        committed: constellation_authority::Committed,
     },
     /// Plan 46 M1.4 step 1: an epoch member holds the hold owner's
     /// journal through `through`.

@@ -52,7 +52,7 @@ pub use core::{
     NO_OTHER_ROOT,
 };
 pub use event::{
-    AbandonTarget, AheadGrants, Carrier, CasFailure, Control, DoubtFence, Echo, Event,
+    AbandonTarget, AheadGrants, Carrier, CasFailure, Committed, Control, DoubtFence, Echo, Event,
     HandoffAnswer, HoldOffer, KernelState, LeaseKey, LockOutcome, LockRenewEntry, LockRenewResult,
     LockTestOutcome, OfferKind, PeerLink, PeerMsg, Policy, ProbedLease, ReadAhead, ReadGrantMsg,
     ReadIndexOutcome, ReleaseWhy, S3Failure, S3Result, SegmentRunFailure, Stamp, StickyReleaseWhy,

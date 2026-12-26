@@ -714,6 +714,8 @@ pub enum Payload {
         txs: Vec<u8>,
         /// Plan 43 C1-4: see `PeerMsg::StreamAhead::committed`.
         committed: bool,
+        /// The rows of `txs` that are not committed all the same, by first seq.
+        lone: Vec<u64>,
     },
     /// A reply with nothing to say.
     Ok {

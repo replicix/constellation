@@ -2451,8 +2451,9 @@ async fn handle_stream<S: PeerService>(
                 base,
                 txs,
                 committed,
+                lone,
             } => {
-                service.stream_ahead(from, epoch, base, txs, committed);
+                service.stream_ahead(from, epoch, base, txs, (committed, lone));
                 Some(Payload::Ok { req_id: 0 })
             }
             Payload::StreamAheadAck {

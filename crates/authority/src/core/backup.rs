@@ -365,7 +365,7 @@
 use super::lease::LeaseState;
 use super::{Core, S3For, Timer};
 use crate::action::{Action, AnswerSource, S3Op};
-use crate::event::{PeerMsg, S3Result};
+use crate::event::{Committed, PeerMsg, S3Result};
 use crate::ids::{Epoch, HonourMs, Ms, NodeId, Now, OpId, Seq, TimerId, WaitMs};
 use crate::replica::{GateFact, Replica};
 pub use constellation_meta::GroupOn;
@@ -1046,7 +1046,7 @@ pub(crate) struct BackupState {
     /// Kept (oldest first, a few) and installed once the segment is
     /// applied ([`Core::retry_stream_ahead`]) instead of dropped, which
     /// sent every forward whose reply waited for them to the log.
-    ahead_waiting: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, bool)>,
+    ahead_waiting: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, Committed)>,
     /// Subscriber: `StreamAhead` transactions that did not follow what
     /// this replica holds — a batch arrived while a job had the cursor,
     /// or after an earlier one was lost — kept until the log closes the
@@ -1056,7 +1056,8 @@ pub(crate) struct BackupState {
     /// was "not contiguous" too), so this node saw every write only
     /// through S3 — one segment PUT and the ship pacing, 0.4-5 s at
     /// 300 ms per S3 request (EC2 campaign 6, visibility-s3-latency).
-    pub(super) ahead_gapped: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, bool)>,
+    pub(super) ahead_gapped:
+        std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, Committed)>,
     /// `ack=s3` fast takeover: since when the known holder has been
     /// silent on P2P.
     holder_silent_since: Option<WaitMs>,
@@ -6614,33 +6615,36 @@ impl Core {
                     q.pop_front();
                 }
             }
+            // Plan 46 M1.4 step 4: a hold's batch to a member of its
+            // epoch is committed: the member acknowledges it
+            // (`StreamAheadAck`) once it is durable there, and the
+            // owner's answers wait for that ack (the hold's group),
+            // so the member keeps what it acknowledged and ships it
+            // if it claims the lease. A subscriber outside the
+            // epoch is sent only rows the group acknowledged
+            // (`gate_cap`), so its copy is the group's too.
+            // Otherwise the group holds the batch, all but the rows of the root's own
+            // tenure whose class waits for no group and no archive: their client was
+            // told of them from this disk alone.
+            let lone = |t: &&BackupTx| {
+                !(t.records.is_empty()
+                    || t.origin != (0, 0)
+                    || replica.journal_tx_class(t.first).is_some_and(|c| c.gated()))
+            };
+            let committed = if in_epoch {
+                Committed::from(!knob_uncommitted && hold_group)
+            } else {
+                Committed {
+                    rows: !knob_uncommitted,
+                    lone: batch.iter().filter(lone).map(|t| t.first).collect(),
+                }
+            };
             out.push(Action::Send {
                 to: n,
                 msg: PeerMsg::StreamAhead {
                     epoch,
                     base,
-                    // Committed: held by the group, and every row of the
-                    // root's own tenure in it was journaled under a class
-                    // that waits for a group or the archive; a lone node's
-                    // rows streamed after the gate went off are not.
-                    // Plan 46 M1.4 step 4: a hold's batch to a member of its
-                    // epoch is committed: the member acknowledges it
-                    // (`StreamAheadAck`) once it is durable there, and the
-                    // owner's answers wait for that ack (the hold's group),
-                    // so the member keeps what it acknowledged and ships it
-                    // if it claims the lease. A subscriber outside the
-                    // epoch is sent only rows the group acknowledged
-                    // (`gate_cap`), so its copy is the group's too.
-                    committed: !knob_uncommitted
-                        && if in_epoch {
-                            hold_group
-                        } else {
-                            batch.iter().all(|t| {
-                                t.records.is_empty()
-                                    || t.origin != (0, 0)
-                                    || replica.journal_tx_class(t.first).is_some_and(|c| c.gated())
-                            })
-                        },
+                    committed,
                     txs: batch,
                 },
             });
@@ -6787,7 +6791,7 @@ impl Core {
                 epoch,
                 base: self.ship.head_seq,
                 txs,
-                committed: !knob_uncommitted && self.hold_group(),
+                committed: (!knob_uncommitted && self.hold_group()).into(),
             },
         });
     }
@@ -9174,7 +9178,7 @@ impl Core {
         epoch: Epoch,
         base: Seq,
         txs: Vec<BackupTx>,
-        committed: bool,
+        committed: Committed,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
@@ -9273,7 +9277,7 @@ impl Core {
             let Some((e, next)) = self.bk.ahead_next else {
                 // The cursor is lost until the next segment re-syncs it.
                 let rest: Vec<BackupTx> = std::iter::once(tx).chain(txs).collect();
-                self.park_gapped(from, epoch, base, rest, committed);
+                self.park_gapped(from, epoch, base, rest, committed.clone());
                 break;
             };
             if e != epoch || tx.first < next {
@@ -9330,7 +9334,7 @@ impl Core {
                 // What lies between reaches this node in a segment; these
                 // follow it.
                 let rest: Vec<BackupTx> = std::iter::once(tx).chain(txs).collect();
-                self.park_gapped(from, epoch, base, rest, committed);
+                self.park_gapped(from, epoch, base, rest, committed.clone());
                 break;
             }
             if tx.records.is_empty() {
@@ -9372,7 +9376,7 @@ impl Core {
                 tx.first,
                 tx.last,
                 &tx.records,
-                committed,
+                committed.has(tx.first),
                 tx.origin,
             ) {
                 Ok(()) => {
@@ -9438,7 +9442,7 @@ impl Core {
             // hold does not send it again) is the group's committed copy
             // from here on: promoted before the ack leaves, or it would be
             // dropped as speculation after the owner's retirement.
-            let promoted = if committed {
+            let promoted = if committed.all() {
                 match replica.promote_streamed(epoch, from, through) {
                     Ok(n) => {
                         self.stats.streamed_promoted += n as u64;
@@ -9597,7 +9601,7 @@ impl Core {
         epoch: Epoch,
         base: Seq,
         txs: Vec<BackupTx>,
-        committed: bool,
+        committed: Committed,
     ) {
         if txs.is_empty() {
             return;

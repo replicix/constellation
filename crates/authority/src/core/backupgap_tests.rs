@@ -917,7 +917,7 @@ fn a_member_without_a_cursor_does_not_acknowledge_over_a_deferred_row() {
                 epoch: 1,
                 base: 2,
                 txs,
-                committed: true,
+                committed: true.into(),
             },
         });
         sends(&out)

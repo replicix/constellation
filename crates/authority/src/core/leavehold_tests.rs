@@ -512,7 +512,7 @@ fn the_first_stream_acknowledgement_waits_for_its_note() {
                 epoch: 1,
                 base: 1,
                 txs: Replica::journal_txs_from(&owner.meta, 1, 100),
-                committed: true,
+                committed: true.into(),
             };
             h.core
                 .handle(h.clk(), Event::Peer { from: 1, msg }, &h.meta)
@@ -765,7 +765,7 @@ fn a_leave_waits_for_what_an_epochs_member_acknowledged() {
                 epoch: 1,
                 base: 1,
                 txs: Replica::journal_txs_from(&owner.meta, 1, 100),
-                committed: true,
+                committed: true.into(),
             },
         });
         sends(&out).into_iter().find_map(|(_, m)| match m {

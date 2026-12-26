@@ -12484,7 +12484,7 @@ fn a_stream_ahead_batch_is_installed_during_an_acquisitions_lease_read() {
             epoch: 1,
             base: 1,
             txs,
-            committed: false,
+            committed: false.into(),
         },
     });
     assert!(
@@ -12633,7 +12633,7 @@ fn a_stream_ahead_batch_that_overtakes_its_segment_waits_for_it() {
             epoch: 1,
             base: 1,
             txs,
-            committed: false,
+            committed: false.into(),
         },
     });
     assert!(MetaStore::lookup(&sub.meta, ROOT_INO, "b")
@@ -12681,7 +12681,7 @@ fn a_segment_behind_the_stream_keeps_its_cursor() {
             epoch: 1,
             base: 1,
             txs,
-            committed: false,
+            committed: false.into(),
         },
     });
     assert_eq!(sub.core.stats.streamed_installed, 2);
@@ -12701,7 +12701,7 @@ fn a_segment_behind_the_stream_keeps_its_cursor() {
             epoch: 1,
             base: 2,
             txs,
-            committed: false,
+            committed: false.into(),
         },
     });
     assert!(MetaStore::lookup(&sub.meta, ROOT_INO, "d")
@@ -12733,7 +12733,7 @@ fn a_restarted_subscriber_does_not_reinstall_what_it_holds() {
         epoch: 1,
         base: 1,
         txs: txs.clone(),
-        committed: false,
+        committed: false.into(),
     };
     sub.step(Event::Peer {
         from: 1,
@@ -12765,7 +12765,7 @@ fn a_restarted_subscriber_does_not_reinstall_what_it_holds() {
             epoch: 1,
             base: 1,
             txs,
-            committed: false,
+            committed: false.into(),
         },
     });
     assert!(MetaStore::lookup(&sub.meta, ROOT_INO, "d")
@@ -12805,7 +12805,7 @@ fn stream_ahead_after_a_lost_transaction_resumes_once_the_log_closes_the_gap() {
             epoch: 1,
             base: 1,
             txs: c,
-            committed: false,
+            committed: false.into(),
         },
     });
     assert!(MetaStore::lookup(&sub.meta, ROOT_INO, "c")
@@ -12836,7 +12836,7 @@ fn stream_ahead_after_a_lost_transaction_resumes_once_the_log_closes_the_gap() {
             epoch: 1,
             base: 2,
             txs: d,
-            committed: false,
+            committed: false.into(),
         },
     });
     assert!(MetaStore::lookup(&sub.meta, ROOT_INO, "d")
@@ -86000,6 +86000,211 @@ fn a_delegates_held_answer_is_not_the_roots() {
     );
 }
 
+/// Node 1 has an op of node 2 that its group has confirmed, and beside it a row its own
+/// client was told of from this disk alone, at `lone_at` among the three. Returns node 1,
+/// node 2 as its subscriber, node 2's op and the batches node 1 streams to it: one of them
+/// has rows of both kinds.
+fn a_confirmed_op_beside_a_lone_row(
+    lone_at: usize,
+) -> (Harness, Harness, Rid, MutateOp, Vec<PeerMsg>) {
+    use constellation_meta::RowCommit;
+    let (mut owner, mut sub, req) = stream_pair();
+    submit_create(&mut owner, 1, "a");
+    let (p1, through) = holder_ship(&mut owner, 1, 100);
+    sub.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 1, 1, p1),
+    });
+    let theirs = sub.rid(1);
+    let op = owner.create("theirs");
+    let mut ops = vec![
+        (RowCommit::ROOT_GROUP, owner.rid(2), owner.create("b")),
+        (RowCommit::ROOT_GROUP, theirs, op.clone()),
+    ];
+    let lone = (RowCommit::LONE, owner.rid(3), owner.create("c"));
+    ops.insert(lone_at, lone);
+    for (class, rid, op) in &ops {
+        await_retry::exec_as(&owner, *class, *rid, op);
+    }
+    let mut out = Vec::new();
+    let tip = owner.meta.journal_tip().unwrap();
+    owner
+        .core
+        .stream_ahead(owner.clk(), through, tip, &owner.meta, &mut out);
+    let batches = sends(&out).into_iter();
+    let batches = batches.filter(|(_, m)| matches!(m, PeerMsg::StreamAhead { .. }));
+    let batches: Vec<PeerMsg> = batches.map(|(_, m)| m.clone()).collect();
+    let mixed = |m: &PeerMsg| match m {
+        PeerMsg::StreamAhead { txs, .. } => txs.len() == ops.len(),
+        _ => false,
+    };
+    assert!(batches.iter().any(mixed), "not in one batch: {batches:?}");
+    (owner, sub, theirs, op, batches)
+}
+
+/// Node 2 gets `batches` and the confirmed answer to `rid`, crashes if `crash`, then node
+/// 1's tenure ends.
+fn the_tenure_ends_after(
+    owner: &Harness,
+    sub: &mut Harness,
+    (rid, op): (Rid, &MutateOp),
+    batches: Vec<PeerMsg>,
+    crash: bool,
+) {
+    for msg in batches {
+        sub.step(Event::Peer { from: 1, msg });
+    }
+    let tip = owner.meta.journal_tip().unwrap();
+    assert_eq!(Replica::streamed_tip(&sub.meta, 1).unwrap(), Some(tip));
+    let own = owner.meta.journal_txs_from(tip, 1).unwrap().remove(0);
+    let tag = Default::default();
+    let answer = sub
+        .meta
+        .install_shadow_committed(rid, 1, 0, op, &tag, &own.records, true);
+    let _ = answer.unwrap();
+    if crash {
+        restarted(sub);
+    }
+    let marker = [LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: tip,
+    }];
+    let at = sub.meta.applied_seq().unwrap() + 1;
+    Replica::apply_segment(&sub.meta, at, 2, 5, &[], &[], &marker).unwrap();
+}
+
+/// A row that is not committed takes nothing from its neighbours in the stream: node 2's op
+/// was confirmed, and node 2 does not queue it to run again when node 1's tenure ends. The
+/// rows come in the journal's order, the lone one before, between or after the others, and
+/// what node 2 knows of each outlives its crash.
+///
+/// Fails before: one row told of from a disk alone made the whole batch uncommitted.
+#[test]
+fn a_confirmed_op_does_not_run_again_for_a_lone_row_beside_it() {
+    for (lone_at, crash) in [0, 1, 2]
+        .into_iter()
+        .flat_map(|at| [(at, false), (at, true)])
+    {
+        let case = format!("lone row at {lone_at}, node 2 crashes: {crash}");
+        let (owner, mut sub, rid, op, batches) = a_confirmed_op_beside_a_lone_row(lone_at);
+        let mut seqs = Vec::new();
+        for msg in &batches {
+            if let PeerMsg::StreamAhead { txs, .. } = msg {
+                seqs.extend(txs.iter().map(|t| (t.first, t.last)));
+            }
+        }
+        let follow = |w: &[(u64, u64)]| w[0].1 + 1 == w[1].0;
+        assert!(seqs.windows(2).all(follow), "{case}: {seqs:?}");
+        the_tenure_ends_after(&owner, &mut sub, (rid, &op), batches, crash);
+        let queued = sub.meta.pending_replays().unwrap();
+        assert!(queued.iter().all(|q| q.rid != rid), "{case}: {queued:?}");
+        let there = sub.meta.lookup_ino(ROOT_INO, "theirs").is_some();
+        assert!(there, "{case}");
+    }
+}
+
+/// A confirmed op that is queued to run again all the same has no second effect: its
+/// request id has an outcome, at the new holder that is asked to run it and at its own node
+/// when that takes the lease. A file that was removed in between does not come back.
+#[test]
+fn a_second_run_of_a_confirmed_op_has_no_effect() {
+    use constellation_meta::RowCommit;
+    for removed in [false, true] {
+        let (owner, mut sub, rid, op, mut batches) = a_confirmed_op_beside_a_lone_row(1);
+        for msg in &mut batches {
+            if let PeerMsg::StreamAhead { committed, .. } = msg {
+                *committed = false.into();
+            }
+        }
+        the_tenure_ends_after(&owner, &mut sub, (rid, &op), batches, false);
+        let queued = |h: &Harness| {
+            let queued = h.meta.pending_replays().unwrap();
+            queued.iter().filter(|q| q.rid == rid).count()
+        };
+        assert_eq!(queued(&sub), 1, "setup: node 2 is to run it again");
+
+        // Node 3 has the lease, and its tail had the op.
+        let mut three = Harness::new(3);
+        three.hold(2, None);
+        await_retry::exec_as(&three, RowCommit::ROOT_GROUP, rid, &op);
+        if removed {
+            let unlink = MutateOp::Unlink {
+                parent: ROOT_INO,
+                name: "theirs".into(),
+            };
+            await_retry::exec_as(&three, RowCommit::ROOT_GROUP, three.rid(1), &unlink);
+        }
+        let batch = Replica::take_journal(&three.meta, 100).unwrap();
+        let rows: Vec<u64> = batch.iter().map(|(s, _)| *s).collect();
+        let records: Vec<LogRecord> = batch.into_iter().map(|(_, r)| r).collect();
+        let origins = Replica::journal_origins(&three.meta, &rows);
+        Replica::ack_journal(&three.meta, &rows, &origins, 1, None).unwrap();
+        let there = |h: &Harness| {
+            let found = MetaStore::readdir(&h.meta, ROOT_INO).unwrap();
+            found.iter().filter(|e| e.name == "theirs").count()
+        };
+        let once = usize::from(!removed);
+        assert_eq!(there(&three), once, "setup");
+
+        // The second run, at node 3.
+        let tip = three.meta.journal_tip().unwrap();
+        let out = three.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(50),
+                rid,
+                op: op.clone(),
+                acked_through: 0,
+                deps: constellation_meta::Position::ZERO,
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 0,
+                touched_gen: 0,
+                inbox_ever: false,
+                echo: None,
+                df: Default::default(),
+            },
+        });
+        let accepted = |m: &PeerMsg| match m {
+            PeerMsg::MutateReply { outcome, .. } => {
+                matches!(outcome, MutateOutcome::Accepted { .. })
+            }
+            _ => false,
+        };
+        assert!(sends(&out).iter().any(|(_, m)| accepted(m)), "{out:?}");
+        assert_eq!(three.meta.journal_tip().unwrap(), tip, "it ran again");
+        assert_eq!(there(&three), once);
+
+        // The second run, at node 2 itself, once it has read node 3's segment.
+        let at = sub.meta.applied_seq().unwrap() + 1;
+        let through = *rows.last().unwrap();
+        Replica::apply_segment(&sub.meta, at, 2, through, &rows, &origins, &records).unwrap();
+        sub.hold(3, None);
+        let mut out = Vec::new();
+        let ran = sub
+            .core
+            .replay_queue_locally(sub.clk(), &sub.meta, &mut out);
+        ran.unwrap();
+        assert_eq!(queued(&sub), 0);
+        let again = sub.meta.journal_classes_of_rid(rid).unwrap();
+        assert!(again.is_empty(), "it ran again: {again:?}");
+        assert_eq!(there(&sub), once);
+    }
+}
+
+/// The rows go out in one batch, and only the lone one is marked as not committed.
+#[test]
+fn a_lone_row_is_marked_in_the_batch_of_its_neighbours() {
+    let (_, _, _, _, batches) = a_confirmed_op_beside_a_lone_row(1);
+    let [PeerMsg::StreamAhead { txs, committed, .. }] = batches.as_slice() else {
+        panic!("{batches:?}")
+    };
+    let marks: Vec<bool> = txs.iter().map(|t| committed.has(t.first)).collect();
+    assert_eq!(marks, [true, false, true]);
+    assert!(!committed.all());
+}
+
 /// Plan 46 M0.2 (C2g′, the drop-held proposal's option B): what `repair
 /// drop-held` leaves of another node's unanswered row — a placeholder
 /// that keeps its place in the replay queue and holds what depends on it
@@ -91442,7 +91647,7 @@ mod hold_ack {
             epoch,
             base: 1,
             txs,
-            committed: false,
+            committed: false.into(),
         };
         sub.core.ship.max_epoch = 1;
         // Not an open epoch: installed, not acknowledged.
@@ -91533,7 +91738,7 @@ mod hold_ack {
                 epoch: 1,
                 base: 1,
                 txs: txs.clone(),
-                committed: true,
+                committed: true.into(),
             };
             sub.core.ship.max_epoch = 1;
             sub.in_epoch("1-1");
@@ -91666,7 +91871,7 @@ mod hold_ack {
                     epoch: 1,
                     base: 1,
                     txs: txs.clone(),
-                    committed: true,
+                    committed: true.into(),
                 },
             });
             let held = Replica::streamed_tip(&sub.meta, 1).unwrap();
@@ -91741,7 +91946,7 @@ mod hold_ack {
             epoch: 1,
             base: 1,
             txs: txs.clone(),
-            committed,
+            committed: committed.into(),
         };
         sub.core.ship.max_epoch = 1;
         // Before the hold: a subscriber's uncommitted stream-ahead.
@@ -91927,7 +92132,7 @@ mod hold_ack {
                 .into_iter()
                 .filter_map(|(to, m)| match m {
                     PeerMsg::StreamAhead { txs, committed, .. } => {
-                        Some((to, *committed, txs.last().map_or(0, |t| t.last)))
+                        Some((to, committed.all(), txs.last().map_or(0, |t| t.last)))
                     }
                     _ => None,
                 })
@@ -91970,7 +92175,7 @@ mod hold_ack {
             .into_iter()
             .filter_map(|(to, m)| match m {
                 PeerMsg::StreamAhead { txs, committed, .. } => {
-                    Some((to, *committed, txs.last().map_or(0, |t| t.last)))
+                    Some((to, committed.all(), txs.last().map_or(0, |t| t.last)))
                 }
                 _ => None,
             })
@@ -92885,7 +93090,7 @@ mod hold_ack {
             sends(out)
                 .into_iter()
                 .filter_map(|(n, m)| match m {
-                    PeerMsg::StreamAhead { committed, .. } if n == to => Some(*committed),
+                    PeerMsg::StreamAhead { committed, .. } if n == to => Some(committed.all()),
                     _ => None,
                 })
                 .collect()
@@ -93028,7 +93233,7 @@ mod hold_ack {
                 epoch: 1,
                 base: 1,
                 txs,
-                committed: false,
+                committed: false.into(),
             },
         });
         let acked: Vec<u64> = sends(&out)
@@ -93066,7 +93271,7 @@ mod hold_ack {
                 epoch: 1,
                 base: 1,
                 txs,
-                committed: false,
+                committed: false.into(),
             },
         };
         let acks = |out: &[Action]| -> Vec<u64> {
@@ -98101,7 +98306,7 @@ mod kept_member {
             epoch,
             base: 0,
             txs,
-            committed: true,
+            committed: true.into(),
         }
     }
 

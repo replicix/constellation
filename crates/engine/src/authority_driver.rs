@@ -6928,7 +6928,8 @@ impl Driver {
                         epoch,
                         base,
                         txs,
-                        committed,
+                        committed: committed.rows,
+                        lone: committed.lone,
                     };
                     // Fire and forget: a follower that misses a batch
                     // gets the rows from the segment.

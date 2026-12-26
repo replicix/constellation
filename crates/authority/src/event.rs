@@ -749,6 +749,36 @@ pub struct DoubtFence {
     pub rests_on: Option<constellation_meta::JournalPos>,
 }
 
+/// Which rows of a [`PeerMsg::StreamAhead`] the holder's group (or the archive) has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Committed {
+    /// The batch's rows, all but those of `lone`.
+    pub rows: bool,
+    /// The first seqs, ascending, of the rows that the holder told its client of from its
+    /// own disk alone. Marked one by one: the group confirmed the others, and their
+    /// requester would run them again.
+    pub lone: Vec<u64>,
+}
+
+impl Committed {
+    /// Whether the row that begins at `first` is committed.
+    pub fn has(&self, first: u64) -> bool {
+        self.rows && self.lone.binary_search(&first).is_err()
+    }
+
+    /// Whether every row is committed.
+    pub fn all(&self) -> bool {
+        self.rows && self.lone.is_empty()
+    }
+}
+
+impl From<bool> for Committed {
+    fn from(rows: bool) -> Committed {
+        let lone = Vec::new();
+        Committed { rows, lone }
+    }
+}
+
 /// Messages between cores. The driver maps these to and from
 /// `constellation_net::Payload`; the core never sees the wire format.
 /// Variants for later milestones are declared now so their arrival needs
@@ -1063,7 +1093,7 @@ pub enum PeerMsg {
         /// except an epoch hold's, which streams to its tip; a subscriber
         /// installs them as committed entries (not stranded by a takeover of
         /// their epoch) iff set. Appended field: mixed versions unsupported.
-        committed: bool,
+        committed: Committed,
     },
     /// Plan 37 §8: the holder is about to be replaced by a successor on
     /// its own state dir (same node, lease and epoch): a backup of it at
