@@ -926,7 +926,7 @@ impl Client {
     /// Clean unmount (flushes, exits the daemon).
     pub fn unmount(&mut self) -> Result<()> {
         self.record_daemon_census("unmount");
-        let _ = unmount(&self.mnt, UnmountMode::Normal);
+        let refused = unmount(&self.mnt, UnmountMode::Normal).err();
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + exit_timeout();
             while Instant::now() < deadline {
@@ -938,9 +938,10 @@ impl Client {
             child.kill().ok();
             let released = release_killed(&mut child, &self.name, &self.mnt, KILLED_EXIT);
             bail!(
-                "{} daemon did not exit after unmount within {:?}{}: {}",
+                "{} daemon did not exit after unmount within {:?}{}{}: {}",
                 self.name,
                 exit_timeout(),
+                why_refused(refused),
                 released
                     .err()
                     .map(|e| format!(" (and {e:#})"))
@@ -957,7 +958,7 @@ impl Client {
     /// error here: the caller asserts on the status.
     pub fn unmount_exit(&mut self, within: Duration) -> Result<std::process::ExitStatus> {
         self.record_daemon_census("unmount");
-        let _ = unmount(&self.mnt, UnmountMode::Normal);
+        let refused = unmount(&self.mnt, UnmountMode::Normal).err();
         let mut child = self.child.take().context("not mounted")?;
         let deadline = Instant::now() + within;
         while Instant::now() < deadline {
@@ -970,8 +971,9 @@ impl Client {
         let released = release_killed(&mut child, &self.name, &self.mnt, KILLED_EXIT);
         let _ = unmount(&self.mnt, UnmountMode::Lazy);
         bail!(
-            "{} daemon did not exit within {within:?} of the unmount{}: {}",
+            "{} daemon did not exit within {within:?} of the unmount{}{}: {}",
             self.name,
+            why_refused(refused),
             released
                 .err()
                 .map(|e| format!(" (and {e:#})"))
@@ -1651,6 +1653,12 @@ pub(crate) fn fuse_connection_of(mountpoint: &Path) -> Option<u32> {
 /// `fusermount3`, as the harness always ran it).
 fn unmount(mnt: &Path, mode: UnmountMode) -> std::io::Result<()> {
     constellation_platform::native().mounts.unmount(mnt, mode)
+}
+
+/// For the report of a daemon that did not exit: a refused unmount (the mount is
+/// busy) left it serving.
+fn why_refused(refused: Option<std::io::Error>) -> String {
+    refused.map_or(String::new(), |e| format!(" (the unmount failed: {e})"))
 }
 
 /// A lazy detach of `mnt` that gives up after `bound` (a detach of a

@@ -9087,8 +9087,6 @@ fn scratch_publish(_seed: u64) -> Result<()> {
     let c0_key = &scenario_key(root.path(), "scratch-c0");
     let c1_key = &scenario_key(root.path(), "scratch-c1");
     let doubt = &root.path().join("publish-doubt");
-    // No backup: it takes a frozen node's lease within seconds, and
-    // `publish_in_doubt_then_not_replacing` needs a rename nobody can decide.
     let mut c0 = Client::new(root.path(), "c0", &env.endpoint, &backend)?
         .with_env("CONSTELLATION_NODE_KEY", c0_key)
         .with_env(
@@ -9096,17 +9094,17 @@ fn scratch_publish(_seed: u64) -> Result<()> {
             &doubt.to_string_lossy(),
         )
         .with_env("REPLICIX_LEASE_TTL_MS", "20000")
-        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000")
-        .with_env("CONSTELLATION_BACKUPS", "0");
+        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000");
     let mut c1 = Client::new(root.path(), "c1", &env.endpoint, &backend)?
         .with_env("CONSTELLATION_NODE_KEY", c1_key)
         .with_env("REPLICIX_LEASE_TTL_MS", "20000")
-        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000")
-        .with_env("CONSTELLATION_BACKUPS", "0");
+        .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000");
     c0.fs_create()?;
     c0.mount()?;
     c1.mount()?;
     wait_for_p2p(&[&c0, &c1])?;
+    take_root_lease(&c0)?;
+    m9::wait_for_backup(&c0, Duration::from_secs(60))?;
 
     let scratch = c0.mnt.join("tmp");
     std::fs::create_dir(&scratch)?;
@@ -9156,7 +9154,19 @@ fn scratch_publish(_seed: u64) -> Result<()> {
     }
     publish_the_same_content_again(&c0, &c1)?;
     #[cfg(target_os = "linux")]
-    publish_in_doubt_then_not_replacing(&c0, &c1, &proxy)?;
+    {
+        // A backup takes a frozen node's lease within seconds, and this part needs
+        // a rename nobody can decide.
+        for c in [&mut c1, &mut c0] {
+            c.unmount()?;
+            c.set_env("CONSTELLATION_BACKUPS", "0");
+        }
+        c0.mount()?;
+        c1.mount()?;
+        wait_for_p2p(&[&c0, &c1])?;
+        take_root_lease(&c0)?;
+        publish_in_doubt_then_not_replacing(&c0, &c1, &proxy)?;
+    }
     #[cfg(not(target_os = "linux"))]
     drop(proxy);
     ensure_no_conflicts(&[&c0, &c1])?;
