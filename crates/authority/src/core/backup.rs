@@ -5917,7 +5917,11 @@ impl Core {
                 if r.marks && !was_marked {
                     self.ack.mark_inherited = true;
                 }
-                self.lease.renewed(now, r.lease, tag);
+                // (Not if a renewal over this change landed before its answer
+                // came: what is held is newer then.)
+                if self.lease.advances_held(&r.lease) {
+                    self.lease.renewed(now, r.lease, tag);
+                }
                 self.sync_cfg_spans(replica);
                 // The catch-all (L3): a duty that arose with the CAS out
                 // and the tenure now sealable but unmarked (a duty that

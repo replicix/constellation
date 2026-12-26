@@ -72202,6 +72202,34 @@ mod c1_counted {
         (asked, out)
     }
 
+    /// The change landed, a renewal over it landed too, and only then the
+    /// answer to the change comes: the renewed lease stays the one held.
+    /// Fails before: the holder went back to the body before the renewal, with
+    /// its earlier end and a tag that S3 no longer has.
+    #[test]
+    fn a_change_answered_after_a_renewal_does_not_take_the_renewal_back() {
+        let (mut h, _) = listed_holder();
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core
+            .issue_reconfig(h.clk(), vec![2, 3], &h.meta, &mut out);
+        let change = swap_op(&out);
+        let landed = h.core.ack.reconfig.as_ref().unwrap().lease.clone();
+        h.advance(400);
+        let renewed = h.core.lease.renewed_lease(h.clk(), &h.core.cfg, &landed);
+        assert!(renewed.expires_unix_ms > landed.expires_unix_ms);
+        let at = tag_after(2);
+        h.core.lease.renewed(h.clk(), renewed.clone(), at.clone());
+        h.step(Event::S3 {
+            op: change,
+            result: S3Result::LeasePut(Ok(tag2())),
+        });
+        assert_eq!(h.core.lease.held, Some((renewed, at)));
+        let out_still = h.core.ack.reconfig.as_ref().is_some_and(|r| r.op == change);
+        assert!(!out_still, "the change is answered");
+        assert_eq!(h.core.lease.backups(), &[2, 3]);
+    }
+
     /// A listing of node 3 is out when the lease lapses. The change is
     /// forgotten, but it may have landed: until the lease is read again, node 3
     /// may be named in it, and then it is what S3 says.
