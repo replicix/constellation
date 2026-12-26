@@ -417,6 +417,7 @@ fn the_leave_of_a_root_whose_group_is_gone_names_whom_to_start() {
         refused_by: Vec::new(),
         gap: None,
         gap_seen: false,
+        in_doubt: None,
     });
     // Node 2 refused: it may hold the rows, so the leave says so, also
     // when node 2 is silent now.
@@ -1304,6 +1305,7 @@ fn an_abandoned_groups_answer_says_what_is_lost() {
         refused_by: Vec::new(),
         gap: None,
         gap_seen: false,
+        in_doubt: None,
     });
     let out = h.step(Event::Control {
         op: OpId(9),

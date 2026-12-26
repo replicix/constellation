@@ -65,10 +65,15 @@ pub(crate) struct TailFetch {
     /// The member whose batches are being pulled (the first to answer
     /// `held`).
     pub chosen: Option<Chosen>,
+    /// The answer of the node whose copy was in doubt when an attempt last ended, and where
+    /// its next batch starts: taken only when the attempt can bring nothing more, as
+    /// another member may have a sound copy.
+    pub aside: Option<(Chosen, Option<u64>)>,
     /// The timer that ends this attempt.
     pub timer: Option<TimerId>,
     /// Plan 46 M0.3 (G): a source that did not prove it holds nothing of
-    /// its epoch (it said nothing, failed, or refused without `empty`).
+    /// its epoch (it said nothing, failed, or refused without `empty`, or its answer is
+    /// in doubt). The one place that decides "nobody has anything".
     /// While none did, a claim whose every source answered `empty` has the
     /// whole tail (nothing) and goes on without waiting out its window.
     pub unproven: bool,
@@ -159,6 +164,37 @@ pub(crate) struct GroupWait {
     pub gap: Option<GapWait>,
     /// `gap` is what the attempt under way found: one that finds none takes it back.
     pub gap_seen: bool,
+    /// A copy that contradicts itself ([`Core::adopt_tail`]).
+    pub in_doubt: Option<InDoubt>,
+}
+
+/// A member's copy of a tail in which a span without records lies over rows: it does
+/// not say whether they were there, and is no tail to claim with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InDoubt {
+    pub node: NodeId,
+    /// The epoch of the tail.
+    pub epoch: Epoch,
+    /// The journal seqs of the rows, first and last of each transaction.
+    pub rows: Vec<(u64, u64)>,
+}
+
+impl InDoubt {
+    fn of(node: NodeId, epoch: Epoch, txs: &[BackupTx]) -> Option<InDoubt> {
+        let rows = constellation_meta::rows_in_doubt(txs);
+        (!rows.is_empty()).then_some(InDoubt { node, epoch, rows })
+    }
+
+    /// The first few of the rows, for a line of text.
+    fn listed(&self) -> String {
+        const SHOWN: usize = 8;
+        let shown = self.rows.iter().take(SHOWN);
+        let mut text: Vec<String> = shown.map(|(a, b)| format!("{a}-{b}")).collect();
+        if self.rows.len() > SHOWN {
+            text.push(format!("and {} more", self.rows.len() - SHOWN));
+        }
+        text.join(", ")
+    }
 }
 
 /// What the answers of a group lack. No abandon is offered then: it would give up
@@ -176,6 +212,27 @@ pub(crate) struct GapWait {
 }
 
 impl GroupWait {
+    /// A wait for the lease `prev` that begins now.
+    fn new(now: Now, prev: &Lease) -> GroupWait {
+        GroupWait {
+            epoch: prev.epoch,
+            since: now.wait,
+            sources: Vec::new(),
+            warned: now.wait,
+            last_attempt: now.wait,
+            asked_at: now.wait,
+            asking_since: now.wait,
+            key: prev.renewal_key(),
+            kept: None,
+            answered: Vec::new(),
+            silent: Vec::new(),
+            refused_by: Vec::new(),
+            gap: None,
+            gap_seen: false,
+            in_doubt: None,
+        }
+    }
+
     /// The wait as `status` shows it.
     pub(crate) fn shown(&self, now: Now) -> WaitingForGroup {
         WaitingForGroup {
@@ -208,7 +265,7 @@ impl GroupWait {
                 "nothing here has needed it since"
             }
         );
-        if !self.refused_by.is_empty() || self.gap.is_some() {
+        if !self.refused_by.is_empty() || self.gap.is_some() || self.in_doubt.is_some() {
             advice += &format!("{}; ", shown.advice);
         } else if !missing.is_empty() {
             advice += &format!(
@@ -289,6 +346,24 @@ impl GroupWait {
         };
         // (Not one that has answered the attempt under way.)
         let silent = self.without_answered(&self.silent);
+        if let Some(doubt) = &self.in_doubt {
+            let others = match silent.as_slice() {
+                [] => String::new(),
+                nodes => format!(
+                    " start node(s) {}, which may have a sound copy;",
+                    list(nodes)
+                ),
+            };
+            return format!(
+                "node {node}'s copy of the tail of epoch {epoch} contradicts itself about journal \
+                 rows {rows}, which may be acknowledged: keep node {node} and its data folder;\
+                 {others} do not abandon the epoch before these rows are accounted for, and \
+                 report this with the logs of every node",
+                node = doubt.node,
+                epoch = doubt.epoch,
+                rows = doubt.listed(),
+            );
+        }
         if self.refused() {
             let missing = match silent.as_slice() {
                 [] => String::new(),
@@ -941,6 +1016,7 @@ impl Core {
             tag,
             asked: BTreeMap::new(),
             chosen: None,
+            aside: None,
             timer: None,
             unproven: false,
             short: Vec::new(),
@@ -967,26 +1043,27 @@ impl Core {
                 }
                 let short = self.tail_gap(epoch);
                 if let Some((txs, through)) = own {
-                    if let Some(w) = self.bk.group_wait.as_mut().filter(|_| short.is_some()) {
+                    if let Some(w) = self.bk.group_wait.as_mut() {
                         w.answered.push(node);
                     }
-                    if let Some(tf) = self.bk.tf.as_mut() {
-                        if let Some(n) = short {
+                    if let Some(n) = short {
+                        if let Some(tf) = self.bk.tf.as_mut() {
                             tf.short.push((node, epoch, n));
-                            continue;
                         }
-                        tf.asked.clear();
-                        tf.chosen = Some(Chosen {
-                            node,
-                            epoch,
-                            config_version,
-                            req: OpId(0),
-                            txs,
-                            through,
-                        });
+                        continue;
                     }
-                    self.tail_fetch_next(now, None, replica, out);
-                    return;
+                    let answer = Chosen {
+                        node,
+                        epoch,
+                        config_version,
+                        req: OpId(0),
+                        txs,
+                        through,
+                    };
+                    if self.tail_answer(answer, None) {
+                        self.tail_fetch_next(now, None, replica, out);
+                        return;
+                    }
                 }
                 continue;
             }
@@ -1011,6 +1088,57 @@ impl Core {
         self.tail_fetch_if_proved_empty(now, replica, out);
     }
 
+    /// A member's first answer with a tail: whether it is chosen, as the first one is
+    /// unless a copy was in doubt when an attempt last ended. Then the answer from that
+    /// copy is set aside while another may come, and an older tail is not taken past rows
+    /// that the holder is known to have of its own epoch.
+    pub(super) fn tail_answer(&mut self, answer: Chosen, next: Option<u64>) -> bool {
+        let Some(tf) = self.bk.tf.as_mut() else {
+            return false;
+        };
+        // (A lease read may have ended the wait while the attempt is out.)
+        let wait = self.bk.group_wait.as_ref();
+        if let Some(doubt) = wait.and_then(|w| w.in_doubt.as_ref()) {
+            // (This node's own copy comes before the others are asked.)
+            let others = !tf.asked.is_empty() || answer.node == self.cfg.node_id;
+            if others && (doubt.node, doubt.epoch) == (answer.node, answer.epoch) {
+                tf.unproven = true;
+                tf.aside = Some((answer, next));
+                return false;
+            }
+            if doubt.epoch == tf.prev.epoch && answer.epoch < tf.prev.epoch {
+                tf.unproven = true;
+                return false;
+            }
+        }
+        tf.asked.clear();
+        tf.chosen = Some(answer);
+        true
+    }
+
+    /// The attempt can bring nothing more: go on with the answer set aside, if there is one
+    /// (the copy may be sound by now; if not, the attempt ends).
+    fn tail_fetch_take_aside(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let Some(tf) = self.bk.tf.as_mut().filter(|tf| tf.chosen.is_none()) else {
+            return false;
+        };
+        let Some((answer, next)) = tf.aside.take() else {
+            return false;
+        };
+        tf.asked.clear();
+        tf.chosen = Some(answer);
+        if let Some(w) = self.bk.group_wait.as_mut() {
+            w.silent = w.without_answered(&w.sources);
+        }
+        self.tail_fetch_next(now, next, replica, out);
+        true
+    }
+
     /// Plan 46 M0.3 (G): every source of this attempt answered, none holds
     /// a row of the epoch it was asked for, and each proved it (`empty`: no
     /// journal row, role, tail or member copy of it, and no lease to
@@ -1021,7 +1149,8 @@ impl Core {
     /// give (`backup-crash` 24: the holder restarted with nothing of its
     /// epoch unshipped, every member refused, and the claim waited the
     /// whole settle window out). A source that said nothing, failed, or
-    /// refused without proof (`unproven`) keeps the wait.
+    /// refused without proof (`unproven`) keeps the wait, unless an answer was set aside
+    /// for this moment.
     fn tail_fetch_if_proved_empty(
         &mut self,
         now: Now,
@@ -1031,7 +1160,11 @@ impl Core {
         let Some(tf) = self.bk.tf.as_ref() else {
             return;
         };
-        if tf.chosen.is_some() || !tf.asked.is_empty() || tf.unproven {
+        if tf.chosen.is_some() || !tf.asked.is_empty() {
+            return;
+        }
+        if tf.unproven {
+            self.tail_fetch_take_aside(now, replica, out);
             return;
         }
         // Nobody else has a row, and this node has some above the one it lacks: it may
@@ -1134,15 +1267,18 @@ impl Core {
                     self.tail_fetch_if_proved_empty(now, replica, out);
                     return;
                 }
-                tf.asked.clear();
-                tf.chosen = Some(Chosen {
+                let answer = Chosen {
                     node,
                     epoch,
                     config_version,
                     req,
                     txs,
                     through,
-                });
+                };
+                if !self.tail_answer(answer, next) {
+                    self.tail_fetch_if_proved_empty(now, replica, out);
+                    return;
+                }
             }
         }
         self.tail_fetch_next(now, next, replica, out);
@@ -1241,7 +1377,10 @@ impl Core {
             // Not an answer: the fetch is unproven. With no ask left and no
             // member being pulled from, the timer can bring nothing: end now.
             tf.unproven = true;
-            if tf.asked.is_empty() && tf.chosen.is_none() {
+            if tf.asked.is_empty()
+                && tf.chosen.is_none()
+                && !self.tail_fetch_take_aside(now, replica, out)
+            {
                 self.end_tail_fetch_attempt(now, replica, out);
             }
             return true;
@@ -1283,7 +1422,9 @@ impl Core {
         if let Some(tf) = self.bk.tf.as_mut() {
             tf.timer = None;
         }
-        self.end_tail_fetch_attempt(now, replica, out);
+        if !self.tail_fetch_take_aside(now, replica, out) {
+            self.end_tail_fetch_attempt(now, replica, out);
+        }
         true
     }
 
@@ -1392,6 +1533,9 @@ impl Core {
         // the gap. The attempt ends in every build (integrity over
         // availability); the holder's copy still has the rows.
         if !self.adopt_tail("fetched", ch.epoch, &ch.txs, replica) {
+            if let Some(w) = self.bk.group_wait.as_mut() {
+                w.in_doubt = InDoubt::of(ch.node, ch.epoch, &ch.txs);
+            }
             self.end_acquire_attempt(now, replica, out);
             return;
         }
@@ -1879,7 +2023,16 @@ impl Core {
                 // copy keeps the rows; a claimant that takes it as its
                 // source is answered from it (the gap and the tip) and ends
                 // the same way.
+                let last = self.bk.own_copy_wait.take();
                 if !self.adopt_tail("member copy", prev.epoch, &txs, replica) {
+                    let since = last.filter(|w| w.key == prev.renewal_key());
+                    let since = since.map_or(self.clk.wait, |w| w.since);
+                    self.bk.own_copy_wait =
+                        InDoubt::of(me, prev.epoch, &txs).map(|doubt| GroupWait {
+                            in_doubt: Some(doubt),
+                            since,
+                            ..GroupWait::new(self.clk, prev)
+                        });
                     return false;
                 }
                 let role = BackupRole {
@@ -1969,8 +2122,8 @@ impl Core {
                     source,
                     acked,
                     tip,
-                    "a tail answer is not contiguous: the claim ends, as the rows past its gap would be dropped as never committed \
-                     (operator remedy: see \"A tail answer is not contiguous\" in the durability and failover reference)"
+                    "a tail answer is not contiguous, or contradicts itself: the claim ends, as rows it may have would be dropped as never committed \
+                     (what to do: see \"A tail answer is not contiguous\" in the durability and failover reference)"
                 );
                 false
             }
@@ -1984,26 +2137,13 @@ impl Core {
     /// as this attempt sees it: kept across the attempts for the same lease,
     /// however long nobody tried (the group stood still all the time).
     pub(super) fn open_group_wait(&mut self, now: Now, prev: &Lease, sources: Vec<NodeId>) {
-        let fresh = || GroupWait {
-            epoch: prev.epoch,
-            since: now.wait,
-            sources: Vec::new(),
-            warned: now.wait,
-            last_attempt: now.wait,
-            asked_at: now.wait,
-            asking_since: now.wait,
-            key: prev.renewal_key(),
-            kept: None,
-            answered: Vec::new(),
-            silent: Vec::new(),
-            refused_by: Vec::new(),
-            gap: None,
-            gap_seen: false,
-        };
         let stale_after = self.group_wait_stale_after();
-        let wait = self.bk.group_wait.get_or_insert_with(fresh);
+        let wait = self
+            .bk
+            .group_wait
+            .get_or_insert_with(|| GroupWait::new(now, prev));
         if wait.key != prev.renewal_key() {
-            *wait = fresh();
+            *wait = GroupWait::new(now, prev);
         } else {
             if now.wait.since(wait.last_attempt) > stale_after {
                 wait.asking_since = now.wait;
@@ -2052,11 +2192,15 @@ impl Core {
     /// still all the same. It ends when this node learns that the lease moved
     /// on (a lease read, the applied log): nothing is asked for the report.
     pub fn waiting_for_group(&self, now: Now) -> Option<WaitingForGroup> {
-        let w = self.bk.group_wait.as_ref()?;
         let seen = self.lease.last_seen.as_ref();
-        if self.ship.max_epoch > w.epoch || seen.is_some_and(|l| l.renewal_key() != w.key) {
-            return None;
-        }
+        let stands = |w: &&GroupWait| {
+            self.ship.max_epoch <= w.epoch && seen.is_none_or(|l| l.renewal_key() == w.key)
+        };
+        let Some(w) = self.bk.group_wait.as_ref().filter(stands) else {
+            // (This node's own copy: shown whether or not an op needs its rows.)
+            let own = self.bk.own_copy_wait.as_ref().filter(stands);
+            return own.map(|w| w.shown(now));
+        };
         let needed = self.group_wait_needed();
         let asks = self.bk.tf.is_some()
             || self.bk.kept.is_some()
@@ -2085,6 +2229,7 @@ impl Core {
     pub(crate) fn note_group_wait_lease(&mut self, lease: &Lease) {
         let key = lease.renewal_key();
         self.bk.group_wait.take_if(|w| w.key != key);
+        self.bk.own_copy_wait.take_if(|w| w.key != key);
         self.bk.abandon.take_if(|k| *k != key);
     }
 

@@ -2083,6 +2083,25 @@ What works:
   (take the contiguous prefix, drop the named rows, with an audit) does not
   exist yet, and a lone node with this gap stays without a holder.
 
+### A copy contradicts itself
+
+`status` says "node N's copy of the tail of epoch E contradicts itself about
+journal rows ...", and the error log of the claiming node "a tail to adopt has
+spans over its own rows: not held". In that copy a span without records lies over
+a row, so it doesn't say whether the row was there. Versions before ADR-51's rule
+that a hole takes free seqs only could store such a copy, and drop the row at the
+claim. Now the claim ends, nothing is written, and the next attempt prefers any
+other member's copy. (This holds for the tail of a backup group. The kept phase,
+which collects the rows of hold streams, doesn't look for such a copy yet.)
+
+- Keep node N and its data folder: the rows named are there, and they may be
+  acknowledged writes no other node has.
+- Start every other node of that epoch's group. If one has a sound copy, the claim
+  goes through with it and nothing is lost.
+- If there is no other copy, the volume has no holder until the rows are accounted
+  for. Report it with the logs and the status of every node. Don't run
+  `repair abandon` for the epoch before that: it gives these rows up.
+
 ### The stored backup tail has a gap
 
 The error log of a backup says "the stored backup tail has a gap the log does

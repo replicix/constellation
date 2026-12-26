@@ -1114,6 +1114,9 @@ pub(crate) struct BackupState {
     pub(crate) gate_abandoned_through: u64,
     pub(crate) fetched: Vec<super::seal_tail::FetchedTail>,
     pub(crate) group_wait: Option<super::seal_tail::GroupWait>,
+    /// This node cannot claim its own lease, as its own copy of the tail is in doubt: shown
+    /// as a wait, but no wait for a group (nothing to abandon).
+    pub(crate) own_copy_wait: Option<super::seal_tail::GroupWait>,
     /// The lease whose group the operator abandoned: a renewal of it, or a
     /// later lease of the same epoch, is not meant.
     pub(crate) abandon: Option<replicix_objcas::lease::RenewalKey>,

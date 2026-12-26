@@ -260,6 +260,24 @@ pub(crate) fn contiguous_hold(spans: impl IntoIterator<Item = (u64, u64)>) -> u6
     hold
 }
 
+/// The journal seqs of the rows of `txs` that another span of `txs` lies over: such a
+/// tail does not say whether they are rows. (Holes over each other are one hole.)
+pub fn rows_in_doubt(txs: &[BackupTx]) -> Vec<(u64, u64)> {
+    let mut sorted: Vec<&BackupTx> = txs.iter().collect();
+    sorted.sort_by_key(|t| t.first);
+    let mut below = None;
+    let mut rows = Vec::new();
+    for (i, t) in sorted.iter().enumerate() {
+        let above = sorted.get(i + 1).map(|n| n.first);
+        let over = below.is_some_and(|b| b >= t.first) || above.is_some_and(|a| a <= t.last);
+        if over && !t.records.is_empty() {
+            rows.push((t.first, t.last));
+        }
+        below = below.max(Some(t.last));
+    }
+    rows
+}
+
 impl Meta {
     // ---------------------------------------------------------- holder
 
@@ -361,7 +379,8 @@ impl Meta {
     /// merge (holes, late copies and all) is run in the write transaction,
     /// and the transaction commits only when the epoch's hold, contiguous
     /// from its oldest span, reaches the tip of `txs`. Else nothing is
-    /// written and the hold the merge would have left is reported.
+    /// written and the hold the merge would have left is reported; so too if a
+    /// hole of `txs` lies over a row of `txs`.
     pub fn backup_append_contiguous(
         &self,
         epoch: u64,
@@ -396,6 +415,18 @@ impl Meta {
             _ => Some(0),
         };
         let mut top = *self.backup_tail_top.lock().unwrap();
+        // A tail whose spans lie over each other says two things of one row, and a
+        // merge would drop the row under the hole: it does not hold the row.
+        let doubt = if contiguous {
+            rows_in_doubt(txs)
+        } else {
+            Vec::new()
+        };
+        if let Some((first, _)) = doubt.first() {
+            tracing::error!(epoch, rows = ?doubt, "a tail to adopt has spans over its own rows: not held");
+            let acked = first.saturating_sub(1);
+            return Ok(TailAppend::Gap { acked });
+        }
         let mut tx = self.db.write_tx();
         // ADR-59 part B (D2): what a `DropHeld` retired is stored as a hole,
         // where it lands on no stored span (the gate's `tail_retired` rule
@@ -459,6 +490,16 @@ impl Meta {
                     || inside.iter().any(|(_, o)| o.records.is_empty()))
             {
                 // A late copy of rows a stored hole already spans.
+                // (A holder's resend brings them all the time; to a claim they
+                // are rows that it will not carry.)
+                if contiguous {
+                    tracing::warn!(
+                        epoch,
+                        first = t.first,
+                        last = t.last,
+                        "a claim drops a row of the tail it adopts: a stored hole lies over it"
+                    );
+                }
                 debug_assert!(
                     reaches.is_none_or(|o| o.records.is_empty() && o.last >= t.last)
                         && inside
@@ -1514,6 +1555,52 @@ mod tests {
         // Dropping the member copy leaves the delegate's rows.
         meta.member_copy_drop(1).unwrap();
         assert!(meta.deleg_backup_holds_any(gen + 1).unwrap());
+    }
+
+    /// A tail in which a hole lies over a row is not held, whichever begins first and
+    /// whatever lies between them, and nothing of it is written. Holes over each
+    /// other are one hole. Fails before: the row was dropped as a late copy, and the
+    /// tail counted as held.
+    #[test]
+    fn a_tail_with_a_hole_over_a_row_is_not_held() {
+        let span = |first, last, records: Vec<LogRecord>| BackupTx {
+            first,
+            last,
+            records,
+            origin: (0, 0),
+        };
+        let row = |first, last| {
+            span(
+                first,
+                last,
+                vec![LogRecord::Completed {
+                    rid: Rid {
+                        node: 1,
+                        incarnation: 1,
+                        seq: first,
+                    },
+                }],
+            )
+        };
+        let hole = |first, last| span(first, last, Vec::new());
+        for (txs, held) in [
+            (vec![hole(1, 3), row(2, 2), row(4, 4)], false),
+            (vec![hole(1, 9), hole(2, 3), row(5, 5)], false),
+            (vec![row(1, 3), hole(2, 4)], false),
+            (vec![hole(1, 3), hole(2, 4), row(5, 5)], true),
+            (vec![hole(1, 1), row(2, 2), hole(3, 3), row(4, 4)], true),
+        ] {
+            let meta = Meta::open_in_memory().unwrap();
+            let got = meta.backup_append_contiguous(1, &txs).unwrap();
+            assert_eq!(got == TailAppend::Held, held, "{txs:?}: {got:?}");
+            assert_eq!(meta.backup_tail(1).unwrap().is_empty(), !held, "{txs:?}");
+        }
+        // (A holder's own stream is not refused for it.)
+        let meta = Meta::open_in_memory().unwrap();
+        meta.backup_append(1, &[hole(1, 3), row(2, 2), row(4, 4)])
+            .unwrap();
+        let held = meta.backup_tail(1).unwrap();
+        assert_eq!(held.last(), Some(&row(4, 4)), "{held:?}");
     }
 
     /// Plan 43 C1-3: the member copy (a sealed holder's rows) lives apart

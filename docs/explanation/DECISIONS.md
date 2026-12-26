@@ -4842,6 +4842,22 @@ lease shape.
   that `through_known`, and what the missing member kept above it replays by rid
   when the member returns (the alternative, retiring it, loses its rows
   silently).
+- **A hole takes free seqs only.** A record-less span (a hole) says of its seqs
+  that they left the journal it was copied from, not that the log has them: a
+  deposition moves committed rows out of the journal into the node's member copy.
+  A second seal of that copy starts with one hole for all that is gone. No two
+  rows of a copy lie over each other: a hole is stored only where the copy has
+  nothing, and a row with records takes its seqs from the holes. A claimant drops
+  what lies under a hole as a late copy, so a tail in which one lies over a row (a
+  copy stored before this rule) is not held: the claim ends and tries again, with
+  another member's copy if one answers. `status` names the node, says to keep it,
+  and names the rows; it offers no abandon, which would give them up. A claim
+  concludes "nobody has anything" only when every member it asked said so: one that
+  is silent, or whose copy is in doubt, may have something. Open: the kept phase
+  still skips a row under a hole in a copy stored before this rule. Two cases stay
+  open in which a claim leaves out confirmed rows of an older tail: the older group
+  answers before the holder of the tenure after it, or that holder died before it
+  took the older tail over.
 - **The fence keeps the backups.** `fenced_for_retirement` keeps the retired
   holder's listed backups (the policy still becomes `Local`), so the claimant
   of a fenced `Backup` tenure also collects the group's tail.

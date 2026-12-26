@@ -17,6 +17,14 @@
 //! copy), with `local["member_copy:{epoch}"]` = `config_version:through`.
 //! A claimant that seals the epoch (`SealTail`) is answered from here.
 //!
+//! A row without records is a *hole*: its seqs are gone from the journal it was
+//! copied from. That does not say that the log has them: a strand moves committed
+//! rows out of the journal into this copy, and queues or drops others. So no two
+//! rows of a copy lie over each other: a hole takes only seqs the copy has nothing
+//! for, and a row with records takes its seqs from the holes. (A claimant drops
+//! what lies under a hole as a late copy; it does not take a tail in which one lies
+//! over a row: [`Meta::backup_append_contiguous`].)
+//!
 //! # When a row leaves (plan 43 §5.6, the drop rules)
 //!
 //! All of them are applied where the log reaches this node
@@ -1749,6 +1757,22 @@ impl Meta {
         gone
     }
 
+    /// A hole over `span` in `epoch`'s copy, whatever lies there: a copy as it could
+    /// be stored before a hole took free seqs only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_put_hole_over(&self, epoch: u64, span: (u64, u64)) -> Result<(), MetaError> {
+        let hole = MemberTx::from_backup(BackupTx {
+            first: span.0,
+            last: span.1,
+            records: Vec::new(),
+            origin: (0, 0),
+        });
+        let mut tx = self.db.write_tx();
+        put_part_tx(&mut tx, self, epoch, &hole, span)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Tests only: index a hold of `(slot, first)` on the dentry `name` of the
     /// root in a transaction that is then dropped (a pass that failed after
     /// its strand).
@@ -2339,11 +2363,7 @@ fn put_row_inner_tx(
         // gap: a row with records stays above it or the sweep drops it.
         let key = tail_key(member_epoch(epoch), row.tx.first);
         if row_carried_tx(&*tx, meta, epoch, row)? && tx.get(&meta.backup_tail, &key)?.is_none() {
-            tx.insert(
-                &meta.backup_tail,
-                key,
-                postcard::to_allocvec(&hole_of(row))?,
-            );
+            put_hole_tx(tx, meta, epoch, &hole_of(row))?;
             set_info_tx(tx, epoch, meta, None, row.tx.last)?;
             meta.note_member_copies(true);
             if let Some(holed) = holed {
@@ -2381,6 +2401,7 @@ fn put_row_inner_tx(
         Some(v) => Some(crate::record::from_bytes_exact::<MemberTx>(&v)?),
         None => None,
     };
+    let held_row = keep.as_ref().is_some_and(|old| !old.tx.records.is_empty());
     let row = match keep {
         // (A row the strand adds to a copy that holds it already carries
         // more than the snapshot did: the class says what its client was
@@ -2388,17 +2409,116 @@ fn put_row_inner_tx(
         // (A row with records always replaces a hole, whatever the class: a
         // filler is stored gated, and a non-gated row's records must not
         // lose to it.)
-        Some(old) if old.tx.records.is_empty() && !row.tx.records.is_empty() => row.clone(),
+        Some(old) if old.tx.records.is_empty() || row.tx.records.is_empty() => row.clone(),
         Some(old) if old.class.gated() && !row.class.gated() => old,
-        // (A hole that fills a copy's gap never replaces a row it holds
-        // with records; a retired row's hole does, D2.)
-        Some(old) if !retired && row.tx.records.is_empty() && !old.tx.records.is_empty() => old,
         _ => row.clone(),
     };
-    tx.insert(&meta.backup_tail, key, postcard::to_allocvec(&row)?);
+    if row.tx.records.is_empty() {
+        // (A hole that fills a copy's gap never replaces a row it holds with records;
+        // a retired row's hole does, D2.)
+        if retired && held_row {
+            tx.remove(&meta.backup_tail, key);
+        }
+        put_hole_tx(tx, meta, epoch, &row)?;
+    } else {
+        cut_holes_tx(tx, meta, epoch, row.tx.first, row.tx.last)?;
+        tx.insert(&meta.backup_tail, key, postcard::to_allocvec(&row)?);
+    }
     set_info_tx(tx, epoch, meta, None, row.tx.last)?;
     meta.note_member_copies(true);
     Ok(!retired)
+}
+
+/// The rows of `epoch`'s copy that lie over `first..=last`, highest first. (No two
+/// rows of a copy lie over each other: [`put_hole_tx`], [`cut_holes_tx`].)
+fn rows_over_tx(
+    tx: &SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    first: u64,
+    last: u64,
+) -> Result<Vec<MemberTx>, MetaError> {
+    let e = member_epoch(epoch);
+    let below = tx.range(&meta.backup_tail, tail_key(e, 0)..=tail_key(e, last));
+    let mut over = Vec::new();
+    for guard in below.rev() {
+        let (_, v) = guard.into_inner()?;
+        let row: MemberTx = crate::record::from_bytes_exact(&v)?;
+        if row.tx.last < first {
+            break;
+        }
+        over.push(row);
+    }
+    Ok(over)
+}
+
+/// Put `hole` where the copy has nothing yet. A row that is gone from the journal
+/// need not be in the log: a deposition's strand moved it into this copy, and a
+/// claimant drops what lies under a hole as a late copy.
+fn put_hole_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    hole: &MemberTx,
+) -> Result<(), MetaError> {
+    let mut from = hole.tx.first;
+    let mut free = Vec::new();
+    let over = rows_over_tx(tx, meta, epoch, from, hole.tx.last)?;
+    for row in over.iter().rev() {
+        if row.tx.first > from {
+            free.push((from, row.tx.first - 1));
+        }
+        from = from.max(row.tx.last.saturating_add(1));
+    }
+    if from <= hole.tx.last {
+        free.push((from, hole.tx.last));
+    }
+    for span in free {
+        put_part_tx(tx, meta, epoch, hole, span)?;
+    }
+    Ok(())
+}
+
+/// The holes of the copy leave `first..=last` to a row with records.
+fn cut_holes_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    first: u64,
+    last: u64,
+) -> Result<(), MetaError> {
+    for hole in rows_over_tx(tx, meta, epoch, first, last)? {
+        if !hole.tx.records.is_empty() {
+            continue;
+        }
+        let key = tail_key(member_epoch(epoch), hole.tx.first);
+        tx.remove(&meta.backup_tail, key);
+        if hole.tx.first < first {
+            put_hole_tx(tx, meta, epoch, &part(&hole, hole.tx.first, first - 1))?;
+        }
+        if hole.tx.last > last {
+            put_hole_tx(tx, meta, epoch, &part(&hole, last + 1, hole.tx.last))?;
+        }
+    }
+    Ok(())
+}
+
+fn part(hole: &MemberTx, first: u64, last: u64) -> MemberTx {
+    let mut part = hole.clone();
+    (part.tx.first, part.tx.last) = (first, last);
+    part
+}
+
+fn put_part_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    hole: &MemberTx,
+    (first, last): (u64, u64),
+) -> Result<(), MetaError> {
+    let row = postcard::to_allocvec(&part(hole, first, last))?;
+    tx.insert(&meta.backup_tail, tail_key(member_epoch(epoch), first), row);
+    Ok(())
 }
 
 /// A deposition's strand (b677): the strand moved only the rows its client
@@ -3252,6 +3372,154 @@ mod release_tests {
         assert!(meta.member_copy_touches(&key), "not before the flush");
         meta.flush_held_releases();
         assert!(!meta.member_copy_touches(&key));
+    }
+
+    /// No two rows of a copy lie over each other, whoever puts them in which order: a
+    /// hole takes only what is free, and a row with records takes its place from the
+    /// holes. A copy so built is held by whoever adopts it, with every row in it.
+    #[test]
+    fn the_rows_of_a_copy_never_lie_over_each_other() {
+        // Transactions 1..=2, 3, 4..=6, 7, and holes that begin and end with one.
+        let rows = [(1, 2), (3, 3), (4, 6), (7, 7)];
+        let holes = [(1, 7), (1, 3), (3, 6), (4, 6), (7, 7)];
+        // (Each case in a copy of its own epoch.)
+        let meta = Meta::open_in_memory().unwrap();
+        let mut epoch = 0;
+        let put = |epoch: u64, (first, last): (u64, u64), records: bool| {
+            let mut m = row(first);
+            m.tx.last = last;
+            if records {
+                m.tx.records = vec![LogRecord::DelegateNodeEnded {
+                    node: 2,
+                    gen: 9,
+                    through: first,
+                }];
+            }
+            meta.member_copy_put_rows(epoch, 1, &[m]).unwrap();
+        };
+        // (A hole, a row, another hole and another row, begun at each of them.)
+        for a in rows {
+            for b in rows {
+                for x in holes {
+                    for y in holes {
+                        let puts = [(x, false), (a, true), (y, false), (b, true)];
+                        for turn in 0..puts.len() {
+                            epoch += 1;
+                            for i in 0..puts.len() {
+                                let (span, records) = puts[(i + turn) % puts.len()];
+                                put(epoch, span, records);
+                            }
+                            let case = format!("{puts:?} from {turn}");
+                            let (_, txs) = meta.member_copy(epoch).unwrap().unwrap();
+                            let apart = |w: &[BackupTx]| w[0].last < w[1].first;
+                            assert!(txs.windows(2).all(apart), "{case}: {txs:?}");
+                            for at in [a, b] {
+                                let there = |t: &BackupTx| (t.first, t.last) == at;
+                                let there = txs.iter().find(|t| there(t));
+                                let there = there.is_some_and(|t| !t.records.is_empty());
+                                assert!(there, "{case}: {at:?} in {txs:?}");
+                            }
+                            let spans = puts.iter().flat_map(|((f, l), _)| *f..=*l);
+                            for seq in spans {
+                                let over = |t: &&BackupTx| (t.first..=t.last).contains(&seq);
+                                assert_eq!(txs.iter().filter(over).count(), 1, "{case}: {seq}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A copy from before that rule, a hole over two adjacent rows: a row put into it
+    /// takes its own seqs from the hole, and what is left of the hole does not replace
+    /// the row beside it.
+    #[test]
+    fn a_hole_cut_in_an_old_copy_spares_the_rows_beside_it() {
+        let put = |meta: &Meta, first| {
+            let mut m = row(first);
+            m.tx.records = vec![LogRecord::DelegateNodeEnded {
+                node: 2,
+                gen: 9,
+                through: first,
+            }];
+            meta.member_copy_put_rows(3, 1, &[m]).unwrap();
+        };
+        for (first, second) in [(2, 3), (3, 2)] {
+            let meta = Meta::open_in_memory().unwrap();
+            put(&meta, 2);
+            put(&meta, 3);
+            meta.test_put_hole_over(3, (1, 9)).unwrap();
+            put(&meta, first);
+            put(&meta, second);
+            let (_, txs) = meta.member_copy(3).unwrap().unwrap();
+            let rows = txs.iter().filter(|t| !t.records.is_empty());
+            let rows: Vec<u64> = rows.map(|t| t.first).collect();
+            assert_eq!(rows, [2, 3], "{first} first: {txs:?}");
+        }
+        // Two holes of an old copy over each other: what is left of them is apart.
+        let meta = Meta::open_in_memory().unwrap();
+        put(&meta, 7);
+        for hole in [(1, 6), (2, 6)] {
+            meta.test_put_hole_over(3, hole).unwrap();
+        }
+        put(&meta, 5);
+        let (_, txs) = meta.member_copy(3).unwrap().unwrap();
+        let spans: Vec<_> = txs.iter().map(|t| (t.first, t.last)).collect();
+        assert_eq!(spans, [(1, 4), (5, 5), (6, 6), (7, 7)]);
+    }
+
+    /// A row takes its place from holes only: one with records that lies over it stays.
+    #[test]
+    fn a_row_does_not_take_the_place_of_another_row() {
+        let mut wide = create_row(2);
+        wide.tx.last = 3;
+        for rows in [[&wide, &create_row(3)], [&create_row(3), &wide]] {
+            let meta = Meta::open_in_memory().unwrap();
+            for row in rows {
+                let row = std::slice::from_ref(row);
+                meta.member_copy_put_rows(1, 1, row).unwrap();
+            }
+            let (_, txs) = meta.member_copy(1).unwrap().unwrap();
+            assert!(txs.iter().all(|t| !t.records.is_empty()), "{txs:?}");
+            let spans: Vec<_> = txs.iter().map(|t| (t.first, t.last)).collect();
+            assert_eq!(spans, [(2, 3), (3, 3)]);
+        }
+    }
+
+    /// A row retired by a `DropHeld` is put as a hole: the row goes if the copy has it, and
+    /// a wider hole that begins with it keeps its rest.
+    #[test]
+    fn a_retired_row_goes_and_a_wider_hole_stays() {
+        let mut wide = row(1);
+        wide.tx.last = 7;
+        for (had, left) in [(create_row(1), (1, 1)), (wide, (1, 7))] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.member_copy_put_rows(1, 1, &[had]).unwrap();
+            let mut tx = meta.db.write_tx();
+            meta.retire_rolled_back_tx(&mut tx, &BTreeSet::from([(1, 1)]));
+            tx.commit().unwrap();
+            meta.member_copy_put_rows(1, 1, &[create_row(1)]).unwrap();
+            let (_, txs) = meta.member_copy(1).unwrap().unwrap();
+            let spans: Vec<_> = txs.iter().map(|t| (t.first, t.last)).collect();
+            assert_eq!(spans, [left]);
+            assert!(txs[0].records.is_empty(), "{txs:?}");
+        }
+    }
+
+    /// A retired row's hole takes the place of the row, and nothing from a wider hole
+    /// that begins with it.
+    #[test]
+    fn a_hole_keeps_its_rest_over_a_hole_of_the_same_first_seq() {
+        let meta = Meta::open_in_memory().unwrap();
+        let mut wide = row(1);
+        wide.tx.last = 7;
+        for hole in [wide, row(1)] {
+            meta.member_copy_put_rows(3, 1, &[hole]).unwrap();
+        }
+        let (_, txs) = meta.member_copy(3).unwrap().unwrap();
+        let spans: Vec<_> = txs.iter().map(|t| (t.first, t.last)).collect();
+        assert_eq!(spans, [(1, 7)]);
     }
 
     /// `drop-held-chain-backed+cut` seeds 810, 1064, 1563: a holder journals a

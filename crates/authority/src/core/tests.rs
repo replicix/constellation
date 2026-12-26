@@ -132037,7 +132037,7 @@ mod step8_handover_root {
 /// is below their tip. Both count it and end the claim, writing nothing, in
 /// every build.
 mod tail_answer_gaps {
-    use super::seal_tail::{Chosen, TailFetch};
+    use super::seal_tail::{Chosen, InDoubt, TailFetch};
     use super::*;
     use constellation_meta::{BackupTx, MemberTx, RowCommit};
     use std::collections::BTreeMap;
@@ -132205,6 +132205,7 @@ mod tail_answer_gaps {
             tag: tag(),
             asked: BTreeMap::new(),
             chosen: None,
+            aside: None,
             timer: None,
             unproven: false,
             short: Vec::new(),
@@ -132244,6 +132245,65 @@ mod tail_answer_gaps {
             assert_eq!(h.meta.backup_role().unwrap().is_none(), gaps == 1);
             assert_eq!(h.meta.backup_tail(1).unwrap().is_empty(), gaps == 1);
         }
+    }
+
+    /// The copy in doubt is one node's copy of one epoch: its answer waits for the others,
+    /// and any other answer is taken at once.
+    #[test]
+    fn only_the_very_copy_in_doubt_is_set_aside() {
+        // (This node is 2: its own copy waits for the others before they are asked.)
+        for (doubt, answer, others, taken) in [
+            ((3, 1), (3, 1), true, false),
+            ((3, 1), (3, 1), false, true),
+            ((2, 1), (2, 1), false, false),
+            ((3, 1), (3, 2), true, true),
+            ((3, 2), (3, 1), true, true),
+            ((3, 1), (4, 1), true, true),
+        ] {
+            let mut h = Harness::new(2);
+            h.hold(1, None);
+            let txs = vec![row(&h, 1, 1).tx];
+            let (_, ch) = fetch_setup(&mut h, txs);
+            h.core.bk.group_wait.as_mut().unwrap().in_doubt = Some(InDoubt {
+                node: doubt.0,
+                epoch: doubt.1,
+                rows: vec![(1, 1)],
+            });
+            let tf = h.core.bk.tf.as_mut().unwrap();
+            if others {
+                tf.asked.insert(OpId(9), (5, 1, 0));
+            }
+            let (node, epoch) = answer;
+            let ch = Chosen { node, epoch, ..ch };
+            let case = format!("in doubt {doubt:?}, answer {answer:?}, others {others}");
+            assert_eq!(h.core.tail_answer(ch, None), taken, "{case}");
+            let tf = h.core.bk.tf.as_ref().unwrap();
+            let left = (tf.chosen.is_some(), tf.aside.is_some(), tf.unproven);
+            assert_eq!(left, (taken, !taken, !taken), "{case}");
+        }
+    }
+
+    /// A copy that was in doubt is looked at again when the others stay silent for the whole
+    /// window: it is sound by now, and the claim has its tail.
+    #[test]
+    fn a_copy_set_aside_is_taken_when_the_window_ends() {
+        let mut h = Harness::new(2);
+        h.hold(1, None);
+        let txs = vec![row(&h, 1, 1).tx];
+        let (_, ch) = fetch_setup(&mut h, txs);
+        h.core.bk.group_wait.as_mut().unwrap().in_doubt = Some(InDoubt {
+            node: 3,
+            epoch: 1,
+            rows: vec![(1, 1)],
+        });
+        let tf = h.core.bk.tf.as_mut().unwrap();
+        tf.asked.insert(OpId(9), (5, 1, 0));
+        assert!(!h.core.tail_answer(ch, None));
+        h.core.bk.tf_round = Some(OpId(50));
+        let (clk, mut out) = (h.clk(), Vec::new());
+        assert!(h.core.on_tail_fetch_timer(clk, OpId(50), &h.meta, &mut out));
+        let fetched: Vec<u64> = h.core.bk.fetched.iter().map(|f| f.epoch).collect();
+        assert_eq!(fetched, [1]);
     }
 
     /// S1 (m12tail round 3): the store's own merge decides, so a held hole
@@ -134770,6 +134830,18 @@ mod readopt_after_deposition {
         crash_after_strand: bool,
         sealed_first: bool,
     ) -> Deposed {
+        deposed_beside(classes, backups, crash_after_strand, sealed_first, |_| {})
+    }
+
+    /// [`deposed_with`]; `beside` journals rows of streams once the clients' rows are
+    /// in the journal.
+    fn deposed_beside(
+        classes: &[RowCommit],
+        backups: Vec<NodeId>,
+        crash_after_strand: bool,
+        sealed_first: bool,
+        beside: impl FnOnce(&Harness),
+    ) -> Deposed {
         let mut h = Harness::new(1);
         h.hold(1, None);
         let mut rids = Vec::new();
@@ -134796,6 +134868,7 @@ mod readopt_after_deposition {
         for (first, class) in firsts.iter().zip(classes) {
             h.meta.reclass_journal_tx(*first, *class).unwrap();
         }
+        beside(&h);
 
         if sealed_first {
             let key = h.core.lease.held.as_ref().unwrap().0.renewal_key();
@@ -134982,6 +135055,564 @@ mod readopt_after_deposition {
                 } => Some(*through),
                 _ => None,
             })
+        }
+    }
+
+    fn segment_of(writer: NodeId, epoch: Epoch, records: &[LogRecord]) -> Vec<u8> {
+        crate::segment::encode(writer, epoch, 0, &[], &[], records).unwrap()
+    }
+
+    fn records_of(log: &[Vec<u8>]) -> Vec<LogRecord> {
+        let records = |s: &Vec<u8>| crate::segment::decode(s).unwrap().records;
+        log.iter().flat_map(records).collect()
+    }
+
+    fn read_log(h: &mut Harness, log: &[Vec<u8>]) {
+        read_log_from(h, log, 0);
+    }
+
+    fn fire_due(h: &mut Harness) -> Vec<Action> {
+        let now = h.clk().wait;
+        let due = |at: &TimerAt| matches!(at, TimerAt::Wait(w) if *w <= now);
+        let timers = h.core.timers.iter().filter(|(_, (_, at))| due(at));
+        let ids: Vec<TimerId> = timers.map(|(id, _)| *id).collect();
+        let fire = |id| h.step(Event::Timer { id });
+        ids.into_iter().flat_map(fire).collect()
+    }
+
+    /// The segments of `log` past the first `have`.
+    fn read_log_from(h: &mut Harness, log: &[Vec<u8>], have: usize) {
+        for (seq, payload) in (1..).zip(log).skip(have) {
+            let now = h.clk();
+            h.core
+                .apply_incoming(now, seq, payload, &h.meta, &mut Vec::new())
+                .unwrap();
+        }
+    }
+
+    /// Answers the S3 requests and uploads of `h` in `out`, and has `peers` answer its
+    /// asks for a tail, until nothing is out or `h` has put `puts` segments. These, and
+    /// the lease it won.
+    fn claim(
+        h: &mut Harness,
+        mut out: Vec<Action>,
+        body: &Lease,
+        peers: &mut [&mut Harness],
+        puts: usize,
+    ) -> (Vec<Vec<u8>>, Option<Lease>) {
+        let mut won = None;
+        let mut segments = Vec::new();
+        for _ in 0..200 {
+            let mut next = Vec::new();
+            h.settle(&mut out);
+            // (The peers answer in the order they are named.)
+            let peer_of = |action: &Action| match action {
+                Action::Send { to, .. } => peers.iter().position(|p| p.core.cfg.node_id == *to),
+                _ => None,
+            };
+            out.sort_by_key(peer_of);
+            for action in std::mem::take(&mut out) {
+                match action {
+                    Action::UploadDirtyChunks { op, .. } => {
+                        let result = UploadResult::Done { held: 0 };
+                        next.extend(h.step(Event::UploadsDone { op, result }));
+                    }
+                    Action::S3 { op, req } => {
+                        if let S3Op::SegmentPut { payload, .. } = &req {
+                            segments.push(payload.to_vec());
+                            if segments.len() == puts {
+                                return (segments, won);
+                            }
+                        }
+                        let result = answer_from_bucket(&req, body, &mut won);
+                        // (The holder's own claim of its next epoch.)
+                        if let S3Op::LeaseSwap { lease, .. } = &req {
+                            if lease.epoch > body.epoch {
+                                won = Some(lease.clone());
+                            }
+                        }
+                        next.extend(h.step(Event::S3 { op, result }));
+                    }
+                    Action::Send {
+                        to,
+                        msg: msg @ PeerMsg::SealTail { .. },
+                    } => {
+                        let me = h.core.cfg.node_id;
+                        let Some(peer) = peers.iter_mut().find(|p| p.core.cfg.node_id == to) else {
+                            continue;
+                        };
+                        for (back, msg) in sends(&peer.step(Event::Peer { from: me, msg })) {
+                            if back == me && matches!(msg, PeerMsg::SealedTail { .. }) {
+                                let msg = msg.clone();
+                                next.extend(h.step(Event::Peer { from: to, msg }));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            out = next;
+        }
+        (segments, won)
+    }
+
+    /// Root 1 has journaled a row from before it had a backup and a client's row that its
+    /// backup, node 2, holds as well. It cannot reach S3, node 2 claims, and its lease
+    /// names epoch 1's tail; its marker is in the log, but it was never told so: it has not
+    /// taken the rows over yet. Node 1, deposed, keeps the client's row as a member copy.
+    struct Successor {
+        /// The client's row.
+        told: Rid,
+        /// Its first journal seq.
+        first: u64,
+        /// Nodes 1 and 2.
+        old: Harness,
+        backup: Harness,
+        /// Every segment put in S3, and nothing else.
+        log: Vec<Vec<u8>>,
+        /// Node 2's lease, run out.
+        lease: Lease,
+    }
+
+    impl Successor {
+        /// `own_row`: node 1 has a row of its own stream behind the client's. `puts`: node 2
+        /// dies at this put, and one is in the log, if `in_log`.
+        fn new(own_row: bool, puts: usize, in_log: bool) -> Successor {
+            const OWN: u64 = 10;
+            let mut journal = Vec::new();
+            let classes = [RowCommit::LONE, RowCommit::ROOT_GROUP];
+            let mut d = deposed_beside(&classes, vec![2], false, false, |h| {
+                if own_row {
+                    let (op, tag) = (h.create("own"), Default::default());
+                    let deps = constellation_meta::Position::ZERO;
+                    let _core = constellation_meta::AppendGuardScope::core(0);
+                    let now = constellation_types::clock::Now::same(0);
+                    h.meta
+                        .delegate_execute(&op, Some(h.rid(9)), OWN, deps, &tag, now)
+                        .unwrap();
+                }
+                journal = h.meta.journal_txs_from(1, usize::MAX).unwrap();
+            });
+            let told = d.rids[1];
+            assert!(d.h.meta.member_copy_carries(told).unwrap(), "premise: kept");
+            assert_eq!(d.h.meta.journal_has_epoch_rows(1).unwrap(), own_row);
+            let sticky = constellation_meta::SubtreeKind::Sticky;
+            let grant = LogRecord::delegate_one(1, OWN, ROOT_INO, sticky);
+            let mut log = Vec::new();
+            if own_row {
+                log.push(segment_of(3, 1, &[grant]));
+            }
+            let granted = log.len();
+
+            let mut backup = Harness::new(2);
+            backup.core.cfg.takeover_promise_check = false;
+            backup.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::BackupAppend {
+                    req: OpId(1),
+                    epoch: 1,
+                    holder: 1,
+                    config_version: 1,
+                    candidacy: 1,
+                    from: 1,
+                    txs: journal,
+                    through: 0,
+                    sent_ms: 0,
+                    expires_ms: 0,
+                    clock: 0,
+                },
+            });
+            let mut own = d.own.clone();
+            own.expires_unix_ms = backup.now.0 - 1;
+            read_log(&mut backup, &log);
+            backup.watch(&own);
+            let out = backup.step(Event::Control {
+                op: OpId(700),
+                req: Control::Acquire,
+            });
+            let (marker, lease) = claim(&mut backup, out, &own, &mut [], puts);
+            log.extend(marker.into_iter().take(1));
+            if !in_log {
+                log.truncate(granted);
+            }
+            let mut lease = lease.expect("node 2 claims");
+            assert_eq!((lease.holder, lease.epoch), (2, 2));
+            let named = lease.inherited_tail.as_ref();
+            assert!(named.is_some_and(|t| t.epoch == 1 && t.through > 0));
+            read_log(&mut d.h, &log);
+            lease.expires_unix_ms = d.h.now.0 - 1;
+            Successor {
+                told,
+                first: d.firsts[1],
+                old: d.h,
+                backup,
+                log,
+                lease,
+            }
+        }
+    }
+
+    /// [`Successor`], and node 4, which claims next.
+    struct BeforeTheGate {
+        end: Successor,
+        h: Harness,
+        won: Option<Lease>,
+    }
+
+    impl BeforeTheGate {
+        fn new() -> BeforeTheGate {
+            let end = Successor::new(false, 1, true);
+            let mut h = Harness::new(4);
+            h.core.cfg.takeover_promise_check = false;
+            read_log(&mut h, &end.log);
+            h.watch(&end.lease);
+            BeforeTheGate { end, h, won: None }
+        }
+
+        /// Node 4 claims, asks `peers`, which answer in this order, and ships all it has.
+        fn claims(&mut self, peers: &[NodeId], ms: u64) {
+            let h = &mut self.h;
+            let Successor {
+                old,
+                backup,
+                log,
+                lease,
+                ..
+            } = &mut self.end;
+            let mut asked: Vec<&mut Harness> = vec![backup, old];
+            asked.retain(|p| peers.contains(&p.core.cfg.node_id));
+            asked.sort_by_key(|p| peers.iter().position(|n| *n == p.core.cfg.node_id));
+            let mut out = h.step(Event::Control {
+                op: OpId(702),
+                req: Control::Acquire,
+            });
+            for _ in 0..=ms / 500 {
+                let body = self.won.as_ref().unwrap_or(lease);
+                let (segments, won) = claim(h, out, body, &mut asked, usize::MAX);
+                log.extend(segments);
+                self.won = self.won.take().or(won);
+                h.advance(500);
+                out = fire_due(h);
+            }
+        }
+    }
+
+    /// What became of the client's row of [`second_seal`].
+    struct SecondSeal {
+        told: Rid,
+        /// Nodes 1, 2 and 4.
+        old: Harness,
+        backup: Harness,
+        h: Harness,
+        /// Every segment put in S3, and nothing else.
+        log: Vec<Vec<u8>>,
+        /// The lease node 4's claim wrote, and the one it claimed (node 2's).
+        won: Option<Lease>,
+        lease: Lease,
+    }
+
+    impl SecondSeal {
+        fn in_log(&self) -> usize {
+            let done =
+                |r: &&LogRecord| matches!(r, LogRecord::Completed { rid } if *rid == self.told);
+            records_of(&self.log).iter().filter(done).count()
+        }
+
+        /// Where `h` still has the row: queued, in a member copy, in the journal.
+        fn left_at(&self, h: &Harness) -> [bool; 3] {
+            let queued = h.meta.pending_replays().unwrap();
+            let journal = h.meta.journal_txs_from(1, usize::MAX).unwrap();
+            let done =
+                |r: &LogRecord| matches!(r, LogRecord::Completed { rid } if *rid == self.told);
+            [
+                queued.iter().any(|r| r.rid == self.told),
+                h.meta.member_copy_carries(self.told).unwrap(),
+                journal.iter().flat_map(|t| &t.records).any(done),
+            ]
+        }
+    }
+
+    /// [`Successor`], with a row of node 1's own stream behind the client's. Node 4 claims,
+    /// with node 1's copy as the tail, and ships all it has. `puts` is the put at which
+    /// node 2 died, `before` sees node 1 and the client's row ahead of node 4's claim.
+    fn second_seal(puts: usize, before: impl FnOnce(&Harness, u64)) -> SecondSeal {
+        let Successor {
+            told,
+            first,
+            mut old,
+            backup,
+            mut log,
+            lease,
+        } = Successor::new(true, puts, true);
+        let mut h = Harness::new(4);
+        h.core.cfg.takeover_promise_check = false;
+        read_log(&mut h, &log);
+        h.watch(&lease);
+        let out = h.step(Event::Control {
+            op: OpId(700),
+            req: Control::Acquire,
+        });
+        before(&old, first);
+        let (segments, mut won) = claim(&mut h, out, &lease, &mut [&mut old], usize::MAX);
+        log.extend(segments);
+        if won.is_none() {
+            // (Node 2, the holder, is silent: its window ends first.)
+            h.advance(h.core.cfg.backup_takeover_ms + 1);
+            let due = fire_due(&mut h);
+            let (segments, then) = claim(&mut h, due, &lease, &mut [&mut old], usize::MAX);
+            log.extend(segments);
+            won = then;
+        }
+        for _ in 0..40 {
+            let unshipped = !h.meta.journal_txs_from(1, usize::MAX).unwrap().is_empty();
+            let Some(won) = won.as_ref().filter(|_| unshipped) else {
+                break;
+            };
+            h.advance(500);
+            let due = fire_due(&mut h);
+            log.extend(claim(&mut h, due, won, &mut [&mut old], usize::MAX).0);
+        }
+        SecondSeal {
+            told,
+            old,
+            backup,
+            h,
+            log,
+            won,
+            lease,
+        }
+    }
+
+    /// Fails before: node 1's stream row made it copy its journal once more, with one
+    /// hole for all that had left it; the hole lay over the client's row, node 4 took
+    /// the row for a late copy, and claimed as if it held the tail.
+    #[test]
+    fn a_confirmed_row_survives_a_second_seal_after_the_deposition() {
+        for puts in [1, 2] {
+            let mut end = second_seal(puts, |_, _| {});
+            assert!(end.h.core.lease.held.is_some(), "node 4 claims");
+            let unshipped = end.h.meta.journal_txs_from(1, usize::MAX).unwrap();
+            assert!(unshipped.is_empty(), "premise: all shipped: {unshipped:?}");
+
+            // Nodes 1 and 2 read the log, and node 2 is back: it finds itself deposed.
+            let log = end.log.clone();
+            let at = |h: &Harness| h.meta.applied_seq().unwrap() as usize;
+            read_log_from(&mut end.old, &log, 2);
+            let from = at(&end.backup);
+            read_log_from(&mut end.backup, &log, from);
+            let _ = epoch_report(&mut end.backup, true, 4);
+            let mut out = epoch_report(&mut end.backup, false, 4);
+            let mut now_held = end.won.clone().expect("node 4 wrote its lease");
+            now_held.expires_unix_ms = end.backup.now.0 + 60_000;
+            let b = &mut end.backup;
+            b.core.start(b.clk(), &b.meta, &mut out);
+            let mut puts_back = Vec::new();
+            let _ = drive(b, out, &now_held, &mut puts_back, |h| {
+                h.core.job().is_none()
+            });
+            assert_eq!(
+                puts_back,
+                Vec::<Vec<LogRecord>>::new(),
+                "node 2 ships nothing"
+            );
+
+            let left = [end.left_at(&end.old), end.left_at(&end.backup)];
+            let records = records_of(&end.log);
+            assert_eq!(
+                (end.in_log(), left),
+                (1, [[false; 3]; 2]),
+                "{puts} puts: times in the log, and what nodes 1 and 2 still have of it \
+                 (queued, in a member copy, in the journal); log {records:?}"
+            );
+        }
+    }
+
+    /// A copy from before the fix: a hole lies over the client's row in it. Node 4 does
+    /// not take it as the tail and waits, the row stays with node 1, and nothing is
+    /// shipped; the wait names node 1 and the row, and no command that gives it up. Once
+    /// node 2 is back, node 4 claims with its copy, though node 1 answers first. Fails
+    /// before: the claim goes through and the row is lost.
+    #[test]
+    fn a_copy_with_a_hole_over_a_row_is_no_tail_to_claim_with() {
+        let mut row = 0;
+        let mut end = second_seal(2, |old, first| {
+            row = first;
+            old.meta.test_put_hole_over(1, (first - 1, first)).unwrap();
+        });
+        assert!(end.h.core.lease.held.is_none(), "node 4 claims without it");
+        assert_eq!(end.h.core.stats.tail_answer_gaps, 1);
+        assert_eq!(end.log.len(), 2, "{:?}", records_of(&end.log));
+        assert_eq!(end.left_at(&end.old), [false, true, false]);
+        let advice = end.h.core.bk.group_wait.as_ref().unwrap().advice();
+        let named = format!(
+            "node 1's copy of the tail of epoch 1 contradicts itself about journal rows {row}-"
+        );
+        assert!(advice.starts_with(&named), "{advice}");
+        assert!(
+            advice.contains("keep node 1 and its data folder"),
+            "{advice}"
+        );
+        assert!(!advice.contains("repair abandon"), "{advice}");
+
+        end.h.advance(end.h.core.cfg.backup_takeover_ms + 1);
+        let out = end.h.step(Event::Control {
+            op: OpId(701),
+            req: Control::Acquire,
+        });
+        let peers = &mut [&mut end.old, &mut end.backup];
+        let (segments, _) = claim(&mut end.h, out, &end.lease, peers, usize::MAX);
+        assert!(
+            end.h.core.lease.held.is_some(),
+            "node 4 claims with node 2's copy"
+        );
+        assert_eq!(
+            end.h.core.stats.tail_answer_gaps, 1,
+            "node 1's is not taken again"
+        );
+        end.log.extend(segments);
+        assert!(end.h.core.bk.group_wait.is_none(), "still said to wait");
+        let done = |r: &LogRecord| matches!(r, LogRecord::Completed { rid } if *rid == end.told);
+        let journal = end.h.meta.journal_txs_from(1, usize::MAX).unwrap();
+        let carried = journal.iter().flat_map(|t| &t.records).any(done);
+        assert!(
+            carried || end.in_log() == 1,
+            "node 4 does not carry the row"
+        );
+    }
+
+    /// Node 1's copy is in doubt and node 2 has lost its disk: node 2 proves that it has
+    /// nothing, after node 1's answer was set aside. That is no proof that nobody has
+    /// anything: node 4 waits, and still names the row.
+    #[test]
+    fn a_copy_in_doubt_is_not_nothing_when_the_others_have_nothing() {
+        let mut end = second_seal(2, |old, first| {
+            old.meta.test_put_hole_over(1, (first - 1, first)).unwrap();
+        });
+        assert!(end.h.core.lease.held.is_none(), "premise");
+        let mut blank = Harness::new(2);
+        for attempt in 0..3 {
+            end.h.advance(end.h.core.cfg.backup_takeover_ms + 1);
+            let out = end.h.step(Event::Control {
+                op: OpId(710 + attempt),
+                req: Control::Acquire,
+            });
+            let peers = &mut [&mut end.old, &mut blank];
+            let (segments, _) = claim(&mut end.h, out, &end.lease, peers, usize::MAX);
+            assert_eq!(
+                segments.len(),
+                0,
+                "attempt {attempt}: {:?}",
+                records_of(&segments)
+            );
+            assert!(end.h.core.lease.held.is_none(), "attempt {attempt}");
+            assert_eq!(
+                end.h.core.stats.tail_fetch_proved_empty, 0,
+                "attempt {attempt}"
+            );
+            // (Looked at each time: it may have become sound.)
+            assert_eq!(end.h.core.stats.tail_answer_gaps, 2 + attempt);
+        }
+        let advice = end.h.core.bk.group_wait.as_ref().unwrap().advice();
+        assert!(advice.contains("contradicts itself"), "{advice}");
+        assert_eq!(end.left_at(&end.old), [false, true, false]);
+    }
+
+    /// The claimant is a member of the tail's group itself, and its own copy is the one in
+    /// doubt: it claims with node 2's sound one, at its next attempt at the latest.
+    #[test]
+    fn a_claimant_whose_own_copy_is_in_doubt_takes_a_sound_one() {
+        let mut end = second_seal(2, |old, first| {
+            old.meta.test_put_hole_over(1, (first - 1, first)).unwrap();
+        });
+        let mut lease = end.lease.clone();
+        lease.expires_unix_ms = end.old.now.0 - 1;
+        end.old.core.cfg.takeover_promise_check = false;
+        end.old.watch(&lease);
+        for attempt in 0..2 {
+            let out = end.old.step(Event::Control {
+                op: OpId(720 + attempt),
+                req: Control::Acquire,
+            });
+            let peers = &mut [&mut end.backup];
+            let (segments, _) = claim(&mut end.old, out, &lease, peers, usize::MAX);
+            end.log.extend(segments);
+            if end.old.core.lease.held.is_some() {
+                break;
+            }
+            end.old.advance(end.old.core.cfg.backup_takeover_ms + 1);
+        }
+        assert!(end.old.core.lease.held.is_some(), "node 1 waits");
+        let done = |r: &LogRecord| matches!(r, LogRecord::Completed { rid } if *rid == end.told);
+        let journal = end.old.meta.journal_txs_from(1, usize::MAX).unwrap();
+        let carried = journal.iter().flat_map(|t| &t.records).any(done);
+        assert!(
+            carried || end.in_log() == 1,
+            "node 1 does not carry the row"
+        );
+    }
+
+    /// The same with the node's own copy: its claim ends, and its status names itself.
+    #[test]
+    fn a_node_does_not_claim_with_its_own_copy_in_doubt() {
+        let mut d = deposed(&[RowCommit::ROOT_GROUP; 2], vec![2], false);
+        let hole = (d.firsts[1], d.firsts[1]);
+        d.h.meta
+            .test_put_hole_over(1, (hole.0 - 1, hole.1))
+            .unwrap();
+        d.readopt();
+        assert!(d.h.core.lease.held.is_none(), "claims with it");
+        let told = d.rids[1];
+        assert!(
+            d.h.meta.member_copy_carries(told).unwrap(),
+            "the row is gone"
+        );
+        assert!(d.h.core.bk.group_wait.is_none(), "no group to abandon");
+        let advice = d.h.core.bk.own_copy_wait.as_ref().unwrap().advice();
+        assert!(
+            advice.contains("keep node 1 and its data folder"),
+            "{advice}"
+        );
+        assert!(!advice.contains("repair abandon"), "{advice}");
+    }
+
+    /// Node 2 has taken epoch 1's tail over, and its own copy of epoch 2, the only one, is
+    /// in doubt. Epoch 1's tail from node 1 is no way out: it would leave node 2's rows out,
+    /// which node 4 knows of, also once node 2 is gone.
+    #[test]
+    fn the_older_tail_is_no_way_around_a_holders_copy_in_doubt() {
+        let mut case = BeforeTheGate::new();
+        let (cv, key) = (case.end.lease.config_version, case.end.lease.renewal_key());
+        let h = &mut case.end.backup;
+        let args = h.core.tail_args(1);
+        let core = constellation_meta::AppendGuardScope::core(0);
+        let report = Meta::reship_at_takeover(&h.meta, None, Some(args)).unwrap();
+        h.core.tail_reshipped(args, &report, &h.meta);
+        drop(core);
+        h.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::SealTail {
+                req: OpId(1),
+                epoch: 2,
+                config_version: cv,
+                from: 0,
+                key,
+                kept: false,
+                tenure: (0, 0),
+                closed_hold: false,
+            },
+        });
+        let (_, txs) = h.meta.member_copy(2).unwrap().unwrap();
+        let first = txs.iter().find(|t| !t.records.is_empty()).unwrap().first;
+        h.meta.test_put_hole_over(2, (first - 1, first)).unwrap();
+        for peers in [&[2, 1][..], &[1]] {
+            case.claims(peers, 20_000);
+            assert!(case.won.is_none(), "{peers:?}");
+            let wait = case.h.core.bk.group_wait.as_ref().expect("waits");
+            let doubt = wait.in_doubt.as_ref().map(|d| (d.node, d.epoch));
+            assert_eq!(doubt, Some((2, 2)), "{peers:?}");
         }
     }
 
