@@ -90,6 +90,9 @@ pub struct Bus {
     /// M7: per (from, to) lane, when its last frame is delivered.
     lanes: Mutex<HashMap<(NodeId, NodeId), tokio::time::Instant>>,
     stream_faults: Mutex<StreamFaults>,
+    /// `FaultKind::TakeoversPastATrim`: no segment of the log reaches this node over a
+    /// stream (rows ahead of the log do).
+    segments_lost_to: Mutex<Option<NodeId>>,
     pub stream_frames: Mutex<u64>,
     segment_frames: Mutex<u64>,
     pub stream_faults_injected: Mutex<u64>,
@@ -214,6 +217,7 @@ impl Bus {
             dropped: Mutex::new(0),
             lanes: Mutex::new(HashMap::new()),
             stream_faults: Mutex::new(StreamFaults::default()),
+            segments_lost_to: Mutex::new(None),
             stream_frames: Mutex::new(0),
             segment_frames: Mutex::new(0),
             stream_faults_injected: Mutex::new(0),
@@ -314,6 +318,11 @@ impl Bus {
 
     pub fn set_stream_faults(&self, faults: StreamFaults) {
         *self.stream_faults.lock().unwrap() = faults;
+    }
+
+    /// Lose every segment of the log that is streamed to `node` (`None`: none).
+    pub fn set_segments_lost_to(&self, node: Option<NodeId>) {
+        *self.segments_lost_to.lock().unwrap() = node;
     }
 
     fn roll(&self, p: f64) -> bool {
@@ -659,7 +668,8 @@ impl Bus {
             let mut n = self.segment_frames.lock().unwrap();
             let index = *n;
             *n += 1;
-            if faults.drop_segment_frames.contains(&index) {
+            let lost_to = *self.segments_lost_to.lock().unwrap() == Some(to);
+            if lost_to || faults.drop_segment_frames.contains(&index) {
                 *self.stream_faults_injected.lock().unwrap() += 1;
                 *self.dropped.lock().unwrap() += 1;
                 return;

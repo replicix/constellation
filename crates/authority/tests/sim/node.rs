@@ -576,6 +576,8 @@ pub struct NodeEnv {
     /// ADR-57 P5: every delegate row a recall dropped from a root's journal
     /// (node, gen, idx, rid).
     pub recall_drops: RecallDrops,
+    /// `Report::trimmed_rows_behind`.
+    pub trimmed_rows_behind: Arc<AtomicU64>,
     /// ADR-57: the age (ms) of every read hold when it was released.
     pub hold_lifetimes: Arc<Mutex<Vec<u64>>>,
     pub config: Arc<dyn Fn(NodeId, u32) -> Config + Send + Sync>,

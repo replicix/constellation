@@ -272,6 +272,13 @@ pub enum FaultKind {
         after_ms: u64,
         then: Vec<FaultKind>,
     },
+    /// The holder crashes, its last rows not uploaded, and another node takes over; then
+    /// that one crashes, and a third (`last`, if it is free) takes over. The first
+    /// holder's backup gets nothing of the log between the two, so its copy of the first
+    /// tenure's rows stays as it was. The second crash waits (at most 15 s) until the
+    /// third node has trimmed the outcome of one of these rows. The first holder is back
+    /// after `restart_ms`. Counted in `Report::trimmed_rows_behind`.
+    TakeoversPastATrim { last: NodeId, restart_ms: u64 },
     /// Plan 46 M0.2 (`drop-held-chain-requester-dies`): kill the highest
     /// live node that is not the lease holder (a requester of the
     /// holder's), and restart it with its disk after `restart_ms` (`None`:
@@ -938,6 +945,10 @@ pub struct SimConfig {
     pub chunk_writes: f64,
     /// The nodes whose clients write (`chunk_writes`); empty: every node's.
     pub chunk_write_nodes: Vec<NodeId>,
+    /// Every store trims, that often (ms), each outcome ADR-88 lets it trim, with no
+    /// retention left to hide a late replay. `AUTHORITY_SIM_TRIM_MS` sets it for any
+    /// configuration.
+    pub trim_every_ms: Option<u64>,
     /// Plan 46 M0.3 (`tloss-two-node`, the 2026-10-16 trace): the clients'
     /// workload is `Create`s of the node's names only, and after each, with
     /// this probability, the client overwrites the file as an `O_TRUNC`
@@ -1605,6 +1616,7 @@ impl Default for SimConfig {
             join_fresh: true,
             chunk_writes: 0.0,
             chunk_write_nodes: Vec::new(),
+            trim_every_ms: None,
             trunc_commit_ratio: 0.0,
             drop_held_after_ms: 20_000,
             link_ratio: 0.0,
@@ -1828,6 +1840,9 @@ pub struct Report {
     /// The changes `lost_with_the_root` judged in a run whose dead root's
     /// lease another node took over.
     pub gone_root_judged: usize,
+    /// The rows that a member still had in its copy of an older tail when a node took
+    /// over that had trimmed their outcomes (`FaultKind::TakeoversPastATrim`).
+    pub trimmed_rows_behind: u64,
     /// Plan 43 C2e: acknowledged rows missing from the log in a run where
     /// the operator abandoned a delegation's group (`abandon_after_ms`).
     pub operator_lost: usize,
@@ -6878,6 +6893,9 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             };
             tokio::join!(proven, next);
         }
+        FaultKind::TakeoversPastATrim { last, restart_ms } => {
+            takeovers_past_a_trim(&cluster, last, restart_ms, &log).await;
+        }
         FaultKind::LoseDirtyChunks { node } => {
             let node = if node == 0 {
                 match read_lease(&cluster.env.bucket).await {
@@ -6897,6 +6915,141 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             ));
         }
     }
+}
+
+/// Starts `kind` now. (A function of its own: a fault that starts another one in a task
+/// would otherwise need its own future to be `Send` to show that it is.)
+fn spawn_fault(
+    cluster: Arc<Cluster>,
+    kind: FaultKind,
+    log: Arc<Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_fault(cluster, ScheduledFault { at_ms: 0, kind }, log))
+}
+
+/// See [`FaultKind::TakeoversPastATrim`].
+async fn takeovers_past_a_trim(
+    cluster: &Arc<Cluster>,
+    last: NodeId,
+    restart_ms: u64,
+    log: &Arc<Mutex<Vec<String>>>,
+) {
+    let (bucket, bus) = (&cluster.env.bucket, &cluster.env.bus);
+    let note = |s: String| {
+        let now = cluster.env.clock.elapsed_ms();
+        log.lock().unwrap().push(format!("t={now} {s}"));
+    };
+    let crash = |node, restart_ms| {
+        let kind = FaultKind::CrashNode {
+            node,
+            restart_ms: Some(restart_ms),
+            keep_journal: true,
+        };
+        spawn_fault(cluster.clone(), kind, log.clone())
+    };
+    let refuse = |node, op, pattern| {
+        let rule = Rule::new(Some(node), op, pattern, When::From(1), Fault::Status(500));
+        bucket.script(rule);
+    };
+    // No other node can write the lease (`None`: every node can).
+    let may_claim = |claimant: Option<NodeId>| {
+        for id in cluster.ids() {
+            bucket.unscript(Some(id), OpKind::Put, "leases/");
+            if claimant.is_some_and(|claimant| claimant != id) {
+                refuse(id, OpKind::Put, "leases/");
+            }
+        }
+    };
+    let claimed_after = |epoch| async move {
+        for _ in 0..1_500 {
+            if let Some(lease) = read_lease(bucket).await.filter(|l| l.epoch > epoch) {
+                return Some(lease);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
+    };
+    let Some(first) = read_lease(bucket).await else {
+        return note("takeovers past a trim: no lease yet".into());
+    };
+    let Some(&behind) = first.backups.first() else {
+        return note("takeovers past a trim: no backup listed".into());
+    };
+    let mut others: Vec<NodeId> = (cluster.ids().into_iter())
+        .filter(|n| ![first.holder, behind].contains(n))
+        .collect();
+    others.sort_by_key(|n| *n == last);
+    let [second, .., third] = others[..] else {
+        return note("takeovers past a trim: too few nodes".into());
+    };
+    note(format!(
+        "takeovers past a trim: from holder {} to {second}, then {third}; node {behind} stays behind",
+        first.holder
+    ));
+    may_claim(Some(second));
+    // (A claim that fails leaves the claimant a copy of the rows. The last one has none.)
+    refuse(third, OpKind::Get, "leases/");
+    // (Rows that only the backups have.)
+    refuse(first.holder, OpKind::Put, "log/");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut crashes = vec![crash(first.holder, restart_ms)];
+    let taken = claimed_after(first.epoch).await;
+    bucket.unscript(Some(first.holder), OpKind::Put, "log/");
+    bucket.unscript(Some(third), OpKind::Get, "leases/");
+    if let Some(taken) = taken {
+        refuse(behind, OpKind::Get, "log/");
+        bus.set_segments_lost_to(Some(behind));
+        // The rows of the first tenure that `behind` has (its tail, a member copy once it
+        // is sealed), that `second` re-shipped, and whose outcomes `third` has trimmed. (A
+        // row that the first holder uploaded itself is known by its number.)
+        let trimmed = || {
+            let copies = cluster.get(behind).meta.clone();
+            let mut rows = copies.backup_tail(first.epoch).expect("tail");
+            let member = copies.member_copy(first.epoch).expect("member copy");
+            rows.extend(member.into_iter().flat_map(|(_, rows)| rows));
+            let meta = cluster.get(third).meta.clone();
+            let gone = |r: &LogRecord| match r {
+                LogRecord::Completed { rid } => {
+                    meta.completed_outcome(*rid).expect("outcome").is_none()
+                        && meta.outcome_trimmed(*rid).expect("trims")
+                }
+                _ => false,
+            };
+            (rows.iter())
+                .filter(|row| meta.log_names_seq(first.epoch, row.last).expect("log"))
+                .filter(|row| row.records.iter().any(gone))
+                .count() as u64
+        };
+        let names_the_tail = |lease: &replicix_objcas::Lease| {
+            (lease.inherited_tail.as_ref())
+                .is_some_and(|t| t.epoch == first.epoch && t.members.contains(&behind))
+        };
+        let mut waited_ms = 0;
+        while waited_ms < 15_000 && trimmed() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waited_ms += 10;
+        }
+        let named = read_lease(bucket).await.is_some_and(|l| names_the_tail(&l));
+        // (Back soon: the next claim asks it for its rows.)
+        may_claim(Some(third));
+        crashes.push(crash(second, 1_000));
+        let claim = claimed_after(taken.epoch).await;
+        let rows = if named { trimmed() } else { 0 };
+        note(format!(
+            "takeovers past a trim: waited {waited_ms} ms, the lease named the first tail: \
+             {named}; then holder {:?}, {rows} trimmed row(s) at node {behind}",
+            claim.as_ref().map(|l| l.holder)
+        ));
+        if claim.is_some_and(|l| l.holder == third) {
+            (cluster.env.trimmed_rows_behind).fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+            // (Its gate reads the copies.)
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        bus.set_segments_lost_to(None);
+        bucket.unscript(Some(behind), OpKind::Get, "log/");
+    }
+    may_claim(None);
+    futures::future::join_all(crashes).await;
 }
 
 /// `FaultKind::CrashEpochMember`: waits up to 15 s for an active epoch
@@ -7782,6 +7935,7 @@ async fn run_inner(
         in_doubt: in_doubt.clone(),
         refused_replays: Default::default(),
         recall_drops: recall_drops.clone(),
+        trimmed_rows_behind: Arc::default(),
         hold_lifetimes: hold_lifetimes.clone(),
         config: cfg.core.clone(),
         panic_after_events: cfg.panic_after_events,
@@ -8182,10 +8336,9 @@ async fn run_inner(
     // a deferred transaction while it holds the lease with S3 up — the
     // log must not stall on one absent member's chunk.
     let sampler_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // `AUTHORITY_SIM_TRIM_MS`: every store trims, that often, each outcome
-    // ADR-88 lets it trim, with no retention left to hide a late replay.
     let trim_ms = std::env::var("AUTHORITY_SIM_TRIM_MS");
-    if let Some(every) = trim_ms.ok().and_then(|ms| ms.parse().ok()) {
+    let trim_ms = trim_ms.ok().and_then(|ms| ms.parse().ok());
+    if let Some(every) = trim_ms.or(cfg.trim_every_ms) {
         let (cluster, stop) = (cluster.clone(), sampler_stop.clone());
         tokio::spawn(async move {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -10827,6 +10980,8 @@ async fn run_inner(
         .unmounts_with_rows
         .load(std::sync::atomic::Ordering::Relaxed);
     report.chunks_lost = cluster.env.world.chunks_lost();
+    report.trimmed_rows_behind =
+        (cluster.env.trimmed_rows_behind).load(std::sync::atomic::Ordering::Relaxed);
     report.handovers_over_held = oracles
         .handovers_over_held
         .load(std::sync::atomic::Ordering::Relaxed);

@@ -6869,7 +6869,14 @@ one it does not; an answered op lost with its holder, which must run; the inbox
 path; an own replay; a held row of a holder and of a delegate below the
 published floor. `crates/meta/src/store/trims_tests.rs` has the marks.
 `AUTHORITY_SIM_TRIM_MS=<ms>` makes every simulated store trim, that often, each
-outcome ADR-88 lets it trim, without a retention; no label trims otherwise.
+outcome ADR-88 lets it trim, without a retention. The label
+`trimmed-before-the-second-takeover` does so on its own (`SimConfig::trim_every_ms`):
+rows of a crashed root's tail are re-shipped while one of them still waits for its
+chunk, the next root crashes once their outcomes are trimmed, and the one after it
+gets them again from a member that has not seen the re-ship
+(`FaultKind::TakeoversPastATrim`). They must not take effect twice. With an epoch slack
+of 1 the second root waits for that member's answer, and its lease names it; without a
+slack nobody asks it. A floor holds the label to at least one seed that gets there.
 
 Counters (`Stats`): `final_refusals_journaled`, `unjournaled_final_refusals`,
 `answer_row_mismatch`, `requester_answer_mismatch_log` and

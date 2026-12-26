@@ -479,6 +479,7 @@ fn replay_seed() {
         Ok("placement-hot") => placement_hot_config(),
         Ok("reclaimed-before-the-ship") => reclaimed_before_the_ship_config(),
         Ok("rows-wait-over-two-takeovers") => rows_wait_over_two_takeovers_config(),
+        Ok("trimmed-before-the-second-takeover") => trimmed_before_the_second_takeover_config(),
         Ok("root-takes-its-lease-back") => root_takes_its_lease_back_config(),
         // `long_backup`'s odd seeds: the same, under `ack=s3`.
         Ok("long-acks3") => SimConfig {
@@ -8071,6 +8072,27 @@ fn rows_wait_over_two_takeovers_config() -> SimConfig {
     }
 }
 
+/// `rows-wait-over-two-takeovers`, and the outcomes of the rows that were re-shipped are
+/// trimmed before the second takeover, which gets the first tenure's rows from a member
+/// that has not seen the re-ship.
+fn trimmed_before_the_second_takeover_config() -> SimConfig {
+    let mut cfg = rows_wait_over_two_takeovers_config();
+    cfg.trim_every_ms = Some(200);
+    // (With a slack a claimant waits for a second answer, and its lease names both nodes.)
+    cfg.core = std::sync::Arc::new(sim::run::flex_backup_core_config);
+    cfg.epoch_slack = 1;
+    for fault in &mut cfg.faults {
+        if let FaultKind::ChunksUnproven { then, .. } = &mut fault.kind {
+            // (Node 4 can tell that its chunks are there, and would ship the rest.)
+            *then = vec![FaultKind::TakeoversPastATrim {
+                last: 4,
+                restart_ms: 20_000,
+            }];
+        }
+    }
+    cfg
+}
+
 /// The root cannot upload, and its journal has its own rows and those that it appended
 /// for node 2, which holds `d1`. It restarts and cannot read its lease, so a claimant
 /// asks it for its rows and it gives its epoch up; no claimant can write the lease.
@@ -10678,6 +10700,7 @@ fn base_config(label: &str) -> SimConfig {
         "placement-hot" => placement_hot_config(),
         "reclaimed-before-the-ship" => reclaimed_before_the_ship_config(),
         "rows-wait-over-two-takeovers" => rows_wait_over_two_takeovers_config(),
+        "trimmed-before-the-second-takeover" => trimmed_before_the_second_takeover_config(),
         "root-takes-its-lease-back" => root_takes_its_lease_back_config(),
         "delegated-fast-path" => delegated_fast_path_config(),
         "delegated-fast-path-unchecked" => delegated_fast_path_unchecked_config(),
@@ -14044,6 +14067,9 @@ struct FloorSums {
     /// Seeds whose dead root's lease was taken over with changes it had
     /// confirmed beside a backup (`lost_with_the_root`).
     gone_root_judged_seeds: u64,
+    /// Seeds in which a node took over that had trimmed the outcome of a row which a
+    /// member still had in its copy (`FaultKind::TakeoversPastATrim`).
+    trimmed_rows_behind_seeds: u64,
 }
 
 /// The variants of a label that are for a chunk lost with the only disk that
@@ -14070,6 +14096,7 @@ impl FloorSums {
         self.chunk_lost_seeds += u64::from(r.chunks_lost > 0);
         self.handover_over_held_seeds += u64::from(r.handovers_over_held > 0);
         self.gone_root_judged_seeds += u64::from(r.gone_root_judged > 0);
+        self.trimmed_rows_behind_seeds += u64::from(r.trimmed_rows_behind > 0);
         self.unsettled_nonstealable += r.unsettled_nonstealable_holder as u64;
         for st in r.stats.values() {
             self.held_for_holder_commit += st.unsettled_held_for_holder_commit;
@@ -14150,6 +14177,9 @@ fn floor_bounds(label: &str) -> Vec<(&'static str, Bound)> {
         "root-busy-backup-gap-gone" | "root-busy-backup-gap-gone-random" => {
             return vec![("gone_root_judged_seeds", Bound::Floor(1))]
         }
+        "trimmed-before-the-second-takeover" => {
+            return vec![("trimmed_rows_behind_seeds", Bound::Floor(1))]
+        }
         // Q-STALE-ROOT-ANSWER: the directed chain reaches the dedup of a root
         // row (the floor), and no path but the delegate path's own decision
         // lets such an answer reach the emission gate at a node with a tenure.
@@ -14209,6 +14239,7 @@ impl FloorSums {
             "chunk_lost_seeds" => self.chunk_lost_seeds,
             "handover_over_held_seeds" => self.handover_over_held_seeds,
             "gone_root_judged_seeds" => self.gone_root_judged_seeds,
+            "trimmed_rows_behind_seeds" => self.trimmed_rows_behind_seeds,
             other => panic!("unknown floor {other}"),
         }
     }
