@@ -20704,9 +20704,11 @@ impl Core {
         // executed under it and nothing is in flight: they wait for the
         // honour this very release gives up, and go to the root with the
         // release (`release_subtrees` hands every parked op of a subtree it
-        // gives up to `answer_not_owner`, once).
-        let busy = self.own_honoured(gen)
-            && d.parked.iter().any(|p| {
+        // gives up to `answer_not_owner`, once). Nor those of a stopped stream:
+        // it takes none up again (`stream_honoured`), so the release would wait
+        // for them for ever. None of them ran.
+        let busy =
+            !d.stopped && self.own_honoured(gen) && d.parked.iter().any(|p| {
                 !p.held
                     && matches!(
                         replica.resolve_ownership(&super::holder::keys_of_op_in(&p.op, replica)),

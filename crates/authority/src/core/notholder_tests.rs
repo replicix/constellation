@@ -11,7 +11,7 @@ use super::ackfix::holder;
 use super::delegate::StickyReleaseCmd;
 use super::*;
 use constellation_fs_core::Ino;
-use constellation_meta::SubtreeKind;
+use constellation_meta::{Position, SubtreeKind};
 
 /// The node-3 holder of sticky stream 7 (root node 1) that took the lease, had
 /// its takeover gate stop the stream (`strand_for_takeover` marks it ended at
@@ -329,4 +329,314 @@ fn a_partial_command_does_not_stand_for_the_whole_release() {
         2,
         "the partial command stood for the whole release"
     );
+}
+
+/// More of the log than this node has: what an op waits for in the stream.
+const AHEAD: Position = Position {
+    seq: 99,
+    ..Position::ZERO
+};
+
+/// `deposed_holder` with an op parked in the stream before the gate stopped it,
+/// for a change it follows and this node lacks: a forward of node 2 (request 1),
+/// or this node's own. `between`: what happens while the stream is stopped and
+/// this node is still the root. All steps from then on.
+fn deposed_with_a_park(
+    own: bool,
+    between: impl FnOnce(&mut Harness, Rid) -> Vec<Action>,
+) -> (Harness, Rid, Vec<Action>) {
+    let (mut h, dir) = holder(SubtreeKind::Sticky);
+    let rid = Rid {
+        node: if own { 3 } else { 2 },
+        incarnation: 1,
+        seq: 1,
+    };
+    let op = MutateOp::Create {
+        parent: dir,
+        name: "x".into(),
+        ino: h.meta.allocate_ino(dir).unwrap(),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    if own {
+        // (It parks behind a release that drains; the release is taken back.)
+        h.core.dl.mine.get_mut(&7).unwrap().inflight = Some((OpId(900), 1));
+        h.core.dl.sticky_cmds.push(StickyReleaseCmd {
+            op: None,
+            started: h.clk().wait,
+            deadline: h.clk().wait.plus(60_000),
+            parts: BTreeMap::from([(7, BTreeSet::from([dir]))]),
+            handover: false,
+            root: 0,
+            made_at: h.core.dl.step,
+            idle: 0,
+            why: StickyEnd::Command,
+        });
+        h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        h.core.dl.sticky_cmds.clear();
+        let d = h.core.dl.mine.get_mut(&7).unwrap();
+        d.inflight = None;
+        for p in &mut d.parked {
+            (p.held, p.deps) = (false, AHEAD);
+        }
+        h.core.clients.get_mut(&rid).expect("the op").deps = AHEAD;
+    } else {
+        h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(1),
+                rid,
+                op,
+                acked_through: 0,
+                deps: AHEAD,
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 7,
+                touched_gen: 7,
+                inbox_ever: false,
+                echo: None,
+                df: Default::default(),
+            },
+        });
+    }
+    assert_eq!(h.core.dl.mine[&7].parked.len(), 1, "premise: parked");
+    h.step(Event::Peers {
+        registry_complete: true,
+        lapses: 0,
+        links: vec![crate::event::PeerLink {
+            node: 1,
+            connected: true,
+            last_seen: None,
+            rtt_ms: None,
+            since: None,
+        }],
+    });
+    h.meta.strand_for_takeover(2, &[7], None).unwrap();
+    h.core.dl.mine.get_mut(&7).unwrap().stopped = true;
+    let mut out = between(&mut h, rid);
+    h.core.deleg_on_lease_gone(h.clk(), &h.meta, &mut out);
+    for _ in 0..3 {
+        out.extend(poke(&mut h));
+    }
+    (h, rid, out)
+}
+
+/// The replies to node 2's request 1.
+fn answers_to_2(out: &[Action]) -> Vec<MutateOutcome> {
+    (sends(out).into_iter())
+        .filter_map(|(to, m)| match m {
+            PeerMsg::MutateReply { req, outcome, .. } if to == 2 && *req == OpId(1) => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the program of `rid` was told.
+fn told(out: &[Action], rid: Rid) -> Vec<String> {
+    (out.iter())
+        .filter_map(|a| match a {
+            Action::Reply { rid: r, reply, .. } if *r == rid => Some(format!("{reply:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How often `rid` ran here.
+fn rows_of(h: &Harness, rid: Rid) -> usize {
+    let done = LogRecord::Completed { rid };
+    (Replica::journal_txs_from(&h.meta, 1, usize::MAX).iter())
+        .filter(|t| t.records.contains(&done))
+        .count()
+}
+
+/// `root-busy-backup-gap` seed 22: the stream stopped with another node's op parked
+/// in it. A stopped stream takes no op up again, so nothing would end the park. The
+/// release goes, and the op's node is sent to the root.
+/// Fails before: the release waited for the op, and the subtree was blocked for
+/// all nodes until this one restarted or was the root again.
+#[test]
+fn an_op_parked_in_a_stopped_stream_does_not_hold_its_release() {
+    let (h, rid, out) = deposed_with_a_park(false, |_, _| Vec::new());
+    let idx = h.meta.delegate_idx(7).unwrap();
+    assert_eq!(release_cut_to(&out, 1), Some(idx), "no release: {out:?}");
+    let answers = answers_to_2(&out);
+    assert!(
+        matches!(answers[..], [MutateOutcome::NotHolder { holder: 1 }]),
+        "{answers:?}"
+    );
+    assert!(h.core.dl.mine[&7].parked.is_empty());
+    assert_eq!(rows_of(&h, rid), 0, "it ran in the stopped stream");
+}
+
+/// The root was asked for this node's own op `rid` once, with what the op follows,
+/// and nobody was answered yet; it says `code`: the program hears that, once.
+fn root_refuses(mut h: Harness, rid: Rid, out: Vec<Action>, code: Code) {
+    assert!(release_cut_to(&out, 1).is_some(), "no release: {out:?}");
+    let asked: Vec<_> = (sends(&out).into_iter())
+        .filter_map(|(to, m)| match m {
+            PeerMsg::MutateRequest {
+                req, rid: r, deps, ..
+            } if to == 1 && *r == rid => Some((*req, *deps)),
+            _ => None,
+        })
+        .collect();
+    let [(req, AHEAD)] = asked[..] else {
+        panic!("asked {asked:?}: {out:?}");
+    };
+    assert_eq!(told(&out, rid), Vec::<String>::new());
+    let mut out = h.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::MutateReply {
+            req,
+            outcome: MutateOutcome::Errno(code),
+            base: None,
+            position: Position::ZERO,
+            gen: 0,
+            own_chunks: OwnChunks::None,
+            own_rows: None,
+            committed: true,
+            non_stealable: false,
+            stamp: None,
+        },
+    });
+    out.extend(poke(&mut h));
+    let told = told(&out, rid);
+    assert!(
+        matches!(&told[..], [reply] if reply.contains(&format!("{code:?}"))),
+        "{told:?}: {out:?}"
+    );
+    assert_eq!(rows_of(&h, rid), 0, "it ran in the stopped stream");
+}
+
+/// This node's own op goes to the root.
+#[test]
+fn an_own_op_parked_in_a_stopped_stream_goes_to_the_root() {
+    let (h, rid, out) = deposed_with_a_park(true, |_, _| Vec::new());
+    root_refuses(h, rid, out, Code::Exists);
+}
+
+/// The log refused the op for good while it was parked.
+#[test]
+fn an_op_refused_while_its_stream_was_stopped_is_answered_once() {
+    let (h, rid, out) = deposed_with_a_park(true, |h, rid| {
+        let code = Code::ReadOnly;
+        let refused = LogRecord::Refused { rid, code };
+        Replica::apply_segment(&h.meta, 2, 2, 0, &[], &[], &[refused]).unwrap();
+        (0..3).flat_map(|_| poke(h)).collect()
+    });
+    root_refuses(h, rid, out, Code::ReadOnly);
+}
+
+/// This node is the root again before the release went: its tenure ends the stream,
+/// and the op runs here, once.
+#[test]
+fn an_op_parked_in_a_stopped_stream_runs_once_if_its_node_is_the_root_again() {
+    let (h, rid, out) = deposed_with_a_park(true, |h, rid| {
+        h.hold(3, None);
+        let d = h.core.dl.mine.get_mut(&7).unwrap();
+        d.parked.iter_mut().for_each(|p| p.deps = Position::ZERO);
+        h.core.clients.get_mut(&rid).unwrap().deps = Position::ZERO;
+        let mut out = Vec::new();
+        for _ in 0..10 {
+            h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+            out.extend(poke(h));
+        }
+        assert_eq!(rows_of(h, rid), 1, "{out:?}");
+        out
+    });
+    assert_eq!(rows_of(&h, rid), 1, "it ran again");
+    let asked =
+        |m: &(NodeId, &PeerMsg)| matches!(m.1, PeerMsg::MutateRequest { rid: r, .. } if *r == rid);
+    assert!(!sends(&out).iter().any(asked), "{out:?}");
+}
+
+/// The op at the new root, as this node hands it on: it waits there for the
+/// change it follows, then runs, and once however often it is asked for.
+#[test]
+fn the_handed_over_op_waits_for_its_dependency_at_the_root_and_runs_once() {
+    let (mut h, dir) = root_with_dir();
+    let grant = LogRecord::delegate_one(2, 1, dir, SubtreeKind::Placed);
+    Replica::apply_segment(&h.meta, 2, 1, 0, &[], &[], &[grant]).unwrap();
+    let rid = Rid {
+        node: 3,
+        incarnation: 1,
+        seq: 1,
+    };
+    let op = h.create("x");
+    let ask = |h: &mut Harness, req| {
+        h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(req),
+                rid,
+                op: op.clone(),
+                acked_through: 0,
+                deps: Position::ZERO.with_streams_wire(&[(1, 5)]),
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 0,
+                touched_gen: 7,
+                inbox_ever: false,
+                echo: None,
+                df: Default::default(),
+            },
+        })
+    };
+    let mut out = ask(&mut h, 1);
+    for _ in 0..3 {
+        out.extend(poke(&mut h));
+    }
+    assert_eq!(rows_of(&h, rid), 0, "it ran without the change it follows");
+    let refused = |o: &MutateOutcome| matches!(o, MutateOutcome::Errno(_));
+    let to_3 = |out: &[Action]| -> Vec<MutateOutcome> {
+        (sends(out).into_iter())
+            .filter_map(|(to, m)| match m {
+                PeerMsg::MutateReply { outcome, .. } if to == 3 => Some(outcome.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(!to_3(&out).iter().any(refused), "refused: {out:?}");
+    // The stream's rows are here.
+    Replica::note_stream(&h.meta, 1, 5);
+    let mut out = Vec::new();
+    for req in 2..5 {
+        h.advance(1_000);
+        out.extend(ask(&mut h, req));
+        out.extend(poke(&mut h));
+    }
+    assert_eq!(rows_of(&h, rid), 1, "{out:?}");
+    assert!(!to_3(&out).iter().any(refused), "refused: {out:?}");
+}
+
+/// An op the engine's fast path still runs in the stopped stream is in flight:
+/// the release waits for it, as for an unanswered batch.
+#[test]
+fn a_stopped_stream_with_a_fast_path_op_in_flight_is_not_released() {
+    let (mut h, dir) = holder(SubtreeKind::Sticky);
+    h.core.cfg.fast_path_sampled = true;
+    h.meta.strand_for_takeover(2, &[7], None).unwrap();
+    h.core.dl.mine.get_mut(&7).unwrap().stopped = true;
+    let mut out = Vec::new();
+    h.core.deleg_on_lease_gone(h.clk(), &h.meta, &mut out);
+    for _ in 0..3 {
+        h.core.deleg_note_local(h.clk(), &[], &[(7, dir, 1)]);
+        out.extend(poke(&mut h));
+    }
+    assert!(release_note_to(&out, 1).is_none(), "released: {out:?}");
+    h.core.deleg_note_local(h.clk(), &[], &[]);
+    out.extend(poke(&mut h));
+    h.core.deleg_note_local(h.clk(), &[], &[]);
+    out.extend(poke(&mut h));
+    assert!(release_note_to(&out, 1).is_some(), "not released: {out:?}");
 }
