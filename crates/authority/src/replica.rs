@@ -320,6 +320,9 @@ pub trait Replica {
     /// holds or defers now (`Meta::journal_held_back`): what a later row may
     /// ship ahead of.
     fn journal_held_back(&self) -> Result<std::collections::BTreeSet<u64>, MetaError>;
+    /// Whether a grant would wait for the end of a delegation in the ship plan
+    /// (`Meta::delegation_end_held_back`).
+    fn delegation_end_held_back(&self) -> Result<bool, MetaError>;
 
     // ---- speculation (requester side) ----
 
@@ -1726,6 +1729,9 @@ impl Replica for Meta {
     }
     fn journal_held_back(&self) -> Result<std::collections::BTreeSet<u64>, MetaError> {
         Meta::journal_held_back(self)
+    }
+    fn delegation_end_held_back(&self) -> Result<bool, MetaError> {
+        Meta::delegation_end_held_back(self)
     }
 
     fn adopt_streamed(&self, rid: Rid, op: &MutateOp, tag: &LockTag) -> Result<bool, MetaError> {
@@ -3590,5 +3596,90 @@ mod tests {
                 "{bad:?} read as a fact"
             );
         }
+    }
+
+    /// Every node counts the rows of an ended stream, up to the cut, as present.
+    /// So the end does not ship ahead of one that waits for its chunk: a third
+    /// node that has read the row and names it would have its op run by the next
+    /// root before the row is there.
+    #[test]
+    fn a_streams_end_does_not_ship_ahead_of_its_rows() {
+        use constellation_fs_core::{ChunkInfo, Manifest};
+        use replicix_chunkfmt::ChunkHash;
+        const GEN: u64 = 7;
+        let [root, reader, next_root] = [1, 4, 5].map(|node| {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_node_prefix(node).unwrap();
+            let grant =
+                LogRecord::delegate_one(3, GEN, ROOT_INO, constellation_meta::SubtreeKind::Placed);
+            let file = LogRecord::Create {
+                parent: ROOT_INO,
+                name: "f".into(),
+                ino: (3 << 40) | 1,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 5,
+            };
+            let at = [(0, 0); 2];
+            Replica::apply_segment(&meta, 1, 1, 2, &[1, 2], &at, &[grant, file]).unwrap();
+            meta
+        });
+        root.set_holder_epoch(1);
+        let hash = ChunkHash::of(b"content");
+        let manifest = Manifest {
+            layout: replicix_chunkfmt::ChunkLayout::new(4096),
+            file_len: 7,
+            chunks: ChunkInfo::Inline([(0u64, hash)].into()),
+        };
+        let row = LogRecord::WriteManifest {
+            ino: (3 << 40) | 1,
+            base_manifest: None,
+            manifest: manifest.encode(),
+            size: 7,
+            time_ns: 6,
+            mtime_ns: 6,
+        };
+        root.add_pending_upload(&hash, (3 << 40) | 1).unwrap();
+        assert!(Replica::apply_delegate_tx(&root, &[row], None, GEN, 1, Position::ZERO).unwrap());
+        let mut read = Position::ZERO;
+        read.streams.raise(GEN, 1);
+        reader.session().raise_observed(read);
+        let end = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: GEN,
+            through: 1,
+        };
+        root.apply_records_journaled(&[end]).unwrap();
+        Replica::void_stream(&root, GEN, 1);
+        Replica::note_void_cut(&root, GEN, 1);
+        let ship = |at: u64| {
+            let batch = root.take_journal_grouped(usize::MAX).unwrap();
+            let rows = batch.into_iter().flat_map(|(_, rows)| rows);
+            let (seqs, records): (Vec<u64>, Vec<LogRecord>) = rows.unzip();
+            let origins = root.journal_origins(&seqs).unwrap();
+            for meta in [&reader, &next_root] {
+                Replica::apply_segment(meta, at, 1, 0, &seqs, &origins, &records).unwrap();
+            }
+            Replica::ack_journal(&root, &seqs, &origins, at, None).unwrap();
+        };
+        ship(2);
+        let has_row = |meta: &Meta| {
+            let (attr, _) = meta.getattr_stamped((3 << 40) | 1).unwrap().unwrap();
+            attr.size == 7
+        };
+        assert!(!has_row(&next_root), "premise: the row waits");
+        let named = Replica::deps(&reader).unwrap();
+        assert_eq!(named.streams.get(GEN), Some(1));
+        assert!(
+            !next_root.reaches_streams_deps(&named),
+            "the next root runs the op ahead of the row"
+        );
+        root.cancel_pending_upload(&hash, (3 << 40) | 1).unwrap();
+        ship(3);
+        assert!(has_row(&next_root));
+        let named = Replica::deps(&reader).unwrap();
+        assert!(next_root.reaches_streams_deps(&named));
+        assert!(!next_root.delegation_table().has_gen(GEN));
     }
 }

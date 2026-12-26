@@ -97947,6 +97947,8 @@ mod step9_one_stream_per_node {
             "granted over a deferred root row"
         );
         assert_eq!(h.core.stats.delegate_refused_unshipped, 1);
+        let waits = |h: &Harness| h.core.deleg_view().grants_waiting;
+        assert_eq!(waits(&h), [(d1, 3, 0)], "`status` names it");
         assert!(h.meta.delegation_table().get(d1).is_none());
         assert!(
             delegate(&mut h, 901, d2, 3),
@@ -97960,13 +97962,14 @@ mod step9_one_stream_per_node {
             delegate(&mut h, 903, d1, 3),
             "refused once nothing held it back"
         );
+        assert!(waits(&h).is_empty());
         assert_eq!(h.core.stats.delegate_refused_unshipped, 1);
     }
 
     /// The same for a row that this root appended for the subtree's last holder
     /// and whose chunk has to be looked for again (its proof is old after an
-    /// outage). The holder's stream ended without a release row, so no row of it
-    /// holds a later grant back. `status` names the subtree while it waits.
+    /// outage). The end of the holder's stream waits for the row then, and nothing
+    /// is granted meanwhile (ADR-109).
     #[test]
     fn a_subtree_with_a_held_back_row_of_an_ended_stream_is_not_granted() {
         use constellation_fs_core::{ChunkInfo, Manifest};
@@ -98014,16 +98017,230 @@ mod step9_one_stream_per_node {
             }])
             .unwrap();
         h.meta.add_pending_upload(&hash, f).unwrap();
-        assert_eq!(h.meta.journal_held_back().unwrap().len(), 1, "premise");
+        let back = h.meta.journal_held_back().unwrap();
+        assert_eq!(back.len(), 2, "premise: the row and the end");
         assert!(!delegate(&mut h, 900, d1, 4), "granted over the row");
-        assert_eq!(h.core.stats.delegate_refused_unshipped, 1);
-        let waits = |h: &Harness| h.core.deleg_view().grants_waiting;
-        assert_eq!(waits(&h), [(d1, 4, 0)]);
-        assert!(delegate(&mut h, 901, d2, 4), "a row elsewhere held d2 back");
+        assert!(!delegate(&mut h, 901, d2, 4), "granted over the end");
+        assert_eq!(h.core.stats.delegate_refused_unshipped, 2);
         // The chunk is found, or uploaded again.
         h.meta.cancel_pending_upload(&hash, f).unwrap();
         assert!(delegate(&mut h, 902, d1, 4), "nothing holds it back now");
-        assert!(waits(&h).is_empty());
+        assert!(delegate(&mut h, 903, d2, 4));
+    }
+
+    /// Node 3's delegation of `d1` ended with a write of `file` in it. If `lost`, node
+    /// 3 never uploaded the chunk of it, and the end waits (ADR-109).
+    fn ended_delegation(
+        lost: bool,
+    ) -> (
+        Harness,
+        [constellation_fs_core::Ino; 3],
+        replicix_chunkfmt::ChunkHash,
+    ) {
+        use constellation_fs_core::{ChunkInfo, Manifest};
+        use replicix_chunkfmt::ChunkHash;
+        let (mut h, d1) = root_with_dir();
+        let (d2, rec) = mkdir(&h, "d2");
+        crate::replica::Replica::apply_segment(&h.meta, 2, 1, 0, &[], &[], &[rec]).unwrap();
+        let file = h.meta.create(d1, "f", 0o644, 0, 0).unwrap().ino;
+        assert!(delegate(&mut h, 900, d1, 3));
+        let gen = h.meta.delegation_table().get(d1).unwrap().gen;
+        let hash = ChunkHash::of(b"only on node 3");
+        let manifest = Manifest {
+            layout: replicix_chunkfmt::ChunkLayout::new(4096),
+            file_len: 14,
+            chunks: ChunkInfo::Inline([(0u64, hash)].into_iter().collect()),
+        }
+        .encode();
+        if lost {
+            h.meta.add_pending_upload(&hash, file).unwrap();
+        }
+        let write = LogRecord::WriteManifest {
+            ino: file,
+            base_manifest: None,
+            manifest,
+            size: 14,
+            time_ns: 0,
+            mtime_ns: 0,
+        };
+        let zero = constellation_meta::Position::ZERO;
+        assert!(h
+            .meta
+            .apply_delegate_tx(&[write], None, gen, 1, zero)
+            .unwrap());
+        let now = h.clk();
+        h.core
+            .end_generation(now, gen, None, &h.meta, &mut Vec::new());
+        assert!(h.meta.delegation_table().get(d1).is_none());
+        assert_eq!(h.meta.delegation_end_held_back().unwrap(), lost);
+        (h, [d1, d2, file], hash)
+    }
+
+    /// ADR-109: an end that is in the log makes the stream's holder drop its rows. So
+    /// it is not there before them: else a root that has no backup is the only node
+    /// with an acknowledged write, and one crash of it loses the write. With a
+    /// backup, its copy is left.
+    #[test]
+    fn an_end_leaves_the_holder_the_rows_that_wait_for_a_chunk() {
+        use constellation_fs_core::{ChunkInfo, Manifest};
+        use constellation_meta::Position;
+        use replicix_chunkfmt::{ChunkHash, ChunkLayout};
+        let (mut h, dir) = root_with_dir();
+        let [holder, backup, next] = [(); 3].map(|()| Meta::open_in_memory().unwrap());
+        let mkdir = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "d1".into(),
+            ino: dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        for meta in [&holder, &backup, &next] {
+            Replica::apply_segment(meta, 1, 1, 0, &[], &[], std::slice::from_ref(&mkdir)).unwrap();
+        }
+        // One round of the root's ship, as the log and the other nodes see it.
+        let ship = |h: &Harness, segment: u64, to: &[&Meta]| {
+            let groups = h.meta.take_journal_grouped(usize::MAX).unwrap();
+            let rows = groups.into_iter().flat_map(|(_, rows)| rows);
+            let (seqs, records): (Vec<u64>, Vec<LogRecord>) = rows.unzip();
+            let origins = Replica::journal_origins(&h.meta, &seqs);
+            Replica::ack_journal(&h.meta, &seqs, &origins, segment, None).unwrap();
+            for meta in to {
+                Replica::apply_segment(*meta, segment, 2, 0, &seqs, &origins, &records).unwrap();
+            }
+            records
+        };
+        let ended = |records: &[LogRecord]| {
+            let end = |r: &LogRecord| matches!(r, LogRecord::DelegateNodeEnded { .. });
+            records.iter().any(end)
+        };
+        let file = h.meta.create(dir, "f", 0o644, 0, 0).unwrap().ino;
+        assert!(delegate(&mut h, 900, dir, 3));
+        let gen = h.meta.delegation_table().get(dir).unwrap().gen;
+        ship(&h, 2, &[&holder, &backup, &next]);
+
+        let hash = ChunkHash::of(b"uploaded by node 3");
+        let write = MutateOp::SetManifest {
+            ino: file,
+            base_manifest: None,
+            manifest: Manifest {
+                layout: ChunkLayout::new(4096),
+                file_len: 18,
+                chunks: ChunkInfo::Inline([(0u64, hash)].into()),
+            }
+            .encode(),
+            size: 18,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let tag = constellation_meta::locks::LockTag::NONE;
+        let (_, idx) = holder
+            .delegate_execute(&write, None, gen, Position::ZERO, &tag, h.clk())
+            .unwrap();
+        let sent = || Replica::delegate_txs_from(&holder, gen, idx, usize::MAX);
+        let row = sent().pop().expect("streamed");
+        assert!(h
+            .meta
+            .apply_delegate_tx(&row.records, row.rid, gen, idx, row.deps)
+            .unwrap());
+        backup
+            .member_copy_put_rows(2, 0, &h.meta.journal_member_rows_from(1).unwrap())
+            .unwrap();
+        // The root cannot tell whether S3 has the chunk.
+        h.meta.add_pending_upload(&hash, file).unwrap();
+        let now = h.clk();
+        h.core
+            .end_generation(now, gen, None, &h.meta, &mut Vec::new());
+
+        let in_log = |meta: &Meta| meta.getattr(file).unwrap().is_some_and(|a| a.size == 18);
+        let records = ship(&h, 3, &[&holder, &backup, &next]);
+        assert!(!in_log(&backup), "premise: the row waits");
+        let (_, copies) = backup.member_copy(2).unwrap().unwrap();
+        assert!(
+            copies.iter().any(|copy| copy.records == row.records),
+            "the backup's copy: {copies:?}"
+        );
+        assert!(!sent().is_empty(), "the holder's row is gone: {records:?}");
+        assert!(!ended(&records), "the end is in the log before the row");
+        // The root dies. Another one, with the log alone, takes the row from the holder.
+        let row = sent().pop().unwrap();
+        assert!(next
+            .apply_delegate_tx(&row.records, row.rid, gen, idx, row.deps)
+            .unwrap());
+        assert!(in_log(&next));
+
+        // The root lives, and the chunk comes.
+
+        h.meta.ack_upload(&hash, file).unwrap();
+        assert!(
+            ended(&ship(&h, 4, &[&holder, &backup])),
+            "the end goes when the row does"
+        );
+        assert!(in_log(&backup));
+        assert!(sent().is_empty(), "the log has it");
+    }
+
+    /// Nothing is delegated while an end waits, wherever it is and to whom: the grant
+    /// would wait in the journal, and its stream with it.
+    #[test]
+    fn nothing_is_granted_while_an_end_waits() {
+        let (mut h, [d1, d2, file], hash) = ended_delegation(true);
+        assert!(!delegate(&mut h, 901, d1, 2), "the directory");
+        assert!(!delegate(&mut h, 902, d2, 2), "another one");
+        assert_eq!(h.core.stats.delegate_refused_unshipped, 2);
+        let own = h.core.delegate_dir_from(
+            crate::core::delegate::GrantSource::Placement,
+            h.clk(),
+            d2,
+            1,
+            DelegKind::Sticky,
+            &h.meta,
+            &mut Vec::new(),
+        );
+        assert!(own.is_err_and(|why| why.contains("held back")));
+        // Unshipped, it keeps nothing back once nothing keeps it.
+        h.meta.ack_upload(&hash, file).unwrap();
+        assert!(delegate(&mut h, 903, d1, 2));
+    }
+
+    /// Locks do not wait for the end: a file elsewhere is locked at once, and one of
+    /// the ended directory after the grace that follows every end, no later.
+    #[test]
+    fn a_waiting_end_delays_no_lock() {
+        const STEP_MS: u64 = 10;
+        let granted_after = |lost: bool| {
+            let (mut h, [_, d2, file], _) = ended_delegation(lost);
+            // (The lease says already that this root grants.)
+            h.core.lease.held.as_mut().unwrap().0.granted_delegations = true;
+            let mut lock = |ino| {
+                (0..3_000).find(|n| {
+                    if *n > 0 {
+                        h.advance(STEP_MS);
+                    }
+                    let msg = PeerMsg::LockRequest {
+                        req: OpId(1_000 + n),
+                        ino,
+                        mode: constellation_meta::locks::LockMode::Exclusive,
+                        blocking: false,
+                        sent: h.honour(),
+                        clock: 1,
+                        incarnation: 1,
+                        waited_ms: 0,
+                    };
+                    let out = h.step(Event::Peer { from: 2, msg });
+                    matches!(
+                        lock_reply_outcomes(&out).as_slice(),
+                        [crate::event::LockOutcome::Granted { .. }]
+                    )
+                })
+            };
+            (lock(d2), lock(file))
+        };
+        let (elsewhere, inside) = granted_after(true);
+        assert_eq!(elsewhere, Some(0), "at once");
+        assert!(inside.is_some(), "granted in the end");
+        assert_eq!((elsewhere, inside), granted_after(false));
     }
 
     /// A refusal is a root row too: its `Refused` row names no key, the
@@ -129385,6 +129602,37 @@ mod root_own_sticky {
         let record = h.meta.journal_tip().unwrap();
         h.core.note_shipped(&[], record);
         constellation_meta::MetaStore::ack_journal(&h.meta, record).unwrap();
+        activity(&mut h);
+        assert!(h.core.own_honoured(d.gen));
+    }
+
+    /// ADR-109: the ship plan keeps the root's grant to itself back, and sends a
+    /// later row. The log lacks the grant: the stream is not honoured, before and
+    /// after a restart, until the grant is there.
+    #[test]
+    fn an_own_grant_that_a_later_row_passes_is_not_honoured() {
+        let (mut h, dirs) = root_with_peer(Some(500));
+        root_dominates(&mut h, dirs[0]);
+        let d = own_grant_of(&h, dirs[0]).expect("granted");
+        let record = h.meta.journal_tip().unwrap();
+        h.meta.mkdir(ROOT_INO, "later", 0o755, 0, 0).unwrap();
+        let later = h.meta.journal_tip().unwrap();
+        assert!(record < later);
+        let before = h.meta.journal_acked_seq().unwrap();
+        h.core.note_shipped(&[later], before);
+        h.meta.ack_journal_rows_at(&[later], 1).unwrap();
+        activity(&mut h);
+        assert!(!h.core.own_honoured(d.gen));
+
+        let mut out = Vec::new();
+        h.core = Core::new(h.core.cfg.clone());
+        h.core.start(h.clk(), &h.meta, &mut out);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        assert!(h.core.dl.mine.contains_key(&d.gen), "not installed again");
+        assert!(!h.core.own_honoured(d.gen));
+
+        h.core.note_shipped(&[], later);
+        constellation_meta::MetaStore::ack_journal(&h.meta, later).unwrap();
         activity(&mut h);
         assert!(h.core.own_honoured(d.gen));
     }

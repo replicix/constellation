@@ -2031,6 +2031,9 @@ fn run() -> Result<()> {
             for line in render_waiting_generations(&s.delegation) {
                 eprintln!("{line}");
             }
+            for line in render_waiting_ends(&s.held) {
+                eprintln!("{line}");
+            }
             for line in render_sticky(&s.delegation.sticky) {
                 eprintln!("{line}");
             }
@@ -4356,6 +4359,46 @@ fn render_sticky(sticky: &api::StickyStatus) -> Vec<String> {
     lines
 }
 
+/// The `status` lines for delegations whose end or release waits for a chunk
+/// (`HeldStatus::waiting_ends`), and what waits with it.
+fn render_waiting_ends(held: &api::HeldStatus) -> Vec<String> {
+    let names = |list: &[api::HeldFileStatus]| {
+        let names: Vec<String> = list
+            .iter()
+            .map(|f| match &f.path {
+                Some(path) => format!("{path} (inode {})", f.ino),
+                None => format!("inode {}", f.ino),
+            })
+            .collect();
+        names.join(", ")
+    };
+    held.waiting_ends
+        .iter()
+        .map(|end| {
+            let source = if end.uploaders.is_empty() {
+                format!("The node that wrote them, normally node {},", end.node)
+            } else {
+                let nodes: Vec<String> = end.uploaders.iter().map(u64::to_string).collect();
+                format!("Node {}", nodes.join(", "))
+            };
+            format!(
+                "new delegations are paused (locks are not), and directories that other nodes give \
+                 back wait too: delegation {} of node {} ended or gives directories back ({}), and its \
+                 changes there have waited for {} s for a chunk of {} that S3 does not have yet. {source} still has \
+                 it and uploads it by itself: if it is down, start it; if it holds uploads back \
+                 on a metered network, run `sync <file>` there. Only if it is gone for good: \
+                 `constellation repair drop-held <inode>`, which discards the changes that need \
+                 the chunk",
+                end.gen,
+                end.node,
+                names(&end.dirs),
+                end.age_s,
+                names(&end.files),
+            )
+        })
+        .collect()
+}
+
 /// The `status` lines for delegation generations that cannot end because no
 /// member of their group has handed over the tail (plan 43 C2e): the
 /// members and when each was last asked, lost, or heard from, and the
@@ -5497,6 +5540,43 @@ mod parse_byte_size_tests {
         // A tail in hand is no lost group: no command offered.
         assert!(!lines[1].contains("repair abandon"), "{}", lines[1]);
         assert!(lines[1].contains("appended through 3 of 9"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn status_line_says_why_delegations_are_paused() {
+        let mut held = api::HeldStatus::default();
+        assert!(render_waiting_ends(&held).is_empty());
+        let named = |ino, path: Option<&str>| api::HeldFileStatus {
+            ino,
+            path: path.map(str::to_string),
+        };
+        held.waiting_ends.push(api::WaitingEndStatus {
+            gen: "10".into(),
+            node: 3,
+            dirs: vec![named(6, Some("/a"))],
+            files: vec![named(7, None)],
+            uploaders: vec![],
+            age_s: 90,
+        });
+        let lines = render_waiting_ends(&held);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for part in [
+            "new delegations are paused (locks are not)",
+            "directories that other nodes give back wait too",
+            "waited for 90 s",
+            "delegation 10 of node 3 ended or gives directories back (/a (inode 6))",
+            "a chunk of inode 7 ",
+        ] {
+            assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+        }
+        // The node to start comes first, what loses changes last.
+        let start = lines[0].find("normally node 3").unwrap();
+        assert!(start < lines[0].find("gone for good").unwrap());
+        assert!(lines[0].find("gone for good") < lines[0].find("repair drop-held"));
+        // Another node said that it has the chunk.
+        held.waiting_ends[0].uploaders = vec![5];
+        let lines = render_waiting_ends(&held);
+        assert!(lines[0].contains("Node 5 still has it"), "{}", lines[0]);
     }
 
     #[test]

@@ -2847,14 +2847,9 @@ impl Core {
             // outcome here (above): refused for good, like any refusal of an
             // inbox op (its requester learns it from the log).
             if op.settle {
-                // ADR-58 C1: an `ABANDONED` refusal observes no keys.
-                let code = super::client::settle_code(rid, decoded.as_ref().ok());
-                let observed = if code == super::client::ABANDONED_CODE {
-                    None
-                } else {
-                    decoded.as_ref().ok()
-                };
-                self.journal_drained_refusal(rid, code, ack, observed, replica)?;
+                let op = decoded.as_ref().ok();
+                let code = super::client::settle_code(rid, op);
+                self.journal_drained_refusal(rid, code, ack, op, replica)?;
                 self.recall_unblock(now, &touched);
                 self.stats.settles_refused += 1;
                 self.stats.inbox_refused_ops += 1;

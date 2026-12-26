@@ -5897,7 +5897,12 @@ before the outage.
   any transaction commutes; the reason errno refusals observe keys (the log's
   own prefix must explain the refusal) does not apply. It is journaled only
   when the dedup found no outcome for the rid, so the journal holds no row of
-  the rid that a drop could roll back. A dropped-code settle refusal keeps its
+  the rid that a drop could roll back. *Amended 2026-12-23 (ADR-109)*: an op in
+  a directory whose delegation has ended, while the end is not in the log, may
+  have run at the delegate, and the delegate may go on with its stream after a
+  takeover. There, and for a file that the root does not have, the refusal
+  observes the directory's row of the delegation table and ships after the end;
+  it still waits for nothing else. A dropped-code settle refusal keeps its
   observed keys (conservative). The inbox settle's `InboxAck` is a
   max-watermark and can now ship ahead of an earlier, held inbox-drained row;
   that was already possible for any refusal or row on untainted keys, and the
@@ -12530,6 +12535,118 @@ See: `crates/engine/src/view/shards.rs` (`begin_truncate`, `lock_for_change`,
 (`sealed_again`, `commit_manifest_with_rebase`), the tests
 `refused_truncate_tests`, `published_size_tests` and `sealed_chunk_tests`, and
 the harness scenario `fsync-truncate-fails`.
+
+## ADR-109: A delegation's end reaches the log after its rows
+
+**Status**: accepted.
+
+**Context**: a stream's end carries its cut, and every node that applies it
+counts the stream's rows up to the cut as present: the delegate and the group give
+up their copies, an op that depends on one runs, and a takeover no longer asks for
+them. The ship plan lets later records pass one that waits for a chunk
+([ADR-59](#adr-59-a-directorys-merged-attributes-order-nothing-part-a)), and the
+end passed the rows of its own stream. If the root then died, nobody had the rows
+any more, and changes that programs had been told were done were gone, without a
+message. In the same way a stream's rows could pass its grant.
+
+**Decision**:
+
+- The end waits in the ship plan while a row of its stream does. The rows of a
+  stream, and what names them, wait while its grant does.
+- The delegation table is one row, and the ship plan goes by row. So a later grant,
+  release or end of any directory waits too, and with a release the later rows of
+  its stream. That was so before for an end behind a release row that waited.
+- So a grant too waits for every end, release or cut (ADR-64) before it that waits,
+  wherever the directories are, and while one waits the root makes no grant, to
+  itself neither. One rule without positions: the log has a directory where it was
+  before the moves that have not shipped, and an ended one that the root has
+  removed since is still there. "Only in, above or below an ended directory" would
+  need the place of directories that no longer exist here. Only delegations are
+  paused: the work goes through the root, and locks are granted as ever. While
+  nothing waits it costs nothing: a grant right after an end ships with it. The placement asks again at its rounds.
+- What the root does below such a directory waits in the ship plan too. In the log
+  the stream is live, so if the root loses its lease, the next one may let the
+  holder go on, and its next rows would follow the root's unchecked: two creates of
+  one name. Below means here, or in the log until every move has shipped: while an
+  end is not in the log, each move notes where what it moved was, in its own
+  transaction. Without that note an operation deep in a directory moved out since
+  would pass, which shares no key with the move; and to find the place in the
+  before-images would take reading everything unshipped for each operation. The
+  transaction records the table as observed (`store/ended_dirs.rs`), for the ship
+  plan as any other dependency. So does
+  the refusal of an op that nobody has an outcome of (a settle's `Abandoned`,
+  which otherwise waits for nothing, ADR-58): the holder may have run the op.
+  What an op removes counts as well: the directory itself (`rmdir`, or a rename
+  over it), and a file in it whose name elsewhere goes. While a refusal waits,
+  the root takes no later request of that node from its inbox in S3, in any
+  directory.
+  What names only files that the root does not have waits for every end that
+  waits: the root removed them itself, or the holder made them in rows that never
+  arrived, so nothing says which directory they were in.
+- None of this can wait in a circle: whatever waits, waits for something earlier
+  in the root's journal: an end for the rows of its own stream, and for the
+  releases and ends of others before it. A requester is not kept: the root says
+  that it has decided and waits for the log, and the requester's program hears
+  `EIO` at the latest at the settle's cap (`settle_cap`, 69.5 s after its attempts
+  at the defaults), as for any refusal that the log does not get.
+
+**When an end waits**: a delegate does not stream a row before its chunks are
+uploaded. But the ship asks again whether S3 has them, and it may not: bucket GC
+deletes a chunk that no log row names, during an outage for example. An end also
+waits for a write that another node sent to the root, in a directory the root
+held as its own stream, and for one sent to a delegate that has become the root
+since. If the writer crashed before its upload and does not come back, this lasts:
+
+- nothing is delegated, no directory and to no node: where nobody holds a stream,
+  the work goes on through the root;
+- the root goes on there, but what has to be in the log for its answer (an
+  `fsync`, a request of another node when there is no backup) waits;
+- a stream that lives goes on. Once it releases a directory, that record and its
+  later rows wait too, and so does what the root then does in that directory.
+  Answers that a backup is enough for do not wait; what has to be in the log (no
+  backup, a node that leaves) does;
+- a node that keeps its uploads back on a metered network uploads what an end waits
+  for all the same, if it can tell by itself (`Meta::files_ends_wait_for`): the
+  root, and the holder of the stream once it gave the directory back. A third node
+  that sent its write to one of them can't, and there is no message for it. Its
+  chunk stays there, though the node runs, until the network changes, a program
+  there calls `fsync`, or the node leaves or unmounts.
+
+A grant made just before the root learned that the end would wait is kept back
+with it. It takes effect as any grant does, once it is committed: for a root with
+backups when they have it, and they pass the end and the grant on in order; for a
+root without any, and for its grant to itself, when the log has it. Until then its
+node does nothing under it, also after a restart. What is done in the directory
+goes on through the root once the root has taken the grant back, which it does by
+itself for a placed or manual grant (its node never renews it) and for its own. A
+sticky or designated one to another node stays, and operations there wait or fail
+with `EROFS`, until the end ships or the operator takes the grant back
+(`undelegate`).
+
+`status` names the directories, the node that held them and the files with a missing
+chunk (`held.waiting_ends`). The wait ends by itself when the node that wrote is
+back: its row is not in the log, so it still keeps the chunk, asks S3 for it again
+and uploads it. Only if that node is gone for good, `repair drop-held` of the file
+ends the wait, and the end ships after it.
+
+**Consequences**: a takeover meanwhile finds the stream live in the log and
+recovers it as any other; before, it found it ended and the change missing.
+
+One missing chunk can delay work in directories that have nothing to do with it:
+those that other nodes give back while the end waits. That is the price of the
+table being one row; with a row for each directory only the ended one would wait.
+Nothing is lost by it, and without a missing chunk nothing waits longer than its
+own rows.
+
+**Rejected**: an end that ships at once and lists the rows that are missing.
+Every rule that treats an ended stream as final (the copies given up, what a
+takeover collects) would need an exception for them, and a root that died after
+the end had shipped would leave them without a way back.
+
+See: `crates/meta/src/store/held.rs` (`Place`),
+`crates/meta/src/store/ended_dirs.rs`, `crates/meta/src/delegation.rs`
+(`write_table_tx`), `crates/meta/tests/delegation_rows.rs`,
+`Core::delegation_end_waits`.
 
 ## ADR-110: A manifest commit in doubt is asked for before anything else is committed
 

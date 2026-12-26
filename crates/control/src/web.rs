@@ -588,6 +588,11 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.held.unconfirmed.len()
     );
     gauge!(
+        "constellation_held_waiting_ends",
+        "Ended delegations whose end waits for a chunk to reach the log; nothing new is delegated meanwhile.",
+        status.held.waiting_ends.len()
+    );
+    gauge!(
         "constellation_waiting_ops",
         "Operations that wait until an earlier change is in the log.",
         status.held.waiting.as_ref().map_or(0, |w| w.ops)

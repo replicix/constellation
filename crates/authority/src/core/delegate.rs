@@ -3592,6 +3592,16 @@ impl Core {
         }
     }
 
+    /// Whether the ship plan keeps back the end or the release of a delegation.
+    /// Then nothing is granted, wherever it is: the grant would wait for it in
+    /// the journal, and every row of its stream with it. Refused, it costs no
+    /// more than the delegation: the ops run here, and who asked asks again at
+    /// its own pace (placement at its rounds, an operator by hand).
+    fn delegation_end_waits(replica: &dyn Replica) -> bool {
+        // (The journal could not be read: not decided.)
+        replica.delegation_end_held_back().unwrap_or(true)
+    }
+
     /// Whether a row of this node's journal that the ship plan holds or defers
     /// (`Replica::journal_held_back`), its own or one it appended for a delegate,
     /// touches a key in `dir` or below it, or an entry of the replay queue does (a drop's requeued dependent, or
@@ -14993,13 +15003,13 @@ impl Core {
                 later(self);
                 continue;
             }
-            if node != self.me()
-                && dirs
-                    .iter()
-                    .any(|(d, _)| self.rows_held_back_under(*d, replica))
+            if Self::delegation_end_waits(replica)
+                || (node != self.me()
+                    && (dirs.iter()).any(|(d, _)| self.rows_held_back_under(*d, replica)))
             {
-                // A root row there is held back from the log (or a replay
-                // is queued there), and a grant waits for it
+                // A root row there, or the end of a delegation, is held back
+                // from the log (or a replay is queued there), and a grant
+                // waits for it
                 // (`delegate_dir_from`): once it ships.
                 later(self);
                 continue;
@@ -17436,7 +17446,7 @@ impl Core {
     /// with a [`LogRecord::GroupAbandoned`] (`through_known`: the highest
     /// index of the group the root knew of), the log's permanent record that
     /// rows the group may have acknowledged past the cut are lost.
-    fn end_generation(
+    pub(super) fn end_generation(
         &mut self,
         now: Now,
         gen: u64,
@@ -17535,8 +17545,8 @@ impl Core {
         // Plan 43 C2: the generation's end carries its cut: the rows this
         // root appended (`cursor`) — or, when this root was the
         // generation's delegate itself (inherited at a takeover), further:
-        // its own rows past the cursor stay in its journal and ship after
-        // the record, so they are not lost. Unless its takeover stranded
+        // its own rows past the cursor are in its journal ahead of the
+        // record, which does not ship before them. Unless its takeover stranded
         // them (`strand_for_takeover`, a predecessor's backup tail to
         // re-apply): then none of them stayed, they are replayed by rid as
         // root rows, and the cut is the cursor. A cut above it called a
@@ -18537,6 +18547,14 @@ impl Core {
         // 1527: it could no longer run on keys another node held). The grant
         // waits until none is left (the root's own grant has R-H (b) for
         // this, and a release bound).
+        if Self::delegation_end_waits(replica) {
+            self.stats.delegate_refused_unshipped += 1;
+            return Err(
+                "the end of a delegation is held back from the log until a chunk is uploaded, and \
+                 nothing is delegated meanwhile (`status` shows what it waits for)"
+                    .to_string(),
+            );
+        }
         if !own && self.rows_held_back_under(dir, replica) {
             return Err(self.grant_waits(dir, node));
         }

@@ -1812,6 +1812,19 @@ impl Capture {
         self.inner.borrow().seen.contains(key)
     }
 
+    /// The value of `key` before its first write. `None`: not written.
+    pub(crate) fn before(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        let buf = self.inner.borrow();
+        let row = buf.before.iter().find(|(written, _)| written == key);
+        row.map(|(_, before)| before.clone())
+    }
+
+    /// The keys written so far.
+    pub(crate) fn written_keys(&self) -> Vec<Vec<u8>> {
+        let buf = self.inner.borrow();
+        buf.before.iter().map(|(key, _)| key.clone()).collect()
+    }
+
     /// Record `key`'s value before the first write to it under this
     /// context. Later writes to the same key are covered by the first
     /// before-image: restoring it undoes all of them at once.

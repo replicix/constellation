@@ -1009,7 +1009,8 @@ clocks: an op whose client heard it never executes later ([ADR-49](DECISIONS.md#
 unsettled `EIO` ends a settle window (under `ack=s3`, one after the root's
 last non-final answer for an op a non-stealable holder may have run, [ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)) (an op in flight in an epoch that refuses
 writes settles first), a settle's `Abandoned` refusal observes no keys so a row
-held behind a lost chunk cannot hold it, and an `EIO` for a row that waits
+held behind a lost chunk cannot hold it (it waits only for the end of an ended
+delegation it falls under, [ADR-109](DECISIONS.md#adr-109-a-delegations-end-reaches-the-log-after-its-rows)), and an `EIO` for a row that waits
 behind a chunk that exists nowhere is a labelled, allowed class; a settle
 whose last answer was a live root's such `Held` asks that root once more at
 its deadline, and waits one forward timeout for the answer

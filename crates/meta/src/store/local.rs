@@ -487,7 +487,7 @@ pub(crate) fn get_journal_tx_head(
 /// ([`JournalTx::observed`]) to `keys`: a dentry as a dentry, an inode as an
 /// exclusive inode (a refusal's op read it; what it would have written is
 /// not known).
-fn add_observed_keys(keys: &mut TouchSet, observed: &[Vec<u8>]) {
+pub(super) fn add_observed_keys(keys: &mut TouchSet, observed: &[Vec<u8>]) {
     use constellation_mtree::keys::Key;
     for key in observed {
         match Key::parse(key) {
@@ -1164,6 +1164,10 @@ impl Meta {
             Some((rid, op)) => (rid, op),
             None => (None, None),
         };
+        let written = local.capture.as_ref().map(spec::Capture::written_keys);
+        let written = written.unwrap_or_default();
+        let table = crate::delegation::table_key();
+        let table_before = (local.capture.as_ref()).and_then(|capture| capture.before(&table));
         let spec_seq = match local.capture {
             Some(capture) => {
                 let usage = usage_note_take();
@@ -1288,6 +1292,28 @@ impl Meta {
             class,
             epoch: local.epoch,
         });
+        let observed = journal::PendingObserved::take();
+        let looked = observed.is_some();
+        let mut observed = observed.unwrap_or_default();
+        if gen == 0
+            && self
+                .ended_dirs_any
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let records: Vec<crate::LogRecord> = journal_records(&*tx, self, local.start, end - 1)?
+                .into_iter()
+                .map(|(_, rec)| rec)
+                .collect();
+            let refusal = |rec: &crate::LogRecord| matches!(rec, crate::LogRecord::Refused { .. });
+            let ended = if !looked && records.iter().any(refusal) {
+                // (Re-shipped at a takeover, or its op does not decode.)
+                self.every_ended_dir(tx)?
+            } else {
+                self.observe_ended_dirs(tx, &records, &observed, &written)?
+            };
+            observed.extend(ended);
+            self.note_moves(tx, local.start, &records)?;
+        }
         put_journal_tx(
             tx,
             self,
@@ -1303,12 +1329,15 @@ impl Meta {
                 rid,
                 op,
                 deps,
-                observed: journal::PendingObserved::take().unwrap_or_default(),
+                observed,
                 lock_tag: journal::PendingLockTag::current().unwrap_or_default(),
                 left_queue: false,
             },
         )?;
         put_journal_origin(tx, self, gen, idx, local.start);
+        if let Some(before) = table_before {
+            self.note_ended_dirs(tx, local.start, before)?;
+        }
         if appended {
             // (Raised before the commit: an over-estimate only costs a seek.)
             self.holder_append_tip
@@ -1796,7 +1825,7 @@ impl Meta {
     }
 
     /// The generations carrying a released-whole mark.
-    fn released_whole_gens_tx(
+    pub(crate) fn released_whole_gens_tx(
         &self,
         r: &impl Readable,
     ) -> Result<std::collections::BTreeSet<u64>, MetaError> {

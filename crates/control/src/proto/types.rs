@@ -2797,6 +2797,33 @@ pub struct LogStreamStatus {
     pub stamps_relayed_out: u64,
 }
 
+/// A delegation whose end, or whose release of directories, waits to reach the log
+/// (`HeldStatus::waiting_ends`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WaitingEndStatus {
+    /// The delegation's generation, as `delegations` shows it.
+    pub gen: String,
+    /// The node that held it.
+    pub node: u64,
+    /// The directories that this takes from it.
+    pub dirs: Vec<HeldFileStatus>,
+    /// The files whose chunks it waits for.
+    pub files: Vec<HeldFileStatus>,
+    /// The nodes that said they still have to upload chunks of these files. Empty:
+    /// none is known, and it is normally `node`.
+    pub uploaders: Vec<u64>,
+    /// For how long it has waited here.
+    pub age_s: u64,
+}
+
+/// A file or directory of a [`WaitingEndStatus`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HeldFileStatus {
+    pub ino: u64,
+    /// If it has one.
+    pub path: Option<String>,
+}
+
 /// Inbox ops of `node` (`HeldStatus::behind_inbox`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct BehindInboxStatus {
@@ -2848,6 +2875,15 @@ pub struct HeldStatus {
     /// or deferred: the log records a requester's inbox positions in order.
     #[serde(default)]
     pub behind_inbox: Vec<BehindInboxStatus>,
+    /// Delegations that ended and whose end waits for a chunk that a change
+    /// made under them needs. The node that made the change has the chunk and
+    /// uploads it by itself once it runs; only if it is gone for good does this need
+    /// `constellation repair drop-held <ino>`. While there is one, new delegations
+    /// are paused, of any directory: the main node orders the work itself. A
+    /// directory that another node gives back meanwhile waits too, and so does the
+    /// work there. Locks and the delegations that live go on.
+    #[serde(default)]
+    pub waiting_ends: Vec<WaitingEndStatus>,
     /// Each inode with unrecoverable chunks: `constellation repair
     /// drop-held <ino>` discards its held records.
     pub inodes: Vec<HeldInodeStatus>,

@@ -323,17 +323,22 @@ fn gbusy_g6_a_probe_hearing_a_gate_held_moves_the_deadline_only() {
 
 /// Answer every settle ask with a gate's `Held` (nothing known left) until
 /// the op is told; returns when, on the wait clock.
-fn hold_until_told(s: &mut Settling, mut out: Vec<Action>, max_ms: u64) -> Option<i64> {
+fn hold_until_told(s: &mut Settling, out: Vec<Action>, max_ms: u64) -> Option<i64> {
     let retry = s.r.core.cfg.recall_hold_ms.max(50);
+    answer_until_told(s, out, max_ms, &MutateOutcome::gate_held(retry, 0))
+}
+
+/// Every ask of the settle hears `held`.
+pub(super) fn answer_until_told(
+    s: &mut Settling,
+    mut out: Vec<Action>,
+    max_ms: u64,
+    held: &MutateOutcome,
+) -> Option<i64> {
     let rid = s.rid;
     for _ in 0..max_ms / 10 {
         for (to, req) in settle_asks(&out) {
-            out.extend(answer(
-                &mut s.r,
-                to,
-                req,
-                MutateOutcome::gate_held(retry, 0),
-            ));
+            out.extend(answer(&mut s.r, to, req, held.clone()));
         }
         if told_in_doubt(&out, rid) {
             return Some(s.r.clk().wait.0);

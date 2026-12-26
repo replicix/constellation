@@ -36,6 +36,8 @@
 //! - so is a grant of a subtree in which a held one changed something: the
 //!   node that gets it executes on what the log says of the subtree, and the
 //!   grant itself writes no key there ([`Walk::grant_order`]);
+//! - so are the later rows of a delegation stream behind a held one, or behind
+//!   the stream's held grant, what names such a row, and the stream's end;
 //! - everything else ships, in journal order, skipping the held ones.
 //!
 //! Two accesses of a key conflict unless both are commutative ([`conflicts`],
@@ -485,6 +487,9 @@ pub struct HeldSummary {
     /// The subtrees whose grant is journaled and stays, each with the node that
     /// gets it.
     pub grants: BTreeSet<(Ino, u64)>,
+    /// The ends of delegation streams (by generation) that wait for a held or
+    /// deferred row of their stream.
+    pub ends: BTreeMap<u64, WaitingEnd>,
     /// ADR-58 C3: the rids of the transactions that may be behind a lost
     /// chunk (`Meta::rid_behind_lost_chunk`): the *held* ones (a poisoned
     /// chunk exists nowhere), and the deferred ones that wait for another
@@ -507,6 +512,19 @@ pub struct HeldSummary {
     /// ADR-59: acknowledged operations `repair drop-held` rolled back for
     /// good on this node, ever (`DroppedHeld::acked_lost`).
     pub acked_lost_total: u64,
+}
+
+/// The end of a stream, or its release of a directory, that the ship plan keeps back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitingEnd {
+    /// The node that held the stream.
+    pub node: u64,
+    /// The directories that this takes from it, or is about to.
+    pub dirs: BTreeSet<Ino>,
+    /// The files whose chunks, lost or not uploaded yet, it waits for.
+    pub files: BTreeSet<Ino>,
+    /// When a ship plan here first kept it back (Unix time in ms).
+    pub since_ms: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1210,11 +1228,30 @@ struct Place {
     /// something ([`Walk::grant_order`]).
     over_held: bool,
     over_deferred: bool,
+    /// The stream it grants or grows.
+    grants: Option<u64>,
+    /// The stream position that a record of the root about a stream rests on.
+    /// The stream's grant is at index 0, ahead of its rows.
+    about: Option<(u64, u64)>,
 }
 
 impl Place {
-    fn new(row: Option<&local::JournalTx>, named: Option<Ino>) -> Self {
+    fn new(tx: &Tx, row: Option<&local::JournalTx>, named: Option<Ino>) -> Self {
         Self {
+            grants: tx.rows.iter().find_map(|(_, rec)| match rec {
+                LogRecord::DelegateNode { gen, .. } => Some(*gen),
+                _ => None,
+            }),
+            about: tx.rows.iter().find_map(|(_, rec)| match rec {
+                LogRecord::DelegateNode { gen, .. } | LogRecord::DelegateNodeGroup { gen, .. } => {
+                    Some((*gen, 0))
+                }
+                // Every replica that applies the end counts the stream's rows
+                // up to the cut as present, and gives up its copies of them:
+                // it rests on them all.
+                LogRecord::DelegateNodeEnded { gen, .. } => Some((*gen, u64::MAX)),
+                _ => None,
+            }),
             gen: row.map_or(0, |row| row.gen),
             idx: row.map_or(0, |row| row.idx),
             deps: row.map_or(crate::session::Streams::NONE, |row| row.deps.streams),
@@ -1224,26 +1261,55 @@ impl Place {
         }
     }
 
-    /// The streams of `back` (the lowest index of each that stays) of which
-    /// its `deps` name a row that stays.
+    /// The streams of `back` (the lowest index of each that stays) that it stays for:
+    /// its own, one of which its `deps` name a row that stays, or its own record is
+    /// about one.
     fn rests_on<'a>(&'a self, back: &'a BTreeMap<u64, u64>) -> impl Iterator<Item = u64> + 'a {
         self.deps
             .iter()
+            .chain((self.gen != 0).then_some((self.gen, u64::MAX)))
+            .chain(self.about)
             .filter(|(gen, idx)| back.get(gen).is_some_and(|first| idx >= first))
             .map(|(gen, _)| gen)
     }
 
+    /// The stream it is a row of and the one it grants.
+    fn streams(&self) -> impl Iterator<Item = u64> {
+        let own = (self.gen != 0).then_some(self.gen);
+        own.into_iter().chain(self.grants)
+    }
+
     /// Whether it stays because of the streams' rows in `back`.
     fn stays(&self, back: &BTreeMap<u64, u64>) -> bool {
-        (self.gen != 0 && back.contains_key(&self.gen)) || self.rests_on(back).next().is_some()
+        self.rests_on(back).next().is_some()
     }
 }
 
-/// The transaction at `place` stays: `back` has the lowest index of its stream.
+/// Whether it ends a delegation or releases a directory, or is the cut that a
+/// release follows. A grant after it waits for it in the ship plan, as both write
+/// the delegation table.
+fn ends_delegation(tx: &Tx) -> bool {
+    tx.rows.iter().any(|(_, rec)| {
+        matches!(
+            rec,
+            LogRecord::DelegateNodeEnded { .. }
+                | LogRecord::StreamReleased { .. }
+                | LogRecord::SubtreeReleased { .. }
+                | LogRecord::ReleaseCut { .. }
+        )
+    })
+}
+
+/// The transaction at `place` stays: `back` has the lowest index of its stream,
+/// and of the one it grants.
 /// (A drop's fill may be journaled after a higher index.)
 fn lower(back: &mut BTreeMap<u64, u64>, place: Place) {
-    let first = back.entry(place.gen).or_insert(place.idx);
-    *first = (*first).min(place.idx);
+    let row = (place.gen != 0).then_some((place.gen, place.idx));
+    let grant = place.grants.map(|gen| (gen, 0));
+    for (gen, idx) in row.into_iter().chain(grant) {
+        let first = back.entry(gen).or_insert(idx);
+        *first = (*first).min(idx);
+    }
 }
 
 /// What [`Walk::step`] made of a transaction.
@@ -1393,11 +1459,8 @@ impl Walk {
             for k in &inbox {
                 self.blame_inbox.entry(*k).or_default().extend(&mine);
             }
-            if place.gen != 0 {
-                self.stream_blame
-                    .entry(place.gen)
-                    .or_default()
-                    .extend(&mine);
+            for gen in place.streams() {
+                self.stream_blame.entry(gen).or_default().extend(&mine);
             }
             self.all_blame.extend(&mine);
             blame = Some(mine);
@@ -1408,9 +1471,7 @@ impl Walk {
                 None => self.opaque = true,
             }
             self.any_held = true;
-            if place.gen != 0 {
-                lower(&mut self.held_gens, place);
-            }
+            lower(&mut self.held_gens, place);
             self.held_inbox.extend(inbox);
             Class::Held
         } else if deferred {
@@ -1419,9 +1480,7 @@ impl Walk {
                 None => self.opaque_deferred = true,
             }
             self.any_deferred = true;
-            if place.gen != 0 {
-                lower(&mut self.deferred_gens, place);
-            }
+            lower(&mut self.deferred_gens, place);
             self.deferred_inbox.extend(inbox);
             Class::Deferred
         } else {
@@ -1676,7 +1735,7 @@ fn plan(
             (Some(n), Some(ident)) => n.holds(r, meta, ident)?,
             _ => None,
         };
-        let place = Place::new(row.as_ref(), hold);
+        let place = Place::new(&tx, row.as_ref(), hold);
         let observed: Vec<Vec<u8>> = row.map(|row| row.observed).unwrap_or_default();
         let (class, seeds, mine) = walk.step(
             &tx,
@@ -1943,7 +2002,7 @@ pub(crate) fn blame_walk(
         // (The metered blame is of chunks another node's upload waits for; a
         // named or retired transaction is held by the plan, which this walk
         // does not model.)
-        let place = Place::new(row.as_ref(), None);
+        let place = Place::new(&tx, row.as_ref(), None);
         let observed = row.map(|row| row.observed).unwrap_or_default();
         let (class, _, waits) = c.walk.step(
             &tx,
@@ -1970,6 +2029,61 @@ pub(crate) fn blame_walk(
     Ok(out)
 }
 
+/// `HeldSummary::ends` of the plan `made`. It is made once more to trace each
+/// end and release back to the files, but only while one waits.
+fn waiting_ends(
+    r: &impl Readable,
+    meta: &Meta,
+    made: &Plan,
+    poisoned: &PoisonMap,
+    pending: &PoisonMap,
+) -> Result<BTreeMap<u64, WaitingEnd>, MetaError> {
+    let mut ends: BTreeMap<u64, WaitingEnd> = BTreeMap::new();
+    let mut rows = Vec::new();
+    let took = meta.ended_by(r)?;
+    let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
+    let known = meta.held.lock().unwrap().ends.clone();
+    let back = made.held.iter().map(|(tx, ..)| tx).chain(&made.deferred);
+    for tx in back.filter(|tx| ends_delegation(tx)) {
+        let mut streams = tx
+            .rows
+            .iter()
+            .filter_map(|(_, rec)| rec.delegation_stream());
+        let Some((node, gen)) = streams.next() else {
+            continue;
+        };
+        let end = ends.entry(gen).or_insert_with(|| WaitingEnd {
+            node,
+            since_ms: known.get(&gen).map_or(now_ms, |end| end.since_ms),
+            ..WaitingEnd::default()
+        });
+        end.dirs.extend(took.get(&tx.first).into_iter().flatten());
+        for (_, rec) in &tx.rows {
+            if let LogRecord::ReleaseCut { dirs, .. } = rec {
+                end.dirs.extend(dirs);
+            }
+        }
+        rows.push((tx.first, gen));
+    }
+    if ends.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut missing = poisoned.clone();
+    for (ino, chunks) in pending {
+        missing.entry(*ino).or_default().extend(chunks);
+    }
+    let blame = Blame {
+        theirs: &missing,
+        rid: None,
+    };
+    let mut traced = plan(r, meta, poisoned, pending, Some(blame), None)?;
+    for (first, gen) in rows {
+        let files = traced.blame.remove(&first).unwrap_or_default();
+        ends.entry(gen).or_default().files.extend(files);
+    }
+    Ok(ends)
+}
+
 fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
     let mut inodes: BTreeMap<Ino, HeldInode> = poisoned
         .iter()
@@ -1992,6 +2106,7 @@ fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
         }
     }
     HeldSummary {
+        ends: BTreeMap::new(),
         transactions: plan.held.len() as u64,
         records: plan.held.iter().map(|(t, _, _)| t.rows.len() as u64).sum(),
         oldest_seq: plan.held.first().map(|(t, _, _)| t.first),
@@ -2120,25 +2235,74 @@ impl Meta {
         Ok(plan.writers.into_values().flatten().collect())
     }
 
+    /// The ship plan, unless nothing can hold a transaction back (three reads
+    /// say so): then all ship in journal order.
+    fn plan_of_held(&self, r: &impl Readable) -> Result<Option<Plan>, MetaError> {
+        let poisoned = read_poisoned(r, self)?;
+        let pending = read_pending(r, self)?;
+        if poisoned.is_empty() && pending.is_empty() && Named::read(r, self)?.is_none() {
+            return Ok(None);
+        }
+        plan(r, self, &poisoned, &pending, None, None).map(Some)
+    }
+
     /// The first journal seq of every unshipped transaction the ship plan
     /// holds or defers now (planned afresh, not the last round's view): the
-    /// rows a later transaction may ship ahead of. Empty, at the cost of two
-    /// reads, when no chunk is poisoned or pending: then every unshipped
-    /// transaction ships in journal order.
+    /// rows a later transaction may ship ahead of.
     pub fn journal_held_back(&self) -> Result<BTreeSet<u64>, MetaError> {
         let r = self.db.read_tx();
-        let poisoned = read_poisoned(&r, self)?;
-        let pending = read_pending(&r, self)?;
-        if poisoned.is_empty() && pending.is_empty() {
+        let Some(plan) = self.plan_of_held(&r)? else {
             return Ok(BTreeSet::new());
-        }
-        let plan = plan(&r, self, &poisoned, &pending, None, None)?;
+        };
         Ok(plan
             .held
             .iter()
             .map(|(tx, ..)| tx.first)
             .chain(plan.deferred.iter().map(|tx| tx.first))
             .collect())
+    }
+
+    /// The files with a chunk still to upload that the end of a delegation needs
+    /// in S3: at the root by the last ship plan ([`HeldSummary::ends`]), at the
+    /// stream's holder from its own rows once it gave a directory back. (Neither
+    /// has to be told by the other.)
+    pub fn files_ends_wait_for(&self) -> Result<BTreeSet<Ino>, MetaError> {
+        let mut files: BTreeSet<Ino> = BTreeSet::new();
+        for end in self.held.lock().unwrap().ends.values() {
+            files.extend(&end.files);
+        }
+        let r = self.db.read_tx();
+        let pending = read_pending(&r, self)?;
+        if pending.is_empty() {
+            return Ok(files);
+        }
+        let mut needs: BTreeMap<u64, BTreeSet<Ino>> = BTreeMap::new();
+        for (first, row) in local::read_journal_txs(&r, self)? {
+            if row.gen == 0 {
+                continue;
+            }
+            let records = local::journal_records(&r, self, first, row.last)?;
+            let needs = needs.entry(row.gen).or_default();
+            if records.iter().any(|(_, rec)| rec.is_release_class()) {
+                files.append(needs);
+            }
+            needs.extend(seed_inos_of(records.iter().map(|(_, rec)| rec), &pending));
+        }
+        for gen in self.released_whole_gens_tx(&r)? {
+            files.extend(needs.remove(&gen).into_iter().flatten());
+        }
+        Ok(files)
+    }
+
+    /// Whether the ship plan keeps back the end, a release or a cut of a delegation
+    /// now: a grant would wait for it ([`ends_delegation`]).
+    pub fn delegation_end_held_back(&self) -> Result<bool, MetaError> {
+        let r = self.db.read_tx();
+        let Some(plan) = self.plan_of_held(&r)? else {
+            return Ok(false);
+        };
+        let mut back = plan.held.iter().map(|(tx, ..)| tx).chain(&plan.deferred);
+        Ok(back.any(ends_delegation))
     }
 
     /// The unrecoverable pending uploads currently recorded.
@@ -2225,7 +2389,9 @@ impl Meta {
             !poisoned.is_empty() || !plan.held.is_empty() || !plan.deferred.is_empty(),
             Ordering::Relaxed,
         );
-        *self.held.lock().unwrap() = summarize(&plan, &poisoned);
+        let mut summary = summarize(&plan, &poisoned);
+        summary.ends = waiting_ends(&r, self, &plan, &poisoned, &pending)?;
+        *self.held.lock().unwrap() = summary;
         // ADR-59 part B (D2): what a `DropHeld` retired never ships. The plan
         // holds such a transaction ([`Named`]); this pins it.
         if cfg!(debug_assertions) && self.any_retired.load(Ordering::Relaxed) {
@@ -5212,6 +5378,93 @@ mod tests {
         assert!(meta.completed_position(rid(1)).unwrap().is_some());
         let queued = meta.pending_replays().unwrap();
         assert!(queued.is_empty(), "nothing is queued here: {queued:?}");
+    }
+
+    /// A stream's rows do not ship ahead of its grant: no replica would know
+    /// the stream, and a takeover would find rows of a grant the log never
+    /// made. The grant waits here for the release of its directory by the
+    /// stream before, whose row waits for a chunk.
+    #[test]
+    fn a_streams_rows_ship_after_its_grant() {
+        use crate::MetaStore;
+        use constellation_fs_core::types::ROOT_INO;
+        let zero = crate::session::Position::ZERO;
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        let dir = meta.mkdir(ROOT_INO, "d", 0o755, 0, 0).unwrap().ino;
+        let file = meta.create(dir, "f", 0o644, 0, 0).unwrap().ino;
+        let elsewhere = meta.mkdir(ROOT_INO, "other", 0o755, 0, 0).unwrap().ino;
+        let [before, other, after] = [1, 2, 3].map(|n| (1u64 << 32) | n);
+        let grant = |node, gen, dir| {
+            [LogRecord::delegate_one(
+                node,
+                gen,
+                dir,
+                crate::SubtreeKind::Placed,
+            )]
+        };
+        meta.apply_records_journaled(&grant(3, before, dir))
+            .unwrap();
+        meta.apply_records_journaled(&grant(5, other, elsewhere))
+            .unwrap();
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
+        let hash = ChunkHash::of(b"not uploaded yet");
+        let manifest = Manifest {
+            layout: replicix_chunkfmt::ChunkLayout::new(4096),
+            file_len: 7,
+            chunks: ChunkInfo::Inline(BTreeMap::from([(0u64, hash)])),
+        }
+        .encode();
+        {
+            let _g = journal::PendingDelegate::set_without_op(before, zero);
+            meta.set_manifest_dirty(file, None, &manifest, 7, None, None, &[hash])
+                .unwrap();
+        }
+        let mkdir = |parent, n: u64| LogRecord::Mkdir {
+            parent,
+            name: format!("new{n}"),
+            ino: (4 << 40) | n,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 5,
+        };
+        let released = LogRecord::StreamReleased {
+            node: 3,
+            gen: before,
+            through: 1,
+        };
+        assert!(meta
+            .apply_delegate_tx(&[released], None, before, 2, zero)
+            .unwrap());
+        meta.apply_records_journaled(&grant(4, after, dir)).unwrap();
+        meta.apply_records_journaled(&[LogRecord::DelegateNodeGroup {
+            node: 4,
+            gen: after,
+            version: 1,
+            backups: vec![5],
+        }])
+        .unwrap();
+        for idx in 1..=2 {
+            assert!(meta
+                .apply_delegate_tx(&[mkdir(dir, idx)], None, after, idx, zero)
+                .unwrap());
+        }
+        // A row of a third stream that names the new stream's row.
+        let mut rests_on = zero;
+        rests_on.streams.raise(after, 2);
+        assert!(meta
+            .apply_delegate_tx(&[mkdir(elsewhere, 3)], None, other, 1, rests_on)
+            .unwrap());
+        assert_eq!(
+            meta.take_shippable(usize::MAX).unwrap(),
+            vec![],
+            "all of it waits for the chunk"
+        );
+        meta.ack_upload(&hash, file).unwrap();
+        let shipped = meta.take_shippable(usize::MAX).unwrap();
+        // (The write logs a completion too.)
+        assert_eq!(shipped.len(), 8, "{shipped:?}");
     }
 
     /// A stream holder's `DropHeld`, as the root gets it to append.

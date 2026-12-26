@@ -9,6 +9,7 @@
 
 use super::await_retry::{chmod, holder_with_a_seed, reply_to};
 use super::c2g_settle::{reply_to_3, request};
+use super::gbusy::answer_until_told;
 use super::qsla::{
     answer, fire_due, onto_the_lease_path, phase, settle_asks, settling, told_in_doubt, Settling,
 };
@@ -259,6 +260,92 @@ fn avail2_a3_a_row_behind_a_lost_chunk_gets_no_outwait() {
         ),
         "{got:?}"
     );
+}
+
+/// ADR-109: node 4's stream in a directory has ended here, and its end waits for
+/// a chunk that nobody uploads (`lost`: that is known). Node 3 settles an op on a
+/// file there. The refusal waits for the end, and the root says so.
+fn refused_behind_an_end(gone: bool, lost: bool) -> MutateOutcome {
+    use constellation_meta::{Position, SubtreeKind};
+    let mut h = open_root();
+    let dir = h.meta.mkdir(ROOT_INO, "d", 0o755, 0, 0).unwrap().ino;
+    let [damaged, file] =
+        ["damaged", "file"].map(|name| h.meta.create(dir, name, 0o644, 0, 0).unwrap().ino);
+    let gen = (1 << 32) | 1;
+    h.meta
+        .apply_records_journaled(&[LogRecord::delegate_one(4, gen, dir, SubtreeKind::Placed)])
+        .unwrap();
+    let hash = replicix_chunkfmt::ChunkHash::of(b"never uploaded");
+    let manifest = constellation_fs_core::Manifest {
+        layout: replicix_chunkfmt::ChunkLayout::new(4096),
+        file_len: 7,
+        chunks: constellation_fs_core::ChunkInfo::Inline([(0u64, hash)].into()),
+    };
+    let row = LogRecord::WriteManifest {
+        ino: damaged,
+        base_manifest: None,
+        manifest: manifest.encode(),
+        size: 7,
+        time_ns: 5,
+        mtime_ns: 5,
+    };
+    assert!(h
+        .meta
+        .apply_delegate_tx(&[row], None, gen, 1, Position::ZERO)
+        .unwrap());
+    h.meta.add_pending_upload(&hash, damaged).unwrap();
+    if lost {
+        h.meta
+            .note_unrecoverable_chunks(&[(hash, damaged)], true)
+            .unwrap();
+    }
+    h.meta
+        .apply_records_journaled(&[LogRecord::DelegateNodeEnded {
+            node: 4,
+            gen,
+            through: 1,
+        }])
+        .unwrap();
+    if gone {
+        h.meta.unlink(dir, "file").unwrap();
+    }
+    let out = h.step(request(7, 1, chmod(file, 0o600), true));
+    assert_eq!(reply_to_3(&out, 7), None, "{out:?}");
+    assert_eq!(h.core.stats.settles_refused, 1, "{out:?}");
+    // The log takes what it can.
+    let groups = h.meta.take_journal_grouped(usize::MAX).unwrap();
+    let rows = groups.into_iter().flat_map(|(_, rows)| rows);
+    let seqs: Vec<u64> = rows.map(|(seq, _)| seq).collect();
+    h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+    assert!(h.meta.held_summary().ends.contains_key(&gen));
+    let through = h.meta.journal_held_back().unwrap().first().unwrap() - 1;
+    h.core.note_shipped(&seqs, through);
+    let mut answers = Vec::new();
+    h.core.complete_ready(h.clk(), &h.meta, &mut answers);
+    assert_eq!(reply_to_3(&answers, 7), None, "answered ahead of the end");
+    let timer = timers(&out, TimerKind::HeldReply)[0];
+    held_reply_after(&mut h, timer, 7)
+}
+
+/// An end that never comes: a program whose op was refused about a file that the
+/// root does not have any more hears the same, at the same time, as for a file that
+/// is still in the directory: `EIO`, at the settle's deadline or its cap.
+#[test]
+fn a_refusal_behind_an_end_that_never_comes_ends_at_the_cap() {
+    for lost in [false, true] {
+        let held = refused_behind_an_end(false, lost);
+        assert_eq!(refused_behind_an_end(true, lost), held, "lost: {lost}");
+        let mut s = settling(Policy::Client, Some(1));
+        // (A chunk that is nowhere moves no deadline: ADR-58.)
+        let end = if lost {
+            deadline_at(&s.r, s.rid)
+        } else {
+            cap(&s.r, s.rid)
+        };
+        let start = std::mem::take(&mut s.start);
+        let told = answer_until_told(&mut s, start, 120_000, &held).expect("never told");
+        assert_eq!(told, end, "lost: {lost}");
+    }
 }
 
 // ---- ADR-82, the requester ----

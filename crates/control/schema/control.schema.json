@@ -4640,6 +4640,27 @@
       ],
       "type": "object"
     },
+    "HeldFileStatus": {
+      "description": "A file or directory of a [`WaitingEndStatus`].",
+      "properties": {
+        "ino": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "If it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ino"
+      ],
+      "type": "object"
+    },
     "HeldInodeStatus": {
       "properties": {
         "ino": {
@@ -4836,6 +4857,14 @@
           ],
           "default": null,
           "description": "Operations that wait here until an earlier change is in the log\n(ADR-101). `None`: none does."
+        },
+        "waiting_ends": {
+          "default": [],
+          "description": "Delegations that ended and whose end waits for a chunk that a change\nmade under them needs. The node that made the change has the chunk and\nuploads it by itself once it runs; only if it is gone for good does this need\n`constellation repair drop-held <ino>`. While there is one, new delegations\nare paused, of any directory: the main node orders the work itself. A\ndirectory that another node gives back meanwhile waits too, and so does the\nwork there. Locks and the delegations that live go on.",
+          "items": {
+            "$ref": "#/$defs/WaitingEndStatus"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -12386,6 +12415,59 @@
       },
       "required": [
         "mountpoint"
+      ],
+      "type": "object"
+    },
+    "WaitingEndStatus": {
+      "description": "A delegation whose end, or whose release of directories, waits to reach the log\n(`HeldStatus::waiting_ends`).",
+      "properties": {
+        "age_s": {
+          "description": "For how long it has waited here.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dirs": {
+          "description": "The directories that this takes from it.",
+          "items": {
+            "$ref": "#/$defs/HeldFileStatus"
+          },
+          "type": "array"
+        },
+        "files": {
+          "description": "The files whose chunks it waits for.",
+          "items": {
+            "$ref": "#/$defs/HeldFileStatus"
+          },
+          "type": "array"
+        },
+        "gen": {
+          "description": "The delegation's generation, as `delegations` shows it.",
+          "type": "string"
+        },
+        "node": {
+          "description": "The node that held it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uploaders": {
+          "description": "The nodes that said they still have to upload chunks of these files. Empty:\nnone is known, and it is normally `node`.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "gen",
+        "node",
+        "dirs",
+        "files",
+        "uploaders",
+        "age_s"
       ],
       "type": "object"
     },

@@ -104,6 +104,7 @@
 pub(crate) mod atime;
 pub mod backup;
 mod bootstrap;
+mod ended_dirs;
 pub(crate) mod facts;
 pub(crate) mod floor;
 pub(crate) mod gate;
@@ -985,6 +986,8 @@ pub struct Meta {
     /// (`own_cut_gens` empty): while it is clear,
     /// [`Meta::delegation_table`] is the raw fold with no look at the keys.
     pub(crate) own_cut_any: AtomicBool,
+    /// Whether `store::ended_dirs` may have a row.
+    ended_dirs_any: AtomicBool,
     /// WP6.2b: a `deleg_released_whole` mark may exist (raised before a
     /// commit that writes one, and at open when one is found). It gates the
     /// *clear* at the ack of a shipped own end only, never the install
@@ -2098,6 +2101,7 @@ impl Meta {
             publish_unshipped: AtomicBool::new(false),
             deleg_any: AtomicBool::new(false),
             own_cut_any: AtomicBool::new(false),
+            ended_dirs_any: AtomicBool::new(false),
             released_whole_any: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             clear_rows_decoded: std::sync::atomic::AtomicU64::new(0),
@@ -2233,6 +2237,7 @@ impl Meta {
         meta.load_read_holds()?;
         meta.refresh_holder_append_tip()?;
         meta.load_own_cut_flag()?;
+        meta.load_ended_dirs_flag()?;
         meta.load_released_whole_flag()?;
         meta.build_pending_by_ino()?;
         meta.verify_mark_counts()?;

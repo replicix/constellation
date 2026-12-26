@@ -77,6 +77,8 @@ const PRIORITY_DRAIN_CHUNKS: u64 = 4;
 /// an unmount's or a suspension's final flush — each needs its chunks in
 /// S3 to answer at all, and waiting out a metered network there would hold
 /// the authority core's one job slot (and the lease renewals behind it).
+/// Nor is what the end of a delegation waits for (`Meta::files_ends_wait_for`):
+/// other nodes' directories wait with it.
 /// Nor is a forwarded `back` close that still waits on the sequencer for
 /// its own record (`Action::UploadAwaited`): that record ships only once
 /// these chunks are up, so the close would wait out its forward deadline.
@@ -1123,6 +1125,12 @@ pub(crate) async fn upload_dirty_chunks_background(
         if pending > 0 {
             upload.hold.note_deferred();
             tracing::debug!(pending, "chunk uploads held (metered network)");
+        }
+        // Not what the end of a delegation waits for: the other ends, and the
+        // work in their directories, wait with it (ADR-109).
+        for ino in meta.files_ends_wait_for()? {
+            upload_dirty_chunks_report(cache, meta, store, compression, upload, Some(ino), None)
+                .await?;
         }
         return Ok(UploadReport::default());
     }
@@ -3334,6 +3342,161 @@ pub(crate) mod pending_upload_tests {
             try_forwarded_pending_chunks(&f.meta, &f.cache, &op).unwrap(),
             vec![pending]
         );
+    }
+
+    /// On a metered network the background pass keeps the chunks here, but not one
+    /// that the end of a delegation waits for.
+    #[test]
+    fn a_held_pass_uploads_what_an_end_waits_for() {
+        use constellation_meta::{LogRecord, Position, SubtreeKind};
+        let f = fixture();
+        f.meta.set_holder_epoch(1);
+        let root = constellation_fs_core::types::ROOT_INO;
+        let dir = f.meta.mkdir(root, "d", 0o755, 0, 0).unwrap().ino;
+        let file = f.meta.create(dir, "f", 0o644, 0, 0).unwrap().ino;
+        let (node, gen) = (1, (1 << 32) | 1);
+        let grant = LogRecord::delegate_one(node, gen, dir, SubtreeKind::Placed);
+        f.meta.apply_records_journaled(&[grant]).unwrap();
+        let data = b"the stream's last change";
+        let hash = ChunkHash::of(data);
+        f.cache.insert(&hash, data, ChunkState::Dirty).unwrap();
+        f.meta.add_pending_upload(&hash, file).unwrap();
+        let manifest = constellation_fs_core::Manifest {
+            layout: replicix_chunkfmt::ChunkLayout::new(4096),
+            file_len: data.len() as u64,
+            chunks: constellation_fs_core::ChunkInfo::Inline([(0, hash)].into()),
+        };
+        let row = LogRecord::WriteManifest {
+            ino: file,
+            base_manifest: None,
+            manifest: manifest.encode(),
+            size: manifest.file_len,
+            time_ns: 5,
+            mtime_ns: 5,
+        };
+        let applied = f
+            .meta
+            .apply_delegate_tx(&[row], None, gen, 1, Position::ZERO);
+        assert!(applied.unwrap());
+        let ours = queue(&f, "ours", b"nobody waits for this");
+        let upload = UploadRuntime::for_test(true);
+        upload.hold.set(true);
+        let pass = || {
+            f.meta.take_journal_grouped(usize::MAX).unwrap();
+            let raw = CompressionSetting::RAW;
+            rt().block_on(upload_dirty_chunks_background(
+                &f.cache, &f.meta, &f.store, raw, &upload,
+            ))
+            .unwrap();
+            let left = f.meta.pending_uploads().unwrap();
+            [hash, ours].map(|hash| left.iter().any(|(h, _)| *h == hash))
+        };
+        assert_eq!(pass(), [true, true], "the stream lives");
+        let through = 1;
+        let end = LogRecord::DelegateNodeEnded { node, gen, through };
+        f.meta.apply_records_journaled(&[end]).unwrap();
+        assert_eq!(pass(), [false, true]);
+    }
+
+    /// The holder of a stream does the same once it gave the directory back, as the
+    /// root cannot end the stream before it has the rows: a part of the stream, or
+    /// the whole.
+    #[test]
+    fn a_held_pass_uploads_what_an_own_release_needs() {
+        use constellation_meta::{LogRecord, Position, SubtreeKind};
+        for whole in [false, true] {
+            let f = fixture();
+            let root = constellation_fs_core::types::ROOT_INO;
+            let (dir, file) = ((9 << 40) | 1, (9 << 40) | 2);
+            let (kept, later) = ((9 << 40) | 3, (9 << 40) | 4);
+            let (node, gen) = (1, (1 << 32) | 1);
+            let grant = |dir| LogRecord::delegate_one(node, gen, dir, SubtreeKind::Placed);
+            // (Not this node's own rows: a stream's writes wait for those.)
+            let (mode, uid, gid, time_ns) = (0o755, 0, 0, 1);
+            let mkdir = |ino, name: &str| LogRecord::Mkdir {
+                parent: root,
+                name: name.into(),
+                ino,
+                mode,
+                uid,
+                gid,
+                time_ns,
+            };
+            let create = |parent, ino| LogRecord::Create {
+                parent,
+                name: "f".into(),
+                ino,
+                mode,
+                uid,
+                gid,
+                time_ns,
+            };
+            let log = [
+                mkdir(dir, "d"),
+                mkdir(kept, "k"),
+                create(dir, file),
+                create(kept, later),
+                grant(dir),
+                grant(kept),
+            ];
+            f.meta
+                .apply_segment(1, 1, &log, &Default::default())
+                .unwrap();
+            let write = |file, data: &[u8]| {
+                let hash = ChunkHash::of(data);
+                f.cache.insert(&hash, data, ChunkState::Dirty).unwrap();
+                f.meta.add_pending_upload(&hash, file).unwrap();
+                let manifest = constellation_fs_core::Manifest {
+                    layout: replicix_chunkfmt::ChunkLayout::new(4096),
+                    file_len: data.len() as u64,
+                    chunks: constellation_fs_core::ChunkInfo::Inline([(0, hash)].into()),
+                };
+                let write = constellation_meta::MutateOp::SetManifest {
+                    ino: file,
+                    base_manifest: None,
+                    manifest: manifest.encode(),
+                    size: manifest.file_len,
+                    mtime_ns: None,
+                    ctime_ns: None,
+                };
+                let tag = constellation_meta::locks::LockTag::NONE;
+                let now = crate::locks::now();
+                let (_, at) = f
+                    .meta
+                    .delegate_execute(&write, None, gen, Position::ZERO, &tag, now)
+                    .unwrap();
+                (hash, at)
+            };
+            let (hash, at) = write(file, b"the last change there");
+            let upload = UploadRuntime::for_test(true);
+            upload.hold.set(true);
+            let pass = || {
+                let raw = CompressionSetting::RAW;
+                rt().block_on(upload_dirty_chunks_background(
+                    &f.cache, &f.meta, &f.store, raw, &upload,
+                ))
+                .unwrap();
+                let left = f.meta.pending_uploads().unwrap();
+                left.into_iter().map(|(h, _)| h).collect::<Vec<_>>()
+            };
+            assert_eq!(pass(), [hash], "the stream lives");
+            let release = if whole {
+                let through = at;
+                LogRecord::StreamReleased { node, gen, through }
+            } else {
+                LogRecord::SubtreeReleased { node, gen, dir, at }
+            };
+            f.meta
+                .delegate_release(&[release], gen, Position::ZERO)
+                .unwrap();
+            let nobody_waits = if whole {
+                queue(&f, "ours", b"not of the stream")
+            } else {
+                // The stream goes on in the other directory.
+                write(later, b"after the release").0
+            };
+            assert_eq!(pass(), [nobody_waits], "whole: {whole}");
+        }
     }
 
     /// Whether a chunk missing here is on its way from a forwarder cannot be

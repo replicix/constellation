@@ -413,16 +413,29 @@ impl Meta {
     /// (`JournalTx::observed`), so the ship plan never ships the refusal
     /// ahead of a deferred transaction that produced what it saw
     /// (`journal::PendingObserved`).
+    ///
+    /// [`ABANDONED_CODE`](super::spec::ABANDONED_CODE) says that the op did not
+    /// happen, not what it saw, so its refusal waits for no such transaction
+    /// (ADR-58 C1). But in a directory whose stream has ended the holder may have
+    /// run the op, and may go on with the stream while the end is not in the log:
+    /// there it waits for the end (ADR-109).
     pub fn journal_refusal(
         &self,
         rid: Rid,
         code: Code,
         op: Option<&crate::mutate::MutateOp>,
     ) -> Result<(), MetaError> {
-        let _observed = op.map(|op| journal::PendingObserved::set(observed_keys(op)));
         #[cfg(any(test, feature = "test-util"))]
         super::backup::injected_journal_fault()?;
         let mut tx = self.db.write_tx();
+        // (Without the op it is not known what it saw: see `Meta::every_ended_dir`.)
+        let observed = match op.map(observed_keys) {
+            Some(keys) if code == super::spec::ABANDONED_CODE => {
+                Some(self.observe_ended_dirs(&mut tx, &[], &keys, &[])?)
+            }
+            observed => observed,
+        };
+        let _observed = observed.map(journal::PendingObserved::set);
         self.journal_refusal_tx(&mut tx, rid, code)?;
         tx.commit()?;
         #[cfg(any(test, feature = "test-util"))]

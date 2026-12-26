@@ -2263,9 +2263,10 @@ pub struct Stats {
     /// Plan 46 M1.3 step 7: operator grants refused for the same reason
     /// (`delegate_dir`).
     pub delegate_refused_far: u64,
-    /// Grants to another node refused (or put off, for the placement) because
-    /// the ship plan held back a root row of the subtree's keys, or a replay
-    /// was queued there (`Core::rows_held_back_under`).
+    /// Grants refused (or put off, for the placement) because the ship plan
+    /// held back the end of a delegation (`Core::delegation_end_waits`), or, for
+    /// a grant to another node, a row of the subtree's keys, or a replay was
+    /// queued there (`Core::rows_held_back_under`).
     pub delegate_refused_unshipped: u64,
     /// Plan 46 M1.3 step 7: sticky grants made by the placement.
     pub place_sticky: u64,

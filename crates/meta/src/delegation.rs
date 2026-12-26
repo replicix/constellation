@@ -376,6 +376,11 @@ impl DelegationTable {
         })
     }
 
+    /// The directories that streams hold.
+    pub(crate) fn dirs(&self) -> BTreeSet<Ino> {
+        self.by_dir.keys().copied().collect()
+    }
+
     /// The live stream `(node, gen)`: its subtrees (`None`: not live).
     pub fn stream(&self, node: NodeId, gen: Gen) -> Option<NodeStream> {
         self.streams.get(&(node, gen)).map(|set| NodeStream {

@@ -2,6 +2,9 @@
 //! — `status`'s `held` section and `constellation repair drop-held <ino>`.
 //! The mechanism itself is `constellation_meta::store::held`.
 
+use std::collections::BTreeSet;
+
+use constellation_control::proto::types::{HeldFileStatus, WaitingEndStatus};
 use constellation_meta::Meta;
 
 /// `status.held.unread_lists`.
@@ -82,9 +85,25 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         }
     }
     let now_ms = replicix_objcas::lease::now_unix_ms();
-    let remote = meta
-        .remote_chunks()
-        .unwrap_or_default()
+    let remote = meta.remote_chunks().unwrap_or_default();
+    let uploaders = |files: &BTreeSet<constellation_fs_core::Ino>| {
+        let theirs = remote.iter().filter(|chunk| files.contains(&chunk.ino));
+        let nodes: BTreeSet<u64> = theirs.map(|chunk| chunk.node).collect();
+        nodes.into_iter().collect()
+    };
+    let waiting_ends = summary
+        .ends
+        .iter()
+        .map(|(&gen, end)| WaitingEndStatus {
+            gen: constellation_meta::delegation::GenLabel::of(gen).to_string(),
+            node: end.node,
+            dirs: end.dirs.iter().map(|ino| with_path(meta, *ino)).collect(),
+            files: end.files.iter().map(|ino| with_path(meta, *ino)).collect(),
+            uploaders: uploaders(&end.files),
+            age_s: (now_ms - end.since_ms).max(0).unsigned_abs() / 1000,
+        })
+        .collect();
+    let remote = remote
         .into_iter()
         .map(|r| constellation_control::proto::types::RemoteChunkStatus {
             ino: r.ino,
@@ -179,6 +198,7 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
                 },
             )
             .collect(),
+        waiting_ends,
         inodes: inodes
             .into_iter()
             .map(
@@ -191,6 +211,13 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
                 },
             )
             .collect(),
+    }
+}
+
+fn with_path(meta: &Meta, ino: constellation_fs_core::Ino) -> HeldFileStatus {
+    HeldFileStatus {
+        ino,
+        path: meta.path_of(ino).ok(),
     }
 }
 

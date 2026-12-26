@@ -2250,15 +2250,7 @@ impl Core {
         if code == super::client::ABANDONED_CODE {
             self.tripwire_settle_with_row_in_tail(rid, replica);
         }
-        // ADR-58 C1: an `ABANDONED` refusal says "this op did not happen",
-        // not "this state produced an errno": it observes no keys, so the
-        // ship plan never holds it behind a held transaction.
-        let observed = if code == super::client::ABANDONED_CODE {
-            None
-        } else {
-            op
-        };
-        if !self.record_refusal(rid, code, observed, committed, replica) {
+        if !self.record_refusal(rid, code, op, committed, replica) {
             return MutateOutcome::Busy;
         }
         self.stats.settles_refused += 1;

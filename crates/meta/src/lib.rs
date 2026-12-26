@@ -77,7 +77,7 @@ pub use store::held::{
     fail_drop_applies_on_this_thread_for_tests, fail_drop_plan_reads_on_this_thread_for_tests,
 };
 pub use store::held::{
-    manifest_names, op_manifests_of, DroppedHeld, HeldInode, HeldSummary, LiveSessions,
+    manifest_names, op_manifests_of, DroppedHeld, HeldInode, HeldSummary, LiveSessions, WaitingEnd,
     DROPPED_CODE,
 };
 pub use store::inbox::{CompletedOutcome, InboxAck, InboxAckArmed, OutcomeRow};
