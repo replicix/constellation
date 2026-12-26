@@ -1307,9 +1307,10 @@ pub trait Replica {
     /// streamed and this replica holds ahead of the log, in journal order
     /// (`Meta::kept_streamed`).
     fn kept_streamed(&self, epoch: Epoch, source: NodeId) -> Result<Vec<BackupTx>, MetaError>;
-    /// ADR-51: the tenures `(holder, lease epoch)` this node sealed for a
-    /// claimant's kept fetch (`None`: the store could not be read).
-    fn sealed_tenures(&self) -> Option<Vec<(NodeId, Epoch)>>;
+    /// ADR-51: the holder of each tenure that this node sealed for a claimant's kept
+    /// fetch, and the last body of the lease it did that for (`Meta::sealed_bodies`).
+    /// `None`: the store could not be read.
+    fn sealed_bodies(&self) -> Option<Vec<(NodeId, LeaseBody)>>;
     /// ADR-51: seal the tenure of `holder` that `body` is of, persisted and synced
     /// before it returns. `Some(false)`: this node is in an epoch that may carry it, or
     /// joins one (`Meta::seal_tenure`). `None`: the store failed.
@@ -3198,8 +3199,8 @@ impl Replica for Meta {
         Meta::kept_streamed(self, epoch, source)
     }
 
-    fn sealed_tenures(&self) -> Option<Vec<(NodeId, Epoch)>> {
-        Meta::sealed_tenures(self).ok()
+    fn sealed_bodies(&self) -> Option<Vec<(NodeId, LeaseBody)>> {
+        Meta::sealed_bodies(self).ok()
     }
 
     fn seal_tenure(&self, holder: NodeId, body: LeaseBody, hold_over: bool) -> Option<bool> {

@@ -97230,7 +97230,7 @@ mod kept_member {
         });
         assert!(refusals(&out).is_empty(), "{out:?}");
         // The seal is persisted: a restart keeps it.
-        assert_eq!(Replica::sealed_tenures(&h.meta).unwrap(), vec![(1, 1)]);
+        assert_eq!(h.meta.sealed_tenures().unwrap(), vec![(1, 1)]);
     }
 
     /// A sealed member `h` (node 2) that answered node 3's kept fetch of the
@@ -97331,7 +97331,7 @@ mod kept_member {
         assert!(!held && got.is_empty() && sealed.is_empty());
         assert_eq!(refused, Some(SealRefusal::EpochOpen));
         assert_eq!(h.core.stats.seal_kept_refused_epoch_open, 1);
-        assert!(Replica::sealed_tenures(&h.meta).unwrap().is_empty());
+        assert!(h.meta.sealed_tenures().unwrap().is_empty());
         // The epoch closes (the carried lease moved on): the same ask is answered.
         h.core.epoch.open = false;
         let out = kept_seal(&mut h, 3, 1, (1, 1), key);
@@ -97379,7 +97379,7 @@ mod kept_member {
         let (held, got, _, sealed, refused) = answer(&out).expect("answered");
         assert!(held && refused.is_none(), "{refused:?}");
         assert_eq!(got.len(), 2);
-        assert!(!sealed.is_empty() || !Replica::sealed_tenures(&h.meta).unwrap().is_empty());
+        assert!(!sealed.is_empty() || !h.meta.sealed_tenures().unwrap().is_empty());
         assert_eq!(h.core.stats.seal_kept_refused_epoch_open, 0);
         // The epoch stays open here (it closes once the lease has moved).
         assert!(h.core.epoch.open);
@@ -97705,7 +97705,7 @@ mod kept_member {
         assert!(!held && sealed.is_empty());
         assert_eq!(refused, Some(SealRefusal::StaleKey));
         assert_eq!(h.core.stats.seal_kept_refused_stale_key, 1);
-        assert!(Replica::sealed_tenures(&h.meta).unwrap().is_empty());
+        assert!(h.meta.sealed_tenures().unwrap().is_empty());
         let out = kept_seal(&mut h, 3, 1, (1, 1), seen.renewal_key());
         assert!(answer(&out).is_some_and(|a| a.0));
     }
@@ -97749,7 +97749,7 @@ mod kept_member {
             vec![a[1].first]
         );
         // The tenure is what is sealed, once (not one entry per stream).
-        assert_eq!(Replica::sealed_tenures(&h.meta).unwrap(), vec![(1, 5)]);
+        assert_eq!(h.meta.sealed_tenures().unwrap(), vec![(1, 5)]);
     }
 
     /// The links of nodes 2 and 3 as seen by node 1: `up` connected.

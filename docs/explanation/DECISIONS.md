@@ -12940,11 +12940,27 @@ while the acks are collected.
   a row is a join under way and refuses as well. Except for a claimant that had
   the hold of the epoch and closed it.
 - A node that can't read its seals acks nothing and proposes nothing.
+- A seal ends once this node has seen a renewal or a re-claim of the tenure in
+  S3, that is, a greater body with another end: the claim it was made for came
+  too late, the tenure goes on, and an epoch may carry it. Before, a holder that
+  was asked just before it took its lease back refused the rows of the next
+  epoch's hold for good. In an epoch of two nobody else could acknowledge them,
+  so it never closed, and nobody could take over.
+  - The read that shows the greater body may be old: no body comes back, so the
+    one that the claim replaces is gone for good.
+  - Another backup set, a mark or a waiter ends no seal. They leave the renewal
+    key, and a claimant whose claim lost to one goes on with the answers that it
+    has for that key.
+  - A seal for a claim after a fence never ends: the version of the fence is above
+    that of every body of the tenure that it ended. The same holds for the seal of an
+    older tenure whose tail the lease names: each claim adds one to the version.
+  - A claimant raises the seal that it has itself to the body that it claims.
 
 **Consequences**: no request to S3 and no message more.
 
 **Open**: the second order is closed. The first one, and a seal from before the
-ack, need a rule for what the epoch does then.
+ack whose claim may still land, need a rule for what the epoch does then. A
+member that has not yet seen the greater body still refuses the rows.
 
 **Rejected**: a second check where the holder takes the hold (it can't know
 what another node sealed; by its clock alone it would refuse an activation that

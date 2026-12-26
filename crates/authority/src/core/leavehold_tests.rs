@@ -488,7 +488,12 @@ fn the_first_stream_acknowledgement_waits_for_its_note() {
                 epoch: 1,
                 expires_unix_ms: i64::MAX,
             });
-            c.bk.sealed_tenures.insert((1, 1));
+            let body = constellation_types::LeaseBody {
+                epoch: 1,
+                config_version: 1,
+                holder_wait_ms: i64::MAX,
+            };
+            c.bk.sealed_tenures.insert((1, 1), body);
         }),
     ];
     for (what, change) in meanwhile {

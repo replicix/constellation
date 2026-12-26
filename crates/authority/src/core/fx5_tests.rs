@@ -3946,10 +3946,168 @@ fn seals_for(h: &mut Harness, lease: &Lease, closed_hold: bool) -> bool {
         },
     });
     let refused = h.core.stats.seal_kept_refused_epoch_open > seals;
-    let sealed = Replica::sealed_tenures(&h.meta).unwrap();
+    let sealed = h.meta.sealed_tenures().unwrap();
     let sealed = sealed.contains(&(lease.holder, lease.epoch));
     assert_ne!(sealed, refused);
     sealed
+}
+
+/// Node 2 sealed node 1's lease for the claim of node 3, and that claim came too late: node 1
+/// had written its lease again. Once node 2 has seen that, it acknowledges the rows of an
+/// epoch that carries the lease. If it refused them, no other member of a pair could, and the
+/// epoch would never end. It is the same at node 1, asked before it took its lease back.
+#[test]
+fn a_seal_for_a_claim_that_came_too_late_ends_with_the_next_body() {
+    type Write = fn(&mut Lease);
+    let writes: [(&str, bool, Write); 6] = [
+        ("nothing yet", true, |_| {}),
+        ("a waiter", true, |l| l.wanted_by.push(3)),
+        // (Node 3 may try again with the answers that it has: the key is the same.)
+        ("a change of the backups", true, |l| {
+            *l = l.reconfigured(vec![2], replicix_objcas::AckPolicy::Backup)
+        }),
+        ("a renewal", false, |l| l.holder_wait_ms += 1),
+        ("a re-claim after a restart", false, |l| {
+            l.config_version += 1;
+            l.holder_wait_ms = 1;
+        }),
+        // (Also one whose last renewal this node did not see.)
+        ("a release", true, |l| {
+            l.config_version += 1;
+            l.holder_wait_ms += 1;
+            l.released = true;
+        }),
+    ];
+    for me in [1, 2] {
+        for (what, refuses, write) in writes {
+            let (_, _, lease) = an_early_ack();
+            let mut h = Harness::new(me);
+            assert!(seals_for(&mut h, &lease, false));
+            let mut now = lease.clone();
+            write(&mut now);
+            h.core.lease.note_object(&now);
+            assert_eq!(h.core.sealed_hold_stream(1, 1), refuses, "{me}: {what}");
+
+            // The hold of the epoch is at the next number, at the other member.
+            h.core.epoch.open = true;
+            h.core.pr.carried = Some(carrier_of(&now));
+            let hold = h.core.sealed_hold_stream(2, 3 - me);
+            let ended = now.released;
+            assert_eq!(hold, refuses && !ended, "{me}: {what}, the hold");
+        }
+    }
+}
+
+/// What the end of a seal rests on, at the lease store itself: once S3 has had a later body,
+/// a claim that is still under way can't land. If it has landed, though its answer was lost,
+/// no later body of the old tenure follows it.
+#[test]
+fn a_late_claim_and_a_later_body_exclude_each_other() {
+    use replicix_objcas::{LeaseMode, LeaseStore};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (_, _, lease) = an_early_ack();
+    let claim = Lease {
+        holder: 3,
+        epoch: 2,
+        config_version: 0,
+        ..lease.clone()
+    };
+    let mut renewed = lease.clone();
+    renewed.holder_wait_ms += 1;
+    let mut reclaimed = renewed.clone();
+    reclaimed.config_version += 1;
+    for later in [renewed, reclaimed] {
+        for claim_first in [false, true] {
+            let (claims, writes) = rt.block_on(async {
+                let store = std::sync::Arc::new(object_store::memory::InMemory::new());
+                let leases = LeaseStore::new(store, "p0", LeaseMode::Cas);
+                let read = leases.try_create(&lease).await.unwrap();
+                if claim_first {
+                    let claims = leases.try_swap(&claim, &read).await.is_ok();
+                    (claims, leases.try_swap(&later, &read).await.is_ok())
+                } else {
+                    let writes = leases.try_swap(&later, &read).await.is_ok();
+                    (leases.try_swap(&claim, &read).await.is_ok(), writes)
+                }
+            });
+            assert_eq!((claims, writes), (claim_first, !claim_first));
+        }
+    }
+}
+
+/// The order of the reads does not matter. An old read gives no proof unless its body is later
+/// than the sealed one, and after a fence, or a claim that landed, none counts.
+#[test]
+fn an_old_read_ends_no_seal_that_still_counts() {
+    let (_, _, first) = an_early_ack();
+    let mut second = first.clone();
+    second.holder_wait_ms += 10;
+    let taken = Lease {
+        holder: 3,
+        epoch: 2,
+        ..second.clone()
+    };
+    let fenced = second.fenced_for_retirement(1, 0);
+    assert_eq!(fenced.retired_tenure(), Some(1));
+    let older = Lease {
+        config_version: taken.config_version + 1,
+        holder_wait_ms: 0,
+        ..second.clone()
+    };
+    // The body that was sealed, the reads in the order in which they arrive, the outcome.
+    let cases: [(&str, &Lease, Vec<&Lease>, bool); 7] = [
+        ("an older body", &second, vec![&first], true),
+        ("the same body", &second, vec![&second, &first], true),
+        ("sealed again later", &second, vec![&second], true),
+        ("later, then older", &first, vec![&second, &first], false),
+        ("the claim landed", &second, vec![&taken, &second], true),
+        ("a fence", &fenced, vec![&second], true),
+        // (By the version and the end of the later lease that names its tail.)
+        ("an older tenure", &older, vec![&second], true),
+    ];
+    for (what, sealed, reads, counts) in cases {
+        for restart in [false, true] {
+            let mut h = Harness::new(2);
+            // (An earlier claim that came to nothing.)
+            assert!(seals_for(&mut h, &first, false));
+            seal_as(&mut h, sealed);
+            if restart {
+                h.core.bk.sealed_tenures.clear();
+                h.core.bk.sealed_unread = true;
+                assert!(h.core.backup_sealed_known(&h.meta));
+            }
+            for read in reads.iter().copied() {
+                h.core.lease.note_object(read);
+            }
+            let refuses = h.core.sealed_hold_stream(1, 1);
+            assert_eq!(refuses, counts, "{what}, restarted {restart}");
+        }
+    }
+}
+
+/// Node `h` seals the tenure that a claim of `lease` would end, as of that body.
+fn seal_as(h: &mut Harness, lease: &Lease) {
+    let tenure = (lease.holder, lease.retired_tenure().unwrap_or(lease.epoch));
+    let body = (lease.config_version, &lease.renewal_key());
+    let done = h.core.seal_lease_tenure(tenure, body, false, &h.meta);
+    assert_eq!(done, Some(true));
+}
+
+/// Node 2 sealed node 1's lease for a claim that came too late, and then claims the renewed
+/// lease itself: its own seal is of that body before its claim goes out.
+#[test]
+fn a_claimant_raises_the_seal_that_it_has() {
+    let (_, _, lease) = an_early_ack();
+    let mut h = Harness::new(2);
+    assert!(seals_for(&mut h, &lease, false));
+    let mut renewed = lease.clone();
+    renewed.holder_wait_ms += 1;
+    h.core.lease.note_object(&renewed);
+    assert!(!h.core.sealed_hold_stream(1, 1), "setup");
+    assert!(h.core.prepare_tail_for_claim(&renewed, &h.meta));
+    assert!(h.core.sealed_hold_stream(1, 1));
 }
 
 /// Node 2 promised an epoch with node 1 and its core has not heard of it: the epoch may

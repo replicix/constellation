@@ -706,13 +706,9 @@ impl Core {
         // tenure at `lease_epoch + 1` (the sealed holder's re-claim, or a
         // member's claim) shares the stream keys `(lease_epoch + 1, s)` and
         // must be acknowledged as any other.
-        let body = LeaseBody {
-            epoch: lease_epoch,
-            config_version,
-            holder_wait_ms: key.holder_wait_ms,
-        };
-        match replica.seal_tenure(holder, body, closed_hold) {
-            Some(true) => self.bk.sealed_tenures.insert((holder, lease_epoch)),
+        let tenure = (holder, lease_epoch);
+        match self.seal_lease_tenure(tenure, (config_version, key), closed_hold, replica) {
+            Some(true) => {}
             // (The engine joined an epoch that this core has not heard of.)
             Some(false) => return KeptSeal::Refused(SealRefusal::EpochOpen),
             None => {
@@ -809,6 +805,35 @@ impl Core {
             sealed,
             loose,
         }
+    }
+
+    /// Seal a lease tenure as of the body whose configuration version and key
+    /// these are (ADR-118), on disk before it returns `Some(true)`: from then
+    /// on no epoch that this node is in carries it. `Some(false)`: an epoch
+    /// that it is in, or has promised to join, may; nothing is sealed, unless
+    /// the claimant held that epoch's hold and closed it (`closed_hold`).
+    /// `None`: the store failed.
+    pub(super) fn seal_lease_tenure(
+        &mut self,
+        tenure: (NodeId, Epoch),
+        (config_version, key): (u64, &RenewalKey),
+        closed_hold: bool,
+        replica: &dyn Replica,
+    ) -> Option<bool> {
+        // (After a fence, and for an older tenure whose tail the lease names, the version
+        // is above that of every body of the sealed tenure, as each claim and each fence
+        // adds one: no read of an old body ends the seal.)
+        let body = LeaseBody {
+            epoch: tenure.1,
+            config_version,
+            holder_wait_ms: key.holder_wait_ms,
+        };
+        let done = replica.seal_tenure(tenure.0, body, closed_hold);
+        if done == Some(true) {
+            let last = self.bk.sealed_tenures.entry(tenure).or_insert(body);
+            *last = body.max(*last);
+        }
+        done
     }
 
     /// `SealTail`: a claimant of a lease by TTL asks for the tail of
@@ -2065,6 +2090,24 @@ impl Core {
                 .bk
                 .role
                 .is_some_and(|r| r.holder == prev.holder && r.epoch == prev.epoch);
+        // A seal that this node has is raised to the body that it claims now: one for an
+        // earlier body would end with it (`Self::seal_counts`), while the claim is out.
+        let others = !prev.released && prev.holder != me;
+        let tenure = (prev.holder, prev.retired_tenure().unwrap_or(prev.epoch));
+        if others && self.bk.sealed_tenures.contains_key(&tenure) {
+            let key = prev.renewal_key();
+            let (body, closed_hold) = ((prev.config_version, &key), self.owner_closed(prev));
+            let raised = self.seal_lease_tenure(tenure, body, closed_hold, replica);
+            if raised != Some(true) {
+                tracing::warn!(
+                    holder = tenure.0,
+                    epoch = tenure.1,
+                    in_epoch = raised.is_some(),
+                    "no claim: this node's own seal could not be raised to the lease read"
+                );
+                return false;
+            }
+        }
         if listed_with_role && self.bk.sealed < prev.epoch {
             if !replica.backup_seal(prev.epoch) {
                 return false;

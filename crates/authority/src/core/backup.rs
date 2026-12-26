@@ -370,6 +370,7 @@ use crate::ids::{Epoch, HonourMs, Ms, NodeId, Now, OpId, Seq, TimerId, WaitMs};
 use crate::replica::{GateFact, Replica};
 pub use constellation_meta::GroupOn;
 use constellation_meta::{BackupRole, BackupTx, MutateOutcome, Rid};
+use constellation_types::LeaseBody;
 use replicix_objcas::{AckPolicy, Lease, LeaseTag};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -1000,12 +1001,12 @@ pub(crate) struct BackupState {
     /// ([`Core::backup_sealed_known`]; plan 43 C2e review).
     pub(crate) sealed_unread: bool,
     /// ADR-51 (K4, keyed on the tenure): the tenures `(holder, lease epoch)`
-    /// this node sealed for a claimant's kept fetch (persisted,
-    /// `Replica::seal_tenures`). The holder's own stream of that epoch and
-    /// the hold streams of an epoch carrying the tenure install nothing and
-    /// acknowledge nothing ([`Core::sealed_hold_stream`]); a successor's own
+    /// this node sealed for a claimant's kept fetch, with the last body of the
+    /// lease that it did that for (persisted, `Replica::seal_tenure`). The
+    /// holder's own stream of that epoch and the hold streams of an epoch
+    /// carrying the tenure install nothing and acknowledge nothing ([`Core::sealed_hold_stream`]); a successor's own
     /// tenure never matches.
-    pub(crate) sealed_tenures: BTreeSet<(NodeId, Epoch)>,
+    pub(crate) sealed_tenures: BTreeMap<(NodeId, Epoch), LeaseBody>,
     /// The persisted role could not be read at start (ADR-43): not "no
     /// role"; nothing is answered or claimed until a read succeeds
     /// ([`Core::backup_role_known`]).
@@ -1618,6 +1619,12 @@ pub struct AckView {
     pub inbox_halted: u64,
 }
 
+fn by_tenure(
+    bodies: Vec<(NodeId, LeaseBody)>,
+) -> impl Iterator<Item = ((NodeId, Epoch), LeaseBody)> {
+    bodies.into_iter().map(|(n, body)| ((n, body.epoch), body))
+}
+
 impl Core {
     /// The backups the holder's off-core heartbeat goes to: the committed
     /// ones and the candidate, each with its candidacy (0: none known —
@@ -1749,10 +1756,10 @@ impl Core {
         if !self.bk.sealed_unread {
             return true;
         }
-        match (replica.backup_sealed_epoch(), replica.sealed_tenures()) {
-            (Some(sealed), Some(streams)) => {
+        match (replica.backup_sealed_epoch(), replica.sealed_bodies()) {
+            (Some(sealed), Some(bodies)) => {
                 self.bk.sealed = self.bk.sealed.max(sealed);
-                self.bk.sealed_tenures.extend(streams);
+                self.bk.sealed_tenures.extend(by_tenure(bodies));
                 self.bk.sealed_unread = false;
                 true
             }
@@ -1776,10 +1783,10 @@ impl Core {
     /// At start: a persisted backup role (this node backed someone
     /// before it restarted) and a persisted seal are honoured.
     pub(crate) fn backup_start(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
-        match (replica.backup_sealed_epoch(), replica.sealed_tenures()) {
-            (Some(sealed), Some(streams)) => {
+        match (replica.backup_sealed_epoch(), replica.sealed_bodies()) {
+            (Some(sealed), Some(bodies)) => {
                 self.bk.sealed = sealed;
-                self.bk.sealed_tenures = streams.into_iter().collect();
+                self.bk.sealed_tenures = by_tenure(bodies).collect();
             }
             _ => {
                 self.bk.sealed_unread = true;
@@ -8944,9 +8951,10 @@ impl Core {
     /// sealed tenure that has not moved (the hold of a transferee journals at
     /// the next epoch, so the stream key cannot tell it from a successor's
     /// own tenure; the carried lease can). A successor's tenure carries
-    /// nothing of the sealed one and is never refused.
+    /// nothing of the sealed one and is never refused. Nor does a seal count
+    /// whose claim came too late ([`Self::seal_counts`]).
     pub(crate) fn sealed_hold_stream(&self, epoch: Epoch, from: NodeId) -> bool {
-        if self.bk.sealed_tenures.contains(&(from, epoch)) {
+        if self.seal_counts((from, epoch)) {
             return true;
         }
         if !self.epoch.open || from == self.cfg.node_id {
@@ -8955,7 +8963,7 @@ impl Core {
         let Some(c) = self.pr.carried else {
             return false;
         };
-        if !self.bk.sealed_tenures.contains(&(c.node, c.epoch)) {
+        if !self.seal_counts((c.node, c.epoch)) {
             return false;
         }
         let moved = self
@@ -8964,6 +8972,32 @@ impl Core {
             .as_ref()
             .is_some_and(|l| l.released || l.holder != c.node || l.epoch != c.epoch);
         !moved
+    }
+
+    /// Whether this node sealed a tenure for a claim that may still land. A claim
+    /// replaces exactly the body it read, so none does once S3 has had a later body of
+    /// the same tenure (ADR-118): the tenure goes on, and an epoch may carry it. A read
+    /// proves that however old it is, since no body comes back.
+    ///
+    /// The later body has to be a renewal or a re-claim. A change of the backups or of a
+    /// mark leaves the renewal key, and a claimant whose claim lost to one tries again
+    /// with the answers that it has for that key.
+    fn seal_counts(&self, tenure: (NodeId, Epoch)) -> bool {
+        let Some(sealed) = self.bk.sealed_tenures.get(&tenure) else {
+            return false;
+        };
+        let later = self.lease.last_seen.as_ref().is_some_and(|l| {
+            let body = LeaseBody {
+                epoch: l.epoch,
+                config_version: l.config_version,
+                holder_wait_ms: l.holder_wait_ms,
+            };
+            !l.released
+                && (l.holder, l.epoch) == tenure
+                && body > *sealed
+                && body.holder_wait_ms != sealed.holder_wait_ms
+        });
+        !later
     }
 
     /// Whether this node follows `from` as the holder of lease `epoch`, and so
