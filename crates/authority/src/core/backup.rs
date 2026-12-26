@@ -5781,19 +5781,23 @@ impl Core {
         });
     }
 
+    /// `lease`, the one held, names a tail that is all in the log.
+    pub(super) fn tail_is_covered(&self, lease: &Lease) -> bool {
+        lease.inherited_tail.is_some()
+            && self.lease.gate.is_none()
+            && self
+                .ack
+                .inherited_last
+                .is_some_and(|last| self.ack.shipped_through >= last)
+    }
+
     /// Plan 43 C1-3 (D2): `lease`, a renewal or a reconfiguration of the one
     /// held, no longer names the predecessor's tail once the rows this tenure
     /// re-shipped are in the log (the gate done, the journal shipped through
     /// the last of them). A configuration that has not yet made its
     /// predecessor's tail durable is not one a claimant may skip.
     pub(crate) fn clear_covered_tail(&mut self, lease: &mut Lease) {
-        if lease.inherited_tail.is_some()
-            && self.lease.gate.is_none()
-            && self
-                .ack
-                .inherited_last
-                .is_some_and(|last| self.ack.shipped_through >= last)
-        {
+        if self.tail_is_covered(lease) {
             lease.inherited_tail = None;
             self.stats.inherited_tails_cleared += 1;
         }

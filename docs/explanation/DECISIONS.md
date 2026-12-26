@@ -4881,6 +4881,12 @@ lease shape.
   in that same epoch. The receiver's rows and the new tenure's then share one epoch and its
   numbers, and confirmed changes of the receiver can be lost: a later claim may diverge and
   stop, take them for the tenure's own, or prove the end without them and leave them out.
+- **The name of the old tail goes early.** Once the old rows are in the log, the first
+  round that finds nothing to ship and nobody waiting renews the lease and drops the
+  name: one more lease write per takeover with a tail. (Before, it stayed up to the
+  renewal at half the TTL, and a takeover in that time collected the old copies again.)
+  Under writes that never pause it still goes with that renewal, or with a change of the
+  backups.
 - **A hole takes free seqs only.** A record-less span (a hole) says of its seqs
   that they left the journal it was copied from, not that the log has them: a
   deposition moves committed rows out of the journal into the node's member copy.

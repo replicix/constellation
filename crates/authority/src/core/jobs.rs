@@ -3490,8 +3490,24 @@ impl Core {
         );
     }
 
+    /// The lease still names the predecessor's tail, and all of it is in the log: a renewal
+    /// drops the name now, not at half the TTL, so that no later claimant collects the old copies
+    /// again. Only while nobody waits for this node: a round that renews ships nothing meanwhile.
+    fn renew_to_drop_the_tail(&self, replica: &dyn Replica) -> bool {
+        let held = self.lease.held.as_ref();
+        held.is_some_and(|(lease, _)| self.tail_is_covered(lease))
+            && !self.lease.lost
+            && !self.lease.epoch_held()
+            && !self.lease.releasing
+            && !self.renew_lane_out()
+            && !self.own_lease_cas_out()
+            && self.clients.is_empty()
+            && self.queued_jobs.is_empty()
+            && replica.journal_is_empty().unwrap_or(false)
+    }
+
     fn round_renew(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
-        if self.renew_go(now) {
+        if self.renew_go(now) || self.renew_to_drop_the_tail(replica) {
             self.issue_renew(now, false, out);
             return;
         }

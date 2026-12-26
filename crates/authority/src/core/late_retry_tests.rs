@@ -693,3 +693,56 @@ fn a_stored_tail_is_cut_at_the_proven_end() {
     assert!(two.core.cut_fetched_at_proven_ends(&two.meta));
     assert_eq!(two.core.bk.fetched[0].through, 4);
 }
+
+/// The first round of `h`, up to what it asks of S3 first after its uploads.
+fn round(h: &mut Harness) -> Vec<Action> {
+    let mut out = Vec::new();
+    h.start_and_lead_on(&mut out);
+    let poll = timers(&out, TimerKind::Poll)[0];
+    let out = h.step(Event::Timer { id: poll });
+    let upload = out.iter().find_map(|a| match a {
+        Action::UploadDirtyChunks { op, .. } => Some(*op),
+        _ => None,
+    });
+    match upload {
+        Some(op) => h.step(Event::UploadsDone {
+            op,
+            result: UploadResult::Done { held: 0 },
+        }),
+        None => out,
+    }
+}
+
+/// Once the old tail is in the log, the next round's renewal takes its name out of the lease,
+/// long before half the TTL. Not while a row of the tail is missing there, and not while a
+/// change waits to be shipped or to be answered: that goes first.
+#[test]
+fn the_old_tail_leaves_the_lease_as_soon_as_nobody_waits() {
+    for (shipped, writes, renews) in [(5, false, true), (4, false, false), (5, true, false)] {
+        let mut h = Harness::new(1);
+        h.hold(2, None);
+        let tail = replicix_objcas::InheritedTail {
+            epoch: 1,
+            config_version: 2,
+            members: vec![1, 2],
+            through: 5,
+            kept: true,
+            holder: 3,
+        };
+        h.core.lease.held.as_mut().unwrap().0.inherited_tail = Some(Box::new(tail));
+        h.core.ack.inherited_last = Some(5);
+        h.core.ack.shipped_through = shipped;
+        if writes {
+            assert!(set(&h, 1, "first"));
+        }
+        let out = round(&mut h);
+        let swaps: Vec<Lease> = (s3_ops(&out).into_iter())
+            .filter_map(|(_, r)| match r {
+                S3Op::LeaseSwap { lease, .. } => Some(lease.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(!swaps.is_empty(), renews, "{shipped} {writes}: {out:?}");
+        assert!(swaps.iter().all(|l| l.inherited_tail.is_none()));
+    }
+}
