@@ -2195,6 +2195,11 @@ node advertised, and the missing nodes' last heartbeats still name the old one.
 A node that runs with `f` = 0 gives no promise at all, so if `f` was lowered to
 0, set it back with `fs set epoch-slack` before starting new nodes.
 
+With `f` = `N` − 1 the holder alone is enough for an epoch, and what is written
+in it is only on that node. No other registered node can then take its lease over
+by itself, but one added node makes that possible. So add no node, and lower `f`
+only, once the holder is back and `status.epoch` shows no epoch any more.
+
 ### An application hangs in `fsync` during a bucket outage
 
 Expected (plan 39): `fsync` waits until the data is durable, like an NFS

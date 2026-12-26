@@ -693,6 +693,12 @@ What the operator can do is in one place, "No node takes the lease over" in
 and the messages point there. An `f` above 0 with few nodes leads there: for
 them the default, 0, is the right value.
 
+**Note (2026-12-26: an epoch of one and a node added)**: with `f = N − 1` the
+root alone is an epoch, and what it passes on in it no group holds: a successor
+may refuse a change of another node's subtree that its holder has answered. No
+node can succeed such a root by itself, one promise is missing; an added node
+gives it. So no node is added until the root is back (same page).
+
 **Amendment (capture under an epoch hold)**: the hold owner's epoch
 journal is speculation in ADR-19's sense — captured with before-images,
 under the epoch its flush will ship under: the carried lease's epoch

@@ -521,6 +521,34 @@ mod tests {
         assert!(!takeover_check(1, 3, &roster, &k, &ev).allows());
     }
 
+    /// An epoch of one member needs a slack of N - 1. If that member, the root, dies, the
+    /// nodes left can't take its lease over by themselves, even if every one of them has
+    /// evidence: besides the taker there is one too few. An added node changes that. What
+    /// such a root passed on to nodes outside its epoch, no group held, so a successor
+    /// lacks it.
+    #[test]
+    fn nobody_takes_over_from_an_epoch_of_one_until_a_node_is_added() {
+        let k = key(1, 5_000);
+        let evidence = |roster: &[u64]| -> Vec<_> {
+            // (The root is dead, and a member of an open epoch gives none.)
+            let others = roster.iter().filter(|n| **n != 1);
+            others.map(|n| p(*n, k)).collect()
+        };
+        for nodes in 2..=6_u64 {
+            let roster: Vec<u64> = (1..=nodes).collect();
+            let slack = u32::try_from(nodes - 1).unwrap();
+            assert_eq!(epoch_quorum(roster.len(), slack), Some(1));
+            assert_eq!(epoch_quorum(roster.len(), slack - 1), Some(2));
+            for taker in 2..=nodes {
+                let v = takeover_check(slack, taker, &roster, &k, &evidence(&roster));
+                assert!(!v.allows(), "{nodes} nodes, taker {taker}: {v:?}");
+            }
+            let grown: Vec<u64> = (1..=nodes + 1).collect();
+            let v = takeover_check(slack, 2, &grown, &k, &evidence(&grown));
+            assert!(v.allows(), "{nodes} nodes and one added: {v:?}");
+        }
+    }
+
     #[tokio::test]
     async fn store_roundtrip_skips_garbage() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
