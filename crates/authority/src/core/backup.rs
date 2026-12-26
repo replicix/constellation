@@ -566,6 +566,10 @@ pub(crate) struct CfgSpan {
 /// A backup-set reconfiguration CAS in flight.
 #[derive(Debug, Clone)]
 pub(crate) struct Reconfig {
+    /// The request that is out for it, its CAS or the re-read after a lost
+    /// one: a lapse forgets a change whose answer still comes, and that
+    /// answer is not the next change's.
+    pub(crate) op: OpId,
     pub(crate) lease: Lease,
     attempts: u32,
     /// Plan 43 C7-F F-a0 L3: the lease marks itself at this
@@ -5769,7 +5773,7 @@ impl Core {
         }
         let add = backups.iter().find(|b| !lease.backups.contains(b)).copied();
         let remove = lease.backups.iter().find(|b| !backups.contains(b)).copied();
-        self.issue_s3(
+        let op = self.issue_s3(
             S3Op::LeaseSwap {
                 lease: new.clone(),
                 tag,
@@ -5779,6 +5783,7 @@ impl Core {
         );
         self.stats.reconfig_cas += 1;
         self.ack.reconfig = Some(Reconfig {
+            op,
             lease: new,
             attempts: 1,
             marks,
@@ -5862,11 +5867,12 @@ impl Core {
     pub(crate) fn on_reconfig_put(
         &mut self,
         now: Now,
+        op: OpId,
         result: S3Result,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let Some(r) = self.ack.reconfig.take() else {
+        let Some(r) = self.ack.reconfig.take_if(|r| r.op == op) else {
             return;
         };
         match result {
@@ -5913,8 +5919,9 @@ impl Core {
             S3Result::LeasePut(Err(crate::event::CasFailure::Conflict)) => {
                 // (`same_but_for_names`: no proof that it never lands.)
                 self.doubt_reconfig(&r.lease);
-                self.issue_s3(S3Op::LeaseGet, S3For::ReconfigReread, out);
+                let op = self.issue_s3(S3Op::LeaseGet, S3For::ReconfigReread, out);
                 self.ack.reconfig = Some(Reconfig {
+                    op,
                     read_gen: self.lease.held_gen(),
                     ..r
                 });
@@ -5959,11 +5966,12 @@ impl Core {
     pub(crate) fn on_reconfig_reread(
         &mut self,
         now: Now,
+        op: OpId,
         result: S3Result,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let Some(r) = self.ack.reconfig.take() else {
+        let Some(r) = self.ack.reconfig.take_if(|r| r.op == op) else {
             return;
         };
         let older = matches!(
@@ -5978,8 +5986,9 @@ impl Core {
             // Served before a CAS of ours that landed: read again
             // (`LeaseState::older_read`).
             S3Result::LeaseGet(Ok(Some(_))) if older => {
-                self.issue_s3(S3Op::LeaseGet, S3For::ReconfigReread, out);
+                let op = self.issue_s3(S3Op::LeaseGet, S3For::ReconfigReread, out);
                 self.ack.reconfig = Some(Reconfig {
+                    op,
                     read_gen: self.lease.held_gen(),
                     ..r
                 });
@@ -6010,7 +6019,7 @@ impl Core {
                     if marks {
                         new.granted_delegations = true;
                     }
-                    self.issue_s3(
+                    let op = self.issue_s3(
                         S3Op::LeaseSwap {
                             lease: new.clone(),
                             tag,
@@ -6020,6 +6029,7 @@ impl Core {
                     );
                     self.stats.reconfig_cas += 1;
                     self.ack.reconfig = Some(Reconfig {
+                        op,
                         lease: new,
                         attempts: r.attempts + 1,
                         marks,

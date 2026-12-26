@@ -691,9 +691,14 @@ fn hm(ms: Ms) -> HonourMs {
 /// reconfiguration or a singleton bump) lands.
 fn land_reconfig(h: &mut Harness) -> Vec<Action> {
     let mut out = Vec::new();
-    if h.core.ack.reconfig.is_some() {
-        h.core
-            .on_reconfig_put(h.clk(), S3Result::LeasePut(Ok(tag())), &h.meta, &mut out);
+    if let Some(op) = h.core.ack.reconfig.as_ref().map(|r| r.op) {
+        h.core.on_reconfig_put(
+            h.clk(),
+            op,
+            S3Result::LeasePut(Ok(tag())),
+            &h.meta,
+            &mut out,
+        );
     }
     out
 }
@@ -71728,6 +71733,171 @@ mod c1_counted {
         assert!(!reduced_to(&mut h, &[3]), "nothing heard from node 3 since");
         h.core.ack.peers.get_mut(&3).unwrap().counted = tip;
         assert!(reduced_to(&mut h, &[3]));
+    }
+
+    /// The answer to a change of the backup set that comes after a lapse and
+    /// a renewal is not the answer to the next change: the lease held is not
+    /// one that S3 may never get, and no answer rests on it.
+    /// Fails before: the answer was taken by its kind, node 2 passed for
+    /// listed, and rows were answered on its word alone.
+    #[test]
+    fn a_late_answer_to_an_older_backup_change_is_not_the_next_ones() {
+        let (mut h, _) = listed_holder();
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core
+            .issue_reconfig(h.clk(), Vec::new(), &h.meta, &mut out);
+        let first = swap_op(&out);
+        let landed = h.core.ack.reconfig.as_ref().unwrap().lease.clone();
+        // The lease runs out; the renewal finds the removal landed.
+        h.advance(60_000);
+        h.step(Event::Control {
+            op: OpId(980),
+            req: Control::Journaled,
+        });
+        assert!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_none());
+        let mut lease = landed;
+        lease.singleton = false;
+        lease.expires_unix_ms = h.now.plus(10_000).0;
+        lease.holder_expires_ms = h.now.plus(10_000).0 + h.honour_off;
+        lease.holder_wait_ms = h.now.plus(10_000).0 + h.wait_off;
+        h.core.lease.renewed(h.clk(), lease, tag());
+        assert!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_some());
+        // The journal so far is in the log.
+        let shipped = h.meta.journal_tip().unwrap();
+        h.core.note_shipped(&[], shipped);
+        // Node 2 is brought up again and its listing is out, unanswered.
+        let peer = holder(1).core.ack.peers[&2].clone();
+        h.core.ack.candidate = Some(2);
+        h.core.ack.peers.insert(2, peer);
+        h.core.ack.last_reconfig_try = WaitMs(0);
+        let mut out = Vec::new();
+        h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
+        let second = swap_op(&out);
+        assert_ne!(first, second);
+        h.advance(10);
+        let out = h.step(Event::S3 {
+            op: first,
+            result: S3Result::LeasePut(Ok(tag())),
+        });
+        let listed = h.core.lease.backups().to_vec();
+        for (req, _, _) in appends(&out) {
+            let tip = h.meta.journal_tip().unwrap();
+            ack(&mut h, req, tip, false);
+        }
+        // What an answer would rest on, once node 2 acknowledges its stream.
+        let mut need = Vec::new();
+        for seq in 7..11 {
+            h.advance(100);
+            let tip = journal(&h, &format!("late{seq}"), seq);
+            let sent = appends(&h.step(Event::Control {
+                op: OpId(985 + seq),
+                req: Control::Journaled,
+            }));
+            let n = sent.len();
+            for (req, _, _) in sent {
+                ack(&mut h, req, tip, false);
+            }
+            need.push((tip, n, h.core.ack_need(&pos(tip))));
+        }
+        let config_version = h.core.lease.held.as_ref().unwrap().0.config_version;
+        assert!(
+            listed.is_empty() && need.iter().all(|(tip, _, n)| *n == Some(*tip)),
+            "S3 lists nobody; held: {listed:?} at version {config_version}; (row, appends, \
+             what its answer waits for): {need:?}"
+        );
+    }
+
+    /// The late answer says that the older change landed, and nothing else is
+    /// out: it is ignored, and what it says isn't lost. The renewal is
+    /// conditioned on the version before the change, so it conflicts, and the
+    /// lease is read before the holder is one again. At no time does it hold
+    /// with the set that S3 no longer has.
+    #[test]
+    fn a_change_whose_late_success_is_ignored_is_found_by_the_renewal() {
+        let (mut h, _) = listed_holder();
+        h.core.cfg.held_tail_staleness_ms = 1_000_000;
+        h.advance(400);
+        let mut out = Vec::new();
+        h.core
+            .issue_reconfig(h.clk(), Vec::new(), &h.meta, &mut out);
+        let change = swap_op(&out);
+        let landed = h.core.ack.reconfig.as_ref().unwrap().lease.clone();
+        lapse(&mut h);
+        h.step(Event::S3 {
+            op: change,
+            result: S3Result::LeasePut(Ok(tag2())),
+        });
+        assert_eq!(h.core.lease.backups(), &[2], "ignored");
+        assert!(h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_none());
+        // S3 from here on: the lease and its tag, and what was asked of it.
+        let (mut object, mut at) = (landed, tag2());
+        let mut asked = Vec::new();
+        let mut out = Vec::new();
+        h.start_and_lead_on(&mut out);
+        // (Answered in the order they were asked.)
+        for _ in 0..200 {
+            let next = if let Some((op, req)) = s3_ops(&out)
+                .into_iter()
+                .next()
+                .map(|(op, r)| (op, r.clone()))
+            {
+                let result = match req {
+                    S3Op::LeaseSwap { lease, tag: on } if on == at => {
+                        asked.push("swap");
+                        object = lease;
+                        at = tag();
+                        S3Result::LeasePut(Ok(at.clone()))
+                    }
+                    S3Op::LeaseSwap { .. } => {
+                        asked.push("conflict");
+                        S3Result::LeasePut(Err(CasFailure::Conflict))
+                    }
+                    S3Op::LeaseGet => {
+                        asked.push("read");
+                        S3Result::LeaseGet(Ok(Some((object.clone(), at.clone()))))
+                    }
+                    S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                    S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                    S3Op::SegmentPut { .. } => S3Result::SegmentPut(Ok(())),
+                    other => panic!("not expected here: {other:?}"),
+                };
+                out.retain(|a| !matches!(a, Action::S3 { op: o, .. } if *o == op));
+                Event::S3 { op, result }
+            } else if let Some(op) = out.iter().find_map(|a| match a {
+                Action::UploadDirtyChunks { op, .. } => Some(*op),
+                _ => None,
+            }) {
+                out.retain(|a| !matches!(a, Action::UploadDirtyChunks { op: o, .. } if *o == op));
+                Event::UploadsDone {
+                    op,
+                    result: UploadResult::Done { held: 0 },
+                }
+            } else {
+                h.advance(200);
+                match h.core.poll_timer {
+                    Some(id) => Event::Timer { id },
+                    None => Event::Control {
+                        op: OpId(984),
+                        req: Control::Journaled,
+                    },
+                }
+            };
+            out.extend(h.step(next));
+            if h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_some() {
+                assert!(
+                    h.core.lease.backups().is_empty(),
+                    "holds with a set S3 no longer has: {asked:?}"
+                );
+                break;
+            }
+        }
+        assert!(
+            h.core.lease.ship_epoch(h.clk(), &h.core.cfg).is_some(),
+            "renewed: {asked:?}"
+        );
+        assert!(asked.contains(&"read"), "{asked:?}");
+        assert_eq!(asked.last(), Some(&"swap"), "{asked:?}");
     }
 
     /// The removal of the last backup, its CAS out: a row the backup
