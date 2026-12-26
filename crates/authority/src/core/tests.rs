@@ -13602,6 +13602,65 @@ mod cto {
         ));
     }
 
+    /// The first listing is out, or was answered failed, when a continuation
+    /// epoch with that backup activates and carries the lease. A long outage
+    /// later the hold still answers strict reads and grants locks: the backup is
+    /// a member and seals nothing. Fails before for as long as S3 is away: the
+    /// tenure counted as one that the backup may take over.
+    #[test]
+    fn a_hold_answers_strict_reads_and_locks_though_a_listing_is_in_doubt() {
+        for (failed, members) in [
+            (true, vec![1, 2]),
+            (false, vec![1, 2]),
+            // (Node 2 is no member: it may seal, and both wait for S3.)
+            (true, vec![1, 3]),
+        ] {
+            let sealer_outside = !members.contains(&2);
+            let (mut h, ino) = holder_with_file();
+            let mut out = Vec::new();
+            h.core.issue_reconfig(h.clk(), vec![2], &h.meta, &mut out);
+            let op = super::c1_counted::swap_op(&out);
+            if failed {
+                h.step(Event::S3 {
+                    op,
+                    result: S3Result::LeasePut(Err(CasFailure::Failed("timed out".into()))),
+                });
+            }
+            h.step(super::epoch_rules::epoch(true, true, members));
+            assert!(h.core.lease.epoch_held(), "premise");
+            h.advance(h.core.cfg.backup_takeover_ms + 60_000);
+            assert_eq!(
+                matches!(ask(&mut h, 2, 2, ino), ReadIndexOutcome::Ok { .. }),
+                !sealer_outside,
+                "failed before the epoch: {failed}"
+            );
+            let out = h.step(Event::Peer {
+                from: 2,
+                msg: PeerMsg::LockRequest {
+                    req: OpId(3),
+                    ino,
+                    mode: constellation_meta::locks::LockMode::Exclusive,
+                    blocking: false,
+                    sent: h.honour(),
+                    clock: 1,
+                    incarnation: 1,
+                    waited_ms: 0,
+                },
+            });
+            assert_eq!(
+                sends(&out).iter().any(|(_, m)| matches!(
+                    m,
+                    PeerMsg::LockReply {
+                        outcome: crate::event::LockOutcome::Granted { .. },
+                        ..
+                    }
+                )),
+                !sealer_outside,
+                "failed before the epoch: {failed}: {out:?}"
+            );
+        }
+    }
+
     fn grant_of(outcome: &ReadIndexOutcome) -> ReadGrantMsg {
         match outcome {
             ReadIndexOutcome::Ok { grant: Some(g), .. } => *g,
@@ -16864,7 +16923,7 @@ mod epoch_rules {
         }
     }
 
-    fn epoch(open: bool, active: bool, members: Vec<NodeId>) -> Event {
+    pub(super) fn epoch(open: bool, active: bool, members: Vec<NodeId>) -> Event {
         Event::Control {
             op: OpId(900),
             req: Control::Epoch {

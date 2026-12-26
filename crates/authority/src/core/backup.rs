@@ -1849,7 +1849,22 @@ impl Core {
     /// strict reads, new grants and renewals need fresh S3 liveness
     /// (`renew_fresh`, and the FUSE side's `LeaseView::reads_locally`).
     pub fn may_be_taken_over_early(&self) -> bool {
-        self.fast_tenure() || self.doubted_backups().next().is_some()
+        self.fast_tenure() || self.doubted_backups().any(|b| self.may_seal(b))
+    }
+
+    /// Whether `backup`, if S3 lists it, may seal this tenure now. Not as a
+    /// member of the continuation epoch whose hold this node has: a member
+    /// takes nothing over before this node's re-claim has replaced the lease
+    /// that the epoch carried. (Unless an operator makes it leave this node
+    /// behind, which is only for a node that is gone.)
+    fn may_seal(&self, backup: NodeId) -> bool {
+        !(self.lease.epoch_held() && self.pr.epoch_members.contains(&backup))
+    }
+
+    /// The same for a lease that lists `backups`. (One that lists none, and is
+    /// fast for its `ack=s3`, is anyone's to take over.)
+    fn any_may_seal(&self, backups: &[NodeId]) -> bool {
+        backups.is_empty() || backups.iter().any(|b| self.may_seal(*b))
     }
 
     pub fn last_s3_fresh(&self) -> HonourMs {
@@ -3888,12 +3903,10 @@ impl Core {
         if self.ack.unmarking.is_some() || self.ack.unmark_unsettled {
             return false;
         }
-        if self
-            .ack
-            .reconfig
-            .as_ref()
-            .is_some_and(|r| lease_fast(&r.lease) && !r.lease.granted_delegations)
-            || self.reconfig_in_doubt()
+        if self.ack.reconfig.as_ref().is_some_and(|r| {
+            let unmarked = lease_fast(&r.lease) && !r.lease.granted_delegations;
+            unmarked && self.any_may_seal(&r.lease.backups)
+        }) || self.reconfig_in_doubt()
         {
             return false;
         }
@@ -3916,7 +3929,7 @@ impl Core {
                 .lease
                 .reconfig_doubt
                 .as_ref()
-                .is_some_and(|d| d.unmarked_sealable)
+                .is_some_and(|d| d.unmarked_sealable && self.any_may_seal(&d.backups))
     }
 
     /// Plan 43 C7-F F-a0 (the ack side of `reconfig_in_doubt`): the nodes
