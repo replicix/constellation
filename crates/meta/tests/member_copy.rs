@@ -1647,6 +1647,7 @@ fn tail_follows_drops_member_rows_past_through() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 2,
+        whole: false,
     }];
     let applied = meta
         .apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
@@ -1685,6 +1686,7 @@ fn a_deposed_holders_floor_row_is_dropped_when_a_newer_epoch_names_the_tail() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 2,
+        whole: false,
     }];
     let applied = meta
         .apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
@@ -1725,6 +1727,7 @@ fn a_dropped_floor_row_leaves_a_span_while_a_row_with_records_stays_above() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 2,
+        whole: false,
     }];
     meta.apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
         .unwrap();
@@ -1770,6 +1773,7 @@ fn a_tail_drop_of_the_floor_row_leaves_the_logged_floor() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 2,
+        whole: false,
     }];
     let applied = meta
         .apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
@@ -1819,6 +1823,7 @@ fn a_claim_without_a_tail_drops_the_older_epochs_copies_and_holds() {
     let named = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 2,
         through: 9,
+        whole: false,
     }];
     apply_rows(&meta, 1, 3, 0, &[], &named);
     assert_eq!(meta.member_copy_rows(1).unwrap().unwrap().1.len(), 2);
@@ -1826,6 +1831,7 @@ fn a_claim_without_a_tail_drops_the_older_epochs_copies_and_holds() {
     let none = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 2,
         through: 0,
+        whole: false,
     }];
     let applied = meta
         .apply_segment_rows(2, 4, 0, &[], &[], &none, &TouchSet::default())
@@ -1850,6 +1856,7 @@ fn a_rebuild_from_a_log_with_a_no_tail_marker_keeps_no_older_copy_nor_hold() {
         let none = vec![LogRecord::TailFollowsThrough {
             prev_epoch: 2,
             through: 0,
+            whole: false,
         }];
         apply_rows(&side, 1, 3, 0, &[], &none);
         side
@@ -1885,6 +1892,7 @@ fn a_strand_after_a_no_tail_marker_was_applied_keeps_no_older_copy() {
     let none = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 2,
         through: 0,
+        whole: false,
     }];
     // (A copy-less replica applies the marker; nothing to drop yet.)
     apply_rows(&meta, 1, 3, 0, &[], &none);
@@ -1901,6 +1909,7 @@ fn a_strand_after_a_no_tail_marker_was_applied_keeps_no_older_copy() {
     let named = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 2,
         through: 9,
+        whole: false,
     }];
     apply_rows(&meta, 1, 3, 0, &[], &named);
     meta.set_holder_epoch(1);
@@ -1946,6 +1955,7 @@ fn the_claimant_applies_its_own_markers_drops_to_its_copies_and_holds() {
         &[LogRecord::TailFollowsThrough {
             prev_epoch: 2,
             through: 0,
+            whole: false,
         }],
     );
     assert_eq!(meta.member_copy(1).unwrap(), None);
@@ -1963,6 +1973,7 @@ fn the_claimant_applies_its_own_markers_drops_to_its_copies_and_holds() {
         &[LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through,
+            whole: false,
         }],
     );
     let (_, rows) = meta.member_copy_rows(1).unwrap().unwrap();
@@ -1997,6 +2008,7 @@ fn a_hole_is_retired_once_a_claim_follows_its_epoch() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 3,
+        whole: false,
     }];
     let applied = meta
         .apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
@@ -2038,6 +2050,7 @@ fn a_hole_below_a_kept_row_stays_across_a_restart_and_the_epoch_change() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 6,
+        whole: false,
     }];
     let applied = meta
         .apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
@@ -2097,6 +2110,7 @@ fn a_marker_without_tail_follows_drops_only_archive_rows() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 2,
         through: 9,
+        whole: false,
     }];
     apply_rows(&meta, 2, 3, 0, &[], &marker);
     assert_eq!(meta.member_copy_rows(1).unwrap().unwrap().1.len(), 1);
@@ -2574,6 +2588,7 @@ fn a_no_tail_proof_strands_only_the_epoch_it_names() {
     let marker = [LogRecord::TailFollowsThrough {
         prev_epoch: 2,
         through: 0,
+        whole: false,
     }];
     meta.apply_segment_rows(1, 3, 0, &[], &[], &marker, &TouchSet::default())
         .unwrap();
@@ -2603,6 +2618,7 @@ fn a_reship_spanning_segments_keeps_the_copies_it_has_not_named_yet() {
         LogRecord::TailFollowsThrough {
             prev_epoch: 2,
             through: 2,
+            whole: false,
         },
         LogRecord::TailOf {
             epoch: 2,
@@ -2640,6 +2656,7 @@ fn a_reship_does_not_wait_for_a_copy_past_the_sealed_prefix() {
         LogRecord::TailFollowsThrough {
             prev_epoch: 2,
             through: 1,
+            whole: false,
         },
         LogRecord::TailOf {
             epoch: 2,
@@ -2949,6 +2966,7 @@ fn a_row_the_log_decided_goes_though_no_reship_named_it() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 3,
+        whole: false,
     }];
     meta.apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
         .unwrap();
@@ -3111,6 +3129,7 @@ fn an_installed_ahead_marker_still_runs_the_marker_rules() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 1,
+        whole: false,
     }];
     streamed(&meta, 2, 1, 1, &marker);
     put(
@@ -3251,6 +3270,7 @@ fn an_installed_ahead_markers_through_is_noted_for_a_later_copy() {
     let marker = vec![LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 1,
+        whole: false,
     }];
     streamed(&meta, 2, 1, 1, &marker);
     apply_rows(&meta, 1, 2, 1, &[1], &marker);
@@ -3645,6 +3665,7 @@ fn a_claimant_is_judged_by_its_own_marker_as_every_replica() {
     let follows = |prev_epoch, through| LogRecord::TailFollowsThrough {
         prev_epoch,
         through,
+        whole: false,
     };
     let abandoned = |through_known| LogRecord::GroupAbandoned {
         epoch: 1,
@@ -3721,6 +3742,7 @@ fn a_gate_that_ran_leaves_no_marker_of_its_own() {
     let marker = [LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 0,
+        whole: false,
     }];
     meta.ack_own_marker(1, pos(2), &marker).unwrap();
     assert!(kept(1));
@@ -3741,6 +3763,7 @@ fn rows_of_the_journal_an_own_marker_abandons_are_queued_whoever_judges() {
     let follows = |prev_epoch, through| LogRecord::TailFollowsThrough {
         prev_epoch,
         through,
+        whole: false,
     };
     let abandoned = |through_known| LogRecord::GroupAbandoned {
         epoch: 1,

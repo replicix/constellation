@@ -190,6 +190,11 @@ fn reship_key(epoch: u64) -> String {
 fn through_key(epoch: u64) -> String {
     format!("member_through:{epoch}")
 }
+// - `member_whole:{e}`: one of those markers proved that nothing above was
+//   ever answered for (`whole`): the end stands
+fn whole_key(epoch: u64) -> String {
+    format!("member_whole:{epoch}")
+}
 // - `member_reshipped:{e}:{j}`: the log carried a re-ship of identity
 //   `(e, j)`; the value is the blake3 (hex) of the re-ship's transaction
 //   (`tx_end`: through its first outcome record and the inbox
@@ -441,6 +446,7 @@ fn no_tail_floor(records: &[LogRecord]) -> Option<u64> {
             LogRecord::TailFollowsThrough {
                 prev_epoch,
                 through: 0,
+                ..
             } => lo = Some(lo.map_or(*prev_epoch, |l| l.min(*prev_epoch))),
             LogRecord::TailFollowsThrough { .. }
             | LogRecord::TailFollows { .. }
@@ -508,7 +514,8 @@ pub(crate) fn note_log_tail_tx(
             LogRecord::TailFollowsThrough {
                 prev_epoch,
                 through,
-            } => changed |= kv_raise(tx, meta, &through_key(*prev_epoch), *through)?,
+                whole,
+            } => changed |= note_tail_end_tx(tx, meta, *prev_epoch, (*through, *whole))?,
             _ => {}
         }
     }
@@ -516,6 +523,62 @@ pub(crate) fn note_log_tail_tx(
         changed |= kv_raise(tx, meta, settled_below_key(), lo)?;
     }
     Ok(changed)
+}
+
+/// A marker says that the claim carries `epoch`'s tail as far as `through`. An end that was
+/// proven stays: what a later marker says above it is a fault, told and not taken.
+fn note_tail_end_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    (through, whole): (u64, bool),
+) -> Result<bool, MetaError> {
+    if let Some((end, true)) = tail_end_tx(&*tx, meta, epoch)? {
+        if through > end {
+            tracing::error!(
+                epoch,
+                end,
+                through,
+                "a marker of the log carries an epoch further than its proven end: a change that \
+                 nobody was answered for may stand in place of a confirmed one. Report this, with \
+                 the logs of all nodes"
+            );
+            #[cfg(any(test, feature = "test-util"))]
+            assert!(
+                END_PASSED_ALLOWED.get(),
+                "epoch {epoch} ends at {end}, and a marker says {through}"
+            );
+        }
+        return Ok(false);
+    }
+    let raised = kv_raise(tx, meta, &through_key(epoch), through)?;
+    if whole {
+        kv_set_tx(tx, &meta.local, &whole_key(epoch), "1");
+    }
+    Ok(raised || whole)
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static END_PASSED_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets a test on this thread apply a marker that passes a proven end.
+#[cfg(any(test, feature = "test-util"))]
+pub fn allow_a_passed_end_on_this_thread_for_tests() {
+    END_PASSED_ALLOWED.set(true);
+}
+
+/// How far the markers of the log carry `epoch`, and whether one of them proved that nothing
+/// above was ever answered for.
+fn tail_end_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+) -> Result<Option<(u64, bool)>, MetaError> {
+    let through = kv_u64(r, meta, &through_key(epoch))?;
+    let whole = kv_get_tx(r, &meta.local, &whole_key(epoch))?.is_some();
+    Ok(through.map(|through| (through, whole)))
 }
 
 /// The transaction `epoch`:`first`..`last`, which the log carries now as a re-ship and which `rest`
@@ -636,6 +699,7 @@ pub(crate) fn reship_progress_tx(
             LogRecord::TailFollowsThrough {
                 prev_epoch,
                 through,
+                ..
             } if *prev_epoch == epoch => {
                 announced = Some(announced.map_or(*through, |o| o.max(*through)));
             }
@@ -858,6 +922,7 @@ pub(crate) fn ident_ended_tx(
         LogRecord::TailFollowsThrough {
             prev_epoch,
             through,
+            ..
         } if *prev_epoch == epoch => Some(*through),
         _ => None,
     });
@@ -2593,6 +2658,7 @@ impl CarriedEnds {
                 LogRecord::TailFollowsThrough {
                     prev_epoch,
                     through,
+                    ..
                 } => (*prev_epoch, *through),
                 LogRecord::GroupAbandoned {
                     epoch,
@@ -2639,6 +2705,7 @@ pub(crate) fn member_rules_tx(
             LogRecord::TailFollowsThrough {
                 prev_epoch,
                 through,
+                ..
             } => {
                 through_of.insert(*prev_epoch, *through);
                 follows.insert(*prev_epoch);
@@ -3153,6 +3220,16 @@ impl Meta {
         Ok(false)
     }
 
+    /// How far the markers of the applied log carry `epoch`'s tail, and whether that end is
+    /// proven. `None`: no marker names the epoch.
+    ///
+    /// # Errors
+    /// The log's facts cannot be read.
+    pub fn log_tail_end(&self, epoch: u64) -> Result<Option<(u64, bool)>, MetaError> {
+        super::read_faults::check("log_tail_end")?;
+        tail_end_tx(&self.db.read_tx(), self, epoch)
+    }
+
     /// Whether the transaction `(epoch, jseq)` (by the identity a member
     /// keys it by) was retired by a `DropHeld` in the log.
     pub fn row_retired(&self, epoch: u64, jseq: u64) -> Result<bool, MetaError> {
@@ -3374,6 +3451,54 @@ mod release_tests {
         assert!(!meta.member_copy_touches(&key));
     }
 
+    /// The end that a marker proved stands: a later marker that says more is told, and not
+    /// taken. Without a proof the highest counts, as before.
+    #[test]
+    fn a_proven_end_stands() {
+        crate::allow_a_passed_end_on_this_thread_for_tests();
+        let meta = Meta::open_in_memory().unwrap();
+        let said = [
+            ((2, false), (2, false)),
+            ((4, false), (4, false)),
+            ((3, true), (4, true)),
+            ((9, false), (4, true)),
+            ((9, true), (4, true)),
+            ((0, true), (4, true)),
+        ];
+        assert_eq!(meta.log_tail_end(1).unwrap(), None);
+        for (seq, ((through, whole), end)) in (1..).zip(said) {
+            let marker = [LogRecord::TailFollowsThrough {
+                prev_epoch: 1,
+                through,
+                whole,
+            }];
+            let none = crate::TouchSet::default();
+            meta.apply_segment(seq, 1 + seq, &marker, &none).unwrap();
+            assert_eq!(
+                meta.log_tail_end(1).unwrap(),
+                Some(end),
+                "{through} {whole}"
+            );
+        }
+        assert_eq!(meta.log_tail_end(2).unwrap(), None);
+    }
+
+    /// In a test a marker that passes a proven end stops the run.
+    #[test]
+    #[should_panic(expected = "epoch 1 ends at 2, and a marker says 4")]
+    fn a_marker_that_passes_a_proven_end_is_a_fault() {
+        let meta = Meta::open_in_memory().unwrap();
+        for (seq, through) in [(1, 2), (2, 4)] {
+            let marker = [LogRecord::TailFollowsThrough {
+                prev_epoch: 1,
+                through,
+                whole: true,
+            }];
+            let none = crate::TouchSet::default();
+            meta.apply_segment(seq, 1 + seq, &marker, &none).unwrap();
+        }
+    }
+
     /// No two rows of a copy lie over each other, whoever puts them in which order: a
     /// hole takes only what is free, and a row with records takes its place from the
     /// holes. A copy so built is held by whoever adopts it, with every row in it.
@@ -3559,6 +3684,7 @@ mod release_tests {
         let records = [LogRecord::TailFollowsThrough {
             prev_epoch: 2,
             through: 4,
+            whole: false,
         }];
         let mut tx = meta.db.write_tx();
         member_rules_tx(
@@ -3675,6 +3801,7 @@ mod release_tests {
             let marker = [LogRecord::TailFollowsThrough {
                 prev_epoch: 1,
                 through: 3,
+                whole: false,
             }];
             let mut tx = meta.db.write_tx();
             let records: &[LogRecord] = if own {

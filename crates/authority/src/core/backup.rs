@@ -1100,6 +1100,13 @@ pub(crate) struct BackupState {
     pub(crate) kept: Option<super::kept::KeptFetch>,
     pub(crate) kept_union: Option<super::kept::KeptUnion>,
     pub(crate) kept_ready: Option<replicix_objcas::RenewalKey>,
+    /// The kept fetch for this lease found all that anybody was ever answered for of this
+    /// tenure ([`Core::kept_install`] alone sets it): the marker says that the tail is whole.
+    /// With the end of what it found.
+    pub(crate) whole: Option<(replicix_objcas::RenewalKey, Epoch, u64)>,
+    /// What the kept fetch for this lease did with the changes beyond the ends that the log
+    /// names, until the claim has won ([`Core::tell_beyond_ends`]).
+    pub(crate) beyond_ends: Option<(replicix_objcas::RenewalKey, super::BeyondEnds)>,
     pub(crate) kept_seen: Option<(Epoch, WaitMs)>,
     /// ADR-51 (S3): the claim waits for a roster read issued after
     /// `kept_seen` (`Action::RefreshRoster` is out): the lease it claims and
@@ -1140,6 +1147,8 @@ pub(crate) struct BackupState {
     /// one below the claim's, `tail_through` being the first's).
     pub(crate) gate_tails: Vec<(Epoch, u64)>,
     pub(crate) gate_tails_kept: bool,
+    /// The epoch of which `gate_tails` have all that was ever answered for.
+    pub(crate) gate_whole: Option<Epoch>,
     /// W6: the highest journal seq of each epoch that an extent this gate
     /// knows says is committed: the lease the claim read names it as an
     /// inherited tail, a fetch answered it (a source's hold or a union's
@@ -8602,6 +8611,7 @@ impl Core {
         self.bk.tail_through = 0;
         self.bk.gate_tails.clear();
         self.bk.gate_tails_kept = false;
+        self.bk.gate_whole = None;
         self.bk.gate_tails_from = 0;
         self.bk.gate_claimed.clear();
     }

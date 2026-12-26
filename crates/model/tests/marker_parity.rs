@@ -51,6 +51,7 @@ fn product_marker(e: u8, follows: Option<(u8, &[u8])>) -> Vec<LogRecord> {
     vec![LogRecord::TailFollowsThrough {
         prev_epoch: prev as u64,
         through: through as u64,
+        whole: false,
     }]
 }
 

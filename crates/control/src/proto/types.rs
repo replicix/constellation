@@ -2029,11 +2029,45 @@ pub struct ReshipStatus {
     /// epoch, its journal rows and what does not fit. Keep the state directory and stop
     /// the node, so that another one takes over. `null`: nothing.
     pub gate_shut: Option<String>,
+    /// Changes that a takeover of this node left out since the daemon started: the first
+    /// ones, by their place.
+    #[serde(default)]
+    pub left_out: Vec<LeftOutStatus>,
     /// The longest one takeover's re-ship held the store's writer lock
     /// (ms).
     pub duration_ms_max: u64,
     /// The sync after a re-ship's commit failed (the re-ship stood).
     pub sync_failed: u64,
+}
+
+/// A change that a takeover found and did not carry over: it lies beyond the proven end of its
+/// epoch.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LeftOutStatus {
+    pub epoch: u64,
+    /// Its numbers in that epoch's journal.
+    pub first: u64,
+    pub last: u64,
+    /// The nodes that had it.
+    pub nodes: Vec<u64>,
+    /// What it changes: paths, or inode numbers where no path is known.
+    pub paths: Vec<String>,
+}
+
+impl LeftOutStatus {
+    /// One line for a person.
+    pub fn line(&self) -> String {
+        let nodes: Vec<String> = self.nodes.iter().map(u64::to_string).collect();
+        format!(
+            "a takeover left out a change of {} (numbers {} to {}, found at node {}): it lies \
+             beyond the proven end of epoch {}; compare the file",
+            self.paths.join(", "),
+            self.first,
+            self.last,
+            nodes.join(", "),
+            self.epoch
+        )
+    }
 }
 
 /// Plan 30 §M3a: this node's speculation log (`constellation_meta::
@@ -5463,6 +5497,22 @@ mod tests {
         round_trip(&shorthand);
         round_trip(&spelled_out);
         round_trip(&plain);
+    }
+
+    #[test]
+    fn a_left_out_change_is_named_without_a_verdict() {
+        let change = LeftOutStatus {
+            epoch: 2,
+            first: 3,
+            last: 4,
+            nodes: vec![2, 5],
+            paths: vec!["/a/b".into()],
+        };
+        assert_eq!(
+            change.line(),
+            "a takeover left out a change of /a/b (numbers 3 to 4, found at node 2, 5): it lies \
+             beyond the proven end of epoch 2; compare the file"
+        );
     }
 
     #[test]

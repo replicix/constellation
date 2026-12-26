@@ -739,7 +739,7 @@ stay in a key range of the `backup_tail` keyspace of their own, apart from
 the tail the node holds as a backup, until the archive carries them: the log
 carries a re-shipped transaction's identity (`TailOf`), a marker's
 `TailFollowsThrough { prev_epoch, through }` drops the rows the sealer's hold
-did not reach, and `GroupAbandoned` hands them to the replay queue. A claimant fills the range
+did not reach (with `whole`, no later claim carries them either), and `GroupAbandoned` hands them to the replay queue. A claimant fills the range
 with the members' kept copies of the tenure it takes over before it serves
 ([ADR-51](DECISIONS.md#adr-51-a-takeover-collects-the-tenures-kept-rows-before-it-serves)). No type is
 renamed for the vocabulary.

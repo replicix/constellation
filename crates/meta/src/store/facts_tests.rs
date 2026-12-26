@@ -213,6 +213,7 @@ fn every_kind_of_tail_and_stream_row_is_carried() {
         "member_settled_below",
         "member_shipped:3",
         "member_through:3",
+        "member_whole:3",
         "retired:3:9",
         "trim_mark:0000000000000003:00000001",
         "trims_upto:0000000000000003",
@@ -634,6 +635,7 @@ fn a_publish_waits_for_the_marker_and_for_a_drop() {
     let marker = LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 0,
+        whole: false,
     };
     let drop = LogRecord::DropHeld {
         ino: 5,

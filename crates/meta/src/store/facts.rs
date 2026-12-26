@@ -71,7 +71,7 @@ pub(crate) fn whole_tx(r: &impl Readable, meta: &Meta) -> Result<bool, MetaError
 }
 
 /// The `local` rows a commit carries, by key prefix.
-const CARRIED: [&[u8]; 18] = [
+const CARRIED: [&[u8]; 19] = [
     b"deleg_fill:",
     b"deleg_log_idx:",
     b"deleg_void_cut:",
@@ -85,6 +85,7 @@ const CARRIED: [&[u8]; 18] = [
     b"member_settled_below",
     b"member_shipped:",
     b"member_through:",
+    b"member_whole:",
     b"req_floor:",
     b"retired:",
     // (`store::trims`: what this store trimmed, or does not know of.)
@@ -311,6 +312,7 @@ fn variants_read() -> Result<BTreeSet<u8>, MetaError> {
         LogRecord::TailFollowsThrough {
             prev_epoch: 0,
             through: 0,
+            whole: false,
         },
         LogRecord::GroupAbandoned {
             epoch: 0,

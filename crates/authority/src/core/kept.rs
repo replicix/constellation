@@ -35,13 +35,13 @@
 use super::copies::{is_hole, merge_copies, same_place, Diverged};
 use super::lease::Plan;
 use super::seal_tail::{FetchedTail, KeptFields, KeptSeal};
-use super::Core;
+use super::{BeyondEnds, Core, LeftOut, LEFT_OUT_SHOWN};
 use crate::action::{Action, S3Op};
 use crate::event::{PeerMsg, SealRefusal};
 use crate::ids::{Epoch, NodeId, Now, OpId, TimerId};
 use crate::replica::Replica;
 use constellation_meta::{BackupRole, BackupTx, TailAppend};
-use replicix_objcas::Lease;
+use replicix_objcas::{AckPolicy, Lease};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One source's answer about one stream epoch, batch by batch.
@@ -143,6 +143,21 @@ pub(crate) struct KeptUnion {
     pub answers: BTreeMap<(usize, NodeId, Epoch), KeptAnswer>,
     pub partial: bool,
     pub force: bool,
+}
+
+impl KeptUnion {
+    /// Whether nobody was answered for what lies above the last row of the tenure that it has.
+    /// (Without a backup the holder alone may have rows that it answered for. Not of this node's
+    /// own tenure, which it asks others only for a part of; nor if a node was given up, or
+    /// retired and not asked.)
+    pub(super) fn proves_end(&self) -> bool {
+        !self.partial
+            && !self.force
+            && self.prev.ack_policy == AckPolicy::Backup
+            && !self.prev.backups.is_empty()
+            && !self.targets[0].own
+            && self.prev.retired.is_empty()
+    }
 }
 
 impl Core {
@@ -284,6 +299,7 @@ impl Core {
             self.bk.kept_roster_wait = Some((prev, timer));
             return;
         }
+        self.bk.whole = None;
         let targets = Self::kept_targets(&prev, me);
         let mut sources: BTreeSet<NodeId> = self.roster.kept_sources(me);
         for t in &targets {
@@ -708,7 +724,8 @@ impl Core {
         let whole = |n: &NodeId| {
             done.contains(n) && said(n).is_some_and(|a| a.short.is_none() && !a.txs.is_empty())
         };
-        let mut short = done.iter().filter_map(said).filter(|a| a.short.is_some());
+        let proven = proven_end(t.tenure.1, replica);
+        let mut short = (done.iter().filter_map(said)).filter(|a| a.short.is_some());
         let filled = match &t.union {
             Some((_, through)) if *through > 0 => {
                 done.iter().filter_map(said).any(|a| a.through >= *through)
@@ -721,7 +738,7 @@ impl Core {
         }
         let through = t.union.as_ref().map_or(0, |(_, through)| *through);
         let end = Self::kept_follow(&k.targets, &k.answers, ti, replica);
-        short.any(|a| end.is_none_or(|end| end < Self::kept_tip(a).max(through)))
+        short.any(|a| end.is_none_or(|end| end < Self::kept_tip(a).max(through).min(proven)))
     }
 
     /// The last row that a backup with a gap stored.
@@ -748,7 +765,8 @@ impl Core {
         };
         let own = |a: &KeptAnswer| !a.sealed.iter().any(|(e, s)| *e == epoch && *s != holder);
         let answers = || answers.iter().filter(of).map(|(_, a)| a);
-        let mut end = answers().filter_map(|a| a.short).min()?.saturating_sub(1);
+        let short = answers().filter_map(|a| a.short).min()?;
+        let mut end = short.saturating_sub(1);
         let mut rows: Vec<(u64, u64)> = answers()
             .flat_map(|a| {
                 let filling = a.txs.iter().filter(|_| own(a));
@@ -1030,11 +1048,67 @@ impl Core {
                     .collect(),
             );
         }
-        let tails = self.kept_tails_readopted(prev, replica);
+        let tails = self
+            .kept_tails_readopted(prev, replica)
+            .and_then(|tails| self.up_to_proven_ends(tails, replica));
         if tails.is_none() {
             self.stats.kept_readopt_unreadable += 1;
         }
         tails
+    }
+
+    /// Those of `epochs` of which the log proves where they end, and the ends: nothing above
+    /// was ever answered for, and no claim carries it. `None`: unreadable, and the claim ends.
+    pub(super) fn proven_ends(
+        &self,
+        epochs: impl Iterator<Item = Epoch>,
+        replica: &dyn Replica,
+    ) -> Option<BTreeMap<Epoch, u64>> {
+        let mut ends = BTreeMap::new();
+        for epoch in epochs {
+            match replica.log_tail_end(epoch) {
+                Ok(Some((end, true))) => {
+                    ends.insert(epoch, end);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(
+                        node = self.cfg.node_id,
+                        epoch,
+                        %error,
+                        "how far the log carries an epoch could not be read: the claim ends"
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(ends)
+    }
+
+    /// `tails` without what lies above a proven end ([`Self::proven_ends`]).
+    pub(super) fn up_to_proven_ends(
+        &self,
+        tails: Vec<(Epoch, u64)>,
+        replica: &dyn Replica,
+    ) -> Option<Vec<(Epoch, u64)>> {
+        let ends = self.proven_ends(tails.iter().map(|t| t.0), replica)?;
+        let cut =
+            |(e, through): (Epoch, u64)| (e, ends.get(&e).map_or(through, |end| through.min(*end)));
+        Some(tails.into_iter().map(cut).filter(|t| t.1 > 0).collect())
+    }
+
+    /// The same for the tails that this claim fetched, before its lease names one of them.
+    pub(super) fn cut_fetched_at_proven_ends(&mut self, replica: &dyn Replica) -> bool {
+        let epochs = self.bk.fetched.iter().map(|f| f.epoch);
+        let Some(ends) = self.proven_ends(epochs, replica) else {
+            return false;
+        };
+        for f in &mut self.bk.fetched {
+            f.through = ends
+                .get(&f.epoch)
+                .map_or(f.through, |end| f.through.min(*end));
+        }
+        true
     }
 
     /// A kept row as the merge reads it: a hole if a `DropHeld` of the log retired
@@ -1067,6 +1141,41 @@ impl Core {
                     "whether a kept row was rolled back could not be read: the attempt ends"
                 );
                 None
+            }
+        }
+    }
+
+    /// The epoch whose end the claim of `prev` proves, if its gate carries all that the fetch
+    /// found of it.
+    pub(super) fn proven_by_claim(&mut self, prev: Option<&Lease>) -> Option<Epoch> {
+        let (key, epoch, end) = self.bk.whole.take()?;
+        let carried = self.bk.gate_tails.iter().find(|(e, _)| *e == epoch);
+        let through = carried.map_or(0, |(_, through)| *through);
+        (key == prev?.renewal_key() && through >= end).then_some(epoch)
+    }
+
+    /// The claim of `prev` has won: what it left out is counted, and told in the log and in
+    /// `status`.
+    pub(super) fn tell_beyond_ends(&mut self, prev: &Lease) {
+        let Some((key, beyond)) = self.bk.beyond_ends.take() else {
+            return;
+        };
+        if key != prev.renewal_key() {
+            return;
+        }
+        self.stats.rows_past_proven_end += beyond.past_proven;
+        self.stats.rows_past_unproven_end += beyond.past_unproven;
+        for (place, left_out) in beyond.left_out {
+            tracing::warn!(
+                node = self.cfg.node_id,
+                ?place,
+                ?left_out,
+                "the takeover left out a change beyond the proven end of its epoch \
+                 (epoch, first number, last)"
+            );
+            let shown = &mut self.ship.left_out;
+            if shown.len() < LEFT_OUT_SHOWN || shown.contains_key(&place) {
+                shown.insert(place, left_out);
             }
         }
     }
@@ -1110,7 +1219,22 @@ impl Core {
         // The first number of each epoch that no answer covers and the log lacks.
         let mut lacking: Vec<(Epoch, u64)> = Vec::new();
         let mut forced = false;
+        let ends: Result<BTreeMap<Epoch, (u64, bool)>, _> = (epochs.iter())
+            .filter_map(|e| Some(replica.log_tail_end(*e).transpose()?.map(|end| (*e, end))))
+            .collect();
+        let ends = match ends {
+            Ok(ends) => ends,
+            Err(error) => {
+                self.stats.kept_install_unreadable += 1;
+                tracing::error!(node = me, %error, "how far the log carries an epoch could not be read: the attempt ends");
+                self.end_tail_fetch_attempt(now, replica, out);
+                return false;
+            }
+        };
+        // The changes above the proven end of an epoch, by their place.
+        let mut past_end: BTreeMap<(Epoch, u64, u64), (&BackupTx, Vec<NodeId>)> = BTreeMap::new();
         for e in &epochs {
+            let proven = ends.get(e).filter(|(_, whole)| *whole).map(|(end, _)| *end);
             let mut copies: Vec<(NodeId, BackupTx)> = Vec::new();
             let mut holes: BTreeSet<u64> = BTreeSet::new();
             // Another node has the change that a backup lost: what that one stored above it
@@ -1139,8 +1263,30 @@ impl Core {
                         keepers.entry(*e).or_default().insert(*node);
                     }
                     let end = follow[ti].unwrap_or(0);
-                    let loose = a.loose.iter().filter(|t| t.last <= end);
+                    let beyond = |t: &BackupTx| proven.is_some_and(|proven| t.first > proven);
+                    let loose = a.loose.iter().filter(|t| t.last <= end || beyond(t));
                     for tx in a.txs.iter().chain(loose) {
+                        // (Nobody was answered for it. If it was asked for again, that ran as
+                        // another change, which this one must not take the place of.)
+                        if proven.is_some_and(|end| tx.first > end) {
+                            // (One that the log has is not left out: it was shipped ahead of
+                            // one that was held back.)
+                            let seqs = (tx.first, tx.last);
+                            let logged = tx.records.is_empty()
+                                || replica.log_has_row(*e, seqs).unwrap_or_else(|error| {
+                                    tracing::error!(node = me, epoch = e, ?seqs, %error, "whether the log has a change could not be read");
+                                    false
+                                });
+                            if !logged {
+                                let place = (*e, tx.first, tx.last);
+                                past_end
+                                    .entry(place)
+                                    .or_insert((tx, Vec::new()))
+                                    .1
+                                    .push(*node);
+                            }
+                            continue;
+                        }
                         // ADR-59 part B (D2): a copy of a transaction a
                         // `DropHeld` of the log retired is a hole, as a member
                         // that applied the record serves it: its span, which a
@@ -1260,6 +1406,23 @@ impl Core {
                 past_gap += above.len();
             }
             merged_by_epoch.insert(*e, merged);
+        }
+        let mut beyond = BeyondEnds::default();
+        for ((e, first, last), (tx, mut nodes)) in past_end {
+            nodes.sort_unstable();
+            nodes.dedup();
+            let left_out = LeftOut {
+                nodes,
+                paths: replica.paths_of_records(&tx.records),
+            };
+            beyond.past_proven += 1;
+            beyond.left_out.insert((e, first, last), left_out);
+        }
+        // (Above an end without a proof a change may have been answered for: it is carried.)
+        for (e, (end, _)) in ends.iter().filter(|(_, (_, whole))| !whole) {
+            let rows = merged_by_epoch.get(e).into_iter().flatten();
+            let above = rows.filter(|t| t.first > *end && !t.records.is_empty());
+            beyond.past_unproven += above.count() as u64;
         }
         // The source of a stream with rows owns its epoch's tail (a hold
         // handed to a transferee journaled under the epoch above the
@@ -1415,6 +1578,7 @@ impl Core {
                 "kept rows lie past a seq no source covers: not carried"
             );
         }
+        let proves = u.proves_end() && self.bk.abandoned_claim.is_none();
         let prev = u.prev;
         // One entry per epoch with rows; with none anywhere nothing is
         // installed (the claim goes on as one with no tail to carry: its
@@ -1502,7 +1666,13 @@ impl Core {
         // source answered (`--force` with `past_gap`): without the record the
         // keepers read the copies past the cut as never committed and drop
         // them, instead of queueing them to replay by rid.
-        if u.partial || forced || (u.force && past_gap > 0) {
+        let gave_up = u.partial || forced || (u.force && past_gap > 0);
+        let epoch = u.targets[0].tenure.1;
+        let end = self.bk.fetched.iter().find(|f| f.epoch == epoch);
+        let end = end.map_or(0, |f| f.through);
+        self.bk.whole = proves.then_some((prev.renewal_key(), epoch, end));
+        self.bk.beyond_ends = Some((prev.renewal_key(), beyond));
+        if gave_up {
             let e = u.targets[0].tenure.1;
             self.stats.kept_abandoned += 1;
             self.stats.groups_abandoned += 1;
@@ -1526,6 +1696,19 @@ impl Core {
         self.bk.group_wait = None;
         self.bk.kept_ready = Some(prev.renewal_key());
         true
+    }
+}
+
+/// The end of `epoch` that the log proves: no claim waits for what lies above. (Unreadable: as if
+/// there were none, so the claim waits.)
+fn proven_end(epoch: Epoch, replica: &dyn Replica) -> u64 {
+    match replica.log_tail_end(epoch) {
+        Ok(Some((end, true))) => end,
+        Ok(_) => u64::MAX,
+        Err(error) => {
+            tracing::error!(epoch, %error, "how far the log carries an epoch could not be read");
+            u64::MAX
+        }
     }
 }
 

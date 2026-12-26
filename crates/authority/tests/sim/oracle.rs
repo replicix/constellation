@@ -3285,6 +3285,7 @@ pub(super) fn older_rows(o: &Oracles, by: NodeId, payload: &[u8]) -> OlderRows {
             LogRecord::TailFollowsThrough {
                 prev_epoch,
                 through: end,
+                ..
             } => {
                 through.insert(*prev_epoch, *end);
             }
@@ -6406,6 +6407,7 @@ mod tests {
         let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
             prev_epoch,
             through,
+            whole: false,
         };
         let given_up = |epoch, through_known| LogRecord::GroupAbandoned {
             epoch,

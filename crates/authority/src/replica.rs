@@ -534,6 +534,12 @@ pub trait Replica {
     /// W6: `seq` of `epoch`'s journal lies in the extent of a transaction an
     /// applied segment of the log re-shipped (`TailOf { jseq..=last }`).
     fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError>;
+    /// Whether the log has the row `first..=last` of `epoch`'s own journal, also after a restart
+    /// (`Meta::log_has_row`).
+    fn log_has_row(&self, epoch: Epoch, seqs: (u64, u64)) -> Result<bool, MetaError>;
+    /// How far the log's markers carry `epoch`'s tail, and whether that end is proven
+    /// (`Meta::log_tail_end`).
+    fn log_tail_end(&self, epoch: Epoch) -> Result<Option<(u64, bool)>, MetaError>;
     /// The log is proved to carry `epoch`'s journal through `through`
     /// (`Meta::log_carries_through`).
     fn log_carries_through(&self, epoch: Epoch, through: u64) -> Result<bool, MetaError>;
@@ -977,6 +983,8 @@ pub trait Replica {
     fn namespace(&self) -> &dyn constellation_meta::delegation::Namespace;
     /// `ino`'s path from the root.
     fn path_of(&self, ino: Ino) -> Result<String, MetaError>;
+    /// `Meta::paths_of_records`.
+    fn paths_of_records(&self, records: &[LogRecord]) -> Vec<String>;
     /// Whether the metadata tree has dirty keys to publish.
     fn has_dirty(&self) -> bool;
 
@@ -1958,6 +1966,14 @@ impl Replica for Meta {
         Meta::log_names_seq(self, epoch, seq)
     }
 
+    fn log_has_row(&self, epoch: Epoch, seqs: (u64, u64)) -> Result<bool, MetaError> {
+        Meta::log_has_row(self, epoch, seqs)
+    }
+
+    fn log_tail_end(&self, epoch: Epoch) -> Result<Option<(u64, bool)>, MetaError> {
+        Meta::log_tail_end(self, epoch)
+    }
+
     fn log_carries_through(&self, epoch: Epoch, through: u64) -> Result<bool, MetaError> {
         Meta::log_carries_through(self, epoch, through)
     }
@@ -2690,6 +2706,10 @@ impl Replica for Meta {
 
     fn namespace(&self) -> &dyn constellation_meta::delegation::Namespace {
         self
+    }
+
+    fn paths_of_records(&self, records: &[LogRecord]) -> Vec<String> {
+        Meta::paths_of_records(self, records)
     }
 
     fn path_of(&self, ino: Ino) -> Result<String, MetaError> {

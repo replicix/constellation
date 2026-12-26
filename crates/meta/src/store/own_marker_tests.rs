@@ -150,6 +150,7 @@ fn case(seed: u64) -> Case {
                 0..=2 => records.push(LogRecord::TailFollowsThrough {
                     prev_epoch,
                     through,
+                    whole: false,
                 }),
                 3 => records.push(LogRecord::TailFollows { prev_epoch }),
                 _ => {}
@@ -437,6 +438,7 @@ fn compare(case: &Case) -> Result<(), String> {
                 records: vec![LogRecord::TailFollowsThrough {
                     prev_epoch: last.epoch,
                     through: 1,
+                    whole: false,
                 }],
             };
             for meta in [&claimant, &replica] {
@@ -525,6 +527,7 @@ fn gate_and_replica(held: impl Fn(&Meta)) -> [Meta; 2] {
         records: vec![LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through: 9,
+            whole: false,
         }],
     };
     let [claimant, replica] = [(); 2].map(|()| Meta::open_in_memory().expect("open"));
@@ -652,6 +655,7 @@ fn a_gate_with_a_tail_applies_the_marker_of_the_claim_before() {
             let mut records = vec![LogRecord::TailFollowsThrough {
                 prev_epoch: 1,
                 through: THROUGH,
+                whole: false,
             }];
             if abandon {
                 records.push(LogRecord::GroupAbandoned {
@@ -736,6 +740,7 @@ fn without_a_kept_marker_a_publish_asks_no_writer() {
         records: vec![LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through: 9,
+            whole: false,
         }],
     };
     ack(&meta, 1, &marker);

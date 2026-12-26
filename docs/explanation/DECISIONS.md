@@ -4842,6 +4842,45 @@ lease shape.
   that `through_known`, and what the missing member kept above it replays by rid
   when the member returns (the alternative, retiring it, loses its rows
   silently).
+- **A proven end stands.** A change can sit unconfirmed at one backup only. If that
+  node is down at a takeover, the claim goes on without the change, the client asks
+  again, and the request runs a second time in the new tenure, behind what was
+  confirmed meanwhile. The claim's marker names how far it carries the old epoch
+  (`TailFollowsThrough`), and says `whole` if nothing above was ever answered for:
+  the lease lists a backup group, the kept phase ended by its own rules, and nobody
+  was given up, forced or retired. Anything else says `false`, also a marker that is
+  worked out again after a restart. A later claim whose lease still names the old
+  tail can meet the first try at the node that has come back. It leaves out all rows
+  whose place in the epoch's journal is above a proven end, before it looks for gaps,
+  counts them (`rows_past_proven_end`), and names them in the log and in `status`; no lease, gate or marker of it
+  goes further than that end. The end comes from the log, never from the lease. `status` can name a
+  change that the log has under another identity (a carried row, a delegate's row that was sent
+  again), and does not name one that only the claimant's own store has. (Before, the claim
+  carried the first try, and then skipped the confirmed second one as done already: a
+  confirmed change was replaced by an older one.) A marker that passes a proven end
+  is a fault: it is logged and the end stays. A row above an
+  end without a proof may have been answered for and is carried as before
+  (`rows_past_unproven_end`). Open there, all as before this rule:
+  - *The first try above an unproven end.* If a later epoch of the same claim has the
+    repeat of the request, the first try is carried and the repeat skipped as done, though
+    the repeat may be what the client was answered for.
+  - *The repeat was refused*, or *the first try is a delegate's row*: the same, and it is
+    not even known which of the two counts.
+  - *The late row above an unproven end.* It runs after later confirmed changes of the new
+    tenure that are in the log already. The claim can wait for it, or keep it aside, only
+    once nodes keep such rows: today every node drops its copy when it applies the marker,
+    so a wait would lose the row.
+  - *The repeat is in the log, and its outcome was trimmed there.* The first try is not
+    recognised as done and is carried.
+
+  Open in the proof itself: *a holder that lost rows in a power cut and answers as if it
+  had them all*. The claim then misses a confirmed row, as before, and its marker calls the
+  end proven all the same, so a later claim leaves that row out where it might have carried it.
+  Open, and older than this rule: *a hold that was handed over, then an abandon that names
+  the epoch before it*. If nobody who answers knows of the receiver's epoch, the claim lands
+  in that same epoch. The receiver's rows and the new tenure's then share one epoch and its
+  numbers, and confirmed changes of the receiver can be lost: a later claim may diverge and
+  stop, take them for the tenure's own, or prove the end without them and leave them out.
 - **A hole takes free seqs only.** A record-less span (a hole) says of its seqs
   that they left the journal it was copied from, not that the log has them: a
   deposition moves committed rows out of the journal into the node's member copy.

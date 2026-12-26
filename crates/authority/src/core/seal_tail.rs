@@ -1830,12 +1830,7 @@ impl Core {
             }
         }
         let hold = self.gate_hold(role.epoch, replica);
-        Some(
-            (hold > 0)
-                .then_some((role.epoch, hold))
-                .into_iter()
-                .collect(),
-        )
+        self.up_to_proven_ends(vec![(role.epoch, hold)], replica)
     }
 
     /// `prev` is this node's own lease, and this node sealed its epoch.
