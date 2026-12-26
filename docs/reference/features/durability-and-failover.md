@@ -939,8 +939,11 @@ A shutdown that has rows to ship and finds its lease too close to the end to
 ship under it (within the expiry margin: the renewal was late) renews it first,
 in the same epoch. When the CAS loses, the lease is read once: with nothing but
 another node's wish for the lease (`wanted_by`) or this node's own change of the
-backup set or a mark added, the CAS goes once more and keeps both. In every
-other case nothing is shipped: the rows stay on
+backup set or a mark added, the CAS goes once more and keeps both. It renews a
+lease that is due for renewal also before it waits for a delegate it is
+recalling: only a root with a usable lease can take the delegate's last rows.
+(Where that renewal fails with time left on the lease, it goes on under it.) In
+every other case nothing is shipped: the rows stay on
 this node's disk for its next start, and the unmount does not answer clean.
 
 The floor survives a restart (plan 43 C7a, Appendix B row 14). It counts

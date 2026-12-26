@@ -26753,11 +26753,8 @@ mod locks {
     }
 
     /// A root recalling generation 7 (to node 3) of the subtree holding
-    /// `turn.lock`, whose window ends 5 s from now; an operator's flush
-    /// asked for the lease's release, driven to where it stops. The
-    /// recall's request id, the flush's control op, the file, what the
-    /// drive saw.
-    fn release_during_recall() -> (Harness, OpId, OpId, Ino, Driven) {
+    /// `turn.lock`. The recall's request id and the file.
+    fn root_recalling() -> (Harness, OpId, Ino) {
         let mut h = Harness::new(1);
         h.core.cfg.delegation = true;
         h.core.cfg.p2p = true;
@@ -26776,6 +26773,15 @@ mod locks {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no recall sent: {out:?}"));
+        (h, recall, f)
+    }
+
+    /// [`root_recalling`], whose window ends 5 s from now; an operator's flush
+    /// asked for the lease's release, driven to where it stops. The
+    /// recall's request id, the flush's control op, the file, what the
+    /// drive saw.
+    fn release_during_recall() -> (Harness, OpId, OpId, Ino, Driven) {
+        let (mut h, recall, f) = root_recalling();
         h.core.dw.set_until_for_tests(7, w(h.now.plus(5_000)));
         let flush = OpId(9);
         let out = h.step(Event::Control {
@@ -26862,6 +26868,94 @@ mod locks {
         assert!(d.done.contains(&(flush, true)), "{:?}", d.done);
         assert_eq!(h.core.stats.deleg_release_wait_bound, 0);
         assert!(h.core.dl.release_wait.is_none());
+    }
+
+    /// Node 1 unmounts while it recalls generation 7, `left` ms before its lease
+    /// ends, and gets `lost` as the answers of its renewal, if any. It waits for
+    /// the delegate, whose answer comes 400 ms later, ends the generation, ships
+    /// that and releases.
+    fn unmount_during_recall(left: u64, lost: Vec<S3Result>) {
+        let what = format!("{left} {lost:?}");
+        let (mut h, _recall, _f) = root_recalling();
+        // Nothing of its own to ship (that renews the lease as well).
+        constellation_meta::MetaStore::ack_journal(&h.meta, Replica::journal_tip(&h.meta)).unwrap();
+        h.advance(10_000 - left);
+        h.core.dw.set_until_for_tests(7, w(h.now.plus(5_000)));
+        let stop = OpId(9);
+        let mut out = h.step(Event::Control {
+            op: stop,
+            req: Control::Shutdown,
+        });
+        if !lost.is_empty() {
+            let op = (out.iter())
+                .find_map(|a| match a {
+                    Action::UploadDirtyChunks { op, .. } => Some(*op),
+                    _ => None,
+                })
+                .expect("no upload");
+            let result = UploadResult::Done { held: 0 };
+            out = h.step(Event::UploadsDone { op, result });
+        }
+        for result in lost {
+            let [(op, S3Op::LeaseSwap { .. } | S3Op::LeaseGet)] = s3_ops(&out)[..] else {
+                panic!("{what}: {out:?}");
+            };
+            out = h.step(Event::S3 { op, result });
+        }
+        let d = drive_job(&mut h, out);
+        assert!(!d.released && d.done.is_empty(), "{what}: no wait");
+        assert_eq!(h.core.stats.deleg_release_waits, 1, "{what}");
+        h.advance(400);
+        let out = release_answer(
+            &mut h,
+            3,
+            7,
+            constellation_meta::locks::LockHandback {
+                carry: Vec::new(),
+                grants: Vec::new(),
+                floor: Position::ZERO,
+                barrier: 0,
+                rows: Vec::new(),
+            },
+        );
+        assert_eq!(cuts_of_7(&h), vec![1], "{what}: it goes on");
+        let d = drive_job(&mut h, out);
+        assert!(d.puts > 0, "{what}: the cut was not shipped");
+        assert!(d.released, "{what}: not released");
+        assert!(d.done.contains(&(stop, true)), "{what}: {:?}", d.done);
+        assert_eq!(h.core.stats.deleg_release_wait_bound, 0, "{what}");
+        assert_eq!(h.core.stats.lease_renewals_at_stop, 1, "{what}");
+    }
+
+    /// The same wait in an unmount whose lease is within its expiry margin, or
+    /// will be before the delegate has answered: such a root took no row of the
+    /// delegate and ended nothing, the wait ran to its bound, and the
+    /// delegate's rows stayed on the delegate. The unmount renews the lease
+    /// before it waits.
+    #[test]
+    fn an_unmounts_wait_for_a_recall_has_a_lease_that_ends_it() {
+        let margin = Harness::new(1).core.cfg.expiry_margin_ms;
+        for left in [margin, margin + 200] {
+            unmount_during_recall(left, Vec::new());
+        }
+    }
+
+    /// The renewal before the wait fails while the lease has seconds left: the
+    /// unmount goes on under it.
+    #[test]
+    fn an_unmounts_wait_for_a_recall_needs_no_renewal_that_lands() {
+        let left = Harness::new(1).core.cfg.expiry_margin_ms + 3_000;
+        let conflict = || S3Result::LeasePut(Err(CasFailure::Conflict));
+        for lost in [
+            vec![S3Result::LeasePut(Err(CasFailure::NotSent))],
+            vec![S3Result::LeasePut(Err(CasFailure::Failed("down".into())))],
+            vec![
+                conflict(),
+                S3Result::LeaseGet(Err(crate::event::S3Failure("down".into()))),
+            ],
+        ] {
+            unmount_during_recall(left, lost);
+        }
     }
 
     /// The release after the recalls reads the journal for the cuts it must

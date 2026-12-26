@@ -6740,6 +6740,9 @@ impl Core {
             Ok(false) if self.stop_flush_lease_over(now, replica) => {
                 self.stop_flush_renews(now, replica, out);
             }
+            Ok(false) if self.stop_flush_wait_needs_lease(now) => {
+                self.stop_flush_renewal(now, out);
+            }
             Ok(false) => {
                 let holder = self.lease.ship_epoch(now, &self.cfg);
                 let ready = holder.is_some() && self.own_markers_applied(replica);
@@ -6872,6 +6875,20 @@ impl Core {
             && !matches!(replica.journal_is_empty(), Ok(true))
     }
 
+    /// The release of a shutdown flush is about to wait for a generation being
+    /// recalled (`release_recall_waits`), and a renewal of the lease is due.
+    /// Only a usable lease takes the delegate's last rows and ends the
+    /// generation, and no round renews it during the wait. (Once: where the
+    /// wait outlasts the lease all the same, the generation stays with its
+    /// delegate and rows of its end stay here, and the unmount is not clean.)
+    fn stop_flush_wait_needs_lease(&self, now: Now) -> bool {
+        self.job_is_stop_flush()
+            && self.stop_flush_renewals() == 0
+            && self.lease.gate.is_none()
+            && self.renew_due(now)
+            && !self.gens_being_recalled().is_empty()
+    }
+
     /// Renews the lease of [`Self::stop_flush_lease_over`] by the ordinary CAS
     /// over the object it holds: where that lands nobody has taken over, and the
     /// rows ship in the same epoch. If it does not land, or the renewed lease is
@@ -6906,7 +6923,7 @@ impl Core {
         self.issue_renew(now, false, out);
     }
 
-    /// S3 answered the renewal of [`Self::stop_flush_renews`] or the read after
+    /// S3 answered the renewal of [`Self::stop_flush_renewal`] or the read after
     /// it. The first CAS that lost is followed by one read: another node's name
     /// in `wanted_by` changes the object too, and so does this node's own change
     /// of the backup set or a mark, sent before the flush. Neither is a takeover.
@@ -6949,10 +6966,24 @@ impl Core {
                 self.stop_flush_renewal(now, out);
                 return;
             }
+            // Not renewed, but nothing says that it is not this node's any more:
+            // with time left (the renewal was for the wait,
+            // `stop_flush_wait_needs_lease`) the flush goes on under it.
+            (answer @ (S3Result::LeasePut(Err(_)) | S3Result::LeaseGet(Err(_))), Some(_))
+                if self.lease.usable(now, &self.cfg) =>
+            {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    ?answer,
+                    "the lease was not renewed before the wait for a recalled delegation"
+                );
+                self.flush_continue(now, 0, replica, out);
+                return;
+            }
             (answer, _) => tracing::warn!(
                 node = self.cfg.node_id,
                 ?answer,
-                "the lease ran out before the last flush and was not renewed: nothing is shipped"
+                "the lease was not renewed before the last flush: the flush ends here"
             ),
         }
         self.finish_flush_job(now, false, replica, out);

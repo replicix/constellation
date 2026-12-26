@@ -15987,13 +15987,7 @@ impl Core {
         {
             return BTreeSet::new();
         }
-        let gens: BTreeSet<u64> = self
-            .dl
-            .gens
-            .iter()
-            .filter(|(_, g)| !g.ended && g.recall != RecallPhase::None)
-            .map(|(g, _)| *g)
-            .collect();
+        let gens = self.gens_being_recalled();
         if gens.is_empty() {
             return BTreeSet::new();
         }
@@ -16023,6 +16017,16 @@ impl Core {
             bound_passed: false,
         });
         ids
+    }
+
+    /// The generations of this root whose recall is in flight.
+    pub(super) fn gens_being_recalled(&self) -> BTreeSet<u64> {
+        self.dl
+            .gens
+            .iter()
+            .filter(|(_, g)| !g.ended && g.recall != RecallPhase::None)
+            .map(|(g, _)| *g)
+            .collect()
     }
 
     /// `root_usable`, or a usable lease whose release waits for `gen`'s
