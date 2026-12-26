@@ -4963,6 +4963,43 @@ written, and the next one asks again (`kept_gap_waits`). `status` names the
 number, the nodes with rows above it and those that have not answered. It
 offers no `repair abandon`: that gives up the rows above the gap as well.
 
+**Amendment (2026-12-26)**: a row that the log carries under its name
+(`TailOf`) with the same records is not journaled again, also when its outcome
+is gone. The outcome of a request is trimmed some time after its requester is
+done with it (900 s by default), the name and the fingerprint of the records
+stay. The gate asked for the outcome too. If a lease still named the tail of
+the epoch before after that time, the next takeover read that tail again, and a
+member that had not yet applied the log answered with its old copy of a row.
+The gate then took the row for a new one: an old rename or write took effect a
+second time, over newer ones. The name is looked up in the claimant's own store,
+which has applied the log up to the claimant's own marker, so nothing of an
+older epoch comes after it.
+
+The name alone proves nothing: a holder that lost the end of its journal in a
+power loss can give a number out again in the same epoch. A row whose name the
+log has with other records is journaled, unless its outcome may have been
+trimmed (`Meta::outcome_trimmed`). Then nobody can tell whether the log had it.
+Written, it could take effect twice; left out, a confirmed change could be
+lost. So the gate stays shut, `status` names the epoch and the rows, and
+`reship.tail_diverged` counts (`tail_row_unproven` in the core). It takes a
+power loss, a number given out twice and a lease that names the old tail for
+longer than the retention, so it should be rare. No command ends it: the data
+folders have to be kept. A node that never takes up an epoch again of which it
+may have lost rows would rule the case out.
+
+Not covered:
+- A request that the log has only from another row, a retry that ran under a
+  name of its own. Once that outcome is trimmed, nothing in the log shows that
+  the first row is done.
+- A row that this node itself appended for a delegate goes by its outcome alone
+  when it is journaled again. If the log has it from a re-ship and the outcome
+  is trimmed, it is journaled once more.
+- A row without an outcome (a grant, a release, a leave) counts as in the log by
+  its name alone. If the number was given out twice, it can be left out.
+- A member drops its copy of a row by the name alone. If the number was given
+  out twice, it drops the copy of the change that the log lacks.
+- A store loaded from a commit without the log's facts does not know the names.
+
 ## ADR-52: A singleton answer leaves only on a fresh reading of a usable lease
 
 **Status**: landed 2026-11-11, plan 46 M1.3 (the stale-clock re-check, lease6 triage F1).

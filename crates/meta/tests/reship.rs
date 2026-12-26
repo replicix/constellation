@@ -513,6 +513,116 @@ fn a_re_ship_that_is_not_recognised_moves_a_count_and_no_row() {
     assert_eq!(txs_in_journal(&meta), 0);
 }
 
+/// The requester is done with its op 2:1, and the outcome is old enough to go.
+fn outcome_trimmed(meta: &Meta, seq: u64) {
+    let floor = LogRecord::RequesterFloor {
+        node: 2,
+        incarnation: 1,
+        floor: 1,
+        pins: Vec::new(),
+    };
+    meta.apply_segment_rows(
+        seq,
+        EPOCH_PREV + seq,
+        0,
+        &[],
+        &[],
+        &[floor],
+        &Default::default(),
+    )
+    .unwrap();
+    meta.prune_completed(i64::MAX / 2, 0).unwrap();
+    assert!(meta.completed_outcome(rid(2, 1)).unwrap().is_none());
+}
+
+/// A rename of `a`, by the requester's op `r`.
+fn renamed(to: &str, r: Rid) -> Vec<LogRecord> {
+    let rename = LogRecord::Rename {
+        parent: ROOT_INO,
+        name: "a".into(),
+        new_parent: ROOT_INO,
+        new_name: to.into(),
+        time_ns: 20,
+    };
+    vec![rename, LogRecord::Completed { rid: r }]
+}
+
+/// The log carries the re-ship of the row, and the row's outcome was trimmed since: the row
+/// does not take effect a second time, whether it lies within the sealed hold or past it.
+fn trimmed_and_read_again(newer: bool) {
+    for through in [2, 0] {
+        let mut segment = vec![create(ROOT_INO, "a", ino(1))];
+        segment.extend(reshipped(1, renamed("b", rid(2, 1))));
+        if newer {
+            segment.push(create(ROOT_INO, "a", ino(2)));
+        }
+        let meta = reshipped_and_read_again(&[&segment], renamed("b", rid(2, 1)));
+        outcome_trimmed(&meta, 2);
+        let before = raw_ns(&meta);
+        let report = reship_stored_through(&meta, through);
+        let case = format!("newer {newer}, through {through}: {report:?}");
+        assert!(raw_ns(&meta) == before, "it took effect again: {case}");
+        assert_eq!(txs_in_journal(&meta), 0, "{case}");
+        let in_log = (report.tail_in_log, report.tail_beyond_gap_in_log);
+        assert_eq!(in_log, if through == 2 { (1, 0) } else { (0, 1) }, "{case}");
+    }
+}
+
+/// Fails before: the gate journaled the row once more.
+#[test]
+fn a_row_that_the_log_has_is_not_journaled_again_once_its_outcome_is_trimmed() {
+    trimmed_and_read_again(false);
+}
+
+/// Fails before: the old rename ran again, and the newer `a` took the place of the first.
+#[test]
+fn a_row_that_the_log_has_does_not_undo_what_came_after_it() {
+    trimmed_and_read_again(true);
+}
+
+/// The log has the row's name with another change: a holder that lost the end of its journal
+/// gave the number out again. The row is journaled once, as nothing of it was trimmed.
+#[test]
+fn a_row_whose_number_was_given_out_twice_is_not_taken_for_the_other() {
+    let mut segment = vec![create(ROOT_INO, "a", ino(1))];
+    let other = vec![
+        create(ROOT_INO, "other", ino(3)),
+        LogRecord::Completed { rid: rid(3, 1) },
+    ];
+    segment.extend(reshipped(1, other));
+    let meta = reshipped_and_read_again(&[&segment], renamed("b", rid(2, 1)));
+    assert_eq!(judged(&reship_stored(&meta)), (0, 0, 1));
+    assert!(meta.lookup(ROOT_INO, "b").unwrap().is_some());
+    assert_eq!(txs_in_journal(&meta), 1);
+}
+
+/// The same, but an outcome of the row may have been trimmed: written, it could take effect
+/// twice, left out, it could be lost. The gate refuses and changes nothing. Fails before: the
+/// row was journaled.
+#[test]
+fn a_row_whose_number_was_given_out_twice_waits_if_its_outcome_may_be_trimmed() {
+    let mut segment = vec![create(ROOT_INO, "a", ino(1))];
+    segment.extend(reshipped(1, renamed("c", rid(2, 1))));
+    segment.push(create(ROOT_INO, "a", ino(2)));
+    let meta = reshipped_and_read_again(&[&segment], renamed("b", rid(2, 1)));
+    outcome_trimmed(&meta, 2);
+    let before = raw_ns(&meta);
+    let gate = constellation_meta::TailArgs {
+        epoch: EPOCH_PREV,
+        through: 2,
+        config_version: 3,
+        class: None,
+    };
+    let refused = meta.reship_at_takeover(None, Some(gate)).unwrap_err();
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("change of epoch 1, journal rows 1..=2"),
+        "{refused}"
+    );
+    assert!(raw_ns(&meta) == before);
+    assert_eq!(txs_in_journal(&meta), 0);
+}
+
 /// A chain (A to B to C): B's tail holds A's row as B re-shipped it, its
 /// `TailOf` first, and C's re-ship keeps A's identity. The gate over B's tail
 /// meets the row with A's identity and finds C's re-ship of it.

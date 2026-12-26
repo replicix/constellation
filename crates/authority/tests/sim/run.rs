@@ -9868,8 +9868,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     for (id, stats) in &report.stats {
         if stats.tail_diverged > 0 {
             return Err(format!(
-                "node {id}: the sealed tail did not apply ({} gate pass(es), TailDiverged)\n  stats: {:#?}",
-                stats.tail_diverged, report.stats
+                "node {id}: the sealed tail did not apply ({} gate pass(es), TailDiverged; {} of them TailRowUnproven)\n  stats: {:#?}",
+                stats.tail_diverged, stats.tail_row_unproven, report.stats
             ));
         }
         // S1 tripwire: an own committed row of a self-reclaimed tail lay

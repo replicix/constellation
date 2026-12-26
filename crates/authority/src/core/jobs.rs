@@ -2196,6 +2196,9 @@ impl Core {
     /// The re-ship of a takeover failed (`Meta::reship_at_takeover`):
     /// nothing changed, the gate stays closed and retries every round.
     ///
+    /// `MetaError::TailRowUnproven` does not heal by itself either: whether the log had
+    /// the row is not known any more, and both ways of going on could be wrong.
+    ///
     /// `MetaError::TailDiverged` is the one that does not heal by itself: a
     /// record of the sealed tail does not apply to the state the tail was
     /// built on (a broken premise: the strand and the archive prefix should
@@ -2208,13 +2211,9 @@ impl Core {
     /// the group (the explicit decision to give up what no one else
     /// re-ships, plan 43 C1-4). Integrity over availability.
     fn reship_failed(&mut self, now: Now, e: constellation_meta::MetaError) -> GateStep {
-        if let constellation_meta::MetaError::TailDiverged {
-            prev,
-            first,
-            last,
-            why,
-        } = &e
-        {
+        use constellation_meta::MetaError::{TailDiverged, TailRowUnproven};
+        self.stats.tail_row_unproven += u64::from(matches!(e, TailRowUnproven { .. }));
+        if let TailDiverged { prev, first, .. } | TailRowUnproven { prev, first, .. } = &e {
             self.stats.tail_diverged += 1;
             self.ship.gate_shut = Some(e.to_string());
             // Every round of the closed gate fails the same way: the ERROR
@@ -2232,8 +2231,7 @@ impl Core {
                     node = self.cfg.node_id,
                     prev,
                     first,
-                    last,
-                    why,
+                    why = %e,
                     repeats,
                     "the predecessor's sealed tail does not apply: the takeover gate stays closed and changes nothing (operator: keep this node's data folder and stop it, so that another node takes over)"
                 );

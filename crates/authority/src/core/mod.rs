@@ -3319,6 +3319,9 @@ pub struct Stats {
     /// (`MetaError::TailDiverged`), one per pass of the closed gate. Must
     /// stay 0; the sim fails a seed that has one.
     pub tail_diverged: u64,
+    /// Of those, the passes that found another change in the log under a row's number, and
+    /// cannot tell whether the log had the row too (`MetaError::TailRowUnproven`).
+    pub tail_row_unproven: u64,
     /// Plan 46 M1.2 step 5: tail transactions whose rid already had an
     /// outcome here (the log carried them), not re-shipped.
     pub tail_done_skipped: u64,

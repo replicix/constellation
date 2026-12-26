@@ -304,8 +304,16 @@ impl Meta {
     /// # Errors
     /// A read error is no answer: the caller must not run the rid.
     pub fn outcome_trimmed(&self, rid: Rid) -> Result<bool, MetaError> {
-        let r = self.db.read_tx();
-        let marked = kv_get_u64(&r, &self.local, &mark_key(rid.node, rid.incarnation))?
+        self.outcome_trimmed_tx(&self.db.read_tx(), rid)
+    }
+
+    /// [`Self::outcome_trimmed`] as `r` has it.
+    pub(crate) fn outcome_trimmed_tx(
+        &self,
+        r: &impl Readable,
+        rid: Rid,
+    ) -> Result<bool, MetaError> {
+        let marked = kv_get_u64(r, &self.local, &mark_key(rid.node, rid.incarnation))?
             .is_some_and(|mark| rid.seq <= mark);
         // (`scope_trims` could put rows after this snapshot and then say that
         // they are there. It runs at the mount, before anything asks here.)
@@ -313,11 +321,11 @@ impl Meta {
             || match TrimsKnown::load(self) {
                 TrimsKnown::All => false,
                 TrimsKnown::Nothing => true,
-                TrimsKnown::Later => kv_get_u64(&r, &self.local, &upto_key(rid.node))?
+                TrimsKnown::Later => kv_get_u64(r, &self.local, &upto_key(rid.node))?
                     .is_some_and(|upto| u64::from(rid.incarnation) <= upto),
             };
         let refused = self.any_unvouched.load(Ordering::Acquire)
-            && kv_get_tx(&r, &self.local, &unvouched_key(rid))?.is_some();
+            && kv_get_tx(r, &self.local, &unvouched_key(rid))?.is_some();
         if !(refused || may_be && self.rid_is_dead(rid)?) {
             return Ok(false);
         }

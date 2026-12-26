@@ -93,6 +93,18 @@ pub enum MetaError {
         why: String,
     },
 
+    /// The log has the name of the change at journal rows `first..=last` of epoch `prev` with
+    /// other records: the number was given out twice. This one's outcome may have been here and
+    /// been trimmed, or it may never have shipped: written again it could take effect twice,
+    /// left out it could be lost. As with [`Self::TailDiverged`], nothing changed and the gate
+    /// stays closed.
+    #[error(
+        "the log has another change under the number of the sealed tail's change of epoch {prev}, \
+         journal rows {first}..={last}, and this node cannot tell any more whether the log had this \
+         one too: keep the nodes' data folders"
+    )]
+    TailRowUnproven { prev: u64, first: u64, last: u64 },
+
     /// The store was left half-loaded: a bootstrap from a commit began
     /// (`Meta::ns_ingest_page`) and never finished
     /// (`Meta::finish_bootstrap`). It may hold names but not the rows
@@ -178,7 +190,8 @@ impl MetaError {
             | InoExtension(_)
             | ScratchPublishing(_)
             | Damaged(_)
-            | TailDiverged { .. } => Code::Io,
+            | TailDiverged { .. }
+            | TailRowUnproven { .. } => Code::Io,
             Fjall(_) | Io(_) | Record(_) | Key(_) | Json(_) | Postcard(_) => Code::Io,
         }
     }

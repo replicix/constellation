@@ -8856,10 +8856,13 @@ impl Meta {
     /// it had, or by its place in that epoch's journal, under which a row that was
     /// journaled again shipped.
     ///
-    /// A row with an outcome that shipped again in a third epoch is known by its rid
-    /// (the gate looks at that apart). One without, a grant or a release, is in the
-    /// log when that named its identity or, of a delegate's stream, reached its
-    /// index: carried twice, it would undo what came between.
+    /// A row with an outcome that shipped again in a third epoch is in the log when
+    /// that carried its identity with its very records ([`Self::reship_in_log_tx`]).
+    /// The outcome of its rid is not asked: it is trimmed some time after the requester
+    /// is done with it, and the row would take effect a second time, over what came
+    /// after it. One without an outcome, a grant or a release, is in the log when that
+    /// named its identity or, of a delegate's stream, reached its index: carried twice,
+    /// it would undo what came between.
     fn tail_row_in_log(
         &self,
         tx: &impl Readable,
@@ -8875,10 +8878,12 @@ impl Meta {
                 return Ok(true);
             }
         }
+        let ident = own.unwrap_or((epoch, bt.first));
         if crate::store::member::has_outcome(&bt.records) {
-            return Ok(false);
+            return Ok(!self.row_retired_tx(tx, ident.0, ident.1)?
+                && self.reship_in_log_tx(tx, ident, &bt.records)?);
         }
-        if crate::store::member::log_named_tx(tx, self, own.unwrap_or((epoch, bt.first)))? {
+        if crate::store::member::log_named_tx(tx, self, ident)? {
             return Ok(true);
         }
         let (gen, idx) = bt.origin;
@@ -8981,10 +8986,6 @@ impl Meta {
         }
         if let Some(r) = rid {
             if let Some(outcome) = crate::store::inbox::completed_outcome_tx(tx, self, r)? {
-                if self.reship_in_log_tx(tx, ident, &bt.records)? {
-                    report.tail_beyond_gap_in_log += 1;
-                    return Ok(());
-                }
                 // (The outcome must be the row's own kind: a refusal of the
                 // rid is no proof that its executed row is carried.)
                 let same_kind = match outcome {
@@ -9470,25 +9471,6 @@ impl Meta {
                     }
                 }
             }
-            // The rid's outcome here may be this very transaction, by a
-            // re-ship: a successor re-journaled it under its own epoch
-            // with its identity (`TailOf`) and was sealed in turn, and
-            // this claim reads the identity's own epoch's tail again (the
-            // claim's kept rows). Proved by the identity and the
-            // transaction's records through its outcome, never by an
-            // epoch's re-ship mark: the log carried a re-ship naming this
-            // identity with this transaction (`drop-held-chain-backed`
-            // seed 1529).
-            if done && self.reship_in_log_tx(&tx, ident, &bt.records)? {
-                tracing::info!(
-                    epoch = t.epoch,
-                    first = bt.first,
-                    ident = ?ident,
-                    "a row of the sealed tail is in the log as its re-ship; not re-shipped"
-                );
-                report.tail_in_log += 1;
-                continue;
-            }
             if done {
                 tracing::warn!(
                     epoch = t.epoch,
@@ -9513,6 +9495,21 @@ impl Meta {
                     }
                 }
                 continue;
+            }
+            // The log has the name with other records: a holder that lost the end of its journal
+            // gives a number out again. If the outcome of this row was never here, it is the other
+            // one of the two. If it may have been trimmed, nothing tells which.
+            if let Some(rid) = rid.or(refused) {
+                // (An answer still in memory: this node ran it, so it isn't trimmed, but done.)
+                if crate::store::member::log_named_tx(&tx, self, ident)?
+                    && (self.recent_outcome(rid).is_some() || self.outcome_trimmed_tx(&tx, rid)?)
+                {
+                    return Err(MetaError::TailRowUnproven {
+                        prev: t.epoch,
+                        first: bt.first,
+                        last: bt.last,
+                    });
+                }
             }
             // Plan 43 C1-4 (D10): the transaction's identity travels with
             // it, as its first record: the journal that first held it.

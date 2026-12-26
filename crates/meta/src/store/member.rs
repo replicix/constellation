@@ -197,9 +197,9 @@ fn through_key(epoch: u64) -> String {
 //   the epoch's re-ships reached (`member_reship`). Written once: a later
 //   re-ship of the identity with other records poisons it
 //   ([`RESHIP_CONFLICT`], never matched). One key per re-shipped transaction
-//   with an outcome, written where a segment of the log is applied (a
-//   shipper's own re-ship, acknowledged rather than applied, writes none:
-//   its gate then counts such a row `tail_done`, the conservative side).
+//   with an outcome, written where a segment of the log is applied, and at the
+//   shipper, which applies none of its own, where it is acknowledged
+//   ([`note_shipped_tails_tx`]).
 fn reshipped_key(epoch: u64, jseq: u64) -> String {
     format!("member_reshipped:{epoch}:{jseq}")
 }
