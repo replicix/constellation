@@ -22,14 +22,19 @@ use crate::forward::ForwardState;
 use crate::sync::SyncRequest;
 use anyhow::Context as _;
 use constellation_authority::{ClientReply, Policy};
+use constellation_fs_core::cache::{ChunkState, DiskCache};
+use constellation_fs_core::manifest::{decode_chunk_list, SparseChunks};
 use constellation_fs_core::types::ROOT_INO;
-use constellation_fs_core::{FileAttr, Ino, InodeKind};
+use constellation_fs_core::{ChunkInfo, FileAttr, Ino, InodeKind, Manifest, INLINE_CHUNKS_MAX};
 use constellation_meta::reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 use constellation_meta::{
     Meta, MetaStore, MutateOp, MutateOutcome, Refusal, ReplayDestination, Rid,
 };
+use constellation_store_s3::ChunkStore;
 use constellation_types::Code;
-use std::collections::VecDeque;
+use futures::StreamExt as _;
+use replicix_chunkfmt::ChunkHash;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 
 /// The longest file name (`vfs`'s name policy).
@@ -599,15 +604,26 @@ fn suffixed(base: &str, n: u32) -> String {
     }
 }
 
+/// Ends the name of a copy that has zeros where content is gone.
+const INCOMPLETE: &str = ".incomplete";
+
 /// A copy's name before any suffix, `name` cut short so that the longest
 /// suffix still fits in `NAME_MAX`.
-fn copy_base_name(name: &str, node_id: u64, ts_unix: i64, rid_seq: u64) -> String {
-    let added = conflict_dentry_name("", node_id, ts_unix, rid_seq).len() + FALLBACK_SUFFIX_MAX;
+fn copy_base_name(
+    name: &str,
+    node_id: u64,
+    ts_unix: i64,
+    rid_seq: u64,
+    incomplete: bool,
+) -> String {
+    let ending = if incomplete { INCOMPLETE } else { "" };
+    let made = |name: &str| conflict_dentry_name(name, node_id, ts_unix, rid_seq) + ending;
+    let added = made("").len() + FALLBACK_SUFFIX_MAX;
     let mut keep = name.len().min(NAME_MAX.saturating_sub(added));
     while !name.is_char_boundary(keep) {
         keep -= 1;
     }
-    conflict_dentry_name(&name[..keep], node_id, ts_unix, rid_seq)
+    made(&name[..keep])
 }
 
 fn lookup_ino(meta: &Meta, parent: Ino, name: &str) -> anyhow::Result<Option<Ino>> {
@@ -755,6 +771,176 @@ pub(crate) async fn materialize_remote(
     })
 }
 
+/// Settle what the copy of a write that `repair drop-held` dropped holds:
+/// every chunk it wrote except those that are nowhere, looked for once more. Those
+/// read as zeros. Returns the op to copy, `op` itself for any other entry.
+///
+/// Once per entry, before the copy's first step. Where a chunk or the
+/// chunk list cannot be looked for now, the entry waits.
+pub(crate) async fn settle_dropped(
+    meta: &Meta,
+    cache: &DiskCache,
+    store: &ChunkStore,
+    queue_seq: u64,
+    op: MutateOp,
+) -> anyhow::Result<MutateOp> {
+    let Some(given_up) = meta.replay_given_up(queue_seq)? else {
+        return Ok(op);
+    };
+    let MutateOp::SetManifest { ino, .. } = &op else {
+        anyhow::bail!("the dropped write at {queue_seq} is no manifest commit");
+    };
+    let (found, gone) = look_for_chunks(cache, store, &given_up.lost).await?;
+    let left = content_left(cache, store, &given_up.manifest, &gone).await?;
+    // The drop took these out of the pending uploads.
+    for hash in &found {
+        if cache.get_verified(hash)?.is_none() {
+            let bytes = store.get_chunk(hash).await?;
+            cache.insert(hash, &bytes, ChunkState::Dirty)?;
+        }
+        meta.add_pending_upload(hash, *ino)?;
+    }
+    let (settled, list) = Manifest::from_sparse_chunks(
+        left.chunk_size,
+        left.file_len,
+        left.chunks,
+        INLINE_CHUNKS_MAX,
+        |list| store.hash(list),
+    );
+    if let Some(list) = list {
+        let hash = store.hash(&list);
+        cache.insert(&hash, &list, ChunkState::Dirty)?;
+        meta.add_pending_upload(&hash, *ino)?;
+    }
+    meta.settle_given_up(queue_seq, settled.encode(), left.zeros)?
+        .with_context(|| format!("no queued row {queue_seq}"))
+}
+
+/// What there is of the content of a dropped write.
+pub(crate) struct ContentLeft {
+    chunk_size: u32,
+    file_len: u64,
+    chunks: SparseChunks,
+    /// `(offset, length)` of the content that is gone.
+    pub(crate) zeros: Vec<(u64, u64)>,
+}
+
+/// How many chunks are looked for in S3 at once.
+const LOOKS_AT_ONCE: usize = 32;
+
+/// Look for each of `lost` in the cache and in S3: those that are there after all,
+/// and those that are gone. An error where that cannot be told now.
+pub(crate) async fn look_for_chunks(
+    cache: &DiskCache,
+    store: &ChunkStore,
+    lost: impl IntoIterator<Item = &ChunkHash>,
+) -> anyhow::Result<(Vec<ChunkHash>, HashSet<ChunkHash>)> {
+    let looks = lost.into_iter().copied().map(|hash| async move {
+        let there = cache.get_verified(&hash)?.is_some() || store.has_chunk(&hash).await?;
+        anyhow::Ok((hash, there))
+    });
+    let mut looks = futures::stream::iter(looks).buffered(LOOKS_AT_ONCE);
+    let (mut found, mut gone) = (Vec::new(), HashSet::new());
+    while let Some(look) = looks.next().await {
+        let (hash, there) = look?;
+        if there {
+            found.push(hash);
+        } else {
+            gone.insert(hash);
+        }
+    }
+    Ok((found, gone))
+}
+
+/// What `manifest` has without the chunks in `gone`. An error if its chunk list
+/// cannot be read now.
+pub(crate) async fn content_left(
+    cache: &DiskCache,
+    store: &ChunkStore,
+    manifest: &[u8],
+    gone: &HashSet<ChunkHash>,
+) -> anyhow::Result<ContentLeft> {
+    let manifest = Manifest::decode(manifest)?;
+    let (file_len, chunk_size) = (manifest.file_len, manifest.layout.chunk_size);
+    let mut chunks = match manifest.chunks {
+        ChunkInfo::Inline(chunks) => chunks,
+        // Nothing says which chunk is where.
+        ChunkInfo::Spilled(list) if gone.contains(&list) => {
+            return Ok(ContentLeft {
+                chunk_size,
+                file_len,
+                chunks: SparseChunks::new(),
+                zeros: vec![(0, file_len)],
+            });
+        }
+        ChunkInfo::Spilled(list) => {
+            let bytes = match cache.get_verified(&list)? {
+                Some(bytes) => bytes,
+                None => store.get_chunk(&list).await?,
+            };
+            decode_chunk_list(&bytes)?
+        }
+    };
+    let mut zeros: Vec<(u64, u64)> = Vec::new();
+    for (index, _) in chunks.iter().filter(|(_, hash)| gone.contains(hash)) {
+        let offset = index * u64::from(chunk_size);
+        let len = u64::from(chunk_size).min(file_len.saturating_sub(offset));
+        match zeros.last_mut() {
+            Some((start, before)) if *start + *before == offset => *before += len,
+            _ => zeros.push((offset, len)),
+        }
+    }
+    chunks.retain(|_, hash| !gone.contains(hash));
+    Ok(ContentLeft {
+        chunk_size,
+        file_len,
+        chunks,
+        zeros,
+    })
+}
+
+/// Where the copy of the content write `rid` of `ino` goes if it is dropped at
+/// `at_unix`, as things are now. (As [`export`] chooses it for an op without a
+/// lock, which a dropped write is.)
+pub(crate) fn copy_path(
+    meta: &Meta,
+    node_id: u64,
+    ino: Ino,
+    rid: Rid,
+    at_unix: i64,
+    incomplete: bool,
+) -> anyhow::Result<String> {
+    let op = MutateOp::SetManifest {
+        ino,
+        base_manifest: None,
+        manifest: Vec::new(),
+        size: 0,
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    let copy = conflict_copy(meta, &op)?
+        .with_context(|| format!("inode {ino} is no file, so there is no copy of it"))?;
+    let dir_name = conflict_dir_name(meta, copy.parent)?;
+    let dir = lookup_ino(meta, copy.parent, &dir_name)?;
+    let base = copy_base_name(&copy.name, node_id, at_unix, rid.seq, incomplete);
+    let mut name = base.clone();
+    for n in 1..=SUFFIX_CAP {
+        let taken = match dir {
+            Some(dir) => lookup_ino(meta, dir, &name)?.is_some(),
+            None => false,
+        };
+        if !taken {
+            break;
+        }
+        name = suffixed(&base, n);
+    }
+    let parent = meta.path_of(copy.parent)?;
+    Ok(format!(
+        "{}/{dir_name}/{name}",
+        parent.trim_end_matches('/')
+    ))
+}
+
 /// [`materialize_remote`] as the driver reports it: only a finished export
 /// lets the entry go.
 #[allow(clippy::too_many_arguments)] // `materialize_remote`'s
@@ -870,14 +1056,15 @@ async fn export(
         return Ok(false);
     };
     let dir = dir.ino;
-    let base = copy_base_name(&copy.name, node_id, ts_unix, rid.seq);
+    let incomplete = meta.replay_is_incomplete(queue_seq)?;
+    let base = copy_base_name(&copy.name, node_id, ts_unix, rid.seq, incomplete);
     // `base`, `base~1`, ... `base~SUFFIX_CAP`; then the names of that kind an
     // earlier attempt made, then new ones no one else can have taken.
     let fallback = format!("{base}~x");
     let mut names: VecDeque<String> = (0..=SUFFIX_CAP).map(|n| suffixed(&base, n)).collect();
     let mut listed = false;
     let mut fresh = 0;
-    let dest = loop {
+    let (dest, made_ino) = loop {
         let dest = match names.pop_front() {
             Some(name) => name,
             None if !listed => {
@@ -944,7 +1131,7 @@ async fn export(
             }
         }
         match found {
-            Found::Done => break dest,
+            Found::Done => break (dest, ino),
             Found::Taken => {}
             Found::Unwritten(manifest, size) => {
                 // The empty base is no file's manifest: the holder takes
@@ -962,15 +1149,15 @@ async fn export(
                 // Done on `Accepted`, or once the export is seen there; no
                 // refusal says it is.
                 match send(set).await {
-                    Some(MutateOutcome::Accepted { .. }) => break dest,
+                    Some(MutateOutcome::Accepted { .. }) => break (dest, ino),
                     Some(MutateOutcome::Conflict { manifest: current }) => {
                         if current.as_deref() == Some(manifest) {
-                            break dest;
+                            break (dest, ino);
                         }
                     }
                     outcome => {
                         if matches!(inspect(meta, &copy, ino, made)?, Found::Done) {
-                            break dest;
+                            break (dest, ino);
                         }
                         return not_yet(outcome);
                     }
@@ -978,6 +1165,7 @@ async fn export(
             }
         }
     };
+    meta.note_copy_made(queue_seq, made_ino)?;
     tracing::error!(
         path = %format!("{dir_name}/{dest}"),
         reason = %refusal.reason,

@@ -238,7 +238,7 @@ fn params_for(name: &str, root_view: u64, backend_dir: &str) -> Value {
         "browse.delete" => json!({"path": "/no-such"}),
         "browse.xattr" => json!({"path": "/f", "op": "List"}),
         "locks.force_release" => json!({"part": "p0"}),
-        "locks.drop_held" => json!({"ino": 987_654_321u64}),
+        "locks.drop_held" | "locks.drop_held_preview" => json!({"ino": 987_654_321u64}),
         // No claim waits for an epoch this offline engine never saw.
         "repair.abandon" => json!({"epoch": 987_654_321u64}),
         "cache.prune" => json!({"target_bytes": u64::MAX}),

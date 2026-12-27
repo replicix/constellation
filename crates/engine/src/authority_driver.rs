@@ -4883,12 +4883,16 @@ impl Driver {
             SyncRequest::DropHeld {
                 ino,
                 remote,
+                at_unix,
+                seen,
                 sessions,
                 reply,
             } => control(
                 Control::DropHeld {
                     ino,
                     remote,
+                    at_unix,
+                    seen,
                     sessions,
                 },
                 ControlReply::DropHeld(reply),
@@ -5409,10 +5413,33 @@ impl Driver {
                     };
                     let tx = self.int_tx.clone();
                     let meta = self.deps.meta.clone();
+                    let cache = self.deps.cache.clone();
+                    let store = self.deps.chunk_store.clone();
                     let sync_tx = self.sync_tx.clone();
                     let forward = self.deps.forward.clone();
                     let node_id = self.node_id;
                     tokio::spawn(async move {
+                        let op = match crate::recovery::settle_dropped(
+                            &meta, &cache, &store, queue_seq, op,
+                        )
+                        .await
+                        {
+                            Ok(op) => op,
+                            Err(error) => {
+                                forward.copy_errors.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    ?rid,
+                                    "what a dropped write's copy holds is not known yet; its \
+                                     entry is kept and retried"
+                                );
+                                let _ = tx.send(Internal::Event(Event::ConflictCopyDone {
+                                    queue_seq,
+                                    ok: false,
+                                }));
+                                return;
+                            }
+                        };
                         let refusal = constellation_meta::Refusal {
                             reason,
                             ts_unix: constellation_fs_core::types::now_ns() / 1_000_000_000,

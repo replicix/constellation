@@ -1138,7 +1138,15 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
             let reply = a
                 .control(
                     "locks.drop_held",
-                    serde_json::json!({ "ino": ino, "remote": true }),
+                    serde_json::json!({
+                        "ino": ino,
+                        "remote": true,
+                        "confirm": a.control("locks.drop_held_preview", serde_json::json!({
+                            "ino": ino,
+                            "remote": true,
+                        }))?["file"],
+                        "writers_gone": [c_id],
+                    }),
                 )
                 .context("drop-held --remote failed")?;
             eprintln!("    {NAME}: {}", reply["detail"]);

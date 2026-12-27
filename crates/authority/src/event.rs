@@ -480,6 +480,11 @@ pub enum Control {
     DropHeld {
         ino: Ino,
         remote: bool,
+        /// The time the conflict copies carry in their names, in seconds.
+        at_unix: i64,
+        /// What was looked at before. If the drop would lose anything else,
+        /// it is refused.
+        seen: constellation_meta::DropPreview,
         sessions: constellation_meta::LiveSessions,
     },
     /// Flush the journal, publish if the holder, release the lease, and

@@ -2596,6 +2596,17 @@ impl Meta {
                 Err(error) => return Err(error),
             }
         }
+        let unread = held::unread_plans(r, self)?;
+        if !unread.is_empty() {
+            return Err(MetaError::UnreadableRecord(format!(
+                "metadata store {}: the `repair drop-held` of inode(s) {unread:?} is decided and \
+                 not finished, and this version cannot read it: an older version wrote it, or it \
+                 is damaged. Nothing was changed. Keep this directory, and run the older version \
+                 on it, with S3 there, until it has finished the drop. This version starts then. \
+                 It refuses again before that, so trying it does no harm",
+                self.shown_path()
+            )));
+        }
         Ok(())
     }
 

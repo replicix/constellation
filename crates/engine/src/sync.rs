@@ -807,6 +807,10 @@ pub enum SyncRequest {
     DropHeld {
         ino: Ino,
         remote: bool,
+        /// The time the copies carry in their names, in seconds.
+        at_unix: i64,
+        /// What was looked at before.
+        seen: constellation_meta::DropPreview,
         /// What the node's open write sessions of `ino` name
         /// (`Engine::live_write_sessions`).
         sessions: constellation_meta::LiveSessions,

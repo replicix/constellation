@@ -80,8 +80,8 @@ pub use store::held::{
     fail_drop_applies_on_this_thread_for_tests, fail_drop_plan_reads_on_this_thread_for_tests,
 };
 pub use store::held::{
-    manifest_names, op_manifests_of, DroppedHeld, HeldInode, HeldSummary, LiveSessions, WaitingEnd,
-    DROPPED_CODE,
+    manifest_names, op_manifests_of, DropPreview, DroppedHeld, HeldInode, HeldSummary,
+    LiveSessions, WaitingEnd, DROPPED_CODE,
 };
 pub use store::inbox::{CompletedOutcome, InboxAck, InboxAckArmed, OutcomeRow};
 pub use store::inspect::{
@@ -116,10 +116,10 @@ pub use store::read_faults::{
 pub use store::remote::{PendingFile, RemoteBlockers};
 pub use store::spec::Replayable;
 pub use store::spec::{
-    created_ino_of, AwaitRetry, BeyondGapTx, FwdKind, HintInstall, OrphanProof, QueueSnapshot,
-    Refusal, ReplayDestination, ReshipReport, SegmentApplied, ShadowInstall, SpecKind,
-    SpeculationCounts, StrandArgs, Stranded, StrandedOp, TailArgs, ABANDONED_CODE,
-    LOCAL_REPLAY_FLAG,
+    created_ino_of, AwaitRetry, BeyondGapTx, CopyWithZeros, FwdKind, GivenUp, HintInstall,
+    OrphanProof, QueueSnapshot, Refusal, ReplayDestination, ReshipReport, SegmentApplied,
+    ShadowInstall, SpecKind, SpeculationCounts, StrandArgs, Stranded, StrandedOp, TailArgs,
+    ABANDONED_CODE, LOCAL_REPLAY_FLAG,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use store::spec::{

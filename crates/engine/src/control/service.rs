@@ -2489,7 +2489,59 @@ impl EngineControl {
         }
     }
 
-    pub(crate) fn drop_held(&self, ino: u64, remote: bool) -> std::result::Result<String, String> {
+    /// The copies a drop would make now, and why it would be refused.
+    pub(crate) fn drop_held_preview(
+        &self,
+        p: &api::DropHeldParams,
+    ) -> std::result::Result<api::DropHeldPreview, String> {
+        self.look_before_drop(p).map(|(shown, _)| shown)
+    }
+
+    fn look_before_drop(
+        &self,
+        p: &api::DropHeldParams,
+    ) -> std::result::Result<(api::DropHeldPreview, constellation_meta::DropPreview), String> {
+        let at_unix = p
+            .at_unix
+            .unwrap_or_else(|| replicix_objcas::lease::now_unix_ms() / 1000);
+        let peers = self.peers.snapshot().into_iter().map(|p| held::PeerSeen {
+            node: p.node_id,
+            connected: p.connected,
+            last_seen_unix: p.last_seen.map(|at| {
+                let ago = at.elapsed().as_millis() as i64;
+                (replicix_objcas::lease::now_unix_ms() - ago) / 1000
+            }),
+        });
+        let look = held::DropLook {
+            meta: &self.meta,
+            cache: &self.cache,
+            store: self.engine.store(),
+            objects: self.store.as_ref(),
+            node_id: self.node_id,
+            peers: peers.collect(),
+        };
+        tokio::task::block_in_place(|| {
+            self.rt
+                .block_on(look.preview(p.ino, p.remote, at_unix, &p.writers_gone))
+        })
+        .map_err(|error| format!("nothing was dropped: {error:#}"))
+    }
+
+    pub(crate) fn drop_held(&self, p: api::DropHeldParams) -> std::result::Result<String, String> {
+        // (Asked here too, whatever the caller was shown before.)
+        let (preview, seen) = self.look_before_drop(&p)?;
+        if let Some(why) = preview.refused {
+            return Err(format!("nothing was dropped: {why}"));
+        }
+        if p.confirm.as_ref() != Some(&preview.file) {
+            return Err(format!(
+                "nothing was dropped: content of {file} would be lost. `constellation repair \
+                 drop-held <fs> {} --confirm {file}` drops it",
+                p.ino,
+                file = constellation_control::shell_word(&preview.file)
+            ));
+        }
+        let (ino, remote) = (p.ino, p.remote);
         let (reply, receive) = tokio::sync::oneshot::channel();
         // The open write sessions of the inode: the core cannot see them.
         // A lost chunk one has sealed keeps its pending row (the drop's
@@ -2500,6 +2552,8 @@ impl EngineControl {
             .send(sync::SyncRequest::DropHeld {
                 ino,
                 remote,
+                at_unix: preview.at_unix,
+                seen,
                 sessions,
                 reply,
             })

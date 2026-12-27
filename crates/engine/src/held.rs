@@ -2,10 +2,17 @@
 //! — `status`'s `held` section and `constellation repair drop-held <ino>`.
 //! The mechanism itself is `constellation_meta::store::held`.
 
+use crate::recovery::{content_left, copy_path, look_for_chunks};
+use anyhow::Context as _;
+use constellation_control::proto::types::{
+    ByteRange, CopyWithZerosStatus, DropHeldPreview, DropHeldWriter, HeldFileStatus,
+    WaitingEndStatus,
+};
+use constellation_fs_core::cache::DiskCache;
+use constellation_meta::{DropPreview, Meta};
+use constellation_store_s3::{registry_scan, ChunkStore};
+use object_store::ObjectStore;
 use std::collections::BTreeSet;
-
-use constellation_control::proto::types::{HeldFileStatus, WaitingEndStatus};
-use constellation_meta::Meta;
 
 /// `status.held.unread_lists`.
 pub(crate) fn unread_lists(
@@ -66,6 +73,151 @@ pub fn waiting(
             .collect(),
         repair,
     })
+}
+
+/// `status.held.copies_with_zeros`.
+fn copies_with_zeros(meta: &Meta) -> Vec<CopyWithZerosStatus> {
+    let copies = meta.copies_with_zeros().unwrap_or_default().into_iter();
+    copies
+        .map(|copy| CopyWithZerosStatus {
+            path: meta
+                .path_of(copy.ino)
+                .unwrap_or_else(|_| format!("inode {}", copy.ino)),
+            zeros: ranges(copy.zeros),
+        })
+        .collect()
+}
+
+fn ranges(zeros: Vec<(u64, u64)>) -> Vec<ByteRange> {
+    zeros
+        .into_iter()
+        .map(|(offset, len)| ByteRange { offset, len })
+        .collect()
+}
+
+/// What a look before a `repair drop-held` needs.
+pub(crate) struct DropLook<'a> {
+    pub meta: &'a Meta,
+    pub cache: &'a DiskCache,
+    pub store: &'a ChunkStore,
+    pub objects: &'a dyn ObjectStore,
+    pub node_id: u64,
+    /// The other nodes as this one's connections show them.
+    pub peers: Vec<PeerSeen>,
+}
+
+impl DropLook<'_> {
+    /// What a drop of `ino` at `at_unix` would make, and why it must not be
+    /// made now. `gone`: the nodes the operator says are gone for good. An
+    /// error where that cannot be told. Also what was looked at, for the drop to
+    /// compare.
+    pub(crate) async fn preview(
+        &self,
+        ino: u64,
+        remote: bool,
+        at_unix: i64,
+        gone: &[u64],
+    ) -> anyhow::Result<(DropHeldPreview, DropPreview)> {
+        const UNKNOWN: &str = "whether the content is really gone is not known now";
+        let seen = self.meta.drop_held_preview(ino, remote)?;
+        let (found, gone_chunks) = look_for_chunks(self.cache, self.store, &seen.lost)
+            .await
+            .context(UNKNOWN)?;
+        let mut copies = Vec::new();
+        for (rid, manifest) in &seen.copies {
+            let left = content_left(self.cache, self.store, manifest, &gone_chunks)
+                .await
+                .context(UNKNOWN)?;
+            let incomplete = !left.zeros.is_empty();
+            copies.push(CopyWithZerosStatus {
+                path: copy_path(self.meta, self.node_id, ino, *rid, at_unix, incomplete)?,
+                zeros: ranges(left.zeros),
+            });
+        }
+        let writers = self.writers(&seen.writers).await?;
+        let refused = if found.is_empty() {
+            writers.iter().find_map(|w| writer_speaks_against(w, gone))
+        } else {
+            Some(format!(
+                "{} of the lost chunk(s) are there after all: the change goes to S3 by itself soon",
+                found.len()
+            ))
+        };
+        let file = match self.meta.path_of(ino)? {
+            // (What a file without a name has for a path, too.)
+            path if path == "/" => format!("inode {ino}"),
+            path => path,
+        };
+        let shown = DropHeldPreview {
+            file,
+            writers,
+            at_unix,
+            copies,
+            refused,
+        };
+        Ok((shown, seen))
+    }
+
+    /// The other nodes that wrote the content: each may still have it, and
+    /// uploads it by itself when it runs.
+    async fn writers(&self, writers: &BTreeSet<u64>) -> anyhow::Result<Vec<DropHeldWriter>> {
+        let mut others = writers.clone();
+        others.remove(&self.node_id);
+        if others.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scan = registry_scan(self.objects)
+            .await
+            .context("which nodes are registered is not known now")?;
+        anyhow::ensure!(
+            scan.is_complete(),
+            "a node's record in S3 cannot be read, so which nodes are registered is not known"
+        );
+        let live = scan.live();
+        Ok(others
+            .into_iter()
+            .map(|node| {
+                let record = live.iter().find(|record| record.node_id == node);
+                let peer = self.peers.iter().find(|peer| peer.node == node);
+                DropHeldWriter {
+                    node,
+                    registered: record.is_some(),
+                    connected: peer.is_some_and(|peer| peer.connected),
+                    // (Its record is written when it starts and when its address
+                    // changes: an old date does not say that it is gone.)
+                    last_seen_unix: peer
+                        .and_then(|peer| peer.last_seen_unix)
+                        .or(record.map(|r| r.p2p_updated_unix.unwrap_or(r.created_unix))),
+                }
+            })
+            .collect())
+    }
+}
+
+/// What this node's connections say of another one.
+pub(crate) struct PeerSeen {
+    pub node: u64,
+    pub connected: bool,
+    pub last_seen_unix: Option<i64>,
+}
+
+/// Why nothing is dropped because of `writer`, unless `gone` names it.
+fn writer_speaks_against(writer: &DropHeldWriter, gone: &[u64]) -> Option<String> {
+    let node = writer.node;
+    if writer.registered && writer.connected {
+        return Some(format!(
+            "node {node} wrote the content and is running: it may still have it, and then uploads \
+             it by itself. If it does not (see `status` there), unmount it and run this again"
+        ));
+    }
+    if !writer.registered || gone.contains(&node) {
+        return None;
+    }
+    Some(format!(
+        "node {node} wrote the content and may still have it. It is registered, and whether it runs \
+         is not known here. Start it again with its data folder, and it uploads the \
+         content by itself. Only if it is gone for good: --writer-gone {node}"
+    ))
 }
 
 /// `status.held`: what the last ship round held back, per poisoned inode.
@@ -187,6 +339,7 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         awaiting,
         set_aside,
         set_aside_error,
+        copies_with_zeros: copies_with_zeros(meta),
         scratch_in_doubt: meta
             .scratch_all_in_doubt()
             .into_iter()

@@ -324,6 +324,50 @@ fn drop_held_turns_the_seed_into_a_conflict_copy_and_keeps_the_rest() {
     );
 }
 
+/// The operator was shown that node 7's write is lost. Before the drop is
+/// decided, running node 9 writes the file too, and its chunk is on its way. The
+/// drop is refused: nobody was shown that write, nor asked about node 9.
+/// Fails before: both writes were dropped.
+#[test]
+fn a_drop_is_refused_if_another_write_came_after_the_look() {
+    let meta = Meta::open_in_memory().unwrap();
+    meta.set_holder_epoch(1);
+    let file = meta.create(ROOT_INO, "file", 0o644, 0, 0).unwrap().ino;
+    let write = |node: u64, content: &[u8]| {
+        let chunk = ChunkHash::of(content);
+        meta.enroll_remote_chunks(file, &[chunk], node).unwrap();
+        let base = meta.manifest(file).unwrap();
+        let manifest = manifest_naming(chunk, 19);
+        meta.set_manifest_with_base(file, base.as_deref(), &manifest, 19, None, None)
+            .unwrap();
+        manifest
+    };
+    let drop_as_seen = |seen: &constellation_meta::DropPreview| {
+        let sessions = Default::default();
+        let (none, no_ops) = (|_| false, |_: &ChunkHash| Vec::new());
+        meta.drop_held_knowing(file, 1, true, Some(seen), &none, &no_ops, &sessions, true)
+    };
+    write(7, b"only on the node that died");
+    let seen = meta.drop_held_preview(file, true).unwrap();
+    let newer = write(9, b"on its way from a running node");
+    let rows = meta.journal_len().unwrap();
+
+    let refused = drop_as_seen(&seen).unwrap_err().to_string();
+
+    assert!(refused.contains("has changed"), "{refused}");
+    assert_eq!(meta.journal_len().unwrap(), rows);
+    assert_eq!(meta.manifest(file).unwrap(), Some(newer));
+    assert!(meta.unrecoverable_chunks().unwrap().is_empty());
+    assert!(meta.drop_plans().unwrap().is_empty());
+
+    let seen = meta.drop_held_preview(file, true).unwrap();
+    assert!(
+        seen.writers.contains(&7) && seen.writers.contains(&9),
+        "{seen:?}"
+    );
+    drop_as_seen(&seen).unwrap();
+}
+
 /// `repair drop-held --remote` (fix "capture under an epoch hold"): a
 /// manifest another node forwarded naming a chunk still pending there
 /// (`enroll_remote_chunks`) is *deferred*, not held — the plan ships
@@ -2351,6 +2395,7 @@ fn a_reappended_seed_drop(parked: bool) {
             broken,
             1,
             false,
+            None,
             &|r| parked && r == rid,
             &|_| Vec::new(),
             &Default::default(),
@@ -2442,6 +2487,7 @@ fn a_decided_drop_with_rows_above_its_seed() -> (Meta, Ino, u64) {
             broken,
             1,
             false,
+            None,
             &|_| false,
             &|_| Vec::new(),
             &Default::default(),
@@ -2583,6 +2629,7 @@ fn a_seedless_drop_names_the_queued_replays_it_refuses() {
             broken,
             2,
             false,
+            None,
             &|_| false,
             &|_| Vec::new(),
             &sessions,
@@ -2691,6 +2738,7 @@ fn a_transaction_a_decided_drop_names_stays_held_when_the_marks_clear() {
             broken,
             1,
             false,
+            None,
             &|_| false,
             &|_| Vec::new(),
             &Default::default(),
@@ -2848,6 +2896,7 @@ fn a_drop_of_a_re_shipped_tail_row_leaves_nothing_of_its_identity_to_ship() {
             file,
             1,
             false,
+            None,
             &|_| false,
             &|_| Vec::new(),
             &Default::default(),
@@ -2996,7 +3045,16 @@ fn an_op_the_drop_rolled_back_keeps_its_chunk_when_the_apply_has_no_lease() {
             .unwrap();
         let sessions = constellation_meta::LiveSessions::default();
         let decided = meta
-            .drop_held_knowing(file, 1, false, &|_| false, &|_| vec![seed], &sessions, true)
+            .drop_held_knowing(
+                file,
+                1,
+                false,
+                None,
+                &|_| false,
+                &|_| vec![seed],
+                &sessions,
+                true,
+            )
             .unwrap();
         assert!(decided.pending.is_some(), "{decided:?}");
         let dropped = meta
@@ -3123,6 +3181,7 @@ fn decide(meta: &Meta, ino: Ino) {
             ino,
             1,
             false,
+            None,
             &|_| false,
             &|_| Vec::new(),
             &Default::default(),

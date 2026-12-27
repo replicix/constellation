@@ -987,8 +987,7 @@ impl Core {
         &mut self,
         now: Now,
         op: OpId,
-        ino: Ino,
-        remote: bool,
+        (ino, remote, at_unix, seen): (Ino, bool, i64, constellation_meta::DropPreview),
         sessions: constellation_meta::LiveSessions,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
@@ -1018,8 +1017,9 @@ impl Core {
         let dropped = if sequencer {
             replica.drop_held(
                 ino,
-                now.wall.0 / 1000,
+                at_unix,
                 remote,
+                &seen,
                 &unanswered,
                 &live_ops,
                 &sessions,
@@ -1038,8 +1038,9 @@ impl Core {
             };
             replica.drop_held_in_stream(
                 ino,
-                now.wall.0 / 1000,
+                at_unix,
                 remote,
+                &seen,
                 &unanswered,
                 &live_ops,
                 &sessions,

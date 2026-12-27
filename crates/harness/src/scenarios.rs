@@ -7044,6 +7044,9 @@ fn backup_takeover_held_chunks(name: &str, returns: bool) -> Result<()> {
     let mut paused = false;
     let result = (|| -> Result<()> {
         wait_for_p2p(&[&c0, &c1])?;
+        let a_id = c0.control_status()?["node_id"]
+            .as_u64()
+            .context("A reports no node id")?;
         let b_id = c1.control_status()?["node_id"]
             .as_u64()
             .context("B reports no node id")?;
@@ -7202,10 +7205,8 @@ fn backup_takeover_held_chunks(name: &str, returns: bool) -> Result<()> {
         } else {
             c0.kill9()?;
             paused = false;
-            for ino in &held_inos {
-                c1.control("locks.drop_held", serde_json::json!({ "ino": ino }))
-                    .with_context(|| format!("drop-held {ino} failed"))?;
-            }
+            // (Refused as long as c1 still counts the dead node as running.)
+            let copies = drop_held_as_shown(&c1, &held_inos, &[a_id])?;
             eventually(
                 "the conflict copies land and the held set drains",
                 Duration::from_secs(60),
@@ -7234,7 +7235,7 @@ fn backup_takeover_held_chunks(name: &str, returns: bool) -> Result<()> {
                         std::fs::read(c1.mnt.join("shared/wb"))?.is_empty(),
                         "wb is not as the log had it"
                     );
-                    Ok(())
+                    copies_are_as_shown(&c1, &copies)
                 },
             )?;
         }
@@ -7250,6 +7251,61 @@ fn backup_takeover_held_chunks(name: &str, returns: bool) -> Result<()> {
     }
     result?;
     unmounted
+}
+
+/// `repair drop-held` for each of `inos`: what the command says beforehand of
+/// the copies, once only the writers in `gone` speak against the drop, then the drop.
+fn drop_held_as_shown(on: &Client, inos: &[u64], gone: &[u64]) -> Result<Vec<serde_json::Value>> {
+    let mut copies = Vec::new();
+    for ino in inos {
+        let mut params = serde_json::json!({ "ino": ino });
+        if !gone.is_empty() {
+            let preview = on.control("locks.drop_held_preview", params.clone())?;
+            anyhow::ensure!(!preview["refused"].is_null(), "nobody asks for {gone:?}");
+            params["writers_gone"] = serde_json::json!(gone);
+        }
+        let mut preview = serde_json::Value::Null;
+        eventually(
+            "nothing speaks against the drop",
+            Duration::from_secs(60),
+            || {
+                preview = on.control("locks.drop_held_preview", params.clone())?;
+                anyhow::ensure!(preview["refused"].is_null(), "{}", preview["refused"]);
+                Ok(())
+            },
+        )?;
+        let shown = preview["copies"].as_array().cloned().unwrap_or_default();
+        anyhow::ensure!(!shown.is_empty(), "no copy is named: {preview}");
+        for copy in &shown {
+            let path = copy["path"].as_str().unwrap_or_default();
+            anyhow::ensure!(path.ends_with(".incomplete"), "the name hides it: {path}");
+        }
+        params["at_unix"] = preview["at_unix"].clone();
+        anyhow::ensure!(
+            on.control("locks.drop_held", params.clone()).is_err(),
+            "dropped {ino} without the file's name"
+        );
+        params["confirm"] = preview["file"].clone();
+        on.control("locks.drop_held", params)
+            .with_context(|| format!("drop-held {ino} failed"))?;
+        copies.extend(shown);
+    }
+    Ok(copies)
+}
+
+/// `status` lists exactly `copies`, and they are there.
+fn copies_are_as_shown(on: &Client, copies: &[serde_json::Value]) -> Result<()> {
+    let listed = on.control_status()?["held"]["copies_with_zeros"].clone();
+    anyhow::ensure!(
+        listed.as_array().map(Vec::as_slice) == Some(copies),
+        "status lists {listed}, the command said {copies:?}"
+    );
+    for copy in copies {
+        let path = copy["path"].as_str().context("a copy without a path")?;
+        std::fs::metadata(on.mnt.join(path.trim_start_matches('/')))
+            .with_context(|| format!("no copy at {path}"))?;
+    }
+    Ok(())
 }
 
 fn backup_takeover_holds_missing_chunks(_seed: u64) -> Result<()> {

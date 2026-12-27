@@ -2383,6 +2383,7 @@ fn stub_router() -> Router {
         BrowseXattr,
         LocksForceRelease,
         LocksDropHeld,
+        LocksDropHeldPreview,
         RepairAbandon,
         CacheList,
         CachePrune,
@@ -2455,7 +2456,7 @@ fn sample_params(name: &str) -> serde_json::Value {
         "browse.delete" => json!({"path": "/p"}),
         "browse.xattr" => json!({"path": "/p", "op": "List"}),
         "locks.force_release" => json!({"part": "p0"}),
-        "locks.drop_held" => json!({"ino": 5}),
+        "locks.drop_held" | "locks.drop_held_preview" => json!({"ino": 5}),
         "repair.abandon" => json!({"epoch": 5}),
         "view.mount" => json!({"subtree": "/", "source": {"Path": {"mountpoint": "/m"}}}),
         "view.unmount" => json!({"mountpoint": "/m"}),
@@ -2967,5 +2968,28 @@ async fn a_dropped_accept_loses_no_connection() {
         ));
         let client = client.await.unwrap().unwrap();
         client.call::<NodePing>(Empty {}).await.unwrap();
+    }
+}
+
+/// A file name is a user's: pasted as part of a command it stays one word.
+#[test]
+fn a_shell_word_stays_one_word() {
+    use crate::shell_word;
+    assert_eq!(shell_word("/a b"), "'/a b'");
+    assert_eq!(shell_word("/x'; id; '"), r"'/x'\''; id; '\'''");
+    assert_eq!(shell_word("/a\u{1b}[2J'\\"), r"$'/a\u001b[2J\'\\'");
+    for name in [
+        "/plain",
+        "/x'; id; '",
+        "/a\nb\\'$(id)`id`",
+        "/\u{1b}]0;x\u{7}",
+        "/\u{9b}é",
+    ] {
+        let out = std::process::Command::new("bash")
+            .args(["-c", &format!("printf %s {}", shell_word(name))])
+            .env("LC_ALL", "C.UTF-8")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), name);
     }
 }

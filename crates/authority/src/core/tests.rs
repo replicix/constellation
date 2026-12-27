@@ -87252,11 +87252,14 @@ mod await_retry {
     /// `repair drop-held` as the core runs it: the decision (ADR-59 part B,
     /// D1), which journals the `DropHeld` record and waits for the log.
     pub(super) fn drop_held_decide_via_core(h: &mut Harness, ino: Ino) -> Vec<Action> {
+        let seen = h.meta.drop_held_preview(ino, false).unwrap_or_default();
         h.step(Event::Control {
             op: OpId(900),
             req: Control::DropHeld {
                 ino,
                 remote: false,
+                at_unix: 1,
+                seen,
                 sessions: Default::default(),
             },
         })
@@ -88531,6 +88534,8 @@ mod await_retry {
             req: Control::DropHeld {
                 ino: broken,
                 remote: false,
+                at_unix: 1,
+                seen: Default::default(),
                 sessions: Default::default(),
             },
         });

@@ -536,6 +536,18 @@ pub struct HeldInode {
     pub writers: BTreeSet<u64>,
 }
 
+/// What `repair drop-held` would lose ([`Meta::drop_held_preview`]). The drop
+/// compares the one that was looked at with its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DropPreview {
+    /// The chunks it gives up.
+    pub lost: BTreeSet<ChunkHash>,
+    /// The writes it drops, each to a conflict copy: rid and manifest.
+    pub copies: Vec<(crate::rid::Rid, Vec<u8>)>,
+    /// The nodes that wrote the lost chunks: they may still have them.
+    pub writers: BTreeSet<u64>,
+}
+
 /// What `repair drop-held` did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DroppedHeld {
@@ -914,6 +926,15 @@ fn add_named_missing(
         }) => into.extend(chunks.values().filter(|h| missing.contains(h))),
         _ => into.extend(missing),
     }
+}
+
+/// The last content that `tx` gives `ino`: its manifest and size.
+fn content_of(tx: &Tx, ino: Ino) -> Option<(Vec<u8>, u64)> {
+    tx.rows.iter().rev().find_map(|(_, rec)| {
+        rec.manifests()
+            .find(|named| named.ino == ino)
+            .map(|named| (named.manifest.to_vec(), named.size))
+    })
 }
 
 /// The non-refused replays of `ino`'s manifest queued here as the root's
@@ -2124,7 +2145,8 @@ fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
 
 /// `manifest` with every chunk in `missing` turned into a hole: what a
 /// dropped manifest's conflict copy keeps. A spilled manifest's chunk list
-/// is not readable here, so its copy keeps only the length (all holes).
+/// is not readable here, so only the length is kept (all holes) until the
+/// node that makes the copy has read it ([`spec::GivenUp`]).
 fn sanitize_manifest(manifest: &[u8], missing: &BTreeSet<ChunkHash>) -> Option<Vec<u8>> {
     let m = Manifest::decode(manifest).ok()?;
     let chunks = match m.chunks {
@@ -2559,7 +2581,7 @@ impl Meta {
         let none = |_: crate::rid::Rid| false;
         let no_ops = |_: &ChunkHash| Vec::new();
         let sessions = LiveSessions::default();
-        self.drop_held_knowing(ino, now_unix, remote, &none, &no_ops, &sessions, true)?;
+        self.drop_held_knowing(ino, now_unix, remote, None, &none, &no_ops, &sessions, true)?;
         self.drop_held_apply(ino, now_unix, &none, &no_ops, &sessions, true)
     }
 
@@ -2590,13 +2612,15 @@ impl Meta {
     /// `LogRecord::DropHeld` naming what the drop rolls back and persists the
     /// [`DropPlan`]; it changes no other state. [`Meta::drop_held_apply`] is
     /// the effect, run when the log carries the record (D4). `live_ops` and
-    /// `sessions` are read by the apply.
+    /// `sessions` are read by the apply. `seen`: what the operator was shown;
+    /// if a drop loses something else by now, nothing is decided.
     #[allow(clippy::too_many_arguments)]
     pub fn drop_held_knowing(
         &self,
         ino: Ino,
         now_unix: i64,
         remote: bool,
+        seen: Option<&DropPreview>,
         unanswered: &dyn Fn(crate::rid::Rid) -> bool,
         live_ops: &dyn Fn(&ChunkHash) -> Vec<crate::rid::Rid>,
         sessions: &LiveSessions,
@@ -2617,6 +2641,7 @@ impl Meta {
             ino,
             now_unix,
             remote,
+            seen,
             unanswered,
             live_ops,
             sessions,
@@ -2645,6 +2670,7 @@ impl Meta {
         ino: Ino,
         now_unix: i64,
         remote: bool,
+        seen: Option<&DropPreview>,
         unanswered: &dyn Fn(crate::rid::Rid) -> bool,
         live_ops: &dyn Fn(&ChunkHash) -> Vec<crate::rid::Rid>,
         sessions: &LiveSessions,
@@ -2654,6 +2680,7 @@ impl Meta {
             ino,
             now_unix,
             remote,
+            seen,
             unanswered,
             live_ops,
             sessions,
@@ -2667,12 +2694,12 @@ impl Meta {
         ino: Ino,
         now_unix: i64,
         remote: bool,
+        seen: Option<&DropPreview>,
         unanswered: &dyn Fn(crate::rid::Rid) -> bool,
         live_ops: &dyn Fn(&ChunkHash) -> Vec<crate::rid::Rid>,
         sessions: &LiveSessions,
         decider: Decider<'_>,
     ) -> Result<DroppedHeld, MetaError> {
-        let _ = now_unix;
         // The `DropHeld` record is answered by the log alone — nobody is
         // told of it — so it is an `Archive` row, the class the core's check
         // wants set. (A caller that holds a configuration sets its own: the
@@ -2743,6 +2770,15 @@ impl Meta {
                 )));
             }
         }
+        // Another write may have come since the look, whose writer nobody asked.
+        if let Some(seen) = seen {
+            if self.what_a_drop_loses(&tx, ino, remote, &missing, &walked)? != *seen {
+                return Err(MetaError::Invalid(format!(
+                    "what a drop of inode {ino} loses has changed since it was looked at: \
+                     nothing was dropped; run it again"
+                )));
+            }
+        }
         // The stream holder's drop: every row walked is a row of one stream
         // it holds (not an append of another node's row); the record takes the
         // lowest rolled-back index.
@@ -2782,6 +2818,7 @@ impl Meta {
             redone: walked.redone.iter().map(|(seq, _)| *seq).collect(),
             redone_rids: walked.redone.iter().filter_map(|(_, rid)| *rid).collect(),
             follow_ups: 0,
+            at_unix: now_unix,
             shipped: false,
             acked_lost: Vec::new(),
             stream,
@@ -2885,6 +2922,66 @@ impl Meta {
         })
     }
 
+    /// What a drop of `ino` would make now. Changes nothing.
+    pub fn drop_held_preview(&self, ino: Ino, remote: bool) -> Result<DropPreview, MetaError> {
+        // Never committed. (The walk reads through a write transaction.)
+        let tx = self.db.write_tx();
+        let mut poisoned = read_poisoned(&tx, self)?;
+        if remote {
+            let deferred = super::remote::remote_pending_for_ino_tx(&tx, self, ino)?;
+            poisoned.entry(ino).or_default().extend(deferred);
+        }
+        let missing = poisoned.get(&ino).cloned().unwrap_or_default();
+        if missing.is_empty() {
+            return Err(MetaError::Invalid(format!(
+                "nothing is held for inode {ino} behind a lost chunk"
+            )));
+        }
+        let strand_all = self.parent_taint_conservative.load(Ordering::Relaxed);
+        let mode = DropMode::Decide { strand_all };
+        let walked = walk_drop(&tx, self, ino, &missing, &poisoned, mode)?;
+        self.what_a_drop_loses(&tx, ino, remote, &missing, &walked)
+    }
+
+    fn what_a_drop_loses(
+        &self,
+        r: &impl Readable,
+        ino: Ino,
+        remote: bool,
+        missing: &BTreeSet<ChunkHash>,
+        walked: &Walked,
+    ) -> Result<DropPreview, MetaError> {
+        let mut copies = Vec::new();
+        for (t, _, _) in &walked.seeds {
+            let row = walked.rows.iter().find(|row| row.first == t.first);
+            let rid = row.and_then(|row| row.rid.or(row.completed));
+            if let Some((manifest, _)) = content_of(t, ino) {
+                copies.push((spec::rid_to_run_again(rid, &[], t.first)?, manifest));
+            }
+        }
+        let named = queued_namers(r, self, ino, missing)?;
+        for queued in spec::read_pending_replays(r, self)? {
+            if !named.contains(&(queued.queue_seq, queued.rid)) {
+                continue;
+            }
+            if let MutateOp::SetManifest { manifest, .. } | MutateOp::Publish { manifest, .. } =
+                queued.op
+            {
+                copies.push((queued.rid, manifest));
+            }
+        }
+        let mut writers: BTreeSet<u64> = copies.iter().map(|(rid, _)| rid.node).collect();
+        if remote {
+            let uploaders = super::remote::remote_uploaders_tx(r, self)?;
+            writers.extend(uploaders.get(&ino).into_iter().flatten());
+        }
+        Ok(DropPreview {
+            lost: missing.clone(),
+            copies,
+            writers,
+        })
+    }
+
     /// Tests only: decide and apply at once (no log to wait for).
     #[cfg(any(test, feature = "test-util"))]
     #[allow(clippy::too_many_arguments)]
@@ -2899,7 +2996,7 @@ impl Meta {
         sequencer: bool,
     ) -> Result<DroppedHeld, MetaError> {
         let decided = self.drop_held_knowing(
-            ino, now_unix, remote, unanswered, live_ops, sessions, sequencer,
+            ino, now_unix, remote, None, unanswered, live_ops, sessions, sequencer,
         )?;
         if decided.pending.is_none() {
             return Ok(decided);
@@ -3456,7 +3553,11 @@ impl Meta {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            ts_unix: now_unix,
+            ts_unix: plan.at_unix,
+        };
+        let given_up = |manifest: Vec<u8>| spec::GivenUp {
+            manifest,
+            lost: missing.iter().copied().collect(),
         };
         // The rolled-back rows that no op gave a rid (a local manifest commit, a
         // snapshot row) are listed under their own (the strand's, for
@@ -3481,11 +3582,7 @@ impl Meta {
             let named = t.rows.iter().flat_map(|(_, rec)| rec.manifests());
             let named = named.filter(|named| named.ino == ino);
             lists_dropped.extend(named.filter_map(|named| list_of(named.manifest)));
-            let Some((manifest, size)) = t.rows.iter().rev().find_map(|(_, rec)| {
-                rec.manifests()
-                    .find(|named| named.ino == ino)
-                    .map(|named| (named.manifest.to_vec(), named.size))
-            }) else {
+            let Some((manifest, size)) = content_of(t, ino) else {
                 continue;
             };
             let queued = spec::queued_class_at(&tx, self, *origin)?;
@@ -3526,6 +3623,7 @@ impl Meta {
                 ctime_ns: None,
             };
             spec::refuse_queued_tx(&mut tx, self, *origin, rid, op, refusal(&missing), true)?;
+            spec::put_given_up_tx(&mut tx, self, *origin, &given_up(manifest))?;
             refused_rids.push(rid);
             rolled_back.push(rid);
         }
@@ -3610,6 +3708,7 @@ impl Meta {
                 refusal(&missing),
                 true,
             )?;
+            spec::put_given_up_tx(&mut tx, self, queued.queue_seq, &given_up(manifest.clone()))?;
             refused_rids.push(queued.rid);
             rolled_back.push(queued.rid);
             queued_dropped += 1;
@@ -4086,9 +4185,26 @@ struct DropPlan {
     /// the apply; a segment carrying the record's position retires the
     /// record's row, not the seed's.
     named_firsts: Vec<u64>,
+    /// When it was decided, in seconds: the copies carry it in their names,
+    /// which [`Meta::drop_held_preview`] foretells.
+    /// (Last, so that a plan from before this is refused, [`unread_plans`], and never misread.)
+    at_unix: i64,
 }
 
 const DROP_PLAN_PREFIX: &[u8] = b"drop_plan:";
+
+/// The inodes of the decided drops that are not finished and that this version cannot read.
+pub(super) fn unread_plans(r: &impl Readable, meta: &Meta) -> Result<Vec<Ino>, MetaError> {
+    let mut unread = Vec::new();
+    for guard in r.prefix(&meta.local, DROP_PLAN_PREFIX) {
+        let (k, v) = guard.into_inner()?;
+        if crate::record::from_bytes_exact::<DropPlan>(&v).is_err() {
+            let ino = k[DROP_PLAN_PREFIX.len()..].try_into();
+            unread.push(ino.map_or(0, Ino::from_be_bytes));
+        }
+    }
+    Ok(unread)
+}
 
 /// `local` key prefix, then the journal seq (big endian) of the `DropHeld`
 /// record of a drop decided here: whether the log has it is not known yet.
@@ -4493,6 +4609,41 @@ fn stream_drop_class() -> journal::PendingClassGuard {
 mod tests {
     use super::*;
 
+    /// The version before wrote a plan without the time.
+    #[test]
+    fn a_drop_that_an_older_version_decided_is_refused_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = DropPlan {
+            jseq: 7,
+            named_firsts: vec![3, 4],
+            at_unix: 1,
+            ..DropPlan::default()
+        };
+        let new = postcard::to_allocvec(&plan).unwrap();
+        // (Written by that version, for a drop of three transactions.)
+        let old = crate::store::facts::tests::from_hex(
+            "090100000160cab5f9ced81f5890d6c6daee6ad18f28e5b9388a7241e3dc79b7e9723a98ec\
+             03010301050107020101070101080001020002030400000000000000",
+        );
+        for (stored, opens) in [(&new, true), (&old, false)] {
+            let meta = Meta::open(dir.path()).unwrap();
+            let mut tx = meta.db.write_tx();
+            tx.insert(&meta.local, drop_plan_key(100), stored.clone());
+            tx.commit().unwrap();
+            drop(meta);
+            let reopened = Meta::open(dir.path()).map(drop);
+            if opens {
+                reopened.unwrap();
+            } else {
+                let why = reopened.unwrap_err().to_string();
+                assert!(
+                    why.contains("`repair drop-held` of inode(s) [100]"),
+                    "{why}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_rolled_back_transaction_is_named_by_its_tail_or_its_place() {
         let recs = [LogRecord::Completed {
@@ -4724,7 +4875,7 @@ mod tests {
                         meta.note_unrecoverable_chunks(&[(list("lost"), ino)], false)
                             .unwrap();
                         let decided = meta
-                            .drop_held_knowing(ino, 1, false, &no, &live, &sessions, true)
+                            .drop_held_knowing(ino, 1, false, None, &no, &live, &sessions, true)
                             .unwrap();
                         assert!(decided.pending.is_some(), "{decided:?}");
                     }
@@ -4785,7 +4936,7 @@ mod tests {
                 || super::super::misc::is_given_up(&meta.db.read_tx(), &meta, &hash, ino).unwrap();
             let (no, sessions) = (|_| false, LiveSessions::default());
             let decided = meta
-                .drop_held_knowing(ino, 1, false, &no, &|_| Vec::new(), &sessions, true)
+                .drop_held_knowing(ino, 1, false, None, &no, &|_| Vec::new(), &sessions, true)
                 .unwrap();
             assert!(decided.pending.is_some() && marked());
             if cancelled {
@@ -5156,7 +5307,7 @@ mod tests {
         let no_ops = |_: &ChunkHash| Vec::new();
         let sessions = LiveSessions::default();
         let decided = meta
-            .drop_held_knowing(files[1], 0, false, &none, &no_ops, &sessions, true)
+            .drop_held_knowing(files[1], 0, false, None, &none, &no_ops, &sessions, true)
             .unwrap();
         assert!(decided.pending.is_some(), "{decided:?}");
         // The decision ships alone: the record, with its fills.
@@ -5287,7 +5438,7 @@ mod tests {
         let no_ops = |_: &ChunkHash| Vec::new();
         let sessions = LiveSessions::default();
         let decided = meta
-            .drop_held_knowing(files[1], 0, false, &none, &no_ops, &sessions, true)
+            .drop_held_knowing(files[1], 0, false, None, &none, &no_ops, &sessions, true)
             .unwrap();
         assert!(decided.pending.is_some(), "{decided:?}");
         ship();
@@ -5552,7 +5703,7 @@ mod tests {
         let no_ops = |_: &ChunkHash| Vec::new();
         let sessions = LiveSessions::default();
         let own = meta
-            .drop_held_knowing(file, 0, false, &none, &no_ops, &sessions, true)
+            .drop_held_knowing(file, 0, false, None, &none, &no_ops, &sessions, true)
             .unwrap()
             .pending
             .expect("a record");
@@ -5796,7 +5947,9 @@ mod tests {
         let no_ops = |_: &ChunkHash| Vec::new();
         let sessions = LiveSessions::default();
         let decided = meta
-            .drop_held_in_stream(files[1], 0, false, &none, &no_ops, &sessions, &|g| g == gen)
+            .drop_held_in_stream(files[1], 0, false, None, &none, &no_ops, &sessions, &|g| {
+                g == gen
+            })
             .unwrap();
         assert!(decided.pending.is_some(), "{decided:?}");
         // The stream sends index 1 and the record at index 2, nothing more.
@@ -5886,12 +6039,12 @@ mod tests {
         let sessions = LiveSessions::default();
         let holds = |g: u64| g == gen;
         assert!(
-            meta.drop_held_in_stream(file, 0, false, &none, &no_ops, &sessions, &holds)
+            meta.drop_held_in_stream(file, 0, false, None, &none, &no_ops, &sessions, &holds)
                 .is_err(),
             "deferred, not held: the plain form has nothing to drop"
         );
         let decided = meta
-            .drop_held_in_stream(file, 0, true, &none, &no_ops, &sessions, &holds)
+            .drop_held_in_stream(file, 0, true, None, &none, &no_ops, &sessions, &holds)
             .unwrap();
         assert!(decided.pending.is_some(), "{decided:?}");
         let sent = meta.delegate_txs_from(gen, 1, usize::MAX).unwrap();
@@ -5982,8 +6135,10 @@ mod tests {
         let lease_class = RowCommit::group(7, GroupOn::Archive);
         let decided = {
             let _class = journal::PendingClass::set(lease_class);
-            meta.drop_held_in_stream(files[1], 0, false, &none, &no_ops, &sessions, &|g| g == gen)
-                .unwrap()
+            meta.drop_held_in_stream(files[1], 0, false, None, &none, &no_ops, &sessions, &|g| {
+                g == gen
+            })
+            .unwrap()
         };
         let record_seq = decided.pending.expect("decided");
         let class_at = |first: u64| {
@@ -6089,8 +6244,10 @@ mod tests {
         let no_ops = |_: &ChunkHash| Vec::new();
         let sessions = LiveSessions::default();
         // The core's class around a deposed dropper's call.
-        meta.drop_held_in_stream(files[1], 0, false, &none, &no_ops, &sessions, &|g| g == gen)
-            .unwrap();
+        meta.drop_held_in_stream(files[1], 0, false, None, &none, &no_ops, &sessions, &|g| {
+            g == gen
+        })
+        .unwrap();
         let sent = meta.delegate_txs_from(gen, 2, usize::MAX).unwrap();
         let record = sent[0].records.clone();
         meta.apply_segment_rows(1, 1, 0, &[50], &[(gen, 2)], &record, &Default::default())
@@ -6168,7 +6325,9 @@ mod tests {
         let sessions = LiveSessions::default();
         for ino in [files[0], files[2]] {
             let decided = meta
-                .drop_held_in_stream(ino, 0, false, &none, &no_ops, &sessions, &|g| g == gen)
+                .drop_held_in_stream(ino, 0, false, None, &none, &no_ops, &sessions, &|g| {
+                    g == gen
+                })
                 .unwrap();
             assert!(decided.pending.is_some(), "{decided:?}");
         }
@@ -6244,8 +6403,10 @@ mod tests {
         let none = |_: crate::rid::Rid| false;
         let no_ops = |_: &ChunkHash| Vec::new();
         let sessions = LiveSessions::default();
-        meta.drop_held_in_stream(files[1], 0, false, &none, &no_ops, &sessions, &|g| g == gen)
-            .unwrap();
+        meta.drop_held_in_stream(files[1], 0, false, None, &none, &no_ops, &sessions, &|g| {
+            g == gen
+        })
+        .unwrap();
         let sent = meta.delegate_txs_from(gen, 1, usize::MAX).unwrap();
         let record = sent[1].records.clone();
         // The root appended the record (its segment) and row 3, then ended the

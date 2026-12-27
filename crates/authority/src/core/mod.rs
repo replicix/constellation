@@ -6020,8 +6020,17 @@ impl Core {
             Control::DropHeld {
                 ino,
                 remote,
+                at_unix,
+                seen,
                 sessions,
-            } => self.on_control_drop_held(now, op, ino, remote, sessions, replica, out),
+            } => self.on_control_drop_held(
+                now,
+                op,
+                (ino, remote, at_unix, seen),
+                sessions,
+                replica,
+                out,
+            ),
             Control::Reintegrate => {
                 if replica.lost_persisted() && !self.lease.lost {
                     self.lease.force_lost();

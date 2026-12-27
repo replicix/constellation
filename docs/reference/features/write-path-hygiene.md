@@ -136,6 +136,7 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `set_aside[]` | each acknowledged operation of this node that may have run before and whose outcome is no longer kept (only after an upgrade from a version whose requesters did not pin such operations): `rid`, `op`, `reason`, `age_s`. It is never run again and holds nothing back; compare it with the file system and repeat it by hand if it is missing. It counts as pending in `status`. While there is one, `constellation export` without `--force` is refused before the node leaves, and the Kubernetes plugin keeps the engine pod and the state directory. Once the node has left, only the daemon's log still names it (`a queued operation may have run before`) |
 | `set_aside_error` | why `set_aside[]` could not be read (it is empty then) |
 | `scratch_in_doubt[]` | each private file of a scratch directory that still has the inode number of the file its rename published, or may yet publish (`ino`, `parent`, `name`). It can be read and takes no change (`EIO`) until it has a number of its own, which every use tries to give it ([scratch directories](scratch-directories.md#publish-and-deduplication)) |
+| `copies_with_zeros[]` | each conflict copy that `repair drop-held` made on this node and that has zeros where content is gone: `path`, `zeros` (`offset`, `len`). Listed as long as the copy exists, on this node only |
 | `awaiting[]` | each row of another node that `repair drop-held` rolled back and whose answer was never given, waiting for its requester's retry (see below): `node`, `rid`, `age_s`, `keys` |
 | `waiting` | operations in a directory this node orders itself that wait until an earlier change is in the log (ADR-101), absent when none does: `ops`, `oldest_ms`, the oldest such change (`row`, `node`, `rid`, `paths`) and `repair`, what to do about it. An operation that waits past its deadline fails with `EIO`, not executed, and the log says why |
 
@@ -153,15 +154,49 @@ The web UI shows a red "held" line with the paths, and
 ### `constellation repair drop-held`
 
 ```bash
-constellation repair drop-held myfs <ino>
+constellation repair drop-held myfs <ino>                    # says what would be lost
+constellation repair drop-held myfs <ino> --confirm <file>   # drops it
 ```
 
-Discards an inode's held records:
+**First it says what will be lost**: the file, the path of each conflict copy (the
+time in its name will be that of the drop), the byte ranges that will read as
+zeros, and the other nodes that wrote the content. The file itself stays at its
+last complete version. A copy with zeros has a name that ends in `.incomplete`,
+in a directory that only the owner can open: nothing takes it for the file. The
+command drops nothing without `--confirm` and the path of the file, nor if
+
+- a lost chunk is in this node's cache or in S3 after all: the change ships by
+  itself soon;
+- another node that wrote the content is registered: it may still have the chunks,
+  and uploads them by itself when it runs. If it is running (connected to this
+  node) and does not have them any more (its own `status` lists the inode under
+  `held.inodes`), unmount it first. If it is not connected, this node cannot tell
+  whether it runs. Start it again with its data folder. Only if it is gone for
+  good, name it: `--writer-gone <node>`, once for each such node. (`last seen` is
+  the last contact, or when the node last wrote its record in S3, which it does
+  not do regularly: an old date does not prove that it is gone.) A writer that is
+  not registered any more is named and does not stop the drop;
+- S3 or the registry does not answer: nobody can tell then;
+- another write of the file came while the chunks were looked for: run it again.
+
+"There" means this node's cache and S3. Another node that has read the file may
+have a chunk in its cache: the command does not ask for it. If the chunk list of a
+big file has not been read yet when the drop is decided, chunks it names that are
+lost as well are not shown. The copy then stays held, and `status` lists it.
+
+Once the drop is decided, it takes effect when the log has it. The chunks are
+looked for once more just before the copy is made, and one that turned up by then
+is in the copy, so a copy can have fewer zeros than the command said.
+`status.held.copies_with_zeros[]` lists the copies as they were made. If someone
+has taken the name in the meantime, the copy gets another suffix, and `status`
+shows it.
+
+Then it discards an inode's held records:
 
 - each seed (the manifest naming the lost chunk) becomes a conflict copy
-  `<dir>/.constellation-conflict/<name>@<node>-<ts>-<seq>`, full length, with
-  the lost chunks as holes (zeros); a spilled manifest's copy keeps only
-  the length;
+  `<dir>/.constellation-conflict/<name>@<node>-<ts>-<seq>.incomplete`, full length, with
+  the lost chunks as holes (zeros). The chunk list of a big file is an object of
+  its own: if that is lost, the whole copy is zeros;
 - of the held transactions that depend on it by key, only the ones that need
   the lost *content* are rolled back with it (a later write of the damaged
   file, a size change of it, a copy of it): this node's own are replayed by
@@ -424,7 +459,8 @@ complete. The procedure:
    registry, is the signal; a node that merely rebooted uploads its
    chunks when it is back, and nothing needs doing.
 2. Decide per inode. `constellation repair drop-held myfs <ino> --remote`
-   declares that inode's remote chunks unrecoverable and then does what
+   declares that inode's remote chunks unrecoverable (after the same checks as
+   without `--remote`: `--confirm`, and `--writer-gone` for that node) and then does what
    `drop-held` does: the manifest becomes a conflict copy with the
    missing chunks as holes, its dependents are rolled back and replayed,
    the pending rows go, and the refusal ships. Run it on the node that

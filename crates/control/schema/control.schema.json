@@ -848,6 +848,25 @@
       "description": "binary data (base64 under the JSON encoding, raw bytes under postcard)",
       "type": "string"
     },
+    "ByteRange": {
+      "properties": {
+        "len": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "offset",
+        "len"
+      ],
+      "type": "object"
+    },
     "CacheEntryListing": {
       "description": "`cache.list`.",
       "properties": {
@@ -1515,6 +1534,26 @@
         "local_set_entries",
         "peer_set_entries",
         "peer_set_bytes"
+      ],
+      "type": "object"
+    },
+    "CopyWithZerosStatus": {
+      "description": "A conflict copy with content that is gone.",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "zeros": {
+          "description": "What reads as zeros.",
+          "items": {
+            "$ref": "#/$defs/ByteRange"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "zeros"
       ],
       "type": "object"
     },
@@ -2803,6 +2842,23 @@
     "DropHeldParams": {
       "description": "`locks.drop_held` (plan 30 §M4). `remote`: the chunks are ones another\nnode forwarded as pending and never uploaded; they are declared\nunrecoverable first.",
       "properties": {
+        "at_unix": {
+          "default": null,
+          "description": "`DropHeldPreview::at_unix`: the copies then get the names that the\npreview gave. The time of the drop without it.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "confirm": {
+          "default": null,
+          "description": "`DropHeldPreview::file`: who asks has seen which file loses content.\nThe drop is refused without it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "ino": {
           "format": "uint64",
           "minimum": 0,
@@ -2811,10 +2867,92 @@
         "remote": {
           "default": false,
           "type": "boolean"
+        },
+        "writers_gone": {
+          "default": [],
+          "description": "Nodes that wrote the content and are gone for good, though registered.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
         }
       },
       "required": [
         "ino"
+      ],
+      "type": "object"
+    },
+    "DropHeldPreview": {
+      "description": "`locks.drop_held_preview`: what `locks.drop_held` would do now.",
+      "properties": {
+        "at_unix": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "copies": {
+          "description": "The conflict copies it would make.",
+          "items": {
+            "$ref": "#/$defs/CopyWithZerosStatus"
+          },
+          "type": "array"
+        },
+        "file": {
+          "description": "The file that loses content: its path, or `inode N` without a name.",
+          "type": "string"
+        },
+        "refused": {
+          "description": "Why it would drop nothing now.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "writers": {
+          "description": "The other nodes that wrote it: they may still have the content.",
+          "items": {
+            "$ref": "#/$defs/DropHeldWriter"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "file",
+        "writers",
+        "at_unix",
+        "copies"
+      ],
+      "type": "object"
+    },
+    "DropHeldWriter": {
+      "description": "A node that wrote the content a drop gives up.",
+      "properties": {
+        "connected": {
+          "description": "To the node that was asked.",
+          "type": "boolean"
+        },
+        "last_seen_unix": {
+          "description": "By that node, else when the writer's record in S3 was written.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "node": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "registered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "node",
+        "registered",
+        "connected"
       ],
       "type": "object"
     },
@@ -4737,6 +4875,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "copies_with_zeros": {
+          "default": [],
+          "description": "The conflict copies `repair drop-held` made on this node that have zeros\nwhere content is gone, for as long as they exist. Other nodes do not\nlist them.",
+          "items": {
+            "$ref": "#/$defs/CopyWithZerosStatus"
+          },
+          "type": "array"
         },
         "deferred": {
           "description": "Plan 30 §M7: transactions deferred (not held) because a chunk their\nmanifest names is still uploading; they ship once it is up.",
@@ -13520,6 +13666,17 @@
       },
       "result": {
         "$ref": "#/$defs/Ack"
+      },
+      "streaming": "none"
+    },
+    "locks.drop_held_preview": {
+      "min_role": "admin",
+      "mutating": false,
+      "params": {
+        "$ref": "#/$defs/DropHeldParams"
+      },
+      "result": {
+        "$ref": "#/$defs/DropHeldPreview"
       },
       "streaming": "none"
     },

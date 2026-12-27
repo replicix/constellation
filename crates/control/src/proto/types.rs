@@ -2966,6 +2966,11 @@ pub struct HeldStatus {
     /// Why `set_aside` could not be read; it is empty then.
     #[serde(default)]
     pub set_aside_error: Option<String>,
+    /// The conflict copies `repair drop-held` made on this node that have zeros
+    /// where content is gone, for as long as they exist. Other nodes do not
+    /// list them.
+    #[serde(default)]
+    pub copies_with_zeros: Vec<CopyWithZerosStatus>,
     /// ADR-59: acknowledged operations `repair drop-held` rolled back for
     /// good on this node since it was created (a seed's own acknowledged
     /// write and the later writes that needed its bytes): the double fault of
@@ -4129,6 +4134,56 @@ pub struct DropHeldParams {
     pub ino: u64,
     #[serde(default)]
     pub remote: bool,
+    /// `DropHeldPreview::at_unix`: the copies then get the names that the
+    /// preview gave. The time of the drop without it.
+    #[serde(default)]
+    pub at_unix: Option<i64>,
+    /// `DropHeldPreview::file`: who asks has seen which file loses content.
+    /// The drop is refused without it.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// Nodes that wrote the content and are gone for good, though registered.
+    #[serde(default)]
+    pub writers_gone: Vec<u64>,
+}
+
+/// `locks.drop_held_preview`: what `locks.drop_held` would do now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DropHeldPreview {
+    /// The file that loses content: its path, or `inode N` without a name.
+    pub file: String,
+    /// The other nodes that wrote it: they may still have the content.
+    pub writers: Vec<DropHeldWriter>,
+    pub at_unix: i64,
+    /// The conflict copies it would make.
+    pub copies: Vec<CopyWithZerosStatus>,
+    /// Why it would drop nothing now.
+    pub refused: Option<String>,
+}
+
+/// A node that wrote the content a drop gives up.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DropHeldWriter {
+    pub node: u64,
+    pub registered: bool,
+    /// To the node that was asked.
+    pub connected: bool,
+    /// By that node, else when the writer's record in S3 was written.
+    pub last_seen_unix: Option<i64>,
+}
+
+/// A conflict copy with content that is gone.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CopyWithZerosStatus {
+    pub path: String,
+    /// What reads as zeros.
+    pub zeros: Vec<ByteRange>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ByteRange {
+    pub offset: u64,
+    pub len: u64,
 }
 
 /// `repair.abandon` (plan 46 M1.3 step 13): exactly one of `epoch`, `gen`,

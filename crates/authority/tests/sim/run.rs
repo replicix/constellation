@@ -7245,6 +7245,8 @@ async fn operator_drop_hopeless(
                 n.control(constellation_authority::Control::DropHeld {
                     ino,
                     remote,
+                    at_unix: (now_ms / 1000) as i64,
+                    seen: n.meta.drop_held_preview(ino, remote).unwrap_or_default(),
                     sessions: Default::default(),
                 }),
             )

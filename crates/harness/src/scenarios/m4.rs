@@ -582,10 +582,7 @@ pub(super) fn poison_record_isolation(seed: u64) -> Result<()> {
     on_d?;
 
     // Drop it.
-    let reply = a
-        .control("locks.drop_held", serde_json::json!({ "ino": ino }))
-        .context("drop-held failed")?;
-    eprintln!("    poison-record-isolation: {}", reply["detail"]);
+    let copies = super::drop_held_as_shown(&a, &[ino], &[])?;
     eventually(
         "the chmod replays and reaches B",
         Duration::from_secs(60),
@@ -634,6 +631,7 @@ pub(super) fn poison_record_isolation(seed: u64) -> Result<()> {
                 status["held"],
                 status["speculation"]
             );
+            super::copies_are_as_shown(&a, &copies)?;
             journal_drained(&a)
         },
     )?;
@@ -767,8 +765,7 @@ pub(super) fn leave_with_work_left(seed: u64) -> Result<()> {
     anyhow::ensure!(held_inode(&a)? == ino, "the held record is gone");
     std::fs::write(a.mnt.join("afterwards"), b"still a member")?;
 
-    a.control("locks.drop_held", serde_json::json!({ "ino": ino }))
-        .context("drop-held failed")?;
+    super::drop_held_as_shown(&a, &[ino], &[])?;
     // (The conflict copy still has to be made: until then the leave says so.)
     let deadline = std::time::Instant::now() + Duration::from_secs(180);
     while let Err(e) = a.leave(None, false) {
@@ -989,8 +986,11 @@ pub(super) fn drop_held_remote_dependents(seed: u64) -> Result<()> {
     );
 
     // Drop it. B's rows become placeholders; B's retries run in their place.
+    let mut params = serde_json::json!({ "ino": ino });
+    let preview = a.control("locks.drop_held_preview", params.clone())?;
+    params["confirm"] = preview["file"].clone();
     let reply = a
-        .control("locks.drop_held", serde_json::json!({ "ino": ino }))
+        .control("locks.drop_held", params)
         .context("drop-held failed")?;
     let detail = reply["detail"].as_str().unwrap_or_default().to_string();
     eprintln!("    {NAME}: {detail}");
@@ -1256,8 +1256,7 @@ pub(super) fn unmount_with_held_records(seed: u64) -> Result<()> {
         std::fs::read(a.mnt.join("offline"))? == offline,
         "the write made while S3 was down survived the stalled unmount"
     );
-    a.control("locks.drop_held", serde_json::json!({ "ino": ino }))
-        .context("drop-held failed")?;
+    super::drop_held_as_shown(&a, &[ino], &[])?;
     eventually("A's journal drains", Duration::from_secs(60), || {
         journal_drained(&a)
     })?;

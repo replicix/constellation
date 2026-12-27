@@ -435,13 +435,15 @@ pub trait Replica {
     /// `constellation repair drop-held` (`Meta::drop_held_knowing`);
     /// `unanswered(rid)`: the core knows the answer of `rid` has not left;
     /// `live_ops(hash)`: the ops in flight here whose manifest of `ino`
-    /// names `hash`; `sessions`: what the engine's write sessions name.
+    /// names `hash`; `sessions`: what the engine's write sessions name;
+    /// `seen`: what was looked at before.
     #[allow(clippy::too_many_arguments)]
     fn drop_held(
         &self,
         ino: Ino,
         now_unix: i64,
         remote: bool,
+        seen: &constellation_meta::DropPreview,
         unanswered: &dyn Fn(Rid) -> bool,
         live_ops: &dyn Fn(&replicix_chunkfmt::ChunkHash) -> Vec<Rid>,
         sessions: &constellation_meta::LiveSessions,
@@ -456,6 +458,7 @@ pub trait Replica {
         ino: Ino,
         now_unix: i64,
         remote: bool,
+        seen: &constellation_meta::DropPreview,
         unanswered: &dyn Fn(Rid) -> bool,
         live_ops: &dyn Fn(&replicix_chunkfmt::ChunkHash) -> Vec<Rid>,
         sessions: &constellation_meta::LiveSessions,
@@ -1841,13 +1844,22 @@ impl Replica for Meta {
         ino: Ino,
         now_unix: i64,
         remote: bool,
+        seen: &constellation_meta::DropPreview,
         unanswered: &dyn Fn(Rid) -> bool,
         live_ops: &dyn Fn(&replicix_chunkfmt::ChunkHash) -> Vec<Rid>,
         sessions: &constellation_meta::LiveSessions,
         sequencer: bool,
     ) -> Result<constellation_meta::DroppedHeld, MetaError> {
         Meta::drop_held_knowing(
-            self, ino, now_unix, remote, unanswered, live_ops, sessions, sequencer,
+            self,
+            ino,
+            now_unix,
+            remote,
+            Some(seen),
+            unanswered,
+            live_ops,
+            sessions,
+            sequencer,
         )
     }
 
@@ -1857,13 +1869,22 @@ impl Replica for Meta {
         ino: Ino,
         now_unix: i64,
         remote: bool,
+        seen: &constellation_meta::DropPreview,
         unanswered: &dyn Fn(Rid) -> bool,
         live_ops: &dyn Fn(&replicix_chunkfmt::ChunkHash) -> Vec<Rid>,
         sessions: &constellation_meta::LiveSessions,
         holds: &dyn Fn(u64) -> bool,
     ) -> Result<constellation_meta::DroppedHeld, MetaError> {
         Meta::drop_held_in_stream(
-            self, ino, now_unix, remote, unanswered, live_ops, sessions, holds,
+            self,
+            ino,
+            now_unix,
+            remote,
+            Some(seen),
+            unanswered,
+            live_ops,
+            sessions,
+            holds,
         )
     }
 

@@ -46,6 +46,12 @@ fn ship(meta: &Meta, at: u64) {
     meta.ack_journal_rows_at(&seqs, at).expect("ack");
 }
 
+/// Stored bytes that an older version wrote.
+pub(crate) fn from_hex(hex: &str) -> Vec<u8> {
+    let byte = |at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+    (0..hex.len()).step_by(2).map(byte).collect()
+}
+
 /// One publish that lands: the tree it leaves, from the tree `base` it edits
 /// (`None`: built whole).
 fn publish(meta: &Meta, base: Option<&Tree>) -> Option<Tree> {

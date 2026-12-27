@@ -29,6 +29,7 @@ use clap::{Parser, Subcommand};
 use cli_target::{FsPath, RawTarget, WholeFs};
 use constellation_control::methods as cm;
 use constellation_control::proto::types as api;
+use constellation_control::shell_word;
 use constellation_store_s3::{ChunkStore, FsMeta};
 use constellation_types::Code;
 use replicix_chunkfmt::CompressionSetting;
@@ -638,8 +639,12 @@ enum Command {
 enum RepairCommand {
     /// Discard the journal records held back behind an inode's
     /// unrecoverable pending chunk(s) (`status`'s `held` section) into a
-    /// `.constellation-conflict/` copy whose lost chunks read as holes.
+    /// `.constellation-conflict/` copy whose lost chunks read as zeros.
     /// Records that only depended on them are rolled back and replayed.
+    /// Prints the copies' paths and the bytes that will be zeros, and drops only
+    /// with --confirm and the path of the file. (The time in a copy's name is
+    /// that of the drop.) Drops nothing if a lost chunk is there after all, or
+    /// if another node that wrote them may still have them.
     DropHeld {
         target: WholeFs,
         /// The inode `status` lists under `held.inodes` (or, with
@@ -652,6 +657,15 @@ enum RepairCommand {
         /// upload and the write would ship by itself.
         #[arg(long)]
         remote: bool,
+        /// The path of the file that loses content, as the command prints it
+        /// without this option. Nothing is dropped without it.
+        #[arg(long, value_name = "FILE")]
+        confirm: Option<String>,
+        /// This node wrote the content, is registered and not connected, and is
+        /// gone for good. Never for one that can come back: it uploads the
+        /// content by itself. Repeat it for each such node.
+        #[arg(long, value_name = "NODE")]
+        writer_gone: Vec<u64>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -2229,11 +2243,20 @@ fn run() -> Result<()> {
                     target,
                     ino,
                     remote,
+                    confirm,
+                    writer_gone,
                     state_dir,
                 },
         } => {
             let (_, dir) = resolve_target(&target, state_dir)?;
-            ctl::<cm::LocksDropHeld>(&rt, &dir, api::DropHeldParams { ino, remote }, print_ack)
+            let params = api::DropHeldParams {
+                ino,
+                remote,
+                at_unix: None,
+                confirm,
+                writers_gone: writer_gone,
+            };
+            drop_held(&rt, &dir, params)
         }
         Command::Repair {
             command:
@@ -4679,6 +4702,53 @@ fn release_command(
     } else {
         bail!("not released: {}", failed.join(", "))
     }
+}
+
+fn render_writer(writer: &api::DropHeldWriter) -> String {
+    let state = match (writer.registered, writer.connected) {
+        (false, _) => "not registered any more",
+        (true, true) => "running",
+        (true, false) => "registered, not connected",
+    };
+    let seen = writer.last_seen_unix.map_or_else(
+        || "never seen from here".into(),
+        |unix| format!("last seen {} UTC", snapshot_cli::utc_minutes(unix * 1000)),
+    );
+    format!("written by node {}: {state}, {seen}", writer.node)
+}
+
+/// `repair drop-held`: say what the copies will hold, then drop.
+fn drop_held(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    mut params: api::DropHeldParams,
+) -> Result<()> {
+    let preview = rt.block_on(control::call::<cm::LocksDropHeldPreview>(
+        dir,
+        params.clone(),
+    ))?;
+    println!(
+        "{} stays at its last complete version. The change after it goes to a copy:",
+        shell_word(&preview.file)
+    );
+    for copy in &preview.copies {
+        println!("{}", shell_word(&copy.path));
+        for zeros in &copy.zeros {
+            println!(
+                "  content gone, reads as zeros: bytes {} to {}",
+                zeros.offset,
+                zeros.offset + zeros.len
+            );
+        }
+    }
+    for writer in &preview.writers {
+        println!("{}", render_writer(writer));
+    }
+    if let Some(why) = preview.refused {
+        bail!("nothing was dropped: {why}");
+    }
+    params.at_unix = Some(preview.at_unix);
+    ctl::<cm::LocksDropHeld>(rt, dir, params, print_ack)
 }
 
 fn print_ack(ack: api::Ack) -> Result<()> {

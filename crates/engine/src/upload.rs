@@ -1921,6 +1921,7 @@ pub(crate) mod pending_upload_tests {
         inner: InMemory,
         fail_puts: AtomicU8,
         fail_gets: AtomicU8,
+        fail_heads: AtomicBool,
         delay_puts: AtomicBool,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
@@ -1941,6 +1942,7 @@ pub(crate) mod pending_upload_tests {
                 inner: InMemory::new(),
                 fail_puts: AtomicU8::new(PutFailure::None as u8),
                 fail_gets: AtomicU8::new(PutFailure::None as u8),
+                fail_heads: AtomicBool::new(false),
                 delay_puts: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
@@ -2078,6 +2080,12 @@ pub(crate) mod pending_upload_tests {
             if options.head {
                 self.heads.fetch_add(1, Ordering::SeqCst);
                 self.stall(location).await;
+                if self.fail_heads.load(Ordering::SeqCst) {
+                    return Err(object_store::Error::Generic {
+                        store: "FailingStore",
+                        source: "a HEAD without an answer".into(),
+                    });
+                }
             } else {
                 self.gets.fetch_add(1, Ordering::SeqCst);
             }
@@ -2819,7 +2827,7 @@ pub(crate) mod pending_upload_tests {
         let sessions = constellation_meta::LiveSessions::default();
         let decided = f
             .meta
-            .drop_held_knowing(ino, 1, false, &no, &none, &sessions, true)
+            .drop_held_knowing(ino, 1, false, None, &no, &none, &sessions, true)
             .unwrap();
         assert!(decided.pending.is_some(), "{decided:?}");
     }
@@ -2904,7 +2912,7 @@ pub(crate) mod pending_upload_tests {
         let sessions = constellation_meta::LiveSessions::default();
         let refused = f
             .meta
-            .drop_held_knowing(ino, 1, false, &no, &none, &sessions, true);
+            .drop_held_knowing(ino, 1, false, None, &no, &none, &sessions, true);
         let refused = refused.expect_err("the chunk is here").to_string();
         assert!(refused.contains("nothing is held"), "{refused}");
         rt().block_on(upload_dirty_chunks_report(
@@ -2965,7 +2973,7 @@ pub(crate) mod pending_upload_tests {
         let sessions = constellation_meta::LiveSessions::default();
         let refused = f
             .meta
-            .drop_held_knowing(ino, 1, false, &no, &none, &sessions, true);
+            .drop_held_knowing(ino, 1, false, None, &no, &none, &sessions, true);
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(f.meta.pending_uploads().unwrap(), vec![(lost, ino)]);
     }
@@ -3090,6 +3098,288 @@ pub(crate) mod pending_upload_tests {
             .into_iter()
             .flat_map(|(_, b)| b)
             .all(|(_, rec)| !matches!(rec, constellation_meta::LogRecord::WriteManifest { .. })));
+    }
+
+    /// A file of two chunks written by node `writer`, whose first is lost.
+    fn dropped_soon(f: &Fixture, writer: u64) -> (Ino, constellation_meta::Rid) {
+        f.meta.set_holder_epoch(2);
+        let root = constellation_fs_core::types::ROOT_INO;
+        let ino = f.meta.create(root, "notes", 0o644, 0, 0).unwrap().ino;
+        f.meta.take_journal_grouped(10_000).unwrap();
+        let there = b"still here";
+        f.cache
+            .insert(&ChunkHash::of(there), there, ChunkState::Dirty)
+            .unwrap();
+        let chunks = [ChunkHash::of(GONE), ChunkHash::of(there)];
+        let rid = constellation_meta::Rid {
+            node: writer,
+            incarnation: 1,
+            seq: 7,
+        };
+        let write = constellation_meta::LogRecord::WriteManifest {
+            ino,
+            base_manifest: None,
+            manifest: manifest_of(&chunks),
+            size: 4121,
+            time_ns: 1,
+            mtime_ns: 1,
+        };
+        let done = constellation_meta::LogRecord::Completed { rid };
+        f.meta
+            .apply_adopted_records(&[write, done], Some(rid))
+            .unwrap();
+        rt().block_on(upload_dirty_chunks_report(
+            &f.cache,
+            &f.meta,
+            &f.store,
+            CompressionSetting::RAW,
+            &UploadRuntime::for_test(true),
+            None,
+            None,
+        ))
+        .unwrap();
+        (ino, rid)
+    }
+
+    /// What the drop of `ino` on node `me` would do, connected to `connected`.
+    fn look(
+        f: &Fixture,
+        me: u64,
+        connected: &[u64],
+        gone: &[u64],
+        ino: Ino,
+    ) -> anyhow::Result<constellation_control::proto::types::DropHeldPreview> {
+        let look = crate::held::DropLook {
+            meta: &f.meta,
+            cache: &f.cache,
+            store: &f.store,
+            objects: f.store.inner().as_ref(),
+            node_id: me,
+            peers: connected
+                .iter()
+                .map(|&node| crate::held::PeerSeen {
+                    node,
+                    connected: true,
+                    last_seen_unix: None,
+                })
+                .collect(),
+        };
+        let (shown, _) = rt().block_on(look.preview(ino, false, 77, gone))?;
+        Ok(shown)
+    }
+
+    /// The preview changes nothing, and names the copy and the bytes that the
+    /// drop at the same time then makes.
+    #[test]
+    fn a_drops_preview_names_the_copy_and_its_zeros() {
+        let f = fixture();
+        let (ino, rid) = dropped_soon(&f, 1);
+        let before = f.meta.unrecoverable_chunks().unwrap();
+
+        let preview = look(&f, 1, &[], &[], ino).unwrap();
+
+        assert_eq!(f.meta.unrecoverable_chunks().unwrap(), before);
+        assert!(f.meta.pending_replays().unwrap().is_empty());
+        assert_eq!(preview.refused, None);
+        assert_eq!(preview.file, "/notes");
+        assert_eq!(preview.copies.len(), 1);
+        let name = constellation_meta::reintegrate::conflict_dentry_name("notes", 1, 77, rid.seq);
+        assert_eq!(
+            preview.copies[0].path,
+            format!("/.constellation-conflict/{name}.incomplete")
+        );
+        let zeros = &preview.copies[0].zeros;
+        assert_eq!(zeros.len(), 1);
+        assert_eq!((zeros[0].offset, zeros[0].len), (0, 4096));
+
+        f.meta.drop_held(ino, preview.at_unix).unwrap();
+        let queue = f.meta.pending_replays().unwrap();
+        assert_eq!(queue[0].rid, rid);
+        assert_eq!(queue[0].refused.as_ref().unwrap().ts_unix, 77);
+    }
+
+    /// The node that wrote the content is registered: it may still have it, also
+    /// when it cannot be reached. Then the operator must name it as gone. One
+    /// that is running stays an obstacle all the same. One that has left, and
+    /// this node itself, are none.
+    #[test]
+    fn a_drop_waits_for_a_registered_writer() {
+        let f = fixture();
+        let bucket = f.store.inner().clone();
+        let writer = rt()
+            .block_on(constellation_store_s3::claim_node_id(bucket.clone()))
+            .unwrap();
+        let (ino, _) = dropped_soon(&f, writer);
+        let me = writer + 1;
+        let before = f.meta.unrecoverable_chunks().unwrap();
+        let refused = |connected: &[u64], gone: &[u64]| {
+            let preview = look(&f, me, connected, gone, ino).unwrap();
+            assert_eq!(preview.writers.len(), 1);
+            assert_eq!(preview.writers[0].node, writer);
+            assert!(preview.writers[0].last_seen_unix.is_some() || !preview.writers[0].registered);
+            preview.refused
+        };
+
+        let silent = refused(&[], &[]).expect("nobody knows whether it runs");
+        assert!(silent.contains(&format!("--writer-gone {writer}")));
+        assert!(refused(&[], &[writer + 7]).is_some(), "another one is gone");
+        assert_eq!(refused(&[], &[writer]), None);
+        assert!(refused(&[writer], &[writer]).is_some_and(|why| why.contains("is running")));
+        assert_eq!(
+            look(&f, writer, &[], &[], ino).unwrap().refused,
+            None,
+            "its own write"
+        );
+        assert_eq!(f.meta.unrecoverable_chunks().unwrap(), before);
+        assert!(f.meta.pending_replays().unwrap().is_empty());
+
+        rt().block_on(constellation_store_s3::leave_node(bucket, writer))
+            .unwrap();
+        assert_eq!(refused(&[], &[]), None);
+    }
+
+    /// The lost chunk is in S3 or in the cache again: the write needs no drop.
+    /// S3 is silent: whether it is there is not known.
+    #[test]
+    fn a_drop_looks_for_the_lost_chunks_first() {
+        let f = fixture();
+        let (ino, _) = dropped_soon(&f, 1);
+        f.failing.fail_heads.store(true, Ordering::SeqCst);
+        assert!(look(&f, 1, &[], &[], ino).is_err());
+        f.failing.fail_heads.store(false, Ordering::SeqCst);
+        assert_eq!(look(&f, 1, &[], &[], ino).unwrap().refused, None);
+        f.cache
+            .insert(&ChunkHash::of(GONE), GONE, ChunkState::Dirty)
+            .unwrap();
+        let refused = look(&f, 1, &[], &[], ino).unwrap().refused;
+        assert!(refused.is_some_and(|why| why.contains("there after all")));
+    }
+
+    /// A big file (its chunk list is an object of its own) lost one chunk with
+    /// the predecessor; the list and every other chunk are there. The copy is
+    /// zeros where the lost chunk was, and nowhere else.
+    /// Fails before: the copy kept only the length, so all of it read as zeros.
+    #[test]
+    fn a_big_files_copy_keeps_the_chunks_that_exist() {
+        dropped_big_file(false);
+    }
+
+    /// The lost chunk turned up between the drop and the copy: it is no zeros.
+    #[test]
+    fn a_dropped_writes_copy_keeps_a_chunk_that_turned_up() {
+        dropped_big_file(true);
+    }
+
+    fn dropped_big_file(found_again: bool) {
+        let f = fixture();
+        gate(&f);
+        f.meta.set_holder_epoch(2);
+        let root = constellation_fs_core::types::ROOT_INO;
+        let ino = f.meta.create(root, "big", 0o644, 0, 0).unwrap().ino;
+        let lost = ChunkHash::of(GONE);
+        let mut chunks = vec![lost];
+        for n in 0..12u8 {
+            let data = vec![n + 1; 4096];
+            let hash = ChunkHash::of(&data);
+            f.cache.insert(&hash, &data, ChunkState::Dirty).unwrap();
+            chunks.push(hash);
+        }
+        let numbered: constellation_fs_core::manifest::SparseChunks =
+            (0u64..).zip(chunks.iter().copied()).collect();
+        let size = 4096 * chunks.len() as u64;
+        let (manifest, list) = constellation_fs_core::Manifest::from_sparse_chunks(
+            4096,
+            size,
+            numbered.clone(),
+            8,
+            ChunkHash::of,
+        );
+        let list = list.expect("a long list is an object of its own");
+        f.cache
+            .insert(&ChunkHash::of(&list), &list, ChunkState::Dirty)
+            .unwrap();
+        f.meta
+            .apply_adopted_records(
+                &[constellation_meta::LogRecord::WriteManifest {
+                    ino,
+                    base_manifest: None,
+                    manifest: manifest.encode(),
+                    size,
+                    time_ns: 1,
+                    mtime_ns: 1,
+                }],
+                None,
+            )
+            .unwrap();
+        // One pass reads the list, the next one looks for its chunks.
+        for _ in 0..2 {
+            rt().block_on(upload_dirty_chunks_report(
+                &f.cache,
+                &f.meta,
+                &f.store,
+                CompressionSetting::RAW,
+                &UploadRuntime::for_test(true),
+                None,
+                None,
+            ))
+            .unwrap();
+        }
+        assert_eq!(f.meta.unrecoverable_chunks().unwrap(), vec![(lost, ino)]);
+        f.meta.take_journal_grouped(10_000).unwrap();
+
+        f.meta.drop_held(ino, 1).unwrap();
+
+        let queue = f.meta.pending_replays().unwrap();
+        let copy = queue
+            .iter()
+            .find(|q| q.refused.is_some())
+            .expect("a conflict copy is queued");
+        if found_again {
+            f.cache.insert(&lost, GONE, ChunkState::Dirty).unwrap();
+        }
+        let settled = rt()
+            .block_on(crate::recovery::settle_dropped(
+                &f.meta,
+                &f.cache,
+                &f.store,
+                copy.queue_seq,
+                copy.op.clone(),
+            ))
+            .unwrap();
+        let constellation_meta::MutateOp::SetManifest { manifest, .. } = &settled else {
+            panic!("not a content copy: {settled:?}");
+        };
+        assert!(f.meta.replay_given_up(copy.queue_seq).unwrap().is_none());
+        // (As after a crash before the copy was made.)
+        let again = rt()
+            .block_on(crate::recovery::settle_dropped(
+                &f.meta,
+                &f.cache,
+                &f.store,
+                copy.queue_seq,
+                settled.clone(),
+            ))
+            .unwrap();
+        assert_eq!(again, settled);
+        let queued = f.meta.pending_replays().unwrap();
+        assert!(
+            queued.iter().any(|q| q.op == settled),
+            "a later attempt makes the same copy"
+        );
+        let copy = constellation_fs_core::Manifest::decode(manifest).unwrap();
+        assert_eq!(copy.file_len, size);
+        let kept = match copy.chunks {
+            constellation_fs_core::ChunkInfo::Inline(chunks) => chunks,
+            constellation_fs_core::ChunkInfo::Spilled(blob) => {
+                let bytes = f.cache.get_verified(&blob).unwrap().expect("its list");
+                constellation_fs_core::manifest::decode_chunk_list(&bytes).unwrap()
+            }
+        };
+        let mut wanted = numbered;
+        if !found_again {
+            wanted.remove(&0);
+        }
+        assert_eq!(kept, wanted);
     }
 
     #[test]

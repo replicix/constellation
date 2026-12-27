@@ -836,7 +836,8 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
 
     // ---- locks / cache / quota ----
     unary::<LocksForceRelease>(r, svc, |s, _, p| ack(s.force_release(&p.part)));
-    unary::<LocksDropHeld>(r, svc, |s, _, p| ack(s.drop_held(p.ino, p.remote)));
+    unary::<LocksDropHeldPreview>(r, svc, |s, _, p| s.drop_held_preview(&p).map_err(failed));
+    unary::<LocksDropHeld>(r, svc, |s, _, p| ack(s.drop_held(p)));
     unary::<RepairAbandon>(r, svc, |s, _, p| ack(s.abandon(p)));
     unary::<CacheList>(r, svc, |s, _, _| {
         Ok(CacheEntryListing {

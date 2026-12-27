@@ -56,6 +56,25 @@ pub mod transport;
 #[cfg(feature = "web")]
 pub mod web;
 
+/// `text` as one word of a shell command that a person may paste (bash, zsh). A
+/// control character is written as an escape, so that it does nothing on the
+/// terminal either.
+pub fn shell_word(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return format!("'{}'", text.replace('\'', r"'\''"));
+    }
+    let mut word = String::from("$'");
+    for c in text.chars() {
+        match c {
+            '\'' | '\\' => word.extend(['\\', c]),
+            c if c.is_control() => word.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => word.push(c),
+        }
+    }
+    word.push('\'');
+    word
+}
+
 pub use audit::{AuditRecord, AuditSink, FileAuditSink, MemoryAuditSink};
 pub use authz::{Policy, Principal, Role};
 pub use client::{Client, ClientOptions};

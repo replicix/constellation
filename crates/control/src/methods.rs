@@ -421,6 +421,10 @@ define_methods! {
     /// Voluntarily release a locally held partition lease.
     LocksForceRelease { name: "locks.force_release", role: Admin, mutating: true, stream: None,
         params: ForceReleaseParams, result: Ack }
+    /// The conflict copies `locks.drop_held` would make, and what of them would
+    /// read as zeros. Changes nothing.
+    LocksDropHeldPreview { name: "locks.drop_held_preview", role: Admin, mutating: false, stream: None,
+        params: DropHeldParams, result: DropHeldPreview }
     /// Discard the journal records held back behind an unrecoverable inode.
     LocksDropHeld { name: "locks.drop_held", role: Admin, mutating: true, stream: None,
         params: DropHeldParams, result: Ack }
@@ -597,12 +601,13 @@ mod tests {
         assert_eq!(unique.len(), METHODS.len(), "duplicate method names");
         assert_eq!(
             METHODS.len(),
-            78,
+            79,
             "36 old methods + 21 new ones + snapshot.hold + snapshot.policy.check/simulate \
              + snapshot.policy.list/show/set/remove/pause \
              + snapshot.resolve/delete_many + snapshot.sched.status/run \
              + snapshot.reclaim/space/space.verify + node.logs.flush + repair.abandon \
-             + sticky.release + node.unshipped + node.kept_aside(_export)"
+             + sticky.release + node.unshipped + node.kept_aside(_export) \
+             + locks.drop_held_preview"
         );
         for m in METHODS {
             assert!(
@@ -729,6 +734,8 @@ mod tests {
             assert_eq!(role(n), Role::Admin, "{n}");
             assert!(method_info(n).unwrap().mutating, "{n}");
         }
+        let preview = method_info("locks.drop_held_preview").unwrap();
+        assert_eq!((preview.min_role, preview.mutating), (Role::Admin, false));
         // Every read-only viewer method is non-mutating; every mutating
         // method needs at least operator.
         for m in METHODS {

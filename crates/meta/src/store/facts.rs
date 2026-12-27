@@ -95,7 +95,7 @@ const CARRIED: [&[u8]; 18] = [
 
 #[cfg(test)]
 #[path = "facts_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 type Block = (u64, u32, u64);
 

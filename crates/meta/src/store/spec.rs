@@ -130,6 +130,7 @@ use constellation_fs_core::Ino;
 use constellation_mtree::keys;
 use constellation_mtree::record::{InodeRecord, Payload};
 use fjall::{Readable, SingleWriterTxKeyspace, SingleWriterWriteTx};
+use replicix_chunkfmt::ChunkHash;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -633,6 +634,40 @@ pub struct Refusal {
     pub reason: String,
     pub ts_unix: i64,
 }
+
+/// A dropped write whose content is partly gone: its manifest as it was
+/// written, and the chunks the drop gave up. The copy is made from these: what
+/// the store puts into the queued op has no chunk of a manifest whose list is
+/// an object of its own, which the store cannot read.
+///
+/// (No hold on chunks comes from it. Before chunks are ever deleted from S3, those
+/// of a big file's open one need a hold.)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenUp {
+    pub manifest: Vec<u8>,
+    pub lost: Vec<ChunkHash>,
+}
+
+/// The `local` row of a [`GivenUp`].
+#[derive(Serialize, Deserialize)]
+enum GivenUpRow {
+    /// Not looked for since the drop.
+    Open(GivenUp),
+    /// The queued op has the copy's manifest; these byte ranges of it
+    /// (`(offset, length)`) read as zeros.
+    Settled(Vec<(u64, u64)>),
+}
+
+/// A conflict copy with content that is gone ([`Meta::copies_with_zeros`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyWithZeros {
+    pub ino: Ino,
+    /// `(offset, length)` of what reads as zeros.
+    pub zeros: Vec<(u64, u64)>,
+}
+
+/// The `local` rows of [`Meta::copies_with_zeros`], by the copy's inode.
+const COPY_ZEROS_PREFIX: &str = "copy_zeros/";
 
 /// The `local` rows of [`Meta::set_replay_aside`].
 const SET_ASIDE_PREFIX: &str = "set_aside:";
@@ -2532,6 +2567,7 @@ fn remove_queued_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, key: u64) -> Resu
     }
     tx.remove(&meta.pending_replay, seq_key(key));
     tx.remove(&meta.local, replay_dest_key(key));
+    tx.remove(&meta.local, given_up_key(key));
     counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
     counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, -1)
 }
@@ -5793,6 +5829,52 @@ fn replay_dest_key(queue_seq: u64) -> Vec<u8> {
     format!("replay_dest/{queue_seq}").into_bytes()
 }
 
+/// The `local` key of [`Meta::replay_given_up`].
+fn given_up_key(queue_seq: u64) -> Vec<u8> {
+    format!("replay_given_up/{queue_seq}").into_bytes()
+}
+
+fn given_up_row(r: &impl Readable, meta: &Meta, key: u64) -> Result<Option<GivenUpRow>, MetaError> {
+    match r.get(&meta.local, given_up_key(key))? {
+        Some(v) => Ok(Some(crate::record::from_bytes_exact(&v)?)),
+        None => Ok(None),
+    }
+}
+
+fn copy_zeros_key(ino: Ino) -> Vec<u8> {
+    [COPY_ZEROS_PREFIX.as_bytes(), &ino.to_be_bytes()].concat()
+}
+
+fn read_copies_with_zeros(r: &impl Readable, meta: &Meta) -> Result<Vec<CopyWithZeros>, MetaError> {
+    let mut out = Vec::new();
+    for guard in r.prefix(&meta.local, COPY_ZEROS_PREFIX) {
+        let (k, v) = guard.into_inner()?;
+        let ino = k[COPY_ZEROS_PREFIX.len()..].try_into().map_err(|_| {
+            MetaError::Invalid("a row of a copy with zeros has no inode in its key".into())
+        })?;
+        out.push(CopyWithZeros {
+            ino: Ino::from_be_bytes(ino),
+            zeros: crate::record::from_bytes_exact(&v)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Keep what the copy of the queued replay at `key` is made from.
+pub(crate) fn put_given_up_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    key: u64,
+    given_up: &GivenUp,
+) -> Result<(), MetaError> {
+    tx.insert(
+        &meta.local,
+        given_up_key(key),
+        postcard::to_allocvec(&GivenUpRow::Open(given_up.clone()))?,
+    );
+    Ok(())
+}
+
 /// Replace the queued replay at `key` with `op`, already refused for
 /// `refusal`: the drain then materializes `op`'s conflict copy instead of
 /// replaying it (`cli::recovery`). Used by `repair drop-held`, whose
@@ -5808,6 +5890,7 @@ pub(crate) fn refuse_queued_tx(
 ) -> Result<(), MetaError> {
     // Another op now: its copy's destination is its own.
     tx.remove(&meta.local, replay_dest_key(key));
+    tx.remove(&meta.local, given_up_key(key));
     let row = QueuedReplay {
         rid,
         op,
@@ -11049,6 +11132,79 @@ impl Meta {
         );
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The dropped write of `queue_seq` whose copy's manifest is not settled yet.
+    pub fn replay_given_up(&self, queue_seq: u64) -> Result<Option<GivenUp>, MetaError> {
+        let r = self.db.read_tx();
+        Ok(match given_up_row(&r, self, queue_seq)? {
+            Some(GivenUpRow::Open(given_up)) => Some(given_up),
+            _ => None,
+        })
+    }
+
+    /// Whether the copy of `queue_seq` has zeros where content is gone.
+    pub fn replay_is_incomplete(&self, queue_seq: u64) -> Result<bool, MetaError> {
+        let row = given_up_row(&self.db.read_tx(), self, queue_seq)?;
+        Ok(matches!(row, Some(GivenUpRow::Settled(zeros)) if !zeros.is_empty()))
+    }
+
+    /// The copy of the queued replay `queue_seq` is made, as inode `ino`: if
+    /// some of it reads as zeros, keep that for as long as the copy exists.
+    pub fn note_copy_made(&self, queue_seq: u64, ino: Ino) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let Some(GivenUpRow::Settled(zeros)) = given_up_row(&tx, self, queue_seq)? else {
+            return Ok(());
+        };
+        if zeros.is_empty() {
+            return Ok(());
+        }
+        for copy in read_copies_with_zeros(&tx, self)? {
+            if crate::MetaStore::getattr(self, copy.ino)?.is_none() {
+                tx.remove(&self.local, copy_zeros_key(copy.ino));
+            }
+        }
+        let zeros = postcard::to_allocvec(&zeros)?;
+        tx.insert(&self.local, copy_zeros_key(ino), zeros);
+        Ok(tx.commit()?)
+    }
+
+    /// The conflict copies this node made that have zeros where content is gone,
+    /// those that still exist.
+    pub fn copies_with_zeros(&self) -> Result<Vec<CopyWithZeros>, MetaError> {
+        let mut copies = read_copies_with_zeros(&self.db.read_tx(), self)?;
+        let mut there = Vec::with_capacity(copies.len());
+        for copy in copies.drain(..) {
+            if crate::MetaStore::getattr(self, copy.ino)?.is_some() {
+                there.push(copy);
+            }
+        }
+        Ok(there)
+    }
+
+    /// `manifest` is what the copy of `queue_seq` holds, on this attempt and every
+    /// later one: an attempt knows an earlier one's copy by it. Returns the op.
+    pub fn settle_given_up(
+        &self,
+        queue_seq: u64,
+        settled: Vec<u8>,
+        zeros: Vec<(u64, u64)>,
+    ) -> Result<Option<MutateOp>, MetaError> {
+        let mut tx = self.db.write_tx();
+        let Some(mut row) = queued_at(&tx, self, queue_seq)? else {
+            return Ok(None);
+        };
+        let MutateOp::SetManifest { manifest, .. } = &mut row.op else {
+            return Err(MetaError::Invalid(format!(
+                "the dropped write at {queue_seq} is no manifest commit"
+            )));
+        };
+        *manifest = settled;
+        put_queued_tx(&mut tx, self, queue_seq, &row)?;
+        let settled = postcard::to_allocvec(&GivenUpRow::Settled(zeros))?;
+        tx.insert(&self.local, given_up_key(queue_seq), settled);
+        tx.commit()?;
+        Ok(Some(row.op))
     }
 
     /// ADR-88: take `queue_seq` out of the replay queue and keep it aside: its
