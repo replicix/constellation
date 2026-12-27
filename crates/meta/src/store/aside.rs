@@ -879,7 +879,7 @@ mod tests {
     };
     use super::*;
     use crate::store::local::RowCommit;
-    use crate::{BackupTx, Rid};
+    use crate::{BackupTx, Rid, TailAppend};
 
     fn rid(seq: u64) -> Rid {
         Rid {

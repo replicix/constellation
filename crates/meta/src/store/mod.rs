@@ -1104,7 +1104,7 @@ pub struct Meta {
     pub(crate) shipped_now: std::sync::Mutex<aside::Now>,
     /// Per epoch, where the trimmed rows of its tail end that wait for this
     /// replica to read the log (`store::backup`, the trimmed mark).
-    pub(crate) backup_marks: std::sync::Mutex<std::collections::BTreeMap<u64, u64>>,
+    pub(crate) backup_marks: std::sync::Mutex<std::collections::BTreeMap<u64, backup::TailMark>>,
     /// Held by whoever moves a mark, from reading it to setting
     /// `backup_marks` after the commit. Taken before every other lock of the
     /// tail and before the write transaction.

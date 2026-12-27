@@ -13,7 +13,7 @@
 //! rows move here, in the key range `MEMBER_COPY_BASE + epoch` of the
 //! `backup_tail` keyspace (apart from the tail this node holds as a backup:
 //! [`Meta::backup_trim`] drops every older epoch of that tail and
-//! [`Meta::backup_end_tail`] wipes it, both on events unrelated to a member
+//! [`Meta::backup_clear`] wipes it, both on events unrelated to a member
 //! copy), with `local["member_copy:{epoch}"]` = `config_version:through`.
 //! A claimant that seals the epoch (`SealTail`) is answered from here.
 //!

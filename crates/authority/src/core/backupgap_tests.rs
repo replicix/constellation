@@ -2507,3 +2507,117 @@ fn a_row_sent_again_below_the_trimmed_mark_loses_no_hidden_one() {
         assert_eq!(kept.len(), usize::from(other), "{kept:?}");
     }
 }
+
+/// A change of node 1's journal as a backup stores it: a create with its request.
+fn create_at(jseq: u64, request: u64) -> BackupTx {
+    let rid = Rid {
+        node: 1,
+        incarnation: 1,
+        seq: request,
+    };
+    BackupTx {
+        records: vec![
+            LogRecord::Create {
+                parent: 1,
+                name: format!("f{request}"),
+                ino: 1000 + request,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::Completed { rid },
+        ],
+        ..row(jseq)
+    }
+}
+
+/// Node 1 lost the end of its journal in a power cut and gives the numbers 5 and 6 again: the
+/// backup holds 1..=8 of the old ones, the log gets 1..=4 of them and two other changes under 5
+/// and 6. Every change of the backup's copy that the log lacks stays with the backup, stored or
+/// kept aside, whatever comes first: the holder's word of what it shipped, the segment, the end
+/// of the backup's role, or a restart between the two.
+#[test]
+fn a_number_given_again_after_a_power_loss_deletes_no_change() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Order {
+        ThroughFirst,
+        SegmentFirst,
+        RoleEndsFirst,
+        RestartBetween,
+    }
+    use Order::*;
+    for order in [ThroughFirst, SegmentFirst, RoleEndsFirst, RestartBetween] {
+        let mut b = Harness::new(2);
+        let held: Vec<BackupTx> = (1..=8).map(|n| create_at(n, n)).collect();
+        let send = |b: &mut Harness, from: u64, txs: Vec<BackupTx>, through: u64| {
+            b.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::BackupAppend {
+                    req: OpId(1),
+                    epoch: 1,
+                    holder: 1,
+                    config_version: 2,
+                    candidacy: 1,
+                    from,
+                    txs,
+                    through,
+                    sent_ms: 0,
+                    expires_ms: 0,
+                    clock: 0,
+                },
+            });
+        };
+        send(&mut b, 1, held.clone(), 0);
+        assert_eq!(b.core.bk.acked, 8, "setup");
+
+        let logged: Vec<BackupTx> = (1..=4)
+            .map(|n| create_at(n, n))
+            .chain((5..=6).map(|n| create_at(n, 100 + n)))
+            .collect();
+        let records: Vec<LogRecord> = logged.into_iter().flat_map(|t| t.records).collect();
+        let rows: Vec<u64> = (1..=6).collect();
+        let segment = crate::segment::encode(1, 1, 6, &rows, &[], &records).unwrap();
+        let apply = |b: &mut Harness| {
+            let now = b.clk();
+            b.core
+                .apply_incoming(now, 1, &segment, &b.meta, &mut Vec::new())
+                .unwrap();
+        };
+        match order {
+            ThroughFirst => {
+                send(&mut b, 9, Vec::new(), 6);
+                apply(&mut b);
+            }
+            SegmentFirst => {
+                apply(&mut b);
+                send(&mut b, 9, Vec::new(), 6);
+            }
+            RoleEndsFirst => {
+                b.core.drop_ended_tail(&b.meta);
+                apply(&mut b);
+            }
+            RestartBetween => {
+                send(&mut b, 9, Vec::new(), 6);
+                restart(&mut b);
+                apply(&mut b);
+            }
+        }
+
+        let kept = b.meta.aside_rids_for_tests().unwrap();
+        let tail = b.meta.backup_tail(1).unwrap();
+        let has = |want: &BackupTx| {
+            let rid = want.records.iter().find_map(|r| match r {
+                LogRecord::Completed { rid } => Some(*rid),
+                _ => None,
+            });
+            tail.contains(want) || rid.is_some_and(|rid| kept.contains(&rid))
+        };
+        let lost: Vec<u64> = held[4..]
+            .iter()
+            .filter(|t| !has(t))
+            .map(|t| t.first)
+            .collect();
+        assert_eq!(lost, Vec::<u64>::new(), "{order:?}: deleted");
+    }
+}

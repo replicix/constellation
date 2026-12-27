@@ -361,6 +361,15 @@ fn mark_key(epoch: u64) -> String {
 
 const MARK_PREFIX: &str = "backup_mark:";
 
+/// The mark of an epoch's tail, in memory. `from`: the first seq that is not hidden. `low`: no
+/// stored key of the epoch is below it (0 after open), so that a scan of the hidden rows does
+/// not walk what was removed before.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TailMark {
+    from: u64,
+    low: u64,
+}
+
 impl Meta {
     // ---------------------------------------------------------- holder
 
@@ -995,13 +1004,14 @@ impl Meta {
         let mut from = marked;
         // Rows this trim hides: gone for every reader, like those it removes.
         let mut hidden = 0;
+        let mut first_hidden = None;
         // An older epoch's tail goes whole, its hidden rows too (they lie
         // below the floor).
         let older: Vec<(u64, u64)> = (self.marks().into_iter())
             .filter(|(e, _)| !keep_older && *e < epoch)
             .collect();
-        for (e, to) in &older {
-            for guard in tx.range(&self.backup_tail, tail_key(*e, 0)..tail_key(*e, *to)) {
+        for (e, _) in &older {
+            for guard in tx.range(&self.backup_tail, self.hidden_keys(*e)) {
                 let (k, v) = guard.into_inner()?;
                 doomed.push((k.to_vec(), *e, crate::record::from_bytes_exact(&v)?));
             }
@@ -1030,6 +1040,7 @@ impl Meta {
             // row stays, below the mark.
             if t.last <= through && t.last > passed && super::aside::changes_something(&t.records) {
                 from = from.max(t.last.saturating_add(1));
+                first_hidden.get_or_insert(first);
                 hidden += usize::from(first >= marked);
                 continue;
             }
@@ -1099,7 +1110,12 @@ impl Meta {
         for (e, _) in older {
             self.set_tail_from(e, 0);
         }
+        // (A mark that there was keeps its `low`: what it hid lies below what this trim hid.)
+        let new = marked == 0;
         self.set_tail_from(epoch, from);
+        if let Some(low) = first_hidden.filter(|_| new) {
+            self.set_tail_low(epoch, low);
+        }
         Ok(n + hidden - counted)
     }
 
@@ -1116,20 +1132,41 @@ impl Meta {
     /// Every reader of a tail starts here.
     pub(crate) fn tail_from(&self, epoch: u64) -> u64 {
         let marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
-        marks.get(&epoch).copied().unwrap_or(0)
+        marks.get(&epoch).map_or(0, |m| m.from)
+    }
+
+    /// The keys under which `epoch`'s hidden rows are (empty: it has no mark).
+    fn hidden_keys(&self, epoch: u64) -> std::ops::Range<Vec<u8>> {
+        let marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
+        let mark = marks.get(&epoch).copied();
+        let TailMark { from, low } = mark.unwrap_or(TailMark { from: 0, low: 0 });
+        tail_key(epoch, low)..tail_key(epoch, from)
+    }
+
+    /// No stored key of `epoch` is below `low` any more.
+    fn set_tail_low(&self, epoch: u64, low: u64) {
+        let mut marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mark) = marks.get_mut(&epoch) {
+            mark.low = low.min(mark.from);
+        }
     }
 
     fn set_tail_from(&self, epoch: u64, from: u64) {
         let mut marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
-        match from {
-            0 => marks.remove(&epoch),
-            _ => marks.insert(epoch, from),
+        if from == 0 {
+            marks.remove(&epoch);
+            return;
+        }
+        let mark = marks.entry(epoch).or_insert(TailMark { from, low: 0 });
+        *mark = TailMark {
+            from,
+            low: mark.low.min(from),
         };
     }
 
     fn marks(&self) -> Vec<(u64, u64)> {
         let marks = self.backup_marks.lock().unwrap_or_else(|e| e.into_inner());
-        marks.iter().map(|(e, f)| (*e, *f)).collect()
+        marks.iter().map(|(e, m)| (*e, m.from)).collect()
     }
 
     /// [`Meta::backup_mark_writes`].
@@ -1182,17 +1219,25 @@ impl Meta {
             let passed = super::member::log_passed_through_tx(&tx, self, epoch)?;
             let over = super::applied_pos_at(&tx, &self.local)?.is_some_and(|p| p.epoch > epoch);
             let mut gone: Vec<(Vec<u8>, BackupTx)> = Vec::new();
-            let mut left = false;
-            for guard in tx.range(&self.backup_tail, tail_key(epoch, 0)..tail_key(epoch, from)) {
+            let mut left = None;
+            let keys = self.hidden_keys(epoch);
+            debug_assert!(
+                tx.range(&self.backup_tail, tail_key(epoch, 0)..keys.start.clone())
+                    .next()
+                    .is_none(),
+                "a stored row below the mark's low end"
+            );
+            for guard in tx.range(&self.backup_tail, keys) {
                 let (k, v) = guard.into_inner()?;
                 let t: BackupTx = crate::record::from_bytes_exact(&v)?;
                 if !over && t.last > passed {
-                    left = true;
+                    left = Some(t.first);
                     break;
                 }
                 gone.push((k.to_vec(), t));
             }
-            if gone.is_empty() && left {
+            if let (true, Some(low)) = (gone.is_empty(), left) {
+                self.set_tail_low(epoch, low);
                 tx.rollback();
                 continue;
             }
@@ -1207,12 +1252,13 @@ impl Meta {
                 super::aside::discard_tx(&mut tx, self, k, epoch, &row, why)?;
             }
             drop(now);
-            if !left {
+            if left.is_none() {
                 tx.remove(&self.local, mark_key(epoch).into_bytes());
             }
             tx.commit()?;
-            if !left {
-                self.set_tail_from(epoch, 0);
+            match left {
+                Some(low) => self.set_tail_low(epoch, low),
+                None => self.set_tail_from(epoch, 0),
             }
         }
         Ok(())
@@ -1248,9 +1294,9 @@ impl Meta {
 
     pub(crate) fn kept_aside_waiting_at(&self, r: &impl Readable) -> Result<(u64, u64), MetaError> {
         let (mut n, mut bytes) = (0u64, 0u64);
-        for (epoch, from) in self.marks() {
+        for (epoch, _) in self.marks() {
             let passed = super::member::log_passed_through_tx(r, self, epoch)?;
-            for guard in r.range(&self.backup_tail, tail_key(epoch, 0)..tail_key(epoch, from)) {
+            for guard in r.range(&self.backup_tail, self.hidden_keys(epoch)) {
                 let v = guard.into_inner()?.1;
                 let t: BackupTx = crate::record::from_bytes_exact(&v)?;
                 if t.last > passed && super::aside::changes_something(&t.records) {
