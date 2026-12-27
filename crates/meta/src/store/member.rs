@@ -485,12 +485,6 @@ pub(crate) fn note_log_tail_tx(
     for (i, rec) in records.iter().enumerate() {
         match rec {
             LogRecord::TailOf { epoch, jseq, last } => {
-                look_for_a_control_row_again_tx(
-                    tx,
-                    meta,
-                    (*epoch, *jseq, *last),
-                    &records[i + 1..],
-                )?;
                 changed |= kv_raise(tx, meta, &reship_key(*epoch), *jseq)?;
                 let named = named_key(*epoch, *jseq);
                 if kv_get_tx(&*tx, &meta.local, &named)?.is_none() {
@@ -518,27 +512,61 @@ pub(crate) fn note_log_tail_tx(
     Ok(changed)
 }
 
-/// The transaction `epoch`:`first`..`last`, which the log carries now as a re-ship and which `rest`
-/// begins with, answers no request (a grant, its end, a leave ...), and the log had it already: it
-/// takes effect a second time, after whatever followed the first. It is applied all the same, as
-/// at every other node: the log is what holds. No takeover puts such a row there
+/// A transaction that the segment `records` carries as a re-ship answers no request (a grant, its
+/// end, a leave ...), and the log had it already, or the segment re-ships it twice: it takes effect
+/// a second time, after whatever followed the first. It is applied all the same, as at every other
+/// node: the log is what holds. No takeover puts such a row there
 /// (`Meta::reship_epochs_at_takeover`): another way in is a fault, counted and told.
-fn look_for_a_control_row_again_tx(
-    tx: &SingleWriterWriteTx,
+///
+/// `own` are the rows of this node's journal that the segment has. A holder that was replaced may
+/// know from them alone that a row is a re-ship: the segment does not say so of each.
+///
+/// Before anything of the segment is noted: such a holder notes its own rows as it retires them
+/// ([`note_shipped_tails_tx`]), and in this segment they are the first copy.
+pub(crate) fn look_for_control_rows_again_tx(
+    r: &impl Readable,
     meta: &Meta,
-    (epoch, first, last): (u64, u64, u64),
-    rest: &[LogRecord],
+    records: &[LogRecord],
+    own: &[LogRecord],
 ) -> Result<(), MetaError> {
-    let extent = usize::try_from(last.saturating_sub(first)).unwrap_or(usize::MAX);
-    let Some(body) = rest.get(..=extent) else {
-        return Ok(());
-    };
-    if has_outcome(body)
-        || !(log_named_tx(tx, meta, (epoch, first))?
-            || log_has_row_tx(tx, meta, epoch, (first, last))?)
-    {
-        return Ok(());
+    let named = look_for_rows_again_tx(r, meta, records, &BTreeSet::new())?;
+    look_for_rows_again_tx(r, meta, own, &named)?;
+    Ok(())
+}
+
+/// The re-shipped control rows of `records`, less those in `looked_at`: each that the log has
+/// again is told. One that the end of the segment cuts off is left out (the shipper ends a segment
+/// between two transactions).
+fn look_for_rows_again_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    records: &[LogRecord],
+    looked_at: &BTreeSet<(u64, u64)>,
+) -> Result<BTreeSet<(u64, u64)>, MetaError> {
+    let mut seen = BTreeSet::new();
+    for (i, rec) in records.iter().enumerate() {
+        let LogRecord::TailOf { epoch, jseq, last } = rec else {
+            continue;
+        };
+        let ident = (*epoch, *jseq);
+        let extent = usize::try_from(last.saturating_sub(*jseq)).unwrap_or(usize::MAX);
+        let Some(body) = records[i + 1..].get(..=extent) else {
+            continue;
+        };
+        if has_outcome(body) || looked_at.contains(&ident) {
+            continue;
+        }
+        let again = !seen.insert(ident)
+            || log_named_tx(r, meta, ident)?
+            || log_has_row_tx(r, meta, *epoch, (*jseq, *last))?;
+        if again {
+            tell_control_row_again(meta, (*epoch, *jseq, *last), body);
+        }
     }
+    Ok(seen)
+}
+
+fn tell_control_row_again(meta: &Meta, (epoch, first, last): (u64, u64, u64), body: &[LogRecord]) {
     meta.control_rows_again
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let kinds: Vec<String> = (body.iter().map(|r| format!("{r:?}")))
@@ -557,7 +585,6 @@ fn look_for_a_control_row_again_tx(
         CONTROL_ROWS_AGAIN_ALLOWED.get(),
         "control row {first} of epoch {epoch} is in the log twice: {body:?}"
     );
-    Ok(())
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -588,28 +615,40 @@ pub(crate) fn note_shipped_tails_tx(
     meta: &Meta,
     seqs: &[u64],
 ) -> Result<(), MetaError> {
+    let Some(records) = shipped_tails(tx, meta, seqs)? else {
+        return Ok(());
+    };
+    for seq in seqs {
+        tx.remove(&meta.local, journal::tail_unnoted_key(*seq));
+    }
+    note_log_tail_tx(tx, meta, 0, &records, None)?;
+    Ok(())
+}
+
+/// The records of this node's rows `seqs`, if one of them begins a re-shipped
+/// transaction that is not noted yet.
+pub(crate) fn shipped_tails(
+    r: &impl Readable,
+    meta: &Meta,
+    seqs: &[u64],
+) -> Result<Option<Vec<LogRecord>>, MetaError> {
     // (By the seqs that ship, not by the marks: a long tail ships in many
     // segments.)
     let mut any = false;
     for seq in seqs {
-        let key = journal::tail_unnoted_key(*seq);
-        if tx.contains_key(&meta.local, &key)? {
-            tx.remove(&meta.local, key);
-            any = true;
-        }
+        any |= r.contains_key(&meta.local, journal::tail_unnoted_key(*seq))?;
     }
     if !any {
-        return Ok(());
+        return Ok(None);
     }
     let shipped: BTreeSet<u64> = seqs.iter().copied().collect();
     let mut records = Vec::with_capacity(shipped.len());
     for seq in &shipped {
-        if let Some(v) = tx.get(&meta.journal_ks, journal::seq_key(*seq))? {
+        if let Some(v) = r.get(&meta.journal_ks, journal::seq_key(*seq))? {
             records.push(LogRecord::from_postcard(&v)?);
         }
     }
-    note_log_tail_tx(tx, meta, 0, &records, None)?;
-    Ok(())
+    Ok(Some(records))
 }
 
 /// Plan 46 M1.4 step 4 (SHOULD-3): how far a re-ship of `epoch`'s own tail

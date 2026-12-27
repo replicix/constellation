@@ -350,6 +350,96 @@ fn a_control_row_in_the_log_twice_is_counted() {
     assert_eq!(other.control_rows_again(), 0);
 }
 
+/// A root of epoch 2 that was replaced with a release of node 4's stream still in its journal, as it
+/// had carried it over from epoch 1: how often it says that the log has the release again, once the
+/// segments of the next root carry it. For each of them: how often it does, and whether it says
+/// which row of the stream it is (only then the journal lets go of its own). 0 times: it has the
+/// row, but does not say that it is a re-ship.
+fn told_by_a_replaced_root(segments: &[(usize, bool)]) -> u64 {
+    constellation_meta::allow_control_rows_again_on_this_thread_for_tests();
+    let meta = Meta::open_in_memory().unwrap();
+    let none = Default::default();
+    let grant = LogRecord::delegate_one(4, GEN, ROOT_INO, SubtreeKind::Sticky);
+    meta.apply_segment(1, 1, &[grant], &none).unwrap();
+    let (node, gen) = (4, GEN);
+    let mut release = tx(
+        3,
+        vec![LogRecord::StreamReleased {
+            node,
+            gen,
+            through: 0,
+        }],
+    );
+    release.origin = (GEN, 1);
+    let held = tx(1, create("held", 1));
+    assert!(meta.backup_append(1, &[held, release.clone()]).is_ok());
+    let (proof, carried) = (Default::default(), Default::default());
+    meta.reship_at_takeover(
+        Some(constellation_meta::StrandArgs {
+            epoch: 2,
+            own_gens: &[],
+            abandoned: None,
+            carried: &carried,
+            proof: &proof,
+            marker: &[],
+            own_lost_from: &Default::default(),
+            reappend_version: 0,
+        }),
+        Some(constellation_meta::TailArgs {
+            epoch: 1,
+            through: 3,
+            config_version: 3,
+            class: None,
+        }),
+    )
+    .unwrap();
+    let again = [
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 3,
+            last: 3,
+        },
+        release.records[0].clone(),
+    ];
+    let has_it = |meta: &Meta| journal(meta).iter().any(|r| r.contains(&again[1]));
+    assert!(has_it(&meta), "premise: {:?}", journal(&meta));
+    for (seq, (times, says)) in (2..).zip(segments) {
+        let records = match times {
+            0 => release.records.clone(),
+            _ => vec![&again[..]; *times].concat(),
+        };
+        let rows: Vec<u64> = (seq * 10..).take(records.len()).collect();
+        let origin = if *says { release.origin } else { (0, 0) };
+        let origins = vec![origin; rows.len()];
+        meta.apply_segment_rows(seq, 3, 0, &rows, &origins, &records, &none)
+            .unwrap();
+        assert_eq!(has_it(&meta), !says);
+    }
+    meta.control_rows_again()
+}
+
+/// The segment that takes the row from its journal is the first that has it.
+#[test]
+fn a_replaced_root_finds_its_own_row_once() {
+    assert_eq!(told_by_a_replaced_root(&[(1, true)]), 0);
+    assert_eq!(told_by_a_replaced_root(&[(0, true)]), 0);
+}
+
+/// A real second copy is told: in the segment that takes the row from the journal, in a later one,
+/// or in the same one as the first.
+#[test]
+fn a_replaced_root_tells_a_second_copy() {
+    assert_eq!(told_by_a_replaced_root(&[(1, false), (1, true)]), 1);
+    assert_eq!(told_by_a_replaced_root(&[(1, true), (1, true)]), 1);
+    assert_eq!(told_by_a_replaced_root(&[(2, true)]), 1);
+}
+
+/// Only its own row tells it that the second copy is one.
+#[test]
+fn a_replaced_root_tells_a_second_copy_that_does_not_say_so() {
+    assert_eq!(told_by_a_replaced_root(&[(1, false), (0, true)]), 1);
+}
+
 /// What the log has cannot be read: the takeover fails and changes nothing. Tried again, it goes on.
 #[test]
 fn a_takeover_that_cannot_read_what_the_log_has_fails() {

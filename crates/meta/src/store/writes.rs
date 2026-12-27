@@ -234,6 +234,9 @@ impl Meta {
         // counts as at a replica that applies it.
         let changes = !journal_seqs.is_empty()
             || own_marker.is_none_or(|m| m.iter().any(LogRecord::changes_an_entry));
+        if let Some(records) = crate::store::member::shipped_tails(&tx, self, journal_seqs)? {
+            crate::store::member::look_for_control_rows_again_tx(&tx, self, &records, &[])?;
+        }
         self.ack_rows_tx(&mut tx, journal_seqs, applied_seq, changes)?;
         if let Some(pos) = pos {
             if let Some(records) = own_marker {

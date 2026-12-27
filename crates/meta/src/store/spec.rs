@@ -7988,9 +7988,16 @@ impl Meta {
             .map(|(r, _)| *r)
             .collect();
         skipped_rows.extend(own_rows.keys().filter(|r| !own_rolled_back.contains(r)));
+        let mut own_seqs: Vec<u64> = own_txs
+            .iter()
+            .flat_map(|(first, last, _)| *first..=*last)
+            .collect();
+        own_seqs.sort_unstable();
         // What the log says of the epochs' tails (the member copies' facts)
         // is in every record of the segment, installed ahead or not.
         let all_records = records;
+        let own = super::member::shipped_tails(&*tx, self, &own_seqs)?.unwrap_or_default();
+        super::member::look_for_control_rows_again_tx(&*tx, self, all_records, &own)?;
         let filtered: Vec<LogRecord>;
         let records: &[LogRecord] = if skipped_rows.is_empty() {
             records
@@ -8125,11 +8132,6 @@ impl Meta {
         // carries are in the log now: retire them (journal rows deleted,
         // their `Local` rows converted or dropped, the acked watermark
         // moved as an out-of-order ship would, M4's rule).
-        let mut own_seqs: Vec<u64> = own_txs
-            .iter()
-            .flat_map(|(first, last, _)| *first..=*last)
-            .collect();
-        own_seqs.sort_unstable();
         if !own_seqs.is_empty() {
             self.ack_rows_tx(tx, &own_seqs, seq, true)?;
             self.ship_holds_stale
@@ -9705,6 +9707,7 @@ impl Meta {
         let mut facts_noted = false;
         let judged = |a: &StrandArgs<'_>| !a.marker.is_empty() || part.first_marker == Some(true);
         if let Some(args) = strand.filter(judged) {
+            super::member::look_for_control_rows_again_tx(&tx, self, args.marker, &[])?;
             facts_noted =
                 super::member::note_log_tail_tx(&mut tx, self, args.epoch, args.marker, None)?;
             member += super::member::member_rules_tx(
