@@ -2101,6 +2101,9 @@ fn run() -> Result<()> {
             // The human blocks go to stderr: stdout stays the JSON that
             // scripts and the harness parse.
             eprintln!("{}", api::pending_line(s.unshipped.as_ref()));
+            if let Some(error) = &s.spool.last_ship_error {
+                eprintln!("the last sync failed: {error}");
+            }
             for line in restart::lost_views(&dir) {
                 eprintln!("{line}");
             }

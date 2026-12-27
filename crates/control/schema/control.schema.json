@@ -11058,7 +11058,7 @@
           "type": "integer"
         },
         "last_ship_error": {
-          "description": "Last sync error, if the most recent round failed (S3 outage).",
+          "description": "Last sync error, if the most recent round failed (S3 outage), or the log\nsegment that this node cannot read.",
           "type": [
             "string",
             "null"

@@ -12298,6 +12298,139 @@ fn holder_ship(holder: &mut Harness, seq: Seq, max_rows: usize) -> (Vec<u8>, u64
     (payload, through)
 }
 
+/// `payload` with a kind of record in it, behind its own, that this program does not know.
+fn with_unknown_record(payload: &[u8]) -> Vec<u8> {
+    let seg = crate::segment::decode(payload).unwrap();
+    let last = LogRecord::Unvouched {
+        rid: Rid {
+            node: 77,
+            incarnation: 78,
+            seq: 79,
+        },
+    };
+    let known = last.to_postcard().unwrap();
+    let mut records = seg.records.clone();
+    records.push(last);
+    let mut out = crate::segment::encode(
+        seg.node,
+        seg.epoch,
+        seg.through,
+        &seg.rows,
+        &seg.origins,
+        &records,
+    )
+    .unwrap();
+    let at = out.windows(known.len()).position(|w| w == known);
+    // (The first byte is the kind.)
+    out[at.expect("the record")] = 0x7f;
+    out
+}
+
+/// What the log and `status` say of a segment that does not decode names both causes.
+fn says_unreadable(h: &Harness, seq: Seq) {
+    let said = h.core.ship().last_error.as_deref().expect("an error");
+    for part in [
+        format!("log segment {seq} can't be read").as_str(),
+        "can't tell which of two causes it is",
+        "update all nodes to the newer version; going back to the older one doesn't help",
+        "it is damaged: change nothing, delete nothing, and report it",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+}
+
+/// A segment with a kind of record that a newer version added stops the node before it,
+/// round after round: nothing of it is applied, and it is never skipped. Once it can be
+/// read, the node goes on and the error is gone.
+#[test]
+fn a_segment_with_an_unknown_record_is_never_skipped() {
+    let (mut holder, mut sub, _req) = stream_pair();
+    let first = holder_segment(&mut holder, "a", 1);
+    let second = holder_segment(&mut holder, "b", 2);
+    let newer = with_unknown_record(&second);
+    let third = holder_segment(&mut holder, "c", 3);
+    let there = |h: &Harness| {
+        ["a", "b", "c"].map(|name| h.meta.child_ino(ROOT_INO, name).unwrap().is_some())
+    };
+    for run in [
+        vec![(1, first), (2, newer.clone())],
+        vec![(2, newer.clone())],
+        vec![(2, newer), (3, third.clone())],
+    ] {
+        round_reads(&mut sub, run);
+        assert_eq!((sub.core.job(), sub.core.ship().next_seq), (None, 2));
+        assert_eq!(there(&sub), [true, false, false]);
+        says_unreadable(&sub, 2);
+    }
+    round_reads(&mut sub, vec![(2, second), (3, third)]);
+    assert_eq!(sub.core.ship().next_seq, 4);
+    assert_eq!(there(&sub), [true, true, true]);
+    assert_eq!(sub.core.ship().last_error, None);
+}
+
+/// A round of `h` whose tail finds `run`, from the segment that it asks for.
+fn round_reads(h: &mut Harness, run: Vec<(Seq, Vec<u8>)>) {
+    h.advance(60_000);
+    h.core.nudge(h.clk(), &mut Vec::new());
+    let mut timers = h.core.timers.iter();
+    let poll = timers.find(|(_, (t, _))| matches!(t, Timer::Poll));
+    let id = *poll.expect("poll timer").0;
+    let mut out = h.step(Event::Timer { id });
+    let upload = out.iter().find_map(|a| match a {
+        Action::UploadDirtyChunks { op, .. } => Some(*op),
+        _ => None,
+    });
+    if let Some(op) = upload {
+        let result = UploadResult::Done { held: 0 };
+        out.extend(h.step(Event::UploadsDone { op, result }));
+    }
+    let tail = s3_ops(&out).into_iter().find_map(|(op, r)| match r {
+        S3Op::SegmentRun { from, .. } => Some((op, *from)),
+        _ => None,
+    });
+    let (op, from) = tail.expect("a tail");
+    assert_eq!(from, run[0].0);
+    let result = S3Result::SegmentRun(Ok(run));
+    h.step(Event::S3 { op, result });
+}
+
+/// Nor does a node take the lease over past such a segment.
+#[test]
+fn a_claim_stops_at_a_segment_with_an_unknown_record() {
+    let mut h = Harness::new(1);
+    h.core.cfg.takeover_promise_check = false;
+    let newer = crate::segment::encode(3, 1, 0, &[], &[], &[]).unwrap();
+    let newer = with_unknown_record(&newer);
+    let rid = h.rid(1);
+    let op = h.create("own");
+    let mut out = h.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    let theirs = lease_of(3, 1, h.now.0 - 1);
+    // (The op's read of the lease, and the claim's.)
+    for _ in 0..2 {
+        let (op, req) = only_s3(&out);
+        assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
+        let result = S3Result::LeaseGet(Ok(Some((theirs.clone(), tag()))));
+        out = h.step(Event::S3 { op, result });
+    }
+    let (op, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+    let result = S3Result::SegmentRun(Ok(vec![(1, newer)]));
+    let out = h.step(Event::S3 { op, result });
+    let swaps = s3_ops(&out);
+    let swaps = swaps
+        .iter()
+        .any(|(_, r)| matches!(r, S3Op::LeaseSwap { .. }));
+    assert!(!swaps, "{out:?}");
+    assert_eq!((h.core.job(), h.core.ship().next_seq), (None, 1));
+    assert!(h.core.lease().held.is_none());
+    says_unreadable(&h, 1);
+}
+
 fn submit_create(holder: &mut Harness, seq: u64, name: &str) {
     let rid = holder.rid(seq);
     let op = holder.create(name);

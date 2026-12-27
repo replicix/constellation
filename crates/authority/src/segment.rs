@@ -61,10 +61,22 @@ impl Segment {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SegmentError {
-    #[error("log segment postcard decode: {0}")]
-    Decode(#[from] postcard::Error),
-    #[error("unsupported log segment version {0}")]
+    #[error("log segment postcard: {0}")]
+    Postcard(#[from] postcard::Error),
+    #[error("log segment version {0}, this program reads version {SEGMENT_VERSION}")]
     Version(u32),
+}
+
+/// What the log and `status` say of segment `seq` of the log, which does not decode. A
+/// kind of record that this program does not know looks the same as damage.
+pub(crate) fn unreadable(seq: crate::ids::Seq, why: &SegmentError) -> String {
+    format!(
+        "log segment {seq} can't be read, so this node stops before it: nothing of it and nothing \
+         after it is applied. This program can't tell which of two causes it is. If a node runs or \
+         ran a newer version of this program, that version may have written it: update all nodes to \
+         the newer version; going back to the older one doesn't help. If not, it is damaged: change \
+         nothing, delete nothing, and report it ({why})"
+    )
 }
 
 pub fn encode(

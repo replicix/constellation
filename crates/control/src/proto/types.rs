@@ -3389,7 +3389,8 @@ pub struct SpoolStatus {
     /// Foreign records skipped because a pending local op won (phase 2
     /// leaseless conflict detection).
     pub conflicts: u64,
-    /// Last sync error, if the most recent round failed (S3 outage).
+    /// Last sync error, if the most recent round failed (S3 outage), or the log
+    /// segment that this node cannot read.
     pub last_ship_error: Option<String>,
     /// `run_managed_sync_round` invocations that ran to completion (plan
     /// 30 M2b measurement counter — see `shipper::SpoolInfo`'s doc).

@@ -1245,7 +1245,16 @@ impl Core {
             "segment {seq} arrived before {}",
             self.ship.next_seq
         );
-        let seg = segment::decode(payload)?;
+        let seg = match segment::decode(payload) {
+            Ok(seg) => seg,
+            Err(error) => {
+                // Set here, for every kind of job: a claim's tail clears it too, and
+                // only a failed round sets it.
+                let said = segment::unreadable(seq, &error);
+                self.ship.last_error = Some(said.clone());
+                anyhow::bail!(said);
+            }
+        };
         let own = seg.node == self.cfg.node_id;
         let marker = own && seg.records.iter().all(is_marker_record);
         let journaled = if own {
