@@ -3476,7 +3476,10 @@ block.
   highest (`seed_generations`): a key above it, which a deposed root's stranded
   appends leave behind (`retract_log_idx_tx` keeps the key while the strand rolls
   the table back below it), names a grant the log may yet carry, and is held, not
-  voided. A generation the table ended before the open with no key left here (the
+  voided. A live generation is also held through this node's own journal rows of it
+  right above the log's index (`read_generation_seeds`): their effects are in the
+  store, and a write that a client bases on one after the restart must name it. A
+  generation the table ended before the open with no key left here (the
   rebuild window of a side replica that began after the end) is voided lazily, at
   the cut 0 the eager seeding gave it, when a root's check of a dependency on it
   says no (`Meta::reaches_deps`, `reaches_streams_deps`, and `deps_lost_deps`,

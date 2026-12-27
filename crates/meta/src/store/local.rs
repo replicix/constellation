@@ -883,7 +883,17 @@ pub(crate) fn read_journal_tx_heads(
     let mut out = Vec::new();
     for guard in r.range(&meta.journal_tx, tx_key(from)..) {
         let (k, v) = guard.into_inner()?;
-        out.push((decode_tx_key(&k)?, postcard::from_bytes(&v)?));
+        let first = decode_tx_key(&k)?;
+        let head = postcard::from_bytes(&v).map_err(|error| {
+            MetaError::StoreFault(format!(
+                "row {first} of this node's journal, its changes that the bucket's log does not \
+                 have yet, cannot be read: {error}. The failed read changed and removed nothing. \
+                 Keep {}: those changes may be nowhere else. Repair the disk or restore its \
+                 data, and start again",
+                meta.dir.display()
+            ))
+        })?;
+        out.push((first, head));
     }
     meta.note_local_rows_read(out.len());
     Ok(out)
@@ -5715,6 +5725,233 @@ mod root_substitution_tests {
         );
         // The stream's rows are in `streams` as they always were.
         assert_eq!(root.session().stream_applied(9), 3);
+    }
+
+    /// The store at `db` of a node that holds generation 9 on the root directory
+    /// and executed `rows` creates under it, none in the log.
+    fn holder_of_9(db: &std::path::Path, rows: u64) -> Meta {
+        let meta = Meta::open(db).unwrap();
+        meta.set_node_prefix(3).unwrap();
+        let grant = LogRecord::delegate_one(3, 9, ROOT_INO, crate::record::SubtreeKind::Placed);
+        meta.apply_segment(1, 1, &[grant], &Default::default())
+            .unwrap();
+        for n in 1..=rows {
+            let op = MutateOp::Create {
+                parent: ROOT_INO,
+                name: format!("f{n}"),
+                ino: meta.allocate_ino(ROOT_INO).unwrap(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            };
+            let rid = Rid {
+                node: 3,
+                incarnation: 1,
+                seq: n,
+            };
+            let deps = Default::default();
+            let tag = crate::locks::LockTag::NONE;
+            meta.delegate_execute(&op, Some(rid), 9, deps, &tag, Now::same(0))
+                .unwrap();
+        }
+        meta
+    }
+
+    /// What a write submitted now names of generation 9.
+    fn named_of_9(meta: &Meta) -> u64 {
+        let deps = meta.session().deps().expect("no overflow");
+        deps.streams.get(9).unwrap_or(0)
+    }
+
+    fn has(meta: &Meta, name: &str) -> bool {
+        meta.lookup(ROOT_INO, name).unwrap().is_some()
+    }
+
+    /// A node restarted with rows of its own stream that the log does not have
+    /// yet still holds the stream through them, as the core says it before the
+    /// restart: a write based on one of them names it.
+    #[test]
+    fn a_reopened_holder_names_its_own_unshipped_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        drop(holder_of_9(&db, 3));
+        let meta = Meta::open(&db).unwrap();
+        assert!(has(&meta, "f3"));
+        assert_eq!(named_of_9(&meta), 3);
+        assert_eq!(meta.session().stream_applied(9), 3);
+        assert_eq!(meta.session().shipped_idx(9), 0, "none is in the log");
+        assert_eq!(meta.log_stream_idx(9).unwrap(), 0);
+    }
+
+    /// Of its own rows, a restart counts those that are there: not one that was
+    /// rolled back, or that a power loss took, and none above a hole.
+    #[test]
+    fn a_reopened_holder_does_not_name_rows_that_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lost.db");
+        let meta = holder_of_9(&db, 3);
+        assert_eq!(
+            meta.truncate_unsynced_journal(&BTreeMap::from([(9, 1)]))
+                .unwrap(),
+            2
+        );
+        drop(meta);
+        let meta = Meta::open(&db).unwrap();
+        assert!(has(&meta, "f1") && !has(&meta, "f2") && !has(&meta, "f3"));
+        assert_eq!(named_of_9(&meta), 1);
+
+        // A takeover's gate rolls the node's own rows back and queues them: they
+        // run again under another place.
+        for class in [RowCommit::LONE, RowCommit::DELEG_GROUP] {
+            let db = dir.path().join(format!("gate-{class:?}.db"));
+            let _class = journal::PendingClass::set(class);
+            let meta = holder_of_9(&db, 3);
+            meta.strand_for_takeover(2, &[9], None).unwrap();
+            assert_eq!(meta.pending_replays().unwrap().len(), 3);
+            drop(meta);
+            let meta = Meta::open(&db).unwrap();
+            assert!(!has(&meta, "f1"));
+            assert_eq!(named_of_9(&meta), 0, "{class:?}");
+        }
+
+        // A deposed root sets the rows aside that it had appended for the holder.
+        let db = dir.path().join("root.db");
+        let root = Meta::open(&db).unwrap();
+        root.set_holder_epoch(1);
+        let grant = LogRecord::delegate_one(3, 9, ROOT_INO, crate::record::SubtreeKind::Placed);
+        root.apply_segment(1, 1, &[grant], &Default::default())
+            .unwrap();
+        let holder = holder_of_9(&dir.path().join("holder.db"), 3);
+        for row in holder.delegate_txs_from(9, 1, usize::MAX).unwrap() {
+            assert!(root
+                .apply_delegate_tx(&row.records, row.rid, 9, row.idx, row.deps)
+                .unwrap());
+        }
+        root.strand_deposed(2).unwrap();
+        assert_eq!(root.deleg_backup_tail(9).unwrap().len(), 3);
+        drop(root);
+        let root = Meta::open(&db).unwrap();
+        assert!(!has(&root, "f1"));
+        assert_eq!(named_of_9(&root), 0);
+
+        // (No path leaves a hole. Row 3 may rest on the row that is missing.)
+        let db = dir.path().join("hole.db");
+        let meta = holder_of_9(&db, 3);
+        let heads = read_journal_tx_heads(&meta.db.read_tx(), &meta).unwrap();
+        let (second, _) = heads.iter().find(|(_, h)| h.idx == 2).unwrap();
+        let mut tx = meta.db.write_tx();
+        tx.remove(&meta.journal_tx, tx_key(*second));
+        tx.commit().unwrap();
+        drop(meta);
+        assert_eq!(named_of_9(&Meta::open(&db).unwrap()), 1);
+    }
+
+    /// A power cut leaves half of the last row in the store's journal file: the store
+    /// opens without that row, and names what is before it.
+    #[test]
+    fn a_reopened_holder_with_a_torn_last_row_names_the_rows_before_it() {
+        for rows in 1..=3 {
+            for torn in [1, 60] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("m.db");
+                holder_of_9(&db, rows).drop_without_close_for_tests();
+                // (Room past the last record is zeros.)
+                let used = |file: &std::path::PathBuf| {
+                    let bytes = std::fs::read(file).unwrap();
+                    bytes.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1)
+                };
+                let mut files = crate::store::journal_files(&db);
+                files.retain(|file| used(file) > 0);
+                files.sort();
+                let last = files.last().unwrap();
+                let file = std::fs::File::options().write(true).open(last).unwrap();
+                file.set_len((used(last) - torn) as u64).unwrap();
+
+                let meta = Meta::open(&db).expect("a torn end is no fault");
+                for n in 1..=rows {
+                    assert_eq!(has(&meta, &format!("f{n}")), n < rows, "f{n} of {rows}");
+                }
+                assert_eq!(named_of_9(&meta), rows - 1);
+            }
+        }
+    }
+
+    /// A row of the node's journal that cannot be read: the open refuses the store, says
+    /// so, and changes no row. With the row back, the store opens.
+    #[test]
+    fn a_store_with_an_unreadable_journal_row_is_refused_and_not_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let meta = holder_of_9(&db, 3);
+        let heads = read_journal_tx_heads(&meta.db.read_tx(), &meta).unwrap();
+        let key = tx_key(heads[1].0);
+        let put = |meta: &Meta, value: &[u8]| {
+            let mut tx = meta.db.write_tx();
+            tx.insert(&meta.journal_tx, key.clone(), value);
+            tx.commit().unwrap();
+        };
+        let row = meta.db.read_tx().get(&meta.journal_tx, &key).unwrap();
+        let row = row.unwrap().to_vec();
+        put(&meta, &row[..1]);
+        drop(meta);
+        let before = crate::store::close_tests::rows(&db);
+        let refused = Meta::open(&db).err().expect("opened").to_string();
+        for says in ["this node's journal", "changed and removed nothing. Keep"] {
+            assert!(refused.contains(says), "{refused}");
+        }
+        assert!(!refused.contains("removing"), "{refused}");
+        assert!(crate::store::close_tests::rows(&db) == before);
+
+        let store = fjall::SingleWriterTxDatabase::builder(&db).open().unwrap();
+        let table = store
+            .keyspace("journal_tx", crate::store::ns_options)
+            .unwrap();
+        let mut tx = store.write_tx();
+        tx.insert(&table, key, row);
+        tx.commit().unwrap();
+        drop((table, store));
+        assert_eq!(named_of_9(&Meta::open(&db).unwrap()), 3);
+    }
+
+    /// The generation ends without the node's last rows: nothing waits for them,
+    /// whether the end comes after the restart or came before it.
+    #[test]
+    fn a_reopened_holder_names_no_row_past_the_end_of_its_generation() {
+        let end = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 9,
+            through: 1,
+        };
+        for before in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("m.db");
+            let mut meta = holder_of_9(&db, 3);
+            // (The second half as `Replica::apply_segment` does it.)
+            let ends = |meta: &Meta| {
+                meta.apply_segment(2, 1, std::slice::from_ref(&end), &Default::default())
+                    .unwrap();
+                meta.session().void_stream(9, 1);
+                meta.session().note_void_cut(9, 1);
+            };
+            if before {
+                ends(&meta);
+            }
+            drop(meta);
+            meta = Meta::open(&db).unwrap();
+            if !before {
+                assert_eq!(named_of_9(&meta), 3);
+                ends(&meta);
+            }
+            assert!(named_of_9(&meta) <= 1, "before the restart: {before}");
+            let mut third = crate::session::Streams::NONE;
+            assert!(third.raise(9, 3));
+            let third = crate::session::Position {
+                streams: third,
+                ..Default::default()
+            };
+            assert!(meta.session().reaches_streams(&third), "waits for ever");
+            assert!(meta.session().deps_lost(&third));
+        }
     }
 
     /// A takeover's strand of this node's own delegate rows takes them out

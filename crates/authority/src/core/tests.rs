@@ -60080,6 +60080,168 @@ fn streaming_delegate() -> (Harness, constellation_fs_core::Ino) {
     (h, dir)
 }
 
+/// A delegate creates `/d/f1` and dies before the root has the row. A client of
+/// its next process sees the file and creates `/g` for it, outside `/d`. The root
+/// orders `/g` after `/d/f1`: it takes it only once it has that row, for the node
+/// may be gone for good first, and then `/g` would be there without its cause.
+#[test]
+fn a_write_based_on_a_row_from_before_the_restart_waits_for_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("m.db");
+    // A process of node 3 on its disk, connected to the root.
+    let process = |now: Ms| {
+        let mut h = Harness::new(3);
+        h.now = now;
+        h.meta = Meta::open(&path).unwrap();
+        h.meta.set_node_prefix(3).unwrap();
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        r4_peers_up(&mut h);
+        h
+    };
+    // What a node sends as it takes up its stream.
+    let install = |h: &mut Harness| {
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let req = renew_req(&out, 7).expect("no renewal on install");
+        out.extend(h.step(renewed(h, req, 7, 5_000)));
+        out
+    };
+    let mut root = Harness::new(1);
+    root.core.cfg.delegation = true;
+    root.core.cfg.p2p = true;
+    let dir = root.meta.allocate_ino(ROOT_INO).unwrap();
+    delegated_dir_to(&root.meta, 3, dir);
+    root.hold(1, None);
+    root.step(Event::Peers {
+        registry_complete: true,
+        links: vec![crate::event::PeerLink {
+            node: 3,
+            connected: true,
+            last_seen: None,
+            rtt_ms: None,
+            since: None,
+        }],
+        lapses: 0,
+    });
+    root.core
+        .delegation_sync(root.clk(), &root.meta, &mut Vec::new());
+
+    let mut node = process(root.now);
+    delegated_dir_to(&node.meta, 3, dir);
+    install(&mut node);
+    create_in(&mut node, dir, 1);
+    assert_eq!(node.meta.delegate_idx(7).unwrap(), 1);
+    let now = node.now.plus(1_000);
+    drop(node);
+
+    let mut node = process(now);
+    root.now = now;
+    assert!(node.meta.child_ino(dir, "f1").unwrap().is_some());
+    let rid = Rid {
+        node: 3,
+        incarnation: 2,
+        seq: 1,
+    };
+    let op = MutateOp::Create {
+        parent: ROOT_INO,
+        name: "g".into(),
+        ino: node.meta.allocate_ino(ROOT_INO).unwrap(),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    let out = node.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    let request = sends(&out)
+        .into_iter()
+        .find(|(_, m)| matches!(m, PeerMsg::MutateRequest { .. }));
+    let request = request.expect("not forwarded").1.clone();
+    let ask = |root: &mut Harness| {
+        let msg = request.clone();
+        root.step_archived(Event::Peer { from: 3, msg });
+        root.meta.child_ino(ROOT_INO, "g").unwrap().is_some()
+    };
+    assert!(!ask(&mut root), "`/g` is in the log without its cause");
+
+    // The row comes, and `/g` is asked for again.
+    let mut sent = install(&mut node);
+    node.advance(node.core.cfg.delegation_stream_tick_ms);
+    let is_tick = |t: &Timer| matches!(t, Timer::DelegStream);
+    let timers = node.core.timers.iter();
+    let due: Vec<_> = timers
+        .filter(|(_, (t, _))| is_tick(t))
+        .map(|(id, _)| *id)
+        .collect();
+    for id in due {
+        sent.extend(node.step(Event::Timer { id }));
+    }
+    let msg = sends(&sent)
+        .into_iter()
+        .find(|(_, m)| matches!(m, PeerMsg::DelegateStream { .. }))
+        .expect("the row is not sent")
+        .1
+        .clone();
+    root.step_archived(Event::Peer { from: 3, msg });
+    assert!(root.meta.child_ino(dir, "f1").unwrap().is_some());
+    assert!(ask(&mut root), "still refused with the row there");
+}
+
+/// A restarted node that claims the lease ends its own stream, which has rows that are
+/// not in the log: the end covers them, as before the restart, since they still ship,
+/// behind it. (The count of the assigned rows said so already: green without the count
+/// of the held ones.)
+#[test]
+fn a_restarted_root_ends_its_own_stream_at_the_rows_it_still_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("m.db");
+    let process = |now: Ms| {
+        let mut h = Harness::new(3);
+        h.now = now;
+        h.meta = Meta::open(&path).unwrap();
+        h.meta.set_node_prefix(3).unwrap();
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h
+    };
+    let mut node = process(Ms(0));
+    node.core.lease.cached_holder = Some(1);
+    r4_peers_up(&mut node);
+    let dir = delegated_to_me(&node.meta, 3);
+    let mut out = Vec::new();
+    node.core.delegation_sync(node.clk(), &node.meta, &mut out);
+    let req = renew_req(&out, 7).expect("no renewal on install");
+    node.step(renewed(&node, req, 7, 5_000));
+    create_in(&mut node, dir, 1);
+    create_in(&mut node, dir, 2);
+    assert_eq!(node.meta.delegate_idx(7).unwrap(), 2);
+    let now = node.now.plus(1_000);
+    drop(node);
+    let mut node = process(now);
+    node.hold(1, None);
+    node.core
+        .delegation_sync(node.clk(), &node.meta, &mut Vec::new());
+    let ended: Vec<_> = node
+        .meta
+        .journal_txs_from(1, 1000)
+        .unwrap()
+        .into_iter()
+        .flat_map(|t| t.records)
+        .filter(|r| matches!(r, LogRecord::DelegateNodeEnded { .. }))
+        .collect();
+    let end = LogRecord::DelegateNodeEnded {
+        node: 3,
+        gen: 7,
+        through: 2,
+    };
+    assert_eq!(ended, [end]);
+}
+
 /// A row waits for a chunk, and nothing tells the delegate that the chunk is
 /// up: the stream's own timer sends it, within a tick.
 #[test]

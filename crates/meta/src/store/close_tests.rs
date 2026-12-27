@@ -204,7 +204,7 @@ fn a_refused_open_leaves_the_journals_alone() {
 
 /// Every row of every table of the store at `db`. The files are no measure: any open
 /// drops old table lists and may start a compaction, whichever version it is.
-fn rows(db: &Path) -> std::collections::BTreeMap<(String, Vec<u8>), Vec<u8>> {
+pub(super) fn rows(db: &Path) -> std::collections::BTreeMap<(String, Vec<u8>), Vec<u8>> {
     use fjall::Readable;
     let store = fjall::SingleWriterTxDatabase::builder(db).open().unwrap();
     let mut all = std::collections::BTreeMap::new();

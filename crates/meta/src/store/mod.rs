@@ -2378,30 +2378,41 @@ impl Meta {
         // requester's `deps` may leave out. The persisted index also counts
         // the rows this node's journal holds unshipped (a root's appended
         // rows, a takeover's tail, adopted rows): the seed stays below the
-        // lowest of them. (An unreadable journal seeds nothing: the
-        // requester then holds an op longer, never sends it short.)
-        let lowest = local::read_journal_tx_heads(&self.db.read_tx(), self)
-            .ok()
-            .map(|heads| {
-                let mut lowest = std::collections::BTreeMap::new();
-                for (_, head) in heads.iter().filter(|(_, h)| h.gen != 0) {
-                    let e = lowest.entry(head.gen).or_insert(u64::MAX);
-                    *e = head.idx.min(*e);
-                }
-                lowest
-            });
+        // lowest of them.
+        //
+        // It does not count the rows this node executed itself under its own
+        // generation until they are acknowledged, though their effects are in
+        // the store: `held` goes on over them.
+        let mut lowest = std::collections::BTreeMap::new();
+        let mut own = std::collections::BTreeSet::new();
+        for (_, head) in local::read_journal_tx_heads(&self.db.read_tx(), self)? {
+            if head.gen == 0 {
+                continue;
+            }
+            let e = lowest.entry(head.gen).or_insert(u64::MAX);
+            *e = head.idx.min(*e);
+            if !head.appended {
+                own.insert((head.gen, head.idx));
+            }
+        }
         let mut of = std::collections::BTreeMap::new();
         for &gen in &gens {
             read_faults::check("generation seed")?;
             let idx = self.log_stream_idx(gen)?;
-            let shipped = lowest.as_ref().map(|lowest| match lowest.get(&gen) {
+            let shipped = match lowest.get(&gen) {
                 Some(low) => idx.min(low.saturating_sub(1)),
                 None => idx,
-            });
+            };
+            // Not past a hole: a row above one may rest on what is not here.
+            let mut held = self.stream_fills_past(gen, idx)?;
+            while own.contains(&(gen, held + 1)) {
+                held = self.stream_fills_past(gen, held + 1)?;
+            }
             of.insert(
                 gen,
                 GenerationSeed {
                     idx,
+                    held,
                     cut: self.void_cut(gen)?,
                     shipped,
                 },
@@ -2434,9 +2445,10 @@ impl Meta {
             &|gen| of.get(&gen).and_then(|s| s.cut),
         );
         for (gen, seed) in &of {
-            if let Some(idx) = seed.shipped {
-                self.session.seed_shipped(*gen, idx);
+            if seed.held > seed.idx {
+                self.session.note_stream(*gen, seed.held);
             }
+            self.session.seed_shipped(*gen, seed.shipped);
         }
     }
 
@@ -3658,9 +3670,12 @@ pub(crate) struct GenerationSeeds {
 }
 
 struct GenerationSeed {
+    /// What the log carries, or this node appended as the root.
     idx: u64,
+    /// What this store holds: `idx`, and the node's own rows right above it.
+    held: u64,
     cut: Option<u64>,
-    shipped: Option<u64>,
+    shipped: u64,
 }
 
 /// The number under `key`, `None` when there is none.

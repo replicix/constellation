@@ -5843,6 +5843,15 @@ mod tests {
             .map(|t| t.idx)
             .collect();
         assert_eq!(sent, vec![3, 5]);
+        // After a restart the rows given up leave no hole: the record fills their
+        // places, so what names one waits for nothing.
+        let grant = LogRecord::delegate_one(1, gen, ROOT_INO, crate::record::SubtreeKind::Placed);
+        meta.apply_segment(2, 1, &[grant], &Default::default())
+            .unwrap();
+        let again = meta.fork_for_tests().unwrap();
+        assert_eq!(again.session().stream_applied(gen), 5);
+        let refusal = again.delegate_txs_from(gen, 5, usize::MAX).unwrap();
+        assert_eq!(refusal.len(), 1);
     }
 
     /// `far-root-writes+lost-chunk` seed 1051: a delegate's stream row deferred
