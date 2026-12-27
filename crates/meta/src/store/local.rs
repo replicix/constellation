@@ -5846,6 +5846,115 @@ mod root_substitution_tests {
         assert_eq!(named_of_9(&Meta::open(&db).unwrap()), 1);
     }
 
+    /// A process takes the node's own rows back while it runs: a takeover's gate, or a
+    /// rebuild. What names one of them gets the answer that it gets in a process that ran
+    /// the rows itself: not held, and lost once the generation's end is in.
+    #[test]
+    fn a_node_does_not_hold_its_rows_once_they_are_taken_back() {
+        let end = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 9,
+            through: 0,
+        };
+        let mut third = crate::session::Streams::NONE;
+        assert!(third.raise(9, 3));
+        let third = crate::session::Position {
+            streams: third,
+            ..Default::default()
+        };
+        let answers = |meta: &Meta| {
+            let session = meta.session();
+            (session.reaches_streams(&third), session.deps_lost(&third))
+        };
+        for rebuild in [false, true] {
+            let run = |restart: bool| {
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("m.db");
+                let mut meta = holder_of_9(&db, 3);
+                // (The core says so to the process that ran them.)
+                meta.session().note_stream(9, 3);
+                if restart {
+                    drop(meta);
+                    meta = Meta::open(&db).unwrap();
+                }
+                if rebuild {
+                    let side = holder_of_9(&dir.path().join("side.db"), 0);
+                    meta.replace_ns_from_rebuilt(&side, &Default::default())
+                        .unwrap();
+                } else {
+                    meta.strand_for_takeover(2, &[9], None).unwrap();
+                }
+                assert!(!has(&meta, "f3"));
+                assert_eq!(meta.pending_replays().unwrap().len(), 3);
+                assert_eq!(named_of_9(&meta), 0);
+                let before = answers(&meta);
+                meta.apply_segment(2, 1, std::slice::from_ref(&end), &Default::default())
+                    .unwrap();
+                meta.session().void_stream(9, 0);
+                meta.session().note_void_cut(9, 0);
+                (before, answers(&meta))
+            };
+            let restarted = run(true);
+            assert_eq!(restarted, run(false), "rebuild: {rebuild}");
+            assert_eq!(restarted, ((false, false), (true, true)), "{rebuild}");
+        }
+    }
+
+    /// A row that is in the journal again when the pass reports, under its old place, is
+    /// still held; so are all if the pass failed, also once the log has them.
+    #[test]
+    fn rows_that_are_still_there_or_in_the_log_are_not_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = holder_of_9(&dir.path().join("m.db"), 3);
+        meta.session().note_stream(9, 3);
+        let held_after_a_report = || {
+            meta.report_rolled_back();
+            meta.session().stream_applied(9)
+        };
+        // (What a pass that fails after the strand leaves.)
+        meta.stage_own_rows_gone(9);
+        assert_eq!(held_after_a_report(), 3);
+
+        let rows = meta.delegate_txs_from(9, 1, usize::MAX).unwrap();
+        meta.strand_for_takeover(2, &[9], None).unwrap();
+        assert_eq!(meta.session().stream_applied(9), 0);
+        let row = &rows[0];
+        assert!(meta
+            .apply_delegate_tx(&row.records, row.rid, 9, 1, row.deps)
+            .unwrap());
+        meta.session().note_stream(9, 3);
+        meta.stage_own_rows_gone(9);
+        assert_eq!(held_after_a_report(), 1);
+
+        let meta = holder_of_9(&dir.path().join("shipped.db"), 3);
+        meta.session().note_stream(9, 3);
+        meta.stage_own_rows_gone(9);
+        for (seq, row) in (2..).zip(meta.delegate_txs_from(9, 1, usize::MAX).unwrap()) {
+            let of: Vec<_> = row.records.iter().map(|_| (9, row.idx)).collect();
+            let at: Vec<_> = row.records.iter().map(|_| seq).collect();
+            meta.apply_segment_rows(seq, 1, 0, &at, &of, &row.records, &Default::default())
+                .unwrap();
+        }
+        assert_eq!(meta.journal_len().unwrap(), 0, "premise");
+        meta.report_rolled_back();
+        assert_eq!(meta.session().stream_applied(9), 3);
+    }
+
+    /// What is left cannot be read: the next report asks again.
+    #[test]
+    fn rows_are_taken_back_by_the_next_report_if_the_first_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = holder_of_9(&dir.path().join("m.db"), 3);
+        meta.strand_for_takeover(2, &[9], None).unwrap();
+        meta.session().note_stream(9, 3);
+        meta.stage_own_rows_gone(9);
+        crate::fail_log_stream_idx_reads_on_this_thread_for_tests(9, 1);
+        meta.report_rolled_back();
+        assert_eq!(meta.session().stream_applied(9), 3);
+        meta.report_rolled_back();
+        assert_eq!(meta.session().stream_applied(9), 0);
+    }
+
     /// A power cut leaves half of the last row in the store's journal file: the store
     /// opens without that row, and names what is before it.
     #[test]

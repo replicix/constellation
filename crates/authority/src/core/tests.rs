@@ -107866,6 +107866,52 @@ mod step5_sticky_release {
         }
     }
 
+    /// The same with three rows. They are queued, and the later two name those before
+    /// them in the stream, which this node no longer holds: they wait, and the end of
+    /// the stream lets them run. All are done, once and in order.
+    #[test]
+    fn rows_that_a_rebuild_took_wait_for_each_other_until_the_stream_ends() {
+        for restarts in [false, true] {
+            let mut h = Harness::new(3);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            h.core.lease.cached_holder = Some(1);
+            let (a, log) = sticky_grant_in_the_log(&h);
+            let mut sent = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut sent);
+            for seq in 1..=3 {
+                let out = create_in(&mut h, a, seq);
+                assert!(answered_ok(&h, &out, seq), "premise: {out:?}");
+            }
+            assert_eq!(h.meta.session().stream_applied(7), 3);
+            let side = constellation_meta::Meta::open_in_memory().unwrap();
+            Replica::apply_segment(&side, 1, 1, 0, &[], &[], &log).unwrap();
+            h.meta
+                .replace_ns_from_rebuilt(&side, &Default::default())
+                .unwrap();
+            assert_eq!(h.meta.session().stream_applied(7), 0);
+            let queued = h.meta.pending_replays().unwrap();
+            let named: Vec<_> = queued.iter().map(|q| q.deps.get(7)).collect();
+            assert_eq!(named, [None, Some(1), Some(2)], "premise");
+            if restarts {
+                h.core = Core::new(h.core.cfg.clone());
+                h.core.start(h.clk(), &h.meta, &mut Vec::new());
+                h.core.lease.cached_holder = Some(1);
+                h.core.delegation_sync(h.clk(), &h.meta, &mut Vec::new());
+            }
+            let mut r = root_from_log(1, &log);
+            talk(&mut h, &mut r, Vec::new());
+            let (_, log) = settle(&mut h, &mut r);
+            let made: Vec<_> = (log.iter())
+                .filter_map(|x| match x {
+                    LogRecord::Create { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(made, ["f1", "f2", "f3"], "restarts {restarts}");
+        }
+    }
+
     /// A holder that hangs already: one without the end above had run the queued op
     /// again in the stream, and answered more above the hole, a directory `d` and a
     /// file in it among it. With the subtree, `d`, the file and the log.

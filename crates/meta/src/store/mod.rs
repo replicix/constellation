@@ -1282,6 +1282,9 @@ pub struct Meta {
     /// rolled back), per thread, until its transaction committed
     /// ([`Meta::stage_unvoid`], [`Meta::report_rolled_back`]).
     staged_unvoids: std::sync::Mutex<Vec<(std::thread::ThreadId, u64)>>,
+    /// The generations a pass took own rows of back, per thread
+    /// ([`Self::stage_own_rows_gone`]).
+    staged_own_gone: std::sync::Mutex<Vec<(std::thread::ThreadId, u64)>>,
     /// Member copy rows a transaction took out, per thread, until it
     /// committed ([`Meta::flush_held_releases`]).
     pub(crate) staged_releases:
@@ -1514,6 +1517,56 @@ impl Meta {
         self.staged_unvoids.lock().unwrap().push((me, gen));
     }
 
+    /// A stranding pass took own rows of stream `gen` out of the journal, with their
+    /// effects: the thread's next [`Self::report_rolled_back`] brings the session down to
+    /// what the node holds. (Not before the commit, as for a root's append: were the
+    /// commit to fail, the rows would be there and [`crate::session::SessionState::deps`]
+    /// would not name them. In between nobody orders a write by them: a takeover's gate
+    /// runs on the core's own thread, and beside a rebuild no root tenure begins; what the
+    /// node runs in the stream itself lands above the hole, where the stream is released
+    /// and runs again.)
+    pub(crate) fn stage_own_rows_gone(&self, gen: u64) {
+        let me = std::thread::current().id();
+        self.staged_own_gone.lock().unwrap().push((me, gen));
+    }
+
+    fn take_back_own_rows(&self) {
+        let me = std::thread::current().id();
+        let mut gens = std::collections::BTreeSet::new();
+        self.staged_own_gone
+            .lock()
+            .unwrap()
+            .retain(|&(thread, gen)| {
+                if thread == me {
+                    gens.insert(gen);
+                }
+                thread != me
+            });
+        if gens.is_empty() {
+            return;
+        }
+        // (Under the writer lock: a new row is in the journal here, or comes later and
+        // raises the stream again.)
+        let _writer = self.db.write_tx();
+        // What is there now, whatever became of the pass: it may have failed, or the
+        // gate put rows back under their places.
+        let lower = || {
+            let heads = local::read_journal_tx_heads(&self.db.read_tx(), self)?;
+            let own = own_rows(&heads);
+            for &gen in &gens {
+                let held = self.held_past(&own, gen, self.log_stream_idx(gen)?)?;
+                self.session.lower_stream(gen, held);
+            }
+            Ok::<_, MetaError>(())
+        };
+        if let Err(error) = lower() {
+            tracing::warn!(%error, "what is left of rolled back delegate rows could not be read: asked again");
+            for gen in gens {
+                self.stage_own_rows_gone(gen);
+            }
+        }
+    }
+
     pub(crate) fn report_rolled_back(&self) {
         // Past the delegation-origin keys the pass removed. Takes the writer
         // lock when a floor is dirty: every caller is past its commit, with
@@ -1538,6 +1591,7 @@ impl Meta {
         for gen in gens {
             self.session.unvoid(gen);
         }
+        self.take_back_own_rows();
         let rows: Vec<RolledBack> = {
             let mut all = self.rolled_back.lock().unwrap();
             if all.is_empty() {
@@ -2212,6 +2266,7 @@ impl Meta {
             rollback_hook: std::sync::OnceLock::new(),
             rolled_back: std::sync::Mutex::new(Vec::new()),
             staged_unvoids: std::sync::Mutex::new(Vec::new()),
+            staged_own_gone: std::sync::Mutex::new(Vec::new()),
             staged_releases: std::sync::Mutex::new(Vec::new()),
             staged_holds: std::sync::Mutex::new(Vec::new()),
             hold_epoch: AtomicU64::new(0),
@@ -2382,19 +2437,15 @@ impl Meta {
         //
         // It does not count the rows this node executed itself under its own
         // generation until they are acknowledged, though their effects are in
-        // the store: `held` goes on over them.
+        // the store: `held` goes on over them. (After a rebuild there are none: the reset
+        // took them out of the journal.)
         let mut lowest = std::collections::BTreeMap::new();
-        let mut own = std::collections::BTreeSet::new();
-        for (_, head) in local::read_journal_tx_heads(&self.db.read_tx(), self)? {
-            if head.gen == 0 {
-                continue;
-            }
+        let heads = local::read_journal_tx_heads(&self.db.read_tx(), self)?;
+        for (_, head) in heads.iter().filter(|(_, head)| head.gen != 0) {
             let e = lowest.entry(head.gen).or_insert(u64::MAX);
             *e = head.idx.min(*e);
-            if !head.appended {
-                own.insert((head.gen, head.idx));
-            }
         }
+        let own = own_rows(&heads);
         let mut of = std::collections::BTreeMap::new();
         for &gen in &gens {
             read_faults::check("generation seed")?;
@@ -2403,11 +2454,7 @@ impl Meta {
                 Some(low) => idx.min(low.saturating_sub(1)),
                 None => idx,
             };
-            // Not past a hole: a row above one may rest on what is not here.
-            let mut held = self.stream_fills_past(gen, idx)?;
-            while own.contains(&(gen, held + 1)) {
-                held = self.stream_fills_past(gen, held + 1)?;
-            }
+            let held = self.held_past(&own, gen, idx)?;
             of.insert(
                 gen,
                 GenerationSeed {
@@ -2424,6 +2471,22 @@ impl Meta {
             gens,
             of,
         })
+    }
+
+    /// How far this store holds stream `gen` from the log's index `idx` on: over fills
+    /// and the node's `own` rows, not past a hole (a row above one may rest on what is
+    /// not here).
+    fn held_past(
+        &self,
+        own: &std::collections::BTreeSet<(u64, u64)>,
+        gen: u64,
+        idx: u64,
+    ) -> Result<u64, MetaError> {
+        let mut held = self.stream_fills_past(gen, idx)?;
+        while own.contains(&(gen, held + 1)) {
+            held = self.stream_fills_past(gen, held + 1)?;
+        }
+        Ok(held)
     }
 
     /// Seed the session's generations (see
@@ -3659,6 +3722,14 @@ pub(crate) fn kv_set_tx(
     value: &str,
 ) {
     tx.insert(ks, key.as_bytes().to_vec(), value.as_bytes().to_vec());
+}
+
+/// The stream rows among `heads` that this node executed itself, as `(gen, idx)`.
+fn own_rows(heads: &[(u64, local::JournalTxHead)]) -> std::collections::BTreeSet<(u64, u64)> {
+    let own = heads.iter().map(|(_, head)| head);
+    own.filter(|head| head.gen != 0 && !head.appended)
+        .map(|head| (head.gen, head.idx))
+        .collect()
 }
 
 /// The generations a session begins with ([`Meta::read_generation_seeds`]).

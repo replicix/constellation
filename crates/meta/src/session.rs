@@ -1656,6 +1656,14 @@ impl SessionState {
         }
     }
 
+    /// This replica holds stream `gen` up to `held` and no further: rows of the node's own
+    /// were taken back. Only lowered.
+    pub(crate) fn lower_stream(&self, gen: u64, held: u64) {
+        if let Some(cur) = self.inner.lock().unwrap().streams.get_mut(&gen) {
+            *cur = held.min(*cur);
+        }
+    }
+
     /// Tests only (`Meta::truncate_unsynced_journal`, the simulation's power
     /// loss): the node's own rows of stream `gen` above `to` are gone from its
     /// disk, and a process that lost them remembers none of them: what this

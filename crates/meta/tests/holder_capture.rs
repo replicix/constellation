@@ -1431,8 +1431,9 @@ fn a_rebuild_keeps_the_outcomes_the_rebuilt_log_carries() {
 /// deposed root rebuilt, took the root over again and inherited the
 /// generation at a cursor past rows it had dropped, so they never
 /// reached the log). A rebuild that drops them takes both back below
-/// them — but not below what a segment carried, and a delegate's own
-/// rows were never counted there, so stranding them leaves both alone.
+/// them — but not below what a segment carried. A delegate's own rows were
+/// never counted in the log index; stranding them takes back what the
+/// session counted.
 #[test]
 fn a_rebuild_takes_back_the_stream_index_of_a_delegate_row_it_drops() {
     use constellation_types::Code;
@@ -1535,8 +1536,9 @@ fn a_rebuild_takes_back_the_stream_index_of_a_delegate_row_it_drops() {
     assert_eq!(meta.log_stream_idx(gen).unwrap(), 1);
     assert_eq!(meta.session().stream_applied(gen), 1);
 
-    // A delegate's own rows were never counted: stranding them (a
-    // takeover's strand) leaves the index and the session as they were.
+    // A delegate's own rows were never counted in the index: stranding them
+    // (a takeover's strand) leaves it as it was, and the session, which
+    // counted them as they ran, goes back below them.
     let meta = Meta::open_in_memory().unwrap();
     let own = 7;
     for (seq, name, ino) in [(1, "a", (3 << 40) | 1), (2, "b", (3 << 40) | 2)] {
@@ -1565,7 +1567,7 @@ fn a_rebuild_takes_back_the_stream_index_of_a_delegate_row_it_drops() {
     let stranded = meta.strand_for_takeover(2, &[own], None).unwrap();
     assert_eq!(stranded.locals, 2);
     assert_eq!(meta.log_stream_idx(own).unwrap(), 0);
-    assert_eq!(meta.session().stream_applied(own), 2);
+    assert_eq!(meta.session().stream_applied(own), 0);
 }
 
 /// A one-chunk manifest of `len` bytes whose chunk hashes `tag`.

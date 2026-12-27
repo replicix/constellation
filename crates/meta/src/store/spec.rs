@@ -3009,6 +3009,10 @@ fn strand_local_tx(
         if let Some(to) = local::retract_log_idx_tx(tx, meta, row.gen, row.idx)? {
             meta.session.retract_stream(row.gen, to);
         }
+        // (A superseded row's effects are in the log under another identity.)
+        if row.gen != 0 && !row.appended && !strand.superseded {
+            meta.stage_own_rows_gone(row.gen);
+        }
     }
     for (seq, _) in &rows {
         tx.remove(&meta.journal_ks, seq.to_be_bytes().to_vec());
