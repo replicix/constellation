@@ -978,10 +978,13 @@ pub struct Meta {
     /// (`Meta::publish_basis_at`). Never set by the daemon.
     pub(crate) publish_unshipped: AtomicBool,
     /// Plan 30 §M12: whether the delegation table names any live
-    /// delegation (maintained by `delegation::write_table_tx`): the
+    /// delegation (`delegation::note_table_tx` raises it, and
+    /// `Meta::lower_deleg_any` lowers it after the commit): the
     /// root's FUSE fast path reads this atomic before it looks at the
     /// table at all, so a cluster without delegations pays nothing.
     pub(crate) deleg_any: AtomicBool,
+    /// A transaction emptied the table since the last `Meta::lower_deleg_any`.
+    pub(crate) deleg_emptied: AtomicBool,
     /// Plan 46 M1.3 step 15b (ADR-64): a node-local `deleg_own_cut` key was
     /// written here (or found at open). Lowered when the last key is cleared
     /// (`own_cut_gens` empty): while it is clear,
@@ -2188,6 +2191,7 @@ impl Meta {
             released_mark_sync_faults: std::sync::atomic::AtomicU32::new(0),
             publish_unshipped: AtomicBool::new(false),
             deleg_any: AtomicBool::new(false),
+            deleg_emptied: AtomicBool::new(false),
             own_cut_any: AtomicBool::new(false),
             ended_dirs_any: AtomicBool::new(false),
             released_whole_any: AtomicBool::new(false),

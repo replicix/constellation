@@ -39,6 +39,7 @@ use constellation_mtree::keys;
 use fjall::{Readable, SingleWriterWriteTx};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 
 pub type NodeId = u64;
 /// A delegation generation: minted by the root tenure that grants it, in its
@@ -727,17 +728,25 @@ pub(crate) fn read_table_tx(r: &impl Readable, meta: &Meta) -> Result<Delegation
     }
 }
 
+/// The fast path's cheap pre-check ([`Meta::delegations_any`]) follows a table
+/// that a transaction writes. It is raised before the commit, so a reader that
+/// sees it clear is one the commit had not reached. It is not lowered here: the
+/// transaction may be given up ([`Meta::lower_deleg_any`]).
+pub(crate) fn note_table_tx(meta: &Meta, table: &DelegationTable) {
+    if table.is_empty() {
+        meta.deleg_emptied.store(true, Ordering::Release);
+    } else {
+        meta.deleg_any.store(true, Ordering::Release);
+    }
+}
+
 pub(crate) fn write_table_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
     dirty: ns::Dirty<'_>,
     table: &DelegationTable,
 ) -> Result<(), MetaError> {
-    // Plan 30 §M12: the fast path's cheap pre-check. Set before the
-    // commit, so a reader that sees it clear is one the commit had not
-    // reached; a grant's transaction holds `deleg_gate` exclusively.
-    meta.deleg_any
-        .store(!table.is_empty(), std::sync::atomic::Ordering::Release);
+    note_table_tx(meta, table);
     if table.is_empty() && table.max_gen() == 0 {
         ns::ns_remove(tx, &meta.ns, dirty, table_key())
     } else {
@@ -1085,11 +1094,25 @@ impl Meta {
         )
     }
 
-    /// Plan 30 §M12: whether the table names any live delegation, as
-    /// of the last table write here (an atomic: the FUSE fast path's
-    /// pre-check).
+    /// Plan 30 §M12: false only when the table names no live delegation
+    /// (an atomic: the FUSE fast path's pre-check).
     pub fn delegations_any(&self) -> bool {
-        self.deleg_any.load(std::sync::atomic::Ordering::Acquire)
+        self.deleg_any.load(Ordering::Acquire)
+    }
+
+    /// Lower [`Self::delegations_any`] after the commit of a transaction that
+    /// emptied the table. The table is read as the single writer: a grant that
+    /// raises the flag comes wholly before or wholly after. One atomic read
+    /// where no transaction emptied it.
+    pub(crate) fn lower_deleg_any(&self) {
+        if !self.deleg_emptied.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let tx = self.db.write_tx();
+        // (Unreadable: it stays up, which costs the ownership check.)
+        if read_table_tx(&tx, self).is_ok_and(|table| table.is_empty()) {
+            self.deleg_any.store(false, Ordering::Release);
+        }
     }
 
     /// The delegation gate held exclusively, for a transaction that journals a
@@ -1504,6 +1527,89 @@ mod tests {
     use super::*;
     use crate::LogRecord;
     use std::collections::HashMap;
+
+    /// The end of the last stream goes away again, by a rollback or because its
+    /// transaction is given up: the root's fast path must look at the table.
+    #[test]
+    fn an_end_that_is_undone_leaves_the_ownership_check_on() {
+        let meta = Meta::open_in_memory().unwrap();
+        let grant = |gen| LogRecord::delegate_one(3, gen, ROOT_INO, SubtreeKind::Placed);
+        let end = |gen| LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen,
+            through: 0,
+        };
+        let checked = |why| {
+            assert!(!meta.delegation_table().is_empty(), "{why}: no stream");
+            assert!(meta.delegations_any(), "{why}: flag");
+            assert!(meta.read_delegated(ROOT_INO, Some("f")), "{why}: read");
+            let op = crate::mutate::MutateOp::Unlink {
+                parent: ROOT_INO,
+                name: "f".into(),
+            };
+            assert!(meta.root_fast_path(&op).is_none(), "{why}: fast path");
+        };
+        meta.apply_segment(1, 1, &[grant(5)], &Default::default())
+            .unwrap();
+        checked("after the grant");
+
+        meta.set_holder_epoch(1);
+        meta.apply_records_journaled(&[end(5)]).unwrap();
+        assert!(!meta.delegations_any(), "after the journaled end");
+        meta.set_holder_epoch(0);
+        meta.strand_deposed(2).unwrap();
+        checked("after the rollback");
+
+        {
+            let mut tx = meta.db.write_tx();
+            let table = DelegationTable::default();
+            write_table_tx(&mut tx, &meta, meta.dirty_for_ns(), &table).unwrap();
+        }
+        checked("after a transaction that was given up");
+
+        meta.apply_segment(2, 1, &[end(5)], &Default::default())
+            .unwrap();
+        assert!(!meta.delegations_any(), "after the end in the log");
+        meta.apply_records(&[grant(6)]).unwrap();
+        checked("after the next grant");
+        meta.apply_records(&[end(6)]).unwrap();
+        assert!(!meta.delegations_any(), "after its end");
+    }
+
+    /// Whether the flag is still up once a segment was applied to a store whose table
+    /// was emptied without an end. While it is up the lock lane does not renew the
+    /// root's locks.
+    fn flag_after_a_segment(meta: &Meta, seq: u64) -> bool {
+        assert!(meta.delegation_table().is_empty(), "premise");
+        meta.apply_segment(seq, 1, &[], &Default::default())
+            .unwrap();
+        meta.delegations_any()
+    }
+
+    #[test]
+    fn a_rolled_back_first_grant_lets_the_flag_down() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        let grant = LogRecord::delegate_one(3, 5, ROOT_INO, SubtreeKind::Placed);
+        meta.apply_records_journaled(&[grant]).unwrap();
+        assert!(meta.delegations_any(), "premise");
+        meta.set_holder_epoch(0);
+        meta.strand_deposed(2).unwrap();
+        assert!(!flag_after_a_segment(&meta, 1));
+    }
+
+    #[test]
+    fn a_rebuilt_table_without_streams_lets_the_flag_down() {
+        let meta = Meta::open_in_memory().unwrap();
+        let grant = LogRecord::delegate_one(3, 5, ROOT_INO, SubtreeKind::Placed);
+        meta.apply_segment(1, 1, &[grant], &Default::default())
+            .unwrap();
+        let side = Meta::open_in_memory().unwrap();
+        side.apply_segment(1, 1, &[], &Default::default()).unwrap();
+        meta.replace_ns_from_rebuilt(&side, &Default::default())
+            .unwrap();
+        assert!(!flag_after_a_segment(&meta, 2));
+    }
 
     /// A table row of an older shape (a rows-of-dirs layout) is refused,
     /// not decoded shifted.

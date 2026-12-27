@@ -802,6 +802,7 @@ impl Meta {
         let (staged_bytes, staged_files) = staged.raw_delta();
         crate::store::adjust_usage_tx(&mut tx, &self.local, staged_bytes, staged_files)?;
         tx.commit()?;
+        self.lower_deleg_any();
         staged.drain_into(self.usage_tracker());
         Ok(skipped)
     }

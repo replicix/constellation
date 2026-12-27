@@ -3508,6 +3508,10 @@ fn restore_key_tx(
         }
         _ => {}
     }
+    if key == crate::delegation::table_key() {
+        let table = before.map(crate::delegation::DelegationTable::decode);
+        crate::delegation::note_table_tx(meta, &table.transpose()?.unwrap_or_default());
+    }
     match before {
         Some(value) => ns::ns_insert(tx, &meta.ns, dirty, key.to_vec(), value.to_vec()),
         None => ns::ns_remove(tx, &meta.ns, dirty, key.to_vec()),
@@ -7297,6 +7301,7 @@ impl Meta {
         let (bytes, files) = staged.raw_delta();
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
         tx.commit()?;
+        self.lower_deleg_any();
         self.after_drop_plan_commit();
         for (gen, cut) in orphan_cuts {
             tracing::info!(
@@ -9782,6 +9787,7 @@ impl Meta {
             )));
         }
         tx.commit()?;
+        self.lower_deleg_any();
         for ((gen, idx), one) in own_journaled {
             one.staged.drain_into(self.usage_tracker());
             one.moved.drain_into(self.usage_tracker());

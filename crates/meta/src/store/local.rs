@@ -3119,6 +3119,7 @@ impl Meta {
         let mut tx = self.db.write_tx();
         let done = self.journal_records_tx(&mut tx, records, rid, how)?;
         tx.commit()?;
+        self.lower_deleg_any();
         done.staged.drain_into(self.usage_tracker());
         done.moved.drain_into(self.usage_tracker());
         // The rows journaled here are unshipped work of this tenure, like
@@ -6420,8 +6421,8 @@ pub(crate) fn clear_own_cut_tx(
     if set.is_empty() {
         // The last subtree of the generation: the flag goes down with the
         // last key (a cut node would else scan the keys on every table read
-        // for the life of the process). Lowered before the commit as
-        // `deleg_any` is; the writer is single and a mark raises it again.
+        // for the life of the process). Lowered before the commit; the writer
+        // is single and a mark raises it again.
         let mut gens = meta
             .own_cut_gens
             .lock()
