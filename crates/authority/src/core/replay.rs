@@ -392,15 +392,16 @@ impl Core {
                     }
                     MutateOutcome::Errno(code) => {
                         let reason = format!("refused with {code} (inbox)");
-                        self.refuse_replay(now, head, reason, replica, out);
+                        let dropped = code == constellation_meta::DROPPED_CODE;
+                        self.refuse_replay(now, head, reason, dropped, replica, out);
                     }
                     MutateOutcome::Conflict { .. } => {
                         let reason = "stale manifest base (inbox)".to_string();
-                        self.refuse_replay(now, head, reason, replica, out);
+                        self.refuse_replay(now, head, reason, false, replica, out);
                     }
                     MutateOutcome::LockLapsed => {
                         let reason = "the lock grant it was issued under has ended".to_string();
-                        self.refuse_replay(now, head, reason, replica, out);
+                        self.refuse_replay(now, head, reason, false, replica, out);
                     }
                     _ => {}
                 }
@@ -1326,11 +1327,13 @@ impl Core {
         self.replay.unacked.retain(|rid| queued_rids.contains(rid));
     }
 
+    /// `dropped`: the refusal is that of a drop ([`Replica::mark_replay_refused`]).
     fn refuse_replay(
         &mut self,
         now: Now,
         queued: &StrandedOp,
         reason: String,
+        dropped: bool,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
@@ -1339,12 +1342,15 @@ impl Core {
         // conflict copy is what the next `fsync` of the inodes it touched must
         // report. On record before the refusal is, so a refusal never settles unseen: if
         // the record cannot be written the entry stays queued and the drain
-        // settles it again.
+        // settles it again. The same if the refusal cannot be written.
         if self.was_answered(queued) && !self.note_fwd_diverged(queued, replica) {
             return;
         }
-        let marked = replica.mark_replay_refused(queued.queue_seq, reason.clone());
-        if marked.is_ok() && self.was_answered(queued) {
+        if let Err(error) = replica.mark_replay_refused(queued.queue_seq, reason.clone(), dropped) {
+            tracing::warn!(node = self.cfg.node_id, rid = ?queued.rid, %error, "a refusal could not be written: its entry waits");
+            return;
+        }
+        if self.was_answered(queued) {
             replica.note_error_on_open_files(&inodes_of(queued, replica));
         }
         tracing::error!(
@@ -1389,7 +1395,7 @@ impl Core {
             queued.op,
             MutateOp::SetManifest { .. } | MutateOp::Publish { .. }
         ) {
-            self.refuse_replay(now, queued, reason, replica, out);
+            self.refuse_replay(now, queued, reason, false, replica, out);
             return;
         }
         if self.was_answered(queued) && !self.note_fwd_diverged(queued, replica) {
@@ -1641,6 +1647,10 @@ impl Core {
             self.replay.stuck_since = None;
             return;
         }
+        let dropped = matches!(
+            outcome,
+            Some(MutateOutcome::Errno(constellation_meta::DROPPED_CODE))
+        );
         let reason = match outcome {
             Some(MutateOutcome::Accepted { .. }) => {
                 tracing::info!(node = self.cfg.node_id, ?rid, "stranded op replayed by rid");
@@ -1702,7 +1712,7 @@ impl Core {
             }
         };
         self.replay.stuck_since = None;
-        self.refuse_replay(now, &queued, reason, replica, out);
+        self.refuse_replay(now, &queued, reason, dropped, replica, out);
     }
 
     /// `recovery::takeover_gate`'s replay half: execute every queued op
@@ -1959,15 +1969,16 @@ impl Core {
                 }
                 MutateOutcome::Errno(code) => {
                     let reason = format!("refused with {code} (inbox)");
-                    self.refuse_replay(now, queued, reason, replica, out);
+                    let dropped = code == constellation_meta::DROPPED_CODE;
+                    self.refuse_replay(now, queued, reason, dropped, replica, out);
                 }
                 MutateOutcome::LockLapsed => {
                     let reason = "the lock grant it was issued under has ended".to_string();
-                    self.refuse_replay(now, queued, reason, replica, out);
+                    self.refuse_replay(now, queued, reason, false, replica, out);
                 }
                 _ => {
                     let reason = "stale manifest base (inbox)".to_string();
-                    self.refuse_replay(now, queued, reason, replica, out);
+                    self.refuse_replay(now, queued, reason, false, replica, out);
                 }
             }
             return Ok(());
@@ -2015,7 +2026,7 @@ impl Core {
                     self.stats.stranded_replayed += 1;
                     replica.forget_replay(queued.queue_seq)?;
                 } else {
-                    self.refuse_replay(now, queued, error.to_string(), replica, out);
+                    self.refuse_replay(now, queued, error.to_string(), false, replica, out);
                 }
             }
         }

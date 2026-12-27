@@ -1469,12 +1469,12 @@ mod tests {
                 .unwrap();
             assert!(!meta.stream_causes_shipped(), "undecided");
             let queued = meta.pending_replays().unwrap()[0].queue_seq;
-            meta.mark_replay_refused(queued, refusal()).unwrap();
+            meta.mark_replay_refused(queued, refusal(), false).unwrap();
             assert!(meta.stream_causes_shipped());
             run(&meta, &create(2), 2, Position::ZERO).unwrap();
             assert!(!meta.replays_queued.load(SeqCst));
             // Refused again: it is not counted out twice.
-            meta.mark_replay_refused(queued, refusal()).unwrap();
+            meta.mark_replay_refused(queued, refusal(), false).unwrap();
         }
         let meta = Meta::open(dir.path()).unwrap();
         assert!(!meta.replays_queued.load(SeqCst));

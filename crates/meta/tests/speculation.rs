@@ -2006,6 +2006,126 @@ fn a_refused_rid_in_the_log_rolls_its_shadow_back_without_a_replay() {
     assert!(meta.pending_replays().unwrap().is_empty());
 }
 
+/// This node's write of `a`, answered and not in the log yet, with a chunk that is
+/// not in S3 yet.
+fn unshipped_write(meta: &Meta) -> (MutateOp, constellation_fs_core::types::Ino) {
+    let t0 = constellation_fs_core::types::now_ns() + STAMP_MARGIN_NS;
+    apply(meta, 1, 1, &[create("a", ino(90), t0)]);
+    let chunk = replicix_chunkfmt::ChunkHash::of(b"mine");
+    meta.add_pending_upload(&chunk, ino(90)).unwrap();
+    let write = MutateOp::SetManifest {
+        ino: ino(90),
+        base_manifest: None,
+        manifest: b"written".to_vec(),
+        size: 4,
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    let records = [
+        LogRecord::WriteManifest {
+            ino: ino(90),
+            base_manifest: None,
+            manifest: b"written".to_vec(),
+            size: 4,
+            time_ns: t0 + 1,
+            mtime_ns: t0 + 1,
+        },
+        completed(rid(31)),
+    ];
+    assert!(meta
+        .install_shadow(rid(31), 1, &write, &records)
+        .unwrap()
+        .installed());
+    (write, ino(90))
+}
+
+/// The op stays queued, for the drain to make its conflict copy of. Once it is
+/// marked refused, the chunk that never reached S3 is to be looked for.
+fn kept_for_its_copy(meta: &Meta, write: &MutateOp) {
+    let queue = meta.pending_replays().unwrap();
+    assert_eq!(queue.len(), 1, "the writer's content is forgotten");
+    assert_eq!((queue[0].rid, &queue[0].op), (rid(31), write));
+    let refusal = constellation_meta::Refusal {
+        reason: "refused".into(),
+        ts_unix: 7,
+    };
+    meta.mark_replay_refused(queue[0].queue_seq, refusal, true)
+        .unwrap();
+    let given_up = meta.replay_given_up(queue[0].queue_seq).unwrap().unwrap();
+    assert_eq!(given_up.manifest, b"written");
+    assert_eq!(
+        given_up.lost,
+        vec![replicix_chunkfmt::ChunkHash::of(b"mine")]
+    );
+}
+
+/// An operator dropped this node's write on another node (`repair
+/// drop-held`), and the log says so. This node wrote the content and may still
+/// have it. Fails before: the write left the queue, and the content with it.
+#[test]
+fn a_dropped_write_stays_queued_at_its_writer() {
+    let meta = Meta::open_in_memory().unwrap();
+    let (write, file) = unshipped_write(&meta);
+
+    let dropped = LogRecord::Refused {
+        rid: rid(31),
+        code: constellation_meta::DROPPED_CODE,
+    };
+    apply(&meta, 2, 1, &[dropped]);
+
+    assert_eq!(meta.manifest(file).unwrap(), None, "the file is as it was");
+    kept_for_its_copy(&meta, &write);
+}
+
+/// The same, when a takeover queued the write before the log said that it was
+/// dropped. Fails before: nothing was looked for, and the copy could name a
+/// chunk that is nowhere.
+#[test]
+fn a_write_queued_before_its_drop_is_known_is_looked_for_too() {
+    let meta = Meta::open_in_memory().unwrap();
+    let (write, _) = unshipped_write(&meta);
+    assert_eq!(meta.strand_below_epoch(2).unwrap().shadows, 1);
+
+    let dropped = LogRecord::Refused {
+        rid: rid(31),
+        code: constellation_meta::DROPPED_CODE,
+    };
+    apply(&meta, 2, 2, &[dropped]);
+
+    kept_for_its_copy(&meta, &write);
+}
+
+/// The same, when the writer is the root and appends a delegate's refusal.
+#[test]
+fn a_dropped_write_stays_queued_at_a_root_that_wrote_it() {
+    let meta = Meta::open_in_memory().unwrap();
+    let (write, _) = unshipped_write(&meta);
+    meta.set_holder_epoch(1);
+
+    let dropped = LogRecord::Refused {
+        rid: rid(31),
+        code: constellation_meta::DROPPED_CODE,
+    };
+    assert!(meta
+        .apply_delegate_tx(&[dropped], Some(rid(31)), 5, 1, Position::ZERO)
+        .unwrap());
+
+    kept_for_its_copy(&meta, &write);
+}
+
+/// Any other refusal of a write is final, as before.
+#[test]
+fn a_write_refused_for_another_reason_leaves_the_queue() {
+    let meta = Meta::open_in_memory().unwrap();
+    unshipped_write(&meta);
+    let refused = LogRecord::Refused {
+        rid: rid(31),
+        code: constellation_meta::ABANDONED_CODE,
+    };
+    apply(&meta, 2, 1, &[refused]);
+    assert!(meta.pending_replays().unwrap().is_empty());
+}
+
 /// Harness `concurrent-create-no-excl` (lost byte; `ENOENT` on the
 /// loser's `fstat`): an `Exists` hint retires only once the log carries
 /// what the holder had when it refused, not at the next segment. The

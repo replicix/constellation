@@ -5927,6 +5927,40 @@ pub(crate) fn drop_queued_of_rids_tx(
     Ok(dropped)
 }
 
+/// The log refused the ops of these shadows, which the strand has just queued:
+/// they never run. Each leaves the queue, except a content write that an operator
+/// dropped (`repair drop-held`). This node wrote it and may still have what the
+/// dropper lacked, so the drain, which finds the refusal, makes the usual conflict
+/// copy ([`Meta::mark_replay_refused`]). An entry that is refused already waits for
+/// its copy, at the dropper too, and is not touched.
+fn settle_refused_shadows_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    records: &[LogRecord],
+) -> Result<(), MetaError> {
+    let refused: HashMap<Rid, constellation_types::Code> = records
+        .iter()
+        .filter_map(|rec| match rec {
+            LogRecord::Refused { rid, code } => Some((*rid, *code)),
+            _ => None,
+        })
+        .collect();
+    for queued in read_pending_replays(&*tx, meta)? {
+        let Some(code) = refused.get(&queued.rid) else {
+            continue;
+        };
+        let content = matches!(
+            queued.op,
+            MutateOp::SetManifest { .. } | MutateOp::Publish { .. }
+        );
+        let writers_copy = content && *code == super::held::DROPPED_CODE;
+        if queued.refused.is_none() && !writers_copy {
+            remove_queued_tx(tx, meta, queued.queue_seq)?;
+        }
+    }
+    Ok(())
+}
+
 /// The queued replay at `key`, if any: its rid and the class its row was
 /// journaled under (ADR-59: whether its answer may have left).
 pub(crate) fn queued_class_at(
@@ -7613,9 +7647,9 @@ impl Meta {
         // it go — `repair drop-held` (poisoned or `--remote`) turned it
         // into a refused replay whose conflict copy the holder makes —
         // and journaled the outcome. The shadow's effect never reaches
-        // the log: rolled back here, and its replay dropped rather than
-        // queued (the outcome is final, the copy exists; a replay would
-        // only be answered "refused" and make a second copy).
+        // the log: rolled back here. It never runs again; a content write's
+        // entry stays queued for a copy of this node's own
+        // ([`settle_refused_shadows_tx`]).
         let refused: HashSet<Rid> = records
             .iter()
             .filter_map(|rec| match rec {
@@ -7803,7 +7837,7 @@ impl Meta {
             Stranded::default()
         };
         if !refused.is_empty() && stranded.shadows > 0 {
-            drop_queued_of_rids_tx(tx, self, &refused)?;
+            settle_refused_shadows_tx(tx, self, records)?;
         }
         // Plan 30 §M11: this node's own delegate transactions the segment
         // carries — their segment rows are skipped below, and the
@@ -10796,7 +10830,7 @@ impl Meta {
             Stranded::default()
         };
         if stranded.shadows > 0 {
-            drop_queued_of_rids_tx(&mut tx, self, &HashSet::from([rid]))?;
+            settle_refused_shadows_tx(&mut tx, self, &[LogRecord::Refused { rid, code }])?;
         }
         self.journal_refusal_tx(&mut tx, rid, code)?;
         if stranded.any() {
@@ -11061,17 +11095,46 @@ impl Meta {
     }
 
     /// Record that `queue_seq`'s replay was refused, before materializing
-    /// the conflict copy (see [`Refusal`]).
-    pub fn mark_replay_refused(&self, queue_seq: u64, refusal: Refusal) -> Result<(), MetaError> {
+    /// the conflict copy (see [`Refusal`]). `dropped`: with [`super::held::DROPPED_CODE`],
+    /// so an operator dropped this write of ours (`repair drop-held`). A chunk of it
+    /// that never reached S3 may be gone here as well: each is looked for before
+    /// the copy is made ([`GivenUp`]).
+    pub fn mark_replay_refused(
+        &self,
+        queue_seq: u64,
+        refusal: Refusal,
+        dropped: bool,
+    ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         let Some(v) = tx.get(&self.pending_replay, seq_key(queue_seq))? else {
             return Ok(());
         };
         let mut row: QueuedReplay = crate::record::from_bytes_exact(&v)?;
+        if dropped && row.refused.is_none() {
+            self.note_what_a_writer_may_lack_tx(&mut tx, queue_seq, &row)?;
+        }
         row.refused = Some(refusal);
         put_queued_tx(&mut tx, self, queue_seq, &row)?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn note_what_a_writer_may_lack_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        queue_seq: u64,
+        row: &QueuedReplay,
+    ) -> Result<(), MetaError> {
+        let (MutateOp::SetManifest { ino, manifest, .. } | MutateOp::Publish { ino, manifest, .. }) =
+            &row.op
+        else {
+            return Ok(());
+        };
+        let given_up = GivenUp {
+            manifest: manifest.clone(),
+            lost: super::misc::pending_for_ino_tx(&*tx, self, *ino)?,
+        };
+        put_given_up_tx(tx, self, queue_seq, &given_up)
     }
 
     /// Plan 30 §M9: mark `queue_seq` foreign-like — its op was executed
@@ -11194,9 +11257,11 @@ impl Meta {
         let Some(mut row) = queued_at(&tx, self, queue_seq)? else {
             return Ok(None);
         };
-        let MutateOp::SetManifest { manifest, .. } = &mut row.op else {
+        let (MutateOp::SetManifest { manifest, .. } | MutateOp::Publish { manifest, .. }) =
+            &mut row.op
+        else {
             return Err(MetaError::Invalid(format!(
-                "the dropped write at {queue_seq} is no manifest commit"
+                "the dropped write at {queue_seq} has no content"
             )));
         };
         *manifest = settled;

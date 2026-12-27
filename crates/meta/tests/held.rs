@@ -368,6 +368,84 @@ fn a_drop_is_refused_if_another_write_came_after_the_look() {
     drop_as_seen(&seen).unwrap();
 }
 
+/// The dropper was deposed before its copy was made, and the log then carries the
+/// drop's refusal in a segment that also strands another change of the dropper. The
+/// refused entry stays as it is, with what it knows of the lost chunks, so
+/// that the copy says what it lacks.
+/// Fails before: the entry left the queue, and the copy was never made.
+#[test]
+fn a_droppers_entry_outlives_the_refusal_in_the_log() {
+    for settled in [false, true] {
+        let s = setup(1);
+        let rows = batch(&s.meta);
+        ship(&s.meta, &rows, 1);
+        s.meta.drop_held(s.broken, 1234).unwrap();
+        s.meta.set_holder_epoch(0);
+        s.meta.strand_below_epoch(2).unwrap();
+        let entry = |meta: &Meta| {
+            let queue = meta.pending_replays().unwrap();
+            queue.into_iter().find(|e| e.refused.is_some())
+        };
+        let before = entry(&s.meta).expect("the dropped write");
+        let given_up = s.meta.replay_given_up(before.queue_seq).unwrap();
+        assert_eq!(given_up.as_ref().unwrap().lost, vec![s.lost]);
+        if settled {
+            let MutateOp::SetManifest { manifest, .. } = &before.op else {
+                panic!("{before:?}");
+            };
+            s.meta
+                .settle_given_up(before.queue_seq, manifest.clone(), vec![(0, 19)])
+                .unwrap();
+        }
+        let other = constellation_meta::Rid {
+            node: 1,
+            incarnation: 9,
+            seq: 77,
+        };
+        let op = MutateOp::Mkdir {
+            parent: ROOT_INO,
+            name: "later".into(),
+            ino: 4242,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        let made = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "later".into(),
+            ino: 4242,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 5,
+        };
+        let records = [made, LogRecord::Completed { rid: other }];
+        assert!(s
+            .meta
+            .install_shadow(other, 2, &op, &records)
+            .unwrap()
+            .installed());
+
+        let refused = LogRecord::Refused {
+            rid: before.rid,
+            code: constellation_meta::DROPPED_CODE,
+        };
+        let applied = s
+            .meta
+            .apply_segment(2, 3, &[refused], &TouchSet::default())
+            .unwrap();
+
+        assert_eq!(applied.stranded.shadows, 1, "the other change");
+        assert_eq!(entry(&s.meta), Some(before.clone()));
+        let incomplete = s.meta.replay_is_incomplete(before.queue_seq).unwrap();
+        assert_eq!(incomplete, settled);
+        if !settled {
+            let after = s.meta.replay_given_up(before.queue_seq).unwrap();
+            assert_eq!(after, given_up);
+        }
+    }
+}
+
 /// `repair drop-held --remote` (fix "capture under an epoch hold"): a
 /// manifest another node forwarded naming a chunk still pending there
 /// (`enroll_remote_chunks`) is *deferred*, not held — the plan ships
@@ -1617,6 +1695,7 @@ fn the_queue_snapshot_is_cached_and_every_change_invalidates_it() {
             reason: "x".into(),
             ts_unix: 1,
         },
+        false,
     )
     .unwrap();
     let third = meta.queue_snapshot().unwrap();

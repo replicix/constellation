@@ -175,8 +175,8 @@ use std::sync::atomic::Ordering;
 const POISON_PREFIX: &[u8] = b"poisoned/";
 
 /// The code a dropped op's `Refused` record carries (`EIO`): the write
-/// was acknowledged and then lost with its chunk; its conflict copy is
-/// the artifact.
+/// was acknowledged and then lost with its chunk. The dropper makes a
+/// conflict copy of what it has, and so does the writer if it comes back.
 pub const DROPPED_CODE: constellation_types::Code = constellation_types::Code::Io;
 
 /// Plan 30 §M9 × §M4: a spilled manifest adopted from a predecessor's

@@ -191,6 +191,12 @@ is in the copy, so a copy can have fewer zeros than the command said.
 has taken the name in the meantime, the copy gets another suffix, and `status`
 shows it.
 
+A writer that comes back after all does not bring the change back into the file:
+the log says that it was dropped. If the change was answered there and not in the
+log yet, that node makes a conflict copy of its own from its cache, as for any
+refused change. What its cache lacks too reads as zeros, and the name of that
+copy ends in `.incomplete`.
+
 Then it discards an inode's held records:
 
 - each seed (the manifest naming the lost chunk) becomes a conflict copy
@@ -469,8 +475,8 @@ complete. The procedure:
    it on) and drops it the same way.
 3. If the node comes back after all, its chunks are still content
    addressed: a new write of the file uses them, but the dropped write
-   stays a refusal (its requester's copy of it was rolled back; the
-   conflict copy has what survived).
+   stays a refusal. The dropper's conflict copy has what survived, and
+   the node that wrote it makes one of its own from its cache.
 
 Never use `--remote` for a node that will return: its write would ship
 by itself, and the drop turns an acknowledged write into a refusal.

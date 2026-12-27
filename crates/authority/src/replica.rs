@@ -510,7 +510,13 @@ pub trait Replica {
     fn forget_replay(&self, queue_seq: u64) -> Result<(), MetaError>;
     /// The entry was accepted: `false` if it stays ([`Meta::forget_accepted_replay`]).
     fn forget_accepted_replay(&self, queue_seq: u64) -> Result<bool, MetaError>;
-    fn mark_replay_refused(&self, queue_seq: u64, reason: String) -> Result<(), MetaError>;
+    /// `dropped`: an operator dropped the write (`Meta::mark_replay_refused`).
+    fn mark_replay_refused(
+        &self,
+        queue_seq: u64,
+        reason: String,
+        dropped: bool,
+    ) -> Result<(), MetaError>;
     /// ADR-88: keep a queued replay aside (`Meta::set_replay_aside`).
     fn set_replay_aside(&self, queue_seq: u64, reason: String) -> Result<(), MetaError>;
     /// Plan 30 §M9: a queued replay of an op this node executed but never
@@ -1950,7 +1956,12 @@ impl Replica for Meta {
         Meta::mark_replay_unacked(self, queue_seq)
     }
 
-    fn mark_replay_refused(&self, queue_seq: u64, reason: String) -> Result<(), MetaError> {
+    fn mark_replay_refused(
+        &self,
+        queue_seq: u64,
+        reason: String,
+        dropped: bool,
+    ) -> Result<(), MetaError> {
         Meta::mark_replay_refused(
             self,
             queue_seq,
@@ -1958,6 +1969,7 @@ impl Replica for Meta {
                 reason,
                 ts_unix: constellation_fs_core::types::now_ns() / 1_000_000_000,
             },
+            dropped,
         )
     }
 

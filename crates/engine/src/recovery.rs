@@ -643,7 +643,7 @@ fn refused_at(meta: &Meta, queue_seq: u64, rid: Rid, refusal: &Refusal) -> anyho
     if let Some(recorded) = row.refused {
         return Ok(recorded.ts_unix);
     }
-    meta.mark_replay_refused(queue_seq, refusal.clone())?;
+    meta.mark_replay_refused(queue_seq, refusal.clone(), false)?;
     Ok(refusal.ts_unix)
 }
 
@@ -787,13 +787,16 @@ pub(crate) async fn settle_dropped(
     let Some(given_up) = meta.replay_given_up(queue_seq)? else {
         return Ok(op);
     };
-    let MutateOp::SetManifest { ino, .. } = &op else {
-        anyhow::bail!("the dropped write at {queue_seq} is no manifest commit");
+    let (MutateOp::SetManifest { ino, .. } | MutateOp::Publish { ino, .. }) = &op else {
+        anyhow::bail!("the dropped write at {queue_seq} has no content");
     };
     let (found, gone) = look_for_chunks(cache, store, &given_up.lost).await?;
     let left = content_left(cache, store, &given_up.manifest, &gone).await?;
-    // The drop took these out of the pending uploads.
+    // The drop took these out of the pending uploads, here or on another node.
     for hash in &found {
+        if meta.pending_upload_claims(hash, *ino)? > 0 {
+            continue;
+        }
         if cache.get_verified(hash)?.is_none() {
             let bytes = store.get_chunk(hash).await?;
             cache.insert(hash, &bytes, ChunkState::Dirty)?;
@@ -2165,7 +2168,7 @@ mod tests {
             ts_unix: 9,
         };
         x.meta
-            .mark_replay_refused(lost.queue_seq, refusal.clone())
+            .mark_replay_refused(lost.queue_seq, refusal.clone(), false)
             .unwrap();
         let again = Export {
             meta: x.meta.clone(),

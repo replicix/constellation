@@ -3270,6 +3270,85 @@ pub(crate) mod pending_upload_tests {
         dropped_big_file(true);
     }
 
+    /// A writer's own dropped write (a file it published in one step), queued as
+    /// the log's refusal leaves it. Its chunk is in the cache, and the copy is
+    /// the whole file; or the cache is lost too, and it is zeros there.
+    #[test]
+    fn a_writers_own_copy_has_what_its_cache_has() {
+        for in_cache in [true, false] {
+            let f = fixture();
+            let root = constellation_fs_core::types::ROOT_INO;
+            let chunk = ChunkHash::of(GONE);
+            if in_cache {
+                f.cache.insert(&chunk, GONE, ChunkState::Dirty).unwrap();
+            }
+            f.meta.add_pending_upload(&chunk, 77).unwrap();
+            let manifest = manifest_of(&[chunk]);
+            let op = constellation_meta::MutateOp::Publish {
+                ino: 77,
+                parent: root,
+                name: "notes".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime_ns: 0,
+                manifest: manifest.clone(),
+                size: 4096,
+                xattrs: Vec::new(),
+                noreplace: false,
+            };
+            let rid = constellation_meta::Rid {
+                node: 1,
+                incarnation: 1,
+                seq: 7,
+            };
+            assert!(f
+                .meta
+                .install_shadow(
+                    rid,
+                    1,
+                    &op,
+                    &[constellation_meta::LogRecord::Completed { rid }],
+                )
+                .unwrap()
+                .installed());
+            let dropped = constellation_meta::LogRecord::Refused {
+                rid,
+                code: constellation_meta::DROPPED_CODE,
+            };
+            f.meta
+                .apply_segment_rows(1, 1, 1, &[1], &[(0, 0)], &[dropped], &Default::default())
+                .unwrap();
+            let queued = f.meta.pending_replays().unwrap();
+            assert_eq!(queued.len(), 1);
+            let refusal = constellation_meta::Refusal {
+                reason: "refused".into(),
+                ts_unix: 7,
+            };
+            f.meta
+                .mark_replay_refused(queued[0].queue_seq, refusal, true)
+                .unwrap();
+
+            let settled = rt()
+                .block_on(crate::recovery::settle_dropped(
+                    &f.meta,
+                    &f.cache,
+                    &f.store,
+                    queued[0].queue_seq,
+                    queued[0].op.clone(),
+                ))
+                .unwrap();
+
+            let constellation_meta::MutateOp::Publish { manifest: copy, .. } = &settled else {
+                panic!("another op: {settled:?}");
+            };
+            assert_eq!(*copy == manifest, in_cache);
+            let incomplete = f.meta.replay_is_incomplete(queued[0].queue_seq).unwrap();
+            assert_eq!(incomplete, !in_cache);
+            assert_eq!(f.meta.pending_upload_claims(&chunk, 77).unwrap(), 1);
+        }
+    }
+
     fn dropped_big_file(found_again: bool) {
         let f = fixture();
         gate(&f);

@@ -526,6 +526,47 @@ fn u8c3_a_refused_replay_of_an_own_answer_fails_the_barrier_once() {
     }
 }
 
+/// A write that an operator dropped, back at its writer: the holder answers the replay
+/// with the refusal before this node's log has it. What never reached S3 is to be
+/// looked for before the copy is made. Any other refusal asks for no look.
+/// Fails before: nothing was noted, and the copy could name a chunk that is nowhere.
+#[test]
+fn a_drop_told_as_an_answer_is_noted_for_the_copy() {
+    for code in [constellation_meta::DROPPED_CODE, Code::ReadOnly] {
+        let mut h = Harness::new(2);
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 40,
+        };
+        let chunk = replicix_chunkfmt::ChunkHash::of(b"mine");
+        h.meta.add_pending_upload(&chunk, MADE).unwrap();
+        let write = MutateOp::SetManifest {
+            ino: MADE,
+            base_manifest: None,
+            manifest: b"written".to_vec(),
+            size: 4,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        h.meta
+            .queue_replay(rid, &write, &Default::default())
+            .unwrap();
+        let queued = h.meta.pending_replays().unwrap()[0].queue_seq;
+        let mut out = Vec::new();
+        let answer = Some(MutateOutcome::Errno(code));
+        h.core
+            .on_replay_outcome(h.clk(), queued, rid, answer, &h.meta, &mut out);
+        assert!(
+            out.iter().any(|a| matches!(a, Action::ConflictCopy { .. })),
+            "{out:?}"
+        );
+        let noted = h.meta.replay_given_up(queued).unwrap();
+        let wanted = (code == constellation_meta::DROPPED_CODE).then_some(vec![chunk]);
+        assert_eq!(noted.map(|given_up| given_up.lost), wanted);
+    }
+}
+
 /// U8c4: a refusal for a lock grant that had ended makes a conflict copy, whoever heard
 /// of the op. Only one who was told that it is done is told that it was lost.
 #[test]
