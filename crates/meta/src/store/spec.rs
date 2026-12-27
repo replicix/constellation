@@ -9269,12 +9269,10 @@ impl Meta {
             Some(args) if reappends_own => self.own_delegate_rows_tx(&tx, args.own_gens)?,
             _ => Vec::new(),
         };
-        // Without a tail nothing goes back: of a stream with a hole (a rebuild took
-        // the next row for the log) all rows replay by rid, and a
-        // claim must not release the generation behind them.
+        // Streams with a hole (a rebuild took the next row for the log).
         let holed_gens = match strand {
-            Some(args) if tails.is_empty() => self.holed_own_gens_tx(&tx, args.own_gens)?,
-            _ => Vec::new(),
+            Some(args) => self.holed_own_gens_tx(&tx, args.own_gens)?,
+            None => Vec::new(),
         };
         // W6: the replays the strand queues, found by the queue before and
         // after it (only with an own ungated row past `through` to judge).
@@ -9706,6 +9704,17 @@ impl Meta {
             let carried = format!("{tenure}:{}", tails_text(tails));
             kv_set_tx(&mut tx, &self.local, KV_TAILS_CARRIED, &carried);
         }
+        // A hole that no row of a tail closed: the lost change runs again by its rid,
+        // and so do the rows above it unless they can go back below. The claim must not
+        // write a release row: it would get the number of the lost one.
+        for (gen, given_out) in &holed_gens {
+            let has =
+                crate::store::kv_number_tx(&tx, &self.local, &local::deleg_log_idx_key(*gen))?;
+            let next = has.unwrap_or(0) + 1;
+            if *given_out >= next && !own_rows.iter().any(|row| row.origin == (*gen, next)) {
+                local::mark_deleg_claim_replayed_tx(&mut tx, &self.local, *gen);
+            }
+        }
         // The streams this gate ended hold what the log holds of them from
         // here on (the tail's rows counted): no row past it stays in the
         // journal, so the counter has no hole.
@@ -9749,9 +9758,6 @@ impl Meta {
                 &mut report,
                 &mut own_journaled,
             )?;
-        }
-        for gen in &holed_gens {
-            local::mark_deleg_claim_replayed_tx(&mut tx, &self.local, *gen);
         }
         if !part.work && tails.is_empty() && member == Default::default() && !facts_noted {
             // Nothing to strand and no tail: nothing to commit.
@@ -9896,22 +9902,21 @@ impl Meta {
     }
 
     /// Those of `gens` that gave out an index the log lacks and whose next row
-    /// for the log is not in the journal.
+    /// for the log is not in the journal, each with the last index it gave out.
     fn holed_own_gens_tx(
         &self,
         tx: &SingleWriterWriteTx,
         gens: &[u64],
-    ) -> Result<Vec<u64>, MetaError> {
+    ) -> Result<Vec<(u64, u64)>, MetaError> {
         let number = |key: String| -> Result<u64, MetaError> {
             Ok(crate::store::kv_number_tx(tx, &self.local, &key)?.unwrap_or(0))
         };
         let mut holed = Vec::new();
         for gen in gens {
             let next = number(local::deleg_log_idx_key(*gen))? + 1;
-            if number(local::deleg_idx_key(*gen))? >= next
-                && local::journal_origins_at(tx, self, *gen, next)?.is_empty()
-            {
-                holed.push(*gen);
+            let given_out = number(local::deleg_idx_key(*gen))?;
+            if given_out >= next && local::journal_origins_at(tx, self, *gen, next)?.is_empty() {
+                holed.push((*gen, given_out));
             }
         }
         Ok(holed)

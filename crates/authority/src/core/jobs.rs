@@ -2157,10 +2157,14 @@ impl Core {
     /// on). A root's append of another delegate's row records that
     /// delegate's index and assigns none here.
     ///
+    /// And those the table lists for this node: the core may not have taken one up
+    /// again after a restart (never during an epoch), and one whose only row a rebuild
+    /// took is not in the journal either.
+    ///
     /// A read error is not "none": the strand would leave this node's own
     /// rows ahead of the tail they depend on. The caller keeps the gate
     /// closed and retries (counted and warned here).
-    fn own_journaled_gens(&mut self, replica: &dyn Replica) -> Result<Vec<u64>, String> {
+    fn own_gens(&mut self, replica: &dyn Replica) -> Result<Vec<u64>, String> {
         let mut gens: std::collections::BTreeSet<u64> = self.dl.mine.keys().copied().collect();
         match replica.journal_own_gens() {
             Ok(own) => gens.extend(own),
@@ -2171,6 +2175,9 @@ impl Core {
                 return Err(error);
             }
         }
+        let me = self.cfg.node_id;
+        let table = replica.delegation_table_folded();
+        gens.extend(table.streams().filter(|s| s.node == me).map(|s| s.gen));
         Ok(gens.into_iter().collect())
     }
 
@@ -2194,6 +2201,12 @@ impl Core {
             }
         }
         Ok(holed)
+    }
+
+    /// Those of this node's own streams that have a hole ([`Self::gens_with_a_hole`]).
+    fn own_gens_with_a_hole(&mut self, replica: &dyn Replica) -> Result<Vec<u64>, String> {
+        Self::gens_with_a_hole(&self.own_gens(replica)?, replica)
+            .map_err(|error| format!("reading the own streams' rows: {error}"))
     }
 
     /// The re-ship of a takeover failed (`Meta::reship_at_takeover`):
@@ -2324,18 +2337,15 @@ impl Core {
             // `Meta::strand_for_takeover_carrying`): they replay by rid.
             // And those of a stream that lost a row in a rebuild: above the
             // hole they would skip an index of the stream in the log.
-            let mut own_gens = match self.own_journaled_gens(replica) {
+            let own_gens = if gate.backup_tail_epoch.is_none() {
+                self.own_gens_with_a_hole(replica)
+            } else {
+                self.own_gens(replica)
+            };
+            let own_gens = match own_gens {
                 Ok(gens) => gens,
                 Err(error) => return GateStep::Failed(error),
             };
-            if gate.backup_tail_epoch.is_none() {
-                match Self::gens_with_a_hole(&own_gens, replica) {
-                    Ok(holed) => own_gens = holed,
-                    Err(error) => {
-                        return GateStep::Failed(format!("reading the own streams' rows: {error}"))
-                    }
-                }
-            }
             // The delegate rows the tail re-applies (its contiguous prefix,
             // `apply_backup_tail`): a committed shadow of one of them here
             // would apply twice; one of a row the tail does not carry stays
@@ -5074,6 +5084,22 @@ impl Core {
             // A continuation epoch: authority moves by P2P handoff only.
             if self.lease.epoch_held() {
                 self.acquire_gate(now, replica, out);
+                return;
+            }
+            // Not while a stream of this node's own has a hole (a rebuild took a row):
+            // only a takeover's gate ends one there ([`Self::complete_gate`]), and
+            // under this hold the rows above it would go to the log. The holder stays
+            // who it is, takes this node's ops, and ends the stream at its release. If
+            // it dies, nobody has its hold until the epoch closes, asked or not, and
+            // the claim after that is a takeover.
+            // A hold already given to this node is not left lying: it had no hole when
+            // it asked, and what rebuilds a replica comes after a segment that another
+            // node shipped, so not before the epoch closes.
+            if !self
+                .own_gens_with_a_hole(replica)
+                .is_ok_and(|holed| holed.is_empty())
+            {
+                self.finish_acquire(now, false, replica, out);
                 return;
             }
             // FX-5: the giver a nudge named is asked first, once; then the

@@ -23635,7 +23635,7 @@ fn a_stranded_end_of_a_generation_does_not_void_it() {
 /// and they shipped ahead of the tail's rename they depended on (an
 /// unlink of the name before the rename that made it). It fails before the
 /// gate strands every generation the journal holds own rows of
-/// (`Core::own_journaled_gens`).
+/// (`Core::own_gens`).
 #[test]
 fn a_delegate_turned_root_strands_its_own_rows_after_a_restart() {
     run_seed(

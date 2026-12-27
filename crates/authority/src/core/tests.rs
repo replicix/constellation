@@ -90825,6 +90825,141 @@ mod m11_step5 {
         assert!(lost.is_empty(), "{lost:?}");
     }
 
+    /// A rebuild took a row of node 3's stream that the root, node 1, has not got. S3
+    /// goes away, and node 3 asks for the lease in the epoch before it has released the
+    /// stream. Once S3 is back, the log gets each change once, no row of the stream
+    /// above the lost one, and its end below it.
+    /// `restarted`: node 3 restarts, and cannot take its stream up again before the epoch.
+    #[test]
+    fn a_rebuilt_holder_that_asked_for_the_lease_in_an_epoch_ships_no_row_above_the_hole() {
+        let mut wrong = Vec::new();
+        for (later, restarted) in [(false, false), (true, false), (false, true), (true, true)] {
+            use super::step5_sticky_release as rebuilt;
+            let mut h = if later && restarted {
+                rebuilt::holder_that_answered_above_a_hole().0
+            } else {
+                rebuilt::holder_rebuilt_with_an_unsent_row(false, later, false).0
+            };
+            if restarted {
+                rebuilt::restarts_without_its_stream(&mut h);
+            }
+            h.core.cfg.epoch_slack = 1;
+            // (Node 1 would promise: it holds nothing by then.)
+            h.core.cfg.takeover_promise_check = false;
+            h.step(roster_ev(vec![1, 3], WaitMs(i64::MAX)));
+            let lease = root_lease(1, 1, h.now.plus(10_000));
+            let key = crate::event::Carrier {
+                node: 1,
+                epoch: 1,
+                expires_unix_ms: lease.expires_unix_ms,
+            };
+            let mut store = Store {
+                lease: Some(lease),
+                registry: Some(vec![1, 3]),
+                ..Store::default()
+            };
+            let epoch = |h: &mut Harness, active: bool| {
+                h.step(Event::Control {
+                    op: OpId(901),
+                    req: Control::Epoch {
+                        epoch_id: None,
+                        open: active,
+                        active,
+                        frozen: false,
+                        flushing: !active,
+                        base: 0,
+                        members: vec![1, 3],
+                        carrier: active.then_some(key),
+                        stale_below: 1,
+                    },
+                })
+            };
+            // (With the timers from before, and its shipper asks for the lease.)
+            let goes_on = |h: &mut Harness, store: &mut Store, secs: u64| {
+                for tenth in 0..secs * 10 {
+                    h.advance(100);
+                    let now = h.clk().wait;
+                    let timers = h.core.timers.iter();
+                    let due: Vec<TimerId> = timers
+                        .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now))
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in due {
+                        let out = h.step(Event::Timer { id });
+                        store.settle(h, out);
+                    }
+                    if tenth % 10 == 0 && h.core.lease.held.is_none() {
+                        let (op, req) = (OpId(700), Control::Acquire);
+                        let out = h.step(Event::Control { op, req });
+                        store.settle(h, out);
+                    }
+                }
+            };
+            let mut out = epoch(&mut h, true);
+            out.extend(h.step(Event::Control {
+                op: OpId(700),
+                req: Control::Acquire,
+            }));
+            let asked = sends(&out).into_iter().find_map(|(to, m)| match m {
+                PeerMsg::LeaseRequest { req, .. } => Some((to, *req)),
+                _ => None,
+            });
+            if let Some((1, req)) = asked {
+                let answer = HandoffAnswer::Hold(crate::event::HoldOffer {
+                    key,
+                    n: crate::event::XferNo(1),
+                    kind: crate::event::OfferKind::Transfer,
+                });
+                out = h.step(Event::Peer {
+                    from: 1,
+                    msg: PeerMsg::LeaseHandoff { req, answer },
+                });
+            }
+            let why = format!(
+                "later {later} restarted {restarted} asked {asked:?} hold {:?}",
+                h.core.lease.epoch_hold()
+            );
+            store.settle(&mut h, out);
+            goes_on(&mut h, &mut store, 2);
+            assert!(store.log.is_empty(), "{why}: S3 is away");
+            let out = epoch(&mut h, false);
+            store.settle(&mut h, out);
+            goes_on(&mut h, &mut store, 60);
+
+            let (mut records, mut rows) = (Vec::new(), Vec::new());
+            for payload in store.log.values() {
+                let seg = crate::segment::decode(payload).unwrap();
+                rows.extend(seg.origins.into_iter().filter(|(gen, _)| *gen == 7));
+                records.extend(seg.records);
+            }
+            let ends: Vec<u64> = records
+                .iter()
+                .filter_map(|x| match x {
+                    LogRecord::DelegateNodeEnded { through, .. } => Some(*through),
+                    _ => None,
+                })
+                .collect();
+            let made: Vec<&str> = records
+                .iter()
+                .filter_map(|x| match x {
+                    LogRecord::Create { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&str] = match (later, restarted) {
+                (false, _) => &["f1"],
+                (true, false) => &["f1", "f3"],
+                (true, true) => &["f1", "f3", "in-d"],
+            };
+            if (&ends[..], &made[..], &rows[..]) != (&[0], expected, &[]) {
+                wrong.push(format!(
+                    "{why}: ended at {ends:?}, made {made:?}, rows {rows:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// The link was shown while the read in hand still listed the node, as
     /// one that had left and came back: the next read, issued before it
     /// registered again, does not list it, and then its link goes down.
@@ -107727,10 +107862,10 @@ mod step5_sticky_release {
     }
 
     /// A sticky stream whose holder's replica was rebuilt from the log while row 1,
-    /// an answered create, was in its journal only. With `later` another op is
-    /// answered after that, above the hole. With `backup`, node 4 is the stream's
-    /// recorded backup. The last returned is row 1.
-    fn holder_rebuilt_with_an_unsent_row(
+    /// an answered create, was in its journal only. With `later` another op was
+    /// asked for after that: it waits, neither journaled nor answered. With `backup`,
+    /// node 4 is the stream's recorded backup. The last returned is row 1.
+    pub(super) fn holder_rebuilt_with_an_unsent_row(
         restarts: bool,
         later: bool,
         backup: bool,
@@ -107916,7 +108051,7 @@ mod step5_sticky_release {
     /// again in the stream, and answered more above the hole, a directory `d` and a
     /// file in it among it. With the subtree, `d`, the file and the log.
     #[allow(clippy::type_complexity)]
-    fn holder_that_answered_above_a_hole() -> (
+    pub(super) fn holder_that_answered_above_a_hole() -> (
         Harness,
         constellation_fs_core::Ino,
         constellation_fs_core::Ino,
@@ -108007,10 +108142,31 @@ mod step5_sticky_release {
         assert!(!all.iter().any(copy), "nothing was refused");
     }
 
+    /// A restart that cannot read whether stream 7 was released: it takes the stream up
+    /// again only at a later sync.
+    pub(super) fn restarts_without_its_stream(h: &mut Harness) {
+        h.meta.fail_released_whole_reads_for_tests(u32::MAX);
+        h.core = Core::new(h.core.cfg.clone());
+        h.core.start(h.clk(), &h.meta, &mut Vec::new());
+        h.core.lease.cached_holder = Some(1);
+        h.meta.fail_released_whole_reads_for_tests(0);
+        assert!(h.core.dl.mine.is_empty(), "premise: it is not taken up");
+    }
+
     /// The holder `h` starts and takes the lease with no predecessor's tail.
     fn takes_the_lease(h: &mut Harness) {
         h.core = Core::new(h.core.cfg.clone());
         h.core.start(h.clk(), &h.meta, &mut Vec::new());
+        has_the_lease(h, None);
+    }
+
+    /// With the `tail` of its predecessor, one transaction.
+    fn has_the_lease(h: &mut Harness, tail: Option<constellation_meta::BackupTx>) {
+        let backup_tail_epoch = tail.as_ref().map(|_| 1);
+        if let Some(tail) = tail {
+            h.core.bk.tail_through = tail.last;
+            h.meta.backup_append(1, &[tail]).unwrap();
+        }
         h.hold(
             2,
             Some(PendingGate {
@@ -108019,7 +108175,7 @@ mod step5_sticky_release {
                 marker_shipped: true,
                 drained: false,
                 fast_prev: false,
-                backup_tail_epoch: None,
+                backup_tail_epoch,
                 shippable: true,
                 fence_only: false,
             }),
@@ -108030,6 +108186,13 @@ mod step5_sticky_release {
 
     /// Ten seconds as the root. What it did, and what it journaled in all.
     fn goes_on_as_the_root(h: &mut Harness) -> (Vec<Action>, Vec<LogRecord>) {
+        let (out, ends, records) = as_the_root(h);
+        assert_eq!(ends, [0], "{records:?}");
+        (out, records)
+    }
+
+    /// The same, with where it ended stream 7. Every row of the stream is below that.
+    fn as_the_root(h: &mut Harness) -> (Vec<Action>, Vec<u64>, Vec<LogRecord>) {
         let mut out = Vec::new();
         for _ in 0..100 {
             h.advance(100);
@@ -108047,7 +108210,6 @@ mod step5_sticky_release {
         }
         let (seqs, records): (Vec<u64>, Vec<LogRecord>) = journal_of(h).into_iter().unzip();
         let origins = h.meta.journal_origins(&seqs).unwrap();
-        assert!(origins.iter().all(|(gen, _)| *gen != 7), "{origins:?}");
         let ends: Vec<u64> = records
             .iter()
             .filter_map(|x| match x {
@@ -108057,9 +108219,11 @@ mod step5_sticky_release {
                 _ => None,
             })
             .collect();
-        assert_eq!(ends, [0], "{records:?}");
+        let end = ends.last().copied().unwrap_or(0);
+        let below = |(gen, idx): &(u64, u64)| *gen != 7 || *idx <= end;
+        assert!(origins.iter().all(below), "{origins:?}");
         assert!(h.meta.pending_replays().unwrap().is_empty());
-        (out, records)
+        (out, ends, records)
     }
 
     /// It claims the lease itself, with no predecessor's tail to apply: no row above
@@ -108075,6 +108239,107 @@ mod step5_sticky_release {
         }
         assert!(h.meta.lookup(a, "f1").unwrap().is_some());
         assert_eq!(h.meta.lookup(d, "in-d").unwrap().unwrap().ino, f5);
+    }
+
+    /// The same after a restart that has not taken its stream up again when it claims,
+    /// and also with a predecessor's tail: one without the lost row, and one that has it.
+    #[test]
+    fn a_holder_that_claims_before_it_takes_its_stream_up_ends_it_before_the_hole() {
+        let above = &["f1", "f3", "d", "in-d"][..];
+        let mut wrong = Vec::new();
+        for (tail, later) in [
+            ("none", false),
+            ("none", true),
+            ("without row 1", false),
+            ("without row 1", true),
+            ("with row 1", false),
+        ] {
+            let (mut h, row, names) = if later {
+                (holder_that_answered_above_a_hole().0, None, above)
+            } else {
+                let (h, .., row) = holder_rebuilt_with_an_unsent_row(false, false, false);
+                (h, Some(row), &["f1"][..])
+            };
+            restarts_without_its_stream(&mut h);
+            let (records, origin, end) = match row {
+                // (Nothing is lost: its release is the stream's next row.)
+                Some(row) if tail == "with row 1" => (row.records, (7, row.idx), 2),
+                _ => (vec![mkdir(&h, "t").1], (0, 0), 0),
+            };
+            let tail_tx = constellation_meta::BackupTx {
+                first: 1,
+                last: records.len() as u64,
+                records,
+                origin,
+            };
+            has_the_lease(&mut h, (tail != "none").then_some(tail_tx));
+            let (_, ends, records) = as_the_root(&mut h);
+            let made: Vec<usize> = names.iter().map(|n| times_made(&records, n)).collect();
+            if ends != [end] || made.iter().any(|n| *n != 1) {
+                wrong.push(format!(
+                    "tail {tail}, rows above {later}: ends {ends:?}, made {made:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The rebuild took rows 1 and 2, and the predecessor's tail has only row 1, with and
+    /// without an answered row 3 in the journal: the stream ends at row 1.
+    #[test]
+    fn a_tail_that_has_a_part_of_the_lost_rows_ends_the_stream_at_that_part() {
+        for later in [false, true] {
+            let mut h = Harness::new(3);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            h.core.lease.cached_holder = Some(1);
+            let (a, log) = sticky_grant_in_the_log(&h);
+            h.core.delegation_sync(h.clk(), &h.meta, &mut Vec::new());
+            for seq in [1, 2] {
+                let out = create_in(&mut h, a, seq);
+                assert!(answered_ok(&h, &out, seq), "premise: {out:?}");
+            }
+            let mut rows = h.meta.delegate_txs_from(7, 1, usize::MAX).unwrap();
+            assert_eq!(rows.len(), 2, "premise");
+            let side = constellation_meta::Meta::open_in_memory().unwrap();
+            Replica::apply_segment(&side, 1, 1, 0, &[], &[], &log).unwrap();
+            h.meta
+                .replace_ns_from_rebuilt(&side, &Default::default())
+                .unwrap();
+            let mut names = vec!["f1", "f2"];
+            if later {
+                let op = MutateOp::Create {
+                    parent: a,
+                    name: "f3".into(),
+                    ino: h.meta.allocate_ino(a).unwrap(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                };
+                let _off = constellation_meta::AppendGuardScope::off();
+                let tag = constellation_meta::locks::LockTag::NONE;
+                h.meta
+                    .delegate_execute(&op, Some(h.rid(3)), 7, Position::ZERO, &tag, Now::same(0))
+                    .unwrap();
+                names.push("f3");
+            }
+            restarts_without_its_stream(&mut h);
+            let row = rows.remove(0);
+            let tail = constellation_meta::BackupTx {
+                first: 1,
+                last: row.records.len() as u64,
+                records: row.records,
+                origin: (7, 1),
+            };
+            has_the_lease(&mut h, Some(tail));
+            let (_, ends, records) = as_the_root(&mut h);
+            let released = |x: &LogRecord| matches!(x, LogRecord::StreamReleased { .. });
+            assert_eq!(ends, [1], "later {later}: {records:?}");
+            assert!(!records.iter().any(released), "later {later}: {records:?}");
+            for name in names {
+                assert_eq!(times_made(&records, name), 1, "later {later}, {name}");
+            }
+        }
     }
 
     /// The same with nothing above the lost row: the end does not count it in, and
