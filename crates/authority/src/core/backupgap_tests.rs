@@ -3040,34 +3040,79 @@ fn a_number_given_again_leaves_the_old_rows_out_of_a_takeover() {
     }
 }
 
-/// b2, but the log is the first to tell node 2 of `f13`: the way between the two nodes is cut
-/// after node 1 has started again, or its appends are late, and node 1 is gone before they
-/// arrive or it could take node 2 out of the lease. Node 2 is still the listed backup with all
-/// its rows. The log takes `x3`'s number away from it, and `x4` and `x5` go with it.
+/// b2, but `f13`'s append does not arrive: the way between the two nodes is cut after node 1 has
+/// started again, or the append is lost. Node 1 uploads `f13` all the same and is gone before it
+/// could take node 2 out of the lease, so node 2 is still the listed backup with all its rows.
+/// The log takes `x3`'s number away from it, and `x4` and `x5` go with it. So it is if node 1 can
+/// still say that it shipped the number before node 2 reads the log. What node 1 has sent after
+/// `f13` stays, whether it arrives before or after that word, and if node 2 starts again.
 #[test]
 fn old_rows_above_a_number_the_log_has_for_another_change_are_not_shipped() {
-    let mut p = backed_holder(&["a", "b"], &["x3", "x4", "x5"]);
-    p.holder_restarts(&["a", "b"], &[], 2);
-    for seq in [3, 4, 5] {
-        assert!(p.backup_has(seq), "node 2 has it still");
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Heard {
+        Nothing,
+        Shipped,
+        ShippedThenMore,
+        MoreThenShipped,
     }
-    p.submit(13);
-    assert!(!p.answered.contains(&p.h.rid(13)), "nothing is confirmed");
-    let journal = p.h.meta.journal_txs_from(1, usize::MAX).unwrap();
-    let tip = journal.last().unwrap().last;
-    p.logged = (tip, journal.into_iter().flat_map(|t| t.records).collect());
-    let watch = p.b.core.bk.watch_timer.expect("watching node 1");
-    p.fail_over(watch);
-    let here = |name: &str| p.b.meta.lookup(ROOT_INO, name).unwrap().is_some();
-    assert!(here("f13"), "what the log has is in force");
-    for name in ["x3", "x4", "x5"] {
-        assert!(!here(name), "{name} is not applied over what came after it");
+    use Heard::*;
+    for heard in [Nothing, Shipped, ShippedThenMore, MoreThenShipped] {
+        for restarts in [false, true] {
+            let case = format!("{heard:?}, restarts {restarts}");
+            let mut p = backed_holder(&["a", "b"], &["x3", "x4", "x5"]);
+            p.holder_restarts(&["a", "b"], &[], 2);
+            for seq in [3, 4, 5] {
+                assert!(p.backup_has(seq), "node 2 has it still");
+            }
+            p.submit(13);
+            assert!(!p.answered.contains(&p.h.rid(13)), "nothing is confirmed");
+            let journal = p.h.meta.journal_txs_from(1, usize::MAX).unwrap();
+            let tip = journal.last().unwrap().last;
+            p.logged = (tip, journal.into_iter().flat_map(|t| t.records).collect());
+            if heard == MoreThenShipped {
+                // (Its answer is lost: with it, node 1 would send f13 again.)
+                for (_, msg) in backup_traffic(&p.submit(14)) {
+                    p.give_backup(msg);
+                }
+                assert!(!p.backup_has(14), "{case}: it waits for f13");
+            }
+            if heard != Nothing {
+                p.h.core.note_shipped(&[tip], tip);
+                p.h.core.ack.peers.get_mut(&2).unwrap().inflight.clear();
+                p.h.advance(400);
+                let out = p.h.step(Event::Control {
+                    op: OpId(701),
+                    req: Control::Journaled,
+                });
+                p.exchange(out);
+            }
+            if heard == ShippedThenMore {
+                let out = p.submit(14);
+                p.exchange(out);
+            }
+            let more = matches!(heard, ShippedThenMore | MoreThenShipped);
+            assert_eq!(p.backup_has(14), more, "{case}");
+            assert_eq!(p.answered.contains(&p.h.rid(14)), more, "{case}");
+            let watch = match restarts {
+                true => p.restart_backup(),
+                false => p.b.core.bk.watch_timer.expect("watching node 1"),
+            };
+            p.fail_over(watch);
+            let here = |name: &str| p.b.meta.lookup(ROOT_INO, name).unwrap().is_some();
+            assert!(here("f13"), "{case}: what the log has is in force");
+            assert_eq!(here("f14"), more, "{case}: confirmed, so it is in force");
+            for name in ["x3", "x4", "x5"] {
+                assert!(!here(name), "{case}: {name} is applied over a later one");
+            }
+            let aside = p.b.meta.aside_rids_for_tests().unwrap();
+            for seq in [3, 4, 5] {
+                assert!(aside.contains(&p.h.rid(seq)), "{case}: {seq} is kept aside");
+            }
+            // (Said by the process that finds it.)
+            let found = p.b.core.stats.numbers_given_again;
+            assert_eq!(found, u64::from(!(more && restarts)), "{case}");
+        }
     }
-    let aside = p.b.meta.aside_rids_for_tests().unwrap();
-    for seq in [3, 4, 5] {
-        assert!(aside.contains(&p.h.rid(seq)), "request {seq} is kept aside");
-    }
-    assert_eq!(p.b.core.stats.numbers_given_again, 1);
 }
 
 /// b3. The same, with what node 1 sends again being what node 2 holds: nothing is kept aside,

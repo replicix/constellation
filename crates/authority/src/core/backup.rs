@@ -7055,9 +7055,7 @@ impl Core {
                 self.bk.last_heard = now.wait;
                 self.bk.holder_silent_since = None;
                 self.note_named_end(holder, epoch, now.wait, (clock, sent, expires));
-                if through > 0 {
-                    self.trim_stored(epoch, through, &[], replica);
-                }
+                self.trim_shipped(epoch, through, None, replica);
                 self.arm_backup_watch(now, out);
             }
             self.stats.backup_appends_refused_leaving += 1;
@@ -7153,9 +7151,7 @@ impl Core {
         // (trimmed exactly by the segments we apply; this is the cheap
         // bound meanwhile). Trimmed before the batch is stored: a batch
         // that starts past them leaves no gap in the store then.
-        if through > 0 {
-            self.trim_stored(epoch, through, &[], replica);
-        }
+        self.trim_shipped(epoch, through, Some(&txs), replica);
         self.note_logged(through);
         self.prove_hold(epoch, false, replica);
         // (The holder sends on from what it heard: from here on it needs no telling.)
@@ -7172,6 +7168,36 @@ impl Core {
         let acked = self.bk.acked.min(self.bk.counted);
         reply(acked, false, fresh || self.bk.fresh_due, out);
         self.arm_backup_watch(now, out);
+    }
+
+    /// The holder says that it shipped through `through`, with an append that brings `txs`
+    /// (`None`: they are not stored). What is stored through there is trimmed, unless something
+    /// this bring-up did not send is stored above it: then the holder may have lost its journal
+    /// and given the numbers again. The segment tells, and finds that only while the old row
+    /// under the number is there ([`Self::trim_stored`]). Once the row after `through` comes, it
+    /// takes the place of whatever is old above, and must not be taken for that itself later.
+    fn trim_shipped(
+        &mut self,
+        epoch: Epoch,
+        through: u64,
+        txs: Option<&[BackupTx]>,
+        replica: &dyn Replica,
+    ) {
+        // (An append that was overtaken says less than is known.)
+        let through = through.max(self.bk.logged);
+        if through == 0 {
+            return;
+        }
+        let stored = self.bk.stored.max(self.bk.past_gap);
+        let unsent = self.bk.hold != HoldProof::Joined || stored > self.bk.counted.max(through);
+        let next = through.saturating_add(1);
+        let brings_next = txs.is_some_and(|txs| {
+            let mut coming = txs.iter().chain(self.bk.held.values());
+            coming.any(|t| t.first <= next && next <= t.last)
+        });
+        if !unsent || brings_next {
+            self.trim_stored(epoch, through, &[], replica);
+        }
     }
 
     /// The log carries the role's epoch through `through`: acknowledged.

@@ -13318,6 +13318,9 @@ a claim as before, up to what the log says: if a segment has another change unde
 number of a stored one, the rows stored from there on are kept aside too. (The log can be
 first to tell when the way between the two nodes is cut.) A number that the log lacks,
 that `drop-held` retired or that a hole covers says nothing of the rows above it.
+The holder's word that it shipped a number may come before the log is read here. It hides
+rows only if nothing is stored above them that this bring-up did not send, or once the
+row after them comes, which takes the place of whatever is old above.
 
 **Consequences**: after a restart of the holder or of the backup the holder
 sends its journal that is not uploaded once more, and confirmations that rest
@@ -13360,11 +13363,11 @@ it.
 `status.kept_aside.numbers_given_again` counts the findings; it stays 0 unless
 a holder loses power. A delegate's own stream is not covered, nor are copies
 taken from the pre-S3 stream. Not covered yet, each on top of a power loss and an append
-that did not arrive: a backup that hears that the holder shipped the number before it reads the log; one that
-reads a checkpoint instead of the segment; one that stops between
+that did not arrive: a backup that reads a checkpoint instead of the segment; one that stops between
 applying the segment and trimming its tail; a claimant that has read the log and fetches
 such a tail from a node that has not; and a stored row without a request (a grant, for
-example) under the number, which cannot be told from the new one.
+example) under the number, which cannot be told from the new one; and
+a backup that hides the old row for the holder's next one and then fails to store that.
 
 **Rejected**: refusing the holder (it would stand still).
 
