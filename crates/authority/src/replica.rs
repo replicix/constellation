@@ -1183,10 +1183,21 @@ pub trait Replica {
     /// The tail held for `epoch`; `None`: the store could not be read.
     fn backup_tail(&self, epoch: Epoch) -> Option<Vec<BackupTx>>;
     /// A segment of `epoch` shipped through `through` with journal
-    /// `rows`: trim what it confirms (and every older epoch).
-    fn backup_trim(&self, epoch: Epoch, through: u64, rows: &[u64]);
+    /// `rows`: trim what it confirms (and every older epoch). `Some`: the log has another
+    /// change under a stored number, and what was stored from there on is gone.
+    fn backup_trim(
+        &self,
+        epoch: Epoch,
+        through: u64,
+        rows: &[u64],
+    ) -> Result<Option<constellation_meta::NumbersGiven>, MetaError>;
     /// `backup_trim` that leaves the rows of older epochs.
-    fn backup_trim_epoch(&self, epoch: Epoch, through: u64, rows: &[u64]);
+    fn backup_trim_epoch(
+        &self,
+        epoch: Epoch,
+        through: u64,
+        rows: &[u64],
+    ) -> Result<Option<constellation_meta::NumbersGiven>, MetaError>;
     /// `Meta::backup_tail_may_be_older`.
     fn backup_tail_may_be_older(&self, epoch: Epoch) -> bool;
     fn backup_clear(&self);
@@ -3004,12 +3015,22 @@ impl Replica for Meta {
             .ok()
     }
 
-    fn backup_trim(&self, epoch: Epoch, through: u64, rows: &[u64]) {
-        let _ = Meta::backup_trim(self, epoch, through, rows);
+    fn backup_trim(
+        &self,
+        epoch: Epoch,
+        through: u64,
+        rows: &[u64],
+    ) -> Result<Option<constellation_meta::NumbersGiven>, MetaError> {
+        Ok(Meta::backup_trim(self, epoch, through, rows)?.given_again)
     }
 
-    fn backup_trim_epoch(&self, epoch: Epoch, through: u64, rows: &[u64]) {
-        let _ = Meta::backup_trim_epoch(self, epoch, through, rows);
+    fn backup_trim_epoch(
+        &self,
+        epoch: Epoch,
+        through: u64,
+        rows: &[u64],
+    ) -> Result<Option<constellation_meta::NumbersGiven>, MetaError> {
+        Ok(Meta::backup_trim_epoch(self, epoch, through, rows)?.given_again)
     }
 
     fn backup_tail_may_be_older(&self, epoch: Epoch) -> bool {

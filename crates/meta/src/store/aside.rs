@@ -417,6 +417,18 @@ fn in_log_tx(
     })
 }
 
+/// Whether the row's change has a request, and the log neither has an outcome of it nor retired
+/// the row.
+pub(crate) fn log_lacks_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    row: &MemberTx,
+    now: &Now,
+) -> Result<bool, MetaError> {
+    Ok(rids(row).next().is_some() && in_log_tx(r, meta, epoch, row, now, false)? == InLog::Nothing)
+}
+
 /// Move `row` here, unless it holds no change, is one no client can have been
 /// told of (`Archive`: answered only once archived), or the log shows it. (A
 /// `Singleton` row is kept: a lone node answers from its own disk.)

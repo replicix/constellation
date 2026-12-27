@@ -135,6 +135,7 @@ impl Pair {
 
     /// The backup's process restarts over its store. Returns its watch timer.
     fn restart_backup(&mut self) -> TimerId {
+        self.b.meta.reload_tail_for_tests();
         self.b.core = Core::new(self.b.core.cfg.clone());
         let mut out = Vec::new();
         self.b.core.start(self.b.clk(), &self.b.meta, &mut out);
@@ -306,6 +307,7 @@ fn append(b: &mut Harness, from: u64, rows: &[u64], through: u64) -> u64 {
 }
 
 fn restart(b: &mut Harness) {
+    b.meta.reload_tail_for_tests();
     b.core = Core::new(b.core.cfg.clone());
     let mut out = Vec::new();
     b.core.start(b.clk(), &b.meta, &mut out);
@@ -2645,6 +2647,185 @@ fn a_number_given_again_after_a_power_loss_deletes_no_change() {
     }
 }
 
+/// The new changes need not be as long as the old ones: any number of a stored change that the
+/// segment has for another one tells. What lies below, and what the segment passes over, stays.
+#[test]
+fn a_change_of_another_length_under_a_stored_number_is_found() {
+    type Spans = &'static [(u64, u64)];
+    // (Stored; new in the log, the number that it ends at; stored after.)
+    let cases: [(&str, Spans, Spans, u64, Spans); 5] = [
+        ("longer", &[(3, 7), (8, 8)], &[(3, 4)], 4, &[]),
+        ("shorter", &[(3, 4), (5, 6), (7, 7)], &[(3, 5)], 5, &[]),
+        ("begins below", &[(3, 5), (6, 6)], &[(4, 4)], 4, &[]),
+        ("ahead", &[(3, 4), (5, 7), (8, 8)], &[(5, 6)], 2, &[(3, 4)]),
+        (
+            "between",
+            &[(3, 4), (7, 8)],
+            &[(5, 6)],
+            2,
+            &[(3, 4), (7, 8)],
+        ),
+    ];
+    for (case, stored, new, through, left) in cases {
+        let span = |(first, last): (u64, u64), request| BackupTx {
+            first,
+            last,
+            ..create_at(first, request)
+        };
+        let mut b = Harness::new(2);
+        let logged = [create_at(1, 1), create_at(2, 2)];
+        let old = stored.iter().map(|s| span(*s, s.0));
+        let old: Vec<BackupTx> = logged.iter().cloned().chain(old).collect();
+        assert!(b.meta.backup_append(1, &old).is_ok());
+        let new: Vec<BackupTx> = new.iter().map(|s| span(*s, 100 + s.0)).collect();
+        let sent = || logged.iter().chain(&new);
+        let rows: Vec<u64> = sent().flat_map(|t| t.first..=t.last).collect();
+        let records: Vec<LogRecord> = sent().flat_map(|t| t.records.clone()).collect();
+        let segment = crate::segment::encode(1, 1, through, &rows, &[], &records).unwrap();
+        b.meta
+            .set_backup_role(constellation_meta::BackupRole {
+                holder: 1,
+                epoch: 1,
+                config_version: 2,
+            })
+            .unwrap();
+        restart(&mut b);
+        let now = b.clk();
+        b.core
+            .apply_incoming(now, 1, &segment, &b.meta, &mut Vec::new())
+            .unwrap();
+        let tail = b.meta.backup_tail(1).unwrap();
+        let tail: Vec<(u64, u64)> = tail.iter().map(|t| (t.first, t.last)).collect();
+        assert_eq!(tail, left, "{case}");
+        let gone = stored.iter().filter(|s| !left.contains(s)).map(|s| s.0);
+        let numbers: Vec<u64> = stored.iter().map(|s| s.0).collect();
+        assert_eq!(
+            aside_of_node_1(&b, &numbers),
+            gone.collect::<Vec<_>>(),
+            "{case}"
+        );
+        let found = u64::from(left.len() < stored.len());
+        assert_eq!(b.core.stats.numbers_given_again, found, "{case}");
+    }
+}
+
+/// Node 1 has shipped 3..=7 as other, shorter changes, whose appends were lost, said so, and sent
+/// a new 8, which node 2 confirmed. Node 2 reads the first of the segments after a restart: the
+/// old 3..=7, hidden by then, says nothing about 8.
+#[test]
+fn a_hidden_row_takes_no_later_change_along() {
+    let mut b = Harness::new(2);
+    let old = BackupTx {
+        last: 7,
+        ..create_at(3, 3)
+    };
+    let send = |b: &mut Harness, candidacy, from, txs: Vec<BackupTx>, through| {
+        b.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::BackupAppend {
+                req: OpId(1),
+                epoch: 1,
+                holder: 1,
+                config_version: 2,
+                candidacy,
+                from,
+                txs,
+                through,
+                sent_ms: 0,
+                expires_ms: 0,
+                clock: 0,
+            },
+        });
+    };
+    let logged = [create_at(1, 1), create_at(2, 2)];
+    let held = logged.iter().cloned().chain([old]).collect();
+    send(&mut b, 1, 1, held, 0);
+    send(&mut b, 2, 8, vec![create_at(8, 108)], 7);
+    assert_eq!(b.core.bk.acked, 8, "setup: confirmed");
+    restart(&mut b);
+    let new = [(3, 4), (5, 6), (7, 7)].map(|(first, last)| BackupTx {
+        last,
+        ..create_at(first, 100 + first)
+    });
+    let segments = [
+        logged.iter().chain(&new[..1]).cloned().collect(),
+        new[1..].to_vec(),
+    ];
+    for (seq, txs) in (1..).zip(segments) {
+        let rows: Vec<u64> = txs.iter().flat_map(|t| t.first..=t.last).collect();
+        let records: Vec<LogRecord> = txs.into_iter().flat_map(|t| t.records).collect();
+        let through = rows[rows.len() - 1];
+        let segment = crate::segment::encode(1, 1, through, &rows, &[], &records).unwrap();
+        let now = b.clk();
+        b.core
+            .apply_incoming(now, seq, &segment, &b.meta, &mut Vec::new())
+            .unwrap();
+        assert_eq!(b.meta.backup_tail(1).unwrap(), [create_at(8, 108)]);
+    }
+    assert_eq!(aside_of_node_1(&b, &[3, 108]), [3]);
+}
+
+/// Of `requests`, those of node 1 that `b` keeps aside.
+fn aside_of_node_1(b: &Harness, requests: &[u64]) -> Vec<u64> {
+    let kept = b.meta.aside_rids_for_tests().unwrap();
+    let rid = |seq| Rid {
+        node: 1,
+        incarnation: 1,
+        seq,
+    };
+    let there = |seq: &u64| kept.contains(&rid(*seq));
+    requests.iter().copied().filter(there).collect()
+}
+
+/// What is stored above a row that the log merely lacks stays: the segment has no change under
+/// its number, which a later segment, `drop-held` or a hole in the journal explains.
+#[test]
+fn rows_above_a_number_the_segment_does_not_have_stay() {
+    for retired in [false, true] {
+        let mut b = Harness::new(2);
+        let held: Vec<BackupTx> = (1..=7).map(|n| create_at(n, n)).collect();
+        b.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::BackupAppend {
+                req: OpId(1),
+                epoch: 1,
+                holder: 1,
+                config_version: 2,
+                candidacy: 1,
+                from: 1,
+                txs: held.clone(),
+                through: 0,
+                sent_ms: 0,
+                expires_ms: 0,
+                clock: 0,
+            },
+        });
+        // Number 5 is passed: held back above the segment's end, or given up by `drop-held`.
+        let mut records: Vec<LogRecord> =
+            (held[..4].iter()).flat_map(|t| t.records.clone()).collect();
+        if retired {
+            records.push(LogRecord::DropHeld {
+                ino: 1005,
+                chunks: Vec::new(),
+                rolled_back: vec![((1, 5), None)],
+                fills: Vec::new(),
+                queued: Vec::new(),
+            });
+        }
+        let segment = crate::segment::encode(1, 1, 5, &[1, 2, 3, 4], &[], &records).unwrap();
+        let now = b.clk();
+        b.core
+            .apply_incoming(now, 1, &segment, &b.meta, &mut Vec::new())
+            .unwrap();
+        assert_eq!(
+            b.meta.backup_tail(1).unwrap(),
+            held[5..],
+            "retired {retired}"
+        );
+        assert_eq!(b.core.stats.numbers_given_again, 0);
+    }
+}
+
 // A holder that lost the end of its journal in a power cut takes its own lease again in the
 // same epoch and gives the same numbers again. Its backup answers only for what this bring-up
 // sent it. The cells below set up, in this order:
@@ -2857,6 +3038,36 @@ fn a_number_given_again_leaves_the_old_rows_out_of_a_takeover() {
     for seq in [3, 4, 5] {
         assert!(aside.contains(&p.h.rid(seq)), "request {seq} is kept aside");
     }
+}
+
+/// b2, but the log is the first to tell node 2 of `f13`: the way between the two nodes is cut
+/// after node 1 has started again, or its appends are late, and node 1 is gone before they
+/// arrive or it could take node 2 out of the lease. Node 2 is still the listed backup with all
+/// its rows. The log takes `x3`'s number away from it, and `x4` and `x5` go with it.
+#[test]
+fn old_rows_above_a_number_the_log_has_for_another_change_are_not_shipped() {
+    let mut p = backed_holder(&["a", "b"], &["x3", "x4", "x5"]);
+    p.holder_restarts(&["a", "b"], &[], 2);
+    for seq in [3, 4, 5] {
+        assert!(p.backup_has(seq), "node 2 has it still");
+    }
+    p.submit(13);
+    assert!(!p.answered.contains(&p.h.rid(13)), "nothing is confirmed");
+    let journal = p.h.meta.journal_txs_from(1, usize::MAX).unwrap();
+    let tip = journal.last().unwrap().last;
+    p.logged = (tip, journal.into_iter().flat_map(|t| t.records).collect());
+    let watch = p.b.core.bk.watch_timer.expect("watching node 1");
+    p.fail_over(watch);
+    let here = |name: &str| p.b.meta.lookup(ROOT_INO, name).unwrap().is_some();
+    assert!(here("f13"), "what the log has is in force");
+    for name in ["x3", "x4", "x5"] {
+        assert!(!here(name), "{name} is not applied over what came after it");
+    }
+    let aside = p.b.meta.aside_rids_for_tests().unwrap();
+    for seq in [3, 4, 5] {
+        assert!(aside.contains(&p.h.rid(seq)), "request {seq} is kept aside");
+    }
+    assert_eq!(p.b.core.stats.numbers_given_again, 1);
 }
 
 /// b3. The same, with what node 1 sends again being what node 2 holds: nothing is kept aside,

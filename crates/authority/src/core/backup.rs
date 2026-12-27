@@ -8934,7 +8934,7 @@ impl Core {
     /// `Replica::backup_trim`, which also deletes the rows of older epochs: not those that
     /// this node's own claim carries.
     pub(crate) fn trim_stored(
-        &self,
+        &mut self,
         epoch: Epoch,
         through: u64,
         rows: &[u64],
@@ -8944,9 +8944,32 @@ impl Core {
             && self
                 .claim_oldest_tail(epoch, replica)
                 .is_some_and(|oldest| oldest < epoch);
-        match older {
+        let given_again = match older {
             true => replica.backup_trim_epoch(epoch, through, rows),
             false => replica.backup_trim(epoch, through, rows),
+        };
+        let given_again = given_again.unwrap_or_else(|error| {
+            // (What was to go is stored still. It is not asked about again: say so.)
+            tracing::error!(
+                node = self.cfg.node_id,
+                epoch,
+                through,
+                %error,
+                "the stored backup tail could not be trimmed by the log"
+            );
+            None
+        });
+        if let Some(given) = given_again {
+            self.note_numbers_given_again(epoch, given);
+            if self.bk.role.is_some_and(|r| r.epoch == epoch) {
+                // (What is stored now is looked at anew.)
+                let below = given.from.saturating_sub(1);
+                self.bk.acked = self.bk.acked.min(below);
+                self.bk.stored = self.bk.stored.min(below);
+                self.bk.past_gap = 0;
+                self.bk.hold = HoldProof::Unproven;
+                self.bk.unjoined = None;
+            }
         }
     }
 

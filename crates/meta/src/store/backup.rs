@@ -80,6 +80,15 @@ pub struct TailStored {
     pub given_again: Option<NumbersGiven>,
 }
 
+/// What a trim of the tail ([`Meta::backup_trim`]) did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TailTrimmed {
+    /// How many rows went.
+    pub gone: usize,
+    /// The log has another change under the number of a stored row: the rows above it are gone.
+    pub given_again: Option<NumbersGiven>,
+}
+
 /// A holder gave numbers of its journal again, for other changes: it lost its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NumbersGiven {
@@ -963,24 +972,44 @@ impl Meta {
             }
             return Ok(None);
         }
-        let lowest = over.first().map_or(new.first, |o| o.first.min(new.first));
+        let below = over.first().filter(|o| o.first < new.first);
+        let moved = self.aside_moved.load(Ordering::Relaxed);
+        self.set_aside_from_tx(tx, epoch, below.map_or(new.first, |o| o.first))?;
+        // (What a span that begins lower had below `new` stays counted as a hole.)
+        if let Some(below) = below {
+            let hole = BackupTx {
+                first: below.first,
+                last: new.first - 1,
+                records: Vec::new(),
+                origin: below.origin,
+            };
+            let key = tail_key(epoch, hole.first);
+            tx.insert(&self.backup_tail, key, postcard::to_allocvec(&hole)?);
+        }
+        let kept = (self.aside_moved.load(Ordering::Relaxed)).saturating_sub(moved);
+        Ok(Some(NumbersGiven {
+            from: new.first,
+            kept,
+        }))
+    }
+
+    /// Removes every stored span of `epoch` keyed at or above `from`; a change that the log does
+    /// not have goes to the kept-aside list.
+    fn set_aside_from_tx(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx,
+        epoch: u64,
+        from: u64,
+    ) -> Result<(), MetaError> {
         let mut doomed: Vec<(Vec<u8>, BackupTx)> = Vec::new();
         for guard in tx.range(
             &self.backup_tail,
-            tail_key(epoch, lowest)..=tail_key(epoch, u64::MAX),
+            tail_key(epoch, from)..=tail_key(epoch, u64::MAX),
         ) {
             let (k, v) = guard.into_inner()?;
             doomed.push((k.to_vec(), crate::record::from_bytes_exact(&v)?));
         }
-        let moved = self.aside_moved.load(Ordering::Relaxed);
         for (key, old) in doomed {
-            // (What a span that begins lower had below `new` stays counted as a hole.)
-            let below = (old.first < new.first).then(|| BackupTx {
-                first: old.first,
-                last: new.first - 1,
-                records: Vec::new(),
-                origin: old.origin,
-            });
             if is_hole(&old) {
                 super::aside::drop_hole_tx(tx, self, key)?;
             } else {
@@ -988,19 +1017,8 @@ impl Meta {
                 let old = super::member::MemberTx::from_backup(old);
                 super::aside::discard_tx(tx, self, key, epoch, &old, why)?;
             }
-            if let Some(hole) = below {
-                let key = tail_key(epoch, hole.first);
-                tx.insert(&self.backup_tail, key, postcard::to_allocvec(&hole)?);
-            }
         }
-        let kept = self
-            .aside_moved
-            .load(Ordering::Relaxed)
-            .saturating_sub(moved);
-        Ok(Some(NumbersGiven {
-            from: new.first,
-            kept,
-        }))
+        Ok(())
     }
 
     /// The highest `last` held for `epoch` (0: nothing).
@@ -1076,8 +1094,16 @@ impl Meta {
     /// through `through`: delete every transaction of `epoch` it confirms
     /// (its `last` is a row, or at or below `through`), and every
     /// transaction of an older epoch (that tenure is over; what it did
-    /// not ship, its successor already re-shipped or stranded). Returns
-    /// how many rows went.
+    /// not ship, its successor already re-shipped or stranded).
+    ///
+    /// If the segment has another change under a number of a stored one (of any length: a
+    /// transaction is in one segment, whole), the holder lost its journal from there on and gave
+    /// that number again: what is stored from there on goes to the kept-aside list as well, or a
+    /// claim would apply it on top of the new change. (Not for a
+    /// row hidden before, on the holder's word: what is above that one can be of the holder's
+    /// present journal, and acknowledged. Here it can't be: rows are stored above a number only
+    /// once the holder has sent that number's row, which replaces the old one, or has said that
+    /// it shipped, which hides it.)
     ///
     /// Round 2: a backup is appended to and trimmed once per holder
     /// append, and a scan from the keyspace's start walks every
@@ -1087,7 +1113,12 @@ impl Meta {
     /// `epoch` that begins above everything the caller can trim: a
     /// transaction's `last` is at least its `first`, so nothing beyond
     /// it is doomed. Nothing to remove, nothing committed.
-    pub fn backup_trim(&self, epoch: u64, through: u64, rows: &[u64]) -> Result<usize, MetaError> {
+    pub fn backup_trim(
+        &self,
+        epoch: u64,
+        through: u64,
+        rows: &[u64],
+    ) -> Result<TailTrimmed, MetaError> {
         self.backup_trim_with(epoch, through, rows, false)
     }
 
@@ -1097,7 +1128,7 @@ impl Meta {
         epoch: u64,
         through: u64,
         rows: &[u64],
-    ) -> Result<usize, MetaError> {
+    ) -> Result<TailTrimmed, MetaError> {
         self.backup_trim_with(epoch, through, rows, true)
     }
 
@@ -1113,12 +1144,12 @@ impl Meta {
         through: u64,
         rows: &[u64],
         keep_older: bool,
-    ) -> Result<usize, MetaError> {
+    ) -> Result<TailTrimmed, MetaError> {
         let _marks = self.mark_writes();
         let mut floor = self.backup_tail_floor.lock().unwrap();
         let start = match *floor {
             Some(f) if f <= (epoch, u64::MAX) => tail_key(f.0, f.1),
-            Some(_) => return Ok(0),
+            Some(_) => return Ok(TailTrimmed::default()),
             None => tail_key(0, 0),
         };
         let stop = rows.iter().copied().max().unwrap_or(0).max(through);
@@ -1130,6 +1161,8 @@ impl Meta {
         // Rows that go, and rows that stay as holes: judged (`aside`).
         let mut doomed: Vec<(Vec<u8>, u64, BackupTx)> = Vec::new();
         let mut holes: Vec<(Vec<u8>, u64, BackupTx)> = Vec::new();
+        // Changes under other numbers of the segment than their last one.
+        let mut cut_into: Vec<super::member::MemberTx> = Vec::new();
         let mut survivor: Option<(u64, u64)> = None;
         // Where the rows of `epoch` that stay hidden end, and the older epochs
         // whose rows go.
@@ -1196,6 +1229,9 @@ impl Meta {
                 survivor = Some(survivor.map_or((e, first), |s| s.min((e, first))));
             } else {
                 survivor = Some(survivor.map_or((e, first), |s| s.min((e, first))));
+                if !is_hole(&t) && row_set.range(first..=t.last).next().is_some() {
+                    cut_into.push(super::member::MemberTx::from_backup(t));
+                }
             }
         }
         // Every live key of `epoch` (and of an older one that stays) is at or above
@@ -1203,9 +1239,31 @@ impl Meta {
         // what the holder shipped through.
         *floor = Some(survivor.unwrap_or((epoch, through.saturating_add(1))));
         let n = doomed.len() + holes.len();
+        let judged =
+            |rows: Vec<(Vec<u8>, u64, BackupTx)>| -> Vec<(Vec<u8>, u64, super::member::MemberTx)> {
+                let row = |(k, e, t)| (k, e, super::member::MemberTx::from_backup(t));
+                rows.into_iter().map(row).collect()
+            };
+        let (doomed, holes) = (judged(doomed), judged(holes));
         let now = self.shipped_now.lock().unwrap();
-        for (k, e, t) in doomed {
-            let row = super::member::MemberTx::from_backup(t);
+        let moved = self.aside_moved.load(Ordering::Relaxed);
+        // The first change under whose numbers the segment has another one, and where what goes
+        // with it begins (one that `last` shows as shipped goes, or becomes a hole, by itself).
+        let mut given: Option<(u64, u64)> = None;
+        let shipped = (doomed.iter().chain(&holes)).filter(|(_, e, _)| *e == epoch);
+        let shipped = shipped.map(|(_, _, row)| (row, row.tx.last.saturating_add(1)));
+        for (row, from) in shipped.chain(cut_into.iter().map(|row| (row, row.tx.first))) {
+            let (first, last) = (row.tx.first, row.tx.last);
+            // (A hidden one, seen here after a restart, is judged by itself.)
+            if first >= marked
+                && row_set.range(first..=last).next().is_some()
+                && given.is_none_or(|(lowest, _)| first < lowest)
+                && super::aside::log_lacks_tx(&tx, self, epoch, row, &now)?
+            {
+                given = Some((first, from));
+            }
+        }
+        for (k, e, row) in doomed {
             let why = if e < epoch {
                 super::aside::Why::OldTail
             } else {
@@ -1213,9 +1271,8 @@ impl Meta {
             };
             super::aside::discard_tx(&mut tx, self, k, e, &row, why)?;
         }
-        for (k, e, t) in holes {
-            let (first, last) = (t.first, t.last);
-            let row = super::member::MemberTx::from_backup(t);
+        for (k, e, row) in holes {
+            let (first, last) = (row.tx.first, row.tx.last);
             super::aside::judge_tx(&mut tx, self, e, &row, now.why(&row))?;
             tx.insert(
                 &self.backup_tail,
@@ -1229,15 +1286,19 @@ impl Meta {
             );
         }
         drop(now);
+        if let Some((_, first)) = given {
+            self.set_aside_from_tx(&mut tx, epoch, first.max(from))?;
+        }
+        let moved = (self.aside_moved.load(Ordering::Relaxed)).saturating_sub(moved);
         for (e, _) in &older {
             tx.remove(&self.local, mark_key(*e).into_bytes());
         }
         if from != marked {
             tx.insert(&self.local, mark_key(epoch).into_bytes(), from.to_string());
         }
-        if n == 0 && from == marked && older.is_empty() {
+        if n == 0 && given.is_none() && from == marked && older.is_empty() {
             tx.rollback();
-            return Ok(0);
+            return Ok(TailTrimmed::default());
         }
         tx.commit()?;
         for (e, _) in older {
@@ -1249,7 +1310,10 @@ impl Meta {
         if let Some(low) = first_hidden.filter(|_| new) {
             self.set_tail_low(epoch, low);
         }
-        Ok(n + hidden - counted)
+        Ok(TailTrimmed {
+            gone: n + hidden - counted,
+            given_again: given.map(|(from, _)| NumbersGiven { from, kept: moved }),
+        })
     }
 
     // ------------------------------------------------- the trimmed mark
@@ -1395,6 +1459,16 @@ impl Meta {
             }
         }
         Ok(())
+    }
+
+    /// What is known of the tail in memory, as after a restart.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn reload_tail_for_tests(&self) {
+        *self.backup_tail_floor.lock().unwrap() = None;
+        *self.backup_tail_top.lock().unwrap() = None;
+        *self.shipped_now.lock().unwrap() = Default::default();
+        self.forget_tail_marks();
+        self.load_tail_marks().unwrap();
     }
 
     /// Every row with a change that a mark still hides, whether or not the
@@ -2506,9 +2580,13 @@ mod tests {
         let backup = Meta::open_in_memory().unwrap();
         backup.backup_append(3, &txs).unwrap();
         // The segment shipping the second and third ahead lands here.
+        let shipped: Vec<u64> = (txs[1].first..=txs[2].last).collect();
+        let records = [txs[1].records.clone(), txs[2].records.clone()].concat();
+        let origins = vec![(0, 0); shipped.len()];
         backup
-            .backup_trim(3, 0, &[txs[1].last, txs[2].last])
+            .apply_segment_rows(1, 3, 0, &shipped, &origins, &records, &Default::default())
             .unwrap();
+        backup.backup_trim(3, 0, &shipped).unwrap();
         let tail = backup.backup_tail(3).unwrap();
         assert!(tail[1].records.is_empty() && tail[2].records.is_empty());
         assert_eq!(backup.backup_acked(3).unwrap(), txs[4].last);
@@ -2752,7 +2830,7 @@ mod tests {
         // The later batches land first; a trim below them removes
         // nothing and sets the floor at the lowest live key.
         backup.backup_append(3, &txs[2..4]).unwrap();
-        assert_eq!(backup.backup_trim(3, txs[1].last, &[]).unwrap(), 0);
+        assert_eq!(backup.backup_trim(3, txs[1].last, &[]).unwrap().gone, 0);
         assert_eq!(
             *backup.backup_tail_floor.lock().unwrap(),
             Some((3, txs[2].first))
@@ -2764,7 +2842,7 @@ mod tests {
             *backup.backup_tail_floor.lock().unwrap(),
             Some((3, txs[0].first))
         );
-        assert_eq!(backup.backup_trim(3, txs[1].last, &[]).unwrap(), 2);
+        assert_eq!(backup.backup_trim(3, txs[1].last, &[]).unwrap().gone, 2);
         assert_eq!(backup.backup_tail(3).unwrap(), txs[2..4].to_vec());
         assert_eq!(
             *backup.backup_tail_floor.lock().unwrap(),
@@ -2772,14 +2850,14 @@ mod tests {
         );
         // A newer epoch's trim clears the older epoch from the floor up.
         assert!(backup.backup_tail_may_be_older(4) && !backup.backup_tail_may_be_older(3));
-        assert_eq!(backup.backup_trim_epoch(4, 0, &[]).unwrap(), 0);
+        assert_eq!(backup.backup_trim_epoch(4, 0, &[]).unwrap().gone, 0);
         assert!(backup.backup_tail_may_be_older(4), "it stays");
-        assert_eq!(backup.backup_trim(4, 0, &[]).unwrap(), 2);
+        assert_eq!(backup.backup_trim(4, 0, &[]).unwrap().gone, 2);
         assert!(backup.backup_tail(3).unwrap().is_empty());
         assert_eq!(*backup.backup_tail_floor.lock().unwrap(), Some((4, 1)));
         // Nothing live, nothing to scan: a trim of an older epoch than
         // the floor's is a no-op, and a clear forgets the floor.
-        assert_eq!(backup.backup_trim(3, u64::MAX, &[]).unwrap(), 0);
+        assert_eq!(backup.backup_trim(3, u64::MAX, &[]).unwrap().gone, 0);
         backup.backup_clear().unwrap();
         assert_eq!(*backup.backup_tail_floor.lock().unwrap(), None);
     }
@@ -2799,10 +2877,10 @@ mod tests {
         // The segment carrying the first two transactions' rows trims
         // them; the third stays.
         let rows: Vec<u64> = (txs[0].first..=txs[1].last).collect();
-        assert_eq!(backup.backup_trim(3, txs[1].last, &rows).unwrap(), 2);
+        assert_eq!(backup.backup_trim(3, txs[1].last, &rows).unwrap().gone, 2);
         assert_eq!(backup.backup_tail(3).unwrap(), vec![txs[2].clone()]);
         // A segment of a newer epoch trims everything older.
-        assert_eq!(backup.backup_trim(4, 0, &[]).unwrap(), 1);
+        assert_eq!(backup.backup_trim(4, 0, &[]).unwrap().gone, 1);
         assert!(backup.backup_tail(3).unwrap().is_empty());
         // Role and seal persist.
         backup
