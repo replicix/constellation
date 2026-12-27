@@ -12974,7 +12974,6 @@ fn takeover_marker_no_stranded_shadow(_seed: u64) -> Result<()> {
         let no_tail = [constellation_meta::LogRecord::TailFollowsThrough {
             prev_epoch: epoch - 1,
             through: 0,
-            whole: false,
         }];
         anyhow::ensure!(
             records[..] == no_tail[..],

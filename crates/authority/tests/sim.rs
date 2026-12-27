@@ -11500,10 +11500,9 @@ fn sweep_config() {
     // ADR-51 (keptfix): over the sweep's nodes, [kept unions installed, gates
     // rebuilt from the store at a re-adoption, seeds with one, tail rows
     // dropped past through (all), kept rows past a gap, then the tail rows by
-    // class: in the log, done, fenced or own append, unacked, abandoned; rows above a proven
-    // end left out, rows above an end without a proof carried]
+    // class: in the log, done, fenced or own append, unacked, abandoned]
     // (`SWEEP-KEPT`; a cut fails its seed).
-    let kept_totals: std::sync::Arc<[std::sync::atomic::AtomicU64; 12]> =
+    let kept_totals: std::sync::Arc<[std::sync::atomic::AtomicU64; 10]> =
         std::sync::Arc::new(Default::default());
     // Of the seeds that pass (`SWEEP-OLDER`): the sum, and those with a denied row.
     let older_rows: std::sync::Arc<
@@ -11834,14 +11833,6 @@ fn sweep_config() {
                         kept_totals[2].fetch_add((readoptions > 0) as u64, ord);
                         kept_totals[3].fetch_add(beyond, ord);
                         kept_totals[4].fetch_add(sum(|s| s.kept_past_gap), ord);
-                        let past_proven = sum(|s| s.rows_past_proven_end);
-                        if past_proven > 0 {
-                            eprintln!(
-                                "SWEEP-PAST-END {label} seed {seed}: rows_past_proven_end {past_proven}"
-                            );
-                        }
-                        kept_totals[10].fetch_add(past_proven, ord);
-                        kept_totals[11].fetch_add(sum(|s| s.rows_past_unproven_end), ord);
                         let in_log = sum(|s| s.tail_beyond_gap_in_log);
                         let done = sum(|s| s.tail_beyond_gap_done);
                         let aside = sum(|s| {
@@ -12316,8 +12307,7 @@ fn sweep_config() {
     eprintln!(
         "SWEEP-KEPT {label} seeds {}/{seeds}: unions installed {}, gates rebuilt at a re-adoption {} \
          (in {} seeds), tail rows past through {} (in-log {}, done {}, fenced, own append or replayed {}, \
-         unacked {}, abandoned {}, cut 0: a cut fails its seed), kept rows past a gap {}, \
-         above a proven end left out {}, above an end without a proof carried {}",
+         unacked {}, abandoned {}, cut 0: a cut fails its seed), kept rows past a gap {}",
         seeds - f.len() as u64,
         kept_totals[0].load(ord),
         kept_totals[1].load(ord),
@@ -12329,8 +12319,6 @@ fn sweep_config() {
         kept_totals[8].load(ord),
         kept_totals[9].load(ord),
         kept_totals[4].load(ord),
-        kept_totals[10].load(ord),
-        kept_totals[11].load(ord),
     );
     eprintln!(
         "SWEEP-PROBE-RACES {label} seeds {}/{seeds}: {} lane answers rested on the root's own proof \

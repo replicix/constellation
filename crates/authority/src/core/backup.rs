@@ -1105,13 +1105,6 @@ pub(crate) struct BackupState {
     pub(crate) kept: Option<super::kept::KeptFetch>,
     pub(crate) kept_union: Option<super::kept::KeptUnion>,
     pub(crate) kept_ready: Option<replicix_objcas::RenewalKey>,
-    /// The kept fetch for this lease found all that anybody was ever answered for of this
-    /// tenure ([`Core::kept_install`] alone sets it): the marker says that the tail is whole.
-    /// With the end of what it found.
-    pub(crate) whole: Option<(replicix_objcas::RenewalKey, Epoch, u64)>,
-    /// What the kept fetch for this lease did with the changes beyond the ends that the log
-    /// names, until the claim has won ([`Core::tell_beyond_ends`]).
-    pub(crate) beyond_ends: Option<(replicix_objcas::RenewalKey, super::BeyondEnds)>,
     pub(crate) kept_seen: Option<(Epoch, WaitMs)>,
     /// ADR-51 (S3): the claim waits for a roster read issued after
     /// `kept_seen` (`Action::RefreshRoster` is out): the lease it claims and
@@ -1152,8 +1145,6 @@ pub(crate) struct BackupState {
     /// one below the claim's, `tail_through` being the first's).
     pub(crate) gate_tails: Vec<(Epoch, u64)>,
     pub(crate) gate_tails_kept: bool,
-    /// The epoch of which `gate_tails` have all that was ever answered for.
-    pub(crate) gate_whole: Option<Epoch>,
     /// W6: the highest journal seq of each epoch that an extent this gate
     /// knows says is committed: the lease the claim read names it as an
     /// inherited tail, a fetch answered it (a source's hold or a union's
@@ -5806,23 +5797,19 @@ impl Core {
         });
     }
 
-    /// `lease`, the one held, names a tail that is all in the log.
-    pub(super) fn tail_is_covered(&self, lease: &Lease) -> bool {
-        lease.inherited_tail.is_some()
-            && self.lease.gate.is_none()
-            && self
-                .ack
-                .inherited_last
-                .is_some_and(|last| self.ack.shipped_through >= last)
-    }
-
     /// Plan 43 C1-3 (D2): `lease`, a renewal or a reconfiguration of the one
     /// held, no longer names the predecessor's tail once the rows this tenure
     /// re-shipped are in the log (the gate done, the journal shipped through
     /// the last of them). A configuration that has not yet made its
     /// predecessor's tail durable is not one a claimant may skip.
     pub(crate) fn clear_covered_tail(&mut self, lease: &mut Lease) {
-        if self.tail_is_covered(lease) {
+        if lease.inherited_tail.is_some()
+            && self.lease.gate.is_none()
+            && self
+                .ack
+                .inherited_last
+                .is_some_and(|last| self.ack.shipped_through >= last)
+        {
             lease.inherited_tail = None;
             self.stats.inherited_tails_cleared += 1;
         }
@@ -8645,7 +8632,6 @@ impl Core {
         self.bk.tail_through = 0;
         self.bk.gate_tails.clear();
         self.bk.gate_tails_kept = false;
-        self.bk.gate_whole = None;
         self.bk.gate_tails_from = 0;
         self.bk.gate_claimed.clear();
     }

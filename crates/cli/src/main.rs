@@ -2015,9 +2015,6 @@ fn run() -> Result<()> {
             if let Some(line) = render_removal_wait(&s.ack) {
                 eprintln!("{line}");
             }
-            for change in &s.reship.left_out {
-                eprintln!("{}", change.line());
-            }
             if let Some(why) = &s.epoch.writes_stopped {
                 eprintln!("no writes on this node: {why}");
             }

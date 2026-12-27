@@ -3113,10 +3113,6 @@ pub struct Stats {
     /// but after an abandon).
     pub kept_rows_carried: u64,
     pub kept_past_gap: u64,
-    /// Changes above the proven end of their epoch that a claim left out, and changes above an
-    /// end without a proof that a claim carried.
-    pub rows_past_proven_end: u64,
-    pub rows_past_unproven_end: u64,
     /// Claims that ended at such a gap: tried again, until a node hands the
     /// missing transaction over.
     pub kept_gap_waits: u64,
@@ -3608,34 +3604,9 @@ pub struct ShipState {
     /// Why the takeover gate stays shut: its last pass met a tail that does not
     /// apply (`Core::reship_failed`). Says nothing once the gate is gone.
     pub gate_shut: Option<String>,
-    /// The first [`LEFT_OUT_SHOWN`] changes that a claim of this node left out since it
-    /// started, by their place: epoch, first and last number.
-    pub left_out: BTreeMap<(Epoch, u64, u64), LeftOut>,
     /// Plan 30 §M9: the next round must read this holder's own stream
     /// (a strict read was refused for stale S3 liveness).
     pub probe_now: bool,
-}
-
-/// How many changes [`ShipState::left_out`] keeps for `status`; the counters count all.
-pub(crate) const LEFT_OUT_SHOWN: usize = 100;
-
-/// A change that a claim found and did not carry: it lies beyond the proven end of its epoch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeftOut {
-    /// The nodes that had it.
-    pub nodes: Vec<NodeId>,
-    /// What it changes: paths, or inode numbers where no path is known.
-    pub paths: Vec<String>,
-}
-
-/// What a claim did with the changes beyond the ends of their epochs. It counts, and is
-/// told, once the claim has won.
-#[derive(Debug, Default)]
-pub(crate) struct BeyondEnds {
-    /// By place: epoch, first and last number.
-    pub left_out: BTreeMap<(Epoch, u64, u64), LeftOut>,
-    pub past_proven: u64,
-    pub past_unproven: u64,
 }
 
 impl Default for ShipState {
@@ -3655,7 +3626,6 @@ impl Default for ShipState {
             last_ship_epoch: 0,
             last_error: None,
             gate_shut: None,
-            left_out: BTreeMap::new(),
             probe_now: false,
         }
     }

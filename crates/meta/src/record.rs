@@ -337,15 +337,7 @@ pub enum LogRecord {
     /// [`LogRecord::TailFollows`] for everything written from this change
     /// on; `TailFollows` stays decodable and keeps its meaning for logs
     /// written before (`through` unknown: nothing is dropped by it).
-    ///
-    /// `whole`: the claim asked all who may have a row of `prev_epoch`, and nothing above
-    /// `through` was ever answered for. A later claim that finds such a row leaves it out,
-    /// whoever has it. `false`: it can't tell.
-    TailFollowsThrough {
-        prev_epoch: u64,
-        through: u64,
-        whole: bool,
-    },
+    TailFollowsThrough { prev_epoch: u64, through: u64 },
     /// ADR-59 part B (D1): the decision of `repair drop-held` for inode `ino`,
     /// whose lost `chunks` made the held transactions of `rolled_back`
     /// undeliverable: each is named by the identity a member keys a

@@ -23010,7 +23010,7 @@ mod backup_crash {
         assert!(
             matches!(
                 seg.records.as_slice(),
-                [LogRecord::TailFollowsThrough { prev_epoch: 1, through, .. }] if *through > 0
+                [LogRecord::TailFollowsThrough { prev_epoch: 1, through }] if *through > 0
             ),
             "the marker announces the tail and how far it reaches: {:?}",
             seg.records
@@ -25230,7 +25230,6 @@ mod locks {
         let shipped = vec![constellation_meta::LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through: 0,
-            whole: false,
         }];
         assert_eq!(
             crate::replica::Replica::gate_marker_persisted(&h.meta),
@@ -25343,7 +25342,6 @@ mod locks {
         let next = [LogRecord::TailFollowsThrough {
             prev_epoch: 2,
             through: 0,
-            whole: false,
         }];
         let next = crate::segment::encode(1, 3, 0, &[], &[], &next).unwrap();
         let mut other = Harness::new(4);
@@ -25429,7 +25427,6 @@ mod locks {
         let records = [LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through: 0,
-            whole: false,
         }];
         let late = crate::segment::encode(3, 2, 0, &[], &[], &records).unwrap();
         let mut out = Vec::new();
@@ -25474,7 +25471,6 @@ mod locks {
         let no_tail = |prev_epoch, through| LogRecord::TailFollowsThrough {
             prev_epoch,
             through,
-            whole: false,
         };
         // Epoch 2's marker: the seal takeover with a tail below the grant.
         h.meta
@@ -92746,7 +92742,7 @@ mod kept_fetch {
         last
     }
 
-    pub(super) fn answer_at(
+    fn answer_at(
         from: NodeId,
         req: OpId,
         epoch: Epoch,
@@ -92804,7 +92800,7 @@ mod kept_fetch {
     }
 
     /// The rows the claim re-journaled under their identity (`TailOf`).
-    pub(super) fn reshipped(h: &Harness) -> Vec<(u64, u64)> {
+    fn reshipped(h: &Harness) -> Vec<(u64, u64)> {
         h.meta
             .journal_txs_from(0, 1000)
             .unwrap()
@@ -94000,7 +93996,6 @@ mod kept_fetch {
                         if let LogRecord::TailFollowsThrough {
                             prev_epoch,
                             through,
-                            ..
                         } = rec
                         {
                             out.push((prev_epoch, through));
@@ -95610,7 +95605,7 @@ mod kept_fetch {
                 assert!(
                     tails.iter().any(|r| matches!(
                         r,
-                        LogRecord::TailFollowsThrough { prev_epoch: 1, through, .. } if *through > 0
+                        LogRecord::TailFollowsThrough { prev_epoch: 1, through } if *through > 0
                     )),
                     "{marker:?}"
                 );
@@ -96236,7 +96231,6 @@ mod kept_fetch {
         let marker = LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through: 4,
-            whole: false,
         };
         let segment = crate::segment::encode(6, 2, 0, &[], &[], &[marker]).unwrap();
         let mut peers = if both {
@@ -135252,7 +135246,6 @@ mod readopt_after_deposition {
             let marker = [LogRecord::TailFollowsThrough {
                 prev_epoch: 1,
                 through: 0,
-                whole: false,
             }];
             let at = h.meta.applied_seq().unwrap() + 1;
             Replica::apply_segment(&h.meta, at, 2, 5, &[], &[], &marker).unwrap();
@@ -135697,7 +135690,6 @@ mod readopt_after_deposition {
                 LogRecord::TailFollowsThrough {
                     prev_epoch: 1,
                     through,
-                    ..
                 } => Some(*through),
                 _ => None,
             })
@@ -137116,9 +137108,6 @@ mod readopt_after_deposition {
         !replies(&out).is_empty()
     }
 }
-
-#[path = "late_retry_tests.rs"]
-mod late_retry;
 
 #[path = "fx5_tests.rs"]
 mod fx5;

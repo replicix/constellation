@@ -905,7 +905,6 @@ fn no_tail(prev_epoch: u64, through: u64) -> LogRecord {
     LogRecord::TailFollowsThrough {
         prev_epoch,
         through,
-        whole: false,
     }
 }
 

@@ -273,8 +273,6 @@ pub struct CoreStatus {
     pub last_error: Option<String>,
     /// `ShipState::gate_shut`, while the gate is pending.
     pub gate_shut: Option<String>,
-    /// `ShipState::left_out`.
-    pub left_out: Vec<constellation_control::proto::types::LeftOutStatus>,
     pub epoch: EpochState,
     /// Plan 30 §M7.
     pub stream: constellation_authority::core::StreamView,
@@ -3846,17 +3844,6 @@ impl Driver {
         status.rounds_completed = self.core.stats.rounds_completed;
         status.last_error = self.core.ship().last_error.clone();
         status.gate_shut = (self.core.ship().gate_shut.clone()).filter(|_| status.gate_pending);
-        status.left_out = (self.core.ship().left_out.iter())
-            .map(
-                |((epoch, first, last), l)| constellation_control::proto::types::LeftOutStatus {
-                    epoch: *epoch,
-                    first: *first,
-                    last: *last,
-                    nodes: l.nodes.clone(),
-                    paths: l.paths.clone(),
-                },
-            )
-            .collect();
         status.epoch = self.core.epoch_state();
         status.stream = self.core.stream_view();
         status.stream_enabled = cfg.log_streams && cfg.p2p;

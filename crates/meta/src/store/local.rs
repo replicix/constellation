@@ -676,16 +676,8 @@ impl Meta {
     /// The paths of the names that `op` changes (of its inodes, if it changes no
     /// name), as they are now. What has no path is given by its inode number.
     pub(crate) fn paths_of_op(&self, op: &MutateOp) -> Vec<String> {
-        self.paths_of(crate::replay::TouchSet::from_op(op))
-    }
-
-    /// The same of what `records` change.
-    pub fn paths_of_records(&self, records: &[LogRecord]) -> Vec<String> {
-        self.paths_of(crate::replay::TouchSet::from_records(records.iter()))
-    }
-
-    fn paths_of(&self, touched: crate::replay::TouchSet) -> Vec<String> {
         let path = |ino| self.path_of(ino).unwrap_or_else(|_| format!("inode {ino}"));
+        let touched = crate::replay::TouchSet::from_op(op);
         if touched.dentries.is_empty() {
             return touched.inos.into_iter().map(path).collect();
         }
@@ -8105,7 +8097,6 @@ mod verbatim_append_tests {
         let marker = [LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through,
-            whole: false,
         }];
         for member in &members {
             assert_eq!(held(member), (2, 2), "setup");
@@ -8468,7 +8459,6 @@ mod verbatim_append_tests {
         let marker = vec![LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through,
-            whole: false,
         }];
         meta.set_holder_epoch(2);
         let report = meta

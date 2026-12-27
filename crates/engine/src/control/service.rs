@@ -566,7 +566,6 @@ impl EngineControl {
                 tails_read_again: stats.tails_read_again,
                 tail_diverged: stats.tail_diverged,
                 gate_shut: core.gate_shut.clone(),
-                left_out: core.left_out.clone(),
                 duration_ms_max: stats.reship_duration_ms_max,
                 sync_failed: stats.reship_sync_failed,
             },

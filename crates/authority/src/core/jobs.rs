@@ -1846,7 +1846,6 @@ impl Core {
                 .gate_abandoned
                 .map(|e| (e, self.bk.gate_abandoned_through)),
             &Self::marker_tails(&self.bk, gate),
-            self.bk.gate_whole,
             self.bk.gate_names_tail,
         );
         self.bk.gate_marker = Some((gate.epoch, records.clone()));
@@ -2367,7 +2366,6 @@ impl Core {
                             .gate_abandoned
                             .map(|e| (e, self.bk.gate_abandoned_through)),
                         &Self::marker_tails(&self.bk, &gate),
-                        self.bk.gate_whole,
                         self.bk.gate_names_tail,
                     ));
                     self.bk.gate_orphan_proof = Some((gate.epoch, proof));
@@ -3493,24 +3491,8 @@ impl Core {
         );
     }
 
-    /// The lease still names the predecessor's tail, and all of it is in the log: a renewal
-    /// drops the name now, not at half the TTL, so that no later claimant collects the old copies
-    /// again. Only while nobody waits for this node: a round that renews ships nothing meanwhile.
-    fn renew_to_drop_the_tail(&self, replica: &dyn Replica) -> bool {
-        let held = self.lease.held.as_ref();
-        held.is_some_and(|(lease, _)| self.tail_is_covered(lease))
-            && !self.lease.lost
-            && !self.lease.epoch_held()
-            && !self.lease.releasing
-            && !self.renew_lane_out()
-            && !self.own_lease_cas_out()
-            && self.clients.is_empty()
-            && self.queued_jobs.is_empty()
-            && replica.journal_is_empty().unwrap_or(false)
-    }
-
     fn round_renew(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
-        if self.renew_go(now) || self.renew_to_drop_the_tail(replica) {
+        if self.renew_go(now) {
             self.issue_renew(now, false, out);
             return;
         }
@@ -5751,10 +5733,6 @@ impl Core {
             self.finish_acquire(now, false, replica, out);
             return;
         };
-        if !self.cut_fetched_at_proven_ends(replica) {
-            self.finish_acquire(now, false, replica, out);
-            return;
-        }
         lease.inherited_tail =
             if prev.holder == self.cfg.node_id && !prev.released && self.bk.sealed < prev.epoch {
                 self.own_group_tail(prev, replica)
@@ -5953,13 +5931,8 @@ impl Core {
         };
         let tails = self
             .kept_gate_tails(gate_prev.as_ref(), replica)
-            .and_then(|kept| {
-                let stored = self.stored_tail(sent.epoch, replica)?;
-                let fetched = self.bk.fetched.iter().map(|f| f.epoch);
-                let epochs = fetched.chain(self.bk.role.map(|r| r.epoch));
-                Some((kept, stored, self.proven_ends(epochs, replica)?))
-            });
-        let Some((readopted, stored, ends)) = tails else {
+            .and_then(|kept| Some((kept, self.stored_tail(sent.epoch, replica)?)));
+        let Some((readopted, stored)) = tails else {
             // (The record went with the gate fact: behind a write of it that
             // is under way, too.)
             self.release_superseded(true, out);
@@ -6262,10 +6235,7 @@ impl Core {
         // Plan 43 C1-4: what this gate re-ships reaches `through` (the
         // sealed tail's contiguous hold: its marker says so), and the group
         // the operator gave up, if any, strands its committed entries too.
-        self.bk.tail_through = backup_tail_epoch.map_or(0, |e| {
-            let end = ends.get(&e).copied().unwrap_or(u64::MAX);
-            self.gate_hold(e, replica).min(end)
-        });
+        self.bk.tail_through = backup_tail_epoch.map_or(0, |e| self.gate_hold(e, replica));
         self.bk.gate_tails_kept = !kept_tails.is_empty();
         self.bk.gate_tails = if kept_tails.is_empty() {
             backup_tail_epoch
@@ -6275,10 +6245,6 @@ impl Core {
         } else {
             kept_tails
         };
-        self.bk.gate_whole = self.proven_by_claim(gate_prev.as_ref());
-        if let Some(prev) = &gate_prev {
-            self.tell_beyond_ends(prev);
-        }
         self.bk.gate_abandoned = self.bk.abandoned_claim.take();
         self.bk.gate_abandoned_through = std::mem::take(&mut self.bk.abandoned_through);
         self.bk.gate_names_tail = own_names_tail;
@@ -6443,8 +6409,6 @@ impl Core {
         }
         self.bk.kept_union = None;
         self.bk.kept_ready = None;
-        self.bk.whole = None;
-        self.bk.beyond_ends = None;
         self.bk.kept_floor = 0;
         self.lease.claim_floor = 0;
         self.pr.check_slack = None;
@@ -8337,7 +8301,6 @@ fn marker_records(
     gate: &PendingGate,
     abandoned: Option<(Epoch, u64)>,
     tails: &[(Epoch, u64)],
-    whole: Option<Epoch>,
     names_tail: bool,
 ) -> Vec<LogRecord> {
     // (`names_tail`: a re-adopted lease that still names a tail its tenure
@@ -8351,14 +8314,12 @@ fn marker_records(
         .then(|| LogRecord::TailFollowsThrough {
             prev_epoch: gate.epoch - 1,
             through: 0,
-            whole: whole == Some(gate.epoch - 1),
         });
     tails
         .iter()
         .map(|(prev_epoch, through)| LogRecord::TailFollowsThrough {
             prev_epoch: *prev_epoch,
             through: *through,
-            whole: whole == Some(*prev_epoch),
         })
         .chain(no_tail)
         .chain(

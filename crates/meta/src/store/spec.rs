@@ -1530,7 +1530,6 @@ impl OrphanProof {
                 LogRecord::TailFollowsThrough {
                     prev_epoch,
                     through: 0,
-                    ..
                 } => Some(*prev_epoch),
                 _ => None,
             })
@@ -9024,14 +9023,6 @@ impl Meta {
 
     /// Whether the log has the row `first..=last` of `epoch`'s own journal: as the session knows it,
     /// or, after a restart, the store ([`super::member::log_has_row_tx`]).
-    ///
-    /// # Errors
-    /// The log's facts cannot be read.
-    pub fn log_has_row(&self, epoch: u64, seqs: (u64, u64)) -> Result<bool, MetaError> {
-        self.row_in_log_tx(&self.db.read_tx(), epoch, seqs)
-    }
-
-    /// [`Self::log_has_row`] in a transaction.
     fn row_in_log_tx(
         &self,
         tx: &impl Readable,

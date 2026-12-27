@@ -398,11 +398,6 @@ lose them. So a claimant of a `Backup` lease first asks the group:
    known, the takeover stays shut (`status.reship.gate_shut` says why) and the log names
    the row. Otherwise it goes back to its stream with what rests on it, and the
    delegate sends it again (`status.reship.appends_returned`).
-   A change that one backup alone had when its holder died was confirmed to nobody, and
-   the program asks again. If that backup is back at a later takeover, the takeover
-   leaves the older try out. `status` names each such change since the daemon
-   started, on the node that took over (`status.reship.left_out`: numbers, nodes and
-   paths), at most 100: compare those files.
    `stream_other_content`, `rows_left_ahead` and `tails_read_again` there must stay 0.
 
 A member whose store cannot be read (what it holds, its tail, its seal, or

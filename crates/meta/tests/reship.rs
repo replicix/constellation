@@ -1421,7 +1421,6 @@ fn a_returning_member_keeps_tail_named_copies_after_a_partial_abandon() {
         LogRecord::TailFollowsThrough {
             prev_epoch: EPOCH_PREV,
             through: 3,
-            whole: false,
         },
         LogRecord::GroupAbandoned {
             epoch: EPOCH_PREV,
@@ -1492,7 +1491,6 @@ fn an_abandon_keeps_the_older_rows_of_a_copy_that_the_claim_carries() {
     let older = LogRecord::TailFollowsThrough {
         prev_epoch: 1,
         through: 2,
-        whole: false,
     };
     for marker in [vec![given_up(2)], vec![older, given_up(0)]] {
         let member = Meta::open_in_memory().unwrap();
@@ -1550,7 +1548,6 @@ fn a_copy_keeps_the_older_rows_of_an_epoch_that_the_claim_carries_whole() {
     let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
         prev_epoch,
         through,
-        whole: false,
     };
     let given_up = |epoch| LogRecord::GroupAbandoned {
         epoch,
@@ -1659,7 +1656,6 @@ fn a_copy_made_or_rebuilt_after_the_marker_keeps_the_older_rows_too() {
     let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
         prev_epoch,
         through,
-        whole: false,
     };
     let read = |meta: &Meta, seq, records: &[LogRecord]| {
         meta.apply_segment_rows(seq, 4, 0, &[], &[], records, &Default::default())
@@ -1725,7 +1721,6 @@ fn a_copy_keeps_its_older_rows_while_the_end_of_its_own_tenure_is_not_told() {
     let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
         prev_epoch,
         through,
-        whole: false,
     };
     let read = |meta: &Meta, seq, records: &[LogRecord]| {
         meta.apply_segment_rows(seq, 3, 0, &[], &[], records, &Default::default())
@@ -1782,7 +1777,6 @@ fn a_row_that_a_claim_left_out_stays_in_the_copy_of_a_returning_node() {
     let carries = |prev_epoch, through| LogRecord::TailFollowsThrough {
         prev_epoch,
         through,
-        whole: false,
     };
     let log = [
         (4, vec![carries(1, 0), carries(3, 4)]),
@@ -2651,7 +2645,6 @@ fn a_tail_is_in_the_log_only_with_every_row_of_it() {
     let marker = LogRecord::TailFollowsThrough {
         prev_epoch: EPOCH_PREV,
         through: 6,
-        whole: false,
     };
     meta.apply_segment(1, 2, &[marker], &Default::default())
         .unwrap();

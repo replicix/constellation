@@ -5329,51 +5329,6 @@
       },
       "type": "object"
     },
-    "LeftOutStatus": {
-      "description": "A change that a takeover found and did not carry over: it lies beyond the proven end of its\nepoch.",
-      "properties": {
-        "epoch": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "first": {
-          "description": "Its numbers in that epoch's journal.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "last": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "nodes": {
-          "description": "The nodes that had it.",
-          "items": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "type": "array"
-        },
-        "paths": {
-          "description": "What it changes: paths, or inode numbers where no path is known.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "epoch",
-        "first",
-        "last",
-        "nodes",
-        "paths"
-      ],
-      "type": "object"
-    },
     "LifecycleEventSpec": {
       "description": "The host lifecycle events of plan 31 §10, as a wire type\n(`Suspending`'s deadline is relative: an `Instant` does not cross\nprocesses).",
       "oneOf": [
@@ -8215,14 +8170,6 @@
             "string",
             "null"
           ]
-        },
-        "left_out": {
-          "default": [],
-          "description": "Changes that a takeover of this node left out since the daemon started: the first\nones, by their place.",
-          "items": {
-            "$ref": "#/$defs/LeftOutStatus"
-          },
-          "type": "array"
         },
         "rows_left_ahead": {
           "description": "Changes of this node that a takeover could not keep in order. Must stay 0.",

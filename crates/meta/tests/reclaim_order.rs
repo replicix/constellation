@@ -98,7 +98,6 @@ fn marker(held: &[(u64, u64)]) -> Vec<LogRecord> {
     let of = |&(prev_epoch, through): &(u64, u64)| LogRecord::TailFollowsThrough {
         prev_epoch,
         through,
-        whole: false,
     };
     held.iter().map(of).collect()
 }

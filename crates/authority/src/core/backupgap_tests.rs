@@ -1628,7 +1628,6 @@ fn shipped(b: &Harness, put: &[(u64, Vec<u8>)]) -> (Vec<u64>, Option<u64>) {
         LogRecord::TailFollowsThrough {
             prev_epoch: 1,
             through,
-            ..
         } => Some(*through),
         _ => None,
     });
