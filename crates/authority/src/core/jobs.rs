@@ -1208,7 +1208,8 @@ impl Core {
             }
             Some(seqs) => {
                 let origins = replica.try_journal_origins(&seqs)?;
-                replica.ack_journal(&seqs, &origins, seq, Some(seg.journal_pos()))?;
+                let segment = Some((seg.journal_pos(), &rows[..]));
+                replica.ack_journal(&seqs, &origins, seq, segment)?;
                 Ok(Some(seqs))
             }
             // (Nothing of a fenced one is in the log. The caller says so.)
@@ -1263,7 +1264,7 @@ impl Core {
             // installs on a state where the name still exists (its
             // create skipped, the inode never materialised: node 1 ended
             // with a dentry to an inode it did not have).
-            self.note_shipped_touches(seq, payload);
+            self.note_shipped_touches(seq, &seg.records);
             tracing::info!(
                 node = self.cfg.node_id,
                 seq,
@@ -1409,7 +1410,7 @@ impl Core {
             // segment that touched the keys (it ships nothing itself);
             // and the table may have changed.
             if !self.dl.mine.is_empty() {
-                self.note_shipped_touches(seq, payload);
+                self.note_shipped_touches(seq, &seg.records);
             }
             // ADR-64 (R4): a successor root learns a delegate's cut from the
             // log; the settles it parked on that generation are answered.
@@ -1682,11 +1683,8 @@ impl Core {
     }
 
     /// Remember what segment `seq` touched (`Core::shipped_touches`).
-    fn note_shipped_touches(&mut self, seq: Seq, payload: &[u8]) {
-        let Ok(seg) = segment::decode(payload) else {
-            return;
-        };
-        let touches = constellation_meta::replay::TouchSet::from_records(seg.records.iter());
+    fn note_shipped_touches(&mut self, seq: Seq, records: &[LogRecord]) {
+        let touches = constellation_meta::replay::TouchSet::from_records(records.iter());
         self.shipped_touches.push_back((seq, touches));
         while self.shipped_touches.len() > super::SHIPPED_TOUCH_WINDOW {
             if let Some((old, _)) = self.shipped_touches.pop_front() {
@@ -1707,16 +1705,17 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> Result<(), String> {
+        // (The segment that this node encoded itself. One that does not decode is a bug: nothing
+        // of it counts as shipped then.)
+        let records = segment::decode(&payload)
+            .map_err(|e| e.to_string())?
+            .records;
+        let pos = JournalPos {
+            epoch,
+            jseq: through,
+        };
         replica
-            .ack_journal(
-                seqs,
-                origins,
-                seq,
-                Some(JournalPos {
-                    epoch,
-                    jseq: through,
-                }),
-            )
+            .ack_journal(seqs, origins, seq, Some((pos, &records)))
             .map_err(|e| e.to_string())?;
         if !atime_inos.is_empty() {
             let _ = replica.clear_atime(atime_inos);
@@ -1730,7 +1729,7 @@ impl Core {
             self.ship.shipped_since_publish += 1;
         }
         self.stats.segments_shipped += 1;
-        self.note_shipped_touches(seq, &payload);
+        self.note_shipped_touches(seq, &records);
         // Plan 30 §M9: these rows are durable in the log (`ack=s3`'s
         // acknowledgements, and a backup's, wait for exactly this).
         self.note_shipped_in(epoch, seqs, through);

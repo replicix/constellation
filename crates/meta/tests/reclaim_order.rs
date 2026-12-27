@@ -1373,7 +1373,8 @@ impl Log {
         if rows.is_empty() {
             meta.ack_own_marker(seq, pos, &tx.records).unwrap();
         } else {
-            meta.ack_shipped(&rows, seq, Some(pos)).unwrap();
+            meta.ack_shipped(&rows, seq, Some((pos, &tx.records)))
+                .unwrap();
         }
         meta.session().advance_rows(seq, Some(pos), &rows);
     }

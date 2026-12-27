@@ -2584,15 +2584,15 @@ fn rows_shipped_ahead_are_known_after_a_restart() {
                 epoch,
                 jseq: through,
             };
-            if shipper {
-                meta.ack_shipped(rows, seq, Some(pos)).unwrap();
-                return;
-            }
             let records: Vec<_> = (rows.iter())
                 .map(|n| LogRecord::Completed {
                     rid: rid(2, 100 * seq + *n),
                 })
                 .collect();
+            if shipper {
+                meta.ack_shipped(rows, seq, Some((pos, &records))).unwrap();
+                return;
+            }
             let origins = vec![(0, 0); rows.len()];
             let none = Default::default();
             meta.apply_segment_rows(seq, epoch, through, rows, &origins, &records, &none)

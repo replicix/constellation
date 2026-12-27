@@ -569,8 +569,8 @@ pub trait Replica {
     /// otherwise.
     fn journal_head_matching(&self, records: &[LogRecord]) -> Result<Option<Vec<u64>>, MetaError>;
     /// The rows `seqs` shipped in segment `at`: delete them, advance the
-    /// applied position (plan 30 §M6: to journal position `pos`, the
-    /// segment's `(epoch, through)`), retire their speculation.
+    /// applied position (plan 30 §M6: to the journal position of `segment`, its
+    /// `(epoch, through)`, given with its records), retire their speculation.
     /// `origins` are those of `seqs` (`journal_origins`), already read by
     /// the caller: once `applied_seq` covers segment `at`, the log carries
     /// them (ADR-69, `SessionState::shipped`).
@@ -579,7 +579,7 @@ pub trait Replica {
         seqs: &[u64],
         origins: &[(u64, u64)],
         at: Seq,
-        pos: Option<JournalPos>,
+        segment: Option<(JournalPos, &[LogRecord])>,
     ) -> Result<(), MetaError>;
     /// The marker of this node's claim, `records`, is segment `at`, which
     /// brings the log to `pos` (`Meta::ack_own_marker`).
@@ -2041,10 +2041,11 @@ impl Replica for Meta {
         seqs: &[u64],
         origins: &[(u64, u64)],
         at: Seq,
-        pos: Option<JournalPos>,
+        segment: Option<(JournalPos, &[LogRecord])>,
     ) -> Result<(), MetaError> {
         // The position is kept across a restart (see `Meta::open`).
-        Meta::ack_shipped(self, seqs, at, pos)?;
+        Meta::ack_shipped(self, seqs, at, segment)?;
+        let pos = segment.map(|(pos, _)| pos);
         // The rows this holder shipped are in the log as a subscriber's
         // segment names them: those above `pos` (shipped ahead of a held
         // one) read as carried after the epoch moves on, when this node
@@ -3496,10 +3497,11 @@ mod tests {
         let txs = meta.journal_txs_from(1, 1000).unwrap();
         assert_eq!(txs.len(), 3);
         let rows = |i: usize| (txs[i].first..=txs[i].last).collect::<Vec<u64>>();
-        let at = |jseq| Some(JournalPos { epoch: 1, jseq });
-        Replica::ack_journal(&meta, &rows(0), &[], 1, at(txs[0].last)).unwrap();
+        let jseq = txs[0].last;
+        let at = |i: usize| Some((JournalPos { epoch: 1, jseq }, &txs[i].records[..]));
+        Replica::ack_journal(&meta, &rows(0), &[], 1, at(0)).unwrap();
         // The third ships ahead of the second, which stays held.
-        Replica::ack_journal(&meta, &rows(2), &[], 2, at(txs[0].last)).unwrap();
+        Replica::ack_journal(&meta, &rows(2), &[], 2, at(2)).unwrap();
         assert!(Replica::row_in_log(&meta, 1, txs[2].last));
         meta.session()
             .advance(3, Some(JournalPos { epoch: 2, jseq: 0 }));

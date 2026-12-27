@@ -203,28 +203,30 @@ impl Meta {
         pos: crate::session::JournalPos,
         records: &[LogRecord],
     ) -> Result<(), MetaError> {
-        self.ack_segment(&[], applied_seq, Some(pos), Some(records))
+        self.ack_segment(&[], applied_seq, Some((pos, records)), true)
     }
 
-    /// [`Self::ack_journal_rows_at`] for a shipped segment that brings the
-    /// log to `pos`. The two positions move together, as at a replica that
-    /// applies the segment: a commit read between them would name an epoch
-    /// older than its segment's.
+    /// [`Self::ack_journal_rows_at`] for a shipped segment, given by where it
+    /// brings the log and by its records. What the log has of a row ahead of
+    /// its position is taken from these, whether or not the journal still has
+    /// the row. The two positions move together, as at a replica that applies
+    /// the segment: a commit read between them would name an epoch older than
+    /// its segment's.
     pub fn ack_shipped(
         &self,
         journal_seqs: &[u64],
         applied_seq: u64,
-        pos: Option<crate::session::JournalPos>,
+        segment: Option<(crate::session::JournalPos, &[LogRecord])>,
     ) -> Result<(), MetaError> {
-        self.ack_segment(journal_seqs, applied_seq, pos, None)
+        self.ack_segment(journal_seqs, applied_seq, segment, false)
     }
 
     fn ack_segment(
         &self,
         journal_seqs: &[u64],
         applied_seq: u64,
-        pos: Option<crate::session::JournalPos>,
-        own_marker: Option<&[LogRecord]>,
+        segment: Option<(crate::session::JournalPos, &[LogRecord])>,
+        own_marker: bool,
     ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         // Under the write lock: a row this transaction does not see is
@@ -233,20 +235,21 @@ impl Meta {
         // Whether rows change an entry would take reading them. A marker
         // counts as at a replica that applies it.
         let changes = !journal_seqs.is_empty()
-            || own_marker.is_none_or(|m| m.iter().any(LogRecord::changes_an_entry));
+            || !own_marker
+            || segment.is_some_and(|(_, m)| m.iter().any(LogRecord::changes_an_entry));
         if let Some(records) = crate::store::member::shipped_tails(&tx, self, journal_seqs)? {
             crate::store::member::look_for_control_rows_again_tx(&tx, self, &records, &[])?;
             // A tail this node shipped itself, as one it applies.
             crate::store::aside::note_reshipped_tx(&mut tx, self, &records)?;
         }
         self.ack_rows_tx(&mut tx, journal_seqs, applied_seq, changes)?;
-        if let Some(pos) = pos {
-            if let Some(records) = own_marker {
+        if let Some((pos, records)) = segment {
+            if own_marker {
                 crate::store::spec::keep_own_marker_tx(&mut tx, self, applied_seq, pos, records)?;
             }
             crate::store::member::note_epoch_end_tx(&mut tx, self, pos.epoch)?;
             crate::store::note_applied_pos_tx(&mut tx, &self.local, pos)?;
-            crate::store::member::note_ahead_tx(&mut tx, self, pos.epoch, journal_seqs)?;
+            crate::store::member::note_ahead_tx(&mut tx, self, pos.epoch, journal_seqs, records)?;
         }
         // Plan 30 §M5: with nothing left unshipped, no key is behind an
         // unshipped record any more (`Meta::unshipped_overlaps`).

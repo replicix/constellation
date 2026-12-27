@@ -4,8 +4,8 @@
 
 use constellation_fs_core::types::ROOT_INO;
 use constellation_meta::{
-    execute_mutate, BackupTx, FloorPins, GroupOn, LogRecord, MemberTx, Meta, MetaStore, MutateOp,
-    PendingClass, Position, ReadKey, Rid, RowCommit, TouchSet,
+    execute_mutate, BackupTx, FloorPins, GroupOn, JournalPos, LogRecord, MemberTx, Meta, MetaStore,
+    MutateOp, PendingClass, Position, ReadKey, Rid, RowCommit, TouchSet,
 };
 
 const HOLDER: u64 = 1;
@@ -3782,6 +3782,362 @@ fn rows_of_the_journal_an_own_marker_abandons_are_queued_whoever_judges() {
             let (kept, queued) = judged(&meta);
             assert_eq!(&queued, lost, "queued, {at}");
             assert_eq!(kept.len(), 3 - lost.len(), "kept as copies, {at}");
+        }
+    }
+}
+
+// ------------------------------------------------ a row that shipped ahead of a held one
+
+/// Epoch 1's holder held back its row 1-2 and shipped the rows 3-4 and 7-8 ahead of it. The
+/// outcomes of both are trimmed since.
+fn shipped_ahead_and_trimmed(meta: &Meta) {
+    apply_rows(meta, 1, 1, 0, &[3, 4], &created("b", 2));
+    apply_rows(meta, 2, 1, 0, &[7, 8], &created("d", 4));
+    outcomes_trimmed(meta, 3);
+}
+
+/// Epoch 2 says that the requester is done with its requests, and the outcomes go.
+fn outcomes_trimmed(meta: &Meta, seq: u64) {
+    let floor = LogRecord::RequesterFloor {
+        node: 2,
+        incarnation: 1,
+        floor: 9,
+        pins: Vec::new(),
+    };
+    apply_rows(meta, seq, 2, 0, &[], &[floor]);
+    meta.prune_completed(i64::MAX / 2, 0).unwrap();
+    for n in [2, 4] {
+        assert!(meta.completed_outcome(rid(n)).unwrap().is_none());
+    }
+}
+
+fn created(name: &str, n: u64) -> Vec<LogRecord> {
+    vec![create(name, ino(n), 10), completed(rid(n))]
+}
+
+/// The copy of `row` in `epoch`, after the log said what [`shipped_ahead_and_trimmed`] has, and
+/// a restart if `restart`: whether it is kept with its records.
+fn copy_kept(epoch: u64, first: u64, row: Vec<LogRecord>, restart: bool) -> bool {
+    let last = first + row.len() as u64 - 1;
+    copy_at_kept(epoch, (first, last), row, restart)
+}
+
+fn copy_at_kept(epoch: u64, place: (u64, u64), row: Vec<LogRecord>, restart: bool) -> bool {
+    let (first, last) = place;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("meta.db");
+    let mut meta = Meta::open(&path).unwrap();
+    shipped_ahead_and_trimmed(&meta);
+    if restart {
+        meta.sync().unwrap();
+        drop(meta);
+        meta = Meta::open(&path).unwrap();
+    }
+    let row = mtx(first, last, RowCommit::ROOT_GROUP, row);
+    meta.member_copy_put_rows(epoch, 1, &[row]).unwrap();
+    // (A copy of a row that this node never ran holds no read of its names.)
+    assert!(!meta.member_copy_touches(&[ReadKey::Dentry(ROOT_INO, "b".into())]));
+    has_records_at(&meta, epoch, first)
+}
+
+fn has_records_at(meta: &Meta, epoch: u64, first: u64) -> bool {
+    let copy = meta.member_copy_rows(epoch).unwrap();
+    copy.is_some_and(|(_, rows)| {
+        rows.iter()
+            .any(|r| r.tx.first == first && !r.tx.records.is_empty())
+    })
+}
+
+/// Fails before: the copy stayed for good, as nothing of epoch 1 reaches the row any more, and
+/// the node could not leave the cluster ("holders of lease epochs 1 ...").
+#[test]
+fn a_row_that_shipped_ahead_needs_no_copy_once_its_outcome_is_trimmed() {
+    for restart in [false, true] {
+        assert!(
+            !copy_kept(1, 3, created("b", 2), restart),
+            "restart {restart}"
+        );
+        assert!(
+            !copy_kept(1, 7, created("d", 4), restart),
+            "restart {restart}"
+        );
+        // The next holder had taken it over, and its copy names the row's first place.
+        let mut again = vec![LogRecord::TailOf {
+            epoch: 1,
+            jseq: 3,
+            last: 4,
+        }];
+        again.extend(created("b", 2));
+        assert!(!copy_kept(2, 5, again, restart), "restart {restart}");
+    }
+}
+
+/// A holder that lost the end of its journal gives numbers out again: the log has another row
+/// under these.
+#[test]
+fn the_copy_of_another_row_with_the_numbers_of_one_shipped_ahead_stays() {
+    for restart in [false, true] {
+        let others = [
+            // Another request; the same one with another change; a row that answers nobody.
+            created("b", 3),
+            created("c", 2),
+            vec![create("b", ino(2), 10), create("c", ino(3), 10)],
+        ];
+        for other in others {
+            assert!(copy_kept(1, 3, other.clone(), restart), "{other:?}");
+        }
+    }
+}
+
+/// A node made its copy from the answer to its own request: that lacks the outcome. It is the
+/// same row all the same, and another change without an outcome is not.
+#[test]
+fn a_copy_without_the_outcome_goes_with_the_row_that_shipped_ahead() {
+    for restart in [false, true] {
+        for (copy, kept) in [
+            (vec![create("b", ino(2), 10)], false),
+            (vec![create("b", ino(3), 10)], true),
+            (vec![completed(rid(3))], true),
+            (
+                vec![LogRecord::InboxAck {
+                    epoch: 1,
+                    node: 2,
+                    n: 1,
+                    i: 0,
+                }],
+                true,
+            ),
+        ] {
+            let is = copy_at_kept(1, (3, 4), copy.clone(), restart);
+            assert_eq!(is, kept, "{copy:?}, restart {restart}");
+        }
+    }
+}
+
+/// Only what the log has: not the held row, not one between two that shipped ahead, and not one
+/// of which it has a part.
+#[test]
+fn the_copy_of_a_row_that_did_not_ship_ahead_stays() {
+    for restart in [false, true] {
+        let mut longer = created("b", 2);
+        longer.extend(created("c", 3));
+        for (first, row) in [
+            (1, created("a", 1)),
+            (3, longer),
+            (5, created("c", 3)),
+            (9, created("e", 5)),
+        ] {
+            assert!(copy_kept(1, first, row, restart), "row {first}");
+        }
+    }
+}
+
+/// The log does not tell where one row ends and the next begins: whatever a copy takes for the
+/// row goes if the log has just that under its numbers. A row with nothing but an `InboxAck`, and
+/// a refusal with another row's `InboxAck` behind it, stayed before.
+#[test]
+fn the_copy_of_any_part_of_what_shipped_ahead_goes() {
+    let ack = LogRecord::InboxAck {
+        epoch: 1,
+        node: 2,
+        n: 1,
+        i: 0,
+    };
+    let mut all = created("b", 2);
+    all.push(ack.clone());
+    for (first, copy) in [(3, created("b", 2)), (3, all.clone()), (5, vec![ack])] {
+        let meta = Meta::open_in_memory().unwrap();
+        apply_rows(&meta, 1, 1, 0, &[3, 4, 5], &all);
+        outcomes_trimmed(&meta, 2);
+        let last = first + copy.len() as u64 - 1;
+        let copy = mtx(first, last, RowCommit::ROOT_GROUP, copy);
+        meta.member_copy_put_rows(1, 1, &[copy]).unwrap();
+        assert!(!has_records_at(&meta, 1, first));
+    }
+}
+
+/// What a row was is known as long as its number is: until the position passes it, at a replica
+/// and at the node that shipped it, after a restart or not.
+#[test]
+fn a_row_shipped_ahead_is_forgotten_when_the_position_passes_it() {
+    for (shipper, restart) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.db");
+        // The holder's rows 1-2, 3-4 and 5-6. A replica gets them by segments only.
+        let holder = match shipper {
+            true => Meta::open(&path).unwrap(),
+            false => Meta::open_in_memory().unwrap(),
+        };
+        holder.set_holder_epoch(1);
+        for (n, name) in [(1, "a"), (2, "b"), (3, "c")] {
+            holder_create(&holder, RowCommit::ROOT_GROUP, name, n, n);
+        }
+        let of_holder = holder.journal_txs_from(1, 10).unwrap();
+        drop(holder);
+        let ship = |meta: &Meta, seq: u64, tx: usize, through: u64| {
+            let tx = &of_holder[tx];
+            let rows: Vec<u64> = (tx.first..=tx.last).collect();
+            if shipper {
+                let at = JournalPos {
+                    epoch: 1,
+                    jseq: through,
+                };
+                meta.ack_shipped(&rows, seq, Some((at, &tx.records)))
+                    .unwrap();
+            } else {
+                apply_rows(meta, seq, 1, through, &rows, &tx.records);
+            }
+        };
+        let noted = |meta: &Meta| {
+            let rows = of_holder.iter().flat_map(|tx| &tx.records);
+            let has = |(n, rec): &(u64, &LogRecord)| {
+                let hash = blake3::hash(&rec.to_postcard().unwrap()).to_hex();
+                let key = format!("member_ahead_row:1:{n:020}:{hash}");
+                meta.kv_get(&key).unwrap().is_some()
+            };
+            let noted = (1..).zip(rows).filter(has).map(|(n, _)| n);
+            noted.collect::<Vec<u64>>()
+        };
+        let mut meta = Meta::open(&path).unwrap();
+        ship(&meta, 1, 1, 0);
+        ship(&meta, 2, 2, 0);
+        assert_eq!(noted(&meta), [3, 4, 5, 6], "shipper {shipper}");
+        if restart {
+            meta.sync().unwrap();
+            drop(meta);
+            meta = Meta::open(&path).unwrap();
+        }
+        ship(&meta, 3, 0, 6);
+        assert!(
+            noted(&meta).is_empty(),
+            "shipper {shipper}, restart {restart}"
+        );
+    }
+}
+
+/// The node that ships the rows itself knows them too, and one whose store was rebuilt from the
+/// log. Fails before, as above.
+#[test]
+fn a_shipper_and_a_rebuilt_store_know_what_shipped_ahead() {
+    let shipper = Meta::open_in_memory().unwrap();
+    shipper.set_holder_epoch(1);
+    holder_create(&shipper, RowCommit::ROOT_GROUP, "a", 1, 1);
+    holder_create(&shipper, RowCommit::ROOT_GROUP, "b", 2, 2);
+    let row = shipper.journal_txs_from(1, 10).unwrap().remove(1);
+    let numbers: Vec<u64> = (row.first..=row.last).collect();
+    let at = JournalPos { epoch: 1, jseq: 0 };
+    shipper
+        .ack_shipped(&numbers, 1, Some((at, &row.records)))
+        .unwrap();
+
+    let rebuilt = Meta::open_in_memory().unwrap();
+    let side = Meta::open_in_memory().unwrap();
+    apply_rows(&side, 1, 1, 0, &numbers, &row.records);
+    rebuilt
+        .replace_ns_from_rebuilt(&side, &Default::default())
+        .unwrap();
+
+    for meta in [shipper, rebuilt] {
+        outcomes_trimmed(&meta, 2);
+        for (records, kept) in [(&row.records, false), (&created("c", 3), true)] {
+            let copy = mtx(row.first, row.last, RowCommit::ROOT_GROUP, records.clone());
+            meta.member_copy_put_rows(1, 1, &[copy]).unwrap();
+            assert_eq!(has_records_at(&meta, 1, row.first), kept);
+        }
+    }
+}
+
+/// A holder that lost the end of its journal gives the numbers of a row that shipped ahead out
+/// again. The takeover re-ships the row that has them now, and what the store keeps of the first
+/// one does not mix with it: once the outcomes are trimmed, no later takeover ships it again.
+#[test]
+fn a_re_shipped_row_is_known_although_another_with_its_number_shipped_ahead() {
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 1, 0, &[3, 4], &created("b", 2));
+    let longer = vec![
+        create("d", ino(4), 10),
+        create("e", ino(5), 10),
+        completed(rid(4)),
+    ];
+    let mut again = vec![LogRecord::TailOf {
+        epoch: 1,
+        jseq: 3,
+        last: 5,
+    }];
+    again.extend(longer.clone());
+    apply_rows(&meta, 2, 2, 4, &[1, 2, 3, 4], &again);
+    let known = meta.kv_get("member_reshipped:1:3").unwrap();
+    let alone = Meta::open_in_memory().unwrap();
+    apply_rows(&alone, 1, 2, 4, &[1, 2, 3, 4], &again);
+    assert!(known.is_some());
+    assert_eq!(known, alone.kv_get("member_reshipped:1:3").unwrap());
+}
+
+/// The node that shipped a row ahead knows it by the segment that it uploaded, and needs no row of
+/// its journal for that.
+#[test]
+fn a_shipper_knows_a_row_ahead_by_the_segment_that_it_uploaded() {
+    let meta = Meta::open_in_memory().unwrap();
+    let at = JournalPos { epoch: 1, jseq: 0 };
+    let row = created("b", 2);
+    meta.ack_shipped(&[3, 4], 1, Some((at, &row))).unwrap();
+    outcomes_trimmed(&meta, 2);
+    let copy = mtx(3, 4, RowCommit::ROOT_GROUP, row);
+    meta.member_copy_put_rows(1, 1, &[copy]).unwrap();
+    assert!(!has_records_at(&meta, 1, 3));
+}
+
+/// Two rows had the same numbers, and the log has both ahead of a held one: the copy of either
+/// goes, and that of a third one stays.
+#[test]
+fn two_rows_with_the_same_numbers_that_both_shipped_ahead_need_no_copy() {
+    for (row, kept) in [
+        (created("b", 2), false),
+        (created("d", 4), false),
+        (created("c", 3), true),
+    ] {
+        let meta = Meta::open_in_memory().unwrap();
+        apply_rows(&meta, 1, 1, 0, &[3, 4], &created("b", 2));
+        apply_rows(&meta, 2, 1, 0, &[3, 4], &created("d", 4));
+        outcomes_trimmed(&meta, 3);
+        let copy = mtx(3, 4, RowCommit::ROOT_GROUP, row);
+        meta.member_copy_put_rows(1, 1, &[copy]).unwrap();
+        assert_eq!(has_records_at(&meta, 1, 3), kept);
+    }
+}
+
+/// An `Atime` that rides along behind the rows has no number, and one among them has. If the
+/// numbers and the rows of a segment do not match, it is applied and acknowledged all the same,
+/// and the copy stays.
+#[test]
+fn a_row_ahead_is_known_whatever_access_times_its_segment_has() {
+    let atime = LogRecord::Atime {
+        ino: ino(2),
+        atime_ns: 11,
+        time_ns: 11,
+    };
+    let at = JournalPos { epoch: 1, jseq: 0 };
+    let row = created("b", 2);
+    let among = vec![row[0].clone(), atime.clone(), row[1].clone()];
+    let mut behind = row.clone();
+    behind.push(atime);
+    for (last, segment, copy, kept) in [
+        (4, &behind, &row, false),
+        (5, &among, &among, false),
+        (5, &row, &among, true),
+    ] {
+        for shipper in [false, true] {
+            let meta = Meta::open_in_memory().unwrap();
+            let rows: Vec<u64> = (3..=last).collect();
+            if shipper {
+                meta.ack_shipped(&rows, 1, Some((at, segment))).unwrap();
+            } else {
+                apply_rows(&meta, 1, 1, 0, &rows, segment);
+            }
+            outcomes_trimmed(&meta, 2);
+            let copy = mtx(3, last, RowCommit::ROOT_GROUP, copy.clone());
+            meta.member_copy_put_rows(1, 1, &[copy]).unwrap();
+            assert_eq!(has_records_at(&meta, 1, 3), kept, "{segment:?} {shipper}");
         }
     }
 }

@@ -227,6 +227,17 @@ fn every_kind_of_tail_and_stream_row_is_carried() {
     }
 }
 
+/// One for each row that ever shipped ahead in an epoch that ended: only this node's copies
+/// are asked against them, and no commit grows by them.
+#[test]
+fn the_hash_of_a_row_that_shipped_ahead_is_not_carried() {
+    let a = Meta::open_in_memory().expect("open");
+    let bare = publish(&a, None);
+    a.kv_set("member_ahead_row:3:00000000000000000009:0", "1")
+        .expect("set");
+    assert_eq!(publish(&a, None), bare);
+}
+
 /// A delegate's stream reaches as far as the log has it, not as far as the
 /// root has appended it; and a generation is over once the log ends it.
 #[test]
@@ -623,8 +634,8 @@ fn what_the_log_has_is_kept_over_a_later_row() {
     assert_eq!(b.void_cut(gen).expect("read"), Some(6));
 
     let pos = |epoch, jseq| crate::session::JournalPos { epoch, jseq };
-    a.ack_shipped(&[], 2, Some(pos(3, 5))).expect("ack");
-    a.ack_shipped(&[], 3, Some(pos(2, 90))).expect("ack");
+    a.ack_shipped(&[], 2, Some((pos(3, 5), &[]))).expect("ack");
+    a.ack_shipped(&[], 3, Some((pos(2, 90), &[]))).expect("ack");
     assert_eq!(a.applied_pos().expect("read"), Some(pos(3, 5)));
 }
 

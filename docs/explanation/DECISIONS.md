@@ -13217,6 +13217,25 @@ named as a re-ship (`TailOf`) or that lies at or below what the log has of its
 delegate's stream. If the ranges cannot be read, the takeover fails
 and is tried again: unreadable is never "not in the log".
 
+A node that keeps a copy of a row that shipped ahead drops it, also once the
+row's outcome is trimmed. The number alone is not enough for that: a holder that
+lost the end of its journal gives numbers out again. So the store also keeps the
+hash of each row that shipped ahead (`member_ahead_row:{epoch}:{seq}:{hash}`),
+until the epoch's position passes it. The node that ships a segment takes the
+hashes from the segment, so they do not depend on what its journal still has.
+Only this node's copies are asked against them: a takeover does not read them,
+and a commit does not carry them. The copy goes if the log has its records under
+its numbers. One that a node made from the answer to its own request can lack
+the outcome, an inbox position or an access time; what it has decides. A copy
+that cannot be shown to be the same row stays, and so does any at a node that
+loaded a commit from after the row. The hashes of an epoch that ended above its
+position stay for good.
+
+With 1 million rows ahead of a held one, a commit carries what it did before;
+the store is 289 instead of 209 MB; and when the position passes all of them at
+once, that one transaction holds the writer lock for 1.2 s and takes up to 200
+MB more memory (0.12 s for 100,000 rows).
+
 A store that was loaded from a commit without these facts does not know what
 came before: `status` says so, and a takeover warns.
 

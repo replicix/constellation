@@ -237,6 +237,49 @@ fn ahead_key(epoch: u64, first: u64) -> String {
     format!("member_ahead:{epoch}:{first:020}")
 }
 
+// - `member_ahead_row:{e}:{seq:020}:{blake3 of the record}`: one of those rows. The hash tells it
+//   from another one with the same number, which a holder that lost the end of its journal gives
+//   out again. For the copies of this node alone ([`row_in_applied_log_tx`]): a takeover does not
+//   read it, a commit does not carry it (`facts::CARRIED`), and a store without it keeps the copy.
+//   Removed with the range; those of an epoch that ended above its position stay.
+fn ahead_row_key(epoch: u64, seq: u64, rec: &LogRecord) -> Result<String, MetaError> {
+    Ok(format!(
+        "{}:{}",
+        ahead_row_from(epoch, seq),
+        record_hash(rec)?
+    ))
+}
+
+fn record_hash(rec: &LogRecord) -> Result<String, MetaError> {
+    Ok(blake3::hash(&rec.to_postcard()?).to_hex().to_string())
+}
+
+/// Where the [`ahead_row_key`]s of `seq` begin.
+fn ahead_row_from(epoch: u64, seq: u64) -> String {
+    format!("member_ahead_row:{epoch}:{seq:020}")
+}
+
+/// The number and the hash of an [`ahead_row_key`].
+fn ahead_row_of(key: &[u8]) -> Result<(u64, String), MetaError> {
+    let key = fact_text(key)?;
+    let mut parts = key.rsplit(':');
+    let hash = parts.next().unwrap_or_default().to_string();
+    let seq = parts.next().unwrap_or_default();
+    Ok((fact_number("member_ahead_row", seq.as_bytes())?, hash))
+}
+
+/// The keys of the [`ahead_row_key`]s of `first..=last`.
+fn ahead_rows_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    (first, last): (u64, u64),
+) -> Result<Vec<fjall::UserKey>, MetaError> {
+    let keys = ahead_row_from(epoch, first)..ahead_row_from(epoch, last.saturating_add(1));
+    let keys = r.range(&meta.local, keys).map(fjall::Guard::key);
+    Ok(keys.collect::<Result<_, _>>()?)
+}
+
 /// The `(first, last)` of a row under a key that ends with the zero-padded `first`.
 fn numbers_of(k: &[u8], v: &[u8]) -> Result<(u64, u64), MetaError> {
     let number = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
@@ -246,13 +289,15 @@ fn numbers_of(k: &[u8], v: &[u8]) -> Result<(u64, u64), MetaError> {
         .ok_or_else(|| MetaError::Invalid("a range of an epoch's rows in the log".into()))
 }
 
-/// The log carried `rows` of `epoch`'s own journal (see [`ahead_key`]). After the applied
-/// position has been noted.
+/// The log carried `rows` of `epoch`'s own journal (see [`ahead_key`]) in a segment with
+/// `records`: these rows, and behind them any `Atime` that rode along and has no number. After the
+/// applied position has been noted.
 pub(crate) fn note_ahead_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
     epoch: u64,
     rows: &[u64],
+    records: &[LogRecord],
 ) -> Result<(), MetaError> {
     let applied = super::applied_pos_at(&*tx, &meta.local)?;
     let Some(pos) = applied.filter(|p| p.epoch == epoch) else {
@@ -264,12 +309,34 @@ pub(crate) fn note_ahead_tx(
         ahead_key(epoch, 0).into_bytes()..=ahead_key(epoch, pos.jseq).into_bytes(),
     ) {
         let (k, v) = guard.into_inner()?;
-        if numbers_of(&k, &v)?.1 <= pos.jseq {
-            passed.push(k);
+        let (first, last) = numbers_of(&k, &v)?;
+        if last <= pos.jseq {
+            passed.push((k, first, last));
         }
     }
-    for k in passed {
+    for (k, first, last) in passed {
         tx.remove(&meta.local, k);
+        for k in ahead_rows_tx(&*tx, meta, epoch, (first, last))? {
+            tx.remove(&meta.local, k);
+        }
+    }
+    if rows.iter().all(|row| *row <= pos.jseq) {
+        return Ok(());
+    }
+    let (numbered, rest) = records.split_at(rows.len().min(records.len()));
+    if numbered.len() == rows.len() && rest.iter().all(|r| matches!(r, LogRecord::Atime { .. })) {
+        for (seq, rec) in rows.iter().zip(numbered) {
+            if *seq > pos.jseq {
+                kv_set_tx(tx, &meta.local, &ahead_row_key(epoch, *seq, rec)?, "1");
+            }
+        }
+    } else {
+        tracing::warn!(
+            epoch,
+            rows = rows.len(),
+            records = records.len(),
+            "a segment's rows and their numbers do not match: this node keeps its copies of them"
+        );
     }
     let mut ahead: Vec<u64> = rows.iter().copied().filter(|r| *r > pos.jseq).collect();
     ahead.sort_unstable();
@@ -716,8 +783,7 @@ fn row_carried_tx(
     if row.tx.records.is_empty() {
         return Ok(false);
     }
-    let ident = tail_identity(&row.tx.records).unwrap_or((epoch, row.tx.first));
-    row_in_applied_log_tx(r, meta, ident, &row.tx.records)
+    row_in_applied_log_tx(r, meta, epoch, (row.tx.first, row.tx.last), &row.tx.records)
 }
 
 /// Whether the log says a row of `epoch`'s tail needs no copy: it is carried
@@ -765,8 +831,8 @@ fn log_settled_backup_tx(
     // (A record-less hole is not judged by an identity: it holds nothing, but
     // it keeps the copy contiguous below a row with records that stays, so
     // [`sweep_settled_holes_tx`] retires it once none stays above it.)
-    let carried =
-        !row.records.is_empty() && row_in_applied_log_tx(r, meta, (ie, ij), &row.records)?;
+    let carried = !row.records.is_empty()
+        && row_in_applied_log_tx(r, meta, epoch, (first, last), &row.records)?;
     if carried {
         return Ok(Some(false));
     }
@@ -852,24 +918,23 @@ fn below_settled_floor_tx(
         && (ie == epoch || end_told_tx(r, meta, epoch, also)?))
 }
 
-/// Whether the log this replica applied carries row `ident` of `epoch`'s
-/// tenure, ending at `last`, whose records are `records`: shipped by its own
-/// epoch (at or below the applied position of that epoch, or of
-/// `member_shipped`), or carried by a re-ship ([`row_in_applied_log_tx`]). A
+/// Whether the log this replica applied carries the row `records` at `place`
+/// (first and last seq) of `epoch`'s tenure: shipped by its own epoch (at or
+/// below the applied position of that epoch, or of `member_shipped`), or
+/// above that as [`row_in_applied_log_tx`] tells. A
 /// committed requester or subscriber entry a namespace rebuild finds is
 /// retired by it rather than redone over a namespace that holds it already.
 pub(crate) fn log_carries_tx(
     r: &impl Readable,
     meta: &Meta,
     epoch: u64,
-    ident: (u64, u64),
-    last: u64,
+    place: (u64, u64),
     records: &[LogRecord],
 ) -> Result<bool, MetaError> {
-    if log_passed_tx(r, meta, epoch, last)? {
+    if log_passed_tx(r, meta, epoch, place.1)? {
         return Ok(true);
     }
-    row_in_applied_log_tx(r, meta, ident, records)
+    row_in_applied_log_tx(r, meta, epoch, place, records)
 }
 
 /// Whether the holder of `epoch` shipped the row `first..=last` of its journal: up to its position
@@ -957,9 +1022,57 @@ pub(crate) fn log_named_tx(
     Ok(kv_get_tx(r, &meta.local, &named_key(ident.0, ident.1))?.is_some())
 }
 
-/// Whether the log this replica applied carries the transaction `records`
-/// (identity `ident`) as a re-ship, by an exact test: the log named exactly
-/// this identity (`member_named`), or the log's own outcome for every rid the
+/// Whether a holder shipped the row `records`, `place` (first and last) of `epoch`'s journal, or
+/// the place in the journal that first held it (its `TailOf`), ahead of one that it held back: the
+/// log has every number of it, and there the records of it ([`ahead_row_key`]). A copy that a node
+/// made from the reply to its own request can lack some ([`crate::BackupTx::same_change`]): those
+/// it has are to be there in their order, and an inbox position or access time is no sign of a
+/// change.
+fn shipped_ahead_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    place: (u64, u64),
+    records: &[LogRecord],
+) -> Result<bool, MetaError> {
+    let named = match records {
+        [LogRecord::TailOf { epoch, jseq, last }, body @ ..] => {
+            Some((*epoch, (*jseq, *last), body))
+        }
+        _ => None,
+    };
+    for (epoch, (first, last), records) in std::iter::once((epoch, place, records)).chain(named) {
+        let mut rows = Vec::new();
+        for key in ahead_rows_tx(r, meta, epoch, (first, last))? {
+            rows.push(ahead_row_of(&key)?);
+        }
+        let numbers = last.saturating_add(1).saturating_sub(first);
+        if rows.chunk_by(|a, b| a.0 == b.0).count() as u64 != numbers {
+            continue;
+        }
+        let whole = records.len() as u64 == numbers;
+        let tells =
+            |r: &LogRecord| !matches!(r, LogRecord::InboxAck { .. } | LogRecord::Atime { .. });
+        let (mut from, mut found, mut all) = (first, 0, true);
+        for rec in records.iter().filter(|r| whole || tells(r)) {
+            let hash = record_hash(rec)?;
+            match rows.iter().find(|(seq, h)| *seq >= from && *h == hash) {
+                Some((seq, _)) => (from, found) = (seq + 1, found + 1),
+                None => all = false,
+            }
+        }
+        if all && found > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the log this replica applied carries the transaction `records`, at `place` of
+/// `epoch`'s journal, as a re-ship, by an exact test: the log named exactly
+/// its identity (`member_named`), or carried this very transaction ahead of a
+/// row that was held back ([`shipped_ahead_tx`]: the one proof left once
+/// the outcome is trimmed), or has its own outcome for every rid the
 /// transaction decides (a `completed` row at position 0, written only by an
 /// applied segment, never by this node's own journal or a streamed
 /// install; an adopted journal transaction stamps its one rid at its own seq
@@ -973,14 +1086,16 @@ pub(crate) fn log_named_tx(
 fn row_in_applied_log_tx(
     r: &impl Readable,
     meta: &Meta,
-    ident: (u64, u64),
+    epoch: u64,
+    place: (u64, u64),
     records: &[LogRecord],
 ) -> Result<bool, MetaError> {
     let body = match records.first() {
         Some(LogRecord::TailOf { .. }) => &records[1..],
         _ => records,
     };
-    if log_named_tx(r, meta, ident)? {
+    let ident = tail_identity(records).unwrap_or((epoch, place.0));
+    if log_named_tx(r, meta, ident)? || shipped_ahead_tx(r, meta, epoch, place, records)? {
         return Ok(true);
     }
     let mut decided = false;
@@ -1152,6 +1267,10 @@ pub(crate) fn adopt_log_tail_facts_tx(
     }
     for (epoch, range) in ahead {
         note_ahead_range_tx(tx, meta, epoch, range)?;
+    }
+    for guard in side_snap.prefix(&side.local, b"member_ahead_row:") {
+        let (k, v) = guard.into_inner()?;
+        tx.insert(&meta.local, k, v);
     }
     for guard in side_snap.prefix(&side.local, b"member_reshipped:") {
         let (k, v) = guard.into_inner()?;
@@ -2794,7 +2913,7 @@ pub(crate) fn member_rules_tx(
                         || (f.through > 0 && last <= f.through)))
                 || (!row.tx.records.is_empty()
                     && !abandoned.contains(&e)
-                    && log_carries_tx(&*tx, meta, e, ident, last, &row.tx.records)?);
+                    && log_carries_tx(&*tx, meta, e, (first, last), &row.tx.records)?);
             if covered {
                 // (Covered by its seq or identity: its requests' outcomes
                 // say whether the log has this row or another one.)

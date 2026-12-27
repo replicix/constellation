@@ -5522,13 +5522,18 @@ pub(crate) fn reset_for_rebuilt_ns_tx(
                 LiveEntry::Streamed {
                     epoch, ident, last, ..
                 } => {
+                    // (A row that was taken over has a record per number. If one is missing here,
+                    // this is too high, and no note of the log matches.)
+                    let first = match ident {
+                        (e, first) if e == epoch => first,
+                        _ => (last + 1).saturating_sub(row.records.len() as u64),
+                    };
                     rebuilt_pos.is_some_and(|p| p.epoch == epoch && p.jseq >= last)
                         || super::member::log_carries_tx(
                             &*tx,
                             meta,
                             epoch,
-                            ident,
-                            last,
+                            (first, last),
                             &row.records,
                         )?
                 }
@@ -7304,7 +7309,7 @@ impl Meta {
         let changes = records.iter().any(LogRecord::changes_an_entry);
         crate::store::note_applied_seq_tx(&mut tx, &self.local, seq, changes)?;
         crate::store::note_applied_pos_tx(&mut tx, &self.local, seg_pos)?;
-        super::member::note_ahead_tx(&mut tx, self, epoch, rows)?;
+        super::member::note_ahead_tx(&mut tx, self, epoch, rows, records)?;
         let (bytes, files) = staged.raw_delta();
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
         tx.commit()?;
