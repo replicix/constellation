@@ -1372,7 +1372,11 @@ mod tests {
     #[test]
     fn every_removal_of_a_stored_row_is_judged() {
         let files = [
-            ("backup.rs", include_str!("backup.rs"), 0, 8),
+            // Two of backup.rs's inserts are in `make_room_tx` and write spans without records:
+            // what a cut hole has outside the new row, and what stays of a removed span below
+            // it. Each takes a key inside a span that the same transaction has just dropped or
+            // judged (stored spans do not lie over each other), so no row is written over.
+            ("backup.rs", include_str!("backup.rs"), 0, 10),
             ("member.rs", include_str!("member.rs"), 0, 7),
             ("spec.rs", include_str!("spec.rs"), 0, 0),
             ("local.rs", include_str!("local.rs"), 0, 0),
