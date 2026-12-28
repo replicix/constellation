@@ -19431,8 +19431,33 @@ mod pipelined_appends {
         // The next append (a heartbeat) is acknowledged through the tip.
         assert_eq!(append(&mut b, 3, 20, tip + 1, Vec::new()), (tip, false));
         // An earlier candidacy's append that arrives late does not make
-        // its dismissal current again.
-        assert_eq!(append(&mut b, 4, 10, tip + 1, Vec::new()), (tip, false));
+        // its dismissal current again. (ADR-144: it is dropped without an answer.)
+        let late = b.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::BackupAppend {
+                req: OpId(4),
+                epoch: 1,
+                holder: 1,
+                config_version: 2,
+                candidacy: 10,
+                from: tip + 1,
+                txs: Vec::new(),
+                through: 0,
+                sent_ms: 0,
+                expires_ms: 0,
+                clock: 0,
+            },
+        });
+        let acked = |a: &Action| {
+            matches!(
+                a,
+                Action::Send {
+                    msg: PeerMsg::BackupAck { .. },
+                    ..
+                }
+            )
+        };
+        assert!(!late.iter().any(acked), "answered");
         dismiss(&mut b, 10);
         assert!(b.core.bk.role.is_some());
         // The current candidacy's dismissal ends the role.
@@ -56311,6 +56336,51 @@ fn read_then_swap(
     (cas, sent)
 }
 
+/// ADR-144's premise: a number the log has is not given again. A restarted holder takes its
+/// lease again only after it has read the log to the end; a segment of its own with rows its
+/// journal does not have (lost in a power cut) stops it: no lease CAS, so no new change.
+/// Set-up: the lease object names node 1, its cursor is below that segment, its journal is
+/// empty. The same segment from another node does not stop it.
+#[test]
+fn a_holder_whose_journal_ends_below_the_log_takes_no_lease() {
+    for (node, stopped) in [(1, true), (2, false)] {
+        let mut writer = Harness::new(1);
+        writer.hold(1, None);
+        constellation_meta::execute_mutate(&writer.meta, &writer.create("x"), Some(writer.rid(1)))
+            .unwrap();
+        let txs = writer.meta.journal_txs_from(1, usize::MAX).unwrap();
+        let rows: Vec<u64> = (txs[0].first..=txs[0].last).collect();
+        let records = &txs[0].records;
+        let (mut h, own, out) = readopt_started();
+        let segment = crate::segment::encode(node, 3, 0, &rows, &[], records).unwrap();
+        let mut segment = Some((h.core.ship.next_seq, segment));
+        let get = s3_find(&out, |r| matches!(r, S3Op::LeaseGet));
+        let mut out = h.step(Event::S3 {
+            op: get,
+            result: S3Result::LeaseGet(Ok(Some((own, tag())))),
+        });
+        let mut swapped = false;
+        for _ in 0..8 {
+            swapped |= s3_ops(&out)
+                .iter()
+                .any(|(_, r)| matches!(r, S3Op::LeaseSwap { .. }));
+            let next = s3_ops(&out).into_iter().find_map(|(op, r)| match r {
+                S3Op::SegmentRun { .. } => Some((
+                    op,
+                    S3Result::SegmentRun(Ok(segment.take().into_iter().collect())),
+                )),
+                S3Op::SegmentGap { .. } => Some((op, S3Result::SegmentGap(Ok(None)))),
+                _ => None,
+            });
+            let Some((op, result)) = next else { break };
+            out = h.step(Event::S3 { op, result });
+        }
+        assert!(segment.is_none(), "the log was read");
+        assert_eq!(!swapped, stopped, "node {node}");
+        assert!(!stopped || h.core.lease.held.is_none());
+    }
+}
+
 fn has_lease_get(out: &[Action]) -> bool {
     s3_ops(out).iter().any(|(_, r)| matches!(r, S3Op::LeaseGet))
 }
@@ -56373,7 +56443,7 @@ fn a_tail_that_was_left_out_is_not_looked_for_at_the_next_adoption() {
     let txs = holder.meta.journal_txs_from(1, 1000).unwrap();
     let mut h = Harness::new(1);
     for again in 0..2 {
-        assert!(crate::Replica::backup_append(&h.meta, 2, &txs));
+        assert!(h.meta.backup_append(2, &txs).is_ok());
         h.core.bk.role = Some(constellation_meta::BackupRole {
             holder: 2,
             epoch: 2,
@@ -77993,7 +78063,7 @@ mod c1_member_copy {
                 origin,
             })
             .collect();
-        assert!(crate::Replica::backup_append(&h.meta, 1, &txs));
+        assert!(h.meta.backup_append(1, &txs).is_ok());
         let role = constellation_meta::BackupRole {
             holder: 1,
             epoch: 1,
@@ -78085,7 +78155,7 @@ mod c1_member_copy {
         if gap {
             stored.remove(1);
         }
-        assert!(crate::Replica::backup_append(&h.meta, 1, &stored));
+        assert!(h.meta.backup_append(1, &stored).is_ok());
         if log {
             let rows: Vec<u64> = (txs[1].first..=txs[1].last).collect();
             h.meta
@@ -78435,7 +78505,7 @@ mod c1_member_copy {
         });
         let through = txs.last().unwrap().last;
         let mut h = Harness::new(2);
-        assert!(crate::Replica::backup_append(&h.meta, 1, &txs));
+        assert!(h.meta.backup_append(1, &txs).is_ok());
         h.core.bk.tail_through = through;
         h.hold(
             2,
@@ -78492,7 +78562,7 @@ mod c1_member_copy {
         constellation_meta::execute_mutate(&holder.meta, &holder.create("a"), Some(rid)).unwrap();
         let txs = holder.meta.journal_txs_from(1, 1000).unwrap();
         let mut h = Harness::new(2);
-        assert!(crate::Replica::backup_append(&h.meta, 1, &txs));
+        assert!(h.meta.backup_append(1, &txs).is_ok());
         h.core.bk.tail_through = txs.last().unwrap().last;
         h.hold(
             2,
@@ -78542,7 +78612,7 @@ mod c1_member_copy {
         let txs = holder.meta.journal_txs_from(1, 1000).unwrap();
         let mut h = Harness::new(2);
         let mut pass = |tail: &[constellation_meta::BackupTx]| {
-            assert!(crate::Replica::backup_append(&h.meta, 1, tail));
+            assert!(h.meta.backup_append(1, tail).is_ok());
             h.core.bk.tail_through = tail.last().unwrap().last;
             let gate = PendingGate {
                 epoch: 2,
@@ -78612,7 +78682,7 @@ mod c1_member_copy {
             },
         );
         let mut h = Harness::new(3);
-        assert!(crate::Replica::backup_append(&h.meta, 2, &txs));
+        assert!(h.meta.backup_append(2, &txs).is_ok());
         h.meta.set_holder_epoch(3);
         h.core.bk.tail_through = txs[0].last;
         h.core.apply_backup_tail(2, &h.meta).unwrap();
@@ -95259,7 +95329,7 @@ mod kept_fetch {
         assert_eq!((t.epoch, t.through, t.kept), (1, txs[2].last, true));
         h.meta.backup_clear().unwrap();
         let rows: Vec<BackupTx> = stored.iter().map(|i| txs[*i].clone()).collect();
-        assert!(Replica::backup_append(&h.meta, 1, &rows));
+        assert!(h.meta.backup_append(1, &rows).is_ok());
         let out = acquire(&mut h, &sent);
         let _ = win(&mut h, out, &sent);
         (h, txs)

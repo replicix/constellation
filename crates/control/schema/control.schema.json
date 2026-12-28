@@ -5395,6 +5395,13 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "numbers_given_again": {
+          "default": 0,
+          "description": "How often, since this daemon started, a holder that had lost the end of its\njournal gave numbers again for other changes (the old ones are among the entries,\nunless the log has them).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [

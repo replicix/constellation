@@ -2013,6 +2013,9 @@ An entry can also be no loss: the file system may have the change already.
   ends, keep the folder; reading it without a daemon comes with a later version.
 - Compare with the file system and make again what is missing. Nothing does it
   for you.
+- `status.kept_aside.numbers_given_again` above 0: a node that lost the end of
+  its journal in a power cut used the same numbers again, and this node, its
+  backup, kept the old changes.
 - `status.kept_aside.not_yet_judged` counts rows the holder says it shipped that
   this node has not read in the log yet.
 

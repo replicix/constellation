@@ -1072,10 +1072,20 @@ pub(crate) struct BackupState {
     /// The lease read in flight is a restarted backup's probe (not
     /// sealed first): it seals and takes over only an expired lease.
     restart_probe: bool,
-    /// The holder's latest candidacy for `role` this node has had an
-    /// append of (0: none since this process started): a dismissal
-    /// naming another one is stale.
+    /// The holder's bring-up of this node that `role` is in: the candidacy of its latest
+    /// appends (0: no append yet). A dismissal naming another one is stale, and an append
+    /// with another one begins a new bring-up ([`Self::counted`]).
     candidacy: u64,
+    /// The bring-up before this one (0: none): an append of it is late.
+    previous_candidacy: u64,
+    /// The journal seq this bring-up's rows reach, in order, over what the log carries.
+    /// Only up to here does the holder hear that its rows are held: rows stored above it
+    /// are of an earlier bring-up, after which the holder may have lost its journal's end
+    /// and given those numbers to other changes (in memory).
+    pub(crate) counted: u64,
+    /// The holder has to take [`Self::counted`] as it is and send again from there: no
+    /// append of this bring-up has begun at or below the row after it.
+    fresh_due: bool,
     /// What this node has heard of each holder's off-core heartbeat
     /// (`Event::HolderAlive`), as a backup or under `ack=s3`
     /// ([`HolderBeats`]).
@@ -7054,6 +7064,14 @@ impl Core {
             reply(0, true, false, out);
             return;
         }
+        // A late append of the bring-up before this one: no answer.
+        let backed = |r: BackupRole| r.epoch == epoch && r.holder == holder;
+        if candidacy == self.bk.previous_candidacy
+            && candidacy != 0
+            && self.bk.role.is_some_and(backed)
+        {
+            return;
+        }
         // Plan 43 C1-1: this append created the hold (no role for this
         // `(holder, epoch)` before it).
         let mut fresh = false;
@@ -7076,7 +7094,6 @@ impl Core {
                     }
                     self.bk.role = Some(role);
                 }
-                self.bk.candidacy = self.bk.candidacy.max(candidacy);
             }
             Some(role) if role.epoch > epoch => {
                 reply(0, true, false, out);
@@ -7110,8 +7127,10 @@ impl Core {
                 }
                 self.bk.role = Some(role);
                 self.load_hold(epoch, replica);
-                self.bk.candidacy = candidacy;
             }
+        }
+        if candidacy != self.bk.candidacy {
+            self.begin_bring_up(candidacy);
         }
         self.bk.last_heard = now.wait;
         self.bk.restarted = false;
@@ -7139,6 +7158,10 @@ impl Core {
         }
         self.note_logged(through);
         self.prove_hold(epoch, false, replica);
+        // (The holder sends on from what it heard: from here on it needs no telling.)
+        if from_jseq <= self.bk.counted.saturating_add(1) {
+            self.bk.fresh_due = false;
+        }
         self.store_append(epoch, txs, replica);
         // (What it stored may close the gap below rows an earlier process
         // stored, and those the gap below what waits.)
@@ -7146,7 +7169,8 @@ impl Core {
             self.prove_hold(epoch, false, replica);
             self.store_append(epoch, Vec::new(), replica);
         }
-        reply(self.bk.acked, false, fresh, out);
+        let acked = self.bk.acked.min(self.bk.counted);
+        reply(acked, false, fresh || self.bk.fresh_due, out);
         self.arm_backup_watch(now, out);
     }
 
@@ -7154,23 +7178,32 @@ impl Core {
     fn note_logged(&mut self, through: u64) {
         self.bk.logged = self.bk.logged.max(through);
         self.bk.acked = self.bk.acked.max(through);
+        self.bk.counted = self.bk.counted.max(through);
     }
 
     /// Stores what of `txs`, and of the transactions waiting for a gap to
-    /// close, continues `acked`, and raises `acked` over it; the rest waits.
+    /// close, continues `counted`, and raises `counted` and `acked` over it; the rest waits.
     /// So does what ends below a tail not shown yet to continue the log: the
     /// rows between may have shipped, and it would leave a gap there.
     pub(crate) fn store_append(&mut self, epoch: Epoch, txs: Vec<BackupTx>, replica: &dyn Replica) {
-        let mut reach = self.bk.acked;
+        let counted = self.bk.counted;
+        // A hole that begins among what is counted begins after it.
+        let above = |mut t: BackupTx| {
+            if t.records.is_empty() {
+                t.first = t.first.max(counted.saturating_add(1));
+            }
+            t
+        };
+        let mut reach = counted;
         let mut store: Vec<BackupTx> = Vec::new();
         for t in txs {
-            if t.last <= self.bk.logged {
-                // An append overtaken by the one that said these shipped.
+            if t.last <= counted {
+                // Sent before, or overtaken by the append that said these shipped.
                 continue;
             }
             if t.first <= reach.saturating_add(1) {
                 reach = reach.max(t.last);
-                store.push(t);
+                store.push(above(t));
             } else {
                 self.stats.backup_ahead_waits += 1;
                 self.bk.held.insert(t.first, t);
@@ -7183,7 +7216,7 @@ impl Core {
             let t = next.remove();
             if t.last > reach {
                 reach = t.last;
-                store.push(t);
+                store.push(above(t));
             }
         }
         let joins = self.bk.hold == HoldProof::Joined
@@ -7195,25 +7228,27 @@ impl Core {
             self.bk.held.extend(store.drain(..).map(|t| (t.first, t)));
         }
         if let Some(first) = store.iter().map(|t| t.first).min() {
-            let stored = if first <= self.bk.stored.saturating_add(1) {
-                replica.backup_append(epoch, &store)
-            } else {
-                // The log carried `acked` past what is stored: rows a failed
-                // trim left below must not end up under a gap.
-                matches!(
-                    replica.backup_append_contiguous(epoch, &store),
-                    Some(constellation_meta::TailAppend::Held)
-                )
-            };
+            // (The log may have carried `acked` past what is stored: rows a failed trim
+            // left below must not end up under a gap.)
+            let without_gap = first > self.bk.stored.saturating_add(1);
             // (Not stored: answered short, and the holder sends it again.)
-            if stored {
+            if let Some(stored) = replica.backup_append_above(epoch, &store, without_gap) {
                 self.stats.backup_persisted += store.len() as u64;
-                self.bk.acked = reach;
+                self.bk.counted = reach;
                 let end = store.iter().map(|t| t.last).max().unwrap_or(0);
-                self.bk.stored = self.bk.stored.max(end);
+                if let Some(given) = stored.given_again {
+                    self.note_numbers_given_again(epoch, given);
+                    // (Nothing is stored past this batch any more.)
+                    self.bk.acked = reach;
+                    self.bk.stored = end;
+                    self.bk.past_gap = 0;
+                } else {
+                    self.bk.acked = self.bk.acked.max(reach);
+                    self.bk.stored = self.bk.stored.max(end);
+                }
             }
         }
-        let floor = self.bk.acked;
+        let floor = self.bk.counted;
         self.bk.held.retain(|_, t| t.last > floor);
         // No more than the holder has in flight; the highest go first (the
         // lowest are the next to be stored).
@@ -7227,6 +7262,42 @@ impl Core {
         }
     }
 
+    /// The holder gave numbers again that this node holds for other changes. (Said once
+    /// per bring-up by itself: nothing of an earlier one is stored past them after.)
+    fn note_numbers_given_again(&mut self, epoch: Epoch, given: constellation_meta::NumbersGiven) {
+        self.stats.numbers_given_again += 1;
+        tracing::error!(
+            node = self.cfg.node_id,
+            "node {} gave numbers of its journal again after it lost its end: epoch {epoch} from \
+             number {}, {} changes held here are kept aside (`constellation kept-aside`); keep \
+             this node's state folder",
+            self.bk.role.map_or(0, |r| r.holder),
+            given.from,
+            given.kept,
+        );
+    }
+
+    /// Nothing of the holder's stream is counted yet: the next append begins a bring-up.
+    fn forget_bring_up(&mut self) {
+        self.bk.candidacy = 0;
+        self.bk.previous_candidacy = 0;
+        self.bk.counted = 0;
+        self.bk.fresh_due = false;
+    }
+
+    /// The first append under `candidacy`: what waits is of the bring-up before, and so is
+    /// what is stored, as far as the log does not carry it. (Counting up to `logged` takes
+    /// for granted that the holder gives no number again that the log has; ADR-144 says on what
+    /// that rests and names the `DropHeld` exception.)
+    fn begin_bring_up(&mut self, candidacy: u64) {
+        self.bk.previous_candidacy = self.bk.candidacy;
+        // (Set, not raised: a clock set back over a power cut gives a smaller one.)
+        self.bk.candidacy = candidacy;
+        self.bk.held.clear();
+        self.bk.counted = self.bk.logged;
+        self.bk.fresh_due = true;
+    }
+
     /// The hold of the role's `epoch` begins from the store: at a start, or
     /// with the role.
     fn load_hold(&mut self, epoch: Epoch, replica: &dyn Replica) {
@@ -7234,6 +7305,7 @@ impl Core {
         self.bk.logged = 0;
         self.bk.stored = 0;
         self.bk.held.clear();
+        self.forget_bring_up();
         self.bk.hold = HoldProof::Unproven;
         self.bk.unjoined = None;
         self.bk.past_gap = 0;
@@ -7248,6 +7320,7 @@ impl Core {
         self.bk.logged = 0;
         self.bk.stored = self.bk.acked;
         self.bk.held.clear();
+        self.forget_bring_up();
         self.bk.past_gap = 0;
         self.bk.hold = HoldProof::Joined;
     }

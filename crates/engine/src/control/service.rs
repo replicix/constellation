@@ -324,7 +324,7 @@ impl EngineControl {
 
     /// What `status` shows of the kept changes. A read that fails says
     /// so: never "nothing".
-    fn kept_aside_status(&self) -> Option<api::KeptAsideStatus> {
+    fn kept_aside_status(&self, numbers_given_again: u64) -> Option<api::KeptAsideStatus> {
         const SHOWN: usize = 50;
         let list = self.kept_aside();
         let (count, bytes) = self.meta.kept_aside_size();
@@ -346,12 +346,13 @@ impl EngineControl {
                 error = Some(e.to_string());
                 (0, 0)
             });
-        let any = count > 0 || not_yet_judged > 0 || error.is_some();
+        let any = count > 0 || not_yet_judged > 0 || numbers_given_again > 0 || error.is_some();
         any.then_some(api::KeptAsideStatus {
             count,
             not_yet_judged,
             not_yet_judged_bytes,
             bytes,
+            numbers_given_again,
             changes,
             error,
         })
@@ -605,7 +606,7 @@ impl EngineControl {
         let damaged = self.staging_budget.damaged_files();
         let staging_damaged_latest = damaged.latest.iter().map(|ino| self.name_of(*ino));
         api::StatusReport {
-            kept_aside: self.kept_aside_status(),
+            kept_aside: self.kept_aside_status(stats.numbers_given_again),
             gc: self.gc_status(),
             handover: self.host.handover_status(),
             fs_uuid: self.fs_uuid.clone(),

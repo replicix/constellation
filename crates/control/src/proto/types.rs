@@ -4335,6 +4335,11 @@ pub struct KeptAsideStatus {
     pub not_yet_judged_bytes: u64,
     /// What the entries take of the state directory's disk.
     pub bytes: u64,
+    /// How often, since this daemon started, a holder that had lost the end of its
+    /// journal gave numbers again for other changes (the old ones are among the entries,
+    /// unless the log has them).
+    #[serde(default)]
+    pub numbers_given_again: u64,
     /// The first of them, as `node:epoch:first-last operation path`.
     pub changes: Vec<String>,
     /// What could not be read; the counts are then not complete.

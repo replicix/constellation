@@ -1160,18 +1160,17 @@ pub trait Replica {
     fn journal_tip(&self) -> u64;
     /// Backup side: persist the holder's transactions (`true` when
     /// committed — the acknowledgement's meaning).
-    fn backup_append(&self, epoch: Epoch, txs: &[BackupTx]) -> bool;
-    /// [`Replica::backup_append`], committed only
-    /// when the epoch's contiguous hold then reaches the tip of `txs` (the
-    /// store's own merge decides, in one transaction); `Gap` leaves nothing
-    /// written. `None`: the store failed (nothing written).
-    fn backup_append_contiguous(
+    /// Stores rows of the holder's stream above all that its bring-up has sent
+    /// (`Meta::backup_append_above`). `without_gap`: committed only when the epoch's
+    /// contiguous hold then reaches the tip of `txs`. `None`: nothing was written.
+    fn backup_append_above(
         &self,
         epoch: Epoch,
         txs: &[BackupTx],
-    ) -> Option<constellation_meta::TailAppend>;
-    /// [`Replica::backup_append_contiguous`] for a tail that a claim adopts: of a row and a
-    /// hole the row counts, whichever is stored.
+        without_gap: bool,
+    ) -> Option<constellation_meta::TailStored>;
+    /// A tail that a claim adopts, without a gap: of a row and a hole the row counts,
+    /// whichever is stored.
     fn backup_adopt(
         &self,
         epoch: Epoch,
@@ -2965,26 +2964,18 @@ impl Replica for Meta {
         self.must_read_row("the journal's tip", || Meta::journal_tip(self))
     }
 
-    fn backup_append(&self, epoch: Epoch, txs: &[BackupTx]) -> bool {
-        match Meta::backup_append(self, epoch, txs) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(%error, "persisting a backup append failed; not acknowledging");
-                false
-            }
-        }
-    }
-
-    fn backup_append_contiguous(
+    fn backup_append_above(
         &self,
         epoch: Epoch,
         txs: &[BackupTx],
-    ) -> Option<constellation_meta::TailAppend> {
-        Meta::backup_append_contiguous(self, epoch, txs)
+        without_gap: bool,
+    ) -> Option<constellation_meta::TailStored> {
+        Meta::backup_append_above(self, epoch, txs, without_gap)
             .inspect_err(|error| {
                 tracing::warn!(%error, epoch, "persisting the holder's rows failed: not acknowledged");
             })
             .ok()
+            .flatten()
     }
 
     fn backup_adopt(

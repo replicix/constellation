@@ -3066,7 +3066,7 @@ fn claim_up_to_the_marker(tail: &[BackupTx]) -> (Harness, OpId) {
         };
         Replica::set_backup_role(&h.meta, role).expect("set the role");
         assert!(
-            Replica::backup_append(&h.meta, 1, tail),
+            h.meta.backup_append(1, tail).is_ok(),
             "the tail was not stored"
         );
         // (As the watch's seal of the epoch it backed, before the claim.)
@@ -3548,11 +3548,9 @@ fn a_re_claim_that_lost_its_tail_is_counted() {
     // (The tail is stored; the claim finds no role to name it by.)
     let mut h = Harness::new(1);
     h.core.cfg.takeover_promise_check = false;
-    assert!(Replica::backup_append(
-        &h.meta,
-        1,
-        &[tail_row(1, 11, "carried")]
-    ));
+    h.meta
+        .backup_append(1, &[tail_row(1, 11, "carried")])
+        .expect("stored");
     h.meta
         .persist_takeover_gate_pending(Some(gate_fact(2, Some(1))))
         .expect("write the fact");

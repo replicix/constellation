@@ -1154,6 +1154,10 @@ chosen per filesystem and topology
   listed backup holds: such an acknowledgement is a commit by the root's
   group
   ([ADR-33](DECISIONS.md#adr-33-commit-is-the-configured-groups-acknowledgement-vertical-paxos-over-s3)).
+  A backup's acknowledgement covers only rows that the holder's present
+  bring-up of it sent, or that the log has: a holder that lost its journal's
+  end gives numbers again, and the backup keeps aside what it had under them
+  ([ADR-144](DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it)).
   A backup counts only from its acknowledgements of appends made at a
   configuration version that lists it, and a claim of the lease, by seal
   or by TTL, carries the group's sealed tail (§9). Nothing committed is

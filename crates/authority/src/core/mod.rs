@@ -3081,6 +3081,10 @@ pub struct Stats {
     /// the log (`HoldProof`).
     pub backup_ahead_waits: u64,
     pub backup_tail_gaps: u64,
+    /// As a backup: a holder that had lost the end of its journal gave numbers of it
+    /// again, for other changes (`Core::note_numbers_given_again`). 0 unless a holder
+    /// loses power.
+    pub numbers_given_again: u64,
     pub backup_gap_answers: u64,
     pub backup_hold_unproven: u64,
     /// ADR-51: `SealTail { kept }` requests this node answered (it sealed the

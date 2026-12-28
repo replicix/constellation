@@ -13296,3 +13296,67 @@ gives way to the retired one, and not where it goes any other way.
 
 **Rejected**: replaying the entries (a later change could hit something else);
 a size limit.
+
+## ADR-144: A backup answers only for what this bring-up sent it
+
+**Status**: decided on 2026-12-27.
+
+**Context**: a holder can lose the end of its journal in a power cut, take its
+own lease again in the same epoch and give the same numbers to other changes.
+Its backup answered with everything it had stored, so the new changes were
+never sent to it and were confirmed at once.
+
+**Decision**: an append under another candidacy than the last one (also the
+first after a restart of the backup) begins a new bring-up. The backup's answer
+reaches only as far as this bring-up's rows do, in order, or the log does. A
+new row over a stored row of another change means that the holder lost
+everything from there on: all stored rows from that number on are removed, and
+those the log does not have are kept aside
+([ADR-140](#adr-140-a-change-the-log-does-not-have-is-kept-on-the-node-that-had-it)).
+A stored hole does not cover a new row. What the backup holds still counts for
+a claim as before.
+
+**Consequences**: after a restart of the holder or of the backup the holder
+sends its journal that is not uploaded once more, and confirmations that rest
+on this backup wait until it has arrived; a backup that does not get there
+within the acknowledgement timeout is dropped as before.
+Six tests changed with this rule
+(`a_gap_between_stored_rows_is_asked_for`,
+`a_late_append_after_a_restart_leaves_no_gap_in_the_store`,
+`a_restarted_backup_answers_for_its_tail_once_the_log_reaches_it`,
+`a_stored_gap_is_not_counted_and_the_rows_above_it_are_kept`,
+`a_waiting_row_is_stored_when_its_gap_closes`,
+`a_waiting_span_that_shipped_in_part_is_stored`): the answer now reaches the old
+value once the rows are sent again, except in the last of the six: there the
+answer is the same, and the stored hole begins at 6 instead of 4 (rows 4 and 5
+are in the log). A seventh,
+`a_stale_dismissal_never_wipes_a_readded_backups_tail`, expected an answer to a
+late append of the bring-up before; rule 1 drops it.
+**What this rests on**: a number that the log has is not given again. A
+restarted holder takes its own lease again only after it has read the log up to
+the first segment number that has none, and a segment of its own with rows its
+journal lacks stops that (`own_journal_rows`): no lease, no new change. This
+takes for granted that the node's store comes back as a prefix of what was
+written to it, and that no segment above the node's cursor has been removed
+(ADR-95: no production build deletes log segments). One exception, older than
+this decision and not reproduced: a segment that carries a `DropHeld` record is
+applied like another node's when the journal does not hold it
+(`own_drop_segment`), which does not raise the next journal number, and the
+journal is not synced before the upload. After `repair drop-held` and a power
+cut at that moment, a number the log has could be given again. An
+epoch hold restored at a start reads nothing from S3 first; nothing is uploaded
+during an epoch. Without this premise a backup would count its rows up to what
+the log has and confirm a new change under such a number without holding it.
+
+**Known**: a backup remembers only the one bring-up before the current one, and
+forgets it when its role begins anew. An older append that arrives that late is
+taken for a new bring-up; the live one is then not answered, and confirmations
+that rest on this backup stop until the holder's acknowledgement timeout drops
+it.
+
+`status.kept_aside.numbers_given_again` counts the findings; it stays 0 unless
+a holder loses power. A delegate's own stream is not covered, nor are copies
+taken from the pre-S3 stream.
+
+**Rejected**: refusing the holder (it would stand still).
+

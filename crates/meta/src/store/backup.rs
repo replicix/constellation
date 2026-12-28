@@ -64,8 +64,29 @@ enum Append {
     Stream,
     /// The same, and nothing is written if a gap would be left.
     StreamWithoutGap,
+    /// A holder's stream above everything that its present bring-up has counted, so what
+    /// is stored over a row's numbers is from before it ([`Meta::backup_append_above`]).
+    Above,
+    /// [`Append::Above`], and nothing is written if a gap would be left.
+    AboveWithoutGap,
     /// A tail that a claim adopts: without a gap, and a row counts, not a hole.
     Adopt,
+}
+
+/// What [`Meta::backup_append_above`] stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailStored {
+    /// The stored rows had other changes under numbers of this append: they are gone.
+    pub given_again: Option<NumbersGiven>,
+}
+
+/// A holder gave numbers of its journal again, for other changes: it lost its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumbersGiven {
+    /// The first number with another change.
+    pub from: u64,
+    /// How many transactions held here went to the kept-aside list.
+    pub kept: u64,
 }
 
 /// The outcome of [`Meta::backup_append_contiguous`] and [`Meta::backup_adopt`].
@@ -468,6 +489,29 @@ impl Meta {
             .map(|_| ())
     }
 
+    /// Stores rows of the holder's stream that lie above everything its present bring-up
+    /// has sent ([`Append::Above`]). A stored row of another change under their numbers
+    /// says that the holder lost its journal from there on: every stored row from that
+    /// number on goes to the kept-aside list unless the log has it, in the same
+    /// transaction. A stored hole under a new row is cut around it. `None`: nothing was
+    /// written, as `without_gap` would have left one.
+    pub fn backup_append_above(
+        &self,
+        epoch: u64,
+        txs: &[BackupTx],
+        without_gap: bool,
+    ) -> Result<Option<TailStored>, MetaError> {
+        let how = match without_gap {
+            false => Append::Above,
+            true => Append::AboveWithoutGap,
+        };
+        let (held, given_again) = self.backup_append_inner(epoch, txs, how)?;
+        Ok(match held {
+            TailAppend::Held => Some(TailStored { given_again }),
+            TailAppend::Gap { .. } => None,
+        })
+    }
+
     /// [`Meta::backup_append`] that leaves no gap: the append's own
     /// merge (holes, late copies and all) is run in the write transaction,
     /// and the transaction commits only when the epoch's hold, contiguous
@@ -480,12 +524,14 @@ impl Meta {
         txs: &[BackupTx],
     ) -> Result<TailAppend, MetaError> {
         self.backup_append_inner(epoch, txs, Append::StreamWithoutGap)
+            .map(|(held, _)| held)
     }
 
     /// [`Meta::backup_append_contiguous`] for a tail that a claim adopts: of a row and a hole
     /// the row counts, whichever is stored ([`Self::rows_over_holes_tx`]).
     pub fn backup_adopt(&self, epoch: u64, txs: &[BackupTx]) -> Result<TailAppend, MetaError> {
         self.backup_append_inner(epoch, txs, Append::Adopt)
+            .map(|(held, _)| held)
     }
 
     /// Where a tail that a claim adopts (`txs`) and what is stored have a row in one and a hole
@@ -570,11 +616,12 @@ impl Meta {
         epoch: u64,
         txs: &[BackupTx],
         how: Append,
-    ) -> Result<TailAppend, MetaError> {
+    ) -> Result<(TailAppend, Option<NumbersGiven>), MetaError> {
         if txs.is_empty() {
-            return Ok(TailAppend::Held);
+            return Ok((TailAppend::Held, None));
         }
-        let contiguous = how != Append::Stream;
+        let above = matches!(how, Append::Above | Append::AboveWithoutGap);
+        let contiguous = !matches!(how, Append::Stream | Append::Above);
         // (Of `txs` as given: a hole at its end may go to a stored row, below which is a gap.)
         let tip = txs.iter().map(|t| t.last).max().unwrap_or(0);
         #[cfg(any(test, feature = "test-util"))]
@@ -605,7 +652,7 @@ impl Meta {
         if let Some((first, _)) = doubt.first() {
             tracing::error!(epoch, rows = ?doubt, "a tail to adopt has spans over its own rows: not held");
             let acked = first.saturating_sub(1);
-            return Ok(TailAppend::Gap { acked });
+            return Ok((TailAppend::Gap { acked }, None));
         }
         let mut tx = self.db.write_tx();
         let adopted = if how == Append::Adopt {
@@ -623,6 +670,7 @@ impl Meta {
         // stored span never goes below it.
         let marked = self.tail_from(epoch);
         let mut from = marked;
+        let mut given_again = None;
         for (i, t) in txs.iter().enumerate() {
             // Sent again from below the mark: the hidden rows from there on
             // go, as if the trim had removed them, and the batch is stored as
@@ -663,6 +711,13 @@ impl Meta {
                 );
                 top = Some((epoch, t.last));
                 continue;
+            }
+            let new = hole_of(i).unwrap_or(t);
+            if above && !new.records.is_empty() {
+                let probe = probe_from.map(|p| p.max(from));
+                let given = self.make_room_tx(&mut tx, epoch, new, probe)?;
+                given_again = given_again.or(given);
+                top = None;
             }
             // A resend from a boundary (a holder that restarted, a backup
             // brought up again) streams the rows its journal no longer has
@@ -850,7 +905,7 @@ impl Meta {
                 prev = Some(o.last);
             }
             if acked < tip {
-                return Ok(TailAppend::Gap { acked });
+                return Ok((TailAppend::Gap { acked }, None));
             }
         }
         if from != marked {
@@ -867,7 +922,85 @@ impl Meta {
             *floor = Some(f.min((epoch, lowest)));
         }
         *self.backup_tail_top.lock().unwrap() = top;
-        Ok(TailAppend::Held)
+        Ok((TailAppend::Held, given_again))
+    }
+
+    /// Makes room for `new`, a row above everything its bring-up sent, among the stored
+    /// spans from an earlier one. A hole under it is cut around it. A row of another
+    /// change under its numbers: every span from there on goes, judged against the log.
+    /// (The holder lost all of it: left here, a claim would apply old changes on top of
+    /// new ones with those between missing.) `probe`: where to look for a span that
+    /// begins below `new` and reaches into it (`None`: none can).
+    fn make_room_tx(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx,
+        epoch: u64,
+        new: &BackupTx,
+        probe: Option<u64>,
+    ) -> Result<Option<NumbersGiven>, MetaError> {
+        let mut over: Vec<BackupTx> = Vec::new();
+        if let Some(probe) = probe.filter(|p| *p < new.first) {
+            let below = tail_key(epoch, probe)..tail_key(epoch, new.first);
+            if let Some(guard) = tx.range(&self.backup_tail, below).next_back() {
+                let below: BackupTx = crate::record::from_bytes_exact(&guard.into_inner()?.1)?;
+                if below.last >= new.first {
+                    over.push(below);
+                }
+            }
+        }
+        let inside = tail_key(epoch, new.first)..=tail_key(epoch, new.last);
+        for guard in tx.range(&self.backup_tail, inside) {
+            over.push(crate::record::from_bytes_exact(&guard.into_inner()?.1)?);
+        }
+        let other = |o: &BackupTx| !is_hole(o) && !o.same_change(new);
+        if !over.iter().any(other) {
+            for hole in over.iter().filter(|o| is_hole(o)) {
+                super::aside::drop_hole_tx(tx, self, tail_key(epoch, hole.first))?;
+                for part in outside_of(hole, &[(new.first, new.last)]) {
+                    let key = tail_key(epoch, part.first);
+                    tx.insert(&self.backup_tail, key, postcard::to_allocvec(&part)?);
+                }
+            }
+            return Ok(None);
+        }
+        let lowest = over.first().map_or(new.first, |o| o.first.min(new.first));
+        let mut doomed: Vec<(Vec<u8>, BackupTx)> = Vec::new();
+        for guard in tx.range(
+            &self.backup_tail,
+            tail_key(epoch, lowest)..=tail_key(epoch, u64::MAX),
+        ) {
+            let (k, v) = guard.into_inner()?;
+            doomed.push((k.to_vec(), crate::record::from_bytes_exact(&v)?));
+        }
+        let moved = self.aside_moved.load(Ordering::Relaxed);
+        for (key, old) in doomed {
+            // (What a span that begins lower had below `new` stays counted as a hole.)
+            let below = (old.first < new.first).then(|| BackupTx {
+                first: old.first,
+                last: new.first - 1,
+                records: Vec::new(),
+                origin: old.origin,
+            });
+            if is_hole(&old) {
+                super::aside::drop_hole_tx(tx, self, key)?;
+            } else {
+                let why = super::aside::Why::LeftOut(&Default::default());
+                let old = super::member::MemberTx::from_backup(old);
+                super::aside::discard_tx(tx, self, key, epoch, &old, why)?;
+            }
+            if let Some(hole) = below {
+                let key = tail_key(epoch, hole.first);
+                tx.insert(&self.backup_tail, key, postcard::to_allocvec(&hole)?);
+            }
+        }
+        let kept = self
+            .aside_moved
+            .load(Ordering::Relaxed)
+            .saturating_sub(moved);
+        Ok(Some(NumbersGiven {
+            from: new.first,
+            kept,
+        }))
     }
 
     /// The highest `last` held for `epoch` (0: nothing).

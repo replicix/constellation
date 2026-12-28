@@ -11950,6 +11950,14 @@ fn sweep_config() {
                         if gap_waits > 0 {
                             eprintln!("SWEEP-KEPT-GAP {label} seed {seed}: waits {gap_waits}");
                         }
+                        // (0 unless a holder loses power.)
+                        let given_again = st(|s| s.numbers_given_again);
+                        if given_again > 0 {
+                            eprintln!(
+                                "SWEEP-NUMBERS-AGAIN {label} seed {seed}: \
+                                 numbers_given_again {given_again}"
+                            );
+                        }
                         let tail_done = st(|s| s.tail_done_skipped);
                         if decided > 0
                             || unapplied > 0

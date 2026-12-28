@@ -3,11 +3,12 @@
 //! proof that everything below it was held.
 
 use super::backup_crash::backup_lease;
-use super::c1_counted::{holder, reconfigure};
+use super::c1_counted::{holder, journal as c1_journal, reconfigure};
 use super::kept::{KeptAnswer, KeptUnion, Target};
 use super::seal_tail::{FetchedTail, KeptSeal};
 use super::*;
 use constellation_meta::BackupTx;
+use replicix_objcas::AckPolicy;
 
 /// The appends and their answers in `out`, by addressee.
 fn backup_traffic(out: &[Action]) -> Vec<(NodeId, PeerMsg)> {
@@ -463,7 +464,10 @@ fn a_waiting_row_is_stored_when_its_gap_closes() {
     assert_eq!(stored(&b), [3, 4, 5, 6]);
     assert!(b.core.bk.held.is_empty());
     restart(&mut b);
-    assert_eq!(append(&mut b, 7, &[], 2), 6);
+    // (ADR-144: a new bring-up is answered for what it sent, or the log has.)
+    assert_eq!(append(&mut b, 7, &[], 2), 2);
+    assert_eq!(append(&mut b, 3, &[3, 4, 5, 6], 2), 6);
+    assert_eq!(stored(&b), [3, 4, 5, 6]);
 
     let mut b = ahead_of_a_gap();
     assert_eq!(append(&mut b, 4, &[], 3), 4, "row 3 shipped");
@@ -576,7 +580,12 @@ fn a_waiting_span_that_shipped_in_part_is_stored() {
     b.core.store_append(1, vec![span], &b.meta);
     assert_eq!(b.core.bk.acked, 2);
     assert_eq!(append(&mut b, 8, &[8], 5), 8);
-    assert_eq!(stored(&b), [4, 8]);
+    // (ADR-144: a hole that begins among what is counted is cut there. What is cut off,
+    // rows 4 and 5, is in the log.)
+    assert_eq!(b.core.bk.logged, 5);
+    assert_eq!(stored(&b), [6, 8]);
+    let tail = b.meta.backup_tail(1).unwrap();
+    assert_eq!((tail[0].last, tail[0].records.len()), (7, 0));
 }
 
 /// The same after a restart, when this node does not know yet what shipped:
@@ -598,7 +607,9 @@ fn a_late_append_after_a_restart_leaves_no_gap_in_the_store() {
     crate::replica::Replica::apply_segment(&b.meta, 1, 1, 8, &[], &[], &[]).unwrap();
     restart(&mut b);
     assert_eq!(append(&mut b, 9, &[9, 10], 5), 8);
-    assert_eq!(append(&mut b, 16, &[16], 12), 16);
+    // (ADR-144: rows 13..=15 are of the bring-up before the restart until sent again.)
+    assert_eq!(append(&mut b, 16, &[16], 12), 12);
+    assert_eq!(append(&mut b, 13, &[13, 14, 15], 12), 16);
     assert_eq!(seal(&mut b), Some((vec![13, 14, 15, 16], 16)));
 }
 
@@ -683,8 +694,16 @@ fn a_restarted_backup_answers_for_its_tail_once_the_log_reaches_it() {
     assert_eq!(seal(&mut b), Some((vec![3, 4], 4)));
     assert_eq!(b.core.stats.backup_tail_gaps, 0);
 
+    // (ADR-144: nothing sent again yet, so the answer is what the log carries. The stored
+    // rows stay, and a takeover gets them.)
     let mut b = lagging();
-    assert_eq!(append(&mut b, 5, &[5], 2), 5);
+    assert_eq!(append(&mut b, 5, &[5], 2), 2);
+    assert_eq!(stored(&b), [3, 4]);
+    assert_eq!(seal(&mut b), Some((vec![3, 4], 4)));
+
+    let mut b = lagging();
+    assert_eq!(append(&mut b, 5, &[5], 2), 2);
+    assert_eq!(append(&mut b, 3, &[3, 4], 2), 5);
     assert_eq!(stored(&b), [3, 4, 5]);
 }
 
@@ -776,8 +795,10 @@ fn a_stored_gap_is_not_counted_and_the_rows_above_it_are_kept() {
     tail_to_head(&mut b, &[2]);
     assert_eq!(b.core.stats.backup_tail_gaps, 1);
     assert_eq!(append(&mut b, 6, &[], 2), 2);
-    assert_eq!(append(&mut b, 3, &[3], 2), 5, "row 3 closes the gap");
+    // (ADR-144: rows 4 and 5 count once they are sent again.)
+    assert_eq!(append(&mut b, 3, &[3], 2), 3, "row 3 closes the gap");
     assert_eq!(stored(&b), [3, 4, 5]);
+    assert_eq!(append(&mut b, 4, &[4, 5], 2), 5);
     assert_eq!(append(&mut b, 6, &[6], 2), 6);
 
     let mut b = old_store();
@@ -1834,7 +1855,9 @@ fn a_gap_between_stored_rows_is_asked_for() {
     }
     // The holder sends the missing row again, and those above.
     let mut d = Died::new([&[3, 5], &[3, 4, 5]], 0);
-    assert_eq!(append(&mut d.b, 4, &[4, 5], 2), 5);
+    // (ADR-144: rows from 4 on wait for row 3 of this bring-up.)
+    assert_eq!(append(&mut d.b, 4, &[4, 5], 2), 2);
+    assert_eq!(append(&mut d.b, 3, &[3, 4, 5], 2), 5);
     assert!(!d.b.core.tail_short(1));
 }
 
@@ -2620,4 +2643,431 @@ fn a_number_given_again_after_a_power_loss_deletes_no_change() {
             .collect();
         assert_eq!(lost, Vec::<u64>::new(), "{order:?}: deleted");
     }
+}
+
+// A holder that lost the end of its journal in a power cut takes its own lease again in the
+// same epoch and gives the same numbers again. Its backup answers only for what this bring-up
+// sent it. The cells below set up, in this order:
+// - node 1 holds epoch 1 and node 2 is its listed backup; node 2 has node 1's rows;
+// - "the power cut": a new process for node 1 whose journal ends below node 2's tail, with the
+//   same lease, which already lists node 2 (so every row it has is one of that configuration),
+//   and a later candidacy (the daemon mints it from the wall clock);
+// - what node 1 says it shipped (`through`) is in the log;
+// - node 2 is in node 1's roster and linked to it (a holder drops a listed backup that is
+//   neither).
+
+/// Node 2 is in the roster and linked, as far as node 1 knows.
+fn link_up(h: &mut Harness) -> Vec<Action> {
+    h.step(roster_ev(vec![1, 2], WaitMs(i64::MAX)));
+    link(h, true)
+}
+
+/// What node 1 learns of its link to node 2.
+fn link(h: &mut Harness, connected: bool) -> Vec<Action> {
+    let link = crate::event::PeerLink {
+        node: 2,
+        connected,
+        last_seen: Some(w(h.now)),
+        rtt_ms: Some(1),
+        since: connected.then_some(WaitMs(0)),
+    };
+    h.step(Event::Peers {
+        registry_complete: true,
+        links: vec![link],
+        lapses: 0,
+    })
+}
+
+/// Node 1 holds epoch 1 with rows `shipped` (in the log) and `rest` (not uploaded), and node 2
+/// is its listed backup with all of them. Each name is a change of its own request `seq` (its
+/// place in the list, from 1).
+fn backed_holder(shipped: &[&str], rest: &[&str]) -> Pair {
+    let mut b = Harness::new(2);
+    b.core.cfg.takeover_promise_check = false;
+    let mut p = Pair {
+        h: holder(1),
+        b,
+        second: None,
+        answered: Vec::new(),
+        swaps: Vec::new(),
+        logged: (0, Vec::new()),
+    };
+    link_up(&mut p.h);
+    p.journal_on_holder(shipped, rest);
+    let out = reconfigure(&mut p.h, vec![2], Ok(()));
+    p.exchange(out);
+    p
+}
+
+impl Pair {
+    /// Journals `shipped` and `rest` on node 1 and says that `shipped` is in the log.
+    fn journal_on_holder(&mut self, shipped: &[&str], rest: &[&str]) {
+        let mut tip = 0;
+        for (seq, name) in (1..).zip(shipped.iter().chain(rest)) {
+            let end = c1_journal(&self.h, name, seq);
+            if seq <= shipped.len() as u64 {
+                tip = end;
+            }
+        }
+        if tip > 0 {
+            let rows: Vec<u64> = (1..=tip).collect();
+            self.h.core.note_shipped(&rows, tip);
+            let txs = self.h.meta.journal_txs_from(1, usize::MAX).unwrap();
+            let shipped = txs.into_iter().filter(|t| t.last <= tip);
+            self.logged = (tip, shipped.flat_map(|t| t.records).collect());
+        }
+    }
+
+    /// Node 1 is back after a power cut with `shipped` and `kept` only. It streams to node 2,
+    /// which its lease lists, under `candidacy`.
+    fn holder_restarts(&mut self, shipped: &[&str], kept: &[&str], candidacy: u64) {
+        self.restart_holder(candidacy, |p| p.journal_on_holder(shipped, kept));
+    }
+
+    /// Node 1's process restarts with its journal whole: what it streams again is what it sent.
+    fn holder_restarts_whole(&mut self, candidacy: u64) {
+        let journal = std::mem::replace(&mut self.h, holder(2)).meta;
+        self.restart_holder(candidacy, |p| {
+            p.h.meta = journal;
+            let rows: Vec<u64> = (1..=p.logged.0).collect();
+            p.h.core.note_shipped(&rows, p.logged.0);
+        });
+    }
+
+    /// The peer's `listed_at`, `committed` and candidacy are set here as
+    /// `reconcile_peers_with_lease` sets them for a backup the lease lists.
+    fn restart_holder(&mut self, candidacy: u64, journal: impl FnOnce(&mut Self)) {
+        self.h = holder(2);
+        self.answered.clear();
+        // (Before the lease lists node 2: either of the two alone would drop it.)
+        link_up(&mut self.h);
+        self.h.core.ack.candidate = None;
+        let lease = &mut self.h.core.lease.held.as_mut().unwrap().0;
+        lease.backups = vec![2];
+        lease.ack_policy = AckPolicy::Backup;
+        let peer = self.h.core.ack.peers.get_mut(&2).unwrap();
+        peer.candidacy = candidacy;
+        peer.listed_at = Some(2);
+        peer.committed = true;
+        peer.sent_through = 0;
+        peer.inflight.clear();
+        // (The new configuration is seen before anything is journaled: no older one, without
+        // node 2, stays open over the rows.)
+        let _ = self.h.step(Event::Control {
+            op: OpId(699),
+            req: Control::Journaled,
+        });
+        let peer = self.h.core.ack.peers.get_mut(&2).unwrap();
+        peer.sent_through = 0;
+        peer.inflight.clear();
+        journal(self);
+        let out = self.h.step(Event::Control {
+            op: OpId(700),
+            req: Control::Journaled,
+        });
+        self.exchange(out);
+        // (A heartbeat goes out and is answered before node 1 writes anything new.)
+        self.h.advance(self.h.core.cfg.backup_heartbeat_ms);
+        let out = self.h.step(Event::Control {
+            op: OpId(701),
+            req: Control::Journaled,
+        });
+        self.exchange(out);
+    }
+
+    /// S3 takes every lease write node 1 has out.
+    fn answer_swaps(&mut self) {
+        while let Some(op) = self.swaps.pop() {
+            self.h.advance(10);
+            let out = self.h.step(Event::S3 {
+                op,
+                result: S3Result::LeasePut(Ok(tag())),
+            });
+            self.note(&out);
+            self.exchange(out);
+        }
+    }
+
+    /// Everything node 1 journaled is in the log.
+    fn upload(&mut self) {
+        let tip = self.h.meta.journal_tip().unwrap();
+        let rows: Vec<u64> = (1..=tip).collect();
+        self.h.core.note_shipped(&rows, tip);
+        let out = self.h.step(Event::Control {
+            op: OpId(703),
+            req: Control::Journaled,
+        });
+        self.note(&out);
+        self.exchange(out);
+    }
+
+    /// Whether node 2's tail has a row of request `seq` of node 1.
+    fn backup_has(&self, seq: u64) -> bool {
+        let rid = self.h.rid(seq);
+        let tail = self.b.meta.backup_tail(1).unwrap();
+        tail.iter()
+            .flat_map(|t| &t.records)
+            .any(|r| matches!(r, LogRecord::Completed { rid: r } if *r == rid))
+    }
+}
+
+/// b1. Node 1 is back with `a`, `b` (shipped) only and writes under the numbers of `x3`..`x5`,
+/// which node 2 still holds: the new change is not confirmed before node 2 has it.
+#[test]
+fn a_change_under_a_reused_number_is_confirmed_only_if_the_backup_holds_it() {
+    let mut p = backed_holder(&["a", "b"], &["x3", "x4", "x5"]);
+    p.holder_restarts(&["a", "b"], &[], 2);
+    let out = p.submit(13);
+    let confirmed = p.answered.contains(&p.h.rid(13));
+    assert!(
+        !confirmed || p.backup_has(13),
+        "confirmed, and node 2 does not have it"
+    );
+    p.exchange(out);
+    assert!(p.answered.contains(&p.h.rid(13)), "confirmed");
+    assert!(p.backup_has(13), "node 2 has it");
+}
+
+/// b2. Node 1 is back with `a`, `b` (shipped) and gives the numbers of `x3`..`x5`, which node 2
+/// holds, to `f13` and `f14`. Then it is gone and node 2 takes over: `f13` and `f14` are in
+/// force, none of `x3`..`x5` is, and node 2 keeps them aside. Node 2's single backup of the
+/// epoch: the kept fetch (skipped here, `kept_fetch_skipped`) would ask it for copies only it
+/// has.
+#[test]
+fn a_number_given_again_leaves_the_old_rows_out_of_a_takeover() {
+    let mut p = backed_holder(&["a", "b"], &["x3", "x4", "x5"]);
+    p.holder_restarts(&["a", "b"], &[], 2);
+    for seq in [13, 14] {
+        let out = p.submit(seq);
+        p.exchange(out);
+        assert!(p.answered.contains(&p.h.rid(seq)), "f{seq} is confirmed");
+        assert!(p.backup_has(seq), "and node 2 has it");
+    }
+    assert_eq!(p.b.core.stats.numbers_given_again, 1, "said once");
+    let watch = p.b.core.bk.watch_timer.expect("watching node 1");
+    p.fail_over(watch);
+    let here = |name: &str| p.b.meta.lookup(ROOT_INO, name).unwrap().is_some();
+    for name in ["f13", "f14"] {
+        assert!(here(name), "{name} is in force");
+    }
+    for name in ["x3", "x4", "x5"] {
+        assert!(!here(name), "{name} is not applied over what came after it");
+    }
+    let aside = p.b.meta.aside_rids_for_tests().unwrap();
+    for seq in [3, 4, 5] {
+        assert!(aside.contains(&p.h.rid(seq)), "request {seq} is kept aside");
+    }
+}
+
+/// b3. The same, with what node 1 sends again being what node 2 holds: nothing is kept aside,
+/// nothing is said, and confirmations go on.
+#[test]
+fn a_resend_of_the_same_rows_is_no_number_given_again() {
+    let mut p = backed_holder(&["a", "b"], &["x3", "x4"]);
+    p.holder_restarts_whole(2);
+    let out = p.submit(13);
+    p.exchange(out);
+    assert!(p.answered.contains(&p.h.rid(13)), "confirmed");
+    assert!(p.backup_has(13) && p.backup_has(3) && p.backup_has(4));
+    assert_eq!(p.b.core.stats.numbers_given_again, 0);
+    assert!(p.b.meta.aside_rids_for_tests().unwrap().is_empty());
+}
+
+/// b1 with node 1's link to node 2 down when it writes: it removes node 2 from the lease, then
+/// confirms once its change is in the log (node 2 is in the roster: no confirmation on node 1's
+/// disk alone), and lists node 2 again once the link is back, which confirms from there on.
+#[test]
+fn a_change_after_a_power_cut_is_confirmed_with_the_link_down_and_back() {
+    let mut p = backed_holder(&["a", "b"], &["x3", "x4", "x5"]);
+    p.holder_restarts(&["a", "b"], &[], 2);
+    p.h.advance(100);
+    let out = link(&mut p.h, false);
+    p.note(&out);
+    let out = p.submit(13);
+    p.exchange(out);
+    assert!(
+        !p.answered.contains(&p.h.rid(13)),
+        "the removal is not in S3 yet, and node 2 does not have it"
+    );
+    p.answer_swaps();
+    assert!(p.h.core.lease.backups().is_empty(), "node 2 removed");
+    p.upload();
+    assert!(p.answered.contains(&p.h.rid(13)), "confirmed by the log");
+
+    // (Node 2 is brought up again once its link has been up for a while, and listed on a later
+    // pass, when its answer is in.)
+    for _ in 0..8 {
+        if p.h.core.lease.backups() == [2] {
+            break;
+        }
+        p.h.advance(1_000);
+        let out = link(&mut p.h, true);
+        p.note(&out);
+        p.exchange(out);
+        p.h.advance(100);
+        let out = p.h.step(Event::Control {
+            op: OpId(702),
+            req: Control::Journaled,
+        });
+        p.note(&out);
+        p.exchange(out);
+        p.answer_swaps();
+    }
+    assert_eq!(p.h.core.lease.backups(), [2], "node 2 listed again");
+    let out = p.submit(14);
+    p.exchange(out);
+    assert!(p.answered.contains(&p.h.rid(14)), "confirmed by node 2");
+    assert!(p.backup_has(14), "node 2 has it");
+}
+
+/// A row of seq `seq` for request `rid` (only the request tells two apart).
+fn change(seq: u64, rid: u64) -> BackupTx {
+    BackupTx {
+        first: seq,
+        last: seq,
+        records: row(rid).records,
+        origin: (0, 0),
+    }
+}
+
+fn hole(first: u64, last: u64) -> BackupTx {
+    BackupTx {
+        first,
+        last,
+        records: Vec::new(),
+        origin: (0, 0),
+    }
+}
+
+/// Node 1's append under `candidacy`; node 2's `(acked, fresh)`, `None` without an answer.
+fn send(
+    b: &mut Harness,
+    candidacy: u64,
+    from: u64,
+    txs: Vec<BackupTx>,
+    through: u64,
+) -> Option<(u64, bool)> {
+    let out = b.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::BackupAppend {
+            req: OpId(1),
+            epoch: 1,
+            holder: 1,
+            config_version: 2,
+            candidacy,
+            from,
+            txs,
+            through,
+            sent_ms: 0,
+            expires_ms: 0,
+            clock: 0,
+        },
+    });
+    sends(&out).into_iter().find_map(|(_, m)| match m {
+        PeerMsg::BackupAck {
+            acked,
+            sealed: false,
+            fresh,
+            ..
+        } => Some((*acked, *fresh)),
+        _ => None,
+    })
+}
+
+fn contents(b: &Harness) -> Vec<BackupTx> {
+    b.meta.backup_tail(1).unwrap()
+}
+
+/// b4. The restarted holder's second append overtakes its first: its row is not counted
+/// before the first is there.
+#[test]
+fn a_new_bring_up_counts_its_rows_in_order() {
+    let mut b = Harness::new(2);
+    let old = (1..=5).map(|s| change(s, s)).collect();
+    assert_eq!(send(&mut b, 1, 1, old, 0), Some((5, true)));
+    assert_eq!(
+        send(&mut b, 2, 4, vec![change(4, 14)], 2),
+        Some((2, true)),
+        "row 3 of this bring-up is not there"
+    );
+    assert_eq!(send(&mut b, 2, 3, vec![change(3, 13)], 2), Some((4, false)));
+    assert_eq!(contents(&b), [change(3, 13), change(4, 14)]);
+}
+
+/// b5. A row of the old process that waits for a gap is not stored by the new bring-up, and a
+/// late append of the old bring-up is not answered.
+#[test]
+fn a_waiting_row_of_an_old_bring_up_is_not_stored() {
+    let mut b = Harness::new(2);
+    let old = (1..=3).map(|s| change(s, s)).collect();
+    assert_eq!(send(&mut b, 1, 1, old, 0), Some((3, true)));
+    assert_eq!(send(&mut b, 1, 5, vec![change(5, 5)], 0), Some((3, false)));
+    assert_eq!(send(&mut b, 2, 4, vec![change(4, 14)], 3), Some((4, false)));
+    assert_eq!(contents(&b), [change(4, 14)]);
+    assert_eq!(send(&mut b, 1, 4, vec![change(4, 4)], 0), None, "late");
+    assert_eq!(contents(&b), [change(4, 14)]);
+}
+
+/// b6. A hole of the old bring-up does not cover a row of the new one.
+#[test]
+fn a_new_row_is_stored_inside_a_hole_of_an_old_bring_up() {
+    let mut b = Harness::new(2);
+    let old = vec![change(1, 1), change(2, 2), hole(3, 5)];
+    assert_eq!(send(&mut b, 1, 1, old, 0), Some((5, true)));
+    let answer = send(&mut b, 2, 4, vec![change(4, 14)], 3);
+    assert_eq!(
+        contents(&b),
+        [hole(3, 3), change(4, 14), hole(5, 5)],
+        "the row is stored"
+    );
+    assert_eq!(answer, Some((4, false)));
+    assert_eq!(seal(&mut b), Some((vec![3, 4, 5], 5)));
+}
+
+/// b7. Node 2 alone restarts while node 1 writes on: it is caught up again without being
+/// dropped, every change is confirmed and nothing is kept aside; also when its first answer
+/// is lost.
+#[test]
+fn a_restarted_backup_is_caught_up_again() {
+    for lose_first in [false, true] {
+        let mut p = Pair::new();
+        for seq in [2, 3] {
+            let out = p.submit(seq);
+            p.exchange(out);
+        }
+        let _watch = p.restart_backup();
+        let changes = p.swaps.len();
+        if lose_first {
+            let append = p.row(4);
+            let answers = p.give_backup(append);
+            assert!(!answers.is_empty(), "premise: answered");
+            let out = p.submit(5);
+            p.exchange(out);
+        } else {
+            let out = p.submit(4);
+            p.exchange(out);
+            let out = p.submit(5);
+            p.exchange(out);
+        }
+        for seq in 2..=5 {
+            let what = format!("lose_first {lose_first}: change {seq}");
+            assert!(p.answered.contains(&p.h.rid(seq)), "{what} is confirmed");
+            assert!(p.backup_has(seq), "{what} is at node 2");
+        }
+        assert_eq!(p.swaps.len(), changes, "node 2 is not dropped");
+        assert_eq!(p.b.core.stats.numbers_given_again, 0);
+        assert!(p.b.meta.aside_rids_for_tests().unwrap().is_empty());
+    }
+}
+
+/// b8. Node 1's clock is behind after its restart, so its candidacy is smaller: node 2 follows
+/// it.
+#[test]
+fn a_smaller_candidacy_is_followed() {
+    let mut b = Harness::new(2);
+    let rows = vec![change(1, 1), change(2, 2)];
+    assert_eq!(send(&mut b, 3_600_000, 1, rows.clone(), 0), Some((2, true)));
+    assert_eq!(send(&mut b, 10, 1, rows, 0), Some((2, false)));
+    assert_eq!(send(&mut b, 10, 3, vec![change(3, 3)], 0), Some((3, false)));
+    assert_eq!(contents(&b).len(), 3);
 }
