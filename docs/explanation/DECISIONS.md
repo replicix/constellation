@@ -13293,6 +13293,11 @@ ADR-105 keeps refused changes as records. The sim counts and prints these;
 with ADR-105 they become failures. Likewise open: a row under a number a
 `DropHeld` retired, given out again with another change, is listed where it
 gives way to the retired one, and not where it goes any other way.
+Likewise a change that names no request: it can only be compared by its
+number, or with a re-send of the same transaction. A row left out by a claim,
+or of an older tenure's tail, that the log carries in the ordinary way before
+this node has read it can then stay listed although nothing was lost. The sim
+runs have shown no such row.
 
 **Rejected**: replaying the entries (a later change could hit something else);
 a size limit.
