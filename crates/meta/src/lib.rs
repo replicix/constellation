@@ -85,8 +85,8 @@ pub use store::held::{
 };
 pub use store::inbox::{CompletedOutcome, InboxAck, InboxAckArmed, OutcomeRow};
 pub use store::inspect::{
-    inspect_store, HeldForOthers, InspectError, StartMark, StoreSummary, StreamedExtent, Unshipped,
-    LEAVE_UNSETTLED,
+    inspect_store, name_losses, HeldForOthers, InspectError, StartMark, StoreSummary,
+    StreamedExtent, Unshipped, LEAVE_UNSETTLED,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use store::journal::write_check_hook;

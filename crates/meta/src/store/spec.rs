@@ -11422,6 +11422,32 @@ impl Meta {
         Ok(out)
     }
 
+    /// The first `limit` of them for a person. One that cannot be decoded has a line too.
+    pub(super) fn set_aside_named(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        let r = self.db.read_tx();
+        let rows = r.prefix(&self.local, SET_ASIDE_PREFIX.as_bytes());
+        rows.take(limit)
+            .map(|guard| {
+                let (_, v) = guard.into_inner()?;
+                Ok(match crate::record::from_bytes_exact::<QueuedReplay>(&v) {
+                    Ok(row) => self.op_named(row.rid, &row.op),
+                    Err(e) => format!("an operation that can't be read: {e}"),
+                })
+            })
+            .collect()
+    }
+
+    /// `op` with the paths of the files and directories it touches, cut to one line.
+    pub(super) fn op_named(&self, rid: Rid, op: &MutateOp) -> String {
+        let paths: Vec<String> = crate::readdeleg::recall_inos_of_op(op)
+            .into_iter()
+            .map(|ino| self.path_of(ino).unwrap_or_else(|_| format!("inode {ino}")))
+            .collect();
+        let (node, start, seq) = (rid.node, rid.incarnation, rid.seq);
+        let (op, paths) = (format!("{op:?}"), paths.join(", "));
+        format!("{node}.{start}.{seq}: {op:.200} (at {paths:.400})")
+    }
+
     /// How many operations [`Self::set_replay_aside`] keeps. A row that cannot be
     /// decoded counts as well: it is still the only trace of its operation.
     pub fn set_aside_count(&self) -> Result<u64, MetaError> {

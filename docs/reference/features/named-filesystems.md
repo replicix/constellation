@@ -382,9 +382,10 @@ constellation export NAME [--force]
 
 1. If the name was never mounted (`fs create` only), or its node already
    left, just deletes the state dir and the registry row.
-2. If the daemon is reachable and holds no operation
+2. If the daemon is reachable and holds no
+   [kept change](durability-and-failover.md#kept-changes) and no operation
    [set aside](write-path-hygiene.md) (without `--force`, one refuses the export
-   before the node leaves, while `status` can still show it), sends `Leave` — drains the journal,
+   before the node leaves, while the daemon can still show and export it), sends `Leave` — drains the journal,
    releases leases, tombstones the node's cluster registry record, and
    detaches every view — then waits for it to close.
 3. If the daemon is unreachable but a `node_id` was claimed, retires it
@@ -407,7 +408,10 @@ is not in the bucket, or there is no store at all. Otherwise (unshipped
 changes, or a store that cannot be opened: in use, permissions, disk errors,
 damage, a newer format) nothing is removed, the node is not retired, and the
 error names the directory and what to do; run `export` again afterwards.
-`--force` deletes unshipped changes and prints what it throws away. It does not
+The error also names the first 20 of each kind (kept changes, operations set aside
+or to run again, journal rows) and the total. `--force` deletes unshipped changes and
+prints the same list of what it throws away before it deletes it. To save it, export
+without `--force` first and do what the error says. It does not
 remove a store that can't be read (also one that an older version wrote), or that is
 not known to be this filesystem's: node
 ids repeat between filesystems, so with a wrong disk at that path `export` would retire

@@ -200,8 +200,14 @@ impl StoreSummary {
         if self.unshipped.is_empty() {
             return None;
         }
-        // (After a leave of its own a store holds nothing.)
-        Some(if self.left {
+        // Kept changes and operations set aside are on no way to the bucket, whoever
+        // ended the node. (Of the rest, a leave of its own leaves nothing.)
+        let on_its_way = Unshipped {
+            kept: 0,
+            set_aside: 0,
+            ..self.unshipped
+        };
+        Some(if self.left && !on_its_way.is_empty() {
             format!(
                 "its node was retired by others, so it can't be told whether these reached the \
                  bucket: {}",
@@ -239,6 +245,21 @@ impl InspectError {
                 ..
             }
         )
+    }
+}
+
+/// How many of a kind [`name_losses`] names.
+const NAMED: usize = 20;
+
+/// What goes with the store at `db`, by name: kept changes, operations set aside or
+/// to run again, and journal rows, each with its total and the first of them. A list
+/// that can't be read says so in its place. The rest has a line that says that it is
+/// only counted. For a store that [`inspect_store`] has read: where there is none, this
+/// would make one.
+pub fn name_losses(db: &Path) -> Vec<String> {
+    match Meta::open(db) {
+        Ok(meta) => meta.losses_named(),
+        Err(e) => vec![format!("what it holds can't be listed: {e}")],
     }
 }
 
@@ -280,6 +301,19 @@ pub fn inspect_store(db: &Path) -> Result<Option<StoreSummary>, InspectError> {
     }
 }
 
+/// `text` for a terminal: a file name may hold line ends and escape sequences.
+fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 impl Meta {
     /// What this store holds that the log, as far as this store knows it, does
     /// not carry yet: also of a node that has left, for it goes with the store.
@@ -292,6 +326,63 @@ impl Meta {
     /// between two readings, in any order, it could be in neither.
     pub fn unshipped(&self) -> Result<Unshipped, MetaError> {
         Ok(self.unshipped_and_ends()?.0)
+    }
+
+    fn losses_named(&self) -> Vec<String> {
+        // (Name, how many there are, how many of them the lines stand for, the lines.)
+        type Named = Result<(u64, u64, Vec<String>), MetaError>;
+        let kept = || -> Named {
+            let (total, lines) = self.kept_named(NAMED)?;
+            Ok((total, lines.len() as u64, lines))
+        };
+        let set_aside = || -> Named {
+            let lines = self.set_aside_named(NAMED)?;
+            Ok((self.set_aside_count()?, lines.len() as u64, lines))
+        };
+        let replays = || -> Named {
+            let queued = self.pending_replays()?;
+            let first = queued.iter().take(NAMED);
+            let lines: Vec<_> = first.map(|q| self.op_named(q.rid, &q.op)).collect();
+            Ok((queued.len() as u64, lines.len() as u64, lines))
+        };
+        let journal = || -> Named {
+            let (rows, lines) = self.journal_named(NAMED)?;
+            Ok((self.journal_len_at(&self.db.read_tx())?, rows, lines))
+        };
+        let kinds: [(&str, Named); 4] = [
+            ("kept change(s)", kept()),
+            ("operation(s) set aside", set_aside()),
+            ("operation(s) to run again", replays()),
+            ("journal row(s)", journal()),
+        ];
+        let mut out = Vec::new();
+        for (kind, named) in kinds {
+            let (total, shown, lines) = match named {
+                Ok((0, ..)) => continue,
+                Ok(named) => named,
+                Err(e) => {
+                    out.push(format!("{kind}: can't be listed: {e}"));
+                    continue;
+                }
+            };
+            out.push(format!("{total} {kind}:"));
+            out.extend(lines.iter().map(|line| format!("  {}", one_line(line))));
+            if total > shown {
+                out.push(format!("  and {} more", total - shown));
+            }
+        }
+        match self.unshipped() {
+            Ok(held) if held.uploads + held.held_for_others + held.awaiting_log > 0 => {
+                out.push(format!(
+                    "only counted, without names: {} chunk(s) not uploaded, {} transaction(s) \
+                     held for other nodes, {} operation(s) another node answered",
+                    held.uploads, held.held_for_others, held.awaiting_log
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => out.push(format!("the rest can't be counted: {e}")),
+        }
+        out
     }
 
     /// The same, and [`HeldForOthers::sticky_ends`] of the same snapshot.
@@ -1120,12 +1211,65 @@ mod tests {
             assert!(held.unshipped.own_is_empty(), "it holds no leave up");
             let lost = held.would_lose().expect("something");
             assert!(lost.contains("1 operation(s) set aside"), "{lost}");
+            assert!(lost.starts_with("not in the bucket"), "{lost}");
         }
         // One that cannot be decoded counts too, and fails no reading.
         let meta = Meta::open(&db).unwrap();
         meta.kv_set("set_aside:00000000000000ff", "x").unwrap();
         assert!(meta.replays_set_aside().is_err());
         assert_eq!(meta.unshipped().unwrap().set_aside, 2);
+    }
+
+    /// Each kind has its total and the first of it by name, on one line each. A row
+    /// that cannot be read has its line, and hides no other.
+    #[test]
+    fn what_goes_with_a_store_is_named() {
+        use crate::MetaStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        assert!(meta.losses_named().is_empty());
+        meta.keep_a_change_for_tests().unwrap();
+        meta.set_an_operation_aside_for_tests().unwrap();
+        meta.kv_set("set_aside:00000000000000ff", "x").unwrap();
+        let root = constellation_fs_core::types::ROOT_INO;
+        meta.mkdir(root, "a\nb\u{1b}[2J", 0o755, 0, 0).unwrap();
+        for i in 0..NAMED {
+            meta.mkdir(root, &format!("d{i}"), 0o755, 0, 0).unwrap();
+        }
+        let rows = meta.journal_len().unwrap();
+        assert!(!meta.losses_named().join("|").contains("only counted"));
+        let chunk = replicix_chunkfmt::ChunkHash([1; 32]);
+        meta.add_pending_upload(&chunk, 2).unwrap();
+        drop(meta);
+        let mut said = name_losses(&db);
+        let counted = said.pop().unwrap();
+        assert!(
+            counted.starts_with("only counted, without names: 1 chunk(s)"),
+            "{counted}"
+        );
+        let text = said.join("|");
+        for want in [
+            "1 kept change(s):|  ",
+            ": create /kept",
+            "2 operation(s) set aside:|  1.1.1: Rmdir",
+            "(at /)",
+            "|  an operation that can't be read: ",
+            &format!("|{rows} journal row(s):|  mkdir /a\\nb\\u{{1b}}[2J|  mkdir /d0|"),
+        ] {
+            assert!(text.contains(want), "{want}: {said:#?}");
+        }
+        let last = said.last().unwrap();
+        assert!(
+            last.starts_with("  and ") && last.ends_with(" more"),
+            "{last}"
+        );
+        assert!(!text.contains("/d19"), "{said:#?}");
+        // (What is there is no store.)
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let said = name_losses(&file);
+        assert!(said[0].contains("can't be listed"), "{said:#?}");
     }
 
     /// A backup's tail is another node's data until the log carries it, whether

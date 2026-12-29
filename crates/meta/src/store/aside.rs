@@ -970,6 +970,30 @@ impl Meta {
         })
     }
 
+    /// Kept changes for a person, as `(how many there are, the first of them)`: the
+    /// id `kept-aside --export` takes and what each does. Judges none.
+    pub(super) fn kept_named(&self, limit: usize) -> Result<(u64, Vec<String>), MetaError> {
+        let entries = self.kept_aside_entries()?;
+        let made = made_by(entries.iter().flat_map(|(_, e)| &e.row.tx.records));
+        let lines = entries.iter().take(limit).map(|(k, e)| {
+            let changes = self.aside_changes(&e.row.tx.records, &made);
+            format!("{}: {}", id_of(k), changes.join(", "))
+        });
+        Ok((entries.len() as u64, lines.collect()))
+    }
+
+    /// The same of the journal, a line for each transaction, with how many rows the
+    /// lines stand for.
+    pub(super) fn journal_named(&self, limit: usize) -> Result<(u64, Vec<String>), MetaError> {
+        let txs = self.journal_txs_from(0, limit)?;
+        // (One without records stands for rows that are gone.)
+        let txs = txs.iter().filter(|tx| !tx.records.is_empty());
+        let made = made_by(txs.clone().flat_map(|tx| &tx.records));
+        let rows = txs.clone().map(|tx| tx.records.len() as u64).sum();
+        let lines = txs.map(|tx| self.aside_changes(&tx.records, &made).join(", "));
+        Ok((rows, lines.collect()))
+    }
+
     /// The path of `ino`: from the file system, else from the change in `made`
     /// that makes it (`true`: it may have another name by now). Where no name leads
     /// up to the root, the inode's number.

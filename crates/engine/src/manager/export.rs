@@ -13,7 +13,7 @@ use super::{failed, Manager, Retext};
 use crate::registry::{self, FsEntry, FsOverrides};
 use constellation_control::proto::types::UnshippedReport;
 use constellation_control::proto::ControlError;
-use constellation_meta::{inspect_store, InspectError, Meta};
+use constellation_meta::{inspect_store, name_losses, InspectError, Meta};
 use constellation_store_s3::ChunkStore;
 use constellation_types::Code;
 use futures::future::BoxFuture;
@@ -59,7 +59,8 @@ pub enum ExportNote {
     LeaveRefused(String),
     /// The daemon was unreachable; its node was retired from the store.
     Retired(u64),
-    /// `--force` deletes this, which is not in the bucket.
+    /// `--force` is about to delete this: a line with the counts, then one for each
+    /// change ([`name_losses`]). To be shown at once: the deletion follows.
     Discarded(String),
 }
 
@@ -157,18 +158,18 @@ impl Manager {
         if !claimed && lost.is_some() {
             self.own_store(&entry, &dir).await?;
         }
-        // No leave ships an operation set aside, and once the node has left,
-        // `status` cannot show it any more: refused while it still can.
+        // No leave ships a kept change or an operation set aside, and once the
+        // node has left, no daemon shows or exports them: refused while one can.
         if alive && !force {
             let held = daemons.unshipped(&dir).await.map_err(|e| {
                 ControlError::failed(format!(
-                    "nothing removed, and the node did not leave: its daemon does not say what \
-                     it holds: {}",
+                    "nothing removed, and the node was not asked to leave: its daemon does not \
+                     say what it holds: {}",
                     e.message
                 ))
             })?;
-            if held.set_aside > 0 {
-                return Err(holds_set_aside(name, &dir, held.set_aside));
+            if held.kept > 0 || held.set_aside > 0 {
+                return Err(holds_for_nobody(name, &dir, &held));
             }
         }
         // Whether the daemon shipped everything and left.
@@ -232,7 +233,7 @@ impl Manager {
             }
         } else {
             // What --force throws away, as far as it can be told.
-            if claimed && !left {
+            if claimed {
                 match inspect_store(&db_path) {
                     Ok(store) => {
                         if let Some(now) = store.and_then(|s| s.would_lose()) {
@@ -242,8 +243,12 @@ impl Manager {
                     Err(e) => return Err(unread(name, &dir, &e)),
                 }
             }
-            if let Some(lost) = lost.filter(|_| !left) {
-                notes(ExportNote::Discarded(lost));
+            if let Some(lost) = lost {
+                let names = name_losses(&db_path).join("\n");
+                notes(ExportNote::Discarded(format!(
+                    "these changes are being deleted now; as far as this node knows, they exist \
+                     nowhere else ({lost}):\n{names}"
+                )));
             }
         }
         remove_state_dir(&dir).map_err(|e| failed(format!("removing {}: {e}", dir.display())))?;
@@ -415,28 +420,45 @@ fn locked(name: &str) -> ControlError {
     ))
 }
 
-fn holds_set_aside(name: &str, dir: &Path, count: u64) -> ControlError {
+/// What only this node has and no leave ships.
+fn holds_for_nobody(name: &str, dir: &Path, held: &UnshippedReport) -> ControlError {
     ControlError::failed(format!(
-        "nothing removed, and the node did not leave: {} holds {count} operation(s) set aside, \
-         which may not have run and which nobody runs again. Compare each (`held.set_aside` in \
-         `constellation status`) with the file system and repeat by hand what is missing. \
-         Then `constellation export {name} --force` deletes them for good",
-        dir.display()
+        "nothing removed, and the node was not asked to leave: {} holds what nobody ships: {} \
+         kept change(s) and {} operation(s) set aside, which may not have run. {save} \
+         `held.set_aside` in `constellation status {name}` lists the operations: compare each \
+         with the file system and repeat by hand what is missing. Then `constellation export \
+         {name} --force` deletes them for good",
+        dir.display(),
+        held.kept,
+        held.set_aside,
+        save = save_kept(name),
     ))
+}
+
+fn save_kept(name: &str) -> String {
+    format!(
+        "`constellation kept-aside {name}` lists the kept changes while it is mounted, and \
+         `constellation kept-aside {name} --export ID --to FILE` saves the content of a file \
+         from one."
+    )
 }
 
 fn holds_unshipped(name: &str, dir: &Path, what: &str, left: bool) -> ControlError {
     let way_out = if left {
-        "That node can't be mounted again; --force deletes them for good".to_string()
+        "That node can't be mounted again. Keep the directory while they may be needed; \
+         --force deletes them for good"
+            .to_string()
     } else {
         format!(
-            "Mount {name:?}, which ships what can be shipped, then export again; --force deletes \
-             them for good"
+            "Mount {name:?}, which ships what can be shipped. {} Then export again; --force \
+             deletes the rest for good",
+            save_kept(name)
         )
     };
     ControlError::failed(format!(
-        "nothing removed: {} holds changes that would be lost with it ({what}). {way_out}",
-        dir.display()
+        "nothing removed: {} holds changes that would be lost with it ({what}). {way_out}\n{}",
+        dir.display(),
+        name_losses(&dir.join("meta.db")).join("\n")
     ))
 }
 

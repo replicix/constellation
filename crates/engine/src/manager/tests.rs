@@ -1108,6 +1108,7 @@ fn export_keeps_a_dead_daemons_unshipped_changes_and_does_not_retire_it() {
         let e = f.export("fs", false, &gone()).unwrap_err();
         assert!(e.message.contains("not in the bucket"), "{e:?}");
         assert!(e.message.contains("2 journal rows"), "{e:?}");
+        assert!(e.message.contains("mkdir /acked"), "{e:?}");
         kept(&f, &dir, "fs");
         let node =
             f.rt.block_on(constellation_store_s3::get_node(store.inner().clone(), id))
@@ -1124,9 +1125,8 @@ fn export_keeps_a_dead_daemons_unshipped_changes_and_does_not_retire_it() {
         }
         let notes = f.export("fs", true, &gone()).unwrap();
         assert!(
-            notes
-                .iter()
-                .any(|n| matches!(n, ExportNote::Discarded(w) if w.contains("2 journal rows"))),
+            notes.iter().any(|n| matches!(n, ExportNote::Discarded(w)
+                    if w.contains("2 journal rows") && w.contains("mkdir /acked"))),
             "{notes:?}"
         );
         assert!(!dir.exists());
@@ -1186,7 +1186,46 @@ fn export_keeps_a_store_with_an_operation_set_aside() {
     assert!(!f.rt.block_on(node).unwrap().unwrap().retired);
 }
 
-/// A mounted one is refused before its node leaves: afterwards `status` can't show the
+/// `--force` names what it deletes of a mounted one too, before it does. (Fails
+/// before: after a leave it said nothing.)
+#[test]
+fn a_forced_export_names_what_a_node_that_left_still_held() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.kv_set_durable("node_id", "1").unwrap();
+    meta.set_an_operation_aside_for_tests().unwrap();
+    meta.keep_a_change_for_tests().unwrap();
+    meta.note_left().unwrap();
+    drop(meta);
+    let leaving = FakeDaemons::new(true, Ok(Ok("left".into())));
+    let mut said = String::new();
+    let mut there = false;
+    let mut notes = |note| {
+        if let ExportNote::Discarded(what) = note {
+            said = what;
+            there = dir.join("meta.db").exists();
+        }
+    };
+    f.rt.block_on(f.manager.export("fs", true, &leaving, &mut notes))
+        .unwrap();
+    for want in [
+        "1 kept change(s):",
+        "create /kept",
+        "1 operation(s) set aside:",
+        "Rmdir",
+    ] {
+        assert!(said.contains(want), "{want}: {said}");
+    }
+    assert!(
+        said.starts_with("these changes are being deleted now"),
+        "{said}"
+    );
+    assert!(!said.contains("retired by others"), "{said}");
+    assert!(there && !dir.exists(), "said before it was deleted");
+}
+
+/// A mounted one is refused before its node leaves: afterwards no daemon shows the
 /// operation. One that can't say what it holds is not taken for empty.
 #[test]
 fn export_asks_a_live_daemon_for_operations_set_aside_before_it_leaves() {
@@ -1200,7 +1239,7 @@ fn export_asks_a_live_daemon_for_operations_set_aside_before_it_leaves() {
     });
     let e = f.export("fs", false, &daemons).unwrap_err();
     for want in [
-        "did not leave",
+        "not asked to leave",
         "2 operation(s) set aside",
         "export fs --force",
     ] {
@@ -1210,6 +1249,19 @@ fn export_asks_a_live_daemon_for_operations_set_aside_before_it_leaves() {
     assert!(dir.exists() && f.manager.entry("fs").unwrap().is_some());
     f.export("fs", true, &daemons).unwrap();
     assert!(!dir.exists());
+
+    // (Fails before: a kept change was refused only after the leave.)
+    let dir = f.registered("fs1");
+    let mut keeping = left();
+    keeping.unshipped = Ok(UnshippedReport {
+        kept: 3,
+        ..Default::default()
+    });
+    let e = f.export("fs1", false, &keeping).unwrap_err();
+    for want in ["3 kept change(s)", "kept-aside fs1 --export"] {
+        assert!(e.message.contains(want), "{e:?}");
+    }
+    assert!(keeping.left.lock().unwrap().is_empty() && dir.exists());
 
     let dir = f.registered("fs2");
     let mut silent = left();
