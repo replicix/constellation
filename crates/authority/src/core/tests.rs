@@ -10177,12 +10177,91 @@ fn a_retired_hold_owners_acked_row_is_kept_aside() {
 /// overlay of the answer and replays it at its takeover (epoch 3): the rows
 /// it then ships, with the change in them once.
 fn ship_by_its_requester(rid: Rid, records: &[LogRecord]) -> Vec<LogRecord> {
-    let mut them = Harness::new(rid.node);
+    let LogRecord::Create {
+        parent,
+        name,
+        ino,
+        mode,
+        uid,
+        gid,
+        ..
+    } = &records[0]
+    else {
+        panic!("setup: {records:?}");
+    };
+    let op = MutateOp::Create {
+        parent: *parent,
+        name: name.clone(),
+        ino: *ino,
+        mode: *mode,
+        uid: *uid,
+        gid: *gid,
+    };
+    let them = replayed_by_its_requester(rid, &op, records);
+    assert!(them.meta.pending_replays().unwrap().is_empty());
+    let shipped = journaled(&them);
+    let made = shipped
+        .iter()
+        .filter(|r| matches!(r, LogRecord::Create { .. }))
+        .count();
+    assert_eq!(made, 1, "{shipped:?}");
+    shipped
+}
+
+/// The requester only has the records of the change, no op that is refused where the
+/// name is taken, and node 2 had the lease in between: it does not run them.
+#[test]
+fn a_requesters_bare_records_from_before_another_tenure_do_not_run() {
+    let rid = Rid {
+        node: 3,
+        incarnation: 1,
+        seq: 4,
+    };
+    let records = [
+        LogRecord::Create {
+            parent: ROOT_INO,
+            name: "acked-by-the-member".into(),
+            ino: (1 << 40) | 9,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 3,
+        },
+        LogRecord::Completed { rid },
+    ];
     let op = MutateOp::Records {
         records: records.to_vec(),
     };
+    let mut them = replayed_by_its_requester(rid, &op, &records);
+    for _ in 0..400 {
+        if them.meta.pending_replays().unwrap().is_empty() {
+            break;
+        }
+        them.advance(250);
+        them.hold(3, None);
+        let now = them.clk();
+        them.core.on_drain_tick(now, &them.meta, &mut Vec::new());
+        if MetaStore::journal_len(&them.meta).unwrap() > 0 {
+            let seq = them.meta.applied_seq().unwrap() + 1;
+            let shipped = crate::segment::decode(&holder_ship(&mut them, seq, 1_000).0).unwrap();
+            let made = |r: &LogRecord| matches!(r, LogRecord::Create { .. });
+            assert!(!shipped.records.iter().any(made), "{:?}", shipped.records);
+        }
+    }
+    assert_eq!(them.meta.pending_replays().unwrap(), []);
+    let name = them.meta.child_ino(ROOT_INO, "acked-by-the-member");
+    assert_eq!(name.unwrap(), None);
+    let kept = them.meta.replays_set_aside().unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].0, rid);
+}
+
+/// Node `rid.node` after the first ticks of its takeover at epoch 3, with `op` as its own
+/// overlay of what node 1 answered with `records`.
+fn replayed_by_its_requester(rid: Rid, op: &MutateOp, records: &[LogRecord]) -> Harness {
+    let mut them = Harness::new(rid.node);
     assert!(matches!(
-        them.meta.install_shadow(rid, 1, &op, records),
+        them.meta.install_shadow(rid, 1, op, records),
         Ok(constellation_meta::ShadowInstall::Installed)
     ));
     them.meta
@@ -10195,20 +10274,14 @@ fn ship_by_its_requester(rid: Rid, records: &[LogRecord]) -> Vec<LogRecord> {
         them.core
             .on_drain_tick(Now::same(now.0), &them.meta, &mut Vec::new());
     }
-    assert!(them.meta.pending_replays().unwrap().is_empty());
-    let shipped: Vec<LogRecord> = them
-        .meta
-        .take_journal_grouped(64)
-        .unwrap()
-        .into_iter()
+    them
+}
+
+fn journaled(h: &Harness) -> Vec<LogRecord> {
+    let txs = h.meta.take_journal_grouped(64).unwrap();
+    txs.into_iter()
         .flat_map(|(_, batch)| batch.into_iter().map(|(_, record)| record))
-        .collect();
-    let made = shipped
-        .iter()
-        .filter(|r| matches!(r, LogRecord::Create { .. }))
-        .count();
-    assert_eq!(made, 1, "{shipped:?}");
-    shipped
+        .collect()
 }
 
 /// Read-your-writes across a stranding: while one of this node's own ops
@@ -126492,20 +126565,7 @@ mod root_own_sticky {
     /// in the log, though it takes its `deps` afresh.
     #[test]
     fn a_replay_after_a_restart_is_not_sent_before_the_row_ahead_of_it() {
-        let (mut h, _dirs, _own, _far) = own_stream_beside_an_unshipped_append();
-        let append = h.meta.journal_tip().unwrap();
-        constellation_meta::MetaStore::ack_journal(&h.meta, append).unwrap();
-        for name in ["cause", "effect"] {
-            lone_mkdir(&h, name);
-        }
-        let mut out = depose_to_node_2(&mut h);
-        h.core = Core::new(h.core.cfg.clone());
-        h.core.start(h.clk(), &h.meta, &mut out);
-        h.core.lease.cached_holder = Some(2);
-        let queued: Vec<Rid> = (h.meta.pending_replays().unwrap().iter())
-            .map(|s| s.rid)
-            .collect();
-        assert_eq!(queued.len(), 2, "premise");
+        let (mut h, queued) = two_rows_queued_at_a_restart(true);
         let submitted =
             |h: &Harness| [0, 1].map(|i: usize| h.core.clients.contains_key(&queued[i]));
         for _ in 0..4 {
@@ -126517,6 +126577,61 @@ mod root_own_sticky {
             some_ticks(&mut h);
         }
         assert_eq!(submitted(&h), [false, true], "the second is stuck");
+    }
+
+    /// The same two rows without an op: node 2 has the lease, so they run nowhere, and
+    /// the root is asked what became of each. Neither waits for the other.
+    #[test]
+    fn late_replays_after_a_restart_are_asked_after_together() {
+        let (mut h, queued) = two_rows_queued_at_a_restart(false);
+        for _ in 0..4 {
+            some_ticks(&mut h);
+        }
+        for rid in &queued {
+            let asked = h.core.clients.get(rid).expect("asked after");
+            assert!(asked.settle, "{:?}", asked.op);
+        }
+        for name in ["cause", "effect"] {
+            assert!(h.meta.lookup(ROOT_INO, name).unwrap().is_none(), "{name}");
+        }
+    }
+
+    /// Two rows of the root's own, `cause` and `effect`, unshipped when node 2 took over,
+    /// after a restart, and their rids in the order of the queue. `with_op`: as a client's
+    /// mkdir; else only their records are known.
+    fn two_rows_queued_at_a_restart(with_op: bool) -> (Harness, Vec<Rid>) {
+        let (mut h, _dirs, _own, _far) = own_stream_beside_an_unshipped_append();
+        let append = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, append).unwrap();
+        for (name, seq) in [("cause", 900), ("effect", 901)] {
+            if !with_op {
+                lone_mkdir(&h, name);
+                continue;
+            }
+            let _class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+            let mkdir = MutateOp::Mkdir {
+                parent: ROOT_INO,
+                name: name.into(),
+                ino: h.meta.allocate_ino(ROOT_INO).unwrap(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            };
+            let (rid, none) = (Some(h.rid(seq)), Default::default());
+            Replica::execute(&h.meta, &mkdir, rid, &none, h.clk()).unwrap();
+        }
+        let mut out = depose_to_node_2(&mut h);
+        h.core = Core::new(h.core.cfg.clone());
+        h.core.start(h.clk(), &h.meta, &mut out);
+        h.core.lease.cached_holder = Some(2);
+        let rows = h.meta.pending_replays().unwrap();
+        assert_eq!(rows.len(), 2, "premise");
+        for row in &rows {
+            let bare = matches!(row.op, MutateOp::Records { .. });
+            assert_eq!(bare, !with_op, "premise: {:?}", row.op);
+        }
+        let queued = rows.iter().map(|s| s.rid).collect();
+        (h, queued)
     }
 
     /// `repair drop-held` on a row of the root's own stream queues the rows that
