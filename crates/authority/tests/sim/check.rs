@@ -10,8 +10,9 @@
 
 use super::history::{HistEvt, NsOp, NsRet};
 use super::node::CommitRecord;
-use constellation_authority::{segment, BeyondGapClass, BeyondGapNote, Replica, Seq, Stats};
-use constellation_meta::{LogRecord, Meta, Rid};
+use constellation_authority::segment::{self, Segment};
+use constellation_authority::{BeyondGapClass, BeyondGapNote, Replica, Seq, Stats};
+use constellation_meta::{BackupTx, LogRecord, Meta, Rid};
 use constellation_store_s3::LogStore;
 use object_store::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -40,7 +41,7 @@ pub struct Oracle {
     /// Plan 43 C0: the applied (unfenced) segments, by seq: where each
     /// rid's completion is (I2c's verbatim check reads its epoch, node,
     /// rows, origins and records).
-    pub unfenced: BTreeMap<Seq, Arc<constellation_authority::segment::Segment>>,
+    pub unfenced: BTreeMap<Seq, Arc<Segment>>,
     /// One line per segment, for failure reports.
     pub describe: Vec<String>,
 }
@@ -1578,13 +1579,62 @@ pub fn gate_verdict(
 /// journal: a segment of that epoch lists one of its seqs, or a re-ship names
 /// the row's first seq (`TailOf`).
 pub fn log_carries_row(oracle: &Oracle, epoch: u64, first: u64, last: u64) -> bool {
-    oracle.unfenced.values().any(|seg| {
-        (seg.epoch == epoch && seg.rows.iter().any(|r| (first..=last).contains(r)))
-            || seg.records.iter().any(|rec| {
-                matches!(rec, LogRecord::TailOf { epoch: e, jseq, .. }
-                    if *e == epoch && (first..=last).contains(jseq))
-            })
-    })
+    (oracle.unfenced.values()).any(|seg| names_row(seg, epoch, first, last))
+}
+
+fn names_row(seg: &Segment, epoch: u64, first: u64, last: u64) -> bool {
+    (seg.epoch == epoch && seg.rows.iter().any(|r| (first..=last).contains(r)))
+        || seg.records.iter().any(|rec| {
+            matches!(rec, LogRecord::TailOf { epoch: e, jseq, .. }
+                if *e == epoch && (first..=last).contains(jseq))
+        })
+}
+
+/// Whether `seg` has the very change of `row`, a row of `epoch`'s tail, and
+/// not only its number, which a holder without its journal's end can have
+/// given to another one: the row's changes and outcomes, one after the other.
+fn has_change(seg: &Segment, epoch: u64, row: &BackupTx) -> bool {
+    fn told(records: &[LogRecord]) -> Vec<&LogRecord> {
+        let kept = |r: &&LogRecord| {
+            !matches!(
+                r,
+                LogRecord::TailOf { .. } | LogRecord::InboxAck { .. } | LogRecord::Atime { .. }
+            )
+        };
+        records.iter().filter(kept).collect()
+    }
+    let change = told(&row.records);
+    names_row(seg, epoch, row.first, row.last)
+        && !change.is_empty()
+        && told(&seg.records)
+            .windows(change.len())
+            .any(|w| w == change)
+}
+
+/// The rows a mark hides on `node` at the end of a run. A living node has read
+/// the log past each and judged it. One that is dead for good stopped before
+/// that: the holder's word must have been true, so the log has each change.
+pub fn check_hidden_rows(
+    node: u64,
+    alive: bool,
+    rows: &[(u64, BackupTx)],
+    log: &BTreeMap<Seq, Arc<Segment>>,
+) -> Result<(), String> {
+    if alive && !rows.is_empty() {
+        return Err(format!(
+            "node {node} still hides {} row(s) of its tail below a mark, never judged",
+            rows.len()
+        ));
+    }
+    let lacks =
+        |(epoch, row): &&(u64, BackupTx)| !log.values().any(|seg| has_change(seg, *epoch, row));
+    match rows.iter().find(lacks) {
+        Some((epoch, row)) => Err(format!(
+            "node {node}, dead, hides a row that its holder called shipped and that the log \
+             does not have: epoch {epoch}, {row:?}"
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1891,7 +1941,6 @@ mod gate_verdict_tests {
 
     #[test]
     fn the_applied_log_carries_a_row_by_its_seq_or_its_re_ship() {
-        use constellation_authority::segment::Segment;
         let seg = |epoch, rows: Vec<u64>, records| {
             Arc::new(Segment {
                 node: 1,
@@ -1932,5 +1981,66 @@ mod gate_verdict_tests {
             ),
         );
         assert!(log_carries_row(&o, 1, 25, 26));
+    }
+}
+
+#[cfg(test)]
+mod hidden_row_tests {
+    use super::*;
+
+    fn change(name: &str, seq: u64) -> Vec<LogRecord> {
+        let rid = Rid {
+            node: 3,
+            incarnation: 1,
+            seq,
+        };
+        let made = LogRecord::Unlink {
+            parent: 1,
+            name: name.into(),
+            time_ns: 0,
+        };
+        vec![made, LogRecord::Completed { rid }]
+    }
+
+    fn log(epoch: u64, rows: Vec<u64>, records: Vec<LogRecord>) -> BTreeMap<Seq, Arc<Segment>> {
+        let seg = Segment {
+            node: 1,
+            epoch,
+            records,
+            through: 0,
+            rows,
+            origins: Vec::new(),
+        };
+        BTreeMap::from([(1, Arc::new(seg))])
+    }
+
+    #[test]
+    fn only_a_dead_node_may_hide_a_row_and_only_one_the_log_has() {
+        let row = BackupTx {
+            first: 4,
+            last: 5,
+            records: change("a", 1),
+            origin: (0, 0),
+        };
+        let rows = [(1, row)];
+        let check = |alive, log| check_hidden_rows(2, alive, &rows, &log).is_ok();
+        let there = || [change("b", 9), change("a", 1)].concat();
+        assert!(check(false, log(1, vec![3, 5], there())));
+        assert!(!check(true, log(1, vec![3, 5], there())));
+        assert!(check_hidden_rows(2, true, &[], &log(1, vec![], vec![])).is_ok());
+        // Sent again by a later holder, under a number of its own.
+        let mut again = vec![LogRecord::TailOf {
+            epoch: 1,
+            jseq: 4,
+            last: 5,
+        }];
+        again.extend(change("a", 1));
+        assert!(check(false, log(2, vec![7], again)));
+        // The number alone is not the change, nor is the change of another request.
+        assert!(!check(false, log(1, vec![5], change("b", 9))));
+        assert!(!check(false, log(1, vec![5], change("a", 9))));
+        assert!(!check(false, log(1, vec![5], change("b", 1))));
+        assert!(!check(false, log(1, vec![6], change("b", 9))));
+        assert!(!check(false, BTreeMap::new()));
     }
 }

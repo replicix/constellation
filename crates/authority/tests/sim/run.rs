@@ -11273,18 +11273,16 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 cluster.env.seed, report.dropped.refused_without_copy
             );
         }
-        // Every row hidden below a mark was judged: a converged node has read
-        // the log past each.
         for id in cluster.ids() {
-            let hidden = (cluster.get(id).meta.hidden_tail_rows_for_tests())
+            let node = cluster.get(id);
+            let rows = (node.meta.hidden_tail_rows_for_tests())
                 .map_err(|e| format!("node {id:?}: reading its hidden rows: {e}"))?;
-            if hidden != 0 {
-                return Err(format!(
-                    "node {id:?} still hides {hidden} row(s) of its tail below a mark, never judged\n  \
-                     faults: {:?}\n  stats: {:#?}",
+            check::check_hidden_rows(id, node.alive(), &rows, &oracle.unfenced).map_err(|e| {
+                format!(
+                    "{e}\n  faults: {:?}\n  stats: {:#?}",
                     report.faults, report.stats
-                ));
-            }
+                )
+            })?;
         }
     }
     Ok(report)

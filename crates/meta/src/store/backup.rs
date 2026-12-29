@@ -1471,19 +1471,21 @@ impl Meta {
         self.load_tail_marks().unwrap();
     }
 
-    /// Every row with a change that a mark still hides, whether or not the
-    /// log here has passed it.
+    /// Every row with a change that a mark still hides, and its epoch, whether
+    /// or not the log here has passed it.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn hidden_tail_rows_for_tests(&self) -> Result<usize, MetaError> {
+    pub fn hidden_tail_rows_for_tests(&self) -> Result<Vec<(u64, BackupTx)>, MetaError> {
         let r = self.db.read_tx();
-        let mut n = 0;
+        let mut rows = Vec::new();
         for (epoch, from) in self.marks() {
             for guard in r.range(&self.backup_tail, tail_key(epoch, 0)..tail_key(epoch, from)) {
                 let t: BackupTx = crate::record::from_bytes_exact(&guard.into_inner()?.1)?;
-                n += usize::from(super::aside::changes_something(&t.records));
+                if super::aside::changes_something(&t.records) {
+                    rows.push((epoch, t));
+                }
             }
         }
-        Ok(n)
+        Ok(rows)
     }
 
     /// How many rows the holder said were shipped and wait for this node to
