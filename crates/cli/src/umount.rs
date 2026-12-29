@@ -373,11 +373,8 @@ async fn umount_views(
         }
     };
     match exit {
-        Some(node_runtime::ShutdownResult::Clean) => {
-            eprintln!(
-                "drain complete: every pending upload is in the backend and the journal is \
-                 shipped; the daemon has exited"
-            );
+        Some(node_runtime::ShutdownResult::Clean { warning }) => {
+            eprintln!("{}", drained_text(warning.as_deref()));
             Ok(())
         }
         Some(node_runtime::ShutdownResult::Unshipped(why)) => {
@@ -389,6 +386,21 @@ async fn umount_views(
             dir.display()
         ),
     }
+}
+
+/// What `umount` prints of a daemon that exited with everything shipped.
+/// `warning`: why its last step failed, if it did.
+fn drained_text(warning: Option<&str>) -> String {
+    let mut text = "drain complete: every pending upload is in the backend and the journal is \
+                    shipped; the daemon has exited"
+        .to_string();
+    if let Some(why) = warning {
+        text.push_str(&format!(
+            "\neverything is uploaded, but the final step failed: {why}; before an update, \
+             mount this node once more and unmount it again"
+        ));
+    }
+    text
 }
 
 /// Regression for plan 29 M3b: `constellation umount myfs:/sub` used to
@@ -404,6 +416,22 @@ mod tests {
     use super::*;
     use constellation_control::ControlError;
     use constellation_store_s3::{ChunkStore, FsMeta};
+
+    #[test]
+    fn a_failed_last_step_is_said_and_a_clean_unmount_says_nothing_more() {
+        let clean = drained_text(None);
+        assert_eq!(clean.lines().count(), 1, "{clean}");
+        assert!(!clean.contains("failed"), "{clean}");
+        let warned = drained_text(Some("the lease release failed"));
+        assert!(warned.starts_with(&clean), "{warned}");
+        assert!(
+            warned.ends_with(
+                "everything is uploaded, but the final step failed: the lease release failed; \
+                 before an update, mount this node once more and unmount it again"
+            ),
+            "{warned}"
+        );
+    }
 
     /// How long a stand-in daemon may be silent.
     const SILENCE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1210,6 +1238,7 @@ mod tests {
                     &Err(anyhow::anyhow!(
                         "final flush failed: 1 pending chunk upload(s) left on disk"
                     )),
+                    None,
                 );
                 forget_socket(&dir);
                 let _ = unmounted.send(StandIn::Unmounted);

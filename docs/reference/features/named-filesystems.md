@@ -135,6 +135,13 @@ waiting for the daemon's clean-unmount drain: 3233 uploads (6.6GB) and 3171390 j
 drain complete: every pending upload is in the backend and the journal is shipped; the daemon has exited
 ```
 
+If everything is uploaded and a step after that failed (releasing a lease,
+for one), the drain still succeeds (exit code 0) and `umount` adds:
+
+```
+everything is uploaded, but the final step failed: <reason>; before an update, mount this node once more and unmount it again
+```
+
 A drain is clean once every upload is in the backend and the journal is
 shipped. A final commit publish that stalls after that (an S3 path too
 slow for it) is given up, and the drain still counts as clean: the

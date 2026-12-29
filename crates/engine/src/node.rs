@@ -477,6 +477,8 @@ pub struct Engine {
     drop_sessions_deferred: AtomicU64,
     /// Why the shutdown could not ship everything, when it could not.
     shutdown_error: Mutex<Option<String>>,
+    /// Why the last step of a clean shutdown failed ([`Self::shutdown_warning`]).
+    shutdown_warning: Mutex<Option<String>>,
     /// By view, the files whose writes it could not publish when it closed
     /// ([`Self::close_view`]): lost, so the shutdown is not a clean one.
     unpublished: Mutex<BTreeMap<u64, Vec<String>>>,
@@ -2149,6 +2151,7 @@ impl Engine {
             connected_at_exit: Mutex::new(None),
             drop_sessions_deferred: AtomicU64::new(0),
             shutdown_error: Mutex::new(None),
+            shutdown_warning: Mutex::new(None),
             unpublished: Mutex::default(),
             stopping: Arc::default(),
         })
@@ -2875,6 +2878,11 @@ impl Engine {
                     error = %format!("{error:#}"),
                     "final flush failed, but nothing is left unshipped; exiting cleanly"
                 );
+                *self
+                    .shutdown_warning
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(format!("{error:#}"));
                 Ok(())
             }
             (
@@ -2982,6 +2990,16 @@ impl Engine {
     /// Why the node-wide shutdown left something unshipped, if it did.
     pub fn shutdown_error(&self) -> Option<String> {
         self.shutdown_error.lock().unwrap().clone()
+    }
+
+    /// Why the last step of a shutdown that left nothing unshipped failed
+    /// (the lease release, for one), if it did: the shutdown succeeded, and
+    /// `umount` says this.
+    pub fn shutdown_warning(&self) -> Option<String> {
+        self.shutdown_warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Bring the replica to the log's end.
@@ -4829,6 +4847,64 @@ mod tests {
                 .is_some_and(|l| l.what.contains("cannot write")));
             let _ = engine.shutdown();
         }
+    }
+
+    /// Everything is uploaded and shipped, and the lease cannot be released: the
+    /// shutdown succeeds, and says why its last step failed.
+    #[test]
+    fn a_shutdown_whose_lease_release_fails_says_so_and_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        fn dirs_with_a_lease(dir: &std::path::Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs_with_a_lease(&path, found);
+                } else if path.to_string_lossy().contains("lease") {
+                    found.push(dir.to_path_buf());
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let engine = Arc::new(
+            Engine::start(
+                config(&rt, &backend, root.path().join("state")),
+                HostServices::native(),
+                offline(),
+            )
+            .expect("Engine::start"),
+        );
+        let caps = FrontendCaps::linux_fuse(engine.locks_cluster());
+        let view = engine
+            .open_view(ViewSpec::new("/"), caps, DeferredEvents::new())
+            .unwrap();
+        let caller = Caller::root();
+        Blocking::run(|r| {
+            let (cx, name) = (OpCtx::new(OpKind::Mkdir, &caller), Name::new("d"));
+            view.mkdir(&cx, ROOT_INO, name, 0o755, r)
+        })
+        .unwrap();
+        let mut dirs = Vec::new();
+        dirs_with_a_lease(&root.path().join("backend"), &mut dirs);
+        assert!(!dirs.is_empty(), "setup: this node took the lease");
+        let set = |mode| {
+            for dir in &dirs {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        set(0o555);
+        let shut = engine.shutdown();
+        set(0o755);
+        shut.expect("nothing is left unshipped");
+        assert_eq!(engine.shutdown_error(), None);
+        let why = engine.shutdown_warning().expect("the release failed");
+        assert!(why.contains("the lease release failed"), "{why}");
     }
 
     /// An engine whose view `/` has a file `/f` that a failed last close left:

@@ -446,6 +446,8 @@ enum What {
         /// How often it has asked S3 to renew the lease
         /// ([`Core::stop_flush_renews`]).
         renewals: u8,
+        /// The release was begun: a failure from here on is the release's.
+        releasing: bool,
     },
 }
 
@@ -4218,6 +4220,13 @@ impl Core {
             return;
         }
         self.lease.releasing = true;
+        if let Some(Job {
+            what: What::Flush { releasing, .. },
+            ..
+        }) = self.job.as_mut()
+        {
+            *releasing = true;
+        }
         self.check_own_release_shipped(replica);
         if self.park_release_for_recalls(now, replica, out) {
             self.set_phase(Phase::RecallBeforeRelease, None);
@@ -6711,6 +6720,7 @@ impl Core {
                 control,
                 stop,
                 published: false,
+                releasing: false,
                 renewals: 0,
             },
             phase: Phase::Upload,
@@ -6734,6 +6744,15 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        // (Back to shipping: what fails now is the flush, until the release is
+        // begun again.)
+        if let Some(Job {
+            what: What::Flush { releasing, .. },
+            ..
+        }) = self.job.as_mut()
+        {
+            *releasing = false;
+        }
         match self.issue_ship(now, attempts, replica, out) {
             Ok(true) => {}
             Ok(false) if self.stop_flush_lease_over(now, replica) => {
@@ -7038,13 +7057,22 @@ impl Core {
                     },
                 });
             }
-            What::Flush { control, stop, .. } => {
+            What::Flush {
+                control,
+                stop,
+                releasing,
+                ..
+            } => {
                 out.push(Action::ControlDone {
                     op: control,
                     result: if released {
                         Ok(ControlOk::Done)
                     } else {
-                        Err("flush or release failed".into())
+                        Err(if releasing {
+                            "the lease release failed (the lease may stay until it expires)".into()
+                        } else {
+                            "the final flush failed".into()
+                        })
                     },
                 });
                 if stop {
