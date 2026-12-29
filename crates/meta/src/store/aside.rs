@@ -682,8 +682,8 @@ fn made_by<'a>(records: impl IntoIterator<Item = &'a LogRecord>) -> Made<'a> {
 fn warn_size(bytes: u64) {
     tracing::warn!(
         bytes,
-        "the changes kept aside on this node take much of its disk; none of them is \
-         deleted by itself (see `constellation kept-aside`)"
+        "the changes kept aside on this node take much of its disk; one goes by itself \
+         only once this node finds its request done in the log (see `constellation kept-aside`)"
     );
 }
 
