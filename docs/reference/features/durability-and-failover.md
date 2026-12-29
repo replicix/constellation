@@ -2028,7 +2028,9 @@ An entry can also be no loss: the file system may have the change already.
   set-aside change can leave the list, or never get there, without a message: other nodes
   couldn't carry it out, or the log never had it and this node marked it as done all the
   same. A program that asks again is then told that it succeeded. The list isn't a complete
-  inventory of what was lost. After a power cut, compare the files with a backup.
+  inventory of what was lost: after a power cut during an S3 outage and a takeover, an
+  answered change, even an fsynced one, can be missing without being listed. After a power
+  cut, compare the files with a backup.
   See the known faults in
   [ADR-144](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it).
 - `status.kept_aside.not_yet_judged` counts rows the holder says it shipped that

@@ -13379,7 +13379,8 @@ a backup that hides the old row for the holder's next one and then fails to stor
 
 **Known faults that this decision does not cure**: all need a holder that lost the end
 of its journal in a power cut and used the same numbers again in the same epoch. All are
-older than this decision. The first two and the fourth were seen on a mount.
+older than this decision. All but the third were seen on
+a mount.
 
 1. A confirmed write can be lost. The node whose program made one of the lost changes goes
    on showing it, for example a new file that no other node has. An append and `fsync` on
@@ -13405,6 +13406,10 @@ older than this decision. The first two and the fourth were seen on a mount.
    program that asks again is told that it succeeded (the first was seen on a mount, the
    others in tests). A metadata commit carries the mark to nodes that start from it (by
    reading).
+5. A power cut during an S3 outage can also lose an answered change, even one that an
+   `fsync` had confirmed, when another node takes the lease over afterwards: that node had
+   the change from the stream only, not as a backup's row, and drops it for the new one
+   under the same number. The kept changes don't name it, nor does `status`.
 
 In the runs with the first two: after that node had taken over and published, a node
 that started from the bucket showed the extra files too, lacked two files that a lost
