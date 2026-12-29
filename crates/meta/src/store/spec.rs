@@ -110,6 +110,7 @@
 //! transaction does write its rid's row (it executed here), and stranding
 //! it deletes that row, along with the holder's in-memory `recent` answer.
 
+use super::dropped::{drop_says_tx, row_goes_tx, DropSays};
 use crate::error::MetaError;
 use crate::locks::LockTag;
 use crate::mutate::MutateOp;
@@ -3174,7 +3175,9 @@ fn strand_local_tx(
         // retired never lands; the record fills its stream position. Nothing
         // to keep or hold for a successor.
         let ident = crate::store::member::tail_identity(&records).unwrap_or((row.epoch, first));
-        if strand.recall || strand.superseded || meta.row_retired_tx(&*tx, ident.0, ident.1)? {
+        // (Another change under a dropped number is still a row of its stream.)
+        let says = drop_says_tx(&*tx, meta, ident, row.rid, &records)?;
+        if strand.recall || strand.superseded || says == DropSays::Dropped {
             #[cfg(any(test, feature = "test-util"))]
             if let (true, Some(hook), Some(rid)) =
                 (strand.recall, meta.recall_drop_hook.get(), row.rid)
@@ -4269,6 +4272,50 @@ fn deleg_rows_may_overlap(
             .iter()
             .any(|i| union.inos.contains(i) || union.shared.contains(i))
         || touch.shared.iter().any(|i| union.inos.contains(i)))
+}
+
+/// The identities of the streamed entries that a drop in the log names: the strand takes
+/// them out.
+fn dropped_streamed_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+) -> Result<HashSet<(u64, u64)>, MetaError> {
+    let mut out = HashSet::new();
+    for (seq, entry) in live_non_local(&*tx, meta)? {
+        let LiveEntry::Streamed { ident, .. } = entry else {
+            continue;
+        };
+        let Some(v) = tx.get(&meta.spec, seq_key(seq))? else {
+            continue;
+        };
+        let row: SpecRow = crate::record::from_bytes_exact(&v)?;
+        let SpecKind::Streamed {
+            epoch,
+            first,
+            last,
+            origin,
+            own,
+            ..
+        } = row.kind
+        else {
+            continue;
+        };
+        let rid = own.map(|(rid, ..)| rid);
+        let says = drop_says_tx(&*tx, meta, ident, rid, &row.records)?;
+        if says == DropSays::Nothing {
+            continue;
+        }
+        out.insert(ident);
+        let mut held = crate::MemberTx::from_backup(crate::BackupTx {
+            first,
+            last,
+            records: row.records,
+            origin,
+        });
+        held.rid = rid;
+        row_goes_tx(tx, meta, epoch, &held, says)?;
+    }
+    Ok(out)
 }
 
 /// ADR-59 part B (drop contiguity): the first journal seqs of this node's own
@@ -7674,10 +7721,15 @@ impl Meta {
         // abandoned.
         // Defect B: the transactions the holder's `repair drop-held` says it
         // rolled back (`DropHeld`).
-        let rolled = super::member::rolled_back_idents(records);
-        if !own {
-            super::dropped::note_drops_tx(tx, self, records)?;
+        let drops = super::dropped::drops_of(epoch, rows, records)?;
+        super::dropped::note_drops_tx(tx, self, &drops)?;
+        if !own && !drops.is_empty() {
+            super::dropped::keep_what_is_held_tx(tx, self)?;
         }
+        let rolled = match drops.is_empty() {
+            true => HashSet::new(),
+            false => dropped_streamed_tx(tx, self)?,
+        };
         let tail_ids: HashSet<(u64, u64)> = records
             .iter()
             .filter_map(|rec| match rec {
@@ -8393,11 +8445,9 @@ impl Meta {
         // (coverage, `TailFollowsThrough`, an abandon, a newer marker).
         super::member::note_log_tail_tx(tx, self, epoch, all_records, prev_applied)?;
         super::aside::note_reshipped_tx(tx, self, all_records)?;
-        if !own && !rolled.is_empty() {
-            // (Also what the strand above moved to a member copy.)
-            super::dropped::keep_what_is_held_tx(tx, self)?;
+        if !drops.is_empty() {
+            super::dropped::hole_dropped_tx(tx, self)?;
         }
-        self.retire_and_hole_tx(tx, &rolled)?;
         let member = super::member::member_rules_tx(
             tx,
             self,
@@ -8892,8 +8942,7 @@ impl Meta {
                 plan.in_log.insert((ti, i));
                 continue;
             }
-            let (epoch, seq) = ident_of(t, bt);
-            if self.row_retired_tx(tx, epoch, seq)? {
+            if drop_says_tx(tx, self, key, None, &bt.records)? != DropSays::Nothing {
                 continue;
             }
             if bt.last <= t.through {
@@ -8915,7 +8964,8 @@ impl Meta {
             stays.push(
                 self.row_in_log_tx(tx, row.epoch, (row.first, row.last))?
                     || self.row_in_log_tx(tx, row.ident.0, (row.ident.1, row.ident_last))?
-                    || self.row_retired_tx(tx, row.ident.0, row.ident.1)?,
+                    || drop_says_tx(tx, self, (row.epoch, row.first), None, &row.records)?
+                        != DropSays::Nothing,
             );
         }
 
@@ -9084,8 +9134,8 @@ impl Meta {
         }
         let ident = own.unwrap_or((epoch, bt.first));
         if crate::store::member::has_outcome(&bt.records) {
-            return Ok(!self.row_retired_tx(tx, ident.0, ident.1)?
-                && self.reship_in_log_tx(tx, ident, &bt.records)?);
+            let says = drop_says_tx(tx, self, (epoch, bt.first), None, &bt.records)?;
+            return Ok(says != DropSays::Dropped && self.reship_in_log_tx(tx, ident, &bt.records)?);
         }
         if crate::store::member::log_named_tx(tx, self, ident)? {
             return Ok(true);
@@ -9145,8 +9195,9 @@ impl Meta {
         queued_now: &HashSet<Rid>,
         report: &mut ReshipReport,
     ) -> Result<(), MetaError> {
-        let ident = crate::store::member::tail_identity(&bt.records).unwrap_or((t.epoch, bt.first));
-        if in_log || self.row_retired_tx(tx, ident.0, ident.1)? {
+        // (Another change under a dropped number is kept aside when the tail goes.)
+        let says = drop_says_tx(tx, self, (t.epoch, bt.first), None, &bt.records)?;
+        if in_log || says != DropSays::Nothing {
             report.tail_beyond_gap_in_log += 1;
             return Ok(());
         }
@@ -9611,7 +9662,10 @@ impl Meta {
             // class, not by owner: a node's own unshipped record read back
             // from its own sealed tail is fenced here too, harmlessly, for
             // its journal row stays and ships by the ordinary path.)
-            if self.row_retired_tx(&tx, ident.0, ident.1)? {
+            let says = drop_says_tx(&tx, self, (t.epoch, bt.first), None, &bt.records)?;
+            if says != DropSays::Nothing {
+                let row = crate::MemberTx::from_backup(bt.clone());
+                row_goes_tx(&mut tx, self, t.epoch, &row, says)?;
                 tracing::info!(
                     epoch = t.epoch,
                     first = bt.first,

@@ -1932,7 +1932,7 @@ fn a_new_tenures_backup_knows_its_tail_is_whole_before_the_first_segment() {
 
 /// How the store takes a segment's PUT.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Put {
+pub(super) enum Put {
     Stored,
     /// The PUT fails, and the store has the object some time later.
     FailedThenStored,
@@ -1941,16 +1941,16 @@ enum Put {
 }
 
 /// The lease object and the log, as the nodes of a test see them.
-struct Bucket {
-    lease: Lease,
-    log: Vec<(u64, Vec<u8>)>,
-    late: Vec<(u64, Vec<u8>)>,
+pub(super) struct Bucket {
+    pub(super) lease: Lease,
+    pub(super) log: Vec<(u64, Vec<u8>)>,
+    pub(super) late: Vec<(u64, Vec<u8>)>,
 }
 
 impl Bucket {
     /// Answers all that `n` asks of the store, from `out` on, until it is quiet; `put` says
     /// what becomes of a segment. What else it sent is returned.
-    fn serve(
+    pub(super) fn serve(
         &mut self,
         n: &mut Harness,
         mut out: Vec<Action>,
@@ -2903,7 +2903,12 @@ fn rows_above_a_number_the_segment_does_not_have_stay() {
         // Number 5 is passed: held back above the segment's end, or given up by `drop-held`.
         let mut records: Vec<LogRecord> =
             (held[..4].iter()).flat_map(|t| t.records.clone()).collect();
+        // (One number for each record.)
+        let mut rows: Vec<u64> = (held[..4].iter())
+            .flat_map(|t| t.records.iter().map(|_| t.first))
+            .collect();
         if retired {
+            rows.push(8);
             records.push(LogRecord::DropHeld {
                 ino: 1005,
                 chunks: Vec::new(),
@@ -2912,7 +2917,7 @@ fn rows_above_a_number_the_segment_does_not_have_stay() {
                 queued: Vec::new(),
             });
         }
-        let segment = crate::segment::encode(1, 1, 5, &[1, 2, 3, 4], &[], &records).unwrap();
+        let segment = crate::segment::encode(1, 1, 5, &rows, &[], &records).unwrap();
         let now = b.clk();
         b.core
             .apply_incoming(now, 1, &segment, &b.meta, &mut Vec::new())

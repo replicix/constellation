@@ -6437,8 +6437,8 @@ is the consequence of that record being in the log.**
   and the drop's rows `group(0, Archive)`: the drop takes effect from the log,
   D4.)
 - **D2, retired idents never land.** A replica that applies it from the log
-  (or ships it) records the identities as retired, holes its member and backup
-  copies and strands what it was streamed of them. The record in the pre-S3 stream
+  (or ships it) records what was dropped ("What was dropped" below), holes its member
+  and backup copies and strands what it was streamed of it. The record in the pre-S3 stream
   does none of this, also when the stream says it is committed: if the holder dies
   before the log has it, the drop never happened, and a member that had given the
   row up at once answered the next claim without it, or left out another member's
@@ -6453,6 +6453,26 @@ is the consequence of that record being in the log.**
   that applied the record serves it so), so its sources do not disagree about
   it and the rows above it are not past a gap; the backup tail keeps one hole
   per span, never shrinking a wider one a resend repeats.
+  **What was dropped is known by its request, not by its number.** A root that lost
+  the end of its journal in a power cut gives those numbers again, and a member may
+  have the rows of before. By number alone, a dropped change came back from a copy that
+  had it under another number, and a confirmed change went without a word because
+  another one with its number was dropped. So one function (`dropped::drop_says_tx`)
+  is asked with the row, wherever a row is held, shipped, taken in or left out:
+  - *Dropped*: a drop in the log names its request, and the row is from before the drop,
+    by its number, or it writes content that the drop gave up. (What the drop took along
+    the dropper runs again under the same request, but only once the log has the drop.)
+  - *Another change*: it shares a number with a dropped change and has another request,
+    or one of the two requests is missing. It is never shipped from that copy, for what
+    came later was made without it. It is kept aside with its content (`kept-aside`),
+    with an ERROR.
+  In a delegate's stream only the number and the request count: the record has the lowest
+  index that it takes out.
+  **Still open**: (1) If the dropper is gone for good after the log has the drop and
+  before it ran again what the drop took along, confirmed changes among those are gone
+  without a name. (2) After a power cut, an older copy of such a change that lies above
+  the drop's number is taken for the one that was run again, and is shipped. Only the
+  number of the process that gave a row its number can tell them apart.
 - **D3, an answer is what the store says at its release.** A parked answer
   (`Reply`, `Finish`) is released from the rid's outcome read at that
   moment: `Executed` as it was parked releases as is, `Refused` releases the
@@ -13552,8 +13572,9 @@ writer that had the change in its queue could run it at the next holder, over wh
 the file had by then.
 
 **Decision**: each node keeps, in the transaction that applies the drop, which
-changes it took back (`dropped_rid/{rid}`: the file, the chunks given up, and
-whether the entry below was made). A content write of this node's own that names
+changes it took back (`dropped_rid/{rid}`: the drops that name it; `dropped_at/`: the
+file and the chunks that a drop gave up) and, for itself, whether the entry below was
+made (`dropped_kept/{rid}`). A metadata commit carries the first two. A content write of this node's own that names
 such a chunk goes into the replay queue as refused, from wherever it was held. It
 never runs again. Once the log refused its request id, the drain makes the usual
 conflict copy. If the log has the change after all, the entry goes. Other changes

@@ -70,6 +70,7 @@
 //!    it (M1.2 D1, `drop-held-chain-backed`).
 
 use super::backup::tail_key;
+use super::dropped::{drop_says_tx, row_goes_tx, DropSays};
 use super::local::RowCommit;
 use super::{journal, kv_get_tx, kv_set_tx, Meta};
 use crate::error::MetaError;
@@ -153,7 +154,7 @@ fn parse_read_hold_key(k: &[u8]) -> Option<(u64, u64)> {
 }
 
 /// Whether a member copy's row is the hole of a rolled back one
-/// ([`hole_rolled_back_tx`]).
+/// ([`hole_dropped_tx`]).
 pub(super) fn is_hole(value: &[u8]) -> Result<bool, MetaError> {
     let row: MemberTx = crate::record::from_bytes_exact(value)?;
     Ok(row.tx.records.is_empty())
@@ -2546,6 +2547,9 @@ fn put_row_inner_tx(
     row: &MemberTx,
     holed: Option<&mut Vec<u64>>,
 ) -> Result<bool, MetaError> {
+    let says = drop_says_tx(&*tx, meta, (epoch, row.tx.first), row.rid, &row.tx.records)?;
+    // (First: a change whose number was dropped for another one is not settled by it.)
+    row_goes_tx(tx, meta, epoch, row, says)?;
     if log_settled_tx(&*tx, meta, epoch, row)? {
         let why = super::aside::Why::Settled(&Default::default());
         super::aside::judge_tx(tx, meta, epoch, row, why)?;
@@ -2576,24 +2580,12 @@ fn put_row_inner_tx(
         rid = ?row.rid,
         "member copy row kept"
     );
-    // What the row that comes says, before a retired one is made a hole.
+    // What the row that comes says, before one that a drop names is made a hole.
     let came = &row.tx.records;
-    // D2: a retired transaction is stored as a hole (and not held).
-    let hole;
-    let (row, retired) =
-        match meta.holes_for_retired_tx(&*tx, epoch, std::slice::from_ref(&row.tx))? {
-            Some(mut holes) => {
-                hole = MemberTx {
-                    tx: holes.remove(0),
-                    class: row.class,
-                    rid: None,
-                    op: None,
-                    lock_tag: LockTag::NONE,
-                };
-                (&hole, true)
-            }
-            None => (row, false),
-        };
+    // D2: such a transaction is stored as a hole (and not held).
+    let retired = says != DropSays::Nothing;
+    let hole = hole_of(row);
+    let row = if retired { &hole } else { row };
     let key = tail_key(member_epoch(epoch), row.tx.first);
     let incoming = row;
     let keep = match tx.get(&meta.backup_tail, &key)? {
@@ -2622,7 +2614,8 @@ fn put_row_inner_tx(
             // (Another change under the number is not the one the `DropHeld`
             // gave up.)
             if let Some(old) = &held {
-                super::aside::judge_displaced_tx(tx, meta, epoch, old)?;
+                let why = super::aside::Why::LeftOut(&Default::default());
+                super::aside::judge_tx(tx, meta, epoch, old, why)?;
             }
             super::aside::drop_retired_tx(tx, meta, key)?;
         }
@@ -3169,144 +3162,7 @@ pub(crate) fn rows_with_records(
     Ok(out)
 }
 
-/// The identities a record list retracts (`LogRecord::DropHeld`).
-pub(crate) fn rolled_back_idents<'a>(
-    records: impl IntoIterator<Item = &'a LogRecord>,
-) -> BTreeSet<(u64, u64)> {
-    records
-        .into_iter()
-        .filter_map(|rec| match rec {
-            LogRecord::DropHeld { rolled_back, .. } => {
-                Some(rolled_back.iter().map(|(ident, _)| *ident))
-            }
-            _ => None,
-        })
-        .flatten()
-        .collect()
-}
-
-/// ADR-59 part B (D2): the key of a retired identity.
-fn retired_key(epoch: u64, jseq: u64) -> Vec<u8> {
-    let mut k = b"retired:".to_vec();
-    k.extend_from_slice(&epoch.to_be_bytes());
-    k.extend_from_slice(&jseq.to_be_bytes());
-    k
-}
-
-/// Every retired identity `meta` holds.
-pub(crate) fn retired_idents(
-    r: &impl Readable,
-    meta: &Meta,
-) -> Result<BTreeSet<(u64, u64)>, MetaError> {
-    let mut out = BTreeSet::new();
-    for guard in r.prefix(&meta.local, b"retired:") {
-        let k = guard.key()?;
-        let ident = k
-            .strip_prefix(b"retired:")
-            .and_then(|k| k.split_at_checked(8))
-            .and_then(|(e, j)| Some((e.try_into().ok()?, j.try_into().ok()?)));
-        let (epoch, jseq) = ident.ok_or_else(|| MetaError::Invalid("retired key".into()))?;
-        out.insert((u64::from_be_bytes(epoch), u64::from_be_bytes(jseq)));
-    }
-    Ok(out)
-}
-
 impl Meta {
-    /// ADR-59 part B (D2): the identities a `DropHeld` applied from the log
-    /// (or shipped by this node) retired: no path may put such a row into
-    /// the log. Never forgotten (a few bytes per rolled-back transaction).
-    pub(crate) fn retire_rolled_back_tx(
-        &self,
-        tx: &mut SingleWriterWriteTx,
-        idents: &BTreeSet<(u64, u64)>,
-    ) {
-        for (epoch, jseq) in idents {
-            tx.insert(&self.local, retired_key(*epoch, *jseq), Vec::new());
-        }
-        if !idents.is_empty() {
-            self.any_retired
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Retire `idents` and hole this node's copies of them (member copies
-    /// and backup tail): the one step every path that learns of a `DropHeld`
-    /// takes (a segment applied, the committed stream, this node's own ship
-    /// of the record; the shipper never applies its own segment).
-    pub(crate) fn retire_and_hole_tx(
-        &self,
-        tx: &mut SingleWriterWriteTx,
-        idents: &BTreeSet<(u64, u64)>,
-    ) -> Result<(), MetaError> {
-        self.retire_rolled_back_tx(tx, idents);
-        hole_rolled_back_tx(tx, self, idents)?;
-        super::backup::hole_tail_rolled_back_tx(tx, self, idents)?;
-        Ok(())
-    }
-
-    /// Recompute the retired flag from the store (open).
-    pub(crate) fn refresh_retired_flag(&self) -> Result<(), MetaError> {
-        let r = self.db.read_tx();
-        let any = r
-            .range(
-                &self.local,
-                retired_key(0, 0)..=retired_key(u64::MAX, u64::MAX),
-            )
-            .next()
-            .is_some();
-        self.any_retired
-            .store(any, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Whether the transaction `ident` was retired by a `DropHeld`.
-    fn is_retired_tx(
-        &self,
-        tx: &SingleWriterWriteTx,
-        ident: (u64, u64),
-    ) -> Result<bool, MetaError> {
-        Ok(tx
-            .get(&self.local, retired_key(ident.0, ident.1))?
-            .is_some())
-    }
-
-    /// D2: a copy store never keeps what a `DropHeld` retired. `txs`, as
-    /// streamed for `epoch`, with each transaction whose identity is retired
-    /// replaced by a hole of the same span (the copy stays contiguous);
-    /// `None` when none is (or nothing is retired at all: one atomic read).
-    pub(crate) fn holes_for_retired_tx(
-        &self,
-        tx: &SingleWriterWriteTx,
-        epoch: u64,
-        txs: &[BackupTx],
-    ) -> Result<Option<Vec<BackupTx>>, MetaError> {
-        if !self.any_retired.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let mut out: Option<Vec<BackupTx>> = None;
-        for (i, t) in txs.iter().enumerate() {
-            if t.records.is_empty() {
-                continue;
-            }
-            let ident = tail_identity(&t.records).unwrap_or((epoch, t.first));
-            if self.is_retired_tx(tx, ident)? {
-                let v = out.get_or_insert_with(|| txs.to_vec());
-                v[i].records = Vec::new();
-            }
-        }
-        Ok(out)
-    }
-
-    /// [`Self::row_retired`] in the caller's transaction.
-    pub(crate) fn row_retired_tx(
-        &self,
-        tx: &impl Readable,
-        epoch: u64,
-        jseq: u64,
-    ) -> Result<bool, MetaError> {
-        Ok(tx.get(&self.local, retired_key(epoch, jseq))?.is_some())
-    }
-
     /// Whether the log carries `seq` of `epoch`'s journal as part of a
     /// re-shipped transaction (`TailOf { epoch, jseq: first, last }` with
     /// `first <= seq <= last`, the extent that record named): the one
@@ -3403,41 +3259,23 @@ impl Meta {
         }
         Ok(false)
     }
-
-    /// Whether the transaction `(epoch, jseq)` (by the identity a member
-    /// keys it by) was retired by a `DropHeld` in the log.
-    pub fn row_retired(&self, epoch: u64, jseq: u64) -> Result<bool, MetaError> {
-        super::read_faults::check("retired row")?;
-        Ok(self
-            .db
-            .read_tx()
-            .get(&self.local, retired_key(epoch, jseq))?
-            .is_some())
-    }
 }
 
-/// Plan 46 M0.2 follow-up (defect B): the member-copy rows of the
-/// transactions `idents` names (`LogRecord::DropHeld`: the holder's
-/// `repair drop-held` rolled them back) become holes, in the caller's
-/// transaction: a hole spans the same journal seqs and carries nothing, so
-/// the copy stays contiguous for the claimant that seals it and no
-/// successor re-ships a dropped row. A row is kept by its identity as
-/// [`member_rules_tx`] keys it. Returns how many rows became holes.
-pub(crate) fn hole_rolled_back_tx(
-    tx: &mut SingleWriterWriteTx,
-    meta: &Meta,
-    idents: &BTreeSet<(u64, u64)>,
-) -> Result<usize, MetaError> {
-    if idents.is_empty() || !meta.has_member_copies() {
-        return Ok(0);
+/// Plan 46 M0.2 follow-up (defect B): the member-copy rows of what a `repair
+/// drop-held` in the log took out become holes, in the caller's transaction: a hole
+/// spans the same journal seqs and carries nothing, so the copy stays contiguous for
+/// the claimant that seals it and no successor re-ships a dropped row.
+pub(crate) fn hole_dropped_tx(tx: &mut SingleWriterWriteTx, meta: &Meta) -> Result<(), MetaError> {
+    if !meta.has_member_copies() {
+        return Ok(());
     }
-    let mut holed = 0;
     for e in epochs_in(&*tx, meta)? {
         for row in rows_in(&*tx, meta, e)? {
-            let ident = tail_identity(&row.tx.records).unwrap_or((e, row.tx.first));
-            if !idents.contains(&ident) || row.tx.records.is_empty() {
+            let says = drop_says_tx(&*tx, meta, (e, row.tx.first), row.rid, &row.tx.records)?;
+            if says == DropSays::Nothing {
                 continue;
             }
+            row_goes_tx(tx, meta, e, &row, says)?;
             let hole = MemberTx {
                 tx: BackupTx {
                     first: row.tx.first,
@@ -3456,10 +3294,9 @@ pub(crate) fn hole_rolled_back_tx(
                 postcard::to_allocvec(&hole)?,
             );
             meta.release_row_tx(tx, member_epoch(e), row.tx.first);
-            holed += 1;
         }
     }
-    Ok(holed)
+    Ok(())
 }
 
 impl Meta {
@@ -3756,9 +3593,7 @@ mod release_tests {
         for (had, left) in [(create_row(1), (1, 1)), (wide, (1, 7))] {
             let meta = Meta::open_in_memory().unwrap();
             meta.member_copy_put_rows(1, 1, &[had]).unwrap();
-            let mut tx = meta.db.write_tx();
-            meta.retire_rolled_back_tx(&mut tx, &BTreeSet::from([(1, 1)]));
-            tx.commit().unwrap();
+            meta.test_drop_number((1, 1), None);
             meta.member_copy_put_rows(1, 1, &[create_row(1)]).unwrap();
             let (_, txs) = meta.member_copy(1).unwrap().unwrap();
             let spans: Vec<_> = txs.iter().map(|t| (t.first, t.last)).collect();

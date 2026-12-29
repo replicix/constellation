@@ -91,6 +91,7 @@
 //! `holder-ships-under-forward-load`). The `local.rs` unit tests pin this
 //! by poisoning the regions those paths must not read.
 
+use super::dropped::{drop_says_tx, DropSays};
 use crate::error::MetaError;
 use crate::mutate::MutateOp;
 use crate::record::LogRecord;
@@ -3227,8 +3228,8 @@ impl Meta {
         let records = match records.first() {
             Some(LogRecord::TailOf { epoch, jseq, .. })
                 if matches!(how, Journaled::Plain | Journaled::Adopted)
-                    && self.any_retired.load(std::sync::atomic::Ordering::Relaxed)
-                    && self.row_retired_tx(&*tx, *epoch, *jseq)? =>
+                    && drop_says_tx(&*tx, self, (*epoch, *jseq), rid, records)?
+                        != DropSays::Nothing =>
             {
                 fresh = records[1..].to_vec();
                 &fresh[..]

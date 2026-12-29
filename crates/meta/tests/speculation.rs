@@ -110,7 +110,13 @@ fn raw_ns(meta: &Meta) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 fn apply(meta: &Meta, seq: u64, epoch: u64, records: &[LogRecord]) {
-    meta.apply_segment(seq, epoch, records, &TouchSet::default())
+    // A drop needs the numbers of its segment's rows, and comes after what it names.
+    let has_drop = |r: &LogRecord| matches!(r, LogRecord::DropHeld { .. });
+    let rows: Vec<u64> = match records.iter().any(has_drop) {
+        true => (1_000..).take(records.len()).collect(),
+        false => Vec::new(),
+    };
+    meta.apply_segment_rows(seq, epoch, 0, &rows, &[], records, &TouchSet::default())
         .unwrap();
 }
 
@@ -3283,6 +3289,7 @@ fn a_strand_keeps_a_stream_index_the_log_fills() {
         .first;
     assert!(meta
         .own_drop_segment(
+            1,
             &[LogRecord::DropHeld {
                 ino: 9,
                 chunks: Vec::new(),
@@ -3290,11 +3297,11 @@ fn a_strand_keeps_a_stream_index_the_log_fills() {
                 fills: vec![(5, 2)],
                 queued: Vec::new(),
             }],
-            &[],
+            &[row2 + 1],
         )
         .unwrap());
     assert!(
-        meta.row_retired(1, row2).unwrap(),
+        meta.number_dropped_for_tests(1, row2),
         "row 2 ({row2}) is not retired"
     );
     meta.strand_deposed(2).unwrap();

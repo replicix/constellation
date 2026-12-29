@@ -157,6 +157,7 @@
 //! reading each captured transaction's key set; that grows with what is
 //! held, which `status` shows and `drop-held` ends.
 
+use super::dropped::{drop_says_tx, DropSays};
 use crate::error::MetaError;
 use crate::mutate::MutateOp;
 use crate::record::LogRecord;
@@ -509,9 +510,20 @@ pub struct HeldSummary {
     /// last ship round; a row whose second walk classes it deferred is not
     /// in it (it stays "held").
     pub drop_released: std::sync::Arc<BTreeSet<crate::rid::Rid>>,
+    /// Changes of this node's journal, by their first number, that a drop in the log does
+    /// not let out: it names the number for another change ([`DropSays::AnotherChange`]).
+    pub numbers_reused: BTreeMap<u64, NumberReused>,
     /// ADR-59: acknowledged operations `repair drop-held` rolled back for
     /// good on this node, ever (`DroppedHeld::acked_lost`).
     pub acked_lost_total: u64,
+}
+
+/// A change in [`HeldSummary::numbers_reused`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NumberReused {
+    pub rid: Option<crate::rid::Rid>,
+    /// What it does, operation and path.
+    pub changes: Vec<String>,
 }
 
 /// The end of a stream, or its release of a directory, that the ship plan keeps back.
@@ -695,21 +707,25 @@ impl Named {
         Ok(Some(Named { named, any_retired }))
     }
 
-    /// The inode to hold `ident` under: the drop that names it, else `0`
-    /// for an identity the log retired (no inode of its own), else `None`.
+    /// The inode to hold the row `ident`, `(first journal seq, request, records)`,
+    /// under: the drop that names it, else `0` for one that a drop in the log
+    /// speaks of (no inode of its own), else `None`.
     fn holds(
         &self,
         r: &impl Readable,
         meta: &Meta,
         ident: (u64, u64),
+        rid: Option<crate::rid::Rid>,
+        records: &[LogRecord],
     ) -> Result<Option<Ino>, MetaError> {
         if let Some(ino) = self.named.get(&ident) {
             return Ok(Some(*ino));
         }
-        if self.any_retired && meta.row_retired_tx(r, ident.0, ident.1)? {
-            return Ok(Some(0));
+        if !self.any_retired {
+            return Ok(None);
         }
-        Ok(None)
+        let says = drop_says_tx(r, meta, ident, rid, records)?;
+        Ok((says != DropSays::Nothing).then_some(0))
     }
 }
 
@@ -1753,7 +1769,10 @@ fn plan(
         let rid = tx_rid(&tx, row.as_ref());
         let ident = tx_ident(&tx, row.as_ref().map(|t| t.epoch));
         let hold = match (&named, ident) {
-            (Some(n), Some(ident)) => n.holds(r, meta, ident)?,
+            (Some(n), Some(ident)) => {
+                let records = records_of(&tx);
+                n.holds(r, meta, ident, rid, &records)?
+            }
             _ => None,
         };
         let place = Place::new(&tx, row.as_ref(), hold);
@@ -1964,6 +1983,10 @@ fn has_effect(rec: &LogRecord) -> bool {
     )
 }
 
+fn records_of(tx: &Tx) -> Vec<LogRecord> {
+    tx.rows.iter().map(|(_, rec)| rec.clone()).collect()
+}
+
 /// The rid a transaction ran under: its `journal_tx` row's, or, for a
 /// journaled refusal (which records none there), its `Refused` row's.
 fn tx_rid(tx: &Tx, row: Option<&local::JournalTx>) -> Option<crate::rid::Rid> {
@@ -2105,6 +2128,28 @@ fn waiting_ends(
     Ok(ends)
 }
 
+/// [`HeldSummary::numbers_reused`].
+fn numbers_reused(
+    r: &impl Readable,
+    meta: &Meta,
+    plan: &Plan,
+) -> Result<BTreeMap<u64, NumberReused>, MetaError> {
+    let mut out = BTreeMap::new();
+    // (Only such a row, and one whose own change was dropped, has the seed 0.)
+    for (tx, _, _) in plan.held.iter().filter(|(_, seeds, _)| seeds.contains(&0)) {
+        let row = local::get_journal_tx(r, meta, tx.first)?;
+        let (rid, records) = (tx_rid(tx, row.as_ref()), records_of(tx));
+        let Some(at) = rolled_back_ident(row.map(|row| row.epoch), tx.first, &records) else {
+            continue;
+        };
+        if drop_says_tx(r, meta, at, rid, &records)? == DropSays::AnotherChange {
+            let changes = meta.changes_of(&records);
+            out.insert(tx.first, NumberReused { rid, changes });
+        }
+    }
+    Ok(out)
+}
+
 fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
     let mut inodes: BTreeMap<Ino, HeldInode> = poisoned
         .iter()
@@ -2136,6 +2181,7 @@ fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
         deferred: plan.deferred.len() as u64,
         behind_inbox: plan.behind_inbox.clone(),
         grants: plan.grants.clone(),
+        numbers_reused: BTreeMap::new(),
         acked_lost_total: 0,
         rids: std::sync::Arc::new(plan.held_rids.iter().copied().collect()),
         uploaders: std::sync::Arc::new(plan.uploaders.clone()),
@@ -2413,22 +2459,30 @@ impl Meta {
         );
         let mut summary = summarize(&plan, &poisoned);
         summary.ends = waiting_ends(&r, self, &plan, &poisoned, &pending)?;
-        *self.held.lock().unwrap() = summary;
+        summary.numbers_reused = numbers_reused(&r, self, &plan)?;
+        let before = std::mem::replace(&mut *self.held.lock().unwrap(), summary.clone());
+        for (first, change) in &summary.numbers_reused {
+            if !before.numbers_reused.contains_key(first) {
+                tracing::error!(
+                    first,
+                    rid = ?change.rid,
+                    changes = ?change.changes,
+                    "a change of this node never goes into the log: `repair drop-held` dropped \
+                     its number, for another change or one that nobody can tell from it"
+                );
+            }
+        }
         // ADR-59 part B (D2): what a `DropHeld` retired never ships. The plan
         // holds such a transaction ([`Named`]); this pins it.
         if cfg!(debug_assertions) && self.any_retired.load(Ordering::Relaxed) {
             for tx in &plan.ship {
-                let Some((first, rec)) = tx.rows.first() else {
-                    continue;
-                };
-                let head_epoch =
-                    super::local::get_journal_tx_head(&r, self, *first)?.map(|h| h.epoch);
-                if let Some((e, j)) =
-                    rolled_back_ident(head_epoch, *first, std::slice::from_ref(rec))
-                {
-                    debug_assert!(
-                        !self.row_retired(e, j).unwrap_or(false),
-                        "the ship plan carries the transaction ({e}, {j}), which a DropHeld retired"
+                let row = super::local::get_journal_tx(&r, self, tx.first)?;
+                let (rid, records) = (tx_rid(tx, row.as_ref()), records_of(tx));
+                if let Some(at) = rolled_back_ident(row.map(|r| r.epoch), tx.first, &records) {
+                    debug_assert_eq!(
+                        drop_says_tx(&r, self, at, rid, &records)?,
+                        DropSays::Nothing,
+                        "the ship plan carries the transaction {at:?}, which a DropHeld retired"
                     );
                 }
             }
@@ -2466,7 +2520,9 @@ impl Meta {
             };
             let ident = super::member::tail_identity(std::slice::from_ref(&batch[at].1))
                 .unwrap_or((head.epoch, first));
-            if named.holds(&r, self, ident)?.is_some() {
+            let rows = batch[at..].iter().take_while(|(seq, _)| *seq <= head.last);
+            let records: Vec<_> = rows.map(|(_, record)| record.clone()).collect();
+            if (named.holds(&r, self, ident, None, &records)?).is_some() {
                 return Ok(true);
             }
         }
@@ -2793,7 +2849,12 @@ impl Meta {
                     .rows
                     .iter()
                     .filter(|row| row.in_s)
-                    .map(|row| ((super::backup::deleg_epoch(gen), row.idx), row.rid))
+                    .map(|row| {
+                        (
+                            (super::backup::deleg_epoch(gen), row.idx),
+                            row.rid.or(row.completed),
+                        )
+                    })
                     .collect(),
                 walked
                     .fills
@@ -3122,26 +3183,23 @@ impl Meta {
     /// retired and this node's own copies of them holed, and the decided plan
     /// whose record's journal seq is among the segment's `rows` (if the drop is
     /// still waiting for it) is marked shipped. Whether `records` carried a
-    /// `DropHeld`.
-    pub fn own_drop_segment(&self, records: &[LogRecord], rows: &[u64]) -> Result<bool, MetaError> {
+    /// `DropHeld`. `epoch`: the segment's.
+    pub fn own_drop_segment(
+        &self,
+        epoch: u64,
+        records: &[LogRecord],
+        rows: &[u64],
+    ) -> Result<bool, MetaError> {
         let mut found = false;
         let mut all_fills: Vec<(u64, u64)> = Vec::new();
         let mut tx = self.db.write_tx();
         for rec in records {
-            let LogRecord::DropHeld {
-                ino,
-                rolled_back,
-                fills,
-                ..
-            } = rec
-            else {
+            let LogRecord::DropHeld { ino, fills, .. } = rec else {
                 continue;
             };
             found = true;
             self.note_drop_fills_tx(&mut tx, fills)?;
             all_fills.extend(fills.iter().copied());
-            let idents: BTreeSet<(u64, u64)> =
-                rolled_back.iter().map(|(ident, _)| *ident).collect();
             if let Some(raw) = tx.get(&self.local, drop_plan_key(*ino))? {
                 let mut plan: DropPlan = postcard::from_bytes(&raw)?;
                 if !plan.shipped && rows.contains(&plan.jseq) {
@@ -3153,9 +3211,10 @@ impl Meta {
                     tx.remove(&self.local, drop_unshipped_key(plan.jseq));
                 }
             }
-            self.retire_and_hole_tx(&mut tx, &idents)?;
         }
         if found {
+            let drops = super::dropped::drops_of(epoch, rows, records)?;
+            super::dropped::apply_drops_tx(&mut tx, self, &drops)?;
             tx.commit()?;
             self.after_drop_plan_commit();
             self.note_drop_fills(&all_fills);
@@ -3187,13 +3246,7 @@ impl Meta {
                 continue;
             };
             let record = LogRecord::from_postcard(&v)?;
-            let LogRecord::DropHeld {
-                ino,
-                rolled_back,
-                fills,
-                ..
-            } = &record
-            else {
+            let LogRecord::DropHeld { ino, fills, .. } = &record else {
                 return Err(MetaError::Invalid(format!(
                     "journal row {seq} is marked as a drop and is none"
                 )));
@@ -3201,15 +3254,33 @@ impl Meta {
             let ino = *ino;
             self.note_drop_shipped_tx(tx, ino, seq)?;
             // (A stream's holder may have dropped a write that this root sent it.)
-            super::dropped::note_drops_tx(tx, self, std::slice::from_ref(&record))?;
-            let retired = rolled_back.iter().map(|(ident, _)| *ident).collect();
-            self.retire_and_hole_tx(tx, &retired)?;
+            let at = self.place_of_drop_tx(&*tx, seq)?;
+            super::dropped::apply_drops_tx(tx, self, &[(at, &record)])?;
             // (The stream positions the record fills are in the log from here
             // on. The session already holds them: the rows were executed or
             // appended here.)
             self.note_drop_fills_tx(tx, fills)?;
         }
         Ok(())
+    }
+
+    /// The place of the drop at journal seq `seq`, as [`super::dropped::drops_of`] has it.
+    fn place_of_drop_tx(&self, r: &impl Readable, seq: u64) -> Result<(u64, u64), MetaError> {
+        let before = seq.checked_sub(1).map(journal::seq_key);
+        if let Some(v) = before
+            .map(|k| r.get(&self.journal_ks, k))
+            .transpose()?
+            .flatten()
+        {
+            if let LogRecord::TailOf { epoch, jseq, .. } = LogRecord::from_postcard(&v)? {
+                return Ok((epoch, jseq));
+            }
+        }
+        // (Without the transaction's row only in tests, whose acknowledgement by position has
+        // taken it out already: it is of this tenure.)
+        let head = super::local::get_journal_tx_head(r, self, seq)?;
+        let epoch = head.map_or_else(|| self.holder_epoch(), |head| head.epoch);
+        Ok((epoch, seq))
     }
 
     /// ADR-59 part B (drop contiguity): a `DropHeld` whose `fills` the log
@@ -3991,7 +4062,12 @@ impl Meta {
                     .rows
                     .iter()
                     .filter(|row| row.in_s)
-                    .map(|row| ((super::backup::deleg_epoch(gen), row.idx), row.rid))
+                    .map(|row| {
+                        (
+                            (super::backup::deleg_epoch(gen), row.idx),
+                            row.rid.or(row.completed),
+                        )
+                    })
                     .collect(),
                 walked
                     .fills
@@ -4537,7 +4613,10 @@ fn walk_drop(
         let placeholder = placeholder_keys(&t, &keys);
         let head_epoch = super::local::get_journal_tx_head(tx, meta, t.first)?.map(|h| h.epoch);
         match rolled_back_ident(head_epoch, t.first, &records) {
-            Some(ident) => out.idents.push((ident, rid)),
+            Some(ident) => {
+                let rid = rid.or_else(|| spec::completed_rid(&records));
+                out.idents.push((ident, rid));
+            }
             // A captured transaction (it has before-images) has its head;
             // one without cannot be named to the members, which keep their
             // copy of it. Said, counted, never silent.
@@ -5656,7 +5735,7 @@ mod tests {
 
     fn holders_rows_retired(meta: &Meta) -> [bool; 2] {
         let epoch = super::super::backup::deleg_epoch(HOLDER_GEN);
-        [1, 2].map(|idx| meta.row_retired(epoch, idx).unwrap())
+        [1, 2].map(|idx| meta.number_dropped_for_tests(epoch, idx))
     }
 
     /// A stream holder's `DropHeld` that the root appended: what it names is
@@ -5743,7 +5822,7 @@ mod tests {
             } else {
                 let rows = local::journal_records(&meta.db.read_tx(), &meta, own, own).unwrap();
                 let rows: Vec<LogRecord> = rows.into_iter().map(|(_, r)| r).collect();
-                assert!(meta.own_drop_segment(&rows, &[own]).unwrap());
+                assert!(meta.own_drop_segment(1, &rows, &[own]).unwrap());
                 assert!(meta.drop_plan(file).unwrap().expect("a plan").shipped);
             }
             assert!(!marked(), "cancelled {cancelled}");
@@ -5821,10 +5900,18 @@ mod tests {
                 assert!(!plan.idents.is_empty());
                 let r = meta.db.read_tx();
                 let named = Named::read(&r, &meta).unwrap().expect("a drop is decided");
+                let any = [LogRecord::Rmdir {
+                    parent: 1,
+                    name: "a".into(),
+                    time_ns: 1,
+                }];
                 for ident in &plan.idents {
-                    assert!(named.holds(&r, &meta, *ident).unwrap().is_some());
+                    assert!(named
+                        .holds(&r, &meta, *ident, None, &any)
+                        .unwrap()
+                        .is_some());
                 }
-                let retired = |i: &(u64, u64)| meta.row_retired(i.0, i.1).unwrap();
+                let retired = |i: &(u64, u64)| meta.number_dropped_for_tests(i.0, i.1);
                 let retired: Vec<bool> = plan.idents.iter().map(retired).collect();
                 assert!(retired.iter().all(|r| *r == plan.shipped), "{retired:?}");
                 plan.shipped

@@ -9,7 +9,7 @@ use crate::{execute_mutate as execute, MetaStore};
 use constellation_fs_core::types::ROOT_INO;
 use constellation_types::Code;
 
-type Tree = BTreeMap<Vec<u8>, Vec<u8>>;
+pub(crate) type Tree = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn rid(seq: u64) -> Rid {
     Rid {
@@ -54,7 +54,7 @@ pub(crate) fn from_hex(hex: &str) -> Vec<u8> {
 
 /// One publish that lands: the tree it leaves, from the tree `base` it edits
 /// (`None`: built whole).
-fn publish(meta: &Meta, base: Option<&Tree>) -> Option<Tree> {
+pub(crate) fn publish(meta: &Meta, base: Option<&Tree>) -> Option<Tree> {
     let (facts, changed) = meta
         .read_for_publish(|snap, changed| -> Result<_, MetaError> {
             Ok((
@@ -104,7 +104,7 @@ pub(super) fn fail_load() -> Result<(), MetaError> {
     }
 }
 
-fn load(at: u64, tree: Option<&Tree>) -> Meta {
+pub(crate) fn load(at: u64, tree: Option<&Tree>) -> Meta {
     let meta = Meta::open_in_memory().expect("open");
     meta.begin_bootstrap().expect("begin");
     let facts = tree.map(|t| parse(at, t).expect("facts"));
@@ -574,7 +574,7 @@ fn a_loaded_store_goes_by_its_facts_at_once() {
         gen,
         through: 4,
     };
-    a.apply_segment_rows(1, 2, 9, &[], &[], &[dropped, end], &TouchSet::default())
+    a.apply_segment_rows(1, 2, 9, &[8, 9], &[], &[dropped, end], &TouchSet::default())
         .expect("apply");
     let b = load(1, publish(&a, None).as_ref());
     assert!(b.any_retired.load(Ordering::Relaxed));
@@ -686,7 +686,7 @@ fn a_rebuilt_store_takes_over_the_facts() {
         fills: vec![(6, 1)],
         queued: Vec::new(),
     };
-    a.apply_segment(2, 1, &[dropped], &TouchSet::default())
+    a.apply_segment_rows(2, 1, 9, &[9], &[], &[dropped], &TouchSet::default())
         .expect("apply");
     let tree = publish(&a, None).expect("facts");
 

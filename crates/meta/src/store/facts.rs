@@ -71,10 +71,12 @@ pub(crate) fn whole_tx(r: &impl Readable, meta: &Meta) -> Result<bool, MetaError
 }
 
 /// The `local` rows a commit carries, by key prefix.
-const CARRIED: [&[u8]; 18] = [
+const CARRIED: [&[u8]; 20] = [
     b"deleg_fill:",
     b"deleg_log_idx:",
     b"deleg_void_cut:",
+    b"dropped_at/",
+    b"dropped_rid/",
     b"inbox_ack:",
     b"log_facts",
     b"member_ahead:",
@@ -780,10 +782,8 @@ pub(crate) fn adopt_rebuilt_facts_tx(
         let (gen, idx) = local::decode_deleg_fill_key(&k)?;
         local::note_stream_fill_tx(tx, meta, gen, idx)?;
     }
-    let retired = crate::store::member::retired_idents(side_snap, side)?;
-    if !retired.is_empty() {
-        meta.retire_and_hole_tx(tx, &retired)?;
-    }
+    // (What its drops say was taken over first: `dropped::adopt_drops_tx`.)
+    crate::store::dropped::hole_dropped_tx(tx, meta)?;
     let theirs = kv_get_tx(side_snap, &side.local, KV_LOG_FACTS)?;
     let mine = kv_get_tx(&*tx, &meta.local, KV_LOG_FACTS)?;
     let applied = meta.applied_seq_at(&*tx)?;

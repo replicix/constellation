@@ -2316,7 +2316,7 @@ fn a_streamed_committed_row_named_by_rolled_back_is_retracted() {
     assert!(meta.member_copy_carries(rid(7)).unwrap());
 }
 
-/// ADR-59 part B (D2), fail-before (new API: `Meta::row_retired`): a segment
+/// ADR-59 part B (D2), fail-before (`Meta::number_dropped_for_tests`): a segment
 /// that carries a `DropHeld` retires the identities it names, whether or not
 /// this replica holds a copy of them, and a member-copy row of one becomes a
 /// hole; an identity it does not name stays.
@@ -2342,19 +2342,22 @@ fn a_drop_held_applied_from_the_log_retires_the_identities_it_names() {
         ],
     )
     .unwrap();
-    assert!(!meta.row_retired(1, 3).unwrap());
+    assert!(!meta.number_dropped_for_tests(1, 3));
     let seg = vec![
         drop_held_rec(vec![(1, 3), (9, 9)]),
         create("b", ino(2), 11),
         completed(rid(2)),
     ];
     apply_rows(&meta, 1, 2, 6, &[4, 5, 6], &seg);
-    assert!(meta.row_retired(1, 3).unwrap(), "named: retired");
+    assert!(meta.number_dropped_for_tests(1, 3), "named: retired");
     assert!(
-        meta.row_retired(9, 9).unwrap(),
+        meta.number_dropped_for_tests(9, 9),
         "named without a copy: retired too"
     );
-    assert!(!meta.row_retired(1, 4).unwrap(), "not named: not retired");
+    assert!(
+        !meta.number_dropped_for_tests(1, 4),
+        "not named: not retired"
+    );
     let (_, rows) = meta.member_copy_rows(1).unwrap().expect("a copy is left");
     assert!(
         rows.iter()
@@ -2416,12 +2419,12 @@ fn streamed_drop_then_its_segment(committed: bool) {
         .unwrap();
     for (name, first) in [("a", 1), ("b", 3), ("c", 5)] {
         assert!(meta.lookup(ROOT_INO, name).unwrap().is_some(), "{name}");
-        assert!(!meta.row_retired(1, first).unwrap(), "{name}");
+        assert!(!meta.number_dropped_for_tests(1, first), "{name}");
     }
     apply_rows(&meta, 1, 1, 8, &[7, 8], &drop_tx);
     for (name, first) in [("a", 1), ("b", 3), ("c", 5)] {
         assert!(meta.lookup(ROOT_INO, name).unwrap().is_none(), "{name}");
-        assert!(meta.row_retired(1, first).unwrap(), "{name}");
+        assert!(meta.number_dropped_for_tests(1, first), "{name}");
     }
     assert!(
         meta.pending_replays().unwrap().is_empty(),
@@ -2766,7 +2769,7 @@ fn a_retired_rows_hole_still_replaces_a_row_with_records() {
     );
     // Epoch 1's row 9 is retired; a row 3 that carries its identity is a
     // retired row's copy and is kept as a hole over what is there.
-    apply_rows(&meta, 1, 2, 0, &[], &[drop_held_rec(vec![(1, 9)])]);
+    apply_rows(&meta, 1, 2, 1, &[1], &[drop_held_rec(vec![(1, 9)])]);
     put(
         &meta,
         &[mtx(

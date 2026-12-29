@@ -81,7 +81,7 @@ pub use store::held::{
 };
 pub use store::held::{
     manifest_names, op_manifests_of, DropPreview, DroppedHeld, HeldInode, HeldSummary,
-    LiveSessions, WaitingEnd, DROPPED_CODE,
+    LiveSessions, NumberReused, WaitingEnd, DROPPED_CODE,
 };
 pub use store::inbox::{CompletedOutcome, InboxAck, InboxAckArmed, OutcomeRow};
 pub use store::inspect::{

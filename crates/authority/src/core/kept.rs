@@ -1045,8 +1045,8 @@ impl Core {
         tails
     }
 
-    /// A kept row as the merge reads it: a hole if a `DropHeld` of the log retired
-    /// it. `None`: that could not be read, and the attempt must end.
+    /// A kept row as the merge reads it: a hole if a `DropHeld` of the log took it
+    /// out. (Another change under a dropped number stays: the gate keeps it aside.) `None`: that could not be read, and the attempt must end.
     fn kept_row<'a>(
         &mut self,
         epoch: Epoch,
@@ -1056,8 +1056,7 @@ impl Core {
         if tx.records.is_empty() {
             return Some(std::borrow::Cow::Borrowed(tx));
         }
-        let ident = constellation_meta::tail_identity(&tx.records).unwrap_or((epoch, tx.first));
-        match replica.row_retired(ident.0, ident.1) {
+        match replica.row_dropped(epoch, tx) {
             Ok(false) => Some(std::borrow::Cow::Borrowed(tx)),
             Ok(true) => Some(std::borrow::Cow::Owned(BackupTx {
                 first: tx.first,

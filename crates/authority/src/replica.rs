@@ -486,7 +486,12 @@ pub trait Replica {
     /// same (a deposition stranded its row after the PUT): what the ack of
     /// the row would have done is done from the record. Whether `records` was
     /// such a segment.
-    fn own_drop_segment(&self, records: &[LogRecord], rows: &[u64]) -> Result<bool, MetaError>;
+    fn own_drop_segment(
+        &self,
+        epoch: Epoch,
+        records: &[LogRecord],
+        rows: &[u64],
+    ) -> Result<bool, MetaError>;
     /// The decided drop of `ino` never happened (its record is fenced).
     fn drop_held_cancel(&self, ino: Ino) -> Result<(), MetaError>;
     /// Drops decided and not applied: `(inode, journal seq of the record,
@@ -539,10 +544,9 @@ pub trait Replica {
     /// Plan 43 C1-4: row `jseq` of `epoch`'s tenure is in the log this
     /// replica applied (`SessionState::row_in_log`).
     fn row_in_log(&self, epoch: Epoch, jseq: u64) -> bool;
-    /// ADR-59 part B (D2): the transaction `(epoch, jseq)` (by its identity)
-    /// was retired by a `DropHeld` this replica applied from the log: it
-    /// never lands.
-    fn row_retired(&self, epoch: Epoch, jseq: u64) -> Result<bool, MetaError>;
+    /// ADR-59 part B (D2): the change of `row`, of `epoch`'s journal, was taken
+    /// out by a `DropHeld` this replica applied from the log: it never lands.
+    fn row_dropped(&self, epoch: Epoch, row: &BackupTx) -> Result<bool, MetaError>;
     /// W6: `seq` of `epoch`'s journal lies in the extent of a transaction an
     /// applied segment of the log re-shipped (`TailOf { jseq..=last }`).
     fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError>;
@@ -1922,8 +1926,13 @@ impl Replica for Meta {
         )
     }
 
-    fn own_drop_segment(&self, records: &[LogRecord], rows: &[u64]) -> Result<bool, MetaError> {
-        Meta::own_drop_segment(self, records, rows)
+    fn own_drop_segment(
+        &self,
+        epoch: Epoch,
+        records: &[LogRecord],
+        rows: &[u64],
+    ) -> Result<bool, MetaError> {
+        Meta::own_drop_segment(self, epoch, records, rows)
     }
 
     fn drop_held_cancel(&self, ino: Ino) -> Result<(), MetaError> {
@@ -2006,8 +2015,8 @@ impl Replica for Meta {
         self.session().row_in_log(epoch, jseq)
     }
 
-    fn row_retired(&self, epoch: Epoch, jseq: u64) -> Result<bool, MetaError> {
-        Meta::row_retired(self, epoch, jseq)
+    fn row_dropped(&self, epoch: Epoch, row: &BackupTx) -> Result<bool, MetaError> {
+        Meta::row_dropped(self, epoch, row)
     }
 
     fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError> {

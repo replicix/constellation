@@ -1298,8 +1298,18 @@ impl History {
         } else {
             run_own(meta, RowCommit::ROOT_GROUP, &change.records);
         }
+        // (Numbers above all of the journal's: a drop comes after what it names.)
+        let rows: Vec<u64> = (1_000_000 * at..).take(change.records.len()).collect();
         self.truth
-            .apply_segment(1_000 + at, 1, &change.records, &Default::default())
+            .apply_segment_rows(
+                1_000 + at,
+                1,
+                0,
+                &rows,
+                &[],
+                &change.records,
+                &Default::default(),
+            )
             .unwrap();
         self.all.push(change);
     }

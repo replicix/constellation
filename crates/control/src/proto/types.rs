@@ -2971,6 +2971,11 @@ pub struct HeldStatus {
     /// list them.
     #[serde(default)]
     pub copies_with_zeros: Vec<CopyWithZerosStatus>,
+    /// Changes in this node's journal that never go into the log: `repair drop-held`
+    /// dropped their number, for another change or one that nobody can tell from it. Must
+    /// be empty. Otherwise keep the state directory and report it.
+    #[serde(default)]
+    pub numbers_reused: Vec<NumberReusedStatus>,
     /// ADR-59: acknowledged operations `repair drop-held` rolled back for
     /// good on this node since it was created (a seed's own acknowledged
     /// write and the later writes that needed its bytes): the double fault of
@@ -4170,6 +4175,17 @@ pub struct DropHeldWriter {
     pub connected: bool,
     /// By that node, else when the writer's record in S3 was written.
     pub last_seen_unix: Option<i64>,
+}
+
+/// `status.held.numbers_reused`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct NumberReusedStatus {
+    /// Its number in the journal.
+    pub row: u64,
+    /// Its request, where it has one.
+    pub rid: Option<String>,
+    /// What it does, operation and path.
+    pub changes: Vec<String>,
 }
 
 /// A conflict copy with content that is gone.

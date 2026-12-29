@@ -3,7 +3,7 @@
 
 use super::read_faults::{armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests};
 use super::store_fault::FaultRow;
-use super::{kv_set_tx, Meta};
+use super::{backup::BackupTx, kv_set_tx, Meta};
 use crate::mutate::MutateOp;
 use crate::session::{JournalPos, ReadKey};
 use crate::{execute_mutate, MetaError, MetaStore, Rid};
@@ -135,7 +135,13 @@ fn an_unreadable_hold_set_releases_nothing() {
 #[test]
 fn an_unreadable_drop_is_not_an_absent_one() {
     let meta = Meta::open_in_memory().unwrap();
-    assert!(with_fault("retired row", || meta.row_retired(1, 1)).is_err());
+    let row = BackupTx {
+        first: 1,
+        last: 1,
+        records: Vec::new(),
+        origin: (0, 0),
+    };
+    assert!(with_fault("retired row", || meta.row_dropped(1, &row)).is_err());
     assert!(with_fault("drop plan", || meta.drop_plan_of(5)).is_err());
     assert!(with_fault("drop plan", || meta.drop_plan_shipped(5)).is_err());
     assert!(!meta.stream_drop_pending(3));

@@ -36,6 +36,7 @@
 //! survive a power loss too, since safety, not just durability, rests on
 //! it.
 
+use super::dropped::{drop_says_tx, row_goes_tx, DropSays};
 use super::journal;
 use super::local::{tx_key, JournalTxHead};
 use super::{kv_get_tx, kv_set_tx, Meta};
@@ -175,53 +176,39 @@ impl BackupTx {
     }
 }
 
-/// Plan 46 M0.2 follow-up (defect B): the backup-tail transactions of the
-/// identities `idents` (`LogRecord::RolledBack`: the holder's `repair
-/// drop-held` rolled them back) become holes, in the caller's transaction:
-/// the same journal seqs and no records, as the holder's own stream steps
-/// over rows its journal no longer has, so the tail stays contiguous and a
-/// successor applying it re-ships nothing of them. A transaction's
-/// identity is its `TailOf` if it begins with one, else its place
-/// `(epoch, first)` in the tail. The member copies are in the same
-/// keyspace, past [`super::member::MEMBER_COPY_BASE`], and are dealt with
-/// by `member::hole_rolled_back_tx`; so are the delegates' streams, past
-/// them (`DELEG_BACKUP_BASE`), whose rows are not `BackupTx`. Returns how
-/// many became holes.
-pub(crate) fn hole_tail_rolled_back_tx(
+/// Plan 46 M0.2 follow-up (defect B): the backup-tail transactions that a
+/// `repair drop-held` in the log took out become holes, in the caller's
+/// transaction: the same journal seqs and no records, as the holder's own
+/// stream steps over rows its journal no longer has, so the tail stays
+/// contiguous and a successor applying it re-ships nothing of them. The
+/// member copies are in the same keyspace, past
+/// [`super::member::MEMBER_COPY_BASE`], and are dealt with by
+/// `member::hole_dropped_tx`. The delegates' streams, past them
+/// (`DELEG_BACKUP_BASE`), stay: their rows are judged where they go.
+pub(crate) fn hole_dropped_tx(
     tx: &mut fjall::SingleWriterWriteTx,
     meta: &Meta,
-    idents: &std::collections::BTreeSet<(u64, u64)>,
-) -> Result<usize, MetaError> {
-    if idents.is_empty() {
-        return Ok(0);
-    }
-    let mut doomed: Vec<(Vec<u8>, BackupTx)> = Vec::new();
+) -> Result<(), MetaError> {
+    let mut doomed = Vec::new();
     for guard in tx.range(
         &meta.backup_tail,
         tail_key(0, 0)..tail_key(super::member::MEMBER_COPY_BASE, 0),
     ) {
         let (k, v) = guard.into_inner()?;
         let t: BackupTx = crate::record::from_bytes_exact(&v)?;
-        if t.records.is_empty() {
-            continue;
-        }
         let (epoch, first) = decode_tail_key(&k)?;
-        let ident = super::member::tail_identity(&t.records).unwrap_or((epoch, first));
-        if idents.contains(&ident) {
-            doomed.push((k.to_vec(), t));
+        let says = drop_says_tx(tx, meta, (epoch, first), None, &t.records)?;
+        if says != DropSays::Nothing {
+            doomed.push((k.to_vec(), epoch, t, says));
         }
     }
-    let holed = doomed.len();
-    for (k, t) in doomed {
-        let hole = BackupTx {
-            first: t.first,
-            last: t.last,
-            records: Vec::new(),
-            origin: t.origin,
-        };
-        tx.insert(&meta.backup_tail, k, postcard::to_allocvec(&hole)?);
+    for (k, epoch, t, says) in doomed {
+        let mut row = super::member::MemberTx::from_backup(t);
+        row_goes_tx(tx, meta, epoch, &row, says)?;
+        row.tx.records.clear();
+        tx.insert(&meta.backup_tail, k, postcard::to_allocvec(&row.tx)?);
     }
-    Ok(holed)
+    Ok(())
 }
 
 /// Forget the holder's tail rows, in the caller's transaction, keeping aside
@@ -673,7 +660,7 @@ impl Meta {
         // ADR-59 part B (D2): what a `DropHeld` retired is stored as a hole,
         // where it lands on no stored span (the gate's `tail_retired` rule
         // covers the rest).
-        let holed = self.holes_for_retired_tx(&tx, epoch, txs)?;
+        let holed = super::dropped::without_dropped_tx(&mut tx, self, epoch, txs)?;
         let hole_of = |i: usize| holed.as_ref().map(|h| &h[i]);
         // The mark, lowered by what this batch sends again: a probe for a
         // stored span never goes below it.
@@ -2388,13 +2375,11 @@ mod tests {
         let tail = holder.journal_txs_from(1, 1000).unwrap();
         let hole = hole_tx(tail[0].first, tail[0].last);
         let holes = std::slice::from_ref(&hole);
-        let taken_back = std::collections::BTreeSet::from([(1, hole.first)]);
+        let rid = super::super::spec::completed_rid(&tail[0].records);
         for (stored, adopted) in [(holes, &tail[..]), (&tail[..], holes)] {
             let meta = Meta::open_in_memory().unwrap();
             meta.backup_append(1, stored).unwrap();
-            let mut tx = meta.db.write_tx();
-            meta.retire_and_hole_tx(&mut tx, &taken_back).unwrap();
-            tx.commit().unwrap();
+            meta.test_drop_number((1, hole.first), rid);
             let held = meta.backup_adopt(1, adopted).unwrap();
             assert_eq!(held, TailAppend::Held);
             assert_eq!(meta.backup_tail(1).unwrap(), holes);

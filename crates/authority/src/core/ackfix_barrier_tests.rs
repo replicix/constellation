@@ -624,7 +624,13 @@ fn a_dropped_write_never_runs_over_what_came_after_it() {
             queued: Vec::new(),
         };
         let apply = |h: &Harness, seq, records: &[LogRecord]| {
-            Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], records).unwrap();
+            // (A drop needs its row's number, which is above what it names.)
+            let is_drop = |r: &LogRecord| matches!(r, LogRecord::DropHeld { .. });
+            let rows: Vec<u64> = match records.iter().any(is_drop) {
+                true => (10..).take(records.len()).collect(),
+                false => Vec::new(),
+            };
+            Replica::apply_segment(&h.meta, seq, 1, 0, &rows, &[], records).unwrap();
         };
         apply(&h, 1, &[made(MADE)]);
         h.meta

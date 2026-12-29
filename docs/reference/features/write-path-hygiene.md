@@ -137,6 +137,7 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `set_aside_error` | why `set_aside[]` could not be read (it is empty then) |
 | `scratch_in_doubt[]` | each private file of a scratch directory that still has the inode number of the file its rename published, or may yet publish (`ino`, `parent`, `name`). It can be read and takes no change (`EIO`) until it has a number of its own, which every use tries to give it ([scratch directories](scratch-directories.md#publish-and-deduplication)) |
 | `copies_with_zeros[]` | each conflict copy that `repair drop-held` made on this node and that has zeros where content is gone: `path`, `zeros` (`offset`, `len`). Listed as long as the copy exists, on this node only |
+| `numbers_reused[]` | each change in this node's journal that never goes into the log, because `repair drop-held` dropped its number for another change, or for one that nobody can tell from it: `row`, `rid`, `changes`. Must be empty; otherwise an ERROR in the log names it too. Keep the state directory and report it |
 | `awaiting[]` | each row of another node that `repair drop-held` rolled back and whose answer was never given, waiting for its requester's retry (see below): `node`, `rid`, `age_s`, `keys` |
 | `waiting` | operations in a directory this node orders itself that wait until an earlier change is in the log (ADR-101), absent when none does: `ops`, `oldest_ms`, the oldest such change (`row`, `node`, `rid`, `paths`) and `repair`, what to do about it. An operation that waits past its deadline fails with `EIO`, not executed, and the log says why |
 
@@ -297,15 +298,25 @@ request id it completes, and persists the plan. The command answers
 apply it (strand the seed, redo the rest, refuse the queued seeds, write the
 `Refused` rows, remove the pending rows), and the command prints the final
 account. The wait is one archive round trip. Every replica applies the record
-from the log: it records the named identities as retired (the takeover's
-re-ship skips a retired transaction and the kept-tail merge serves a retired
+from the log: it records the named changes as dropped (the takeover's
+re-ship skips a dropped transaction and the kept-tail merge serves a dropped
 copy as a hole, so a late copy a member served can never land behind its own
-refusal), a member's copy and a
+refusal; a change is known by its request id, for after a power cut its number
+may have been given to another one, which is kept aside), a member's copy and a
 backup's tail transaction of one become empty transactions of the same span,
 and what a member was streamed of one as committed is rolled back without a
 replay (this node's queue owns the replay or the refusal). A parked answer
 of a request id the drop refused is settled with the refusal, and any parked
 answer is what the store says when it is released, never a snapshot.
+
+**Two cases lose changes without naming them.** They need a second failure around the
+drop. (1) The node that ran `drop-held` is gone for good right after the log has the
+drop. It had taken along changes that build on the lost one and had not run them again
+yet. Confirmed ones among these are gone, and no node lists them. (2) The root loses its
+power, gives journal numbers again, runs `drop-held`, and is then gone for good. A backup
+can still have an older copy of a change that the drop took along, and put it in the log
+in place of the one that was run again. Until these are cured, run `drop-held` only if
+every node is up and stays up, and back up the files of the affected directory first.
 
 A rolled-back transaction that was a row of a delegation stream (the root's
 own sticky stream, say) leaves its index behind, while the drop keeps the

@@ -1106,6 +1106,8 @@ pub struct Meta {
     /// Entries written to `kept_aside`, and gone since the log showed them.
     pub(crate) aside_moved: std::sync::atomic::AtomicU64,
     pub(crate) aside_gone: std::sync::atomic::AtomicU64,
+    /// Those of them whose number a drop named for another change.
+    pub(crate) numbers_reused: std::sync::atomic::AtomicU64,
     /// The outcomes of the segments applied while a tail row was stored.
     pub(crate) shipped_now: std::sync::Mutex<aside::Now>,
     /// Per epoch, where the trimmed rows of its tail end that wait for this
@@ -2157,6 +2159,7 @@ impl Meta {
             open_aside_rids: Default::default(),
             aside_moved: Default::default(),
             aside_gone: Default::default(),
+            numbers_reused: Default::default(),
             shipped_now: Default::default(),
             backup_marks: Default::default(),
             backup_mark_writes: Default::default(),

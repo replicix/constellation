@@ -88,6 +88,27 @@ fn copies_with_zeros(meta: &Meta) -> Vec<CopyWithZerosStatus> {
         .collect()
 }
 
+/// `status.held.numbers_reused`.
+fn numbers_reused(
+    changes: std::collections::BTreeMap<u64, constellation_meta::NumberReused>,
+) -> Vec<constellation_control::proto::types::NumberReusedStatus> {
+    changes
+        .into_iter()
+        .map(
+            |(row, change)| constellation_control::proto::types::NumberReusedStatus {
+                row,
+                rid: change.rid.map(request),
+                changes: change.changes,
+            },
+        )
+        .collect()
+}
+
+/// A request's name, for a person.
+fn request(rid: constellation_meta::Rid) -> String {
+    format!("{}.{}.{}", rid.node, rid.incarnation, rid.seq)
+}
+
 fn ranges(zeros: Vec<(u64, u64)>) -> Vec<ByteRange> {
     zeros
         .into_iter()
@@ -340,6 +361,7 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         set_aside,
         set_aside_error,
         copies_with_zeros: copies_with_zeros(meta),
+        numbers_reused: numbers_reused(summary.numbers_reused),
         scratch_in_doubt: meta
             .scratch_all_in_doubt()
             .into_iter()

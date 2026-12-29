@@ -87683,7 +87683,7 @@ mod await_retry {
         succ.meta
             .apply_segment_rows(1, 1, through, &row_seqs, &[], &records, &Default::default())
             .unwrap();
-        assert!(succ.meta.row_retired(1, sealed[1].first).unwrap());
+        assert!(succ.meta.number_dropped_for_tests(1, sealed[1].first));
         assert_eq!(live_copy_rows(&succ.meta), 0, "a hole at the survivor");
         assert!(succ.meta.read_holds().is_empty());
         // Its gate re-ships the sealed tail (the rows of the dropper's journal).
@@ -87759,7 +87759,7 @@ mod await_retry {
                     ))),
             "nothing it holds names the retired identity or refuses"
         );
-        assert!(r.meta.row_retired(1, sealed[1].first).unwrap());
+        assert!(r.meta.number_dropped_for_tests(1, sealed[1].first));
         assert_eq!(
             live_copy_rows(&r.meta),
             0,
@@ -95066,7 +95066,7 @@ mod kept_fetch {
                 &Default::default(),
             )
             .unwrap();
-        assert!(h.meta.row_retired(7, 40).unwrap());
+        assert!(h.meta.number_dropped_for_tests(7, 40));
         txs[0].records.insert(
             0,
             LogRecord::TailOf {
@@ -138353,6 +138353,9 @@ mod deadrid;
 
 #[path = "backupgap_tests.rs"]
 mod backupgap;
+
+#[path = "model_tests.rs"]
+mod model;
 
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's

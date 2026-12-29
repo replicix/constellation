@@ -18,6 +18,7 @@
 //! arrived).
 
 use super::backup::{tail_key, BackupTx};
+use super::dropped::{drop_says_tx, row_goes_tx, DropSays};
 use super::inbox::{log_outcome_tx, CompletedOutcome};
 use super::member::{
     left_out_tx, log_carries_reship_tx, log_passed_tx, member_epoch, tail_identity, MemberTx,
@@ -187,19 +188,7 @@ pub(crate) fn judge_tx(
             &none
         }
     };
-    keep_tx(tx, meta, epoch, row, now, false)
-}
-
-/// [`judge_tx`] for a held row that gives way to another one, under a number
-/// that a `DropHeld` retired for that other one: only the log's outcome of its
-/// own requests says that it is settled.
-pub(crate) fn judge_displaced_tx(
-    tx: &mut SingleWriterWriteTx,
-    meta: &Meta,
-    epoch: u64,
-    row: &MemberTx,
-) -> Result<(), MetaError> {
-    keep_tx(tx, meta, epoch, row, &Now::default(), true)
+    keep_tx(tx, meta, epoch, row, now)
 }
 
 /// A row of a delegate's stream that goes: kept (`aside`) unless the log has
@@ -210,9 +199,12 @@ pub(crate) fn judge_delegate_tx(
     gen: u64,
     t: &super::DelegateTx,
 ) -> Result<(), MetaError> {
-    if t.idx
-        <= super::kv_number_tx(&*tx, &meta.local, &super::local::deleg_log_idx_key(gen))?
-            .unwrap_or(0)
+    let epoch = super::backup::deleg_epoch(gen);
+    let says = drop_says_tx(&*tx, meta, (epoch, t.idx), t.rid, &t.records)?;
+    if says == DropSays::Nothing
+        && t.idx
+            <= super::kv_number_tx(&*tx, &meta.local, &super::local::deleg_log_idx_key(gen))?
+                .unwrap_or(0)
     {
         return Ok(());
     }
@@ -229,8 +221,11 @@ pub(crate) fn judge_delegate_tx(
         records,
         origin: (0, 0),
     });
-    let why = Why::Settled(&Default::default());
-    judge_tx(tx, meta, super::backup::deleg_epoch(gen), &row, why)
+    // (The log's index also counts a position that a drop fills.)
+    if says != DropSays::Nothing {
+        return row_goes_tx(tx, meta, epoch, &row, says);
+    }
+    judge_tx(tx, meta, epoch, &row, Why::Settled(&Now::default()))
 }
 
 /// [`discard_tx`] for a row of a delegate's stream.
@@ -254,9 +249,8 @@ struct Entry {
     at_ms: i64,
     /// The log refused a request the row says was executed.
     refused: bool,
-    /// Another transaction's row took this one's number, which a `DropHeld`
-    /// retired: the number says nothing of this one.
-    number_reused: bool,
+    /// A drop in the log names the row's number or request, and that does not settle it.
+    despite_drop: bool,
     row: MemberTx,
 }
 
@@ -302,6 +296,15 @@ fn key(epoch: u64, row: &MemberTx) -> Result<Vec<u8>, MetaError> {
     k.extend_from_slice(&ij.to_be_bytes());
     k.extend_from_slice(hash(&row.tx.records)?.as_bytes());
     Ok(k)
+}
+
+fn drop_says(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    row: &MemberTx,
+) -> Result<DropSays, MetaError> {
+    drop_says_tx(r, meta, (epoch, row.tx.first), row.rid, &row.tx.records)
 }
 
 fn id_of(key: &[u8]) -> String {
@@ -387,7 +390,7 @@ fn in_log_tx(
     epoch: u64,
     row: &MemberTx,
     now: &Now,
-    number_reused: bool,
+    despite_drop: bool,
 ) -> Result<InLog, MetaError> {
     let (ie, ij) = ident(epoch, row);
     let body = match row.tx.records.first() {
@@ -399,7 +402,7 @@ fn in_log_tx(
     if at_hand.peek().is_some() && at_hand.all(|refused| refused == Some(&false)) {
         return Ok(InLog::Carried);
     }
-    if (!number_reused && meta.row_retired_tx(r, ie, ij)?)
+    if (!despite_drop && drop_says(r, meta, epoch, row)? == DropSays::Dropped)
         || log_carries_reship_tx(r, meta, (ie, ij), body)?
     {
         return Ok(InLog::Carried);
@@ -447,12 +450,11 @@ fn keep_tx(
     epoch: u64,
     row: &MemberTx,
     now: &Now,
-    number_reused: bool,
 ) -> Result<(), MetaError> {
     if !row.tx.records.iter().any(users_change) || row.class.is_archive() {
         return Ok(());
     }
-    let log = in_log_tx(&*tx, meta, epoch, row, now, number_reused)?;
+    let log = in_log_tx(&*tx, meta, epoch, row, now, false)?;
     if log == InLog::Carried {
         return Ok(());
     }
@@ -462,22 +464,15 @@ fn keep_tx(
             return Ok(());
         }
     }
-    if let Some(there) = tx.get(&meta.kept_aside, &key)? {
-        // Listed already by another path: it is displaced all the same, or
-        // the next pass would remove it as retired.
-        let mut entry: Entry = crate::record::from_bytes_exact(&there)?;
-        if number_reused && !entry.number_reused {
-            entry.number_reused = true;
-            let stored = postcard::to_allocvec(&entry)?;
-            tx.insert(&meta.kept_aside, key, stored);
-        }
+    if tx.get(&meta.kept_aside, &key)?.is_some() {
         return Ok(());
     }
+    let despite_drop = drop_says(&*tx, meta, epoch, row)? == DropSays::AnotherChange;
     let entry = Entry {
         epoch,
         at_ms: now_ms(),
         refused: log == InLog::Refused,
-        number_reused,
+        despite_drop,
         row: row.clone(),
     };
     let stored = postcard::to_allocvec(&entry)?;
@@ -491,6 +486,15 @@ fn keep_tx(
         meta.open_aside_rids.lock().unwrap().extend(rids(row));
     }
     meta.note_aside_size(1, size);
+    if despite_drop {
+        meta.numbers_reused.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(
+            epoch,
+            first = row.tx.first,
+            "the number of this change was dropped by `repair drop-held`, for another change or \
+             one that nobody can tell from it: the root had given the number twice"
+        );
+    }
     tracing::warn!(
         node = %super::kv_get_tx(&*tx, &meta.local, "node_id")?.unwrap_or_default(),
         epoch,
@@ -635,14 +639,7 @@ pub(crate) fn note_answered_tx(
         // (Those noted below are counted until a later pass reads them
         // committed: an aborted transaction must not lose one.)
         open += 1;
-        match in_log_tx(
-            &*tx,
-            meta,
-            entry.epoch,
-            &entry.row,
-            now,
-            entry.number_reused,
-        )? {
+        match in_log_tx(&*tx, meta, entry.epoch, &entry.row, now, entry.despite_drop)? {
             InLog::Carried => {
                 gone.push((k.to_vec(), v.len() as u64, entry));
                 continue;
@@ -817,6 +814,12 @@ impl Meta {
         )
     }
 
+    /// Entries written here, since the store was opened, whose number a drop in the log
+    /// names for another change.
+    pub fn aside_numbers_reused(&self) -> u64 {
+        self.numbers_reused.load(Ordering::Relaxed)
+    }
+
     fn has_kept_aside(&self) -> bool {
         self.any_kept_aside.load(Ordering::Relaxed)
     }
@@ -988,6 +991,11 @@ impl Meta {
             top = *parent;
         }
         (format!("inode {top}{below}"), !below.is_empty())
+    }
+
+    /// What `records` do, for a person: operation and path.
+    pub(crate) fn changes_of(&self, records: &[LogRecord]) -> Vec<String> {
+        self.aside_changes(records, &made_by(records))
     }
 
     /// What `records` do, operation and path, with the values set; where none can
@@ -1180,15 +1188,15 @@ mod tests {
     /// listed. The retired row itself is not.
     #[test]
     fn another_change_under_a_retired_number_is_kept() {
-        for (held, kept) in [("d", vec![(3, false)]), ("c", vec![])] {
+        let mut other = row(3, "d");
+        other.tx.records[1] = LogRecord::Completed { rid: rid(4) };
+        for (held, kept) in [(other, vec![(3, false)]), (row(3, "c"), vec![])] {
             let meta = Meta::open_in_memory().unwrap();
-            put(&meta, &[row(3, held)]);
-            let mut tx = meta.db.write_tx();
-            meta.retire_rolled_back_tx(&mut tx, &[(1, 3)].into_iter().collect());
-            tx.commit().unwrap();
+            put(&meta, std::slice::from_ref(&held));
+            meta.test_drop_number((1, 3), Some(rid(3)));
             put(&meta, &[row(3, "c")]);
             meta.judge_kept_aside().unwrap();
-            assert_eq!(paths(&meta), kept, "held {held}");
+            assert_eq!(paths(&meta), kept, "held {held:?}");
         }
     }
 

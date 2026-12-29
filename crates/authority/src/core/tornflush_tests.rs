@@ -280,6 +280,89 @@ fn a_change_after_a_drop_that_a_backup_knows_survives_a_takeover() {
     assert_eq!(there.map(|d| d.ino), Some(answered), "{sent:?}");
 }
 
+/// A backup confirmed changes that the root's disk did not have yet. The power goes. The root,
+/// back, gives the numbers again: the first one to the write whose content it then loses, and
+/// which it had before under a higher number. `repair drop-held` drops that write, and the root
+/// is gone for good. The backup must not bring the write back, and the change that had the
+/// number must keep its name. Fails before: the write came back, and the other change was gone
+/// without a word.
+#[test]
+fn a_drop_takes_out_its_change_and_no_other() {
+    for before in 1..=3u64 {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (h, broken) = root_with_a_file(dir.path());
+        let write = await_retry::rid_of(1, 100);
+        let answered: Vec<Rid> = (1..=before).map(|n| await_retry::rid_of(1, n)).collect();
+        for rid in &answered {
+            let create = h.create(&format!("answered{}", rid.seq));
+            constellation_meta::execute_mutate(&h.meta, &create, Some(*rid)).unwrap();
+        }
+        lose_write(&h, broken, write);
+        let sent = tail_of(&h);
+        let backup = backup_with(other.path(), broken, &sent);
+        let Harness { meta, .. } = h;
+        meta.drop_losing_unsynced_for_tests();
+
+        let h = lone_root(dir.path(), 1);
+        lose_write(&h, broken, write);
+        let again = tail_of(&h);
+        assert_eq!((again.len(), again[0].first), (1, sent[0].first), "premise");
+        let (mut h, out) = decided(h, broken);
+        let (_, payload) = uploaded_segment(&mut h, out);
+        let segment = drop_in(&payload);
+        crate::replica::Replica::apply_segment(
+            &backup.meta,
+            2,
+            1,
+            segment.through,
+            &segment.rows,
+            &segment.origins,
+            &segment.records,
+        )
+        .unwrap();
+        takes_over(&backup, sent.last().unwrap().last);
+        let rows = backup.meta.journal_txs_from(0, usize::MAX).unwrap();
+        let shipped: Vec<Rid> = (rows.iter().flat_map(|t| &t.records))
+            .filter_map(|r| match r {
+                LogRecord::Completed { rid } => Some(*rid),
+                _ => None,
+            })
+            .collect();
+        assert!(!shipped.contains(&write), "{before}: the write is back");
+        let aside = backup.meta.aside_rids_for_tests().unwrap();
+        assert!(!aside.contains(&write), "{before}: {aside:?}");
+        assert!(aside.contains(&answered[0]), "{before}: {aside:?}");
+        for rid in &answered {
+            let there = shipped.contains(rid) || aside.contains(rid);
+            assert!(there, "{before}: {rid:?} is gone, {aside:?}");
+        }
+    }
+}
+
+/// `h` runs `rid`, which writes [`GONE`] to `ino`, and the chunk is lost before its upload.
+fn lose_write(h: &Harness, ino: Ino, rid: Rid) {
+    let (lost, size) = (replicix_chunkfmt::ChunkHash::of(GONE), GONE.len() as u64);
+    let manifest = constellation_fs_core::Manifest {
+        layout: replicix_chunkfmt::ChunkLayout::new(4096),
+        file_len: size,
+        chunks: constellation_fs_core::ChunkInfo::Inline([(0, lost)].into_iter().collect()),
+    }
+    .encode();
+    let op = MutateOp::SetManifest {
+        ino,
+        base_manifest: None,
+        manifest,
+        size,
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    h.meta.add_pending_upload(&lost, ino).unwrap();
+    constellation_meta::execute_mutate(&h.meta, &op, Some(rid)).unwrap();
+    h.meta
+        .note_unrecoverable_chunks(&[(lost, ino)], true)
+        .unwrap();
+}
+
 /// The follow-up of a decided drop is on the disk with it.
 #[test]
 fn the_follow_up_of_a_drop_survives_a_power_loss() {
