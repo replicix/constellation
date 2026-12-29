@@ -620,7 +620,10 @@ impl LandedKeys {
         let mut records = 0usize;
         // A log read from its middle does not name what came before.
         let whole = oracle.unfenced.keys().next().is_none_or(|s| *s <= 1);
+        let mut drop_before = false;
         for rec in oracle.unfenced.values().flat_map(|seg| &seg.records) {
+            let behind_drop = drop_before;
+            drop_before = matches!(rec, LogRecord::DropHeld { .. });
             match rec {
                 LogRecord::Completed { rid } => {
                     let read = op.take().filter(|_| whole && records > 0);
@@ -642,6 +645,8 @@ impl LandedKeys {
                 // own, which completes no op: it is not the next op's. Within
                 // an op's records it would name what that op cannot vouch for.
                 LogRecord::DropHeld { .. } if records == 0 => {}
+                // Its second record (`oracle::Journaled::wrong_spans` judges it).
+                LogRecord::DropHeldSpans { .. } if records == 0 && behind_drop => {}
                 LogRecord::Refused { .. } => (op, records) = (Some(OpKeys::default()), 0),
                 _ => {
                     records += 1;

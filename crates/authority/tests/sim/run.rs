@@ -10003,6 +10003,12 @@ async fn run_inner(
             )));
         }
     }
+    for (seq, seg) in &oracle.unfenced {
+        let journaled = oracles.journaled.lock().unwrap();
+        if let Some(wrong) = journaled.wrong_spans(&seg.rows, &seg.records) {
+            return Err(lin_context(format!("drop_spans: segment {seq}, {wrong}")));
+        }
+    }
     // (ADR-59 part B: no excuse by inode: what the drop rolled back is what
     // needs the lost content, and a refusal that saw an acknowledged effect
     // of a dropped op is a violation.)

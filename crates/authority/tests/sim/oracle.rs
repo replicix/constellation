@@ -216,6 +216,8 @@ pub struct Oracles {
     /// what the second costs: linear when the refusal set is kept
     /// incrementally.
     pub journal_scan: Mutex<BTreeMap<NodeId, (u64, u64)>>,
+    /// The transactions seen in the journals.
+    pub journaled: Mutex<Journaled>,
     /// Whether every change of a node's refusal set is checked against a
     /// read of the whole journal (`SimConfig::refusal_crosscheck`).
     pub refusal_crosscheck: AtomicBool,
@@ -1077,6 +1079,7 @@ impl Oracles {
             tick: AtomicU64::new(1),
             acks_unmapped: AtomicU64::new(0),
             journal_scan: Mutex::new(BTreeMap::new()),
+            journaled: Mutex::default(),
             refusal_crosscheck: AtomicBool::new(false),
             i1_violations: Mutex::new(Vec::new()),
             older_rows: Default::default(),
@@ -4494,6 +4497,93 @@ pub fn drop_named_idents(log: &super::check::Oracle) -> BTreeMap<Rid, BTreeSet<(
     out
 }
 
+/// The numbers of the transactions that the simulator saw in the nodes' journals, as each
+/// node first wrote them, read apart from what a node says of its drops.
+#[derive(Debug, Default)]
+pub struct Journaled {
+    /// A transaction's first number, with each request that it completes and with `None`,
+    /// to the last numbers it was seen with (another epoch gives a number again).
+    last: HashMap<(u64, Option<Rid>), BTreeSet<u64>>,
+}
+
+impl Journaled {
+    pub fn note(&mut self, tx: &BackupTx) {
+        if tx.records.len() as u64 != tx.last + 1 - tx.first {
+            return; // (Rows of it shipped already: seen before.)
+        }
+        let (first, last) = match tx.records.first() {
+            Some(LogRecord::TailOf { jseq, last, .. }) => (*jseq, *last),
+            _ => (tx.first, tx.last),
+        };
+        let rids = tx.records.iter().filter_map(|rec| match rec {
+            LogRecord::Completed { rid } => Some(*rid),
+            _ => None,
+        });
+        for rid in rids.map(Some).chain([None]) {
+            self.last.entry((first, rid)).or_default().insert(last);
+        }
+    }
+
+    /// What is wrong with how the segment `records` says which numbers its drops took out:
+    /// `DropHeldSpans` stands right behind each `DropHeld` that names a transaction of more
+    /// than one number, and nowhere else, and has exactly those, each with the last number
+    /// that the transaction had in the journal. (`rows`: the records' numbers.)
+    pub fn wrong_spans(&self, rows: &[u64], records: &[LogRecord]) -> Option<String> {
+        for (i, rec) in records.iter().enumerate() {
+            let before = i.checked_sub(1).map(|i| &records[i]);
+            if matches!(rec, LogRecord::DropHeldSpans { .. })
+                && !matches!(before, Some(LogRecord::DropHeld { .. }))
+            {
+                return Some(format!("record {i}: spans that no drop stands before"));
+            }
+            let LogRecord::DropHeld { rolled_back, .. } = rec else {
+                continue;
+            };
+            let said: BTreeMap<(u64, u64), u64> = match records.get(i + 1) {
+                Some(LogRecord::DropHeldSpans { spans }) => {
+                    if rows.get(i + 1).copied() != rows.get(i).map(|row| row + 1) {
+                        return Some(format!("record {i}: the spans are not of its transaction"));
+                    }
+                    let said: BTreeMap<_, _> = spans.iter().copied().collect();
+                    if spans.is_empty() || said.len() != spans.len() {
+                        return Some(format!("record {i}: no spans, or one twice: {spans:?}"));
+                    }
+                    said
+                }
+                _ => BTreeMap::new(),
+            };
+            if let Some(ident) = said
+                .keys()
+                .find(|i| !rolled_back.iter().any(|r| r.0 == **i))
+            {
+                return Some(format!(
+                    "record {i}: a span of {ident:?}, which it did not drop"
+                ));
+            }
+            for (ident, rid) in rolled_back {
+                // (A row of a stream has one index.)
+                let stream = ident.0 >= 1 << 62;
+                let last = said.get(ident).copied().unwrap_or(ident.1);
+                let seen = self.last.get(&(ident.1, *rid));
+                let right = match seen {
+                    _ if stream => !said.contains_key(ident),
+                    Some(seen) => {
+                        seen.contains(&last) && (last > ident.1) == said.contains_key(ident)
+                    }
+                    None => false,
+                };
+                if !right {
+                    return Some(format!(
+                        "record {i}: {ident:?} of {rid:?} is dropped up to {last}, and the \
+                         journal had it up to {seen:?}"
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Whether `ack` answered the very row a `DropHeld` of the log names (the
 /// judged transaction is one of `named`'s identities for the rid). A later
 /// retry of a named rid is another row: its rollback is judged as any.
@@ -5788,6 +5878,66 @@ mod tests {
         assert!(is_reship_of(&again, 3, 2, &again));
         assert!(!is_reship_of(&again, 2, 2, &again));
         assert!(!is_reship_of(&with(tail_of(2, 3)), 3, 2, &again));
+    }
+
+    /// The spans of a drop are right, and each way in which they can be wrong is seen.
+    #[test]
+    fn the_numbers_that_a_drop_took_out_are_checked_against_the_journal() {
+        let mut seen = Journaled::default();
+        let done = |seq| LogRecord::Completed { rid: rid(1, seq) };
+        let tx = |first, records: Vec<LogRecord>| BackupTx {
+            first,
+            last: first + records.len() as u64 - 1,
+            records,
+            origin: (0, 0),
+        };
+        let name = |n: &str| rec_create(1, n, 30);
+        seen.note(&tx(4, vec![name("a"), name("b"), done(7)]));
+        seen.note(&tx(7, vec![name("c")]));
+        let drop = LogRecord::DropHeld {
+            ino: 9,
+            chunks: Vec::new(),
+            rolled_back: vec![((1, 4), Some(rid(1, 7))), ((1, 7), None)],
+            fills: Vec::new(),
+            queued: Vec::new(),
+        };
+        let spans = |spans: &[((u64, u64), u64)]| LogRecord::DropHeldSpans {
+            spans: spans.to_vec(),
+        };
+        let right = spans(&[((1, 4), 6)]);
+        let wrong = |records: &[LogRecord]| {
+            let rows: Vec<u64> = (20..).take(records.len()).collect();
+            seen.wrong_spans(&rows, records).is_some()
+        };
+        assert!(!wrong(&[name("x"), drop.clone(), right.clone(), name("y")]));
+        for (what, records) in [
+            ("missing", vec![drop.clone(), name("y")]),
+            ("twice", vec![drop.clone(), right.clone(), right.clone()]),
+            ("alone", vec![name("x"), right.clone()]),
+            (
+                "not right behind",
+                vec![drop.clone(), name("x"), right.clone()],
+            ),
+            ("too short", vec![drop.clone(), spans(&[((1, 4), 5)])]),
+            ("too long", vec![drop.clone(), spans(&[((1, 4), 7)])]),
+            (
+                "of one number",
+                vec![drop.clone(), spans(&[((1, 4), 6), ((1, 7), 7)])],
+            ),
+            (
+                "of another",
+                vec![drop.clone(), spans(&[((1, 4), 6), ((1, 9), 10)])],
+            ),
+            (
+                "one twice",
+                vec![drop.clone(), spans(&[((1, 4), 6), ((1, 4), 6)])],
+            ),
+        ] {
+            assert!(wrong(&records), "{what}");
+        }
+        // Another transaction that happens to come right behind it.
+        let apart = seen.wrong_spans(&[20, 22], &[drop, right]);
+        assert!(apart.is_some());
     }
 
     /// ADR-59 part B, ruling on 1547: a loss is judged by the `DropHeld` the

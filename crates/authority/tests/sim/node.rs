@@ -4225,6 +4225,7 @@ impl Driver {
             let n = tx.records.len() as u64;
             scanned += n;
             read += n;
+            self.oracles.journaled.lock().unwrap().note(&tx);
             if !tx
                 .records
                 .iter()

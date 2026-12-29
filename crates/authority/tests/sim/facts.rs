@@ -36,6 +36,7 @@ fn is_fact(record: &LogRecord) -> bool {
             | LogRecord::TailOf { .. }
             | LogRecord::GroupAbandoned { .. }
             | LogRecord::DropHeld { .. }
+            | LogRecord::DropHeldSpans { .. }
     )
 }
 
