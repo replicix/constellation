@@ -13262,7 +13262,9 @@ row is written a second time; `status.kept_aside` shows how many rows wait and
 the space they take. Nothing applies the list
 by itself. `status.kept_aside` shows the count, the size and the number still
 waiting, `constellation kept-aside` lists the entries and exports a file's
-content. An entry goes only when the log shows its change.
+content. An entry goes only when the log shows its request as done. That is no
+proof that every node has the change: see the known faults in
+[ADR-144](#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it).
 
 The list has no limit: one would delete again. A warning is logged once it
 passes 1 GiB (or a tenth of the free space, if that is less), and a store that
@@ -13402,5 +13404,19 @@ rename and a lost removal had left on the nodes already running, and had their n
 changes. An empty data folder did not cure it. Before that node had published, a new
 node was right.
 
-**Rejected**: refusing the holder (it would stand still).
+The version before this decision left the nodes different in the same way in the same
+kind of run, and named none of the changes. In one of those runs a file whose `fsync`
+had been answered before the power cut was afterwards on one node only. From the same
+stores this version keeps that change aside on that node and names it, in the log and in
+`status` (two replays; the version before named nothing in one). It does not put the
+file back: the other nodes, and new ones, never show it. The copy kept aside is in that
+node's data folder: emptying it loses the change.
 
+After a takeover a set-aside change can leave the list although other nodes couldn't
+carry it out, without a message; the list isn't a complete inventory of what was lost.
+After a power cut, compare the files with a backup. In a run the new
+holder sent an old rename of its own whose folder was among the lost changes: the log
+shows the request as done, but only that node has the new name. The version before sends
+the same rename and lists nothing.
+
+**Rejected**: refusing the holder (it would stand still).

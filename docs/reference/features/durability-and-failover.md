@@ -2002,8 +2002,8 @@ The log says "a change is not in the shared log and is kept on this node", or
 that it succeeded ([ADR-140](../../explanation/DECISIONS.md#adr-140-a-change-the-log-does-not-have-is-kept-on-the-node-that-had-it)).
 An entry can also be no loss: the file system may have the change already.
 
-- **Keep the state directory** of the node while it holds any. Nothing clears
-  them yet.
+- **Keep the state directory** of the node while it holds any. No command
+  clears them yet.
 - `constellation kept-aside <fs>` lists them: operation and path, the node that
   made the change and the node that keeps it, and the size of the entry.
 - `constellation kept-aside <fs> --export <id> --to <new file>` writes a file's
@@ -2019,8 +2019,14 @@ An entry can also be no loss: the file system may have the change already.
   node has, and miss new ones, without another message. An `fsync` on such an extra file
   succeeds, but the data does not reach the other running nodes. After that node had taken
   over and published, a node that started from the bucket showed the extra files too and
-  differed from the nodes already running; an empty data folder did not cure it. See the
-  known faults in
+  differed from the nodes already running; an empty data folder did not cure it. This
+  can also take a file whose `fsync` had been answered before the power cut: the change is
+  listed here, but the file is not put back on the other nodes. Never empty this node's
+  data folder while entries are listed: that loses the changes. After a takeover a
+  set-aside change can leave the list although other nodes couldn't carry it out, without
+  a message; the list isn't a complete inventory of what was lost. After a power cut,
+  compare the files with a backup.
+  See the known faults in
   [ADR-144](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it).
 - `status.kept_aside.not_yet_judged` counts rows the holder says it shipped that
   this node has not read in the log yet.
