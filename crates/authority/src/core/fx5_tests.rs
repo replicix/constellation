@@ -3755,6 +3755,8 @@ fn claim_answered(
 #[test]
 fn a_hold_taken_up_again_after_a_power_loss_is_no_proof_of_its_rows() {
     for power_loss in [false, true] {
+        // Before the cluster: the store in it ends before the folder goes.
+        let dir = tempfile::tempdir().unwrap();
         let mut c = Cluster::new(&[1, 2]);
         let (key, held) = (c.key, c.held(0, 1));
         let carried = c.node(1).core.lease.held.as_ref().unwrap().0.clone();
@@ -3763,7 +3765,6 @@ fn a_hold_taken_up_again_after_a_power_loss_is_no_proof_of_its_rows() {
             holder_wait_ms: carried.holder_wait_ms - 1,
             ..carried.clone()
         };
-        let dir = tempfile::tempdir().unwrap();
         let on_disk = |h: &mut Harness| {
             h.meta = Meta::open(dir.path()).unwrap();
             h.meta.set_node_prefix(1).unwrap();

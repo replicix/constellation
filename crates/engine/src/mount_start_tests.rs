@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 struct Fixture {
-    root: tempfile::TempDir,
     rt: tokio::runtime::Runtime,
+    // Last: the store and what writes to it end before the folder goes.
+    root: tempfile::TempDir,
 }
 
 fn runtime() -> tokio::runtime::Runtime {

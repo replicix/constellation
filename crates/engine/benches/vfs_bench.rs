@@ -428,9 +428,10 @@ fn scenarios_of<V: Vfs>(
 /// One engine on a local file backend, offline (no P2P), as the
 /// conformance kit runs it. Held for the process's life.
 struct Node {
-    _dir: tempfile::TempDir,
     _rt: tokio::runtime::Runtime,
     _engine: Engine,
+    // Last: the store and what writes to it end before the folder goes.
+    _dir: tempfile::TempDir,
 }
 
 fn engine_view() -> (Node, Arc<constellation_engine::View>) {

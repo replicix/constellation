@@ -750,9 +750,10 @@ mod tests {
     /// Build a tree, age it with edits, and hand back the live tip plus
     /// the garbage the edits left behind.
     struct Dirty {
-        _dir: TempDir,
         cache: Arc<NodeCache>,
         tip: NodeHash,
+        // Last: the store and what writes to it end before the folder goes.
+        _dir: TempDir,
     }
 
     async fn dirty_tip(store: Arc<dyn ObjectStore>, keys: u64, generations: u64) -> Dirty {

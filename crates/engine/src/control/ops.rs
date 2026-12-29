@@ -189,11 +189,12 @@ pub(super) mod tests {
 
     /// Also the fixture of `super::snapshot_tests`.
     pub(in crate::control) struct Fixture {
-        pub(in crate::control) dir: tempfile::TempDir,
         pub(in crate::control) rt: tokio::runtime::Runtime,
         pub(in crate::control) svc: Arc<EngineControl>,
         host: Arc<Host>,
         views: Vec<Arc<View>>,
+        // Last: the store and what writes to it end before the folder goes.
+        pub(in crate::control) dir: tempfile::TempDir,
     }
 
     /// An offline engine with one view per label set.

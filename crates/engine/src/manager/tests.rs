@@ -32,9 +32,10 @@ impl constellation_platform::Dirs for TestDirs {
 }
 
 struct Fixture {
-    dir: tempfile::TempDir,
     manager: Manager,
     rt: tokio::runtime::Runtime,
+    // Last: the store and what writes to it end before the folder goes.
+    dir: tempfile::TempDir,
 }
 
 /// [`TestDirs`] whose data dir cannot be located (no `HOME`, say).

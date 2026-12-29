@@ -40,13 +40,14 @@ enum Later {
 /// This node as the delegate of `d` (generation 1), with its own row
 /// `create d/x` (idx 1) and an outstanding shadow in `e` older than it.
 struct Fx {
-    dir: tempfile::TempDir,
     reopen: bool,
     meta: Meta,
     d: u64,
     e: u64,
     x_ino: u64,
     x_recs: Vec<LogRecord>,
+    // Last: the store and what writes to it end before the folder goes.
+    dir: tempfile::TempDir,
 }
 
 impl Fx {

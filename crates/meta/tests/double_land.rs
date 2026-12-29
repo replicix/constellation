@@ -99,7 +99,7 @@ fn taken_over(
     later: &[LogRecord],
     by: By,
     restart: bool,
-) -> (Vec<Vec<LogRecord>>, Meta, tempfile::TempDir) {
+) -> (tempfile::TempDir, Meta, Vec<Vec<LogRecord>>) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("meta.db");
     let mut meta = Meta::open(&db).unwrap();
@@ -161,7 +161,8 @@ fn taken_over(
     let is_held = |r: &Vec<LogRecord>| r.contains(&LogRecord::Completed { rid: rid(1) });
     assert!(rows.iter().any(is_held), "the held row is carried");
     let again = rows.into_iter().filter(|r| !is_held(r)).collect();
-    (again, meta, dir)
+    // (The folder first: a caller that binds the tuple drops it last.)
+    (dir, meta, again)
 }
 
 #[test]
@@ -176,14 +177,14 @@ fn a_client_operation_does_not_land_twice() {
             },
             LogRecord::Completed { rid: rid(9) },
         ];
-        let (again, meta, _dir) = taken_over(&[], &create("f", 2), &unlink, by, restart);
+        let (_dir, meta, again) = taken_over(&[], &create("f", 2), &unlink, by, restart);
         let back = meta.lookup(ROOT_INO, "f").unwrap().is_some();
         assert!(
             again.is_empty() && !back,
             "{by:?}, restart {restart}: {again:?}"
         );
         // Mode set twice: the first must not win.
-        let (again, meta, _dir) = taken_over(
+        let (_dir, meta, again) = taken_over(
             &create("g", 3),
             &mode(3, 0o600, 7),
             &mode(3, 0o640, 8),
@@ -207,7 +208,7 @@ fn an_ended_grant_does_not_come_back() {
             gen: GEN,
             through: 0,
         };
-        let (again, meta, _dir) = taken_over(&[], &[grant], &[end], by, restart);
+        let (_dir, meta, again) = taken_over(&[], &[grant], &[end], by, restart);
         let live = meta.delegation_table().iter().next().is_some();
         assert!(
             !live && again.is_empty(),
@@ -224,7 +225,7 @@ fn a_leave_that_was_taken_back_does_not_come_back() {
             req,
             leaving,
         };
-        let (again, _meta, _dir) =
+        let (_dir, _meta, again) =
             taken_over(&[], &[leave(1, true)], &[leave(1, false)], by, restart);
         assert!(again.is_empty(), "{by:?}, restart {restart}: {again:?}");
     }
@@ -247,7 +248,7 @@ fn an_older_grant_does_not_take_a_folder_from_its_later_owner() {
     };
     for (by, restart) in ALL {
         let later = [end.clone(), grant(5, GEN + 1)];
-        let (again, meta, _dir) = taken_over(&[], &[grant(4, GEN)], &later, by, restart);
+        let (_dir, meta, again) = taken_over(&[], &[grant(4, GEN)], &later, by, restart);
         let owner = holder(&meta);
         assert!(
             again.is_empty() && owner == Some((5, GEN + 1)),
@@ -268,7 +269,7 @@ fn an_older_release_does_not_end_a_later_grant_to_the_same_stream() {
     };
     for (by, restart) in ALL {
         let first = [release.clone()];
-        let (again, meta, _dir) =
+        let (_dir, meta, again) =
             taken_over(&[grant(ROOT_INO)], &first, &[grant(ROOT_INO)], by, restart);
         let owner = holder(&meta);
         assert!(
@@ -295,7 +296,7 @@ fn an_abandon_said_twice_leaves_a_later_generation_alone() {
         },
     ];
     for (by, restart) in ALL {
-        let (_, meta, _dir) = taken_over(&[grant(GEN)], &abandon, &[grant(GEN + 1)], by, restart);
+        let (_dir, meta, _) = taken_over(&[grant(GEN)], &abandon, &[grant(GEN + 1)], by, restart);
         let owner = holder(&meta);
         assert!(
             owner == Some((4, GEN + 1)),

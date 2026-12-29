@@ -95,9 +95,10 @@ impl Platter {
 }
 
 struct Bucket {
-    dir: tempfile::TempDir,
     platter: Arc<Mutex<Platter>>,
     store: LocalDirStore,
+    // Last: the store and what writes to it end before the folder goes.
+    dir: tempfile::TempDir,
 }
 
 impl Bucket {

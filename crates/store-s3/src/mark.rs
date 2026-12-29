@@ -587,9 +587,10 @@ mod tests {
     }
 
     struct Fixture {
-        _dir: TempDir,
         cache: Arc<NodeCache>,
         chain: CommitChain,
+        // Last: the store and what writes to it end before the folder goes.
+        _dir: TempDir,
     }
 
     fn fixture(store: Arc<dyn ObjectStore>, target: usize) -> Fixture {

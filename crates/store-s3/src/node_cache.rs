@@ -806,8 +806,9 @@ mod tests {
     use tempfile::TempDir;
 
     struct Fixture {
-        _dir: TempDir,
         cache: Arc<NodeCache>,
+        // Last: the store and what writes to it end before the folder goes.
+        _dir: TempDir,
     }
 
     fn fixture(store: Arc<dyn ObjectStore>, pack_target: usize) -> Fixture {
