@@ -4314,12 +4314,12 @@ mod tests {
             .build()
             .unwrap();
         create_fs(&rt, &backend);
-        let start = || {
-            let config = config(&rt, &backend, root.path().join("node"));
+        let start = |state: &str| {
+            let config = config(&rt, &backend, root.path().join(state));
             Engine::start(config, HostServices::native(), offline()).expect("Engine::start")
         };
-        for kept in [0, 1] {
-            let node = start();
+        for (state, kept) in [("nothing", 0), ("one", 1)] {
+            let node = start(state);
             if kept > 0 {
                 let rid = constellation_meta::Rid {
                     node: 99,
