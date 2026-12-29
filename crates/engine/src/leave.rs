@@ -1203,11 +1203,12 @@ mod tests {
     }
 
     /// The note of what only a node's disk has stays in its retired record while
-    /// that is so, and is taken back by a leave with nothing left.
+    /// that is so, and is taken back by a leave with nothing left. A change kept
+    /// aside is left too.
     #[tokio::test]
     async fn a_leave_keeps_the_note_of_unsent_changes_while_there_are_any() {
         use constellation_store_s3::{note_unsent, registry_scan, Unsent};
-        for sent in [false, true] {
+        for (sent, kept) in [(false, false), (true, false), (true, true)] {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let id = claim_node_id(store.clone()).await.unwrap();
             let meta = open_meta();
@@ -1224,9 +1225,29 @@ mod tests {
             if sent {
                 meta.ack_journal(u64::MAX).unwrap();
             }
+            if kept {
+                let made = constellation_meta::LogRecord::Rmdir {
+                    parent: root,
+                    name: "gone".into(),
+                    time_ns: 1,
+                };
+                let rid = constellation_meta::Rid {
+                    node: 99,
+                    incarnation: 1,
+                    seq: 1,
+                };
+                let row = constellation_meta::BackupTx {
+                    first: 1,
+                    last: 2,
+                    records: vec![made, constellation_meta::LogRecord::Completed { rid }],
+                    origin: (0, 0),
+                };
+                meta.keep_aside_for_tests(1, row).unwrap();
+                assert_eq!(meta.kept_aside_count().unwrap(), 1);
+            }
             finish_leave(store.clone(), &meta, id).await.unwrap();
             let scan = registry_scan(store.as_ref()).await.unwrap();
-            assert_eq!(scan.has_unsent(id), !sent);
+            assert_eq!(scan.has_unsent(id), !sent || kept);
         }
     }
 

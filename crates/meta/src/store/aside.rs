@@ -683,7 +683,7 @@ fn warn_size(bytes: u64) {
     tracing::warn!(
         bytes,
         "the changes kept aside on this node take much of its disk; one goes by itself \
-         only once this node finds its request done in the log (see `constellation kept-aside`)"
+         only once this node takes its request as done (see `constellation kept-aside`)"
     );
 }
 
@@ -1041,7 +1041,7 @@ mod tests {
     };
     use super::*;
     use crate::store::local::RowCommit;
-    use crate::{BackupTx, Rid, TailAppend};
+    use crate::{BackupTx, MetaStore as _, Rid, TailAppend};
 
     fn rid(seq: u64) -> Rid {
         Rid {

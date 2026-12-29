@@ -1154,6 +1154,38 @@ mod tests {
         assert!(record.retired);
     }
 
+    /// The records as the version before the note writes them: a node that runs or
+    /// stopped (it writes nothing as it stops), and one that has left.
+    #[tokio::test]
+    async fn a_record_from_before_the_note_is_read_and_noted() {
+        let running = r#"{"node_id":1,"hostname":"a","created_unix":1,"pubkey":"aa","p2p_addr":{"id":"x"},"p2p_updated_unix":2,"version":"old","ro":false,"retired":false,"claim":"c"}"#;
+        let left = r#"{"node_id":2,"hostname":"b","created_unix":1,"ro":false,"retired":true,"retired_unix":3,"claim":"d"}"#;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for (id, body) in [(1, running), (2, left)] {
+            store.put(&node_key(id), body.into()).await.unwrap();
+        }
+        let scan = registry_scan(store.as_ref()).await.unwrap();
+        assert_eq!(scan.live().len(), 1);
+        assert!(!scan.has_unsent(1) && !scan.has_unsent(2));
+        assert_eq!(write_eligible_roster(store.clone()).await.unwrap(), [1]);
+        for (id, claim) in [(1, "c"), (2, "d")] {
+            let unsent = Unsent {
+                incarnation: 1,
+                stopped_unix: 1,
+                changes: 1,
+                kept: 1,
+            };
+            let claim = Some(claim);
+            note_unsent(store.clone(), id, claim, unsent).await.unwrap();
+            let scan = registry_scan(store.as_ref()).await.unwrap();
+            assert!(scan.has_unsent(id));
+            take_back_unsent(store.clone(), id, claim, 2).await.unwrap();
+            let record = get_node(store.clone(), id).await.unwrap().unwrap();
+            assert_eq!(record.unsent, None);
+            assert_eq!(record.retired, id == 2);
+        }
+    }
+
     /// Changes kept aside are named as what they are: nothing sends them.
     #[tokio::test]
     async fn a_note_names_the_kept_changes_apart() {
