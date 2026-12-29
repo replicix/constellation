@@ -13628,7 +13628,8 @@ do by hand.
   name, a commit that states no content it was based on, and a delete, a hold or a
   release of a snapshot, which is known by path and name only. A create, mkdir, symlink,
   mknod or link is one of them only where nothing but its log record is left (a
-  given-up group's copy): as a request it is refused if the name is taken, as a record
+  given-up group's copy, or a change that this node took over from a copy and could not
+  ship before it lost the lease again, also one of its own programs): as a request it is refused if the name is taken, as a record
   it would replace what has the name.
 - Where it can't be read whether a change is late, it waits. It is neither run nor
   refused.

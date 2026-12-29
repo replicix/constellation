@@ -2065,6 +2065,8 @@ An entry can also be no loss: the file system may have the change already.
   went down or lost the lease before the change reached the log, and another node
   may have worked on the same names since
   ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)).
+  After two takeovers in a row it can also be a new file or directory: make it
+  again if the name is free.
   Nothing of it happened, and nothing newer is touched. A deleted file is there
   again. After a rename the new content is still under the old name, for example
   under a program's temporary name. The entry names both paths and what is left to
