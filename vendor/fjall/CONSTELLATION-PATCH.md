@@ -675,15 +675,17 @@ whose partners in the other keyspaces were gone.
   flush lock: `Ingestion::finish` takes that lock under the journal writer.
 - `Ingestion::finish` (it flushes the keyspace's memtables itself) and
   `Keyspace::clear` sync under the journal lock they already hold.
+- So does a commit with a `durability` that syncs. Its rows become readable only
+  after the sync, and never if the sync fails: for a row that must be on disk
+  before anything of it leaves the node.
 - Compactions read tables only, so they need no sync. A keyspace's removal
   and creation write the meta tree only.
-- Syncing persists are serialized (`Journal::syncing`; commits never take
-  it), those of a clear and an ingestion too, and after a failed one none
+- Syncing persists are serialized (`Journal::syncing`; other commits never take
+  it), those of a clear, an ingestion and such a commit too, and after a failed one none
   succeeds: the kernel reports a failed write-back to one caller, so a
   flush's sync running next to another persist must not leave that one
   believing its rows are on disk. A failed sync flushes nothing and poisons
-  the database as any failed flush does. A commit with a `durability` of its
-  own syncs under the writer lock without this (Constellation uses none).
+  the database as any failed flush does.
 - A persist whose descriptor was taken before a rotation also waits for that
   rotation's sync (change 7): both sync one open file, and the kernel reports
   a failed write-back to one of them.

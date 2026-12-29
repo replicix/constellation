@@ -60,7 +60,7 @@ pub struct Journal {
     /// rotation from the next file's creation to the swap.
     rotation: Mutex<()>,
     /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15): held by a
-    /// syncing persist around its sync, never by a commit.
+    /// syncing persist around its sync, and by a commit only if it syncs.
     syncing: Mutex<SyncState>,
     /// Called after every persist's successful sync (a test's model of what
     /// is on disk).
@@ -233,8 +233,8 @@ impl Journal {
         self.sync_locked(state, PersistMode::SyncAll, || {})
     }
 
-    /// The sync lock. A clear or an ingestion takes it before the writer's
-    /// and syncs with [`Self::sync_writer`].
+    /// The sync lock. A clear, an ingestion or a commit that syncs takes it
+    /// before the writer's and syncs with [`Self::sync_writer`].
     pub(crate) fn lock_sync(&self) -> crate::Result<MutexGuard<'_, SyncState>> {
         let state = self.syncing.lock().map_err(|_| crate::Error::Poisoned)?;
         if state.failed {
@@ -243,8 +243,8 @@ impl Journal {
         Ok(state)
     }
 
-    /// The sync of a clear or an ingestion, which holds the writer: it
-    /// counts as any other (nothing succeeds after a failed one).
+    /// The sync of a clear, an ingestion or a commit, which holds the writer:
+    /// it counts as any other (nothing succeeds after a failed one).
     ///
     /// CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15).
     pub(crate) fn sync_writer(

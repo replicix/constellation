@@ -499,6 +499,37 @@ fn a_clear_and_an_ingestion_fail_after_a_failed_sync() -> crate::Result<()> {
     Ok(())
 }
 
+/// A commit that syncs is on disk when it returns. If its sync fails, or one before it
+/// did, nobody ever reads its rows, and no later persist succeeds.
+#[test]
+fn a_commit_that_syncs_is_read_only_from_the_disk() -> crate::Result<()> {
+    let commit = |db: &Database, ks: &Keyspace, key: &str| {
+        let mut batch = db.batch().durability(Some(PersistMode::SyncAll));
+        batch.insert(ks, key, "x");
+        batch.commit()
+    };
+    for failed_before in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let disk = Disk::watch(dir.path());
+        let db = open(dir.path())?;
+        let ks = keyspace(&db, "ks")?;
+        commit(&db, &ks, "synced")?;
+        let image = disk.power_loss(dir.path());
+        assert!(keyspace(&open(image.path())?, "ks")?.contains_key("synced")?);
+
+        test_hooks::fail_syncs(dir.path());
+        if failed_before {
+            assert!(db.supervisor.journal.persist(PersistMode::SyncAll).is_err());
+            test_hooks::clear(dir.path());
+        }
+        assert!(commit(&db, &ks, "lost").is_err());
+        assert!(!ks.contains_key("lost")?);
+        test_hooks::clear(dir.path());
+        assert!(db.supervisor.journal.persist(PersistMode::SyncAll).is_err());
+    }
+    Ok(())
+}
+
 /// The other way round: an ingestion's or a clear's own failed sync fails
 /// every later persist.
 #[test]

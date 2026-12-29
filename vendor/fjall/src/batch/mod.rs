@@ -123,6 +123,14 @@ impl WriteBatch {
         // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 5).
         let mut timing = SlowCommit::start();
         let items = self.data.len();
+        // CONSTELLATION PATCH (CONSTELLATION-PATCH.md, change 15): the sync of a
+        // commit counts as any other; its lock comes before the writer's.
+        let mut sync = match self.durability {
+            Some(PersistMode::SyncAll | PersistMode::SyncData) => {
+                Some(self.db.supervisor.journal.lock_sync()?)
+            }
+            _ => None,
+        };
         let mut journal_writer = self.db.supervisor.journal.get_writer()?;
         timing.mark(Phase::JournalLock);
 
@@ -144,13 +152,22 @@ impl WriteBatch {
 
         timing.mark(Phase::JournalWrite);
         if let Some(mode) = self.durability {
-            journal_writer.persist(mode).inspect_err(|e| {
+            match &mut sync {
+                Some(sync) => self
+                    .db
+                    .supervisor
+                    .journal
+                    .sync_writer(sync, &mut journal_writer),
+                None => journal_writer.persist(mode),
+            }
+            .inspect_err(|e| {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
                 self.db.is_poisoned.poison(e);
             })?;
         }
+        drop(sync);
 
         // TODO: maybe we can use a stack alloc hashset/vec here, such as smallset
         #[expect(clippy::mutable_key_type)]
