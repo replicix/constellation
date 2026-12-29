@@ -153,8 +153,28 @@ At risk are changes that a backup confirmed, that are not in the bucket yet, and
 that a disk had not written when its power went (at most the OS write-back
 window). A node that comes back does not know that the end of its journal, or of
 its copy, is missing. The first one that runs decides: what only the other one
-has is dropped when that one reads the log. It is then on no node; nothing queues
-or lists it, and no counter tells that it is lost.
+has is dropped when that one reads the log. This needs no bucket outage: every
+confirmed change that was not in the log yet at the power cut can be among them.
+
+**An `fsync` with `--fsync-mode local` does not protect against this.** It forces only
+the disk of the node that it runs on, so that node can have the only copy, and the file
+is lost for the others if that node is the one still missing when the first one starts.
+The whole file can be missing. Or it is there but **empty, with size 0 and without an
+error**, because its creation was in the log and the write was not. Both were seen in
+runs with the bucket reachable, in either order of the start.
+
+If the bucket was reachable the whole time, the contents are then with the node that
+started **later**: its state directory lists the change, and the contents themselves are
+in the bucket. (After a bucket outage nothing may list it, see the
+[known fault](#fsync-during-an-s3-outage).) When both nodes run again:
+
+1. on that node, `constellation kept-aside <fs>`: look for `create <path>` and `write <path>`
+2. there too, `constellation kept-aside <fs> --export <id> --to <new file>`, with the id
+   of the `write` entry. In the runs this gave back every byte.
+
+The node that started first says "nothing pending". The list is not complete: a change
+that nobody had synced can be missing on both disks, and then nothing names it. Compare
+the files with a backup, sizes included. See [Kept changes](#kept-changes).
 
 **Before you start any of the nodes, copy the whole state directory of each.** No
 command shows which disk has more, and none reads the changes from a copy: the
@@ -1126,7 +1146,9 @@ These are older, per-mount knobs that combine with the policies above:
   most the one in flight and the next), so the journal sees one sync for
   many callers and commits do not queue behind each of them (finding 14).
   The file's data is then in the bucket; its latest
-  manifest is as durable as the ack policy makes this node's journal.
+  manifest is as durable as the ack policy makes this node's journal: if this node and
+  its backup lose power together, the file can be missing or empty afterwards
+  ([which node to start first](#after-a-power-cut-which-node-to-start-first)).
   `--fsync-mode s3`: `fsync()` also waits until the journal up to the call
   (the file's records) is in the bucket, and every write this node was
   answered for by another sequencer (a sticky or designated holder, a placed
@@ -1257,11 +1279,13 @@ the same in every mode:
   on without S3, its writes as durable as their nodes; an `fsync` asks for
   more than that. Until plan 39b a `--fsync-mode local` `fsync` returned
   there with the chunks only on this node.
-- **Known fault: a power cut of the holder during an outage can lose a change that was
-  `fsync`ed on another node** (`--fsync-mode local`). That `fsync` forces its own
+- **Known fault: a power cut of the holder can lose a change that was
+  `fsync`ed on another node** (`--fsync-mode local`), during an outage and also with the
+  bucket reachable, for a change that is not in the log yet. That `fsync` forces its own
   node's store to disk, not the holder's journal, which gives the change its number. A
   holder that lost the end of its journal and starts again uses those numbers for new
-  changes. The node that takes the lease over later then drops the old change, and
+  changes. With the bucket reachable, a backup keeps the old change aside and lists
+  it. After an outage the node that takes the lease over later drops it, and
   nothing names it: not the log, not `status`, not `kept-aside`. `--fsync-mode s3`
   returns only once the change is in the bucket, so it waits until the outage is over
   (not tested for this case). See fault 5 in
