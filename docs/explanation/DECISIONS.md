@@ -13514,3 +13514,48 @@ repairs nothing.
 another node's replica (it can have started from the wrong commit); building the
 whole tree again and comparing hashes (it holds everything in memory and names no
 files).
+
+## ADR-150: The writer of a dropped change keeps it as a copy, and never runs it again
+
+**Problem**: `repair drop-held` (ADR-59) gives up a held change whose content the
+dropper cannot find, and makes a conflict copy with zeros where it is missing. The
+writer may only be away and still have all of it. When it came back, the log told
+it that the change was dropped, and its store forgot the change, and with it the
+only name of the content. A writer that was the holder before keeps its confirmed
+changes for its successor and not in its replay queue; one whose change was
+streamed back, or that has a stream of its own, holds it there. All of these forgot
+it silently. And between the drop and the refusal that follows it in the log, a
+writer that had the change in its queue could run it at the next holder, over what
+the file had by then.
+
+**Decision**: each node keeps, in the transaction that applies the drop, which
+changes it took back (`dropped_rid/{rid}`: the file, the chunks given up, and
+whether the entry below was made). A content write of this node's own that names
+such a chunk goes into the replay queue as refused, from wherever it was held. It
+never runs again. Once the log refused its request id, the drain makes the usual
+conflict copy. If the log has the change after all, the entry goes. Other changes
+that the drop rolled back are the dropper's to run again.
+
+The mark is in the same transaction as the entry, so one change makes one copy, on
+however many of these paths it is found, also after a restart. A power loss can take
+the writer's store back to before the drop, after its copy reached the log. Then it
+makes a second, identical copy. That is accepted: nothing is lost by it, and conflict
+copies of other changes do the same.
+
+A copy with missing parts, the writer's or the dropper's, has a name that ends in
+`.incomplete`, and `status` lists it. The missing chunks are looked for until the
+copy is made; while S3 does not answer, it is not made. After that it stays as
+it is, also if a chunk turns up. The node that made it keeps the manifest as it was
+written and the names of the missing chunks. Only deleting the copy ends that: the
+row goes at the node's next start, or when it makes another incomplete copy. Nothing
+completes a copy, and taking its content elsewhere changes nothing. The row takes a
+few hundred bytes, and 32 for each chunk that was missing or not uploaded yet (8 KiB
+for 256 chunks). `status` lists the copy as long as the row can be of use
+(`held.copies_with_zeros`).
+
+The dropper has the drop on its own disk before the log has it (ADR-138). That rests
+on a disk that keeps what it has synced.
+
+**Rejected**: a queue entry that can still run until the refusal is in the log (the
+file may have other content by then); a wait in the dropper for the writer (it may
+never come back; the command already asks the operator to name it as gone).

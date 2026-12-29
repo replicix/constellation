@@ -3154,6 +3154,21 @@ pub(crate) fn member_rules_tx(
     Ok(out)
 }
 
+/// The rows of every member copy that have records.
+pub(crate) fn rows_with_records(
+    r: &impl Readable,
+    meta: &Meta,
+) -> Result<Vec<MemberTx>, MetaError> {
+    let mut out = Vec::new();
+    if meta.has_member_copies() {
+        for epoch in epochs_in(r, meta)? {
+            out.extend(rows_in(r, meta, epoch)?);
+        }
+        out.retain(|row| !row.tx.records.is_empty());
+    }
+    Ok(out)
+}
+
 /// The identities a record list retracts (`LogRecord::DropHeld`).
 pub(crate) fn rolled_back_idents<'a>(
     records: impl IntoIterator<Item = &'a LogRecord>,

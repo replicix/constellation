@@ -15,8 +15,9 @@
 use constellation_fs_core::types::ROOT_INO;
 use constellation_meta::{
     execute_mutate, HintInstall, JournalPos, LogRecord, Meta, MetaStore, MutateOp, Position,
-    PublishBasis, Rid, ShadowInstall, TouchSet,
+    PublishBasis, Rid, RowCommit, ShadowInstall, TouchSet,
 };
+use constellation_types::clock::Now;
 use constellation_types::Code;
 
 const HOLDER: u64 = 7;
@@ -2006,9 +2007,21 @@ fn a_refused_rid_in_the_log_rolls_its_shadow_back_without_a_replay() {
     assert!(meta.pending_replays().unwrap().is_empty());
 }
 
-/// This node's write of `a`, answered and not in the log yet, with a chunk that is
-/// not in S3 yet.
+/// This node's write of `a`, answered by the holder and not in the log yet, with a
+/// chunk that is not in S3 yet.
 fn unshipped_write(meta: &Meta) -> (MutateOp, constellation_fs_core::types::Ino) {
+    let (write, records) = write_of_a(meta);
+    assert!(meta
+        .install_shadow(rid(31), 1, &write, &records)
+        .unwrap()
+        .installed());
+    (write, ino(90))
+}
+
+/// `a` in the log, and what this node writes to it, for the caller to run: the op,
+/// and its records.
+fn write_of_a(meta: &Meta) -> (MutateOp, [LogRecord; 2]) {
+    meta.set_node_prefix(rid(31).node).unwrap();
     let t0 = constellation_fs_core::types::now_ns() + STAMP_MARGIN_NS;
     apply(meta, 1, 1, &[create("a", ino(90), t0)]);
     let chunk = replicix_chunkfmt::ChunkHash::of(b"mine");
@@ -2032,11 +2045,7 @@ fn unshipped_write(meta: &Meta) -> (MutateOp, constellation_fs_core::types::Ino)
         },
         completed(rid(31)),
     ];
-    assert!(meta
-        .install_shadow(rid(31), 1, &write, &records)
-        .unwrap()
-        .installed());
-    (write, ino(90))
+    (write, records)
 }
 
 /// The op stays queued, for the drain to make its conflict copy of. Once it is
@@ -2111,6 +2120,238 @@ fn a_dropped_write_stays_queued_at_a_root_that_wrote_it() {
         .unwrap());
 
     kept_for_its_copy(&meta, &write);
+}
+
+/// The record of a drop, on another node, of the transaction `ident`, which is
+/// [`write_of_a`]'s.
+fn drop_of(ident: (u64, u64), fills: Vec<(u64, u64)>) -> LogRecord {
+    LogRecord::DropHeld {
+        ino: ino(90),
+        chunks: vec![replicix_chunkfmt::ChunkHash::of(b"mine")],
+        rolled_back: vec![(ident, Some(rid(31)))],
+        fills,
+        queued: Vec::new(),
+    }
+}
+
+/// What the dropper ships once it made its own copy.
+fn refusal_of_the_drop() -> LogRecord {
+    LogRecord::Refused {
+        rid: rid(31),
+        code: constellation_meta::DROPPED_CODE,
+    }
+}
+
+/// [`write_of_a`] run by this node as the holder of epoch 1, and confirmed by its
+/// group. The first row of its transaction.
+fn write_as_a_holder(meta: &Meta) -> (MutateOp, u64) {
+    let (write, _) = write_of_a(meta);
+    meta.set_holder_epoch(1);
+    let _class = constellation_meta::PendingClass::set(RowCommit::ROOT_GROUP);
+    constellation_meta::execute_mutate(meta, &write, Some(rid(31))).unwrap();
+    let first = meta.journal_txs_from(1, usize::MAX).unwrap()[0].first;
+    (write, first)
+}
+
+/// The writer was the holder, and its backup took over and dropped the write. The
+/// writer keeps such a row for its successor, outside the queue. Fails before (mount
+/// scenario `dropped-writer-returns`): the record of the drop took the row away, and
+/// nothing named the content any more.
+#[test]
+fn a_dropped_write_of_a_former_holder_is_queued() {
+    let meta = Meta::open_in_memory().unwrap();
+    let (write, first) = write_as_a_holder(&meta);
+    apply(&meta, 2, 2, &[LogRecord::TailFollows { prev_epoch: 1 }]);
+    assert!(meta.pending_replays().unwrap().is_empty(), "premise");
+    assert_eq!(meta.member_copy_rows_total().unwrap(), 1, "premise");
+
+    apply(&meta, 3, 2, &[drop_of((1, first), Vec::new())]);
+    kept_until_refused(&meta, &write, 4);
+}
+
+/// The same, when the former holder learns of the takeover, the drop and the refusal
+/// at once. Fails before: the row was not kept, for the log had settled it.
+#[test]
+fn a_dropped_write_is_queued_when_all_of_it_comes_in_one_segment() {
+    let meta = Meta::open_in_memory().unwrap();
+    let (write, first) = write_as_a_holder(&meta);
+    let dropped = drop_of((1, first), Vec::new());
+    let takeover = LogRecord::TailFollows { prev_epoch: 1 };
+    apply(&meta, 2, 2, &[takeover, dropped, refusal_of_the_drop()]);
+    kept_for_its_copy(&meta, &write);
+}
+
+/// The writer's change came back to it in the holder's stream, and the holder
+/// dropped it (mount scenario `epoch-member-dies-with-chunk`), whether the stream or
+/// the log says so. Fails before: the change was taken back and forgotten.
+#[test]
+fn a_dropped_write_that_was_streamed_back_is_queued() {
+    for by_stream in [false, true] {
+        let meta = Meta::open_in_memory().unwrap();
+        let (write, records) = write_of_a(&meta);
+        let shadow = meta.install_shadow(rid(31), 1, &write, &records).unwrap();
+        assert!(shadow.installed());
+        let own = (0, 0);
+        meta.install_streamed_committed(1, HOLDER, 2, 3, &records, true, own)
+            .unwrap();
+        let dropped = drop_of((1, 2), Vec::new());
+        if by_stream {
+            meta.install_streamed_committed(1, HOLDER, 4, 4, &[dropped], true, own)
+                .unwrap();
+        } else {
+            apply(&meta, 2, 1, &[dropped]);
+        }
+        kept_until_refused(&meta, &write, 3);
+    }
+}
+
+/// The writer runs its changes itself, in a stream of its own, and the root dropped
+/// one. Fails before: the row left the stream, and the content with it.
+#[test]
+fn a_dropped_write_of_a_streams_holder_is_queued() {
+    const STREAM: u64 = 5;
+    let meta = Meta::open_in_memory().unwrap();
+    let (write, _) = write_of_a(&meta);
+    let now = Now::same(0);
+    let tag = Default::default();
+    meta.delegate_execute(&write, Some(rid(31)), STREAM, Position::ZERO, &tag, now)
+        .unwrap();
+    apply(&meta, 2, 1, &[drop_of((1, 2), vec![(STREAM, 1)])]);
+    kept_until_refused(&meta, &write, 3);
+}
+
+/// The writer holds the change as the holder of a tenure that ended, and in its
+/// queue, and its log is rebuilt in the middle: it is queued once. Fails before: with
+/// the log rebuilt, the write was gone.
+#[test]
+fn a_dropped_write_is_queued_when_the_log_is_rebuilt() {
+    for refused_too in [false, true] {
+        for taken_over_before in [false, true] {
+            let meta = Meta::open_in_memory().unwrap();
+            let (write, first) = write_as_a_holder(&meta);
+            let takeover = LogRecord::TailFollows { prev_epoch: 1 };
+            if taken_over_before {
+                apply(&meta, 2, 2, std::slice::from_ref(&takeover));
+                assert_eq!(meta.member_copy_rows_total().unwrap(), 1, "premise");
+            }
+            let log = Meta::open_in_memory().unwrap();
+            write_of_a(&log);
+            apply(&log, 2, 2, &[takeover]);
+            apply(&log, 3, 2, &[drop_of((1, first), Vec::new())]);
+            if refused_too {
+                apply(&log, 4, 2, &[refusal_of_the_drop()]);
+            }
+            meta.replace_ns_from_rebuilt(&log, &Default::default())
+                .unwrap();
+            refused_for_its_copy(&meta, &write);
+        }
+    }
+}
+
+/// A holder answered the write, and its drop is in the log, but not the refusal that
+/// follows it. The dropper is gone, and the next holder knows nothing of the write.
+/// Whether it waits in the queue by then or is queued by the takeover: it must not
+/// run again. Fails before: it was queued to run.
+#[test]
+fn a_write_whose_drop_is_in_the_log_does_not_run_at_the_next_holder() {
+    for queued_before in [false, true] {
+        let meta = Meta::open_in_memory().unwrap();
+        let (write, _) = unshipped_write(&meta);
+        if queued_before {
+            assert_eq!(meta.strand_below_epoch(2).unwrap().shadows, 1);
+        }
+        apply(&meta, 2, 2, &[drop_of((1, 2), Vec::new())]);
+        if !queued_before {
+            meta.strand_below_epoch(3).unwrap();
+        }
+        refused_for_its_copy(&meta, &write);
+    }
+}
+
+/// One copy, whatever this node finds the write in, and however late: the member copy
+/// and the queue at once, or the queue once more after the copy was made and the node
+/// started again.
+#[test]
+fn a_dropped_write_is_queued_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Meta::open(dir.path()).unwrap();
+    let (write, first) = write_as_a_holder(&meta);
+    apply(&meta, 2, 2, &[LogRecord::TailFollows { prev_epoch: 1 }]);
+    let tag = Default::default();
+    meta.queue_replay(rid(31), &write, &tag).unwrap();
+    assert_eq!(meta.member_copy_rows_total().unwrap(), 1, "premise");
+    let dropped = drop_of((1, first), Vec::new());
+    apply(&meta, 3, 2, std::slice::from_ref(&dropped));
+    refused_for_its_copy(&meta, &write);
+    drop(meta);
+
+    let meta = Meta::open(dir.path()).unwrap();
+    refused_for_its_copy(&meta, &write);
+    apply(&meta, 4, 2, std::slice::from_ref(&dropped));
+    let queued = meta.pending_replays().unwrap();
+    assert_eq!(queued.len(), 1);
+    meta.forget_replay(queued[0].queue_seq).unwrap();
+    drop(meta);
+
+    let meta = Meta::open(dir.path()).unwrap();
+    apply(&meta, 5, 2, &[dropped]);
+    meta.queue_replay(rid(31), &write, &tag).unwrap();
+    assert!(meta.pending_replays().unwrap().is_empty(), "a second copy");
+}
+
+/// The drop also rolls back changes that do not name the lost content. The dropper
+/// runs them again: the writer makes no copy of them.
+#[test]
+fn a_write_that_a_drop_only_rolls_back_is_left_to_the_dropper() {
+    let meta = Meta::open_in_memory().unwrap();
+    let (_, first) = write_as_a_holder(&meta);
+    apply(&meta, 2, 2, &[LogRecord::TailFollows { prev_epoch: 1 }]);
+    let LogRecord::DropHeld {
+        chunks,
+        rolled_back,
+        fills,
+        queued,
+        ..
+    } = drop_of((1, first), Vec::new())
+    else {
+        unreachable!()
+    };
+    let of_another_file = LogRecord::DropHeld {
+        ino: ino(91),
+        chunks,
+        rolled_back,
+        fills,
+        queued,
+    };
+    apply(&meta, 3, 2, &[of_another_file]);
+    assert!(meta.pending_replays().unwrap().is_empty());
+}
+
+/// The dropper ran the change again after all: nothing is queued for it later.
+#[test]
+fn a_write_that_the_log_has_is_not_queued_for_its_drop() {
+    let meta = Meta::open_in_memory().unwrap();
+    let (_, first) = write_as_a_holder(&meta);
+    apply(&meta, 2, 2, &[LogRecord::TailFollows { prev_epoch: 1 }]);
+    let again = [drop_of((1, first), Vec::new()), completed(rid(31))];
+    apply(&meta, 3, 2, &again[1..]);
+    apply(&meta, 4, 2, &again[..1]);
+    assert!(meta.pending_replays().unwrap().is_empty());
+}
+
+/// The write is queued once, as refused from the start: it cannot run any more.
+fn refused_for_its_copy(meta: &Meta, write: &MutateOp) {
+    let queue = meta.pending_replays().unwrap();
+    assert_eq!(queue.len(), 1, "one entry: {queue:?}");
+    assert!(queue[0].refused.is_some() && queue[0].dropped, "it can run");
+    kept_for_its_copy(meta, write);
+}
+
+/// And it stays so when segment `seq` says what became of it.
+fn kept_until_refused(meta: &Meta, write: &MutateOp, seq: u64) {
+    refused_for_its_copy(meta, write);
+    apply(meta, seq, 2, &[refusal_of_the_drop()]);
+    refused_for_its_copy(meta, write);
 }
 
 /// Any other refusal of a write is final, as before.

@@ -653,9 +653,12 @@ pub struct GivenUp {
 enum GivenUpRow {
     /// Not looked for since the drop.
     Open(GivenUp),
-    /// The queued op has the copy's manifest; these byte ranges of it
-    /// (`(offset, length)`) read as zeros.
-    Settled(Vec<(u64, u64)>),
+    /// The queued op has the copy's manifest; `zeros` of it (`(offset, length)`)
+    /// read as zeros.
+    Settled {
+        zeros: Vec<(u64, u64)>,
+        written: GivenUp,
+    },
 }
 
 /// A conflict copy with content that is gone ([`Meta::copies_with_zeros`]).
@@ -664,6 +667,9 @@ pub struct CopyWithZeros {
     pub ino: Ino,
     /// `(offset, length)` of what reads as zeros.
     pub zeros: Vec<(u64, u64)>,
+    /// The write that it is a copy of. Nothing else names the missing chunks: kept as
+    /// long as the copy exists, in case they turn up.
+    pub written: GivenUp,
 }
 
 /// The `local` rows of [`Meta::copies_with_zeros`], by the copy's inode.
@@ -1943,7 +1949,7 @@ fn decode_seq(k: &[u8]) -> Result<u64, MetaError> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-fn next_spec_seq_tx(
+pub(crate) fn next_spec_seq_tx(
     tx: &mut SingleWriterWriteTx,
     local: &SingleWriterTxKeyspace,
 ) -> Result<u64, MetaError> {
@@ -1999,6 +2005,32 @@ pub(crate) fn probe_live(r: &impl Readable, meta: &Meta) -> Result<(), MetaError
 /// The outstanding shadows, hints and streamed transactions (`spec_live`,
 /// normally empty): one counter read when there are none, and never a
 /// scan of this node's own `Local` backlog.
+/// This node's own changes that a holder streamed back to it: the place of each in
+/// the queue, its rid and its op.
+pub(crate) fn own_streamed(
+    r: &impl Readable,
+    meta: &Meta,
+) -> Result<Vec<(u64, Rid, MutateOp)>, MetaError> {
+    let mut out = Vec::new();
+    for (seq, entry) in live_non_local(r, meta)? {
+        if !matches!(entry, LiveEntry::Streamed { .. }) {
+            continue;
+        }
+        let Some(v) = r.get(&meta.spec, seq_key(seq))? else {
+            continue;
+        };
+        let row: SpecRow = crate::record::from_bytes_exact(&v)?;
+        if let SpecKind::Streamed {
+            own: Some((rid, op, _)),
+            ..
+        } = row.kind
+        {
+            out.push((row.origin, rid, op));
+        }
+    }
+    Ok(out)
+}
+
 fn live_non_local(r: &impl Readable, meta: &Meta) -> Result<Vec<(u64, LiveEntry)>, MetaError> {
     live_scan::note_read_live();
     live_non_local_uncounted_call(r, meta)
@@ -2689,6 +2721,9 @@ fn enqueue_replay_as_tx(
     before: &Before,
     acked: bool,
 ) -> Result<u64, MetaError> {
+    if foreign.is_none() && super::dropped::keep_tx(tx, meta, Some(key), rid, &op)? {
+        return Ok(key);
+    }
     let truncate_base = truncate_pre_manifest(tx, meta, &op, before)?;
     let mut row = QueuedReplay {
         rid,
@@ -2823,7 +2858,7 @@ fn truncate_pre_manifest(
 /// refused and materialized as a conflict copy, exactly like classify's
 /// "edit-vs-edit"); anything else is re-applied through the replay path
 /// as-is (`MutateOp::Records`).
-fn derive_replay_op(records: &[LogRecord]) -> Option<MutateOp> {
+pub(crate) fn derive_replay_op(records: &[LogRecord]) -> Option<MutateOp> {
     let effective: Vec<&LogRecord> = records.iter().filter(|rec| runs_again(rec)).collect();
     match effective.as_slice() {
         [] => None,
@@ -3199,8 +3234,13 @@ fn strand_local_tx(
     // position a `DropHeld` of the log fills (a segment's strand marks it
     // quiet: `filled_own_rows_tx`). The root's drop rolled its append back
     // and the record stands at its position; the root's queue owns the replay
-    // or the refusal, so nothing is queued here.
+    // or the refusal, so nothing is queued here but a copy of this node's own.
     if row.gen != 0 && !row.appended && strand.superseded {
+        let rid = row.rid.or_else(|| completed_rid(&records));
+        let op = row.op.or_else(|| derive_replay_op(&records));
+        if let (Some(rid), Some(op)) = (rid, op) {
+            super::dropped::keep_tx(tx, meta, Some(key), rid, &op)?;
+        }
         return Ok(Stranding::Dropped);
     }
     // Plan 43 C1-4 (§5.2 item 2, §5.6): a row this node's client was told
@@ -3263,6 +3303,8 @@ fn strand_local_tx(
         // while rows after it may stay: reads of its keys wait for the
         // re-ship (`Meta::member_copy_touches`).
         let hold = strand.hold.then(|| crate::KeySet::from_records(&records));
+        let rid = row.rid.or_else(|| completed_rid(&records));
+        let op = row.op.clone().or_else(|| derive_replay_op(&records));
         let kept = super::member::put_row_tx(
             tx,
             meta,
@@ -3280,6 +3322,10 @@ fn strand_local_tx(
                 lock_tag: row.lock_tag.clone(),
             },
         )?;
+        if let (false, Some(rid), Some(op)) = (kept, rid, op) {
+            // (The log dropped it before this node took it back.)
+            super::dropped::keep_tx(tx, meta, Some(key), rid, &op)?;
+        }
         if let (true, Some(keys)) = (kept, hold) {
             meta.hold_row_tx(
                 tx,
@@ -5852,9 +5898,11 @@ fn read_copies_with_zeros(r: &impl Readable, meta: &Meta) -> Result<Vec<CopyWith
         let ino = k[COPY_ZEROS_PREFIX.len()..].try_into().map_err(|_| {
             MetaError::Invalid("a row of a copy with zeros has no inode in its key".into())
         })?;
+        let (zeros, written) = crate::record::from_bytes_exact(&v)?;
         out.push(CopyWithZeros {
             ino: Ino::from_be_bytes(ino),
-            zeros: crate::record::from_bytes_exact(&v)?,
+            zeros,
+            written,
         });
     }
     Ok(out)
@@ -6007,7 +6055,7 @@ fn count_undecided(queue: &[StrandedOp]) -> u64 {
     queue.iter().filter(|e| e.is_undecided_own_change()).count() as u64
 }
 
-fn read_queue(r: &impl Readable, meta: &Meta) -> Result<Vec<StrandedOp>, MetaError> {
+pub(crate) fn read_queue(r: &impl Readable, meta: &Meta) -> Result<Vec<StrandedOp>, MetaError> {
     if counter_get(r, &meta.local, KV_PENDING_REPLAY_COUNT)? == 0 {
         return Ok(Vec::new());
     }
@@ -7007,6 +7055,7 @@ impl Meta {
         if committed {
             let rolled = super::member::rolled_back_idents(records);
             if !rolled.is_empty() {
+                super::dropped::note_drops_tx(&mut tx, self, records)?;
                 Self::retract_rolled_back_tx(&mut tx, self, &staged, &rolled)?;
                 live = LiveSnap::read(&tx, self)?;
             }
@@ -7213,8 +7262,8 @@ impl Meta {
     /// retracted, in the caller's transaction: its live `Streamed` entry of
     /// each identity — committed (`gated`) or not, `own` or not — is rolled
     /// back from its before-images, and not queued for replay (the holder's
-    /// queue owns the replay or the refusal, and a copy here would be the
-    /// second one); its member-copy row and its backup-tail transaction
+    /// queue owns the replay or the refusal; the caller kept this node's own
+    /// content first, [`super::dropped`]); its member-copy row and its backup-tail transaction
     /// become holes, so that no successor re-ships a dropped row. An
     /// identity nobody holds is a no-op.
     fn retract_rolled_back_tx(
@@ -7670,6 +7719,9 @@ impl Meta {
         // Defect B: the transactions the holder's `repair drop-held` says it
         // rolled back (`DropHeld`).
         let rolled = super::member::rolled_back_idents(records);
+        if !own {
+            super::dropped::note_drops_tx(tx, self, records)?;
+        }
         let tail_ids: HashSet<(u64, u64)> = records
             .iter()
             .filter_map(|rec| match rec {
@@ -8144,8 +8196,8 @@ impl Meta {
         // What the log says of the epochs' tails (the member copies' facts)
         // is in every record of the segment, installed ahead or not.
         let all_records = records;
-        let own = super::member::shipped_tails(&*tx, self, &own_seqs)?.unwrap_or_default();
-        super::member::look_for_control_rows_again_tx(&*tx, self, all_records, &own)?;
+        let own_tail = super::member::shipped_tails(&*tx, self, &own_seqs)?.unwrap_or_default();
+        super::member::look_for_control_rows_again_tx(&*tx, self, all_records, &own_tail)?;
         let filtered: Vec<LogRecord>;
         let records: &[LogRecord] = if skipped_rows.is_empty() {
             records
@@ -8385,6 +8437,10 @@ impl Meta {
         // (coverage, `TailFollowsThrough`, an abandon, a newer marker).
         super::member::note_log_tail_tx(tx, self, epoch, all_records, prev_applied)?;
         super::aside::note_reshipped_tx(tx, self, all_records)?;
+        if !own && !rolled.is_empty() {
+            // (Also what the strand above moved to a member copy.)
+            super::dropped::keep_what_is_held_tx(tx, self)?;
+        }
         self.retire_and_hole_tx(tx, &rolled)?;
         let member = super::member::member_rules_tx(
             tx,
@@ -11209,26 +11265,47 @@ impl Meta {
     /// Whether the copy of `queue_seq` has zeros where content is gone.
     pub fn replay_is_incomplete(&self, queue_seq: u64) -> Result<bool, MetaError> {
         let row = given_up_row(&self.db.read_tx(), self, queue_seq)?;
-        Ok(matches!(row, Some(GivenUpRow::Settled(zeros)) if !zeros.is_empty()))
+        Ok(matches!(row, Some(GivenUpRow::Settled { zeros, .. }) if !zeros.is_empty()))
+    }
+
+    /// A copy that is deleted needs its missing chunks no more: what was kept of it goes
+    /// at the next open, or when another such copy is made.
+    fn forget_deleted_copies_tx(&self, tx: &mut SingleWriterWriteTx) -> Result<bool, MetaError> {
+        let mut any = false;
+        for copy in read_copies_with_zeros(&*tx, self)? {
+            if crate::MetaStore::getattr(self, copy.ino)?.is_none() {
+                tx.remove(&self.local, copy_zeros_key(copy.ino));
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    pub(crate) fn forget_deleted_copies(&self) -> Result<(), MetaError> {
+        if read_copies_with_zeros(&self.db.read_tx(), self)?.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.db.write_tx();
+        if self.forget_deleted_copies_tx(&mut tx)? {
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// The copy of the queued replay `queue_seq` is made, as inode `ino`: if
     /// some of it reads as zeros, keep that for as long as the copy exists.
     pub fn note_copy_made(&self, queue_seq: u64, ino: Ino) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        let Some(GivenUpRow::Settled(zeros)) = given_up_row(&tx, self, queue_seq)? else {
+        let Some(GivenUpRow::Settled { zeros, written }) = given_up_row(&tx, self, queue_seq)?
+        else {
             return Ok(());
         };
         if zeros.is_empty() {
             return Ok(());
         }
-        for copy in read_copies_with_zeros(&tx, self)? {
-            if crate::MetaStore::getattr(self, copy.ino)?.is_none() {
-                tx.remove(&self.local, copy_zeros_key(copy.ino));
-            }
-        }
-        let zeros = postcard::to_allocvec(&zeros)?;
-        tx.insert(&self.local, copy_zeros_key(ino), zeros);
+        self.forget_deleted_copies_tx(&mut tx)?;
+        let row = postcard::to_allocvec(&(zeros, written))?;
+        tx.insert(&self.local, copy_zeros_key(ino), row);
         Ok(tx.commit()?)
     }
 
@@ -11257,6 +11334,14 @@ impl Meta {
         let Some(mut row) = queued_at(&tx, self, queue_seq)? else {
             return Ok(None);
         };
+        let written = match given_up_row(&tx, self, queue_seq)? {
+            Some(GivenUpRow::Open(written) | GivenUpRow::Settled { written, .. }) => written,
+            None => {
+                return Err(MetaError::Invalid(format!(
+                    "the write at {queue_seq} was not dropped"
+                )))
+            }
+        };
         let (MutateOp::SetManifest { manifest, .. } | MutateOp::Publish { manifest, .. }) =
             &mut row.op
         else {
@@ -11266,7 +11351,7 @@ impl Meta {
         };
         *manifest = settled;
         put_queued_tx(&mut tx, self, queue_seq, &row)?;
-        let settled = postcard::to_allocvec(&GivenUpRow::Settled(zeros))?;
+        let settled = postcard::to_allocvec(&GivenUpRow::Settled { zeros, written })?;
         tx.insert(&self.local, given_up_key(queue_seq), settled);
         tx.commit()?;
         Ok(Some(row.op))
@@ -11863,5 +11948,35 @@ mod queued_once_tests {
         assert_eq!(entry.truncate_base, first.truncate_base);
         tx.commit().unwrap();
         assert_eq!(meta.pending_replays().unwrap().len(), 1);
+    }
+
+    /// What is kept of an incomplete copy (the manifest as it was written, and the
+    /// missing chunks) outlives a restart, and goes once the copy is deleted.
+    /// Fails before: it stayed until another incomplete copy was made.
+    #[test]
+    fn a_deleted_copy_lets_go_of_its_missing_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = constellation_fs_core::types::ROOT_INO;
+        let kept = |meta: &Meta| read_copies_with_zeros(&meta.db.read_tx(), meta).unwrap();
+        let written = GivenUp {
+            manifest: b"written".to_vec(),
+            lost: vec![ChunkHash::of(b"gone")],
+        };
+        {
+            let meta = Meta::open(dir.path()).unwrap();
+            let copy = crate::MetaStore::create(&meta, root, "copy", 0o644, 0, 0).unwrap();
+            let row = postcard::to_allocvec(&(vec![(0u64, 4u64)], &written)).unwrap();
+            let mut tx = meta.db.write_tx();
+            tx.insert(&meta.local, copy_zeros_key(copy.ino), row);
+            tx.commit().unwrap();
+        }
+        {
+            let meta = Meta::open(dir.path()).unwrap();
+            assert_eq!(kept(&meta)[0].written, written);
+            crate::MetaStore::unlink(&meta, root, "copy").unwrap();
+            assert!(meta.copies_with_zeros().unwrap().is_empty());
+        }
+        let meta = Meta::open(dir.path()).unwrap();
+        assert!(kept(&meta).is_empty());
     }
 }

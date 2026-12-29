@@ -105,6 +105,7 @@ pub mod aside;
 pub(crate) mod atime;
 pub mod backup;
 mod bootstrap;
+pub(crate) mod dropped;
 mod ended_dirs;
 pub(crate) mod facts;
 pub(crate) mod floor;
@@ -2373,6 +2374,7 @@ impl Meta {
     /// retirements, the stream fills, the generations and the position.
     pub(crate) fn read_log_state(&self) -> Result<(), MetaError> {
         self.refresh_retired_flag()?;
+        self.forget_deleted_copies()?;
         self.load_stream_fills()?;
         // The table and the speculatively ended generations, one snapshot
         // (ADR-43, `Meta::speculatively_ended_generations`).

@@ -396,6 +396,10 @@ fn a_droppers_entry_outlives_the_refusal_in_the_log() {
             s.meta
                 .settle_given_up(before.queue_seq, manifest.clone(), vec![(0, 19)])
                 .unwrap();
+            // (The missing chunks stay named as long as the copy exists.)
+            s.meta.note_copy_made(before.queue_seq, s.broken).unwrap();
+            let copies = s.meta.copies_with_zeros().unwrap();
+            assert_eq!(Some(&copies[0].written), given_up.as_ref());
         }
         let other = constellation_meta::Rid {
             node: 1,

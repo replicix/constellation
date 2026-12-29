@@ -1120,7 +1120,14 @@ stranded-branch recovery:
   node reads both files; an odd seed gives C up with `repair drop-held
   <ino> --remote` on A, and every node converges on the two files as
   empty (conflict copies on A, the refusals in the log, B's streamed
-  copies and C's own rolled back once C returns).
+  files and C's own rolled back once C returns, and C's content complete
+  in conflict copies of its own).
+- `dropped-writer-returns`: a holder in write-back mode is cut from S3 and
+  killed; its backup takes over and drops the two held writes with `repair
+  drop-held`. One of the files is written again. Then the old holder starts again
+  on its old state directory. Every node, a fresh one included, sees the file with
+  its new content, and the old holder's conflict copies with the complete
+  dropped content, beside the backup's, whose names end in `.incomplete`.
 - `epoch-member-restarts-with-chunk`: in an epoch of three, C writes into a
   file that A created and is killed before S3 is back. Once it runs again with
   S3, it uploads the chunk, and every node reads the write.

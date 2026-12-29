@@ -233,6 +233,10 @@ pub const SKIPPED: &[(&str, Skip)] = &[
         "backup-takeover-drops-held-chunks",
         Skip::Local(&[KILL, S3_FAULTS, "runs `repair drop-held` on a local daemon"]),
     ),
+    (
+        "dropped-writer-returns",
+        Skip::Local(&[KILL, S3_FAULTS, "runs `repair drop-held` on a local daemon"]),
+    ),
     ("epoch-peer-reaching-s3-declines", Skip::Local(&[STOP, S3_FAULTS])),
     ("deposed-reintegration-backup", Skip::Local(&[KILL, STOP, HOLD_SYNC])),
     (

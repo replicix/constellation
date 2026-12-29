@@ -746,10 +746,14 @@ impl Meta {
         // judged by that log (`member::log_carries_tx`): the applied
         // position is installed below, after the reset.
         crate::store::member::adopt_log_tail_facts_tx(&mut tx, self, &side_snap, side)?;
+        // (First what its drops took back: a settled row goes, and with it the only
+        // name of the content this node may still have.)
+        crate::store::dropped::adopt_drops_tx(&mut tx, self, &side_snap, side)?;
         // ... and the member copies already here are judged by it.
         crate::store::member::drop_settled_rows_tx(&mut tx, self)?;
         let side_pos = crate::store::applied_pos_at(&side_snap, &side.local)?;
         crate::store::spec::reset_for_rebuilt_ns_tx(&mut tx, self, side_pos)?;
+        crate::store::dropped::keep_what_is_held_tx(&mut tx, self)?;
         // The reset moved this node's acknowledged rows the rebuilt log lacks
         // to member copies and held reads of their keys (ADR-57); a row the
         // log carries (the facts adopted above) is not rolled back for good.

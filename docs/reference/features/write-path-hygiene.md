@@ -192,9 +192,11 @@ has taken the name in the meantime, the copy gets another suffix, and `status`
 shows it.
 
 A writer that comes back after all does not bring the change back into the file:
-the log says that it was dropped. If the change was answered there and not in the
-log yet, that node makes a conflict copy of its own from its cache, as for any
-refused change. What its cache lacks too reads as zeros, and the name of that
+the log says that it was dropped, and from then on that node never runs it again,
+whatever the file or its name are by now. It makes one conflict copy of its own
+from its cache instead, wherever it held the change: as the holder it was before,
+in its replay queue, in a stream of its own, or as a holder streamed it back. What
+its cache lacks too reads as zeros, and the name of that
 copy ends in `.incomplete`.
 
 Then it discards an inode's held records:

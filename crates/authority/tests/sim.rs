@@ -12005,16 +12005,17 @@ fn sweep_config() {
                             );
                         }
                     }
-                    if report.drop_counts.drops > 0 {
+                    if report.drop_counts.drops + report.drop_counts.changed > 0 {
                         let c = &report.drop_counts;
                         eprintln!(
                             "SWEEP-DROPS {label} seed {seed}: drops {} requeued {} redone {} \
-                             acked_lost {} follow_ups {} rolled_back {:?}",
+                             acked_lost {} follow_ups {} refused_as_changed {} rolled_back {:?}",
                             c.drops,
                             c.requeued,
                             c.redone,
                             c.acked_lost,
                             c.follow_ups,
+                            c.changed,
                             report.drop_rolled_back
                         );
                     }

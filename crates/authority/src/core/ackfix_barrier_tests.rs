@@ -567,6 +567,105 @@ fn a_drop_told_as_an_answer_is_noted_for_the_copy() {
     }
 }
 
+/// A dropped write is back at its writer, and since the drop the file was written by
+/// another node, or is gone, or another file has its name. The writer's change never
+/// runs again: first its rid is settled, then its content becomes a conflict copy.
+/// Fails before: this node, the next holder, ran it over what the file has now.
+#[test]
+fn a_dropped_write_never_runs_over_what_came_after_it() {
+    let set = |manifest: &[u8]| LogRecord::WriteManifest {
+        ino: MADE,
+        base_manifest: None,
+        manifest: manifest.to_vec(),
+        size: 4,
+        time_ns: 5,
+        mtime_ns: 5,
+    };
+    let made = |ino| LogRecord::Create {
+        parent: ROOT_INO,
+        name: "a".into(),
+        ino,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        time_ns: 1,
+    };
+    let gone = LogRecord::Unlink {
+        parent: ROOT_INO,
+        name: "a".into(),
+        time_ns: 6,
+    };
+    let since = [
+        vec![set(b"theirs")],
+        vec![gone.clone()],
+        vec![gone, made(MADE + 1)],
+    ];
+    for since in since {
+        let mut h = Harness::new(2);
+        h.meta.set_node_prefix(2).unwrap();
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 40,
+        };
+        let write = MutateOp::SetManifest {
+            ino: MADE,
+            base_manifest: None,
+            manifest: b"mine".to_vec(),
+            size: 4,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let dropped = LogRecord::DropHeld {
+            ino: MADE,
+            chunks: vec![replicix_chunkfmt::ChunkHash::of(b"mine")],
+            rolled_back: vec![((1, 9), Some(rid))],
+            fills: Vec::new(),
+            queued: Vec::new(),
+        };
+        let apply = |h: &Harness, seq, records: &[LogRecord]| {
+            Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], records).unwrap();
+        };
+        apply(&h, 1, &[made(MADE)]);
+        h.meta
+            .queue_replay(rid, &write, &Default::default())
+            .unwrap();
+        apply(&h, 2, &[dropped]);
+        apply(&h, 3, &since);
+        let now = (
+            constellation_meta::MetaStore::manifest(&h.meta, MADE).unwrap(),
+            name_in_root(&h, "a"),
+        );
+
+        h.meta.set_holder_epoch(2);
+        let mut out = Vec::new();
+        h.core
+            .replay_queue_locally(h.clk(), &h.meta, &mut out)
+            .unwrap();
+        h.meta.set_holder_epoch(0);
+        let run = constellation_meta::MetaStore::manifest(&h.meta, MADE).unwrap();
+        assert_eq!(run, now.0, "it ran again: {out:?}");
+        let code = constellation_meta::DROPPED_CODE;
+        apply(&h, 4, &[LogRecord::Refused { rid, code }]);
+        let mut out = Vec::new();
+        h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+        let copies = (out.iter())
+            .filter(|a| matches!(a, Action::ConflictCopy { .. }))
+            .count();
+        assert_eq!(copies, 1, "{out:?}");
+        assert_eq!(h.meta.pending_replays().unwrap()[0].op, write);
+        let then = (
+            constellation_meta::MetaStore::manifest(&h.meta, MADE).unwrap(),
+            name_in_root(&h, "a"),
+        );
+        assert_eq!(then, now);
+    }
+}
+
+fn name_in_root(h: &Harness, name: &str) -> Option<u64> {
+    h.meta.lookup(ROOT_INO, name).unwrap().map(|attr| attr.ino)
+}
+
 /// U8c4: a refusal for a lock grant that had ended makes a conflict copy, whoever heard
 /// of the op. Only one who was told that it is done is told that it was lost.
 #[test]

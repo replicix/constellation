@@ -65,6 +65,8 @@ pub struct DropCounts {
     pub acked_lost: u64,
     /// ADR-59 part B: follow-up decisions (expected 0).
     pub follow_ups: u64,
+    /// Drops refused because what they lose has changed since the look.
+    pub changed: u64,
 }
 
 /// The grants that the log has ahead of an earlier change of the same journal

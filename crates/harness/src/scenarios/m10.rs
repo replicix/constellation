@@ -20,8 +20,8 @@
 //! the lease is `Local` so the epoch always carries it.
 
 use super::{
-    chunk_key, ensure_no_conflicts, eventually, lease_of, log_segment_seqs, raw_exists, setup, ts,
-    wait_for_p2p,
+    chunk_key, dropped_content_is_kept, ensure_no_conflicts, eventually, lease_of,
+    log_segment_seqs, raw_exists, setup, ts, wait_for_p2p,
 };
 use crate::client::Client;
 use crate::reqlog::CountingProxy;
@@ -681,7 +681,8 @@ pub fn epoch_member_restarts_with_chunk(seed: u64) -> Result<()> {
 /// --remote` on A turns each write into a conflict copy with the chunk
 /// as a hole, its refusal reaches the log, B's streamed copies and C's
 /// own shadows (once it is back) roll back, and every node converges on
-/// the two files as empty. Nothing is lost silently either way.
+/// the two files as empty; what C wrote is in conflict copies of its own.
+/// Nothing is lost silently either way.
 pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
     const NAME: &str = "epoch-member-dies-with-chunk";
     let (env, root) = setup(NAME)?;
@@ -1183,7 +1184,8 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
             },
         )?;
         // C comes back with its bytes, too late: its writes were refused
-        // in the log, so its own copies roll back like B's streamed ones.
+        // in the log, so its own files roll back like B's streamed ones, and
+        // it keeps what it wrote as conflict copies of its own.
         c.resume()?;
         pc.heal();
         for x in [&a, &b, &c, &d] {
@@ -1219,6 +1221,13 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
             )?;
         }
         ensure_no_conflicts(&[&b, &c, &d])?;
+        let written = [
+            ("only-on-c", only.as_slice(), &[][..]),
+            ("read-only", readonly.as_slice(), &[]),
+        ];
+        for x in [&a, &b, &c, &d] {
+            dropped_content_is_kept(x, "c", c_id, &written)?;
+        }
     }
     for x in [&mut a, &mut b, &mut c, &mut d] {
         x.unmount()?;

@@ -868,6 +868,25 @@ fn a_registry_that_is_not_found_retires_no_running_node() {
     f.run("state");
 }
 
+/// A start without the bucket ends at the registry, before anything is served: no
+/// program writes, and the store has no new row. The next start goes on.
+#[test]
+fn a_start_without_the_bucket_serves_nothing_and_the_next_one_goes_on() {
+    let f = Fixture::new();
+    f.run("state");
+    let rows = |f: &Fixture| f.closed("state").journal_txs_from(0, usize::MAX).unwrap();
+    let before = rows(&f);
+    let away = f.dir("away");
+    std::fs::rename(f.bucket(), &away).unwrap();
+    let rt = runtime();
+    assert!(f.start(&rt, "state").is_err(), "it started");
+    rt.shutdown_timeout(Duration::from_secs(10));
+    assert_eq!(rows(&f), before);
+    let _ = std::fs::remove_dir_all(f.bucket());
+    std::fs::rename(&away, f.bucket()).unwrap();
+    f.run("state");
+}
+
 /// Its record alone is gone: the node stops, but nobody retired it. Its store
 /// is refused without the word on which a store is deleted, and mounts again
 /// with the record back. Fails before: marked as left for good.

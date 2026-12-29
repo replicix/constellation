@@ -902,7 +902,7 @@ fn transactions_between(
 /// Does `manifest` (a `WriteManifest` record's bytes) name any of
 /// `missing`? A spilled or undecodable manifest cannot be checked here and
 /// is assumed to.
-fn names_any(manifest: &[u8], missing: &BTreeSet<ChunkHash>) -> bool {
+pub(crate) fn names_any(manifest: &[u8], missing: &BTreeSet<ChunkHash>) -> bool {
     match Manifest::decode(manifest) {
         Ok(m) => match m.chunks {
             ChunkInfo::Inline(chunks) => chunks.values().any(|h| missing.contains(h)),
@@ -3176,24 +3176,28 @@ impl Meta {
             let Some(v) = tx.get(&self.journal_ks, journal::seq_key(seq))? else {
                 continue;
             };
+            let record = LogRecord::from_postcard(&v)?;
             let LogRecord::DropHeld {
                 ino,
                 rolled_back,
                 fills,
                 ..
-            } = LogRecord::from_postcard(&v)?
+            } = &record
             else {
                 return Err(MetaError::Invalid(format!(
                     "journal row {seq} is marked as a drop and is none"
                 )));
             };
+            let ino = *ino;
             self.note_drop_shipped_tx(tx, ino, seq)?;
+            // (A stream's holder may have dropped a write that this root sent it.)
+            super::dropped::note_drops_tx(tx, self, std::slice::from_ref(&record))?;
             let retired = rolled_back.iter().map(|(ident, _)| *ident).collect();
             self.retire_and_hole_tx(tx, &retired)?;
             // (The stream positions the record fills are in the log from here
             // on. The session already holds them: the rows were executed or
             // appended here.)
-            self.note_drop_fills_tx(tx, &fills)?;
+            self.note_drop_fills_tx(tx, fills)?;
         }
         Ok(())
     }

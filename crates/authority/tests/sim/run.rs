@@ -7261,6 +7261,9 @@ async fn operator_drop_hopeless(
                 Ok(Ok(Err(e))) => Some(e),
                 _ => Some("no answer from the core".to_string()),
             } {
+                if e.contains("has changed since it was looked at") {
+                    world.drop_counts.lock().unwrap().changed += 1;
+                }
                 fault_log.lock().unwrap().push(format!(
                     "t={now_ms} node {id}: repair drop-held {ino:#x} refused: {e}"
                 ));

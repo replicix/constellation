@@ -286,6 +286,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: backup_takeover_drops_held_chunks,
     },
     Scenario {
+        name: "dropped-writer-returns",
+        desc: "as backup-takeover-drops-held-chunks, but after the drop the old holder starts again on its old state directory: its own conflict copies have the complete content, beside the successor's, whose names say that content is missing",
+        requires: &[],
+        caps: &[],
+        run: dropped_writer_returns,
+    },
+    Scenario {
         name: "epoch-peer-reaching-s3-declines",
         desc: "plan 30 M10: only the holder loses S3; its peer reaches S3 (and says so), so the holder proposes no continuation epoch, and when it then dies the peer (its backup) seals and writes within seconds instead of staying frozen (EROFS)",
         requires: &[],
@@ -6991,6 +6998,22 @@ fn deposed_reintegration_backup(_seed: u64) -> Result<()> {
     unmounted
 }
 
+/// What the old holder of [`backup_takeover_held_chunks`] does at the end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OldHolder {
+    /// It comes back (S3 healed), is deposed, uploads its pending chunks; B's
+    /// next pass finds them in S3, the held records ship, and every node (a
+    /// fresh one included) reads its bytes; no conflict copy.
+    Returns,
+    /// It is killed for good, and the operator drops the held records on B
+    /// (`repair drop-held`): a conflict copy with the lost chunk as a hole,
+    /// the file itself as the log had it.
+    StaysAway,
+    /// As `StaysAway`, but after the drop it starts again on its old state
+    /// directory: it still has the content, and keeps it as a copy of its own.
+    ReturnsAfterDrop,
+}
+
 /// Plan 30 §M9 × §M4: a backup takeover never publishes a manifest whose
 /// chunks the bucket lacks. A holds (write-back mode) with B as its M9
 /// backup; A alone is cut from S3 (its own switch — B declines the
@@ -7010,13 +7033,9 @@ fn deposed_reintegration_backup(_seed: u64) -> Result<()> {
 ///   before the manifests — created, empty — never a manifest naming a
 ///   missing chunk.
 ///
-/// `returns`: A comes back (S3 healed), is deposed, uploads its pending
-/// chunks; B's next pass finds them in S3, the held records ship, and
-/// every node — a fresh one included — reads A's bytes; no conflict copy.
-/// Otherwise A is killed for good and the operator drops the held record
-/// on B (`repair drop-held`): a conflict copy with the lost chunk as a
-/// hole, the file itself as the log had it.
-fn backup_takeover_held_chunks(name: &str, returns: bool) -> Result<()> {
+/// What happens then is `old_holder`'s to say.
+fn backup_takeover_held_chunks(name: &str, old_holder: OldHolder) -> Result<()> {
+    let returns = old_holder == OldHolder::Returns;
     let (env, root) = setup(name)?;
     let _route = env.s3_proxy()?;
     let a_s3 = env.counting_proxy()?;
@@ -7085,7 +7104,8 @@ fn backup_takeover_held_chunks(name: &str, returns: bool) -> Result<()> {
         };
         a_s3.cut();
         c0.set_write_mode("through")?;
-        let wt = close_after_write(c0.mnt.join("shared/wt"), b"write-through, S3 cut");
+        let wt_bytes = b"write-through, S3 cut".to_vec();
+        let wt = close_after_write(c0.mnt.join("shared/wt"), &wt_bytes);
         eprintln!("    {name}: A's write-through close with S3 cut: {wt:?}");
         anyhow::ensure!(
             wt.is_err(),
@@ -7238,6 +7258,33 @@ fn backup_takeover_held_chunks(name: &str, returns: bool) -> Result<()> {
                     copies_are_as_shown(&c1, &copies)
                 },
             )?;
+            if old_holder == OldHolder::ReturnsAfterDrop {
+                // (The file has other content by the time its writer is back.)
+                let since: &[u8] = b"written after the drop";
+                std::fs::write(c1.mnt.join("shared/wb"), since)?;
+                a_s3.heal();
+                c0.mount()?;
+                let mut d =
+                    Client::new(root.path(), "d2", &env.endpoint, &backend)?.with_own_node_key();
+                d.mount()?;
+                let written = [
+                    ("wb", wb_bytes.as_slice(), since),
+                    ("wt", wt_bytes.as_slice(), &[]),
+                ];
+                let kept = [&c0, &c1, &d].into_iter().try_for_each(|c| {
+                    dropped_content_is_kept(c, "shared", a_id, &written).with_context(|| {
+                        let status = c0.control_status().unwrap_or_default();
+                        let (waits, held) = (&status["speculation"], &status["held"]);
+                        format!(
+                            "--- c0: speculation {waits}, held {held}, log ---\n{}",
+                            c0.tail_log_n(40)
+                        )
+                    })
+                });
+                d.unmount()?;
+                kept?;
+                copies_are_as_shown(&c1, &copies)?;
+            }
         }
         Ok(())
     })();
@@ -7246,11 +7293,57 @@ fn backup_takeover_held_chunks(name: &str, returns: bool) -> Result<()> {
     }
     a_s3.heal();
     let unmounted = c1.unmount();
-    if returns {
+    if old_holder != OldHolder::StaysAway {
         let _ = c0.unmount();
     }
     result?;
     unmounted
+}
+
+/// On `on`, the files `written` in `dir`, whose writes were dropped before their
+/// writer came back (the name, what was dropped, and what the file has now): each has
+/// two conflict copies, the writer's own with all of the content, and the dropper's. No copy
+/// lacks content without a name that says so.
+fn dropped_content_is_kept(
+    on: &Client,
+    dir: &str,
+    writer: u64,
+    written: &[(&str, &[u8], &[u8])],
+) -> Result<()> {
+    let dir = on.mnt.join(dir);
+    let what = format!("{} has the dropped content in the writer's copies", on.name);
+    eventually(&what, Duration::from_secs(120), || {
+        for (file, bytes, now) in written {
+            let at_file = std::fs::read(dir.join(file))?;
+            anyhow::ensure!(at_file == *now, "{file} has {} bytes", at_file.len());
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(dir.join(".constellation-conflict"))? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with(&format!("{file}@")) {
+                    continue;
+                }
+                let content = std::fs::read(entry.path())?;
+                let whole = !name.ends_with(".incomplete");
+                anyhow::ensure!(
+                    content.len() == bytes.len() && (content == *bytes) == whole,
+                    "the content of {name} is not what its name says"
+                );
+                names.push((name, whole));
+            }
+            let own = format!("{file}@{writer}-");
+            anyhow::ensure!(
+                names.len() == 2
+                    && names
+                        .iter()
+                        .filter(|(name, whole)| *whole && name.starts_with(&own))
+                        .count()
+                        == 1,
+                "the copies of {file}, whose writer is {writer}: {names:?}"
+            );
+        }
+        Ok(())
+    })
 }
 
 /// `repair drop-held` for each of `inos`: what the command says beforehand of
@@ -7309,11 +7402,15 @@ fn copies_are_as_shown(on: &Client, copies: &[serde_json::Value]) -> Result<()> 
 }
 
 fn backup_takeover_holds_missing_chunks(_seed: u64) -> Result<()> {
-    backup_takeover_held_chunks("backup-takeover-holds-missing-chunks", true)
+    backup_takeover_held_chunks("backup-takeover-holds-missing-chunks", OldHolder::Returns)
 }
 
 fn backup_takeover_drops_held_chunks(_seed: u64) -> Result<()> {
-    backup_takeover_held_chunks("backup-takeover-drops-held-chunks", false)
+    backup_takeover_held_chunks("backup-takeover-drops-held-chunks", OldHolder::StaysAway)
+}
+
+fn dropped_writer_returns(_seed: u64) -> Result<()> {
+    backup_takeover_held_chunks("dropped-writer-returns", OldHolder::ReturnsAfterDrop)
 }
 
 /// Plan 30 §M10's member rule: only the holder loses S3 (its own switch;
