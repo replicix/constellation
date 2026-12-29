@@ -518,6 +518,66 @@ fn a_second_leave_during_the_first_ones_flush_is_refused() {
     assert!(record.unwrap().unwrap().retired);
 }
 
+/// Whoever has the answer of a leave that failed may ask for the next one at once:
+/// nothing of the first is in its way, though its task has not ended. One that left
+/// lets no other start. (Fails before: "leave: under way" for the leave that was over.)
+#[test]
+fn a_leave_that_has_answered_is_over() {
+    use constellation_fs_core::types::ROOT_INO;
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    let engine = f.start(&f.rt, "state").unwrap();
+    let leave = || {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let force = false;
+        let leave = crate::sync::SyncRequest::Leave { force, reply };
+        assert!(engine.sync_tx().send(leave).is_ok());
+        f.rt.block_on(async { tokio::time::timeout(Duration::from_secs(120), answer).await })
+            .expect("no answer")
+            .expect("the driver is gone")
+    };
+    let hold = &engine.lease().leave_gate.hold_after_answer;
+    hold.store(true, Ordering::SeqCst);
+
+    // It fails at the start: the registry gives no answer that can be used.
+    let id = engine.meta().kv_get("node_id").unwrap().unwrap();
+    let id: u64 = id.parse().unwrap();
+    let record = f.bucket().join(format!("nodes/{id:08x}.json"));
+    let good = std::fs::read(&record).unwrap();
+    std::fs::write(&record, "{").unwrap();
+    for _ in 0..2 {
+        let refused = leave().unwrap_err();
+        assert!(refused.contains("while S3 does not answer"), "{refused}");
+    }
+    std::fs::write(&record, good).unwrap();
+
+    // It fails at the upload.
+    let lost = replicix_chunkfmt::ChunkHash::of(b"nowhere");
+    engine.meta().add_pending_upload(&lost, ROOT_INO).unwrap();
+    for _ in 0..2 {
+        let refused = leave().unwrap_err();
+        assert!(refused.contains("1 chunks not uploaded"), "{refused}");
+    }
+    engine.meta().clear_pending_uploads().unwrap();
+
+    // It fails at the very end: the node's record is of another claim.
+    let claim = engine.meta().kv_get(crate::leave::CLAIM).unwrap();
+    engine
+        .meta()
+        .kv_set(crate::leave::CLAIM, "another")
+        .unwrap();
+    let refused = [(); 2].map(|()| leave().unwrap_err());
+    assert!(!refused[0].contains("under way"), "{refused:?}");
+    assert_eq!(refused[0], refused[1]);
+    assert_eq!(engine.lease().leave_gate.state(), None);
+
+    let claim = claim.expect("a mount notes its claim");
+    engine.meta().kv_set(crate::leave::CLAIM, &claim).unwrap();
+    leave().unwrap();
+    assert_eq!(leave(), Err("leave: under way".to_string()));
+    hold.store(false, Ordering::SeqCst);
+}
+
 /// A process died between sending its node's retirement and hearing of it. The
 /// next one finds out before it serves: the node has left, or it is a member
 /// and the old retirement, arriving now, no longer lands.

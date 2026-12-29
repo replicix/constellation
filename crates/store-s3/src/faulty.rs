@@ -89,6 +89,9 @@ pub enum Fault {
     /// a store that accepts an `If-Match` header and ignores it. No effect on
     /// a GET.
     IgnoreCondition,
+    /// The request is on its way and nobody answers. A PUT waits until
+    /// [`FaultyStore::land`], and lands then though its caller has given up.
+    OnItsWay,
 }
 
 struct Rule {
@@ -226,6 +229,15 @@ pub struct FaultyStore {
     calls: Mutex<HashMap<(OpKind, String), usize>>,
     /// [`FaultyStore::land_before`].
     overtaking: Mutex<Option<(OpKind, Path, PutPayload)>>,
+    /// The PUTs of [`Fault::OnItsWay`].
+    on_their_way: Mutex<Vec<Sent>>,
+}
+
+struct Sent {
+    path: Path,
+    body: PutPayload,
+    opts: PutOptions,
+    caller: tokio::sync::oneshot::Sender<object_store::Result<PutResult>>,
 }
 
 impl std::fmt::Debug for FaultyStore {
@@ -247,6 +259,7 @@ impl FaultyStore {
             rules: Mutex::new(Vec::new()),
             calls: Mutex::new(HashMap::new()),
             overtaking: Mutex::new(None),
+            on_their_way: Mutex::new(Vec::new()),
         })
     }
 
@@ -273,6 +286,19 @@ impl FaultyStore {
     /// call's caller read before.
     pub fn land_before(&self, op: OpKind, path: Path, body: PutPayload) {
         *self.overtaking.lock().unwrap() = Some((op, path, body));
+    }
+
+    /// The PUTs that were on their way ([`Fault::OnItsWay`]) arrive, in the order
+    /// sent: whether the store took each of them. Whoever still waits hears it.
+    pub async fn land(&self) -> Vec<bool> {
+        let sent = std::mem::take(&mut *self.on_their_way.lock().unwrap());
+        let mut taken = Vec::new();
+        for put in sent {
+            let result = self.inner.put_opts(&put.path, put.body, put.opts).await;
+            taken.push(result.is_ok());
+            let _ = put.caller.send(result);
+        }
+        taken
     }
 
     async fn overtake(&self, op: OpKind, location: &Path) -> object_store::Result<()> {
@@ -351,6 +377,16 @@ impl ObjectStore for FaultyStore {
                 Err(s3_error(location.as_ref(), status, &mode))
             }
             Some(Fault::Timeout) => Err(timeout_error()),
+            Some(Fault::OnItsWay) => {
+                let (caller, answer) = tokio::sync::oneshot::channel();
+                self.on_their_way.lock().unwrap().push(Sent {
+                    path: location.clone(),
+                    body: payload,
+                    opts,
+                    caller,
+                });
+                answer.await.unwrap_or_else(|_| Err(timeout_error()))
+            }
             Some(Fault::AppliedThen(status @ (401 | 403))) => {
                 self.inner.put_opts(location, payload, opts).await?;
                 Err(refused(location, status, Box::new(HttpStatus(status))))
@@ -409,6 +445,7 @@ impl ObjectStore for FaultyStore {
                 source: Box::new(BodilessStatus(status)),
             }),
             Some(Fault::Timeout) => Err(timeout_error()),
+            Some(Fault::OnItsWay) => std::future::pending().await,
             Some(Fault::Truncated(n)) => {
                 let full = self.inner.get_opts(location, options).await?;
                 let (mut meta, attributes) = (full.meta.clone(), full.attributes.clone());

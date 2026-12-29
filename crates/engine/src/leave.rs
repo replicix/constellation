@@ -576,6 +576,9 @@ pub struct LeaveGate {
     busy: AtomicBool,
     /// The lease, as the leave last read it, names this node.
     named: AtomicBool,
+    /// Keep a leave that has answered from going on.
+    #[cfg(test)]
+    pub(crate) hold_after_answer: AtomicBool,
 }
 
 /// Whether a claimant of `lease` would wait for `node`: it holds the lease, or
@@ -617,6 +620,13 @@ impl Drop for Leaving {
 const UNDER_WAY: &str = "leave: under way";
 
 impl LeaveGate {
+    #[cfg(test)]
+    pub(crate) async fn held_after_answer(&self) {
+        while self.hold_after_answer.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// What a leave's fresh read of the lease said.
     pub fn set_named(&self, named: bool) {
         self.named.store(named, Ordering::SeqCst);
@@ -961,6 +971,58 @@ pub async fn has_left(
              {KEEP_DIR}"
         )),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The retirement of the leave that runs, and what became of it.
+#[derive(Clone)]
+pub struct Retiring {
+    pub store: Arc<dyn ObjectStore>,
+    pub meta: Arc<Meta>,
+    pub node_id: u64,
+    /// Held while the retirement runs, on a store that writes in place.
+    running: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl Retiring {
+    /// `in_place`: the store has no conditional update (a local directory).
+    pub fn new(
+        (store, meta, node_id): (Arc<dyn ObjectStore>, Arc<Meta>, u64),
+        in_place: bool,
+    ) -> Self {
+        let running = in_place.then(Arc::default);
+        Self {
+            store,
+            meta,
+            node_id,
+            running,
+        }
+    }
+
+    /// [`finish_leave`]. A caller that stops waiting ends it, but not a write
+    /// that is on its way. S3 refuses that one once [`Self::settle`] has
+    /// written the record anew. A local directory takes it whenever it comes,
+    /// so there it goes on, and `settle` waits for its end.
+    pub async fn send(self) -> Result<(), String> {
+        let Some(running) = &self.running else {
+            let sent = finish_leave(self.store, &self.meta, self.node_id).await;
+            return sent.map_err(|e| e.to_string());
+        };
+        let running = running.clone().lock_owned().await;
+        let sent = tokio::spawn(async move {
+            let _running = running;
+            finish_leave(self.store, &self.meta, self.node_id).await
+        });
+        let sent = sent.await.map_err(|e| format!("the retirement: {e}"))?;
+        sent.map_err(|e| e.to_string())
+    }
+
+    /// [`has_left`], once no retirement of this leave can land any more.
+    pub async fn settle(&self) -> Result<bool, String> {
+        if let Some(running) = &self.running {
+            drop(running.lock().await);
+        }
+        has_left(self.store.clone(), &self.meta, self.node_id).await
     }
 }
 
