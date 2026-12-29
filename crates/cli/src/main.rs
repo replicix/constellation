@@ -4748,7 +4748,25 @@ fn drop_held(
         bail!("nothing was dropped: {why}");
     }
     params.at_unix = Some(preview.at_unix);
-    ctl::<cm::LocksDropHeld>(rt, dir, params, print_ack)
+    match rt.block_on(control::try_call::<cm::LocksDropHeld>(dir, params, None))? {
+        Ok(ack) => print_ack(ack),
+        Err(e) => bail!("{}", drop_failed(&e)),
+    }
+}
+
+/// Why a drop did not succeed. A daemon that stopped before it answered (its disk
+/// failed, say) may have decided it.
+fn drop_failed(error: &constellation_control::ControlError) -> String {
+    use constellation_control::ErrorKind;
+    match error.kind {
+        ErrorKind::Unavailable | ErrorKind::Cancelled => format!(
+            "{}. It is not known whether the drop is decided: it may go out after the next \
+             start. `status` then lists the file under `held.inodes` if it was not dropped, and \
+             the copies under `held.copies_with_zeros` if it was",
+            error.message
+        ),
+        _ => error.message.clone(),
+    }
 }
 
 fn print_ack(ack: api::Ack) -> Result<()> {

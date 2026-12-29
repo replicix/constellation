@@ -2894,8 +2894,7 @@ impl Meta {
         plan.jseq = jseq;
         plan.epoch = super::local::get_journal_tx_head(&tx, self, jseq)?.map_or(0, |h| h.epoch);
         self.put_drop_plan_tx(&mut tx, ino, &plan)?;
-        tx.commit()?;
-        self.after_drop_plan_commit();
+        self.commit_decided_drop(tx)?;
         tracing::warn!(
             ino,
             jseq,
@@ -2920,6 +2919,17 @@ impl Meta {
             pending_epoch: plan.epoch,
             ..DroppedHeld::default()
         })
+    }
+
+    /// Commits a transaction that journaled a `DropHeld`, and syncs the store with it.
+    /// The store lets nobody read the change before that, so no way out (stream, backup,
+    /// segment, an answer) has a drop that is not on this node's disk, and none has it if
+    /// the sync fails. Whoever hears of a drop retires the numbers it names for good:
+    /// after a power loss this node would give them to other changes (ADR-138).
+    fn commit_decided_drop(&self, tx: fjall::SingleWriterWriteTx) -> Result<(), MetaError> {
+        tx.durability(Some(fjall::PersistMode::SyncAll)).commit()?;
+        self.after_drop_plan_commit();
+        Ok(())
     }
 
     /// What a drop of `ino` would make now. Changes nothing.
@@ -4035,8 +4045,7 @@ impl Meta {
         plan.epoch = super::local::get_journal_tx_head(&tx, self, jseq)?.map_or(0, |h| h.epoch);
         plan.follow_ups += 1;
         self.put_drop_plan_tx(&mut tx, ino, &plan)?;
-        tx.commit()?;
-        self.after_drop_plan_commit();
+        self.commit_decided_drop(tx)?;
         tracing::warn!(
             ino,
             jseq,
@@ -5886,21 +5895,12 @@ mod tests {
         assert!(marks(&meta).is_empty(), "after the ack");
     }
 
-    /// ADR-59 part B, D1 widened (`far-placement+lost-chunk` 326): a node
-    /// that is not the sequencer but holds the stream the held rows are rows
-    /// of (a deposed root's own sticky stream) decides their drop. The record
-    /// is the stream's own row at the seed's index (2), filling the other
-    /// rolled-back index (4); the stream sends index 1 and the record and
-    /// nothing above until the apply; the root's segment carrying the record
-    /// at (gen, 2) acknowledges the record, not the seed; the apply strands 2
-    /// and 4, keeps 3, and journals the seed's refusal as the stream's next
-    /// row. Fails on the parent: the drop is refused ("not the sequencer").
-    #[test]
-    fn a_stream_holder_drops_its_streams_held_rows() {
+    /// Node 1 holds stream `gen`, whose row 2 is a write of `files[1]` with a chunk that is
+    /// gone; row 4 comes after it on the same file. With the rid of its op `seq`.
+    fn stream_with_a_held_row(meta: &Meta) -> (u64, Vec<Ino>, impl Fn(u64) -> crate::rid::Rid) {
         use crate::mutate::MutateOp;
         use crate::MetaStore;
         use constellation_fs_core::types::ROOT_INO;
-        let meta = Meta::open_in_memory().unwrap();
         meta.set_node_prefix(1).unwrap();
         let files: Vec<Ino> = (1..=3)
             .map(|i| {
@@ -5927,7 +5927,7 @@ mod tests {
         };
         let run = |op: &MutateOp, seq: u64| {
             let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
-            crate::mutate::execute(&meta, op, Some(rid(seq))).unwrap();
+            crate::mutate::execute(meta, op, Some(rid(seq))).unwrap();
         };
         run(&setattr(files[0], Some(0o600), None), 1);
         let hash = ChunkHash::of(b"lost");
@@ -5947,6 +5947,48 @@ mod tests {
         assert_eq!(meta.delegate_idx(gen).unwrap(), 4);
         meta.note_unrecoverable_chunks(&[(hash, files[1])], false)
             .unwrap();
+        (gen, files, rid)
+    }
+
+    /// A stream holder that decided a drop has it, and every row that the drop names, after a
+    /// power loss: the stream's numbers in it are not given to other changes. Fails before:
+    /// the stream began at 1 again.
+    #[test]
+    fn a_stream_holders_drop_survives_a_power_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = Meta::open(dir.path()).unwrap();
+        meta.arm_power_loss_for_tests().unwrap();
+        let (gen, files, _) = stream_with_a_held_row(&meta);
+        let none = |_: crate::rid::Rid| false;
+        let no_ops = |_: &ChunkHash| Vec::new();
+        let sessions = LiveSessions::default();
+        meta.drop_held_in_stream(files[1], 0, false, None, &none, &no_ops, &sessions, &|g| {
+            g == gen
+        })
+        .unwrap();
+        meta.drop_losing_unsynced_for_tests();
+
+        let meta = Meta::open(dir.path()).unwrap();
+        assert_eq!(meta.delegate_idx(gen).unwrap(), 4);
+        let sent = meta.delegate_txs_from(gen, 1, usize::MAX).unwrap();
+        let drop = sent.iter().find(|t| t.idx == 2).expect("row 2");
+        assert!(matches!(&drop.records[..], [LogRecord::DropHeld { .. }]));
+    }
+
+    /// ADR-59 part B, D1 widened (`far-placement+lost-chunk` 326): a node
+    /// that is not the sequencer but holds the stream the held rows are rows
+    /// of (a deposed root's own sticky stream) decides their drop. The record
+    /// is the stream's own row at the seed's index (2), filling the other
+    /// rolled-back index (4); the stream sends index 1 and the record and
+    /// nothing above until the apply; the root's segment carrying the record
+    /// at (gen, 2) acknowledges the record, not the seed; the apply strands 2
+    /// and 4, keeps 3, and journals the seed's refusal as the stream's next
+    /// row. Fails on the parent: the drop is refused ("not the sequencer").
+    #[test]
+    fn a_stream_holder_drops_its_streams_held_rows() {
+        use constellation_fs_core::types::ROOT_INO;
+        let meta = Meta::open_in_memory().unwrap();
+        let (gen, files, _) = stream_with_a_held_row(&meta);
         let none = |_: crate::rid::Rid| false;
         let no_ops = |_: &ChunkHash| Vec::new();
         let sessions = LiveSessions::default();

@@ -556,6 +556,8 @@ pub trait Replica {
     /// the log through (0: none, or the log's last applied segment is of
     /// another epoch).
     fn applied_jseq_of(&self, epoch: Epoch) -> Result<u64, MetaError>;
+    /// What this replica has is on the disk when it returns (`Meta::sync`).
+    fn sync(&self) -> Result<(), MetaError>;
     fn journal_len(&self) -> Result<u64, MetaError>;
     /// One seek, where `journal_len` walks the backlog (`MetaStore::journal_is_empty`).
     fn journal_is_empty(&self) -> Result<bool, MetaError>;
@@ -1461,6 +1463,10 @@ fn epoch_and_ms(v: &str) -> Option<(Epoch, i64)> {
 }
 
 impl Replica for Meta {
+    fn sync(&self) -> Result<(), MetaError> {
+        Meta::sync(self)
+    }
+
     fn execute(
         &self,
         op: &MutateOp,

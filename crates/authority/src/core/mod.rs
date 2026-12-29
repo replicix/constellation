@@ -3585,6 +3585,11 @@ pub struct ShipState {
     pub strand_owed: bool,
     /// The highest sequence applied or shipped.
     pub head_seq: Seq,
+    /// The rows of the last segment with a drop that the store was synced for.
+    pub drop_synced: Vec<u64>,
+    /// So many of the next segments with a drop do not note their rows.
+    #[cfg(test)]
+    pub drops_not_noted: u32,
     pub shipped_since_publish: u64,
     pub last_publish: WaitMs,
     /// When this node last read its own held stream (`held_tail_at`).
@@ -3621,6 +3626,9 @@ impl Default for ShipState {
             max_epoch: 0,
             strand_owed: false,
             head_seq: 0,
+            drop_synced: Vec::new(),
+            #[cfg(test)]
+            drops_not_noted: 0,
             shipped_since_publish: 0,
             last_publish: WaitMs(0),
             held_tail_at: None,

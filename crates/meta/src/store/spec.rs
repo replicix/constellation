@@ -2002,9 +2002,6 @@ pub(crate) fn probe_live(r: &impl Readable, meta: &Meta) -> Result<(), MetaError
     live_non_local_uncounted_call(r, meta).map(drop)
 }
 
-/// The outstanding shadows, hints and streamed transactions (`spec_live`,
-/// normally empty): one counter read when there are none, and never a
-/// scan of this node's own `Local` backlog.
 /// This node's own changes that a holder streamed back to it: the place of each in
 /// the queue, its rid and its op.
 pub(crate) fn own_streamed(
@@ -2031,6 +2028,9 @@ pub(crate) fn own_streamed(
     Ok(out)
 }
 
+/// The outstanding shadows, hints and streamed transactions (`spec_live`,
+/// normally empty): one counter read when there are none, and never a
+/// scan of this node's own `Local` backlog.
 fn live_non_local(r: &impl Readable, meta: &Meta) -> Result<Vec<(u64, LiveEntry)>, MetaError> {
     live_scan::note_read_live();
     live_non_local_uncounted_call(r, meta)
@@ -11312,10 +11312,11 @@ impl Meta {
     /// The conflict copies this node made that have zeros where content is gone,
     /// those that still exist.
     pub fn copies_with_zeros(&self) -> Result<Vec<CopyWithZeros>, MetaError> {
-        let mut copies = read_copies_with_zeros(&self.db.read_tx(), self)?;
-        let mut there = Vec::with_capacity(copies.len());
-        for copy in copies.drain(..) {
-            if crate::MetaStore::getattr(self, copy.ino)?.is_some() {
+        let r = self.db.read_tx();
+        let mut there = Vec::new();
+        for copy in read_copies_with_zeros(&r, self)? {
+            // (Not a deleted one that a program still has open.)
+            if ns::get_inode_record(&r, &self.ns, copy.ino)?.is_some() {
                 there.push(copy);
             }
         }
@@ -11975,6 +11976,9 @@ mod queued_once_tests {
             assert_eq!(kept(&meta)[0].written, written);
             crate::MetaStore::unlink(&meta, root, "copy").unwrap();
             assert!(meta.copies_with_zeros().unwrap().is_empty());
+            for orphan in crate::MetaStore::orphans(&meta).unwrap() {
+                crate::MetaStore::reap_orphan(&meta, orphan).unwrap();
+            }
         }
         let meta = Meta::open(dir.path()).unwrap();
         assert!(kept(&meta).is_empty());

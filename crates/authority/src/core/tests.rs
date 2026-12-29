@@ -86400,7 +86400,7 @@ mod await_retry {
     }
 
     /// This node writes `content` to `ino`, and its chunk is lost before it is uploaded.
-    fn write_lost_content(h: &Harness, ino: Ino, content: &[u8]) {
+    pub(super) fn write_lost_content(h: &Harness, ino: Ino, content: &[u8]) {
         let (lost, len) = (ChunkHash::of(content), content.len() as u64);
         let manifest = Manifest {
             layout: ChunkLayout::new(4096),

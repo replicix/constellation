@@ -2559,9 +2559,9 @@ impl EngineControl {
             })
             .map_err(|_| "sync task is not running".to_string())?;
         let dropped = tokio::task::block_in_place(|| {
-            self.rt
-                .block_on(receive)
-                .map_err(|_| "sync task stopped".to_string())?
+            self.rt.block_on(receive).map_err(|_| {
+                "the daemon stops: the drop may go out after its next start".to_string()
+            })?
         })?;
         // A session that sealed a chunk the drop gave up on would publish a
         // manifest naming it on its next close: it fails instead (`EIO`

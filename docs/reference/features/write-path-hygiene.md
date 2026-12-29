@@ -184,12 +184,18 @@ have a chunk in its cache: the command does not ask for it. If the chunk list of
 big file has not been read yet when the drop is decided, chunks it names that are
 lost as well are not shown. The copy then stays held, and `status` lists it.
 
-Once the drop is decided, it takes effect when the log has it. The chunks are
-looked for once more just before the copy is made, and one that turned up by then
-is in the copy, so a copy can have fewer zeros than the command said.
-`status.held.copies_with_zeros[]` lists the copies as they were made. If someone
-has taken the name in the meantime, the copy gets another suffix, and `status`
-shows it.
+Once the drop is decided, it takes effect when the log has it. The node has it on its
+disk before any other node hears of it. If the daemon stops before the command has an answer (a
+disk error stops it, ADR-65), nobody can tell whether the drop is decided, and the
+command says so: the drop may go out after the next start. `status` then lists the
+file under `held.inodes` if it was not dropped, and the copies under
+`held.copies_with_zeros` if it was.
+
+The chunks are looked for once more just before the copy is made, and one that
+turned up by then is in the copy, so a copy can have fewer zeros than the command
+said. `status.held.copies_with_zeros[]` lists the copies as they were made. If
+someone has taken the name in the meantime, the copy gets another suffix, and
+`status` shows it.
 
 A writer that comes back after all does not bring the change back into the file:
 the log says that it was dropped, and from then on that node never runs it again,

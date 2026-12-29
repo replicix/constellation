@@ -1484,6 +1484,28 @@ impl Core {
         }
     }
 
+    /// The payload of a segment to upload: every upload is built here. One with a drop
+    /// goes out only if the store was synced for exactly its rows (ADR-138).
+    pub(super) fn segment_to_upload(
+        &self,
+        epoch: Epoch,
+        through: u64,
+        seqs: &[u64],
+        origins: &[(u64, u64)],
+        records: &[LogRecord],
+    ) -> Result<Vec<u8>, String> {
+        let is_drop = |r: &LogRecord| matches!(r, LogRecord::DropHeld { .. });
+        let synced = !seqs.is_empty() && self.ship.drop_synced == seqs;
+        if records.iter().any(is_drop) && !synced {
+            return Err(format!(
+                "a drop in rows {seqs:?} is not uploaded: the store was synced for rows {:?}",
+                self.ship.drop_synced
+            ));
+        }
+        segment::encode(self.cfg.node_id, epoch, through, seqs, origins, records)
+            .map_err(|e| e.to_string())
+    }
+
     /// Take the next batch (with ride-along atime) and PUT it. `false`
     /// when the journal is empty (or this node may not ship).
     fn issue_ship(
@@ -1587,8 +1609,22 @@ impl Core {
                 "shipping delegate origins"
             );
         }
-        let payload = segment::encode(self.cfg.node_id, epoch, through, &seqs, &origins, &records)
-            .map_err(|e| e.to_string())?;
+        // A drop that the log has under this node's numbers is on this node's disk:
+        // a power loss would give the numbers to other changes (ADR-138). Every row
+        // that a node ships of its journal goes through here.
+        if records
+            .iter()
+            .any(|r| matches!(r, LogRecord::DropHeld { .. }))
+        {
+            replica.sync().map_err(|e| e.to_string())?;
+            self.ship.drop_synced.clone_from(&seqs);
+            #[cfg(test)]
+            if self.ship.drops_not_noted > 0 {
+                self.ship.drops_not_noted -= 1;
+                self.ship.drop_synced.clear();
+            }
+        }
+        let payload = self.segment_to_upload(epoch, through, &seqs, &origins, &records)?;
         let seq = self.ship.next_seq;
         let op = self.issue_s3(
             S3Op::SegmentPut {
@@ -1651,8 +1687,7 @@ impl Core {
             })
             .collect();
         let through = replica.journal_acked_seq().unwrap_or(0);
-        let Ok(payload) = segment::encode(self.cfg.node_id, epoch, through, &[], &[], &records)
-        else {
+        let Ok(payload) = self.segment_to_upload(epoch, through, &[], &[], &records) else {
             return false;
         };
         let atime_inos: Vec<Ino> = rows.iter().map(|(ino, _, _)| *ino).collect();
@@ -1926,8 +1961,10 @@ impl Core {
                 }
             }
         }
-        let payload = segment::encode(self.cfg.node_id, gate.epoch, through, &[], &[], &records)
-            .expect("marker segment");
+        let payload = match self.segment_to_upload(gate.epoch, through, &[], &[], &records) {
+            Ok(payload) => payload,
+            Err(error) => return self.job_failed(now, error, replica, out),
+        };
         let seq = self.ship.next_seq;
         let op = self.issue_s3(S3Op::SegmentPut { seq, payload }, S3For::Job, out);
         self.set_phase(Phase::Marker { attempts }, Some(op));

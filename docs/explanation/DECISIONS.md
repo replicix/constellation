@@ -13245,6 +13245,24 @@ rows are in the log, so they are in effect there and are known. A row of it that
 the node's journal still has (of its own stream, or journaled without a lease)
 was never taken back: it retires, as shipped, and is not applied again.
 
+A power loss could take a drop from its node after others had heard of it. The node
+then gave the numbers in its journal to new changes. Whoever hears of a drop retires
+the numbers that it names for good, so a backup kept an empty row for such a change,
+confirmed it, and lacked it at its takeover. So the transaction that journals a drop is
+synced, and nobody can read it before: neither the stream, a backup, an upload nor the
+answer to the operator has a drop that is not on the disk of the node that decided it,
+the holder of the lease or of a stream. The upload of a segment with a drop is preceded
+by one more sync, for what was journaled behind the drop. This rests on a disk that
+keeps what it has synced. A sync that fails is a store fault (ADR-65): the node stops,
+and nobody has heard of the drop. Whether it is on the disk is not known then; if it is,
+it goes out after the next start. The node's other changes wait for the sync of a drop,
+as long as it takes. Changes and segments without a drop are not synced more than before.
+
+A new holder never uploads the drop of the one before it. If the log does not have the
+drop, the held write goes on with the new holder, unless that one had heard of the
+decided drop: then it has taken the write back, as the operator asked, and the log has
+neither.
+
 A row that the node's own journal still has is not journaled a second time: it
 stays, or moves to its place in the order of the tails if a row has to go ahead
 of it or if the members know it only by its name.
@@ -13387,12 +13405,11 @@ the first segment number that has none, and a segment of its own with rows its
 journal lacks stops that (`own_journal_rows`): no lease, no new change. This
 takes for granted that the node's store comes back as a prefix of what was
 written to it, and that no segment above the node's cursor has been removed
-(ADR-95: no production build deletes log segments). One exception, older than
-this decision and not reproduced: a segment that carries a `DropHeld` record is
-applied like another node's when the journal does not hold it
-(`own_drop_segment`), which does not raise the next journal number, and the
-journal is not synced before the upload. After `repair drop-held` and a power
-cut at that moment, a number the log has could be given again. An
+(ADR-95: no production build deletes log segments). A segment that carries a
+`DropHeld` record is applied like another node's when the journal does not hold it
+(`own_drop_segment`), and doesn't stop the node. Its numbers are not given again
+because the node has them on its disk before it uploads it
+([ADR-138](#adr-138-a-takeover-puts-no-grant-end-or-leave-into-the-log-a-second-time)). An
 epoch hold restored at a start reads nothing from S3 first; nothing is uploaded
 during an epoch. Without this premise a backup would count its rows up to what
 the log has and confirm a new change under such a number without holding it.
@@ -13553,7 +13570,7 @@ few hundred bytes, and 32 for each chunk that was missing or not uploaded yet (8
 for 256 chunks). `status` lists the copy as long as the row can be of use
 (`held.copies_with_zeros`).
 
-The dropper has the drop on its own disk before the log has it (ADR-138). That rests
+The dropper has the drop on its own disk before anybody hears of it (ADR-138). That rests
 on a disk that keeps what it has synced.
 
 **Rejected**: a queue entry that can still run until the refusal is in the log (the
