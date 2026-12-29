@@ -141940,5 +141940,7 @@ fn b35_an_answered_change_of_a_third_nodes_request_is_not_dropped_in_silence() {
     an_answered_change_no_tail_carries(3);
 }
 
+#[path = "dropcells_tests.rs"]
+mod dropcells;
 #[path = "unvouched_tests.rs"]
 mod unvouched;

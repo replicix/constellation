@@ -2182,8 +2182,8 @@ fn a_dropped_write_is_queued_when_all_of_it_comes_in_one_segment() {
 }
 
 /// The writer's change came back to it in the holder's stream, and the holder
-/// dropped it (mount scenario `epoch-member-dies-with-chunk`), whether the stream or
-/// the log says so. Fails before: the change was taken back and forgotten.
+/// dropped it (mount scenario `epoch-member-dies-with-chunk`), whether the stream said so
+/// before the log or not. Fails before: the change was taken back and forgotten.
 #[test]
 fn a_dropped_write_that_was_streamed_back_is_queued() {
     for by_stream in [false, true] {
@@ -2196,11 +2196,19 @@ fn a_dropped_write_that_was_streamed_back_is_queued() {
             .unwrap();
         let dropped = drop_of((1, 2), Vec::new());
         if by_stream {
-            meta.install_streamed_committed(1, HOLDER, 4, 4, &[dropped], true, own)
-                .unwrap();
-        } else {
-            apply(&meta, 2, 1, &[dropped]);
+            meta.install_streamed_committed(
+                1,
+                HOLDER,
+                4,
+                4,
+                std::slice::from_ref(&dropped),
+                true,
+                own,
+            )
+            .unwrap();
+            assert!(meta.pending_replays().unwrap().is_empty(), "too early");
         }
+        apply(&meta, 2, 1, &[dropped]);
         kept_until_refused(&meta, &write, 3);
     }
 }

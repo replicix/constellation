@@ -6438,7 +6438,13 @@ is the consequence of that record being in the log.**
   D4.)
 - **D2, retired idents never land.** A replica that applies it from the log
   (or ships it) records the identities as retired, holes its member and backup
-  copies and strands what it was streamed of them. The takeover's re-ship gate
+  copies and strands what it was streamed of them. The record in the pre-S3 stream
+  does none of this, also when the stream says it is committed: if the holder dies
+  before the log has it, the drop never happened, and a member that had given the
+  row up at once answered the next claim without it, or left out another member's
+  copy of it: a confirmed change was lost. What the holder streams after it applied
+  the drop lands on the dropped row at most until the segment is there, which takes
+  that row out from under it. The takeover's re-ship gate
   skips a retired identity (`tail_retired`) and a `DropHeld` the log lacks
   (`tail_drop_fenced`: its dropper lost the lease before deciding, the drop
   never happened); any outcome of a rid, a refusal included, is done.

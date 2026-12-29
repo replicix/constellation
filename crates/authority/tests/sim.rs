@@ -8765,7 +8765,7 @@ fn drop_held_chain_backed_config() -> SimConfig {
 /// - 42, 76, 132, 196, 240, 316 and 1851 (quiescence): a member kept the
 ///   committed streamed copy of a row the holder's drop rolled back, for
 ///   good (and a successor re-shipped what a backup's tail still held);
-///   `RolledBack` retracts it. (1851 also had the chunk gap above.)
+///   `RolledBack` in the log retracts it. (1851 also had the chunk gap above.)
 #[test]
 fn drop_held_chain_backed_regression_seeds() {
     for (seed, why) in [

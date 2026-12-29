@@ -354,10 +354,10 @@ pub enum LogRecord {
     /// *retired* (no path puts a retired row into the log: the reship gate
     /// and the kept merge skip it), replaces its member-copy row and its
     /// backup-tail transaction of each with a hole so that no successor
-    /// re-ships a dropped row, and (from a committed stream) rolls back what
-    /// it was streamed of them without queueing a replay: the dropper's
-    /// queue owns the refusal or the replay. Touches nothing; an identity
-    /// nobody holds is a no-op.
+    /// re-ships a dropped row, and rolls back what it was streamed of them
+    /// without queueing a replay: the dropper's queue owns the refusal or the
+    /// replay. Streamed ahead of the log, the record changes nothing. Touches
+    /// nothing; an identity nobody holds is a no-op.
     ///
     /// Appended at the end of the enum, as the postcard ordering comment on
     /// this type requires.

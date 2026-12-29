@@ -2368,12 +2368,18 @@ fn a_drop_held_applied_from_the_log_retires_the_identities_it_names() {
     );
 }
 
-/// The same record, streamed (the transaction that carries the drop's
-/// `Refused` rows reaches the forwarder before any segment does): the
-/// committed entry is retracted at the install, an own op's entry included,
-/// and an uncommitted one too.
+/// The same record, streamed ahead of its segment, as committed or not: it takes nothing
+/// back. The root may die before the log has it; then the drop did not happen, and
+/// this may be the only copy of the rows. The segment takes them back, an own op's entry
+/// included. Fails before: the stream did, if it was committed.
 #[test]
-fn a_streamed_rolled_back_record_retracts_committed_and_own_entries() {
+fn a_streamed_drop_takes_nothing_back_before_the_log_has_it() {
+    for committed in [false, true] {
+        streamed_drop_then_its_segment(committed);
+    }
+}
+
+fn streamed_drop_then_its_segment(committed: bool) {
     let meta = Meta::open_in_memory().unwrap();
     let a = vec![create("a", ino(1), 10), completed(rid(1))];
     let b = vec![create("b", ino(2), 11), completed(rid(2))];
@@ -2406,20 +2412,76 @@ fn a_streamed_rolled_back_record_retracts_committed_and_own_entries() {
             code: constellation_types::Code::Io,
         },
     ];
-    meta.install_streamed_committed(1, HOLDER, 7, 8, &drop_tx, true, (0, 0))
+    meta.install_streamed_committed(1, HOLDER, 7, 8, &drop_tx, committed, (0, 0))
         .unwrap();
-    for name in ["a", "b", "c"] {
+    for (name, first) in [("a", 1), ("b", 3), ("c", 5)] {
+        assert!(meta.lookup(ROOT_INO, name).unwrap().is_some(), "{name}");
+        assert!(!meta.row_retired(1, first).unwrap(), "{name}");
+    }
+    apply_rows(&meta, 1, 1, 8, &[7, 8], &drop_tx);
+    for (name, first) in [("a", 1), ("b", 3), ("c", 5)] {
         assert!(meta.lookup(ROOT_INO, name).unwrap().is_none(), "{name}");
+        assert!(meta.row_retired(1, first).unwrap(), "{name}");
     }
     assert!(
         meta.pending_replays().unwrap().is_empty(),
         "{:?}",
         meta.pending_replays().unwrap()
     );
-    // Only the record's own transaction is left outstanding.
-    meta.install_streamed_committed(1, HOLDER, 9, 10, &[create("d", ino(4), 14)], true, (0, 0))
-        .unwrap();
-    assert!(meta.lookup(ROOT_INO, "d").unwrap().is_some());
+    assert!(!meta.has_outstanding_speculation());
+}
+
+/// The holder has applied its drop and goes on: a new file under the name of the dropped
+/// one, then a change of that file. Both reach a member that has not read the drop's
+/// segment yet (as a rule they wait for it). Once the log is there, the member has
+/// what a node has that only read the log; also if it started again in between.
+#[test]
+fn rows_streamed_over_a_dropped_row_end_as_the_log_says() {
+    let old = vec![create("a", ino(1), 10), completed(rid(1))];
+    let kept = vec![create("b", ino(2), 11), completed(rid(2))];
+    let dropped = vec![drop_held_rec(vec![(1, 1)])];
+    let new = vec![create("a", ino(4), 14), completed(rid(4))];
+    let change = LogRecord::Setattr {
+        ino: ino(4),
+        mode: Some(0o600),
+        uid: None,
+        gid: None,
+        size: None,
+        atime_ns: None,
+        mtime_ns: None,
+        time_ns: 15,
+    };
+    let change = vec![change, completed(rid(5))];
+    let log = |meta: &Meta| {
+        apply_rows(meta, 1, 1, 5, &[5], &dropped);
+        apply_rows(
+            meta,
+            2,
+            1,
+            9,
+            &[3, 4, 6, 7, 8, 9],
+            &[&kept[..], &new, &change].concat(),
+        );
+    };
+    let fresh = Meta::open_in_memory().unwrap();
+    log(&fresh);
+    for restarts in [false, true] {
+        let mut meta = Meta::open_in_memory().unwrap();
+        streamed(&meta, 1, 1, 2, &old);
+        streamed(&meta, 1, 3, 4, &kept);
+        streamed(&meta, 1, 5, 5, &dropped);
+        streamed(&meta, 1, 6, 7, &new);
+        streamed(&meta, 1, 8, 9, &change);
+        if restarts {
+            meta = meta.fork_for_tests().unwrap();
+        }
+        log(&meta);
+        assert_eq!(
+            meta.dump_replicated().unwrap(),
+            fresh.dump_replicated().unwrap()
+        );
+        assert!(!meta.has_outstanding_speculation(), "{restarts}");
+    }
 }
 
 /// A backup's tail: the record, appended, changes nothing (ADR-59 part B, D1:
@@ -2505,8 +2567,7 @@ fn an_appended_rolled_back_record_turns_the_tail_transactions_into_holes() {
 /// epoch hold's tip, a lone tenure's) retracts nothing: the dropping holder
 /// may be deposed or dead before the transaction commits, and the member's
 /// copy alone may carry the row (its client was told it is committed). The
-/// log's segment that carries the record retracts it then, and in the
-/// install's own transaction when the stream says committed.
+/// log's segment that carries the record retracts it then.
 #[test]
 fn an_uncommitted_rolled_back_record_retracts_nothing_until_the_log_carries_it() {
     let meta = Meta::open_in_memory().unwrap();

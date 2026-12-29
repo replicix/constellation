@@ -44,7 +44,7 @@ struct DroppedRid {
     kept: bool,
 }
 
-/// `records` are in the log, or committed: keep which writes their drops took back.
+/// `records` are in the log: keep which writes their drops took back.
 /// What waits in the queue to run again is refused at once.
 pub(crate) fn note_drops_tx(
     tx: &mut SingleWriterWriteTx,

@@ -7043,23 +7043,10 @@ impl Meta {
         // 1402: a shadow retired the ordinary way had the segment's
         // unlink re-applied over a later streamed create) — and a
         // takeover strands it as this node's own op.
-        // Defect B: a transaction the holder streamed as committed (its
-        // group holds it) that says it rolled others back (`repair
-        // drop-held`) retracts what this replica was streamed of them, in
-        // this very transaction. An uncommitted one retracts nothing: a
-        // hold's or a lone tenure's stream is not durable anywhere, and a
-        // holder deposed or dead before the drop's transaction commits
-        // leaves the rows the member's copy alone may carry. The segment
-        // that carries the record (the log) retracts then.
+        // (A `DropHeld` in `records` takes nothing back here, however it is streamed:
+        // until the log has it the drop did not happen, and this replica may have the
+        // only copy of a row that it names. ADR-59 part B, D2.)
         let staged = UsageTracker::staging();
-        if committed {
-            let rolled = super::member::rolled_back_idents(records);
-            if !rolled.is_empty() {
-                super::dropped::note_drops_tx(&mut tx, self, records)?;
-                Self::retract_rolled_back_tx(&mut tx, self, &staged, &rolled)?;
-                live = LiveSnap::read(&tx, self)?;
-            }
-        }
         // Seed 1678: this node's append, as the root of an earlier
         // tenure, of a delegate's row whose outcome the stream now carries
         // under the new holder's own identity is superseded here, as a
@@ -7254,37 +7241,6 @@ impl Meta {
             OnSkip::Keep,
         )
         .map(|_| ())
-    }
-
-    /// Plan 46 M0.2 follow-up (defect B): the holder's `repair drop-held`
-    /// rolled back the journal transactions `idents` names
-    /// (`LogRecord::DropHeld`). What this replica holds of them is
-    /// retracted, in the caller's transaction: its live `Streamed` entry of
-    /// each identity — committed (`gated`) or not, `own` or not — is rolled
-    /// back from its before-images, and not queued for replay (the holder's
-    /// queue owns the replay or the refusal; the caller kept this node's own
-    /// content first, [`super::dropped`]); its member-copy row and its backup-tail transaction
-    /// become holes, so that no successor re-ships a dropped row. An
-    /// identity nobody holds is a no-op.
-    fn retract_rolled_back_tx(
-        tx: &mut SingleWriterWriteTx,
-        meta: &Meta,
-        staged: &UsageTracker,
-        idents: &std::collections::BTreeSet<(u64, u64)>,
-    ) -> Result<Stranded, MetaError> {
-        let stranded = strand_tx(
-            tx,
-            meta,
-            staged,
-            |entry| matches!(entry, LiveEntry::Streamed { ident, .. } if idents.contains(ident)),
-            false,
-            false,
-            false,
-            None,
-            |_| true,
-        )?;
-        meta.retire_and_hole_tx(tx, idents)?;
-        Ok(stranded)
     }
 
     /// `staged` may carry usage the caller's transaction already moved
