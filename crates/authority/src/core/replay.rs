@@ -9,7 +9,7 @@ use crate::event::Policy;
 use crate::ids::{Epoch, Now, OpId, WaitMs};
 use crate::replica::Replica;
 use constellation_fs_core::Ino;
-use constellation_meta::{MutateOp, MutateOutcome, Position, Rid, StrandedOp};
+use constellation_meta::{MetaError, MutateOp, MutateOutcome, Position, Rid, StrandedOp};
 use constellation_types::Code;
 use std::collections::BTreeMap;
 
@@ -308,11 +308,19 @@ impl Core {
             let head = if folded {
                 replayed = as_folded(head);
                 &replayed
-            } else if let Some(checked) = self.checked_if_late(head, replica) {
-                replayed = checked;
-                &replayed
             } else {
-                head
+                match self.checked_if_late(head, replica) {
+                    Ok(Some(checked)) => {
+                        replayed = checked;
+                        &replayed
+                    }
+                    Ok(None) => head,
+                    Err(error) => {
+                        self.replay_waits_unread(head, &error);
+                        absorb_keys(&mut behind, &entry_keys(original, replica));
+                        continue;
+                    }
+                }
             };
             if let Some(refusal) = &head.refused {
                 if head.dropped {
@@ -350,10 +358,8 @@ impl Core {
             let completed = match completed_as_outcome(replica, head.rid, 0) {
                 Ok(completed) => completed,
                 Err(error) => {
-                    tracing::warn!(node = self.cfg.node_id, rid = ?head.rid, %error, "a queued op's outcome could not be read: it waits");
-                    self.stats.unreadable_held += 1;
+                    self.replay_waits_unread(head, &error);
                     absorb_keys(&mut behind, &entry_keys(original, replica));
-                    self.replay.unreadable.insert(head.rid);
                     continue;
                 }
             };
@@ -519,7 +525,15 @@ impl Core {
             }
             // Never run: the sequencer says what became of it, or refuses it for good,
             // so that no other copy of it runs either (`retire_abandoned`).
-            if self.replay_is_late(head, replica) {
+            let late = match self.replay_is_late(head, replica) {
+                Ok(late) => late,
+                Err(error) => {
+                    self.replay_waits_unread(head, &error);
+                    absorb_keys(&mut behind, &entry_keys(original, replica));
+                    continue;
+                }
+            };
+            if late {
                 if self.replay_stuck_fallback(now, head.rid, replica, out) {
                     return;
                 }
@@ -617,13 +631,22 @@ impl Core {
                 || behind.overlaps(&keys)
                 || self.replay.unacked.contains(&ahead.rid)
                 || self.replay.unvouched.contains_key(&ahead.queue_seq)
-                || self.replay_unmarked_held(ahead, now);
+                || self.replay_unmarked_held(ahead, now)
+                || matches!(self.replay_is_late(ahead, replica), Ok(true));
             if !passed_over && self.is_unsettled_replay_ahead(ahead, None, &table) {
                 return true;
             }
             absorb_keys(&mut behind, &keys);
         }
         behind.overlaps(&entry_keys(own, replica))
+    }
+
+    /// A row that says what becomes of `queued` could not be read: it waits for the next
+    /// tick, and so does what comes after it on its keys.
+    fn replay_waits_unread(&mut self, queued: &StrandedOp, error: &constellation_meta::MetaError) {
+        tracing::warn!(node = self.cfg.node_id, rid = ?queued.rid, %error, "what became of a queued op could not be read: it waits");
+        self.stats.unreadable_held += 1;
+        self.replay.unreadable.insert(queued.rid);
     }
 
     /// The drain could not move for `replay_lease_fallback_ms` and this node
@@ -1394,21 +1417,28 @@ impl Core {
     /// since (`MutateOp::can_hit_newer`), and that this node may not run now. Only the
     /// node whose queue it is runs one, while it has the lease or the hold itself, or in
     /// its own stream: to another node it goes as a settle, never as something to run.
-    pub(super) fn replay_is_barred(&self, queued: &StrandedOp, replica: &dyn Replica) -> bool {
-        if !queued.op.can_hit_newer() {
-            return false;
+    pub(super) fn replay_is_barred(
+        &self,
+        queued: &StrandedOp,
+        replica: &dyn Replica,
+    ) -> Result<bool, MetaError> {
+        if !queued.op.can_hit_newer() || self.replay_is_in_its_stream(queued, replica)? {
+            return Ok(false);
         }
         let at = (self.lease.epoch()).filter(|_| !self.lease.lost);
-        !self.replay_is_in_its_stream(queued, replica)
-            && (at.is_none() || !self.replay_is_current(queued, at, replica))
+        Ok(at.is_none() || !self.replay_is_current(queued, at, replica)?)
     }
 
     /// The stream of this node that `queued` was made in still has its names.
-    fn replay_is_in_its_stream(&self, queued: &StrandedOp, replica: &dyn Replica) -> bool {
-        let own = self.own_stream_of(queued, replica);
-        own.is_some_and(|gen| {
-            gen != 0 && matches!(replica.replay_stream(queued), Ok(g) if g == gen)
-        })
+    fn replay_is_in_its_stream(
+        &self,
+        queued: &StrandedOp,
+        replica: &dyn Replica,
+    ) -> Result<bool, MetaError> {
+        match self.own_stream_of(queued, replica) {
+            None | Some(0) => Ok(false),
+            Some(gen) => Ok(replica.replay_stream(queued)? == gen),
+        }
     }
 
     /// The generation that has the names of `queued`, if it is this node's; 0: the root's
@@ -1429,35 +1459,38 @@ impl Core {
         queued: &StrandedOp,
         at: Option<Epoch>,
         replica: &dyn Replica,
-    ) -> bool {
-        self.own_stream_of(queued, replica).is_some()
-            && matches!(replica.replay_may_run_here(queued, at), Ok(true))
+    ) -> Result<bool, MetaError> {
+        Ok(self.own_stream_of(queued, replica).is_some()
+            && replica.replay_may_run_here(queued, at)?)
     }
 
     /// [`Self::replay_is_barred`] for good. Without a lease anywhere it may still run once
     /// this node has it again.
-    fn replay_is_late(&self, queued: &StrandedOp, replica: &dyn Replica) -> bool {
+    fn replay_is_late(
+        &self,
+        queued: &StrandedOp,
+        replica: &dyn Replica,
+    ) -> Result<bool, MetaError> {
         if queued.refused.is_some()
             || queued.is_await_retry()
-            || !self.replay_is_barred(queued, replica)
+            || !self.replay_is_barred(queued, replica)?
         {
-            return false;
+            return Ok(false);
         }
         let mine = self.lease.epoch().is_some() && !self.lease.lost;
-        mine || !self.replay_is_current(queued, None, replica)
-            || self.another_node_had_the_lease(replica)
+        Ok(mine
+            || !self.replay_is_current(queued, None, replica)?
+            || self.another_node_had_the_lease(replica)?)
     }
 
     /// As far as this node knows, the lease has been another node's since it had it last.
-    fn another_node_had_the_lease(&self, replica: &dyn Replica) -> bool {
-        let Ok(last) = replica.last_own_epoch() else {
-            return true;
-        };
+    fn another_node_had_the_lease(&self, replica: &dyn Replica) -> Result<bool, MetaError> {
+        let last = replica.last_own_epoch()?;
         let me = self.cfg.node_id;
-        replica.applied_epoch() > last
+        Ok(replica.applied_epoch() > last
             || (self.lease.cached_holder).is_some_and(|holder| holder != me)
             || (self.lease.last_seen.as_ref())
-                .is_some_and(|lease| lease.holder != me && lease.epoch >= last)
+                .is_some_and(|lease| lease.holder != me && lease.epoch >= last))
     }
 
     /// Whether the op `rid`, about to leave this node or to run here (`runs`), is a
@@ -1504,7 +1537,7 @@ impl Core {
                 && q.refused.is_none()
                 && !q.is_await_retry()
                 && self.was_answered(q)
-                && !self.replay_is_barred(q, replica)
+                && matches!(self.replay_is_barred(q, replica), Ok(false))
         })
     }
 
@@ -1523,31 +1556,35 @@ impl Core {
         if c.settle {
             self.queued_may_run(head.rid, replica)
         } else {
-            c.op.can_hit_newer() && self.replay_is_late(head, replica)
+            c.op.can_hit_newer() && matches!(self.replay_is_late(head, replica), Ok(true))
         }
     }
 
     /// A late change that carries content, as one that replaces nothing: a write on no
     /// stated content applies to a file without any, a file published over a name to a
     /// free one. Refused, it is kept as a conflict copy.
-    fn checked_if_late(&self, queued: &StrandedOp, replica: &dyn Replica) -> Option<StrandedOp> {
+    fn checked_if_late(
+        &self,
+        queued: &StrandedOp,
+        replica: &dyn Replica,
+    ) -> Result<Option<StrandedOp>, MetaError> {
         let mut op = match &queued.op {
             op @ (MutateOp::SetManifest { .. } | MutateOp::Publish { .. })
-                if self.replay_is_late(queued, replica) =>
+                if self.replay_is_late(queued, replica)? =>
             {
                 op.clone()
             }
-            _ => return None,
+            _ => return Ok(None),
         };
         match &mut op {
             MutateOp::SetManifest { base_manifest, .. } => *base_manifest = Some(Vec::new()),
             MutateOp::Publish { noreplace, .. } => *noreplace = true,
-            _ => return None,
+            _ => return Ok(None),
         }
-        Some(StrandedOp {
+        Ok(Some(StrandedOp {
             op,
             ..queued.clone()
-        })
+        }))
     }
 
     /// The rid of `queued` was refused for good, and nothing of it may run. If its client
@@ -1563,7 +1600,15 @@ impl Core {
         if !self.note_fwd_diverged(queued, replica) {
             return;
         }
-        let kept = replica.late_replay_text(queued).and_then(|text| {
+        // (That node asked for it and may have died, or given it up with an error.)
+        let of_another = queued.rid.node != self.cfg.node_id;
+        let kept = replica.late_replay_text(queued).and_then(|mut text| {
+            if of_another {
+                text += &format!(
+                    ". (The program ran on node {} and may have got an error instead)",
+                    queued.rid.node
+                );
+            }
             replica.set_replay_aside(queued.queue_seq, text.clone())?;
             Ok(text)
         });
@@ -1574,9 +1619,11 @@ impl Core {
                     rid = ?queued.rid,
                     op = ?queued.op,
                     text,
-                    "a change that a program was told is done is not in the file system: it \
-                     is kept aside (`constellation kept-aside`, `status`)"
+                    "a change that a program {} is done is not in the file system: it is kept \
+                     aside (`constellation kept-aside`, `status`)",
+                    if of_another { "may have been told" } else { "was told" }
                 );
+                self.stats.late_replays_of_others += u64::from(of_another);
                 self.stats.replays_set_aside += 1;
                 self.stats.late_replays_set_aside += 1;
                 let keys = super::holder::keys_of_op_in(&queued.op, replica);
@@ -2085,9 +2132,23 @@ impl Core {
             return Ok(());
         }
         // Nor is a late one that could hit something newer: the drain settles it.
-        let checked = self.checked_if_late(queued, replica);
+        let judged = self.checked_if_late(queued, replica).and_then(|checked| {
+            Ok((
+                self.replay_is_late(checked.as_ref().unwrap_or(queued), replica)?,
+                checked,
+            ))
+        });
+        let (late, checked) = match judged {
+            Ok(judged) => judged,
+            Err(error) => {
+                tracing::warn!(node = self.cfg.node_id, rid = ?queued.rid, %error, "whether a queued op is late could not be read: it is left to the drain");
+                held.hold();
+                self.stats.unreadable_held += 1;
+                return Ok(());
+            }
+        };
         let queued = checked.as_ref().unwrap_or(queued);
-        if completed.is_none() && self.replay_is_late(queued, replica) {
+        if completed.is_none() && late {
             held.hold();
             self.stats.late_replays_held += 1;
             return Ok(());

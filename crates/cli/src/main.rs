@@ -691,9 +691,10 @@ enum RepairCommand {
     /// acknowledged changes of nodes that come back: look at `status` on all
     /// nodes first. Rows only that
     /// group or holder held may be lost to the log; a returned holder
-    /// replays its copies by rid (refused ones become conflict copies). Until
-    /// then programs read the files without them, also under a file lock whose
-    /// previous holder had seen them.
+    /// replays its copies by rid (refused ones become conflict copies; a delete,
+    /// a rename or the like that could hit something newer is kept aside there,
+    /// see `kept-aside`). Until then programs read the files without them, also
+    /// under a file lock whose previous holder had seen them.
     /// Afterwards, never start a node whose changes were given up with its data
     /// folder: it could bring them back over newer contents. Keep the folder, and
     /// mount that node with a new one. The
@@ -717,7 +718,7 @@ enum RepairCommand {
         /// Required for a sticky or designated stream (refused without it,
         /// whatever the root heard): its holder may be alive and cut off,
         /// still answering its own clients from rows the log does not have,
-        /// and the abandon discards every write the holder acknowledged to
+        /// and the abandon gives up every write the holder acknowledged to
         /// its own clients past the root's cursor (writes it acknowledged
         /// to other nodes are in the bucket or on the epoch's group, and are kept). Also: abandon
         /// although the root heard from a delegate or a member within the

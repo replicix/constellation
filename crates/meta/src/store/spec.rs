@@ -6014,6 +6014,8 @@ impl Meta {
     pub fn note_hold_moves(&self, at: u64) -> Result<(), MetaError> {
         self.change_own_tenures(|own| {
             own.stint += 1;
+            // (A row of before that is still in the journal is queued under the new stint.)
+            own.since = own.since.max(at);
             own.last = own.last.max(at);
         })
     }
@@ -6046,6 +6048,17 @@ impl Meta {
     pub fn last_own_epoch(&self) -> Result<u64, MetaError> {
         Ok(own_tenures(&self.db.read_tx(), self)?.last)
     }
+}
+
+fn makes_a_name(rec: &LogRecord) -> bool {
+    matches!(
+        rec,
+        LogRecord::Mkdir { .. }
+            | LogRecord::Create { .. }
+            | LogRecord::Symlink { .. }
+            | LogRecord::Mknod { .. }
+            | LogRecord::Link { .. }
+    )
 }
 
 fn snapshot_record(rec: &LogRecord) -> bool {
@@ -11669,6 +11682,12 @@ impl Meta {
                     said.join(", ")
                 )
             }
+            // (The rows of a change whose request is not known any more.)
+            op @ MutateOp::Records { records } if records.iter().any(makes_a_name) => format!(
+                "a program made {}. By hand: make it again if the name is free. If it had content, look for it in a directory {}",
+                self.paths_of_op(op).join(", "),
+                crate::reintegrate::CONFLICT_DIR
+            ),
             op => format!(
                 "a program changed {}. By hand: compare, and make the change again if it is missing",
                 self.paths_of_op(op).join(", ")

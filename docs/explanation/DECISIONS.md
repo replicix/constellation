@@ -13626,7 +13626,12 @@ do by hand.
 
 - These changes are: delete, rmdir, rename, exchange, truncate, a file published over a
   name, a commit that states no content it was based on, and a delete, a hold or a
-  release of a snapshot, which is known by path and name only.
+  release of a snapshot, which is known by path and name only. A create, mkdir, symlink,
+  mknod or link is one of them only where nothing but its log record is left (a
+  given-up group's copy): as a request it is refused if the name is taken, as a record
+  it would replace what has the name.
+- Where it can't be read whether a change is late, it waits. It is neither run nor
+  refused.
 - The two with content are not kept aside. They run as if they replaced nothing, and
   become a conflict copy if there is something.
 - To another node such a change goes only as the question what became of it. That runs

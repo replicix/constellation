@@ -1438,7 +1438,7 @@ it by rid (its own retry; nothing is replayed by a server).
   left to its TTL and named in the answer.) A sticky or designated stream is
   refused without `--force`, whatever the root heard: its holder may be alive
   and cut off, still answering its own clients from rows the log does not
-  have, and the abandon discards every write the holder acknowledged to its
+  have, and the abandon gives up every write the holder acknowledged to its
   own clients past the root's cursor. Writes it acknowledged to other nodes
   are in the bucket or on the epoch's group, and are kept. Run it with `--force` only after
   confirming from elsewhere that the node is down for good. For a placed

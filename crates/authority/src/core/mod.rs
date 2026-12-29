@@ -1100,6 +1100,8 @@ pub struct Stats {
     pub late_replays_set_aside: u64,
     /// Those of these whose names are in a generation this node itself has now.
     pub late_replays_own_generation: u64,
+    /// Those another node asked for: its program may have heard an error instead.
+    pub late_replays_of_others: u64,
     /// Late changes a takeover gate left to the drain, which has them settled.
     pub late_replays_held: u64,
     /// How often a replay was kept from leaving this node, or from running in a tenure

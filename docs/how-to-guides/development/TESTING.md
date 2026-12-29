@@ -4420,6 +4420,10 @@ Late changes ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-
 | `nothing_is_late` | another holder in between does not count | `a_node_that_takes_the_lease_back_does_not_run_its_late_change` and 2 more |
 | `stream_not_seen`, `any_stream` | a change of a live own stream does not run in it, or one of an older stream does | `a_change_of_a_live_own_stream_may_run_in_it` |
 | `copy_row_current` | a row of a given-up group counts as made in this node's tenure | `a_change_of_a_given_up_group_is_kept_aside` |
+| `record_replaces` | the bare record of a late create replaces a newer file | `a_late_new_name_of_a_given_up_group_leaves_the_newer_one` |
+| `taken_hold_keeps_since` | a row from before a taken hold counts as current | `a_row_from_before_a_taken_hold_is_late` |
+| `unread_is_late` | a failed read counts as late | `a_change_waits_while_its_origin_cannot_be_read` |
+| `late_blocks_others` | a late change holds up replays of other files | `a_late_change_does_not_hold_up_other_files` |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 

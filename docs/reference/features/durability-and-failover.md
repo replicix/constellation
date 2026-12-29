@@ -443,8 +443,11 @@ The same command ends the streams of a sticky or designated holder that is
 gone for good (`abandon --node N`). It needs `--force` for such a stream,
 whatever the root heard of the holder: the holder may be alive and cut off,
 still answering its own clients from rows the log does not have, and the
-abandon discards every write it acknowledged to its own clients past the
-root's cursor. Writes it acknowledged to other nodes are in the bucket or on the
+abandon gives up every write it acknowledged to its own clients past the
+root's cursor (should it come back after all, it replays them, and keeps aside
+those that could hit something newer:
+[ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)).
+Writes it acknowledged to other nodes are in the bucket or on the
 epoch's group, and are kept. Confirm from elsewhere that the node is down for good first. After the read delegations that
 holder granted are recalled from the other nodes, or waited out
 (`read_delegation_ttl_ms` plus the expiry margin), the root ends them at its

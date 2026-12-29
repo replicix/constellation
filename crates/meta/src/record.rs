@@ -494,17 +494,18 @@ impl LogRecord {
             | R::Exchange { .. }
             | R::WriteManifest { .. }
             | R::Clone { .. }
+            // (As a record, a new name puts out what has it: `evict_dentry`.)
+            | R::Mkdir { .. }
+            | R::Create { .. }
+            | R::Symlink { .. }
+            | R::Mknod { .. }
+            | R::Link { .. }
             // (A snapshot is known by path and name: a later one can have them.)
             | R::SnapCreate { .. }
             | R::SnapDelete { .. }
             | R::SnapHold { .. } => true,
             R::Setattr { size, .. } => size.is_some(),
-            R::Mkdir { .. }
-            | R::Create { .. }
-            | R::Symlink { .. }
-            | R::Mknod { .. }
-            | R::Link { .. }
-            | R::SetXattr { .. }
+            R::SetXattr { .. }
             | R::RemoveXattr { .. }
             | R::Atime { .. }
             | R::SetQuota { .. }

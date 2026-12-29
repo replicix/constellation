@@ -4,7 +4,7 @@
 
 use super::*;
 use constellation_fs_core::Ino;
-use constellation_meta::{MetaStore, SnapshotRow};
+use constellation_meta::{MetaStore, SetXattrMode, SnapshotRow};
 
 fn del(name: &str) -> MutateOp {
     MutateOp::Unlink {
@@ -125,61 +125,73 @@ fn plays_out(one: &mut Harness, two: &mut Harness, epoch: Epoch, seq: Seq) {
 /// Without `told`, node 1 learns only from the lease object that node 2 has the lease.
 fn plays_out_told(one: &mut Harness, two: &mut Harness, epoch: Epoch, mut seq: Seq, told: bool) {
     for turn in 0..400 {
-        for h in [&mut *one, &mut *two] {
-            h.advance(250);
-        }
-        two.hold(epoch, None);
-        if told {
-            one.core.lease.cached_holder = Some(2);
-        }
-        connected(one, 2);
-        let mut out = Vec::new();
-        one.core.on_drain_tick(one.clk(), &one.meta, &mut out);
-        out.extend(due(one));
-        let mut i = 0;
-        while i < out.len() {
-            let more = match &out[i] {
-                Action::Send { to: 2, msg } => {
-                    let msg = msg.clone();
-                    let said = two.step_archived(Event::Peer { from: 1, msg });
-                    let back = sends(&said).into_iter().filter(|(to, _)| *to == 1);
-                    let back: Vec<PeerMsg> = back.map(|(_, m)| m.clone()).collect();
-                    back.into_iter()
-                        .flat_map(|msg| one.step(Event::Peer { from: 2, msg }))
-                        .collect()
-                }
-                Action::S3 {
-                    op,
-                    req: S3Op::LeaseGet,
-                    ..
-                } => {
-                    let lease = lease_of(2, epoch, one.now.plus(60_000).0);
-                    let result = S3Result::LeaseGet(Ok(Some((lease, tag()))));
-                    let op = *op;
-                    one.step(Event::S3 { op, result })
-                }
-                Action::ConflictCopy { queue_seq, .. } => {
-                    let queue_seq = *queue_seq;
-                    one.step(Event::ConflictCopyDone {
-                        queue_seq,
-                        ok: true,
-                    })
-                }
-                _ => Vec::new(),
-            };
-            out.extend(more);
-            i += 1;
-        }
-        if turn % 10 == 9 && MetaStore::journal_len(&two.meta).unwrap() > 0 {
-            let records = ship(two, seq);
-            read(one, seq, &records);
-            seq += 1;
-        }
+        a_turn(one, two, epoch, &mut seq, told, turn);
         if one.meta.pending_replays().unwrap().is_empty() {
             return;
         }
     }
     panic!("still queued: {:?}", one.meta.pending_replays());
+}
+
+/// 250 ms of `plays_out_told`.
+fn a_turn(
+    one: &mut Harness,
+    two: &mut Harness,
+    epoch: Epoch,
+    seq: &mut Seq,
+    told: bool,
+    turn: usize,
+) {
+    for h in [&mut *one, &mut *two] {
+        h.advance(250);
+    }
+    two.hold(epoch, None);
+    if told {
+        one.core.lease.cached_holder = Some(2);
+    }
+    connected(one, 2);
+    let mut out = Vec::new();
+    one.core.on_drain_tick(one.clk(), &one.meta, &mut out);
+    out.extend(due(one));
+    let mut i = 0;
+    while i < out.len() {
+        let more = match &out[i] {
+            Action::Send { to: 2, msg } => {
+                let msg = msg.clone();
+                let said = two.step_archived(Event::Peer { from: 1, msg });
+                let back = sends(&said).into_iter().filter(|(to, _)| *to == 1);
+                let back: Vec<PeerMsg> = back.map(|(_, m)| m.clone()).collect();
+                back.into_iter()
+                    .flat_map(|msg| one.step(Event::Peer { from: 2, msg }))
+                    .collect()
+            }
+            Action::S3 {
+                op,
+                req: S3Op::LeaseGet,
+                ..
+            } => {
+                let lease = lease_of(2, epoch, one.now.plus(60_000).0);
+                let result = S3Result::LeaseGet(Ok(Some((lease, tag()))));
+                let op = *op;
+                one.step(Event::S3 { op, result })
+            }
+            Action::ConflictCopy { queue_seq, .. } => {
+                let queue_seq = *queue_seq;
+                one.step(Event::ConflictCopyDone {
+                    queue_seq,
+                    ok: true,
+                })
+            }
+            _ => Vec::new(),
+        };
+        out.extend(more);
+        i += 1;
+    }
+    if turn % 10 == 9 && MetaStore::journal_len(&two.meta).unwrap() > 0 {
+        let records = ship(two, *seq);
+        read(one, *seq, &records);
+        *seq += 1;
+    }
 }
 
 /// Node 1 is alone and has `f`, `s` and the directory `d`; the log has them. It does what
@@ -785,7 +797,7 @@ fn a_change_of_a_live_own_stream_may_run_in_it() {
         let last = queued.last().unwrap();
         assert_eq!(one.meta.replay_stream(last).unwrap(), made_in);
         assert_eq!(
-            !one.core.replay_is_barred(last, &one.meta),
+            !one.core.replay_is_barred(last, &one.meta).unwrap(),
             runs,
             "{made_in}"
         );
@@ -835,4 +847,168 @@ fn a_change_of_a_stream_the_log_does_not_have_is_kept_aside() {
     let kept = aside(&two);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(kept[0].1.contains("renamed /f to /g"), "{}", kept[0].1);
+}
+
+/// Rows of a copy that has no request any more run as records, and a record that makes a
+/// name puts out what has it. Fails before: node 2's `f` is gone, with its content.
+#[test]
+fn a_late_new_name_of_a_given_up_group_leaves_the_newer_one() {
+    let mut one = Harness::with(1, true);
+    one.hold(1, None);
+    submit_create(&mut one, 1, "s");
+    let first = ship(&mut one, 1);
+    {
+        let _class = constellation_meta::PendingClass::set(RowCommit::ROOT_GROUP);
+        one.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+        one.meta.mkdir(ROOT_INO, "d", 0o755, 0, 0).unwrap();
+    }
+    dies(&mut one, 2);
+    let mut two = Harness::with(2, true);
+    read(&two, 1, &first);
+    two.hold(2, None);
+    submit_create(&mut two, 1, "f");
+    submit_create(&mut two, 2, "d");
+    for name in ["f", "d"] {
+        let ino = at(&two, name).unwrap();
+        let newer = two
+            .meta
+            .set_xattr(ino, "user.v", name.as_bytes(), SetXattrMode::Set);
+        newer.unwrap();
+    }
+    let there = names(&two);
+    let mut records = vec![LogRecord::GroupAbandoned {
+        epoch: 1,
+        gen: 0,
+        through_known: 0,
+    }];
+    records.extend(ship(&mut two, 2));
+    read(&one, 2, &records);
+    let queued = one.meta.pending_replays().unwrap();
+    assert_eq!(queued.len(), 2, "setup: {queued:?}");
+    for q in &queued {
+        assert!(matches!(q.op, MutateOp::Records { .. }), "setup: {q:?}");
+    }
+    plays_out(&mut one, &mut two, 2, 3);
+    for h in [&one, &two] {
+        assert_eq!(names(h), there);
+        for (name, ino) in &there {
+            let value = h.meta.get_xattr(*ino, "user.v").unwrap();
+            let newer = (name != "s").then(|| name.as_bytes().to_vec());
+            assert_eq!(value, newer, "{name}");
+        }
+    }
+    let kept = aside(&one);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept[0].1.contains("a program made /f."), "{}", kept[0].1);
+    assert!(kept[1].1.contains("a program made /d."), "{}", kept[1].1);
+}
+
+/// A row of an earlier tenure is still in the journal when the node takes a hold from
+/// another one: taken back later, it is from before that one.
+#[test]
+fn a_row_from_before_a_taken_hold_is_late() {
+    let mut one = Harness::with(1, true);
+    one.hold(1, None);
+    submit_create(&mut one, 1, "f");
+    does(&mut one, 2, del("f"));
+    one.meta.note_hold_moves(3).unwrap();
+    dies(&mut one, 4);
+    let queued = one.meta.pending_replays().unwrap();
+    let last = queued.last().unwrap();
+    assert!(last.op.can_hit_newer(), "setup: {last:?}");
+    assert!(!one.meta.replay_may_run_here(last, Some(3)).unwrap());
+}
+
+/// Whether a change is late can't be read for a while: it waits, and runs then. Nothing
+/// of it is refused or kept aside.
+#[test]
+fn a_change_waits_while_its_origin_cannot_be_read() {
+    use constellation_meta::fail_reads_on_this_thread_for_tests as fail_reads;
+    for gate in [false, true] {
+        let mut one = Harness::with(1, true);
+        one.hold(1, None);
+        submit_create(&mut one, 1, "f");
+        ship(&mut one, 1);
+        does(&mut one, 2, del("f"));
+        dies(&mut one, 2);
+        assert!(at(&one, "f").is_some(), "setup: taken back");
+        one.hold(2, None);
+        fail_reads("own tenures", 0, u32::MAX);
+        if gate {
+            one.core
+                .replay_queue_locally(one.clk(), &one.meta, &mut Vec::new())
+                .unwrap();
+        }
+        for _ in 0..20 {
+            one.advance(250);
+            one.core
+                .on_drain_tick(one.clk(), &one.meta, &mut Vec::new());
+            due(&mut one);
+            assert!(at(&one, "f").is_some(), "gate {gate}: it ran");
+            assert!(one.core.clients.values().all(|c| !c.settle), "gate {gate}");
+        }
+        assert!(one.core.stats.unreadable_held > 0, "gate {gate}: vacuous");
+        fail_reads("own tenures", 0, 0);
+        for _ in 0..200 {
+            one.advance(250);
+            one.hold(2, None);
+            one.core
+                .on_drain_tick(one.clk(), &one.meta, &mut Vec::new());
+            due(&mut one);
+            if MetaStore::journal_len(&one.meta).unwrap() > 0 {
+                let seq = one.meta.applied_seq().unwrap() + 1;
+                ship(&mut one, seq);
+            }
+        }
+        assert_eq!(at(&one, "f"), None, "gate {gate}");
+        assert_eq!(one.meta.pending_replays().unwrap(), []);
+        assert_eq!(aside(&one), []);
+    }
+}
+
+/// A late change of node 3, which may still ask for it, waits long until it is refused. A
+/// change of another file behind it does not wait for that. And node 1 does not say that
+/// node 3's program was told it is done.
+#[test]
+fn a_late_change_does_not_hold_up_other_files() {
+    let (mut one, mut two) = left_behind(|_| Vec::new());
+    let late = Rid {
+        node: 3,
+        incarnation: 1,
+        seq: 1,
+    };
+    let (own, dir) = (one.rid(50), at(&one, "d").unwrap());
+    let value = MutateOp::SetXattr {
+        ino: dir,
+        name: "user.v".into(),
+        value: "v".into(),
+        mode: 0,
+    };
+    let tag = Default::default();
+    one.meta.queue_replay(late, &del("f"), &tag).unwrap();
+    one.meta.queue_replay(own, &value, &tag).unwrap();
+    let (mut seq, mut done, mut refused) = (2, None, None);
+    for turn in 0..1_000 {
+        a_turn(&mut one, &mut two, 2, &mut seq, true, turn);
+        let there = two.meta.get_xattr(dir, "user.v").unwrap().is_some();
+        done = done.or(there.then_some(turn));
+        refused = refused.or((!aside(&one).is_empty()).then_some(turn));
+        if done.is_some() && refused.is_some() {
+            break;
+        }
+    }
+    let (done, refused) = (done.expect("runs"), refused.expect("is kept aside"));
+    println!(
+        "another file after {} ms, the late change after {} ms",
+        done * 250,
+        refused * 250
+    );
+    assert!(done <= 8, "another file waited {} ms", done * 250);
+    assert!(refused > 40, "vacuous: refused after {} ms", refused * 250);
+    assert_eq!(one.core.stats.late_replays_of_others, 1);
+    let kept = aside(&one);
+    assert!(
+        kept[0].1.contains("node 3 and may have got an error"),
+        "{kept:?}"
+    );
 }
