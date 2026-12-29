@@ -14,9 +14,9 @@
 //! knobs the driver reads.
 
 use anyhow::{bail, Context, Result};
-use constellation_authority::segment::decode;
+use constellation_authority::segment::{decode, Segment};
 use constellation_meta::removal::{delete_removed_store, remove_store};
-use constellation_meta::{Meta, MetaStore};
+use constellation_meta::{Meta, MetaStore, SegmentApplied};
 use constellation_store_s3::log::PARTITION;
 use constellation_store_s3::LogStore;
 use std::collections::HashSet;
@@ -238,32 +238,55 @@ async fn replay_from(meta: &Meta, log: &LogStore, part: &str, start: u64) -> Res
             break;
         }
         let seg = decode(&part_log.get_segment(seq).await?)?;
-        if seg.epoch > 0 && seg.epoch < max_epoch {
-            tracing::error!(
-                seq,
-                epoch = seg.epoch,
-                max_epoch,
-                "FENCING VIOLATION: segment from a superseded lease epoch; skipping"
-            );
-            applied = seq;
-            meta.set_applied_seq(applied)?;
-            continue;
+        let step = replay_segment(meta, seq, &seg, &mut max_epoch)
+            .with_context(|| format!("replaying {part} log segment {seq}"))?;
+        if let Replayed::Applied(_) = step {
+            replayed += seg.records.len();
         }
-        replayed += seg.records.len();
-        meta.apply_segment_rows(
-            seq,
-            seg.epoch,
-            seg.through,
-            &seg.rows,
-            &seg.origins,
-            &seg.records,
-            &constellation_meta::TouchSet::default(),
-        )
-        .with_context(|| format!("replaying {part} log segment {seq}"))?;
-        max_epoch = max_epoch.max(seg.epoch);
         applied = seq;
     }
     Ok(replayed)
+}
+
+/// What [`replay_segment`] did with a segment.
+#[derive(Debug)]
+pub(crate) enum Replayed {
+    /// Of a superseded epoch: only the position moved.
+    Fenced,
+    Applied(SegmentApplied),
+}
+
+/// Bring one segment of the log into a store that has no work of its own: the
+/// one place that says how the log reads ([`replay_from`], and the check of a
+/// commit against the log, [`crate::logcheck`]). `max_epoch` is the highest
+/// epoch applied so far.
+pub(crate) fn replay_segment(
+    meta: &Meta,
+    seq: u64,
+    seg: &Segment,
+    max_epoch: &mut u64,
+) -> Result<Replayed> {
+    if seg.epoch > 0 && seg.epoch < *max_epoch {
+        tracing::error!(
+            seq,
+            epoch = seg.epoch,
+            max_epoch = *max_epoch,
+            "FENCING VIOLATION: segment from a superseded lease epoch; skipping"
+        );
+        meta.set_applied_seq(seq)?;
+        return Ok(Replayed::Fenced);
+    }
+    let applied = meta.apply_segment_rows(
+        seq,
+        seg.epoch,
+        seg.through,
+        &seg.rows,
+        &seg.origins,
+        &seg.records,
+        &constellation_meta::TouchSet::default(),
+    )?;
+    *max_epoch = (*max_epoch).max(seg.epoch);
+    Ok(Replayed::Applied(applied))
 }
 
 /// A mount of an existing replica: if the log was pruned past its

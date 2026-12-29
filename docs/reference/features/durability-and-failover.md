@@ -2191,6 +2191,82 @@ answers no claimant from the tail until it can, and the claimant asks again.
 Once the log carries a later epoch, a restarted node cannot tell either, and
 the tail then counts as it is stored.
 
+### Is a metadata commit right?
+
+New nodes and snapshots start from a metadata commit. `fsck` compares the newest
+one with the replica of the node it runs on, so it can't see a commit that this
+node published from a wrong view. To check a commit against the log itself:
+
+```sh
+constellation fsck myfs --from-log                 # the newest commit
+constellation fsck myfs --from-log --commit 42     # this one
+```
+
+It replays the log from its first segment into a temporary folder and compares
+([ADR-145](../../explanation/DECISIONS.md#adr-145-a-commit-is-checked-against-the-log-not-against-a-node)).
+It changes nothing in the bucket, needs no node and may run while nodes work. It
+costs one GET for each segment up to the commit's position and about three for
+every 100 files, and local space for the metadata, about 0.8 GB for a million
+files: `--work-dir` says where. It needs about 1 GB of memory for three million
+files, and somewhat more with more files. With the bucket in a local folder, a
+million files took about three minutes. Against real S3 it takes longer, because
+the tree is read one request after another; that was not measured. The folder is deleted at the end; after a
+crash or `kill -9` delete it yourself (`constellation-logcheck-...`). The names of
+an encrypted file system are in it unencrypted, readable only by you.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The commit shows exactly what the log says up to its position, or there is no commit yet |
+| 10 | They differ. The report on stdout lists the first `--max-differences` (100) and counts all |
+| 11 | Only times of last change differ |
+| 12 | It can't be checked: a segment or a part of the tree is missing or can't be read |
+| 13 | It matches the log, times aside, but contradicts itself (`contradicts_itself`) |
+| 1 | The check itself failed, for example the network or the disk. No result; run it again |
+
+**Run it before you add a node or trust a new snapshot**
+
+- after a power cut of the node that takes the writes, and
+- if `status.kept_aside.numbers_given_again` was ever above 0 on any node
+  ([Kept changes](#kept-changes)). It counts from the daemon's start, so a
+  restart hides it: the message stays in the daemon's log.
+
+Check again after the next commit: a node with a wrong view may not have
+published it yet.
+
+**If it reports differences**, keep the state directories of all nodes, add no
+node, and don't replace a node by one with an empty folder: a change that is
+listed may be on a single node only, and a new node starts from the wrong commit.
+The check repairs nothing and doesn't say why they differ. That the log lacks a
+file doesn't mean that the file is worthless.
+
+**A clean result doesn't cover**
+
+- changes after the commit's position, or what a running node shows,
+- changes that never reached the log, also those that a node has
+  [set aside](#kept-changes): the commit agrees with the log, and both lack them,
+- what the commit says about answered requests and delegations: a commit can wrongly
+  hold that a request was carried out, and a node that starts from it then answers
+  so too,
+- the contents of files. The check compares which chunks a file has, but doesn't
+  read them; `fsck` without `--from-log` looks whether they are there.
+
+A folder that is missing on one side usually also shows as a different number of
+links of the folder above it.
+
+`contradicts_itself` lists what doesn't fit within the commit, whatever the log
+says: a name of a file that has no entry, a name whose copy of the attributes is
+not the file's, a file whose number of links is not its number of names (`fsck`
+checks these three too), and a folder whose number of links is not its number of
+subfolders plus two. It can be there with exit code 10 as well.
+
+A snapshot shows the files of one commit: check it with `--commit` and the number
+that `snapshot ls` has in the column `seq`.
+
+`hit_nothing` in the report lists changes to files that the log never had. They
+have no effect on any node and don't count as a difference, but the programs that
+made them may have been told that they succeeded. Renames whose source the
+log doesn't have are not counted.
+
 ### Writes got slower after a second node joined
 
 A peer within `CONSTELLATION_BACKUP_RTT_BUDGET_MS` became a backup:

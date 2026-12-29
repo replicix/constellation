@@ -149,6 +149,87 @@ impl ObjectStore for GuardedStore {
     }
 }
 
+/// `inner` for a command that may change nothing: every PUT, copy and DELETE is
+/// refused, whatever the prefix.
+pub fn read_only(inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    Arc::new(ReadOnlyStore { inner })
+}
+
+#[derive(Debug)]
+struct ReadOnlyStore {
+    inner: Arc<dyn ObjectStore>,
+}
+
+impl std::fmt::Display for ReadOnlyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (read-only)", self.inner)
+    }
+}
+
+fn changes_nothing(what: &str, location: &Path) -> object_store::Error {
+    object_store::Error::PermissionDenied {
+        path: location.to_string(),
+        source: format!("{what} of {location} refused: this command only reads").into(),
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for ReadOnlyStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        _: PutPayload,
+        _: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        Err(changes_nothing("a PUT", location))
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        _: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        Err(changes_nothing("a multipart upload", location))
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations
+            .map(|location| Err(changes_nothing("a DELETE", &location?)))
+            .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, _: &Path, to: &Path, _: CopyOptions) -> object_store::Result<()> {
+        Err(changes_nothing("a copy", to))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +253,41 @@ mod tests {
         for prefix in ["chunks", "blobs", "packs", "snaps", "log", "commits"] {
             let body = std::fs::read(bucket.join(prefix).join("x")).unwrap();
             assert_eq!(body, b"first", "{prefix}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_store_changes_nothing() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefixes = ["chunks", "log", "commits", "inbox", "leases", "nodes", "x"];
+        for prefix in prefixes {
+            let key = Path::from(format!("{prefix}/there"));
+            let body = PutPayload::from_static(b"first");
+            inner.put(&key, body).await.unwrap();
+        }
+        let store = read_only(inner.clone());
+        for prefix in prefixes {
+            let there = Path::from(format!("{prefix}/there"));
+            let new = Path::from(format!("{prefix}/new"));
+            for key in [&there, &new] {
+                for mode in [PutMode::Create, PutMode::Overwrite] {
+                    let body = PutPayload::from_static(b"second");
+                    let put = store.put_opts(key, body, PutOptions::from(mode)).await;
+                    let refused = put.unwrap_err();
+                    assert!(
+                        matches!(refused, object_store::Error::PermissionDenied { .. }),
+                        "{refused:?}"
+                    );
+                }
+                store.put_multipart(key).await.unwrap_err();
+                store.delete(key).await.unwrap_err();
+            }
+            store.copy(&there, &new).await.unwrap_err();
+            store.copy_if_not_exists(&there, &new).await.unwrap_err();
+            store.rename(&there, &new).await.unwrap_err();
+            let body = store.get(&there).await.unwrap().bytes().await.unwrap();
+            assert_eq!(body.as_ref(), b"first");
+            inner.head(&new).await.unwrap_err();
         }
     }
 

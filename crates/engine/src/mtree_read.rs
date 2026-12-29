@@ -415,6 +415,27 @@ impl<S: NodeStore> TreeReader<S> {
     /// nothing but the violations is kept. An inode whose record does not
     /// decode is the node check's and the form check's to report.
     pub fn check_link_counts(&self) -> Result<LinkCounts> {
+        self.count_links(false, keys::names_of, |_| Ok(1))
+    }
+
+    /// Every directory's `nlink` against its subdirectories, of which it has two
+    /// fewer. ([`LinkCountViolation::names`] is the count without these two.)
+    pub fn check_folder_links(&self) -> Result<LinkCounts> {
+        self.count_links(true, keys::dentries_of, |value| {
+            let kind = DentryRecord::decode(value)?.kind;
+            Ok(u64::from(kind == record::Kind::Dir))
+        })
+    }
+
+    /// `nlink` of the inodes that are directories, or are none, against the sum
+    /// of `links` over the entries in `range_of` the inode.
+    fn count_links(
+        &self,
+        directories: bool,
+        range_of: fn(u64) -> keys::KeyRange,
+        links: fn(&[u8]) -> Result<u64>,
+    ) -> Result<LinkCounts> {
+        let of_itself = if directories { 2 } else { 0 };
         let range = keys::whole_range(keys::RANGE_INODE);
         let mut out = LinkCounts::default();
         let mut cursor = self.tree.cursor_at(&self.root, range.start())?;
@@ -426,24 +447,24 @@ impl<S: NodeStore> TreeReader<S> {
                 bail!("a non-inode key inside the inode range");
             };
             let attrs = match InodeRecord::decode(value) {
-                Ok(rec) if rec.attrs.kind != record::Kind::Dir => rec.attrs,
+                Ok(rec) if (rec.attrs.kind == record::Kind::Dir) == directories => rec.attrs,
                 _ => {
                     cursor.next()?;
                     continue;
                 }
             };
             out.checked += 1;
-            let names_range = keys::names_of(ino);
+            let entries = range_of(ino);
             let mut names = 0u64;
-            let mut names_cursor = self.tree.cursor_at(&self.root, names_range.start())?;
-            while let Some((name_key, _)) = names_cursor.entry()? {
-                if !name_key.starts_with(names_range.prefix()) {
+            let mut entry = self.tree.cursor_at(&self.root, entries.start())?;
+            while let Some((entry_key, value)) = entry.entry()? {
+                if !entry_key.starts_with(entries.prefix()) {
                     break;
                 }
-                names += 1;
-                names_cursor.next()?;
+                names += links(value)?;
+                entry.next()?;
             }
-            if names != u64::from(attrs.nlink) {
+            if names + of_itself != u64::from(attrs.nlink) {
                 out.violations += 1;
                 if out.first.len() < DENTRY_VIOLATIONS_KEPT {
                     out.first.push(LinkCountViolation {

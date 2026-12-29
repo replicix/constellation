@@ -139,6 +139,16 @@ pub async fn open_backend_described_with(
     }
 }
 
+/// Refuses a local backend that is not there. Opening one makes the folder,
+/// which a command that only reads must not do.
+pub fn refuse_missing_folder(url: &str) -> Result<()> {
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    if !path.starts_with("s3://") && !std::path::Path::new(path).is_dir() {
+        bail!("there is no folder {path:?}");
+    }
+    Ok(())
+}
+
 /// Refuses an `s3://` URL with a user name or password in the bucket's place.
 ///
 /// # Errors
@@ -774,6 +784,21 @@ impl ObjectStore for CountingStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opening a local bucket makes its folder; a command that only reads asks first.
+    #[test]
+    fn a_missing_folder_is_refused_and_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("there");
+        std::fs::create_dir(&there).unwrap();
+        let missing = dir.path().join("missing");
+        for scheme in ["", "file://"] {
+            refuse_missing_folder(&format!("{scheme}{}", there.display())).unwrap();
+            refuse_missing_folder(&format!("{scheme}{}", missing.display())).unwrap_err();
+        }
+        assert!(!missing.exists());
+        refuse_missing_folder("s3://bucket/prefix").unwrap();
+    }
 
     /// An answer — a 404 included — is progress; a transport failure is
     /// not.

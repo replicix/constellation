@@ -568,12 +568,20 @@ impl Meta {
     /// full rebuild (`cli::mtree_publish::rebuild_root`) walks.
     #[allow(clippy::type_complexity)]
     pub fn ns_dump_at(&self, r: &impl Readable) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MetaError> {
-        let mut out = Vec::new();
-        for guard in r.iter(&self.ns) {
+        self.ns_from_at(r, &[]).collect()
+    }
+
+    /// Every `ns` entry from the key `start` on, in key order, read as it is
+    /// asked for.
+    pub fn ns_from_at(
+        &self,
+        r: &impl Readable,
+        start: &[u8],
+    ) -> impl Iterator<Item = Result<(Vec<u8>, Vec<u8>), MetaError>> {
+        r.range(&self.ns, start.to_vec()..).map(|guard| {
             let (k, v) = guard.into_inner()?;
-            out.push((k.to_vec(), v.to_vec()));
-        }
-        Ok(out)
+            Ok((k.to_vec(), v.to_vec()))
+        })
     }
 
     /// Sorted debug dump of the replicated namespace (`ns`'s inodes with

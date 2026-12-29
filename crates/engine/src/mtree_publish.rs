@@ -1230,7 +1230,7 @@ fn parse_vector(s: &str) -> Option<Vector> {
 /// may point at a *local* blob and must be re-placed against the
 /// *published* hasher; everything else copies verbatim (`value` is
 /// already known present).
-fn republish_present(
+pub(crate) fn republish_present(
     meta: &Meta,
     snap: &fjall::Snapshot,
     view: &LogPrefixView,

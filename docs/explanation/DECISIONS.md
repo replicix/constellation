@@ -13448,3 +13448,46 @@ shows the request as done, but only that node has the new name. The version befo
 the same rename and lists nothing.
 
 **Rejected**: refusing the holder (it would stand still).
+
+## ADR-145: A commit is checked against the log, not against a node
+
+**Status**: decided on 2026-12-29.
+
+**Context**: `fsck` compares a metadata commit with the replica of the node it
+runs on. A node whose view is wrong publishes a commit that is just as wrong,
+and finds it right. Other nodes and snapshots start from that commit.
+
+**Decision**: `fsck --from-log` takes nothing from a node or from a commit. It
+replays the log from segment 1 up to the position that the commit names into an
+empty store in a folder of its own, by the same step as every node that starts
+from the log, and compares the result with the commit's tree, entry by entry.
+
+- It only reads: the store it gets refuses every PUT, copy and DELETE. It takes
+  no lease, registers no node and does not talk to a daemon, so it can run while
+  nodes work. Commits and segments are never replaced, so what it reads stays.
+- "Different" and "can't be checked" are separate results. If a segment is
+  missing or can't be read, nothing is said about the part before it.
+- Times are a result of their own. The times of the top folder are not compared
+  if nothing else of it differs: a store gives it the time at which it was made,
+  and the log does not have that.
+- Changes to files that the log never had are listed and don't change the
+  result: every node skips them in the same way.
+- Whether the parts of the commit fit each other is a result of its own: a wrong
+  number of links can be the log's by chance, and then nothing differs.
+- The commit's log facts (answered requests, floors, delegations) are not
+  compared yet, and the output says so.
+
+**Consequences**: a check reads the whole history, one GET for each segment, and
+the commit's tree, about three GETs for every 100 files. It needs local space for
+the metadata, about 0.8 GB for a million files. The comparison keeps no list of
+files or of differences. Memory still grows a little with the number of files;
+what holds it was not looked into: at most 176 MB with 100,000 files, 775 MB with
+a million and 986 MB with three million. These numbers are from a bucket in a
+local folder. Against real S3 a check takes longer, because the tree is read one
+request after another; that was not measured. It shows that a commit is wrong, not why, and
+repairs nothing.
+
+**Rejected**: starting from an older commit (it can be wrong too); comparing with
+another node's replica (it can have started from the wrong commit); building the
+whole tree again and comparing hashes (it holds everything in memory and names no
+files).

@@ -20,8 +20,8 @@ mod umount;
 // them here keeps every `crate::<module>::…` path in this crate as it was.
 use constellation_engine::manager::{self, Manager};
 use constellation_engine::{
-    atime, backend, cto, doctor, e2e_pin, fsck, gc, lease, locks, log_buffer, registry, shipper,
-    target, writeback,
+    atime, backend, cto, doctor, e2e_pin, fsck, gc, lease, locks, log_buffer, logcheck, registry,
+    shipper, target, writeback,
 };
 
 use anyhow::{bail, Context, Result};
@@ -610,6 +610,21 @@ enum Command {
         state_dir: Option<PathBuf>,
         #[arg(long)]
         repair: bool,
+        /// Compare a metadata commit with the log, replayed from its first segment,
+        /// instead. Reads only the bucket and changes nothing. Exit code: 0 the same,
+        /// 10 different, 11 only times differ, 12 not checkable, 13 as the log but
+        /// inconsistent in itself, 1 no result.
+        #[arg(long, conflicts_with_all = ["repair", "state_dir"])]
+        from_log: bool,
+        /// The commit to check; the newest one by default.
+        #[arg(long, requires = "from_log", value_name = "N")]
+        commit: Option<u64>,
+        /// Where to put the check's temporary folder; the system's by default.
+        #[arg(long, requires = "from_log", value_name = "DIR")]
+        work_dir: Option<PathBuf>,
+        /// List this many differences. All are counted.
+        #[arg(long, requires = "from_log", value_name = "K", default_value_t = 100)]
+        max_differences: usize,
     },
     /// Repair verbs for a running mount (plan 30 §M4).
     Repair {
@@ -2673,9 +2688,29 @@ fn run() -> Result<()> {
             s3,
             state_dir,
             repair,
+            from_log,
+            commit,
+            work_dir,
+            max_differences,
         } => {
             let t = resolve(&target)?;
             let s3 = target::s3_url(s3, &t)?;
+            if from_log {
+                let pin = e2e_pin::PinTarget::for_target(&t, &s3);
+                let check = check_from_log(&s3, &pin, commit, work_dir, max_differences);
+                let code = match rt.block_on(check) {
+                    Ok(report) => {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                        eprintln!("{}", report.summary());
+                        report.exit_code()
+                    }
+                    Err(error) => {
+                        eprintln!("The check did not finish: {error:#}. No result. Run it again.");
+                        1
+                    }
+                };
+                std::process::exit(code);
+            }
             let dir = target::state_dir_opt(state_dir, &t);
             let pin = e2e_pin::PinTarget::for_target(&t, &s3);
             let report = rt.block_on(run_fsck_cli(&s3, &pin, dir, repair))?;
@@ -4048,6 +4083,43 @@ async fn without_daemon<T, F: std::future::Future<Output = Result<T>>>(
         }
     }
     result
+}
+
+/// `fsck --from-log`. Apart from everything else `fsck` does: no state directory,
+/// no daemon, and nothing written to the bucket.
+async fn check_from_log(
+    s3: &str,
+    pin: &e2e_pin::PinTarget,
+    commit: Option<u64>,
+    work_dir: Option<PathBuf>,
+    max_differences: usize,
+) -> Result<logcheck::Report> {
+    backend::refuse_missing_folder(s3)?;
+    let backend = constellation_engine::guard::read_only(backend::open_backend(s3).await?);
+    let fsmeta = ChunkStore::new(backend.clone()).load_fs().await?;
+    let pin = e2e_pin::check(pin, &fsmeta)?;
+    let keys = if fsmeta.e2e {
+        let secret = passphrase("CONSTELLATION_PASSPHRASE", "Filesystem passphrase: ")?;
+        Some(fsmeta.unlock(&secret)?)
+    } else {
+        None
+    };
+    pin.confirm(keys.as_deref())?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            // (Its folder is deleted before the command ends.)
+            let _ = stop.send(true);
+        }
+    });
+    let options = logcheck::Options {
+        commit,
+        work_dir,
+        max_differences,
+        stop: stopped,
+        progress: Box::new(|line| eprintln!("{line}")),
+    };
+    logcheck::run(backend, keys, options).await
 }
 
 async fn run_fsck_cli(
@@ -5723,6 +5795,43 @@ mod target_tests {
         WholeFsOr(&'static str),
     }
     use Takes::*;
+
+    /// `--from-log` never writes, so it has nothing to do with a repair or a
+    /// node's state, and its options mean nothing without it.
+    #[test]
+    fn fsck_from_log_goes_with_its_own_options_only() {
+        for (args, fits) in [
+            ("--from-log", true),
+            (
+                "--from-log --commit 3 --work-dir /tmp --max-differences 5",
+                true,
+            ),
+            ("--from-log --repair", false),
+            ("--from-log --state-dir /s", false),
+            ("--commit 3", false),
+            ("--work-dir /tmp", false),
+            ("--max-differences 5", false),
+            ("", true),
+            ("--repair --state-dir /s", true),
+        ] {
+            let command = ["constellation", "fsck", "myfs"].into_iter();
+            let parsed = Cli::try_parse_from(command.chain(args.split_whitespace()));
+            assert_eq!(parsed.is_ok(), fits, "{args:?}");
+        }
+    }
+
+    /// A bucket that is not there is an error, and is not made.
+    #[test]
+    fn fsck_from_log_does_not_make_a_missing_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("bucket");
+        let url = format!("file://{}", bucket.display());
+        let pin = e2e_pin::PinTarget::for_target(&target::Target::Raw("fs".into()), &url);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(check_from_log(&url, &pin, None, None, 1))
+            .unwrap_err();
+        assert!(!bucket.exists());
+    }
 
     /// Every command with a TARGET (written `@`).
     const COMMANDS: &[(&str, Takes)] = &[

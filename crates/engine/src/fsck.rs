@@ -360,7 +360,7 @@ async fn check_metadata_objects(
 ///
 /// When no commit matches the replica's vector the comparison is simply
 /// not meaningful yet, and is skipped rather than reported.
-async fn check_metadata_tree(
+pub(crate) async fn check_metadata_tree(
     logs: &LogStore,
     meta: &Arc<Meta>,
     state_dir: Option<&std::path::Path>,

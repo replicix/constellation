@@ -53,6 +53,7 @@ mod local_dir;
 mod lock_lane;
 pub mod locks;
 pub mod log_buffer;
+pub mod logcheck;
 pub mod manager;
 mod mount_adopt;
 pub mod mount_record;
