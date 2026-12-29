@@ -3335,6 +3335,17 @@ impl Meta {
         Ok(())
     }
 
+    fn tenure_of_a_drop_without_its_row(&self, seq: u64) -> u64 {
+        let epoch = self.holder_epoch();
+        tracing::error!(
+            seq,
+            epoch,
+            "a decided drop is acknowledged without its transaction's row: its epoch is a guess, \
+             and a change that is run again could count as dropped. Report this"
+        );
+        epoch
+    }
+
     /// The place of the drop at journal seq `seq`, as [`super::dropped::drops_of`] has it.
     fn place_of_drop_tx(&self, r: &impl Readable, seq: u64) -> Result<(u64, u64), MetaError> {
         let before = seq.checked_sub(1).map(journal::seq_key);
@@ -3350,7 +3361,7 @@ impl Meta {
         // (Without the transaction's row only in tests, whose acknowledgement by position has
         // taken it out already: it is of this tenure.)
         let head = super::local::get_journal_tx_head(r, self, seq)?;
-        let epoch = head.map_or_else(|| self.holder_epoch(), |head| head.epoch);
+        let epoch = head.map_or_else(|| self.tenure_of_a_drop_without_its_row(seq), |h| h.epoch);
         Ok((epoch, seq))
     }
 
@@ -4794,6 +4805,18 @@ mod tests {
             tx.insert(&meta.local, drop_plan_key(100), stored.clone());
             tx.commit().unwrap();
             drop(meta);
+            let rows = || -> Vec<(Vec<u8>, Vec<u8>)> {
+                let db = fjall::SingleWriterTxDatabase::builder(dir.path())
+                    .open()
+                    .unwrap();
+                let local = db.keyspace("local", Default::default).unwrap();
+                let rows = db.read_tx().iter(&local).map(|guard| {
+                    let (k, v) = guard.into_inner().unwrap();
+                    (k.to_vec(), v.to_vec())
+                });
+                rows.collect()
+            };
+            let before = rows();
             let reopened = Meta::open(dir.path()).map(drop);
             if opens {
                 reopened.unwrap();
@@ -4803,6 +4826,7 @@ mod tests {
                     why.contains("`repair drop-held` of inode(s) [100]"),
                     "{why}"
                 );
+                assert_eq!(rows(), before, "nothing was changed");
             }
         }
     }
