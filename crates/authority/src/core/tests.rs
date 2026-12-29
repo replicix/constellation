@@ -70389,6 +70389,73 @@ mod deleg_group {
         assert_eq!(root_ask(&stream_tick(d, r)), None, "{how}");
     }
 
+    /// A delegate has a request of its own to run again whose outcome may have been trimmed. It
+    /// does not, and says so in its stream: from then on the root, and the log, know that nobody
+    /// runs it.
+    #[test]
+    fn a_delegate_refuses_a_trimmed_request_and_the_root_hears_it() {
+        let (mut d, mut r, breq, tip, _, dir) = parked_pair();
+        let out = the_backup_holds(&mut r, breq, tip);
+        let out = deliver(&mut d, 1, &out);
+        assert!(answer_to_2(&out, 500).is_some(), "setup: {out:?}");
+        let rid = rid_of(2, 5);
+        // (The delegate was loaded from a commit, and the log's floor is past the request.)
+        d.meta.begin_bootstrap().unwrap();
+        d.meta.finish_bootstrap().unwrap();
+        let floor = LogRecord::RequesterFloor {
+            node: 2,
+            incarnation: rid.incarnation,
+            floor: 5,
+            pins: Vec::new(),
+        };
+        Replica::apply_segment(&d.meta, 2, 1, 0, &[], &[], &[floor]).unwrap();
+        assert!(d.meta.outcome_trimmed(rid).unwrap(), "setup");
+
+        // (Node 2 replays it from its journal: any other copy below the floor is fenced.)
+        let mut out = d.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(501),
+                rid,
+                op: MutateOp::Create {
+                    parent: dir,
+                    name: "again".into(),
+                    ino: d.meta.allocate_ino(dir).unwrap(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                },
+                acked_through: 0,
+                deps: constellation_meta::Position::ZERO,
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 7,
+                touched_gen: 0,
+                inbox_ever: false,
+                echo: None,
+                df: crate::event::DoubtFence {
+                    from_journal: true,
+                    ..Default::default()
+                },
+            },
+        });
+        out.extend(d.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: Vec::new(),
+        }));
+        assert!(batch(&out).is_some(), "sent to the root: {out:?}");
+        deliver(&mut r, 3, &out);
+        assert!(r.meta.unvouched(rid).unwrap(), "the root has the row");
+        for h in [&d, &r] {
+            assert!(h.meta.lookup(dir, "again").unwrap().is_none(), "not run");
+        }
+        let rows = MetaStore::take_journal(&r.meta, usize::MAX).unwrap();
+        let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
+        r.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+        assert!(r.meta.unvouched_in_log(rid).unwrap());
+    }
+
     /// ADR-41 liveness, case 1 (a lost push; fable review S1): the root's
     /// unsolicited acknowledgement of the commit is one-way, and one dropped
     /// on a link blip is never sent again: the delegate had nothing to send
@@ -140898,3 +140965,6 @@ fn b0_an_answered_change_of_the_dead_roots_own_is_not_dropped_in_silence() {
 fn b35_an_answered_change_of_a_third_nodes_request_is_not_dropped_in_silence() {
     an_answered_change_no_tail_carries(3);
 }
+
+#[path = "unvouched_tests.rs"]
+mod unvouched;

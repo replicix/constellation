@@ -365,7 +365,7 @@ impl Meta {
     /// [`Self::journal_unvouched`] as the next transaction of delegation
     /// stream `gen`; returns the stream's index after it.
     pub fn delegate_unvouched(&self, rid: Rid, gen: u64) -> Result<u64, MetaError> {
-        let _d = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+        let _d = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
         self.journal_unvouched(rid)?;
         self.delegate_idx(gen)
     }

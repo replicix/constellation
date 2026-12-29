@@ -571,7 +571,7 @@ pub(crate) struct PendingDelegate {
     /// [`PendingDelegate::set_release`] sets it, and only after checking
     /// the records, so no caller can mark a row that carries an op.
     release_only: bool,
-    /// The row runs no op (a refusal, a cut), so it rests on nothing
+    /// The row runs no op (a refusal, a cut, an `Unvouched`), so it rests on nothing
     /// (`Meta::check_stream_premise_at_write`); the gate fence holds for it.
     /// Private, as `release_only`: [`PendingDelegate::set_without_op`].
     without_op: bool,
@@ -597,7 +597,7 @@ impl PendingDelegate {
     }
 
     /// [`Self::set`] for this node's own row of the stream that runs no op:
-    /// a refusal or a cut.
+    /// a refusal, a cut, or that a trimmed request is not run again.
     pub(crate) fn set_without_op(gen: u64, deps: crate::session::Position) -> PendingDelegateGuard {
         PENDING_DELEGATE.with(|c| {
             c.set(Some(PendingDelegate {

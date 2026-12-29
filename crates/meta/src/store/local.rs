@@ -1013,8 +1013,8 @@ impl Meta {
             }
         }
         // ADR-55: no op runs in a stream on another delegate's row that only
-        // this root's journal holds (a refusal, a release or a cut runs
-        // none). Here, whoever executes it.
+        // this root's journal holds (a refusal, a release, a cut or an
+        // `Unvouched` runs none). Here, whoever executes it.
         if let Some(d) = journal::PendingDelegate::peek() {
             if d.idx.is_none() && !d.runs_no_op() {
                 journal::PendingLocalOp::with(|op| {
