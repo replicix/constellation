@@ -339,8 +339,8 @@ acknowledgement of the manifest means is set per filesystem:
   `O_DSYNC`, `--fsync-mode s3` and a cluster lock's release always act
   as `through`. Meant for bulk imports (`tar x`, `rsync`); `constellation
   write-mode` switches a running mount.
-- `--fsync-mode local` (default): `fsync()` forces the node's metadata
-  store to disk. `--fsync-mode s3`: `fsync()` also waits until the inode's
+- `--fsync-mode local` (default): `fsync()` forces the node's own metadata
+  store to disk, not the holder's. `--fsync-mode s3`: `fsync()` also waits until the inode's
   chunks and records are in the bucket, and every write this node was
   answered for by another sequencer (a sticky or designated holder, a placed
   delegate, the root, its backup group included) is in the log it applied,
@@ -2437,7 +2437,8 @@ per-topology table.*
 | `fs create --ack-policy s3` | `S3` (Layer C) | one S3 round trip per group commit | nothing lost | nothing lost | detection + one CAS with P2P; the TTL without |
 
 "Nothing lost" is the single-failure contract: any failure of one machine,
-power included. A power loss of the holder and every backup together can
+power included ([known fault](DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it):
+a holder that lost power and starts again before a backup has taken over). A power loss of the holder and every backup together can
 lose `Backup`-acknowledged writes of the last seconds (so can one of the holder
 and one backup, if that backup takes over before another answers it); `ack=s3` (or
 `fsync()` with `--fsync-mode s3`, which also waits for writes this node

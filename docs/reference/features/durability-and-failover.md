@@ -122,10 +122,10 @@ survives before its segment is in the bucket:
 | Policy | Survives | Can be lost |
 |---|---|---|
 | `Local` | everything short of losing the bucket for a forwarded op (the holder answers it once its segment is in the bucket, plan 43 C2); a holder process crash for its own clients' writes | the holder's *own* clients' unshipped writes, if the holder machine loses power or its kernel crashes (they are lost together with the clients that wrote them) |
-| `Backup` | the rows: any failure of the holder (process, kernel, power), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | file content closed under `--write-mode back` and not uploaded yet, with the disk of the node that wrote it; and writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. Also if **one** backup loses power and takes over while the holder and the other backups are silent, or answer late: it cannot tell that the end of its copy is missing, and the holder and the others drop their rows that are not in the bucket yet when its takeover is in the log. The holder need not have lost power, being off is enough; [the order in which the nodes start](#after-a-power-cut-which-node-to-start-first) decides. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
+| `Backup` | the rows: any failure of the holder (process, kernel, power; [known fault](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it): not if it lost power and starts again before a backup has taken over), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | file content closed under `--write-mode back` and not uploaded yet, with the disk of the node that wrote it; and writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. Also if **one** backup loses power and takes over while the holder and the other backups are silent, or answer late: it cannot tell that the end of its copy is missing, and the holder and the others drop their rows that are not in the bucket yet when its takeover is in the log. The holder need not have lost power, being off is enough; [the order in which the nodes start](#after-a-power-cut-which-node-to-start-first) decides. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
 | `S3` | everything short of losing the bucket | nothing |
 | `Final` (a sticky holder, a designee, the root's own stream; `ack=local`) | everything for another node's writes (answered from the bucket or an epoch group); a holder process crash for its own clients' writes | the holder's own clients' unshipped writes, if its machine loses power or its kernel crashes (they were answered from the OS buffers) |
-| `Hold` (a continuation epoch of two or more members) | the owner's failure (a member holds the row; not the content of a file it wrote since that file's last `fsync`, see [Known limits](#known-limits)) | the owner and the members losing power together (handled by backuploss: the write is reported lost, never wrong) |
+| `Hold` (a continuation epoch of two or more members) | the owner's failure (a member holds the row; not the content of a file it wrote since that file's last `fsync`, see [Known limits](#known-limits)) | [known fault](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it): changes that the owner's disk had not written when its power went, if it starts again ([fsync during an S3 outage](#fsync-during-an-s3-outage)); the owner and the members losing power together (handled by backuploss: the write is reported lost, never wrong) |
 | `Final` (a continuation epoch of one member) | as `Final` above for its own clients' writes | another node's writes are not answered until the hold ends |
 
 **Commands.** `snapshot create`, `delete`, `hold` and `release`, `clone`,
@@ -141,7 +141,8 @@ names the command that shows which. Repeating the command waits for the same
 row.
 
 Plan 30 §3's "nothing lost" for `Backup` is the single-failure
-contract: one machine, whatever happens to it. Use `ack_policy = s3`, or
+contract: one machine, whatever happens to it ([known fault](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it):
+a holder that lost power and starts again before a backup has taken over). Use `ack_policy = s3`, or
 `fsync()` with `--fsync-mode s3` (which also waits for writes this node
 forwarded), for writes that must survive a
 correlated power loss.
@@ -1242,6 +1243,15 @@ the same in every mode:
   on without S3, its writes as durable as their nodes; an `fsync` asks for
   more than that. Until plan 39b a `--fsync-mode local` `fsync` returned
   there with the chunks only on this node.
+- **Known fault: a power cut of the holder during an outage can lose a change that was
+  `fsync`ed on another node** (`--fsync-mode local`). That `fsync` forces its own
+  node's store to disk, not the holder's journal, which gives the change its number. A
+  holder that lost the end of its journal and starts again uses those numbers for new
+  changes. The node that takes the lease over later then drops the old change, and
+  nothing names it: not the log, not `status`, not `kept-aside`. `--fsync-mode s3`
+  returns only once the change is in the bucket, so it waits until the outage is over
+  (not tested for this case). See fault 5 in
+  [ADR-144](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it).
 - **`fsync` of a directory** (`fsyncdir`) is the same barrier for its
   entries: their mutations committed, the local store synced, under
   `--fsync-mode s3` the journal shipped and the writes forwarded to this
@@ -1847,7 +1857,8 @@ promises cannot gate it. Epochs are kept away from such leases instead:
   seconds; so can one of a single backup, if that backup takes over while the
   holder is down and before another backup answers it
   ([which node to start first](#after-a-power-cut-which-node-to-start-first)). Any single machine's failure
-  cannot. Safety state (promises,
+  cannot ([known fault](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it):
+  a holder that lost power and starts again before a backup has taken over). Safety state (promises,
   seals, epoch state) is synced and survives it (see
   [What "on disk" means](#what-on-disk-means)).
 - One backup survives one failure. Two failures inside one backup's

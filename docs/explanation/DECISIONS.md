@@ -13406,10 +13406,13 @@ a mount.
    program that asks again is told that it succeeded (the first was seen on a mount, the
    others in tests). A metadata commit carries the mark to nodes that start from it (by
    reading).
-5. A power cut during an S3 outage can also lose an answered change, even one that an
-   `fsync` had confirmed, when another node takes the lease over afterwards: that node had
-   the change from the stream only, not as a backup's row, and drops it for the new one
-   under the same number. The kept changes don't name it, nor does `status`.
+5. A power cut during an S3 outage can also lose an answered change when another node takes
+   the lease over afterwards. In an outage the answer goes out once one member's store has
+   the change. The members have it from the stream only, not as a backup's row; the node
+   that takes over drops it for the new one under the same number, or never had it. The
+   kept changes don't name it, nor does `status`. An `fsync` on a node that is not
+   the holder doesn't protect against this: it doesn't force the holder's journal to disk
+   (files lost after such an `fsync` were seen on this version and on the one before).
 
 In the runs with the first two: after that node had taken over and published, a node
 that started from the bucket showed the extra files too, lacked two files that a lost
