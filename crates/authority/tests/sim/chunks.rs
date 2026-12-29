@@ -237,9 +237,13 @@ impl ChunkWorld {
     /// What says, when `node` ships a row, that S3 has its chunks
     /// (`store::ship_gate`).
     pub fn gate(self: &Arc<Self>, node: NodeId) -> Arc<dyn ShipGate> {
-        let world = self.clone();
+        // (The store that has the gate is in `metas`: a strong reference here would keep every
+        // store of the run open, with its threads and files.)
+        let world = Arc::downgrade(self);
         Arc::new(TestGate(move |hash: &ChunkHash| {
-            world.in_s3(hash) && world.proven_at(node)
+            world
+                .upgrade()
+                .is_some_and(|world| world.in_s3(hash) && world.proven_at(node))
         }))
     }
 
