@@ -2653,11 +2653,18 @@ fn a_number_given_again_after_a_power_loss_deletes_no_change() {
 fn a_change_of_another_length_under_a_stored_number_is_found() {
     type Spans = &'static [(u64, u64)];
     // (Stored; new in the log, the number that it ends at; stored after.)
-    let cases: [(&str, Spans, Spans, u64, Spans); 5] = [
+    let cases: [(&str, Spans, Spans, u64, Spans); 6] = [
         ("longer", &[(3, 7), (8, 8)], &[(3, 4)], 4, &[]),
         ("shorter", &[(3, 4), (5, 6), (7, 7)], &[(3, 5)], 5, &[]),
         ("begins below", &[(3, 5), (6, 6)], &[(4, 4)], 4, &[]),
         ("ahead", &[(3, 4), (5, 7), (8, 8)], &[(5, 6)], 2, &[(3, 4)]),
+        (
+            "twice",
+            &[(3, 4), (5, 6), (7, 8)],
+            &[(3, 4), (7, 7)],
+            4,
+            &[],
+        ),
         (
             "between",
             &[(3, 4), (7, 8)],
@@ -2678,10 +2685,6 @@ fn a_change_of_another_length_under_a_stored_number_is_found() {
         let old: Vec<BackupTx> = logged.iter().cloned().chain(old).collect();
         assert!(b.meta.backup_append(1, &old).is_ok());
         let new: Vec<BackupTx> = new.iter().map(|s| span(*s, 100 + s.0)).collect();
-        let sent = || logged.iter().chain(&new);
-        let rows: Vec<u64> = sent().flat_map(|t| t.first..=t.last).collect();
-        let records: Vec<LogRecord> = sent().flat_map(|t| t.records.clone()).collect();
-        let segment = crate::segment::encode(1, 1, through, &rows, &[], &records).unwrap();
         b.meta
             .set_backup_role(constellation_meta::BackupRole {
                 holder: 1,
@@ -2690,10 +2693,15 @@ fn a_change_of_another_length_under_a_stored_number_is_found() {
             })
             .unwrap();
         restart(&mut b);
-        let now = b.clk();
-        b.core
-            .apply_incoming(now, 1, &segment, &b.meta, &mut Vec::new())
-            .unwrap();
+        for (seq, txs, through) in [(1, &logged[..], 2), (2, &new[..], through)] {
+            let rows: Vec<u64> = txs.iter().flat_map(|t| t.first..=t.last).collect();
+            let records: Vec<LogRecord> = txs.iter().flat_map(|t| t.records.clone()).collect();
+            let segment = crate::segment::encode(1, 1, through, &rows, &[], &records).unwrap();
+            let now = b.clk();
+            b.core
+                .apply_incoming(now, seq, &segment, &b.meta, &mut Vec::new())
+                .unwrap();
+        }
         let tail = b.meta.backup_tail(1).unwrap();
         let tail: Vec<(u64, u64)> = tail.iter().map(|t| (t.first, t.last)).collect();
         assert_eq!(tail, left, "{case}");
@@ -2706,6 +2714,36 @@ fn a_change_of_another_length_under_a_stored_number_is_found() {
         );
         let found = u64::from(left.len() < stored.len());
         assert_eq!(b.core.stats.numbers_given_again, found, "{case}");
+        if found == 1 {
+            // What a claim would count: `Core::trim_stored` lowers `acked` and `stored` to the log
+            // and the rows that it left, never below them.
+            let reach = left.last().map_or(through, |s| s.1.max(through));
+            assert_eq!(b.core.bk.acked, reach, "{case}");
+            assert!(b.core.bk.stored <= reach, "{case}: {}", b.core.bk.stored);
+        }
+        // What node 2 says that it holds to the present node 1. In the case "ahead":
+        // - the old 3..4 was sent by the bring-up before node 1's power cut;
+        // - node 1 has another change under 3 and 4 now, which it holds back (so it shipped its
+        //   new 5 ahead, with an end of 2) and has not sent;
+        // - so node 2 may say 2 and not 4, though it stores the old 3..4: that counts for a
+        //   claim only, as a change that was confirmed once.
+        // `Core::on_backup_append` answers `min(acked, counted)`; `counted` rises only with rows of
+        // this bring-up and what the log has. The flag ("count again from here") is not set: this
+        // append begins right after what is counted.
+        let said = send(&mut b, 2, through + 1, Vec::new(), through);
+        assert_eq!(
+            said,
+            Some((through, false)),
+            "{case}: only what the log has"
+        );
+        if left.contains(&(3, 4)) {
+            // Now it sends that change: 4 is said, and it is the present one that is stored.
+            let present = span((3, 4), 203);
+            let said = send(&mut b, 2, 3, vec![present.clone()], through);
+            assert_eq!(said.map(|s| s.0), Some(4), "{case}");
+            assert_eq!(b.meta.backup_tail(1).unwrap(), [present], "{case}");
+            assert_eq!(aside_of_node_1(&b, &numbers), numbers, "{case}");
+        }
     }
 }
 
@@ -2775,6 +2813,68 @@ fn aside_of_node_1(b: &Harness, requests: &[u64]) -> Vec<u64> {
     };
     let there = |seq: &u64| kept.contains(&rid(*seq));
     requests.iter().copied().filter(there).collect()
+}
+
+/// Node 1 says that it shipped 3 and 4 again. That hides none of the old rows, though node 2
+/// can't count them by what it stored in this bring-up: only they tell, once the segment is here,
+/// that the old 5 is of the journal that node 1 lost.
+#[test]
+fn the_holders_word_hides_no_old_row_that_is_not_counted() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        /// Not shown yet that the tail continues the log.
+        Unproven,
+        /// The old 5 lies past a gap between the stored rows.
+        PastGap,
+        /// The new 5 waits for 3 and 4, and node 2, which leaves, will not store it.
+        Leaves,
+        /// An append with a lower word arrives after it. Only the old 2 tells: 3 and 4 were a
+        /// hole.
+        Overtaken,
+    }
+    use crate::core::backup::HoldProof::{Joined, Unproven};
+    for (case, numbers, hold) in [
+        (Case::Unproven, vec![3, 4, 5], Unproven),
+        (Case::PastGap, vec![1, 2, 3, 5], Joined),
+        (Case::Leaves, vec![1, 2, 3, 4, 5], Joined),
+        (Case::Overtaken, vec![1, 2, 5], Joined),
+    ] {
+        let mut b = Harness::new(2);
+        let mut old: Vec<BackupTx> = numbers.iter().map(|n| create_at(*n, *n)).collect();
+        if case == Case::Overtaken {
+            old.insert(2, hole(3, 4));
+        }
+        b.meta.backup_append(1, &old).unwrap();
+        let role = constellation_meta::BackupRole {
+            holder: 1,
+            epoch: 1,
+            config_version: 2,
+        };
+        b.meta.set_backup_role(role).unwrap();
+        restart(&mut b);
+        assert_eq!(b.core.bk.hold, hold, "{case:?}: setup");
+        if case == Case::Leaves {
+            send(&mut b, 2, 5, vec![create_at(5, 105)], 0);
+            assert_eq!(b.core.bk.held.len(), 1, "setup: 5 waits");
+            b.core.dl.unmounting = true;
+        }
+        send(&mut b, 2, 5, Vec::new(), 4);
+        let mut new = [1, 2, 103, 104];
+        if case == Case::Overtaken {
+            new[1] = 102;
+            send(&mut b, 2, 3, vec![create_at(3, 103)], 2);
+        }
+        let txs = (1..).zip(new).map(|(n, request)| create_at(n, request));
+        let records: Vec<LogRecord> = txs.flat_map(|t| t.records).collect();
+        let segment = crate::segment::encode(1, 1, 4, &[1, 2, 3, 4], &[], &records).unwrap();
+        let now = b.clk();
+        b.core
+            .apply_incoming(now, 1, &segment, &b.meta, &mut Vec::new())
+            .unwrap();
+        assert_eq!(b.meta.backup_tail(1).unwrap(), [], "{case:?}");
+        let lost: Vec<u64> = numbers.into_iter().filter(|n| !new.contains(n)).collect();
+        assert_eq!(aside_of_node_1(&b, &[1, 2, 3, 4, 5]), lost, "{case:?}");
+    }
 }
 
 /// What is stored above a row that the log merely lacks stays: the segment has no change under
