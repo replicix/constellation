@@ -2506,6 +2506,34 @@ impl Engine {
     /// each by its path and why. After `stall` without a file published, the
     /// rest is named untried ([`View::publish_left`]).
     pub fn publish_left(&self, view: Option<u64>, stall: Duration) -> Vec<String> {
+        self.publishing_views()
+            .iter()
+            .filter(|v| view.is_none_or(|id| id == v.id()))
+            .flat_map(|v| v.publish_left(stall))
+            .collect()
+    }
+
+    /// The files whose writes could not be published, of every open view, at most
+    /// `most` of them.
+    pub(crate) fn failed_files(
+        &self,
+        most: usize,
+    ) -> Vec<constellation_control::proto::types::UnpublishedFile> {
+        let mut files = Vec::new();
+        for view in self.publishing_views() {
+            files.extend(view.failed_files(most - files.len()));
+        }
+        files
+    }
+
+    pub(crate) fn failed_count(&self) -> u64 {
+        self.publishing_views()
+            .iter()
+            .map(|v| v.failed_count())
+            .sum()
+    }
+
+    fn publishing_views(&self) -> Vec<Arc<View>> {
         let mut open = self.lifecycle.open_views();
         {
             // (An ephemeral clone goes with its view, files and all.)
@@ -2516,10 +2544,7 @@ impl Engine {
                     .is_none_or(|o| o.ephemeral_clone.is_none())
             });
         }
-        open.iter()
-            .filter(|v| view.is_none_or(|id| id == v.id()))
-            .flat_map(|v| v.publish_left(stall))
-            .collect()
+        open
     }
 
     /// Another at each start of the engine ([`Self::views`]' ids are not).
@@ -4995,6 +5020,53 @@ mod tests {
         assert_eq!(said, format!("{failed:#}"));
         assert!(said.contains("the writes of 1 file(s): /f ("), "{said}");
         assert!(said.contains("are lost with this process"), "{said}");
+    }
+
+    /// `status` names a file with writes that a close could not publish, and calls them
+    /// pending, until they are out.
+    #[test]
+    fn status_names_the_files_whose_writes_could_not_be_published() {
+        use constellation_meta::MetaStore;
+        let root = tempfile::tempdir().unwrap();
+        let before = constellation_fs_core::types::now_ns() / 1_000_000_000;
+        let (_rt, engine, view) = with_a_file_left(root.path());
+        let control = control(&engine, &view);
+        let status = control.node_status();
+        let line = "1 file(s) whose writes could not be published";
+        assert!(status.pending.contains(line), "{}", status.pending);
+        assert_eq!(status.unshipped.unwrap().unpublished, 1);
+        let [file] = &status.unpublished[..] else {
+            panic!("{:?}", status.unpublished);
+        };
+        assert_eq!((&*file.path, file.size), ("/f", 5000));
+        assert!(!file.error.is_empty());
+        assert!((before..before + 600).contains(&file.since_unix_s));
+
+        // A new version of the whole file needs nothing that is lost.
+        let caller = Caller::root();
+        let (flags, ino) = (OpenFlags::WRITE, {
+            let file = engine.meta().lookup(ROOT_INO, "f").unwrap();
+            file.unwrap().ino
+        });
+        let cx = |kind| OpCtx::new(kind, &caller);
+        let whole = WriteData::Borrowed(&[2; 5000]);
+        let write = cx(OpKind::Write);
+        Blocking::run(|r| view.write(&write, ino, constellation_vfs::Fh(0), 0, whole, flags, r))
+            .unwrap();
+        Blocking::run(|r| {
+            view.flush(
+                &cx(OpKind::Flush),
+                ino,
+                constellation_vfs::Fh(0),
+                constellation_vfs::LockOwner(0),
+                r,
+            )
+        })
+        .unwrap();
+        let status = control.node_status();
+        assert!(!status.pending.contains("published"), "{}", status.pending);
+        assert_eq!(status.unpublished, []);
+        let _ = engine.shutdown();
     }
 
     /// A `leave` is refused with the file's name unless forced, and the shutdown

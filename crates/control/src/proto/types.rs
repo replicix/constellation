@@ -831,6 +831,11 @@ pub struct UnshippedReport {
     /// deleting its state directory deletes them.
     #[serde(default)]
     pub kept: u64,
+    /// Files with writes that a close or an `fsync` could not publish: no other
+    /// node sees them, and they end with this node's process
+    /// (`node.status`: `unpublished`).
+    #[serde(default)]
+    pub unpublished: u64,
 }
 
 impl UnshippedReport {
@@ -851,6 +856,10 @@ pub fn pending_line(unshipped: Option<&UnshippedReport>) -> String {
         (held.replays, "operation(s) to run again"),
         (held.held_for_others, "transaction(s) held for other nodes"),
         (held.awaiting_log, "operation(s) another node answered"),
+        (
+            held.unpublished,
+            "file(s) whose writes could not be published",
+        ),
     ];
     let left: Vec<String> = kinds
         .iter()
@@ -879,14 +888,34 @@ impl std::fmt::Display for UnshippedReport {
         write!(
             f,
             "{} journal rows, {} chunks not uploaded, {} operations to run again, {} \
-             transactions held for other nodes, {} answered operations not in the log yet",
-            self.journal, self.uploads, self.replays, self.held_for_others, self.awaiting_log
+             transactions held for other nodes, {} answered operations not in the log yet, {} files \
+             whose writes could not be published",
+            self.journal,
+            self.uploads,
+            self.replays,
+            self.held_for_others,
+            self.awaiting_log,
+            self.unpublished
         )?;
         match kept_line(self.kept) {
             Some(line) => write!(f, ", {line}"),
             None => Ok(()),
         }
     }
+}
+
+/// A file with writes that this node could not publish
+/// ([`StatusReport::unpublished`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnpublishedFile {
+    /// Its path in the file system (not below the mounted directory).
+    pub path: String,
+    /// The file's length with these writes.
+    pub size: u64,
+    /// When publishing them first failed (Unix time in seconds).
+    pub since_unix_s: i64,
+    /// Why the last try failed.
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -929,6 +958,12 @@ pub struct StatusReport {
     /// The counts behind `pending`. `null`: they could not be read.
     #[serde(default)]
     pub unshipped: Option<UnshippedReport>,
+    /// The files behind `unshipped.unpublished`, at most 100 of them. The writer was told
+    /// (its close or `fsync` failed), or is still waiting. The writes exist in this node's
+    /// process only: a crash loses them. They go out with the next `fsync` of the file, a
+    /// later writer's close, or the unmount.
+    #[serde(default)]
+    pub unpublished: Vec<UnpublishedFile>,
     /// Of `unshipped.held_for_others`: how many rows of an earlier lease holder this node
     /// keeps, by lease epoch, until the log has them. Such a copy goes by itself with the
     /// upload of the node that took the rows over, or with a later takeover. If one
@@ -5357,7 +5392,7 @@ mod tests {
     #[test]
     fn every_unshipped_count_shows_as_pending() {
         type Set = fn(&mut UnshippedReport);
-        let kinds: [(Set, &str); 5] = [
+        let kinds: [(Set, &str); 6] = [
             (|u| u.journal = 7, "7 journal row(s)"),
             (|u| u.uploads = 7, "7 chunk(s) not uploaded"),
             (|u| u.replays = 7, "7 operation(s) to run again"),
@@ -5368,6 +5403,10 @@ mod tests {
             (
                 |u| u.awaiting_log = 7,
                 "7 operation(s) another node answered",
+            ),
+            (
+                |u| u.unpublished = 7,
+                "7 file(s) whose writes could not be published",
             ),
         ];
         let mut all = UnshippedReport::default();

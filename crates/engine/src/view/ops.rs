@@ -162,10 +162,14 @@ macro_rules! admit {
         let _read_cancel = $self.read_cancel_scope($cx);
     };
     // The caller checks the owner fence itself (`fsync`: after `enter!`).
-    ($self:expr, $cx:expr, $r:ident, $admitted:ident, owner_fence_checked_later) => {
+    ($self:expr, $cx:expr, $r:ident, $admitted:ident, owner_fence_checked_later $(, |$code:ident| $refused:expr)?) => {
         let $admitted = match $self.admission.admit($cx) {
             Ok(admitted) => admitted,
             Err(code) => {
+                $({
+                    let $code = code;
+                    $refused
+                })?
                 $r.done(Err(code.into()));
                 return;
             }
@@ -1906,6 +1910,9 @@ impl Vfs for View {
                 }
                 Ok(())
             });
+            if let (true, Err(code)) = (publishes, result) {
+                view.writes.note_left(ino, code);
+            }
             if result == Err(Code::Io) {
                 view.lock_errors_reported(ino, fh);
             }
@@ -2097,6 +2104,9 @@ impl Vfs for View {
         self.note_writer_release(ino, flags);
         if publishes {
             flush_result = self.after_a_writers_close(ino, flush_result);
+            if let Err(code) = flush_result {
+                self.writes.note_left(ino, code);
+            }
         }
         // ADR-92: a write handle of the predecessor process, or the last
         // write handle of a quarantined file: the quarantine may clear.
@@ -2194,10 +2204,15 @@ impl Vfs for View {
             |v, c, r2| { <View as Vfs>::fsync(v, c, ino, fh, level, r2) }
         );
         let _w = self.watch.enter("fsync", ino);
-        admit!(self, cx, r, _admitted, owner_fence_checked_later);
+        admit!(self, cx, r, _admitted, owner_fence_checked_later, |code| {
+            if let Ok(ino) = self.enter_ino(ino) {
+                self.writes.note_left(ino, code);
+            }
+        });
         let ino = enter!(self, ino, r);
         let owner_gate = self.lock_owner_gate(cx, &mut waiter!(cx, r));
         if let Err(code) = owner_gate {
+            self.writes.note_left(ino, code);
             // This `EIO` also reports a discard this description has not
             // reported yet (plan 39 §3.7: once, not again after the fence
             // lifts).
@@ -2214,6 +2229,7 @@ impl Vfs for View {
         let owed = match publish_gate {
             Ok(owed) => owed,
             Err(e) => {
+                self.writes.note_left(ino, e);
                 // As the owner fence's `EIO` above: the report of every
                 // discard this description has not reported yet.
                 if e == Code::Io {
@@ -2224,7 +2240,7 @@ impl Vfs for View {
             }
         };
         let cancel = cx.cancel.cloned();
-        let finish = move |view: &View| match view.fsync_durable(ino, level, cancel) {
+        let durable = move |view: &View| match view.fsync_durable(ino, level, cancel) {
             // This `EIO` is the report of every discard on the file this
             // description has not reported yet — the one its own
             // publication just raised (a commit refused for an ended
@@ -2239,6 +2255,8 @@ impl Vfs for View {
             _ if owed || view.takes_error(ino, fh) => Err(Code::Io),
             result => result,
         };
+        let finish =
+            move |view: &View| durable(view).inspect_err(|code| view.writes.note_left(ino, *code));
         // Plan 39 §3.3: the wait may last an S3 outage, so it runs on the
         // `fsync` pool, never on a frontend worker (the workers must stay
         // free to deliver the interrupt that ends it).
@@ -3147,7 +3165,11 @@ impl Vfs for View {
         // published.
         let mut failed = None;
         for ino in self.writes.pending_inos() {
-            match self.lock_publish_gate(ino, Fh(0), &mut waiter!(cx, r)) {
+            let gate = self.lock_publish_gate(ino, Fh(0), &mut waiter!(cx, r));
+            if let Err(code) = gate {
+                self.writes.note_left(ino, code);
+            }
+            match gate {
                 Ok(_) => {}
                 Err(Code::Io) => {
                     failed.get_or_insert(Code::Io);
@@ -3158,7 +3180,11 @@ impl Vfs for View {
                     return;
                 }
             }
-            match self.flush_inode(ino, true) {
+            let flushed = self.flush_inode(ino, true);
+            if let Err(code) = flushed {
+                self.writes.note_left(ino, code);
+            }
+            match flushed {
                 Ok(()) => {}
                 // Discarded at the flush (the data's stamped grant ended,
                 // or its commit was refused for its token), or a file that is

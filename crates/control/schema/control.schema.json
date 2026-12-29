@@ -11457,6 +11457,14 @@
         "spool": {
           "$ref": "#/$defs/SpoolStatus"
         },
+        "unpublished": {
+          "default": [],
+          "description": "The files behind `unshipped.unpublished`, at most 100 of them. The writer was told\n(its close or `fsync` failed), or is still waiting. The writes exist in this node's\nprocess only: a crash loses them. They go out with the next `fsync` of the file, a\nlater writer's close, or the unmount.",
+          "items": {
+            "$ref": "#/$defs/UnpublishedFile"
+          },
+          "type": "array"
+        },
         "unsent_nodes": {
           "default": [],
           "description": "The other nodes that stopped with changes only their disk had, one line\neach, until S3 has them. A node that crashed, or that stopped while S3 was\naway, may have such changes and is not in the list. Changes kept aside on a\nstopped node are named too; nobody sends those.",
@@ -12089,6 +12097,37 @@
       },
       "type": "object"
     },
+    "UnpublishedFile": {
+      "description": "A file with writes that this node could not publish\n([`StatusReport::unpublished`]).",
+      "properties": {
+        "error": {
+          "description": "Why the last try failed.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Its path in the file system (not below the mounted directory).",
+          "type": "string"
+        },
+        "since_unix_s": {
+          "description": "When publishing them first failed (Unix time in seconds).",
+          "format": "int64",
+          "type": "integer"
+        },
+        "size": {
+          "description": "The file's length with these writes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "size",
+        "since_unix_s",
+        "error"
+      ],
+      "type": "object"
+    },
     "UnreadListStatus": {
       "description": "A file whose chunk list this node has not read yet.",
       "properties": {
@@ -12149,6 +12188,13 @@
         },
         "replays": {
           "description": "Operations waiting to be run again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unpublished": {
+          "default": 0,
+          "description": "Files with writes that a close or an `fsync` could not publish: no other\nnode sees them, and they end with this node's process\n(`node.status`: `unpublished`).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

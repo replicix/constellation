@@ -359,6 +359,12 @@ impl Meta {
             .collect()
     }
 
+    /// The path of a file, shared or private.
+    pub fn file_path(&self, ino: Ino) -> Result<String, MetaError> {
+        let path = self.scratch_path(&self.db.read_tx(), ino, String::new())?;
+        Ok(path.trim_end_matches('/').to_string())
+    }
+
     /// `name` in the directory `dir`, which may be a scratch one.
     fn scratch_path(
         &self,

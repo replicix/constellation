@@ -573,12 +573,17 @@ impl View {
         if !self.caps.deferrable.contains(cx.kind) {
             return Err(r);
         }
+        // (The file whose writes the op was to publish.)
+        let publish = gate.publish;
         let own = match Responder::<T>::begin_wait(&mut r) {
             WaitStart::Held(own) => own,
             WaitStart::Refused => {
                 l.meta
                     .locks()
                     .with_stats(|s| s.lapse_park_refused_ring += 1);
+                if let Some(ino) = publish {
+                    self.writes.note_left(ino, Code::Io);
+                }
                 r.done(Err(Code::Io.into()));
                 return Ok(());
             }
@@ -594,14 +599,21 @@ impl View {
                 .cluster_locks()
                 .is_none_or(|l| !ready_view.lock_gate_parked(l, pid, lock_owner, &gate))
         };
-        let done = move |end: crate::locks::ParkEnd| match end {
-            crate::locks::ParkEnd::Resolved => {
-                REDISPATCHED.with(|f| f.set(true));
-                redo(&view, &owned.cx(), r);
-                REDISPATCHED.with(|f| f.set(false));
+        let done = move |end: crate::locks::ParkEnd| {
+            let code = match end {
+                crate::locks::ParkEnd::Resolved => {
+                    REDISPATCHED.with(|f| f.set(true));
+                    redo(&view, &owned.cx(), r);
+                    REDISPATCHED.with(|f| f.set(false));
+                    return;
+                }
+                crate::locks::ParkEnd::Interrupted => Code::Intr,
+                crate::locks::ParkEnd::NoThread => Code::Io,
+            };
+            if let Some(ino) = publish {
+                view.writes.note_left(ino, code);
             }
-            crate::locks::ParkEnd::Interrupted => r.done(Err(VfsError::from(Code::Intr))),
-            crate::locks::ParkEnd::NoThread => r.done(Err(VfsError::from(Code::Io))),
+            r.done(Err(VfsError::from(code)));
         };
         l.park_deferred(cancel, ready, done);
         Ok(())

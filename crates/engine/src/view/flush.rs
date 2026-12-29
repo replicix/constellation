@@ -3,8 +3,10 @@
 //! commits a write session's manifest (locally, or forwarded with rebase).
 
 use super::commit_doubt::{Commit, Settled};
+use super::shards::Failed;
 use super::*;
 use crate::recovery::conflict_name_for_path;
+use constellation_control::proto::types::UnpublishedFile;
 
 /// Sequential runs a write session follows at once ([`View::note_write`]).
 const MAX_RUNS: usize = 8;
@@ -1341,6 +1343,7 @@ impl View {
                 ws: Some(ws),
                 ..
             }) => {
+                self.writes.note_failed(ino, ws.file_len, errno);
                 self.writes.reattach(ino, *ws);
                 // (A `syncfs`' or a handover's flush: no close will come.)
                 self.drop_damaged_if_closed(ino);
@@ -1486,6 +1489,7 @@ impl View {
                 Ok(_) => progress = Instant::now(),
                 Err(Code::Stale) if self.unlinked(ino) => progress = Instant::now(),
                 Err(error) => {
+                    self.writes.note_left(ino, error);
                     left.push(format!("{} ({error})", self.path_below_view_root(ino)));
                 }
             }
@@ -1502,11 +1506,33 @@ impl View {
             .collect()
     }
 
+    /// The files with writes that a flush, a close or an `fsync` could not publish.
+    fn failed(&self) -> impl Iterator<Item = (Ino, Failed)> + '_ {
+        let files = self.writes.failed().into_iter();
+        files.filter(|(ino, _)| !self.unlinked(*ino))
+    }
+
+    pub(crate) fn failed_count(&self) -> u64 {
+        self.failed().count() as u64
+    }
+
+    /// [`Self::failed`], at most `most` of them.
+    pub(crate) fn failed_files(&self, most: usize) -> Vec<UnpublishedFile> {
+        let file = |(ino, failed): (Ino, Failed)| UnpublishedFile {
+            path: (self.meta.file_path(ino).ok())
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| format!("ino-{ino}")),
+            size: failed.len,
+            since_unix_s: failed.since_s,
+            error: failed.error.to_string(),
+        };
+        self.failed().take(most).map(file).collect()
+    }
+
     /// The last close of `ino` left its writes unpublished: said by its path.
     /// They stay for the next `syncfs`, close or unmount.
     pub(super) fn note_left_unpublished(&self, ino: Ino) {
-        let left = matches!(self.writes.lock(ino).get(&ino), Some(ws) if !ws.changed_nothing());
-        if left && !self.unlinked(ino) {
+        if self.writes.has_changes(ino) && !self.unlinked(ino) {
             tracing::error!(
                 ino,
                 path = %self.path_below_view_root(ino),
@@ -1525,6 +1551,7 @@ impl View {
         // detached from its shard).
         let _op = self.inode_ops.lock(ino);
         let ws = self.writes.lock(ino).remove(&ino);
+        self.writes.forget_failed(ino);
         let Some(mut ws) = ws else {
             return false;
         };

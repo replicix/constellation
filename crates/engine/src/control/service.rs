@@ -564,6 +564,7 @@ impl EngineControl {
             held_for_others: held.held_for_others,
             kept: held.kept,
             awaiting_log: held.awaiting_log,
+            unpublished: self.engine.failed_count(),
         })
     }
 
@@ -578,6 +579,7 @@ impl EngineControl {
         api::StatusReport {
             pending: api::pending_line(unshipped.as_ref()),
             unshipped,
+            unpublished: self.engine.failed_files(100),
             held_epochs: held.ok().map(|held| held.epochs),
             ..self.status()
         }
@@ -728,6 +730,7 @@ impl EngineControl {
             uptime_s: self.started.elapsed().as_secs(),
             pending: api::pending_line(None),
             unshipped: None,
+            unpublished: Vec::new(),
             held_epochs: None,
             spool: api::SpoolStatus {
                 journal_backlog: constellation_meta::MetaStore::journal_len(&*self.meta)

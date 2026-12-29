@@ -3903,6 +3903,11 @@ fn parking(window_ms: u64) -> Parking {
 }
 
 fn parking_with(window_ms: u64, deferrable: bool) -> Parking {
+    parking_on("turn.lock", window_ms, deferrable)
+}
+
+/// The same with the grant on `locked`.
+fn parking_on(locked: &str, window_ms: u64, deferrable: bool) -> Parking {
     let mut f = fenced_fs();
     if !deferrable {
         f.fs.caps.deferrable = constellation_vfs::OpKindSet::EMPTY;
@@ -3915,11 +3920,8 @@ fn parking_with(window_ms: u64, deferrable: bool) -> Parking {
     let committer = Caller::new(0, 0, Some(me));
     f.write(&OpCtx::new(OpKind::Write, &committer), obj.attr.ino, oo.fh)
         .unwrap();
-    f.lock(
-        turn.attr.ino,
-        me,
-        crate::locks::now().honour.plus(window_ms),
-    );
+    let turn = if locked == "obj" { &obj } else { &turn }.attr.ino;
+    f.lock(turn, me, crate::locks::now().honour.plus(window_ms));
     let Fenced {
         fs,
         meta,
@@ -3933,7 +3935,7 @@ fn parking_with(window_ms: u64, deferrable: bool) -> Parking {
         fs,
         meta,
         committer,
-        turn: turn.attr.ino,
+        turn,
         obj: obj.attr.ino,
         fh: oo.fh,
         _keep: (_dir, _core, _locks_core),
@@ -4173,6 +4175,42 @@ fn a_frontend_that_cannot_defer_waits_in_the_call_for_the_verdict() {
     assert_eq!(s.lapse_inline_waits, 1, "{s:?}");
     assert!(s.lapse_inline_wait_ms_total >= 100, "{s:?}");
     assert_eq!(s.lapse_inline_interrupted, 0);
+}
+
+/// A close that a signal ends while its lock grant's verdict is still to come has
+/// published nothing, and its writes stay: `status` names the file. The same whether the
+/// close is parked or waits in the call.
+#[test]
+fn a_close_interrupted_before_the_verdict_is_listed() {
+    for deferrable in [true, false] {
+        let p = parking_on("obj", 300, deferrable);
+        p.lapse();
+        assert_eq!(p.fs.failed_files(9), []);
+        let token = constellation_vfs::CancelToken::new();
+        let registered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = RegistersAtWait(Reports(tx), token.clone(), registered.clone());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let cx = OpCtx::new(OpKind::Flush, &p.committer).with_cancel(&token);
+                p.fs.flush(&cx, p.obj, p.fh, LockOwner(0), r);
+            });
+            let waits = || {
+                registered.load(std::sync::atomic::Ordering::SeqCst) == 1
+                    || p.meta.locks().stats().lapse_inline_waits == 1
+            };
+            assert!(wait_for(waits), "deferrable {deferrable}: did not wait");
+            token.cancel();
+        });
+        let answer = rx.recv_timeout(ANSWER).expect("answered").0;
+        assert_eq!(answer, Err(Code::Intr), "deferrable {deferrable}");
+        let listed = p.fs.failed_files(9);
+        let paths: Vec<&str> = listed.iter().map(|f| &*f.path).collect();
+        assert_eq!(paths, ["/obj"], "deferrable {deferrable}");
+        p.resume();
+        p.fs.flush_inode(p.obj, false).unwrap();
+        assert_eq!(p.fs.failed_files(9), [], "deferrable {deferrable}");
+    }
 }
 
 /// Lock-wait follow-ups (W1): an inline wait — the op's park gate did not

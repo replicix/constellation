@@ -3,6 +3,7 @@
 
 use super::durable_ack_tests::holder_fs;
 use super::ops::PUBLISH_STEPS;
+use super::staged_damage_tests::Files;
 use super::*;
 use constellation_authority::ClientReply;
 use constellation_fs_core::types::ROOT_INO;
@@ -410,6 +411,54 @@ fn a_wait_for_a_publish_is_bounded() {
     assert_eq!(answer, Err(Code::NoSpace));
     node.b.flush_inode(ino, false).unwrap();
     assert_eq!(read(&node.a, ino), b"SECOND");
+}
+
+/// A close, an `fsync` and a `syncfs` that fail before they try to publish leave the
+/// writes too: `status` names the file until they are out. Also if a read has the
+/// session at that moment.
+#[test]
+fn what_fails_before_the_publish_is_listed() {
+    type Fails = fn(&View, Ino) -> Result<(), Code>;
+    let ways: [(&str, Fails); 4] = [
+        ("close", close),
+        ("release", |fs, ino| {
+            let who = Caller::root();
+            let cx = OpCtx::new(OpKind::Release, &who);
+            let flags = OpenFlags::WRITE;
+            code(Blocking::run(|r| {
+                fs.release(&cx, ino, Fh(0), flags, None, r)
+            }))
+        }),
+        ("fsync", |fs, ino| Files::new(fs).fsync(ino, Fh(0))),
+        ("syncfs", |fs, _| Files::new(fs).sync_view()),
+    ];
+    for (what, fails) in ways {
+        let node = Node::in_memory();
+        let ino = node.file(b"first");
+        write(&node.b, ino, b"SECOND").unwrap();
+        assert_eq!(node.b.failed_files(9), [], "{what}: only written so far");
+        let (_, answer) = node.publish(Ends::Refused, || {
+            // (Nobody waits for the rename with this lock.)
+            let _op = node.b.inode_ops.lock(ino);
+            assert_eq!(fails(&node.b, ino), Err(Code::Io), "{what}");
+            let listed = node.b.failed_files(9);
+            let [file] = &listed[..] else {
+                panic!("{what}: {listed:?}");
+            };
+            assert_eq!((&*file.path, file.size), ("/tmp/f", 6), "{what}");
+            // The failure can be noted while a read has the session.
+            let writes = &node.b.writes;
+            writes.forget_failed(ino);
+            let ws = writes.detach(ino).unwrap();
+            writes.note_left(ino, Code::Io);
+            writes.reattach(ino, ws);
+            assert_eq!(node.b.failed_files(9).len(), 1, "{what}: a read runs");
+        });
+        assert_eq!(answer, Err(Code::NoSpace), "{what}");
+        node.b.flush_inode(ino, false).unwrap();
+        assert_eq!(node.b.failed_files(9), [], "{what}: published");
+        assert_eq!(read(&node.a, ino), b"SECOND");
+    }
 }
 
 /// Whatever a publish that ends in doubt needs is there before it is sent, or

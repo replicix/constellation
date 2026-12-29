@@ -450,6 +450,19 @@ pub(super) struct ImageBase<'a> {
 pub(super) struct WriteShards {
     pub(super) maps: [Mutex<HashMap<Ino, WriteState>>; WRITE_SHARDS],
     pub(super) detached: [Mutex<HashMap<Ino, Pending>>; WRITE_SHARDS],
+    /// The sessions that a flush could not publish. (Apart from the maps: a write
+    /// can hold those while it reads from S3, and `status` must not wait for it.)
+    failed: Mutex<std::collections::BTreeMap<Ino, Failed>>,
+}
+
+/// Publishing a session has failed.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Failed {
+    /// Since when (Unix time).
+    pub(super) since_s: i64,
+    /// The file's length with the writes, and why it failed, the last time.
+    pub(super) len: u64,
+    pub(super) error: Code,
 }
 
 /// What `getattr` overlays from a write session on the committed row.
@@ -458,6 +471,8 @@ pub(super) struct Pending {
     pub(super) len: u64,
     pub(super) mtime_ns: Option<i64>,
     pub(super) ctime_ns: i64,
+    /// The session holds something to publish.
+    pub(super) changed: bool,
 }
 
 impl Pending {
@@ -477,6 +492,7 @@ impl WriteState {
             len: self.file_len,
             mtime_ns: self.mtime_ns,
             ctime_ns: self.ctime_ns,
+            changed: !self.changed_nothing(),
         }
     }
 
@@ -548,6 +564,7 @@ impl WriteShards {
         Self {
             maps: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             detached: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            failed: Mutex::default(),
         }
     }
 
@@ -688,6 +705,47 @@ impl WriteShards {
         shard.insert(ino, ws);
     }
 
+    pub(super) fn failed(&self) -> std::collections::BTreeMap<Ino, Failed> {
+        self.failed.lock().unwrap().clone()
+    }
+
+    pub(super) fn note_failed(&self, ino: Ino, len: u64, error: Code) {
+        let mut failed = self.failed.lock().unwrap();
+        let since_s = failed.get(&ino).map(|f| f.since_s);
+        let since_s =
+            since_s.unwrap_or_else(|| constellation_fs_core::types::now_ns() / 1_000_000_000);
+        failed.insert(
+            ino,
+            Failed {
+                since_s,
+                len,
+                error,
+            },
+        );
+    }
+
+    /// Whether `ino` has writes to publish. A read or a flush under way may have them
+    /// detached.
+    pub(super) fn has_changes(&self, ino: Ino) -> bool {
+        let shard = self.lock(ino);
+        self.pending(&shard, ino).is_some_and(|p| p.changed)
+    }
+
+    /// A close or an `fsync` of `ino` failed: note its writes, if there are any.
+    /// (Under the shard lock: whoever ends the session after this forgets it. So does a
+    /// flush under way that succeeds.)
+    pub(super) fn note_left(&self, ino: Ino, error: Code) {
+        let shard = self.lock(ino);
+        if let Some(pending) = self.pending(&shard, ino).filter(|p| p.changed) {
+            self.note_failed(ino, pending.len, error);
+        }
+    }
+
+    /// `ino`'s session is gone.
+    pub(super) fn forget_failed(&self, ino: Ino) {
+        self.failed.lock().unwrap().remove(&ino);
+    }
+
     /// A detached session is gone for good: published (its committed row
     /// now carries the size), or dropped by a failed flush.
     pub(super) fn retire(&self, ino: Ino) {
@@ -696,6 +754,8 @@ impl WriteShards {
             .lock()
             .unwrap()
             .remove(&ino);
+        // Last: `note_left` notes a detached session too.
+        self.forget_failed(ino);
     }
 }
 
