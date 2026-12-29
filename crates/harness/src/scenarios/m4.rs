@@ -989,6 +989,7 @@ pub(super) fn drop_held_remote_dependents(seed: u64) -> Result<()> {
     let mut params = serde_json::json!({ "ino": ino });
     let preview = a.control("locks.drop_held_preview", params.clone())?;
     params["confirm"] = preview["file"].clone();
+    params["may_lose_other_changes"] = true.into();
     let reply = a
         .control("locks.drop_held", params)
         .context("drop-held failed")?;

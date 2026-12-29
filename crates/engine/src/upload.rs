@@ -3155,6 +3155,13 @@ pub(crate) mod pending_upload_tests {
             store: &f.store,
             objects: f.store.inner().as_ref(),
             node_id: me,
+            around: crate::held::Around {
+                power_cut: f.meta.power_cut(),
+                epoch_without_s3: false,
+                own_s3_outage: false,
+                last_ship_error: None,
+                backups: Some(Vec::new()),
+            },
             peers: connected
                 .iter()
                 .map(|&node| crate::held::PeerSeen {
@@ -3182,6 +3189,15 @@ pub(crate) mod pending_upload_tests {
         assert!(f.meta.pending_replays().unwrap().is_empty());
         assert_eq!(preview.refused, None);
         assert_eq!(preview.file, "/notes");
+        assert_eq!(preview.changes.len(), 1);
+        let taken = &preview.changes[0];
+        let request = format!("{}.{}.{}", rid.node, rid.incarnation, rid.seq);
+        assert_eq!(taken.rid.as_deref(), Some(request.as_str()));
+        assert!(taken.changes[0].starts_with("write /notes"), "{taken:?}");
+        assert_eq!(
+            taken.end,
+            constellation_control::proto::types::DropHeldEnd::GivenUp
+        );
         assert_eq!(preview.copies.len(), 1);
         let name = constellation_meta::reintegrate::conflict_dentry_name("notes", 1, 77, rid.seq);
         assert_eq!(

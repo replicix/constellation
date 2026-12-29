@@ -80,8 +80,8 @@ pub use store::held::{
     fail_drop_applies_on_this_thread_for_tests, fail_drop_plan_reads_on_this_thread_for_tests,
 };
 pub use store::held::{
-    manifest_names, op_manifests_of, DropPreview, DroppedHeld, HeldInode, HeldSummary,
-    LiveSessions, NumberReused, WaitingEnd, DROPPED_CODE,
+    manifest_names, op_manifests_of, DropEnd, DropPreview, DroppedHeld, HeldInode, HeldSummary,
+    LiveSessions, NumberReused, TakenOut, WaitingEnd, DROPPED_CODE,
 };
 pub use store::inbox::{CompletedOutcome, InboxAck, InboxAckArmed, OutcomeRow};
 pub use store::inspect::{
@@ -107,6 +107,7 @@ pub use store::member::{
     DEFAULT_READ_HOLD_SPAN_MS,
 };
 pub use store::mount::{InoExtender, MountNotes, NoteWrite};
+pub use store::power::PowerCut;
 pub use store::premise::{AppendGuardScope, CauseRow, StreamPremise};
 #[cfg(any(test, feature = "test-util"))]
 pub use store::read_faults::{

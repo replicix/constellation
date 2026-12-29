@@ -2512,7 +2512,19 @@ impl EngineControl {
                 (replicix_objcas::lease::now_unix_ms() - ago) / 1000
             }),
         });
+        let around = {
+            let core = self.core.lock().unwrap().clone();
+            let epoch = self.epochs.status();
+            held::Around {
+                power_cut: self.meta.power_cut(),
+                epoch_without_s3: epoch.active,
+                own_s3_outage: epoch.own_s3_outage,
+                last_ship_error: core.last_error.clone(),
+                backups: self.lease.status().held.then(|| core.ack.backups.clone()),
+            }
+        };
         let look = held::DropLook {
+            around,
             meta: &self.meta,
             cache: &self.cache,
             store: self.engine.store(),
@@ -2530,17 +2542,7 @@ impl EngineControl {
     pub(crate) fn drop_held(&self, p: api::DropHeldParams) -> std::result::Result<String, String> {
         // (Asked here too, whatever the caller was shown before.)
         let (preview, seen) = self.look_before_drop(&p)?;
-        if let Some(why) = preview.refused {
-            return Err(format!("nothing was dropped: {why}"));
-        }
-        if p.confirm.as_ref() != Some(&preview.file) {
-            return Err(format!(
-                "nothing was dropped: content of {file} would be lost. `constellation repair \
-                 drop-held <fs> {} --confirm {file}` drops it",
-                p.ino,
-                file = constellation_control::shell_word(&preview.file)
-            ));
-        }
+        held::may_drop(&p, &preview)?;
         let (ino, remote) = (p.ino, p.remote);
         let (reply, receive) = tokio::sync::oneshot::channel();
         // The open write sessions of the inode: the core cannot see them.

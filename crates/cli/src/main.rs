@@ -640,11 +640,22 @@ enum RepairCommand {
     /// Discard the journal records held back behind an inode's
     /// unrecoverable pending chunk(s) (`status`'s `held` section) into a
     /// `.constellation-conflict/` copy whose lost chunks read as zeros.
-    /// Records that only depended on them are rolled back and replayed.
-    /// Prints the copies' paths and the bytes that will be zeros, and drops only
-    /// with --confirm and the path of the file. (The time in a copy's name is
+    /// Records that only depended on them are rolled back and replayed; one that needs
+    /// the lost content can fail then, and is lost too or ends as a conflict copy.
+    /// Prints the changes that it touches, and how each may end, the copies' paths and the bytes that will
+    /// be zeros, and drops only with --confirm and the path of the file, and with
+    /// --may-lose-other-changes. (The time in a copy's name is
     /// that of the drop.) Drops nothing if a lost chunk is there after all, or
     /// if another node that wrote them may still have them.
+    ///
+    /// It is NOT SAFE if a node's machine went down (a power cut, a crash) while the file
+    /// system was mounted there and the node was not stopped and started cleanly
+    /// since (with S3 and all nodes there), if S3 was away or is, or if a node that keeps copies of the changes cannot be
+    /// reached. An older copy of a dropped change can then go into the file system
+    /// after all, over newer content; and if this node is gone for good before it has run
+    /// again what the drop takes along, those changes are lost, and no node says which.
+    /// The command names what this node sees of that and what it does not know. Look at
+    /// the other nodes too.
     DropHeld {
         target: WholeFs,
         /// The inode `status` lists under `held.inodes` (or, with
@@ -666,6 +677,10 @@ enum RepairCommand {
         /// content by itself. Repeat it for each such node.
         #[arg(long, value_name = "NODE")]
         writer_gone: Vec<u64>,
+        /// You have read when the drop is not safe (see above) and want it all the
+        /// same. Nothing is dropped without it.
+        #[arg(long)]
+        may_lose_other_changes: bool,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -2245,6 +2260,7 @@ fn run() -> Result<()> {
                     remote,
                     confirm,
                     writer_gone,
+                    may_lose_other_changes,
                     state_dir,
                 },
         } => {
@@ -2255,6 +2271,7 @@ fn run() -> Result<()> {
                 at_unix: None,
                 confirm,
                 writers_gone: writer_gone,
+                may_lose_other_changes,
             };
             drop_held(&rt, &dir, params)
         }
@@ -4717,6 +4734,45 @@ fn render_writer(writer: &api::DropHeldWriter) -> String {
     format!("written by node {}: {state}, {seen}", writer.node)
 }
 
+/// What a drop takes out, and when it is not safe.
+fn render_drop_changes(preview: &api::DropHeldPreview) -> Vec<String> {
+    let mut out = Vec::new();
+    for change in &preview.changes {
+        let end = match (change.end, change.asker) {
+            (api::DropHeldEnd::GivenUp, _) => "given up, its content goes to a copy".to_owned(),
+            (api::DropHeldEnd::TriedAgain, asker) => {
+                let by = asker.map_or_else(String::new, |node| {
+                    format!(" (if it had no answer yet, only when node {node} asks again)")
+                });
+                format!(
+                    "taken out and tried again after the drop{by}. It builds on content that is \
+                     gone: it can fail, and is then lost or ends as a conflict copy"
+                )
+            }
+            (api::DropHeldEnd::Stays, _) => "stays, applied again without the lost change".into(),
+        };
+        let request = change.rid.as_deref().unwrap_or("none");
+        out.push(format!(
+            "{} (request {request}): {end}",
+            change.changes.join(", ")
+        ));
+    }
+    out.push(
+        "This is not safe if a node's machine went down (a power cut, a crash) while the file \
+         system was mounted there and the node was not stopped and started cleanly since \
+         (with S3 and all nodes there), if S3 \
+         was away or is, or if a node that keeps copies of the changes cannot be reached: an \
+         older copy of a dropped change can then come back over newer content. And if this node \
+         is gone for good before it has run again what the drop takes along, those changes are \
+         lost, and no node says which."
+            .into(),
+    );
+    out.extend(preview.risks.iter().map(|risk| format!("Now: {risk}.")));
+    let not_known = preview.not_known.iter();
+    out.extend(not_known.map(|what| format!("Not known here: {what}.")));
+    out
+}
+
 /// `repair drop-held`: say what the copies will hold, then drop.
 fn drop_held(
     rt: &tokio::runtime::Runtime,
@@ -4740,6 +4796,9 @@ fn drop_held(
                 zeros.offset + zeros.len
             );
         }
+    }
+    for line in render_drop_changes(&preview) {
+        println!("{line}");
     }
     for writer in &preview.writers {
         println!("{}", render_writer(writer));
@@ -5817,6 +5876,45 @@ mod parse_byte_size_tests {
         held.waiting_ends[0].uploaders = vec![5];
         let lines = render_waiting_ends(&held);
         assert!(lines[0].contains("Node 5 still has it"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_drop_shows_what_it_takes_and_its_risks() {
+        let preview = api::DropHeldPreview {
+            changes: vec![
+                api::DropHeldChange {
+                    rid: Some("1.2.3".into()),
+                    changes: vec!["write /f".into()],
+                    ..Default::default()
+                },
+                api::DropHeldChange {
+                    end: api::DropHeldEnd::TriedAgain,
+                    asker: Some(7),
+                    ..Default::default()
+                },
+                api::DropHeldChange {
+                    end: api::DropHeldEnd::Stays,
+                    ..Default::default()
+                },
+            ],
+            risks: vec!["S3 is away".into()],
+            not_known: vec!["the weather".into()],
+            ..Default::default()
+        };
+        let lines = render_drop_changes(&preview);
+        assert_eq!(
+            lines[0],
+            "write /f (request 1.2.3): given up, its content goes to a copy"
+        );
+        for word in ["tried again", "node 7 asks again", "can fail", "lost"] {
+            assert!(lines[1].contains(word), "{lines:?}");
+        }
+        assert!(lines[2].contains("stays"), "{lines:?}");
+        assert!(lines[3].starts_with("This is not safe if"), "{lines:?}");
+        assert_eq!(
+            lines[4..],
+            ["Now: S3 is away.", "Not known here: the weather."]
+        );
     }
 
     #[test]

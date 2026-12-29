@@ -12,7 +12,7 @@
 use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::{ChunkInfo, Ino, Manifest};
 use constellation_meta::{
-    LogRecord, Meta, MetaStore, MutateOp, PublishBasis, ShadowInstall, TouchSet,
+    DropEnd, LogRecord, Meta, MetaStore, MutateOp, PublishBasis, ShadowInstall, TouchSet,
 };
 use constellation_types::Code;
 use replicix_chunkfmt::{ChunkHash, ChunkLayout};
@@ -1623,8 +1623,12 @@ fn drop_held_names_the_rolled_back_rows_that_depend_on_the_damaged_inode() {
         (meta, broken)
     };
     let (meta, broken) = build();
+    let shown = meta.changes_a_drop_takes(broken, false).unwrap();
     let dropped = meta.drop_held(broken, 1).unwrap();
     for seq in [5, 6, 7, 8] {
+        let ends = shown.iter().filter(|c| c.rid == Some(rid_of(1, seq)));
+        let ends: Vec<_> = ends.map(|c| c.end).collect();
+        assert_eq!(ends, [DropEnd::Stays], "{seq}");
         assert!(
             dropped.redone_rids.contains(&rid_of(1, seq)),
             "{seq}: {dropped:?}"
@@ -2354,6 +2358,8 @@ fn a_drop_strands_a_later_write_of_the_lost_file_and_lists_it() {
             ctime_ns: None,
         },
     );
+    // What is shown before it.
+    let shown = meta.changes_a_drop_takes(broken, false).unwrap();
     let dropped = meta.drop_held(broken, 1).unwrap();
     assert_eq!(
         (dropped.dropped, dropped.requeued, dropped.redone),
@@ -2361,6 +2367,14 @@ fn a_drop_strands_a_later_write_of_the_lost_file_and_lists_it() {
     );
     let queue = meta.pending_replays().unwrap();
     let seed = queue.iter().find(|q| q.refused.is_some()).unwrap().rid;
+    let shown: Vec<_> = shown.iter().map(|c| (c.rid.unwrap(), c.end)).collect();
+    assert_eq!(
+        shown,
+        [
+            (seed, DropEnd::GivenUp),
+            (rid_of(1, 9), DropEnd::TriedAgain)
+        ]
+    );
     let lost: Vec<_> = dropped.acked_lost.iter().map(|(r, _)| *r).collect();
     assert_eq!(lost.len(), 2, "{dropped:?}");
     assert!(

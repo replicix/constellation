@@ -755,6 +755,7 @@ impl Engine {
             rt.block_on(shipper::rebuild_if_pruned(&meta, &log, &state_dir))
                 .context("checking the replica against the retained log")?;
         }
+        meta.note_start(constellation_platform::clock::boot_id(), !existing_replica)?;
         // Plan 31 C8: the node's background work pauses as the profile and
         // the host's lifecycle say (`crate::lifecycle`).
         let background = crate::lifecycle::BackgroundGate::new();
@@ -2997,7 +2998,9 @@ impl Engine {
             // complete", and a silent daemon there looks hung.
             tracing::info!("flushing the local metadata store before the exit");
             let started = std::time::Instant::now();
-            match self.meta.close() {
+            // (The close syncs it.)
+            let noted = self.meta.note_clean_stop();
+            match noted.and_then(|()| self.meta.close()) {
                 Ok(()) => tracing::info!(
                     seconds = started.elapsed().as_secs_f64(),
                     "flushed the local metadata store"

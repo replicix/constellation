@@ -7379,6 +7379,22 @@ fn drop_held_as_shown(on: &Client, inos: &[u64], gone: &[u64]) -> Result<Vec<ser
             "dropped {ino} without the file's name"
         );
         params["confirm"] = preview["file"].clone();
+        let state = || -> Result<_> {
+            let status = on.control_status()?;
+            let held = &status["held"];
+            Ok((held["inodes"].clone(), held["oldest_seq"].clone()))
+        };
+        let before = state()?;
+        let refused = match on.control("locks.drop_held", params.clone()) {
+            Ok(_) => anyhow::bail!("dropped {ino} without --may-lose-other-changes"),
+            Err(refused) => format!("{refused:#}"),
+        };
+        anyhow::ensure!(refused.contains("--may-lose-other-changes"), "{refused}");
+        anyhow::ensure!(
+            state()? == before,
+            "the refused drop of {ino} changed something"
+        );
+        params["may_lose_other_changes"] = true.into();
         on.control("locks.drop_held", params)
             .with_context(|| format!("drop-held {ino} failed"))?;
         copies.extend(shown);

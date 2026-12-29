@@ -156,8 +156,30 @@ The web UI shows a red "held" line with the paths, and
 
 ```bash
 constellation repair drop-held myfs <ino>                    # says what would be lost
-constellation repair drop-held myfs <ino> --confirm <file>   # drops it
+constellation repair drop-held myfs <ino> --confirm <file> --may-lose-other-changes   # drops it
 ```
+
+**It is not safe** if
+
+- the machine of a node went down (a power cut, a crash) while the file system was
+  mounted there, and the node was not stopped and started cleanly since, with S3 and all
+  nodes there;
+- S3 was away, or is;
+- a node that keeps copies of the changes cannot be reached.
+
+An older copy of a dropped change can then come back over newer content. And if this
+node is gone for good before it has run again what the drop takes along, those changes
+are lost, and no node says which. So the command does nothing without
+`--may-lose-other-changes`. Without it, it shows every change it would touch (operation,
+file, request) and what becomes of it: given up (its content goes to a copy), taken out and
+tried again, or staying. One that is tried again builds on content that is gone. It can fail,
+and is then lost or ends as a conflict copy; the drop's answer names it (`acked_lost`). A
+change of another node that had no answer yet is only tried when that node asks again. The
+command also names each of these conditions that this node sees now, and
+says what it does not know. It never knows whether another node's machine went down, nor
+of an earlier outage of S3, also one during a clean stop: look at the other nodes and
+their logs yourself. If you can, first stop and start every node cleanly, with S3 and
+all nodes there.
 
 **First it says what will be lost**: the file, the path of each conflict copy (the
 time in its name will be that of the drop), the byte ranges that will read as

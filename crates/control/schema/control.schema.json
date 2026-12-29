@@ -2839,6 +2839,62 @@
       ],
       "type": "object"
     },
+    "DropHeldChange": {
+      "description": "A change that a drop takes out or applies again.",
+      "properties": {
+        "asker": {
+          "description": "The other node whose request it is. If it had no answer yet, only that node runs the\nchange again, when it asks again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "changes": {
+          "description": "What it does, operation and path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "end": {
+          "$ref": "#/$defs/DropHeldEnd"
+        },
+        "rid": {
+          "description": "The request that made it, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "changes",
+        "end"
+      ],
+      "type": "object"
+    },
+    "DropHeldEnd": {
+      "description": "What a drop does with a change.",
+      "oneOf": [
+        {
+          "const": "given_up",
+          "description": "It has the lost content: it goes to a conflict copy.",
+          "type": "string"
+        },
+        {
+          "const": "tried_again",
+          "description": "It builds on the lost content: taken out and tried again. It can fail then: it is lost,\nor ends as a conflict copy.",
+          "type": "string"
+        },
+        {
+          "const": "stays",
+          "description": "It does not need the lost content: applied again in its place.",
+          "type": "string"
+        }
+      ]
+    },
     "DropHeldParams": {
       "description": "`locks.drop_held` (plan 30 §M4). `remote`: the chunks are ones another\nnode forwarded as pending and never uploaded; they are declared\nunrecoverable first.",
       "properties": {
@@ -2863,6 +2919,11 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "may_lose_other_changes": {
+          "default": false,
+          "description": "The caller has read `DropHeldPreview::risks`. The drop is refused without it.",
+          "type": "boolean"
         },
         "remote": {
           "default": false,
@@ -2891,6 +2952,13 @@
           "format": "int64",
           "type": "integer"
         },
+        "changes": {
+          "description": "Every change it would take out or apply again.",
+          "items": {
+            "$ref": "#/$defs/DropHeldChange"
+          },
+          "type": "array"
+        },
         "copies": {
           "description": "The conflict copies it would make.",
           "items": {
@@ -2902,12 +2970,26 @@
           "description": "The file that loses content: its path, or `inode N` without a name.",
           "type": "string"
         },
+        "not_known": {
+          "description": "What this node cannot tell of such risks.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "refused": {
           "description": "Why it would drop nothing now.",
           "type": [
             "string",
             "null"
           ]
+        },
+        "risks": {
+          "description": "Why other changes than these can be lost, as this node sees it now.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "writers": {
           "description": "The other nodes that wrote it: they may still have the content.",
@@ -2921,7 +3003,10 @@
         "file",
         "writers",
         "at_unix",
-        "copies"
+        "copies",
+        "changes",
+        "risks",
+        "not_known"
       ],
       "type": "object"
     },
@@ -4915,6 +5000,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "numbers_reused": {
+          "default": [],
+          "description": "Changes in this node's journal that never go into the log: `repair drop-held`\ndropped their number, for another change or one that nobody can tell from it. Must\nbe empty. Otherwise keep the state directory and report it.",
+          "items": {
+            "$ref": "#/$defs/NumberReusedStatus"
+          },
+          "type": "array"
         },
         "oldest_seq": {
           "description": "The oldest held journal seq.",
@@ -7217,6 +7310,36 @@
           "type": "boolean"
         }
       },
+      "type": "object"
+    },
+    "NumberReusedStatus": {
+      "description": "`status.held.numbers_reused`.",
+      "properties": {
+        "changes": {
+          "description": "What it does, operation and path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rid": {
+          "description": "Its request, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "row": {
+          "description": "Its number in the journal.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "row",
+        "changes"
+      ],
       "type": "object"
     },
     "OfflineParams": {

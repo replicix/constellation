@@ -1147,6 +1147,7 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
                             "remote": true,
                         }))?["file"],
                         "writers_gone": [c_id],
+                        "may_lose_other_changes": true,
                     }),
                 )
                 .context("drop-held --remote failed")?;

@@ -5,11 +5,11 @@
 use crate::recovery::{content_left, copy_path, look_for_chunks};
 use anyhow::Context as _;
 use constellation_control::proto::types::{
-    ByteRange, CopyWithZerosStatus, DropHeldPreview, DropHeldWriter, HeldFileStatus,
-    WaitingEndStatus,
+    ByteRange, CopyWithZerosStatus, DropHeldChange, DropHeldEnd, DropHeldParams, DropHeldPreview,
+    DropHeldWriter, HeldFileStatus, WaitingEndStatus,
 };
 use constellation_fs_core::cache::DiskCache;
-use constellation_meta::{DropPreview, Meta};
+use constellation_meta::{DropEnd, DropPreview, Meta, PowerCut};
 use constellation_store_s3::{registry_scan, ChunkStore};
 use object_store::ObjectStore;
 use std::collections::BTreeSet;
@@ -125,6 +125,99 @@ pub(crate) struct DropLook<'a> {
     pub node_id: u64,
     /// The other nodes as this one's connections show them.
     pub peers: Vec<PeerSeen>,
+    pub around: Around,
+}
+
+/// What makes a `repair drop-held` unsafe, as far as this node sees it. A drop is safe
+/// only if every node that has a copy of the changes gets to know of it before that copy
+/// can go into the log again, and if this node lives to run again what the drop takes along.
+#[derive(Clone, Debug)]
+pub(crate) struct Around {
+    pub power_cut: PowerCut,
+    /// The nodes that work without S3 now.
+    pub epoch_without_s3: bool,
+    /// This node does not reach S3, and others do.
+    pub own_s3_outage: bool,
+    pub last_ship_error: Option<String>,
+    /// The nodes that keep copies of this node's changes until S3 has them. `None`: this node
+    /// does not order the changes, so it does not know.
+    pub backups: Option<Vec<u64>>,
+}
+
+impl Around {
+    /// The risks that are there, and those that nobody can tell from here.
+    fn risks(&self, peers: &[PeerSeen]) -> (Vec<String>, Vec<String>) {
+        let (mut there, mut not_known) = (Vec::new(), Vec::new());
+        match self.power_cut {
+            PowerCut::No => {}
+            PowerCut::Yes => there.push(
+                "this node's machine went down while the file system was mounted, and the node \
+                 has not been stopped and started cleanly since, with S3 and all nodes there"
+                    .to_owned(),
+            ),
+            PowerCut::Unknown => not_known.push(
+                "whether this node's machine went down while the file system was mounted"
+                    .to_owned(),
+            ),
+        }
+        not_known.push("whether another node's machine did".to_owned());
+        if self.epoch_without_s3 {
+            there.push("the nodes work without S3 now".to_owned());
+        }
+        if self.own_s3_outage {
+            there.push("this node does not reach S3".to_owned());
+        }
+        if let Some(error) = &self.last_ship_error {
+            there.push(format!("the last upload of changes to S3 failed: {error}"));
+        }
+        not_known.push(
+            "whether S3 was away for a while before, also when a node was stopped cleanly: other \
+             nodes can then have older copies"
+                .to_owned(),
+        );
+        let connected = |node: &u64| peers.iter().any(|p| p.node == *node && p.connected);
+        match &self.backups {
+            Some(backups) => {
+                there.extend(backups.iter().filter(|node| !connected(node)).map(|node| {
+                    format!("node {node}, which keeps copies of the changes, is not connected")
+                }))
+            }
+            None => not_known.push(
+                "whether every node that keeps copies of the changes is reachable (this node \
+                 does not order them)"
+                    .to_owned(),
+            ),
+        }
+        (there, not_known)
+    }
+}
+
+/// Whether `p` allows the drop that `preview` shows. An error says why not.
+pub(crate) fn may_drop(p: &DropHeldParams, preview: &DropHeldPreview) -> Result<(), String> {
+    if let Some(why) = &preview.refused {
+        return Err(format!("nothing was dropped: {why}"));
+    }
+    let file = constellation_control::shell_word(&preview.file);
+    if p.confirm.as_ref() != Some(&preview.file) {
+        return Err(format!(
+            "nothing was dropped: content of {file} would be lost. `constellation repair \
+             drop-held <fs> {} --confirm {file} --may-lose-other-changes` drops it",
+            p.ino,
+        ));
+    }
+    if p.may_lose_other_changes {
+        return Ok(());
+    }
+    let mut why = "nothing was dropped: this is not safe in every case, other changes can be \
+                   lost or old content can come back"
+        .to_owned();
+    for risk in &preview.risks {
+        why += &format!(". Now: {risk}");
+    }
+    for unknown in &preview.not_known {
+        why += &format!(". Not known: {unknown}");
+    }
+    Err(why + ". To drop it all the same: --may-lose-other-changes")
 }
 
 impl DropLook<'_> {
@@ -169,7 +262,23 @@ impl DropLook<'_> {
             path if path == "/" => format!("inode {ino}"),
             path => path,
         };
+        let takes = self.meta.changes_a_drop_takes(ino, remote)?.into_iter();
+        let (risks, not_known) = self.around.risks(&self.peers);
         let shown = DropHeldPreview {
+            changes: takes
+                .map(|change| DropHeldChange {
+                    rid: change.rid.map(request),
+                    changes: change.changes,
+                    end: match change.end {
+                        DropEnd::GivenUp => DropHeldEnd::GivenUp,
+                        DropEnd::TriedAgain => DropHeldEnd::TriedAgain,
+                        DropEnd::Stays => DropHeldEnd::Stays,
+                    },
+                    asker: (change.rid.map(|rid| rid.node)).filter(|node| *node != self.node_id),
+                })
+                .collect(),
+            risks,
+            not_known,
             file,
             writers,
             at_unix,
@@ -415,6 +524,129 @@ fn described(op: &constellation_meta::MutateOp) -> String {
 mod tests {
     use super::*;
     use constellation_meta::MetaStore;
+
+    fn around() -> Around {
+        Around {
+            power_cut: PowerCut::No,
+            epoch_without_s3: false,
+            own_s3_outage: false,
+            last_ship_error: None,
+            backups: Some(vec![2, 3]),
+        }
+    }
+
+    /// Each risk that this node sees is named, and what it cannot tell is not left out.
+    #[test]
+    fn a_drop_names_its_risks_and_what_is_not_known() {
+        let peers = |connected: &[u64]| -> Vec<PeerSeen> {
+            let seen = |node| PeerSeen {
+                node,
+                connected: connected.contains(&node),
+                last_seen_unix: None,
+            };
+            [2, 3].map(seen).into()
+        };
+        let (there, not_known) = around().risks(&peers(&[2, 3]));
+        assert!(there.is_empty(), "{there:?}");
+        assert_eq!(not_known.len(), 2, "{not_known:?}");
+        for (around, connected, risk) in [
+            (around(), &[2][..], "node 3"),
+            (
+                Around {
+                    power_cut: PowerCut::Yes,
+                    ..around()
+                },
+                &[2, 3],
+                "went down",
+            ),
+            (
+                Around {
+                    epoch_without_s3: true,
+                    ..around()
+                },
+                &[2, 3],
+                "without S3",
+            ),
+            (
+                Around {
+                    own_s3_outage: true,
+                    ..around()
+                },
+                &[2, 3],
+                "does not reach S3",
+            ),
+            (
+                Around {
+                    last_ship_error: Some("no".into()),
+                    ..around()
+                },
+                &[2, 3],
+                "failed: no",
+            ),
+        ] {
+            let (there, _) = around.risks(&peers(connected));
+            assert_eq!(there.len(), 1, "{there:?}");
+            assert!(there[0].contains(risk), "{there:?}");
+        }
+        for (around, what) in [
+            (
+                Around {
+                    power_cut: PowerCut::Unknown,
+                    ..around()
+                },
+                "this node's machine",
+            ),
+            (
+                Around {
+                    backups: None,
+                    ..around()
+                },
+                "does not order",
+            ),
+        ] {
+            let (there, not_known) = around.risks(&peers(&[]));
+            assert!(
+                there.iter().all(|risk| risk.starts_with("node")),
+                "{there:?}"
+            );
+            assert!(
+                not_known.iter().any(|known| known.contains(what)),
+                "{not_known:?}"
+            );
+        }
+    }
+
+    /// A drop needs the file's name and the word that it is not safe, and says what it sees.
+    #[test]
+    fn a_drop_needs_both_words() {
+        let preview = DropHeldPreview {
+            file: "/f".into(),
+            risks: vec!["S3 is away".into()],
+            not_known: vec!["the weather".into()],
+            ..Default::default()
+        };
+        let ask = |confirm: Option<&str>, may_lose_other_changes| DropHeldParams {
+            ino: 7,
+            confirm: confirm.map(str::to_owned),
+            may_lose_other_changes,
+            ..Default::default()
+        };
+        assert_eq!(may_drop(&ask(Some("/f"), true), &preview), Ok(()));
+        assert!(may_drop(&ask(None, true), &preview).is_err());
+        let refused = may_drop(&ask(Some("/f"), false), &preview).unwrap_err();
+        for part in [
+            "--may-lose-other-changes",
+            "Now: S3 is away",
+            "Not known: the weather",
+        ] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        let there = DropHeldPreview {
+            refused: Some("it is there".into()),
+            ..preview
+        };
+        assert!(may_drop(&ask(Some("/f"), true), &there).is_err());
+    }
 
     /// `status` names the change the waiting operations need, and the repair.
     #[test]

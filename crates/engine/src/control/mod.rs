@@ -59,6 +59,8 @@ mod streams;
 #[cfg(test)]
 mod ack_tests;
 #[cfg(test)]
+mod drop_held_tests;
+#[cfg(test)]
 mod kept_aside_tests;
 #[cfg(test)]
 mod parity_tests;

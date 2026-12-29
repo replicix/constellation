@@ -138,6 +138,7 @@ pub mod mount;
 pub(crate) mod ns;
 #[cfg(test)]
 mod originwalk_tests;
+pub mod power;
 pub mod premise;
 pub(crate) mod primaries;
 #[cfg(test)]

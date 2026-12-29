@@ -4150,6 +4150,9 @@ pub struct DropHeldParams {
     /// Nodes that wrote the content and are gone for good, though registered.
     #[serde(default)]
     pub writers_gone: Vec<u64>,
+    /// The caller has read `DropHeldPreview::risks`. The drop is refused without it.
+    #[serde(default)]
+    pub may_lose_other_changes: bool,
 }
 
 /// `locks.drop_held_preview`: what `locks.drop_held` would do now.
@@ -4162,8 +4165,41 @@ pub struct DropHeldPreview {
     pub at_unix: i64,
     /// The conflict copies it would make.
     pub copies: Vec<CopyWithZerosStatus>,
+    /// Every change it would take out or apply again.
+    pub changes: Vec<DropHeldChange>,
+    /// Why other changes than these can be lost, as this node sees it now.
+    pub risks: Vec<String>,
+    /// What this node cannot tell of such risks.
+    pub not_known: Vec<String>,
     /// Why it would drop nothing now.
     pub refused: Option<String>,
+}
+
+/// A change that a drop takes out or applies again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DropHeldChange {
+    /// The request that made it, where it has one.
+    pub rid: Option<String>,
+    /// What it does, operation and path.
+    pub changes: Vec<String>,
+    pub end: DropHeldEnd,
+    /// The other node whose request it is. If it had no answer yet, only that node runs the
+    /// change again, when it asks again.
+    pub asker: Option<u64>,
+}
+
+/// What a drop does with a change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DropHeldEnd {
+    /// It has the lost content: it goes to a conflict copy.
+    #[default]
+    GivenUp,
+    /// It builds on the lost content: taken out and tried again. It can fail then: it is lost,
+    /// or ends as a conflict copy.
+    TriedAgain,
+    /// It does not need the lost content: applied again in its place.
+    Stays,
 }
 
 /// A node that wrote the content a drop gives up.

@@ -1368,7 +1368,8 @@ What `back` gives up, and what it keeps:
   drain loses those files' content: their manifests stay held on the
   sequencer (`status.writeback.remote_chunks_awaited`, the file reads
   `EIO` there after `CONSTELLATION_REMOTE_CHUNK_WAIT_S`), and `constellation
-  repair drop-held` turns them into conflict copies with holes.
+  repair drop-held` turns them into conflict copies with holes. Read there
+  [when it is not safe](write-path-hygiene.md#constellation-repair-drop-held).
 - **Visibility.** Other nodes see the new content once the chunks are
   up and the manifest ships (bounded close-to-open: that much later than
   under `through`). The writing node sees it at once. On the sequencer

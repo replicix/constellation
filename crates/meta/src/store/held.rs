@@ -560,6 +560,28 @@ pub struct DropPreview {
     pub writers: BTreeSet<u64>,
 }
 
+/// A change that `repair drop-held` would touch ([`Meta::changes_a_drop_takes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakenOut {
+    pub rid: Option<crate::rid::Rid>,
+    /// What it does, operation and path.
+    pub changes: Vec<String>,
+    pub end: DropEnd,
+}
+
+/// What a drop does with a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropEnd {
+    /// It has the lost content: a conflict copy, with zeros in it.
+    GivenUp,
+    /// It builds on the lost content: taken out and queued. It may not run any more: then it
+    /// is lost, or ends as a conflict copy ([`DroppedHeld::acked_lost`]).
+    TriedAgain,
+    /// It does not need the lost content: applied again in its place. (A follow-up drop, which
+    /// is not expected, can still take it out.)
+    Stays,
+}
+
 /// What `repair drop-held` did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DroppedHeld {
@@ -2997,9 +3019,20 @@ impl Meta {
     pub fn drop_held_preview(&self, ino: Ino, remote: bool) -> Result<DropPreview, MetaError> {
         // Never committed. (The walk reads through a write transaction.)
         let tx = self.db.write_tx();
-        let mut poisoned = read_poisoned(&tx, self)?;
+        let (poisoned, walked) = self.walk_to_look(&tx, ino, remote)?;
+        self.what_a_drop_loses(&tx, ino, remote, &poisoned[&ino], &walked)
+    }
+
+    /// The walk of a drop of `ino` that is not decided, and the lost chunks of each inode.
+    fn walk_to_look(
+        &self,
+        tx: &fjall::SingleWriterWriteTx,
+        ino: Ino,
+        remote: bool,
+    ) -> Result<(PoisonMap, Walked), MetaError> {
+        let mut poisoned = read_poisoned(tx, self)?;
         if remote {
-            let deferred = super::remote::remote_pending_for_ino_tx(&tx, self, ino)?;
+            let deferred = super::remote::remote_pending_for_ino_tx(tx, self, ino)?;
             poisoned.entry(ino).or_default().extend(deferred);
         }
         let missing = poisoned.get(&ino).cloned().unwrap_or_default();
@@ -3010,8 +3043,8 @@ impl Meta {
         }
         let strand_all = self.parent_taint_conservative.load(Ordering::Relaxed);
         let mode = DropMode::Decide { strand_all };
-        let walked = walk_drop(&tx, self, ino, &missing, &poisoned, mode)?;
-        self.what_a_drop_loses(&tx, ino, remote, &missing, &walked)
+        let walked = walk_drop(tx, self, ino, &missing, &poisoned, mode)?;
+        Ok((poisoned, walked))
     }
 
     fn what_a_drop_loses(
@@ -3051,6 +3084,44 @@ impl Meta {
             copies,
             writers,
         })
+    }
+
+    /// Every change in the journal and the replay queue that a drop of `ino` takes out or
+    /// applies again, for a person to read before the drop.
+    pub fn changes_a_drop_takes(&self, ino: Ino, remote: bool) -> Result<Vec<TakenOut>, MetaError> {
+        // Never committed. (The walk reads through a write transaction.)
+        let tx = self.db.write_tx();
+        let (poisoned, walked) = self.walk_to_look(&tx, ino, remote)?;
+        let mut out = Vec::new();
+        for row in &walked.rows {
+            let is_seed = walked
+                .seeds
+                .iter()
+                .any(|(seed, _, _)| seed.first == row.first);
+            let records: Vec<_> =
+                transactions_between(&tx, self, row.first.saturating_sub(1), row.first)?
+                    .iter()
+                    .flat_map(records_of)
+                    .collect();
+            out.push(TakenOut {
+                rid: row.rid.or(row.completed),
+                changes: self.changes_of(&records),
+                end: match row.in_s {
+                    true if is_seed => DropEnd::GivenUp,
+                    true => DropEnd::TriedAgain,
+                    false => DropEnd::Stays,
+                },
+            });
+        }
+        let missing = poisoned.get(&ino).cloned().unwrap_or_default();
+        for (_, rid) in queued_namers(&tx, self, ino, &missing)? {
+            out.push(TakenOut {
+                rid: Some(rid),
+                changes: vec![format!("write {} (waits to run again)", self.path_of(ino)?)],
+                end: DropEnd::GivenUp,
+            });
+        }
+        Ok(out)
     }
 
     /// Tests only: decide and apply at once (no log to wait for).
