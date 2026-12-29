@@ -29,7 +29,8 @@ use crate::Rid;
 use constellation_fs_core::types::Ino;
 use fjall::{Readable, SingleWriterWriteTx};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
 /// Past this many bytes of entries a warning goes out, once, if the engine set
@@ -311,6 +312,13 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// A time as `touch -d` takes it.
+fn at_seconds(ns: i64) -> String {
+    let sign = if ns < 0 { "-" } else { "" };
+    let ns = ns.unsigned_abs();
+    format!("@{sign}{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000)
 }
 
 /// Whether a record is a change a user made. No wildcard: a new kind has to
@@ -960,8 +968,9 @@ impl Meta {
     }
 
     /// The path of `ino`: from the file system, else from the change in `made`
-    /// that makes it. Where no name leads up to the root, the inode's number.
-    fn aside_path(&self, ino: Ino, made: &Made) -> String {
+    /// that makes it (`true`: it may have another name by now). Where no name leads
+    /// up to the root, the inode's number.
+    fn aside_path(&self, ino: Ino, made: &Made) -> (String, bool) {
         let (mut top, mut below) = (ino, String::new());
         // (`made` can't lead in a circle for longer than it has names.)
         for _ in 0..=made.len() {
@@ -969,7 +978,8 @@ impl Meta {
                 let names = chain.iter().skip(1);
                 let path: String = names.map(|(_, name)| format!("/{name}")).collect();
                 let path = path + &below;
-                return if path.is_empty() { "/".into() } else { path };
+                let path = if path.is_empty() { "/".into() } else { path };
+                return (path, !below.is_empty());
             }
             let Some((parent, name)) = made.get(&top) else {
                 break;
@@ -977,18 +987,25 @@ impl Meta {
             below = format!("/{name}{below}");
             top = *parent;
         }
-        format!("inode {top}{below}")
+        (format!("inode {top}{below}"), !below.is_empty())
     }
 
-    /// What `records` do, operation and path; where none can be named, the
-    /// kinds of the records, so that no entry shows as nothing.
+    /// What `records` do, operation and path, with the values set; where none can
+    /// be named, the kinds of the records, so that no entry shows as nothing.
     fn aside_changes(&self, records: &[LogRecord], made: &Made) -> Vec<String> {
         use LogRecord as R;
-        let of = |ino| self.aside_path(ino, made);
+        let created_as = RefCell::new(BTreeMap::new());
+        let of = |ino| {
+            let (path, by_kept_change) = self.aside_path(ino, made);
+            if by_kept_change {
+                created_as.borrow_mut().insert(ino, path.clone());
+            }
+            path
+        };
         let at = |parent, name: &str| format!("{}/{name}", of(parent).trim_end_matches('/'));
         let mut out: Vec<String> = Vec::new();
         for record in records {
-            let change = match record {
+            let mut change = match record {
                 R::Mkdir { parent, name, .. } => format!("mkdir {}", at(*parent, name)),
                 R::Create { parent, name, .. } => format!("create {}", at(*parent, name)),
                 R::Symlink { parent, name, .. } => format!("symlink {}", at(*parent, name)),
@@ -1007,12 +1024,61 @@ impl Meta {
                     at(*parent, name),
                     at(*new_parent, new_name)
                 ),
-                R::WriteManifest { ino, .. } => format!("write {}", of(*ino)),
-                R::Setattr { ino, .. } => format!("set attributes {}", of(*ino)),
+                R::Exchange {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                    ..
+                } => format!(
+                    "exchange {} <-> {}",
+                    at(*parent, name),
+                    at(*new_parent, new_name)
+                ),
+                R::WriteManifest {
+                    ino,
+                    size,
+                    mtime_ns,
+                    ..
+                } => {
+                    let mtime = at_seconds(*mtime_ns);
+                    format!("write {} (size {size}, mtime {mtime})", of(*ino))
+                }
+                R::Setattr {
+                    ino,
+                    mode,
+                    uid,
+                    gid,
+                    size,
+                    atime_ns,
+                    mtime_ns,
+                    ..
+                } => {
+                    let set = [
+                        mode.map(|m| format!("mode {:04o}", m & 0o7777)),
+                        uid.map(|u| format!("uid {u}")),
+                        gid.map(|g| format!("gid {g}")),
+                        size.map(|s| format!("size {s}")),
+                        atime_ns.map(|t| format!("atime {}", at_seconds(t))),
+                        mtime_ns.map(|t| format!("mtime {}", at_seconds(t))),
+                    ];
+                    let set: Vec<_> = set.into_iter().flatten().collect();
+                    let mut change = format!("set attributes {}", of(*ino));
+                    if !set.is_empty() {
+                        change += &format!(" ({})", set.join(", "));
+                    }
+                    change
+                }
                 R::SetXattr { ino, name, .. } => format!("set xattr {name} {}", of(*ino)),
                 R::RemoveXattr { ino, name, .. } => format!("remove xattr {name} {}", of(*ino)),
                 _ => continue,
             };
+            for (ino, path) in created_as.take() {
+                change += &format!(
+                    " [inode {ino} was created as {path}, may have been renamed since; compare \
+                     before you repeat it]"
+                );
+            }
             if !out.contains(&change) {
                 out.push(change);
             }
@@ -1623,6 +1689,99 @@ mod tests {
         assert!(!meta.kept_aside().unwrap()[0].changes.is_empty());
     }
 
+    /// A kept change of a file that only kept changes made is named by its path, and what it
+    /// set by its value. The path is marked as the one it was created with: another file can have
+    /// it by now. A file nothing names is not shown as the root folder.
+    #[test]
+    fn a_kept_change_shows_its_file_and_the_values() {
+        use crate::MetaStore as _;
+        let meta = Meta::open_in_memory().unwrap();
+        claim(&meta, 0);
+        let set = |ino, mode, mtime_ns| LogRecord::Setattr {
+            ino,
+            mode,
+            uid: None,
+            gid: Some(7),
+            size: None,
+            atime_ns: None,
+            mtime_ns,
+            time_ns: 1,
+        };
+        let mut dir = row(3, "d");
+        dir.tx.records[0] = LogRecord::Mkdir {
+            parent: 1,
+            name: "d".into(),
+            ino: 50,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let mut file = row(4, "f");
+        let LogRecord::Create { parent, ino, .. } = &mut file.tx.records[0] else {
+            unreachable!()
+        };
+        (*parent, *ino) = (50, 51);
+        let mut rows = [
+            dir,
+            file,
+            row(5, "x"),
+            row(6, "x"),
+            row(7, "x"),
+            row(8, "x"),
+            row(9, "x"),
+        ];
+        rows[2].tx.records[0] = set(51, Some(0o100_640), None);
+        rows[3].tx.records[0] = set(51, None, Some(-1_500_000_000));
+        rows[4].tx.records[0] = set(99, Some(0o4711), None);
+        rows[5].tx.records[0] = LogRecord::Exchange {
+            parent: 50,
+            name: "f".into(),
+            new_parent: 1,
+            new_name: "g".into(),
+            time_ns: 1,
+            ino: 51,
+            new_ino: 98,
+        };
+        rows[6].tx.records[0] = LogRecord::Setattr {
+            ino: 99,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+            time_ns: 1,
+        };
+        put(&meta, &rows);
+        // (Another file has the path here: the program ran again.)
+        let dir = meta.mkdir(1, "d", 0o755, 0, 0).unwrap().ino;
+        let again = meta.create(dir, "f", 0o644, 0, 0).unwrap().ino;
+        assert_ne!((dir, again), (50, 51), "setup");
+        let mut shown = meta.kept_aside().unwrap();
+        shown.sort_by_key(|k| k.first);
+        let shown: Vec<_> = shown.into_iter().flat_map(|k| k.changes).collect();
+        let created_as = |ino, path| {
+            format!(
+                "[inode {ino} was created as {path}, may have been renamed since; compare before \
+                 you repeat it]"
+            )
+        };
+        let file = created_as(51, "/d/f");
+        assert_eq!(
+            shown,
+            [
+                "mkdir /d".to_owned(),
+                format!("create /d/f {}", created_as(50, "/d")),
+                format!("set attributes /d/f (mode 0640, gid 7) {file}"),
+                format!("set attributes /d/f (gid 7, mtime @-1.500000000) {file}"),
+                "set attributes inode 99 (mode 4711, gid 7)".to_owned(),
+                format!("exchange /d/f <-> /g {}", created_as(50, "/d")),
+                "set attributes inode 99".to_owned(),
+            ]
+        );
+    }
+
     /// The row goes, the pending upload of its chunks stays.
     #[test]
     fn keeping_aside_leaves_a_pending_upload() {
@@ -1728,11 +1887,13 @@ mod tests {
             shown,
             [
                 "mkdir /there/new",
-                "create /there/new/f",
-                "set attributes /there/new/f",
-                "set attributes /there",
-                "set attributes /",
-                "set attributes inode 777",
+                "create /there/new/f [inode 500 was created as /there/new, may have been \
+                 renamed since; compare before you repeat it]",
+                "set attributes /there/new/f (mode 0600) [inode 501 was created as \
+                 /there/new/f, may have been renamed since; compare before you repeat it]",
+                "set attributes /there (mode 0600)",
+                "set attributes / (mode 0600)",
+                "set attributes inode 777 (mode 0600)",
             ]
         );
     }

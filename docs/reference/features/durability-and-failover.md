@@ -2029,10 +2029,14 @@ An entry can also be no loss: the file system may have the change already.
 
 - **Keep the state directory** of the node while it holds any. No command
   clears them yet.
-- `constellation kept-aside <fs>` lists them: operation and path, the node that
+- `constellation kept-aside <fs>` lists them: operation and path, the mode, owner,
+  size and times that were set (a time as `touch -d` takes it), the node that
   made the change and the node that keeps it, and the size of the entry.
   A file that has no name any more, neither in the file system nor by an entry that
   makes it, shows as `inode` and its number.
+  "Was created as" marks a path that only a kept change gives: the file may have
+  been renamed since, and another file may have that path now. Compare before
+  you make the change again.
 - `constellation kept-aside <fs> --export <id> --to <new file>` writes a file's
   content as the change had it (`--ino` if the change wrote several files). The
   content must still be in the bucket or in this node's cache.
