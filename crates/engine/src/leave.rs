@@ -885,7 +885,9 @@ pub async fn finish_leave(
     let claim = known_claim(meta)?;
     // The retired record keeps a note of changes that only this node has
     // (`NodeInfo::unsent`): not one that is over.
-    if meta.unshipped().map_err(persisting)?.own_file_changes() == 0 {
+    let left = meta.unshipped().map_err(persisting)?;
+    let kept = meta.kept_aside_count().map_err(persisting)?;
+    if left.own_file_changes() == 0 && kept == 0 {
         let any = u32::MAX;
         constellation_store_s3::take_back_unsent(store.clone(), node_id, claim.as_deref(), any)
             .await
@@ -1216,6 +1218,7 @@ mod tests {
                 incarnation: 1,
                 stopped_unix: 1,
                 changes: 1,
+                kept: 0,
             };
             note_unsent(store.clone(), id, None, note).await.unwrap();
             if sent {

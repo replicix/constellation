@@ -938,7 +938,8 @@ pub struct StatusReport {
     pub held_epochs: Option<BTreeMap<u64, u64>>,
     /// The other nodes that stopped with changes only their disk had, one line
     /// each, until S3 has them. A node that crashed, or that stopped while S3 was
-    /// away, may have such changes and is not in the list.
+    /// away, may have such changes and is not in the list. Changes kept aside on a
+    /// stopped node are named too; nobody sends those.
     #[serde(default)]
     pub unsent_nodes: Vec<String>,
     pub spool: SpoolStatus,

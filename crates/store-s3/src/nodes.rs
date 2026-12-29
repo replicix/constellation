@@ -91,7 +91,10 @@ pub struct Unsent {
     /// The node's incarnation that stopped.
     pub incarnation: u32,
     pub stopped_unix: i64,
+    /// Those that it sends once it runs again.
     pub changes: u64,
+    /// Those kept aside: it did not find them in the log, and nobody sends them.
+    pub kept: u64,
 }
 
 impl NodeInfo {
@@ -621,12 +624,25 @@ impl RegistryScan {
                 } else {
                     "They are sent once it runs again; keep its state directory until then"
                 };
+                let (changes, kept) = (unsent.changes, unsent.kept);
+                let mut said = Vec::new();
+                if changes > 0 {
+                    said.push(format!(
+                        "{changes} change(s) that only its disk had. {next}"
+                    ));
+                }
+                if kept > 0 {
+                    said.push(format!(
+                        "{kept} kept change(s) that it did not find in the log. Nobody sends \
+                         those; keep its state directory"
+                    ));
+                }
                 format!(
-                    "node {} ({}) stopped at {} with {} change(s) that only its disk had. {next}",
+                    "node {} ({}) stopped at {} with {}",
                     info.node_id,
                     info.hostname,
                     crate::mount::utc(unsent.stopped_unix),
-                    unsent.changes
+                    said.join(". It also has ")
                 )
             })
             .collect()
@@ -1102,6 +1118,7 @@ mod tests {
             incarnation: 2,
             stopped_unix: 1_798_288_110,
             changes: 14,
+            kept: 0,
         };
         note_unsent(store.clone(), id, Some("other"), unsent.clone())
             .await
@@ -1137,6 +1154,28 @@ mod tests {
         assert!(record.retired);
     }
 
+    /// Changes kept aside are named as what they are: nothing sends them.
+    #[tokio::test]
+    async fn a_note_names_the_kept_changes_apart() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let id = claim_node_id(store.clone()).await.unwrap();
+        for (changes, kept) in [(0, 3), (14, 3), (14, 0)] {
+            let unsent = Unsent {
+                incarnation: 1,
+                stopped_unix: 1,
+                changes,
+                kept,
+            };
+            note_unsent(store.clone(), id, None, unsent).await.unwrap();
+            let scan = registry_scan(store.as_ref()).await.unwrap();
+            let said = scan.unsent_of_others(id + 1).concat();
+            assert_eq!(said.contains("14 change(s)"), changes > 0, "{said}");
+            assert_eq!(said.contains("are sent once"), changes > 0, "{said}");
+            assert_eq!(said.contains("3 kept change(s)"), kept > 0, "{said}");
+            assert_eq!(said.contains("Nobody sends"), kept > 0, "{said}");
+        }
+    }
+
     /// A retirement sent over the record as it was before the note can't land
     /// once the note is taken back: the record has not that version's body again.
     #[tokio::test]
@@ -1148,6 +1187,7 @@ mod tests {
             incarnation: 1,
             stopped_unix: 1,
             changes: 1,
+            kept: 0,
         };
         note_unsent(store.clone(), id, None, unsent).await.unwrap();
         take_back_unsent(store.clone(), id, None, 2).await.unwrap();

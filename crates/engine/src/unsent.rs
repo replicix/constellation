@@ -1,6 +1,8 @@
 //! Changes that were only on a node's disk when it stopped. The node says so when
 //! it starts again and until S3 has them, and the other nodes show it in `status`
-//! meanwhile, from a note in the node's registry record (`NodeInfo::unsent`).
+//! meanwhile, from a note in the node's registry record (`NodeInfo::unsent`). The
+//! note also counts the changes kept aside, which stay on the disk: a running node
+//! shows those itself.
 //!
 //! The note is written at the end of an unmount, best effort: a node that
 //! crashed, or that stopped while S3 was away, has none.
@@ -22,12 +24,13 @@ const NOTE_WAIT: Duration = Duration::from_secs(1);
 const FIRST_REMINDER: Duration = Duration::from_secs(60);
 const REMINDER: Duration = Duration::from_secs(600);
 
-/// Note in the node's record that it stops with `changes` that only its disk has.
+/// Note in the node's record that it stops with `changes` that only its disk has,
+/// and with `kept` ones that are kept aside.
 pub(crate) async fn note_at_stop(
     store: Arc<dyn ObjectStore>,
     (node_id, incarnation): (u64, u32),
     claim: Option<String>,
-    changes: u64,
+    (changes, kept): (u64, u64),
 ) {
     let note = note_unsent(
         store,
@@ -37,6 +40,7 @@ pub(crate) async fn note_at_stop(
             incarnation,
             stopped_unix: replicix_objcas::lease::now_unix_ms() / 1000,
             changes,
+            kept,
         },
     );
     let failed = match tokio::time::timeout(NOTE_WAIT, note).await {
@@ -47,6 +51,7 @@ pub(crate) async fn note_at_stop(
     tracing::warn!(
         error = failed,
         changes,
+        kept,
         "the other nodes do not see in `status` that this node stops with changes only it has"
     );
 }
@@ -176,7 +181,7 @@ mod tests {
     /// The node of `watch` stops with a change only it has.
     async fn stop(watch: &UnsentWatch) {
         let stop = (watch.node_id, watch.incarnation);
-        note_at_stop(watch.store.clone(), stop, None, 1).await;
+        note_at_stop(watch.store.clone(), stop, None, (1, 0)).await;
     }
 
     /// A node that stopped with one directory that only its disk has, started again.
@@ -225,7 +230,7 @@ mod tests {
         watch.meta.ack_journal(u64::MAX).unwrap();
         assert!(!noted(&mut watch).await);
         let stop = (watch.node_id, watch.incarnation - 1);
-        note_at_stop(watch.store.clone(), stop, None, 1).await;
+        note_at_stop(watch.store.clone(), stop, None, (1, 0)).await;
         assert!(!noted(&mut watch).await);
     }
 
@@ -250,7 +255,7 @@ mod tests {
         let other = claim_node_id(watch.store.clone()).await.unwrap();
         noted(&mut watch).await;
         assert!(watch.others.lock().unwrap().is_empty());
-        note_at_stop(watch.store.clone(), (other, 1), None, 1).await;
+        note_at_stop(watch.store.clone(), (other, 1), None, (1, 0)).await;
         noted(&mut watch).await;
         watch.tick(None).await;
         let shown = watch.others.lock().unwrap().clone();
@@ -279,7 +284,7 @@ mod tests {
         ];
         for store in stores {
             let began = Instant::now();
-            note_at_stop(store, (1, 1), None, 1).await;
+            note_at_stop(store, (1, 1), None, (1, 0)).await;
             assert!(began.elapsed() <= NOTE_WAIT + Duration::from_millis(10));
         }
     }

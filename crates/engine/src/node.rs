@@ -2927,7 +2927,20 @@ impl Engine {
             *self.shutdown_error.lock().unwrap() = Some(format!("{error:#}"));
         }
         // Beside the flush of the replica below, to add little to the exit.
-        let note = (withdraw_holds && changes > 0).then(|| self.note_unsent(changes));
+        let kept = self.meta.kept_aside_count().unwrap_or_else(|error| {
+            tracing::warn!(%error, "whether changes are kept aside on this disk cannot be read");
+            0
+        });
+        if kept > 0 {
+            tracing::warn!(
+                kept,
+                "changes that are not in the shared log are kept on this disk only, and nobody \
+                 sends them (see `constellation kept-aside`). Keep the state directory {}",
+                self.state_dir.display()
+            );
+        }
+        let note =
+            (withdraw_holds && changes + kept > 0).then(|| self.note_unsent((changes, kept)));
         // The final exit (not a handover: its successor opens this very
         // state dir, and the handover's window is not the place for a
         // flush): flush the replica's memtables so the next mount replays
@@ -2956,8 +2969,9 @@ impl Engine {
         result
     }
 
-    /// Tells the other nodes that this one stops with `changes` only it has.
-    fn note_unsent(&self, changes: u64) -> Option<tokio::task::JoinHandle<()>> {
+    /// Tells the other nodes that this one stops with changes only it has: those it
+    /// sends once it runs again, and those kept aside.
+    fn note_unsent(&self, changes: (u64, u64)) -> Option<tokio::task::JoinHandle<()>> {
         let claim = self.meta.kv_get(crate::leave::CLAIM).ok()?;
         let store = self.store.inner().clone();
         let stop = (self.node_id, self.incarnation);
@@ -4286,6 +4300,56 @@ mod tests {
         let changes = format!("with {} change(s) that only its disk had", left.journal);
         assert!(told.len() == 1 && told[0].contains(&changes), "{told:?}");
         holder.shutdown().expect("a clean shutdown");
+    }
+
+    /// A node that stops with nothing to send but a change kept aside: its unmount
+    /// is clean, and the other nodes are told.
+    #[test]
+    fn a_clean_shutdown_tells_of_the_kept_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let start = || {
+            let config = config(&rt, &backend, root.path().join("node"));
+            Engine::start(config, HostServices::native(), offline()).expect("Engine::start")
+        };
+        for kept in [0, 1] {
+            let node = start();
+            if kept > 0 {
+                let rid = constellation_meta::Rid {
+                    node: 99,
+                    incarnation: 1,
+                    seq: 1,
+                };
+                let made = constellation_meta::LogRecord::Create {
+                    parent: ROOT_INO,
+                    name: "gone".into(),
+                    ino: 9_999,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                };
+                let row = constellation_meta::BackupTx {
+                    first: 1,
+                    last: 2,
+                    records: vec![made, constellation_meta::LogRecord::Completed { rid }],
+                    origin: (0, 0),
+                };
+                node.meta().keep_aside_for_tests(1, row).unwrap();
+            }
+            node.shutdown().expect("a clean shutdown");
+            let store = node.store().inner().clone();
+            let scan = constellation_store_s3::registry_scan(store.as_ref());
+            let told = rt.block_on(scan).unwrap().unsent_of_others(0).concat();
+            assert_eq!(told.contains("with 1 kept change(s)"), kept > 0, "{told:?}");
+            assert_eq!(told.is_empty(), kept == 0, "{told:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

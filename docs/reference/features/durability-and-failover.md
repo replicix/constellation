@@ -944,7 +944,8 @@ this node's disk for its next start, and the unmount does not answer clean.
 
 A node that stops with changes that only its disk has writes a note of it into
 its registry record: `status` on the other nodes shows it under `unsent_nodes`,
-with the time and the number of changes. A crash, or S3 being away as the node
+with the time and the number of changes. It counts the node's
+[kept changes](#kept-changes) apart: nobody sends those. A crash, or S3 being away as the node
 stops, can leave such changes without this note. The node takes the note back
 once it runs again and the changes are in S3; a node that is retired meanwhile
 keeps it. The next start of the node (also the one of an in-place upgrade) warns
