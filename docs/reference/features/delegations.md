@@ -1779,7 +1779,13 @@ Each `table` row says the grant's `kind`: `placed`, `sticky` or `designated`.
 `streams` (the root lists every live one it granted, a holder the ones it
 holds: `node`, `gen`, `dirs`, `paths`, `kind`, `age_ms` since the grant or the
 install, `mine`, and `disk_only`: this node holds it and confirms its own
-programs' changes there on its own disk, before they are in the bucket), `ended` (how many times each reason ended a stream part,
+programs' changes there on its own disk, before they are in the bucket; and,
+on the lease holder only, when it serves and does not reach the grant's holder,
+`blocked`: `unreachable_ms` (since it last heard from the holder; if it never did,
+since it first saw its own links),
+`waiting_requests` (requests of this node waiting for an outcome from the
+holder; there can be more after a restart) and `todo`, which `status` prints first, as a `BLOCKED:` line naming
+the folder and its node), `ended` (how many times each reason ended a stream part,
 every reason listed in a fixed order, zeros included) and `last_end` (`reason`,
 `gen`, `dirs`, `ago_ms`). The reasons, recorded by the holder when its release
 row is journaled: `idle` (the idle release), `unmount`, `suspend`, `command`
@@ -1835,6 +1841,22 @@ required for a sticky stream; confirm the node is down first): the root's own
 clients' rows past the stream's cut are replayed by rid or become conflict
 copies, the operator's accepted cost. What the root answered to other nodes
 is in the bucket and is kept.
+
+### Lost nodes
+
+A node that holds a sticky or designated grant, and does not answer, keeps its
+directories: only it knows its last changes. Start it, with its own state directory. Do
+not delete that directory.
+
+The exception is a node that was replaced by a newer one: never start it again with its
+old state directory, and keep that directory. See
+[Do not start a replaced node again](durability-and-failover.md#do-not-start-a-replaced-node-again).
+
+Only if the node is gone for good (its disk with it), end its grant on the root with
+`constellation repair abandon TARGET --node N --force`. This **gives up every change that
+only that node had**, those it confirmed to its own programs included, `fsync` or not. Do
+not run it for a node that may only be away, and do not start the node with its old state
+directory afterwards. The details are under [Failures](#failures).
 
 ### A generation is `waiting_for_group`
 

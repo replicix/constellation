@@ -307,7 +307,7 @@
         },
         "lone": {
           "default": false,
-          "description": "This node answers its own clients as a lone sequencer (no peer in\nthe RTT budget): the root lease's, or a delegation's it holds. Other\nnodes' requests are then answered once in the log (plan 43 C2).",
+          "description": "This node answers its own clients as a lone sequencer (no peer in\nthe RTT budget): the root lease's, or a delegation's it holds. Other\nnodes' requests are then answered once in the log (plan 43 C2).\nThis does not cover a folder's own (sticky or designated) grant held\nhere: see `delegation.sticky.streams[].disk_only` for that.",
           "type": "boolean"
         },
         "longest_step_kind": {
@@ -777,6 +777,33 @@
       "required": [
         "node",
         "transactions"
+      ],
+      "type": "object"
+    },
+    "BlockedSubtreeStatus": {
+      "description": "A subtree whose holder is not reached ([`StickyStreamStatus::blocked`]).",
+      "properties": {
+        "todo": {
+          "description": "What to do, in words.",
+          "type": "string"
+        },
+        "unreachable_ms": {
+          "description": "How long the holder has not been heard from, ms.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "waiting_requests": {
+          "description": "Requests of this node that wait for an outcome from the holder, as far as it\nis known of them: at least so many.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "unreachable_ms",
+        "waiting_requests",
+        "todo"
       ],
       "type": "object"
     },
@@ -12101,6 +12128,18 @@
           "default": false,
           "description": "This node holds it and runs nothing under it until the root has confirmed\nit, because its backup was sealed.",
           "type": "boolean"
+        },
+        "blocked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockedSubtreeStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set on the lease holder only: another node holds it and the lease\nholder does not reach that node. New changes under `paths` are refused. Unset\nwhile a new lease holder does not serve yet."
         },
         "dirs": {
           "description": "The subtrees the stream holds, by directory and path.",

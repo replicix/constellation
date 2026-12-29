@@ -12,6 +12,7 @@ use crate::control_ack::{ControlAck, OutcomeUnknown};
 use crate::{
     backend, doctor, fsck, gc, held, leave, paths, snapshot, snapshot_batch, sync, writeback,
 };
+use constellation_authority::HOLDER_LOST;
 use constellation_control::proto::types as api;
 use constellation_control::proto::{ControlError, ErrorKind};
 use constellation_fs_core::cache::DiskCache;
@@ -3123,6 +3124,15 @@ fn sticky_status(
                 sealed_backups: s.sealed_backups.clone(),
                 awaits_root: s.awaits_root,
                 disk_only: s.disk_only,
+                blocked: s.blocked.as_ref().map(|b| api::BlockedSubtreeStatus {
+                    unreachable_ms: b.unreachable_ms,
+                    waiting_requests: b.waiting,
+                    todo: format!(
+                        "node {} holds this folder. If it isn't running, start it with its data \
+                         folder; if it is, check the network between the nodes. {HOLDER_LOST}",
+                        s.node
+                    ),
+                }),
             })
             .collect(),
         ended: constellation_authority::StickyEnd::ALL
@@ -3144,7 +3154,7 @@ fn sticky_status(
 #[cfg(test)]
 mod sticky_status_tests {
     use super::*;
-    use constellation_authority::core::{DelegView, StickyStreamView};
+    use constellation_authority::core::{BlockedStream, DelegView, StickyStreamView};
     use constellation_authority::StickyEnd;
     use constellation_meta::SubtreeKind;
 
@@ -3173,6 +3183,10 @@ mod sticky_status_tests {
                 sealed_backups: vec![4],
                 awaits_root: true,
                 disk_only: true,
+                blocked: Some(BlockedStream {
+                    unreachable_ms: 5_000,
+                    waiting: 1,
+                }),
             }],
             last_sticky_end: Some(("command".to_string(), 6, vec![4], 3_000)),
             ..DelegView::default()
@@ -3182,6 +3196,24 @@ mod sticky_status_tests {
         let st = sticky_status(&v, &ended, |d| format!("/d{d}"));
         assert_eq!(st.streams.len(), 1);
         let s = &st.streams[0];
+        let blocked = s.blocked.as_ref().expect("blocked is passed on");
+        assert_eq!(
+            (blocked.unreachable_ms, blocked.waiting_requests),
+            (5_000, 1)
+        );
+        assert!(
+            blocked
+                .todo
+                .starts_with("node 2 holds this folder. If it isn't running, start it"),
+            "{}",
+            blocked.todo
+        );
+        assert!(
+            blocked.todo.contains("read \"Lost nodes\""),
+            "{}",
+            blocked.todo
+        );
+        assert!(!blocked.todo.contains("abandon"), "{}", blocked.todo);
         assert_eq!(
             (s.node, s.gen, s.kind.as_str(), s.age_ms),
             (2, 7, "sticky", 12_000)

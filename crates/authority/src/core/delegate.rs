@@ -2390,6 +2390,24 @@ pub struct StickyStreamView {
     /// This node holds it and confirms its own programs' changes in it on
     /// its own disk alone (ADR-132).
     pub disk_only: bool,
+    /// Another node holds it and this one does not reach it.
+    pub blocked: Option<BlockedStream>,
+}
+
+/// What an operator is told beside "start the holder of the folder".
+pub const HOLDER_LOST: &str = "If it can never come back, read \"Lost nodes\" in delegations.md \
+                               before you give it up: the changes that only it has are lost then";
+
+/// A non-stealable subtree whose holder is not reached: new changes under it
+/// are refused here (ADR-47, row 9), and one already sent to the holder waits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockedStream {
+    /// Since the holder was last heard from (the links' first report if
+    /// never), ms.
+    pub unreachable_ms: u64,
+    /// Requests of this node that wait for an outcome from the stream, as far as
+    /// it is known of them: at least so many.
+    pub waiting: u64,
 }
 
 /// Path B: an install of a generation that waits for an ended
@@ -2461,6 +2479,27 @@ impl Core {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The stream `gen`, when its holder is another node that no link reaches
+    /// (`None` also while no links were reported: not known; and while this lease's
+    /// gate is closed: changes wait then, wherever they are).
+    fn blocked_stream(&self, g: &GenState, gen: u64) -> Option<BlockedStream> {
+        let since = self.roster.links_since()?;
+        let link = self.roster.links().get(&g.node);
+        if g.node == self.me() || self.lease.gate.is_some() || link.is_some_and(|l| l.connected) {
+            return None;
+        }
+        // (The link itself forgets when it was last used, once it is down.)
+        let heard = self.deleg_delegate_heard(g).unwrap_or(since);
+        let waits = self
+            .clients
+            .values()
+            .filter(|c| c.touched_gen == gen || c.held_by.is_some_and(|(_, held)| held == gen));
+        Some(BlockedStream {
+            unreachable_ms: self.clk.wait.since(heard).max(0) as u64,
+            waiting: waits.count() as u64,
+        })
     }
 
     pub fn deleg_view(&self) -> DelegView {
@@ -2588,6 +2627,7 @@ impl Core {
                 sealed_backups: self.deleg_sealed_backups(*gen),
                 awaits_root: self.deleg_seal_waits(*gen),
                 disk_only: self.disk_only(*gen),
+                blocked: self.blocked_stream(g, *gen),
             });
         }
         for (gen, d) in &self.dl.mine {
@@ -2613,6 +2653,7 @@ impl Core {
                 sealed_backups: self.deleg_sealed_backups(*gen),
                 awaits_root: self.deleg_seal_waits(*gen),
                 disk_only: self.disk_only(*gen),
+                blocked: None,
             });
         }
         view.leave_waits_on = self.dl.leave_waits_on.clone();

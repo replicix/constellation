@@ -1584,6 +1584,16 @@ fn settling_requester() -> (Harness, Sim) {
     (r, sim)
 }
 
+/// The node named to the operator is the grant's holder, also when the last
+/// answer came from the root, which does not reach that holder.
+#[test]
+fn the_folders_holder_is_named_by_the_grant_not_by_the_answer() {
+    let (mut r, _sim) = settling_requester();
+    let rid = r.rid(1);
+    r.core.clients.get_mut(&rid).expect("op").held_by = Some((1, 0));
+    assert_eq!(r.core.folder_holder(rid, &r.meta), Some(3));
+}
+
 /// U11c (M4c), `ack=local`: a non-final answer of a node that is not the
 /// touched generation's holder says a sequencer is alive and has not decided
 /// the settle (`undecided_at`), as under `ack=s3`. Fails on main: not noted.

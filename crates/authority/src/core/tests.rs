@@ -120392,6 +120392,65 @@ mod route_fence_root {
         })
     }
 
+    /// A root that does not reach the holder of a sticky grant says which
+    /// subtree is blocked, by which node, for how long and how many requests
+    /// wait; with the link up it says nothing of the kind.
+    #[test]
+    fn a_root_that_does_not_reach_a_sticky_holder_says_so() {
+        let (mut h, d1, _gen) = sticky_root();
+        peers(&mut h, Some(true));
+        let rid = h.rid(1);
+        let op = create_in(&h, d1, "a");
+        h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        assert_eq!(h.core.deleg_view().sticky[0].blocked, None);
+        peers(&mut h, Some(false));
+        h.advance(3_000);
+        // (The view is as of the last event.)
+        peers(&mut h, Some(false));
+        let view = h.core.deleg_view();
+        let s = &view.sticky[0];
+        let blocked = s.blocked.clone().expect("the holder is not reached");
+        assert_eq!((s.node, &s.dirs[..]), (3, &[d1][..]));
+        assert_eq!(blocked.unreachable_ms, 3_000, "{blocked:?}");
+        assert_eq!(blocked.waiting, 1, "{view:?}");
+    }
+
+    /// The time counts from the last contact, not from this node's start, although
+    /// the link says nothing of it once it is down.
+    #[test]
+    fn a_holder_that_was_just_reached_is_not_said_to_be_away_for_long() {
+        let (mut h, _d1, _gen) = sticky_root();
+        for _ in 0..60 {
+            peers(&mut h, Some(true));
+            h.advance(1_000);
+        }
+        peers(&mut h, Some(true));
+        h.advance(1_000);
+        peers(&mut h, Some(false));
+        let away = |h: &Harness| {
+            let blocked = h.core.deleg_view().sticky[0].blocked.clone();
+            blocked.map(|b| b.unreachable_ms)
+        };
+        assert_eq!(away(&h), Some(1_000));
+        // While a new holder's gate is closed, changes wait and are not refused.
+        h.core.lease.gate = Some(super::super::lease::PendingGate {
+            epoch: 1,
+            takeover: true,
+            marker_shipped: true,
+            drained: false,
+            fast_prev: false,
+            backup_tail_epoch: None,
+            shippable: false,
+            fence_only: false,
+        });
+        assert_eq!(away(&h), None);
+    }
+
     pub(super) fn create_in(h: &Harness, dir: Ino, name: &str) -> MutateOp {
         MutateOp::Create {
             parent: dir,

@@ -11,6 +11,7 @@
 //! never to a client.
 
 use super::backup::{is_answer, EmissionHold, EmissionPath};
+use super::delegate::HOLDER_LOST;
 use super::holder::{Fence, TOUCHED_UNKNOWN};
 use super::{ack_counter, Core, S3For, Timer};
 use crate::action::{Action, AnswerSource, ClientReply, S3Op};
@@ -26,6 +27,11 @@ use constellation_meta::{
 };
 use constellation_types::Code;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// What an operator is told beside "start the node": one that was replaced could take
+/// the lease over without changes that were confirmed in its name.
+const NOT_REPLACED: &str = "Don't start a node that was replaced by a newer one: see \"Do not \
+                            start a replaced node again\" in durability-and-failover.md";
 
 /// How many `InDoubt` rids the core remembers for their resubmission. A rid
 /// evicted past this bound is resubmitted with an unknown send history
@@ -8405,6 +8411,22 @@ impl Core {
             && !matches!(self.settled_outcome(rid, replica), Ok(Some(_)))
     }
 
+    /// The node that holds the folder `rid` works in: by the grant, never by
+    /// who answered last (the root answers for a holder that it does not
+    /// reach). `None`: not known here.
+    pub(super) fn folder_holder(&self, rid: Rid, replica: &dyn Replica) -> Option<NodeId> {
+        let c = self.clients.get(&rid)?;
+        let me = self.cfg.node_id;
+        let keys = super::holder::keys_of_op_in(&c.op, replica);
+        match replica.resolve_ownership(&keys) {
+            Ownership::Delegated(d) if d.node != me => Some(d.node),
+            // (Generation 0: an answer that names no grant.)
+            _ => (c.held_by)
+                .filter(|(node, gen)| *gen != 0 && *node != me)
+                .map(|(node, _)| node),
+        }
+    }
+
     /// ADR-77: the root's own op, parked under `root_holds_touched` for the
     /// non-stealable generation of a holder, with this node's lease usable
     /// and the generation not ended: `Unlinked` while the holder's link is
@@ -8528,16 +8550,29 @@ impl Core {
         if !c.hold_counted {
             c.hold_counted = true;
             let (touched_gen, held_by) = (c.touched_gen, c.held_by);
+            let holder = self.folder_holder(rid, replica);
             self.stats.unsettled_held_for_holder_commit += 1;
-            tracing::warn!(
-                node,
-                ?rid,
-                touched_gen,
-                ?held_by,
-                "an unsettled end is held for a non-stealable holder's row (ack=s3): it ends \
-                 when the root answers, after a settle window without a root's answer, or when \
-                 the operator abandons the holder's generation (`repair abandon`)"
-            );
+            match holder {
+                Some(holder) => tracing::warn!(
+                    node,
+                    ?rid,
+                    touched_gen,
+                    ?held_by,
+                    holder,
+                    "waiting for the outcome of a change: node {holder} holds this folder. If it \
+                     isn't running, start it with its data folder; if it is, check the network \
+                     between the nodes. {NOT_REPLACED}. {HOLDER_LOST}"
+                ),
+                None => tracing::warn!(
+                    node,
+                    ?rid,
+                    touched_gen,
+                    ?held_by,
+                    "waiting for the outcome of a change under a folder that another node holds, \
+                     which this node cannot name. If a node isn't running, start it with its data \
+                     folder; else check the network between the nodes. {NOT_REPLACED}. {HOLDER_LOST}"
+                ),
+            }
         }
         self.rearm_hold_ask(now, rid, replica, out);
         true

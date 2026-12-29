@@ -4623,6 +4623,22 @@ fn render_sticky(sticky: &api::StickyStatus) -> Vec<String> {
             }
         })
         .collect();
+    // (First: it is what needs doing.)
+    for s in sticky.streams.iter().rev() {
+        let Some(b) = &s.blocked else { continue };
+        lines.insert(
+            0,
+            format!(
+                "BLOCKED: {}: node {} holds it and has not been reached for {}s; {} request(s) \
+                 wait here, new changes there are refused: {}",
+                s.paths.join(", "),
+                s.node,
+                b.unreachable_ms / 1000,
+                b.waiting_requests,
+                b.todo
+            ),
+        );
+    }
     if let Some(e) = &sticky.last_end {
         lines.push(format!(
             "last sticky end: {} (gen {}, {} s ago)",
@@ -5856,6 +5872,7 @@ mod parse_byte_size_tests {
             sealed_backups: Vec::new(),
             awaits_root: false,
             disk_only: false,
+            blocked: None,
         });
         st.last_end = Some(api::StickyEndStatus {
             reason: "command".into(),
@@ -5877,6 +5894,17 @@ mod parse_byte_size_tests {
         assert!(line.contains("until the root confirms it"), "{line}");
         st.streams[0].disk_only = true;
         assert!(render_sticky(&st)[0].contains("confirmed on this machine's disk only"));
+        // A holder that is not reached: said first, with what to do.
+        st.streams[0].blocked = Some(api::BlockedSubtreeStatus {
+            unreachable_ms: 61_000,
+            waiting_requests: 2,
+            todo: "node 2 holds this folder".into(),
+        });
+        assert_eq!(
+            render_sticky(&st)[0],
+            "BLOCKED: /a, /b: node 2 holds it and has not been reached for 61s; 2 request(s) \
+             wait here, new changes there are refused: node 2 holds this folder"
+        );
         assert!(lines[1].contains("command"), "{}", lines[1]);
     }
 

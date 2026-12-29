@@ -286,6 +286,23 @@ pub struct StickyStreamStatus {
     /// machine is sure to have them.
     #[serde(default)]
     pub disk_only: bool,
+    /// Set on the lease holder only: another node holds it and the lease
+    /// holder does not reach that node. New changes under `paths` are refused. Unset
+    /// while a new lease holder does not serve yet.
+    #[serde(default)]
+    pub blocked: Option<BlockedSubtreeStatus>,
+}
+
+/// A subtree whose holder is not reached ([`StickyStreamStatus::blocked`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BlockedSubtreeStatus {
+    /// How long the holder has not been heard from, ms.
+    pub unreachable_ms: u64,
+    /// Requests of this node that wait for an outcome from the holder, as far as it
+    /// is known of them: at least so many.
+    pub waiting_requests: u64,
+    /// What to do, in words.
+    pub todo: String,
 }
 
 /// Plan 46 M1.3 step 17: the last non-stealable subtrees to leave their
@@ -3215,6 +3232,8 @@ pub struct AckStatus {
     /// This node answers its own clients as a lone sequencer (no peer in
     /// the RTT budget): the root lease's, or a delegation's it holds. Other
     /// nodes' requests are then answered once in the log (plan 43 C2).
+    /// This does not cover a folder's own (sticky or designated) grant held
+    /// here: see `delegation.sticky.streams[].disk_only` for that.
     #[serde(default)]
     pub lone: bool,
     /// Shadows and hints installed for an answer its sequencer did not say

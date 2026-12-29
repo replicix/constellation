@@ -100,8 +100,8 @@ pub use deleg_windows::{
 };
 pub(crate) use delegate::STICKY_HOLD_MAX_MS;
 pub use delegate::{
-    DelegKind, DelegRenewCert, DelegView, RecallPhase, StandingView, StickyEnd, StickyStreamView,
-    NO_LOG, NO_OTHER_ROOT,
+    BlockedStream, DelegKind, DelegRenewCert, DelegView, RecallPhase, StandingView, StickyEnd,
+    StickyStreamView, HOLDER_LOST, NO_LOG, NO_OTHER_ROOT,
 };
 use hold::{Adopt, EpochAsk, HoldRecState};
 pub use hold::{CloseWaits, HoldKey, HoldRecord, Reclaim};
