@@ -689,6 +689,21 @@ impl constellation_engine::manager::Daemons for CliDaemons {
         })
     }
 
+    fn unshipped<'a>(
+        &'a self,
+        state_dir: &'a Path,
+    ) -> futures::future::BoxFuture<'a, Result<api::UnshippedReport, ControlError>> {
+        Box::pin(async move {
+            try_call::<constellation_control::methods::NodeUnshipped>(
+                state_dir,
+                Default::default(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| Err(ControlError::unavailable(format!("{e:#}"))))
+        })
+    }
+
     fn leave<'a>(
         &'a self,
         state_dir: &'a Path,

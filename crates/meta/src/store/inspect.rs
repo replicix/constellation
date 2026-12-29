@@ -53,6 +53,9 @@ pub struct Unshipped {
     /// Changes kept on this node that are not in the log and that nobody
     /// ships (`aside`): deleting the store deletes them.
     pub kept: u64,
+    /// Operations taken out of the replay queue that may never have run and
+    /// that nobody runs again ([`Meta::set_replay_aside`]).
+    pub set_aside: u64,
 }
 
 /// Where a store stood as a start of the node began ([`Meta::start_mark`]).
@@ -113,6 +116,16 @@ impl std::fmt::Display for Unshipped {
                 ", {} kept change(s), which nobody ships: do not delete the state directory \
                  (see `constellation kept-aside`; they cannot be cleared yet)",
                 self.kept
+            )?;
+        }
+        if self.set_aside > 0 {
+            write!(
+                f,
+                ", {} operation(s) set aside, which may not have run and which nobody runs \
+                 again: do not delete the state directory before each was compared with the \
+                 file system (`constellation status` lists them in `held.set_aside` while the \
+                 node runs; the daemon's log named each as it was set aside)",
+                self.set_aside
             )?;
         }
         Ok(())
@@ -307,6 +320,7 @@ impl Meta {
             kept: self
                 .kept_aside_count_at(&r)?
                 .saturating_add(self.kept_aside_waiting_at(&r)?.0),
+            set_aside: self.set_aside_count_at(&r)?,
         };
         Ok((unshipped, held.sticky_ends))
     }
@@ -1084,6 +1098,34 @@ mod tests {
         meta.queue_replay(rid, &op, &Default::default()).unwrap();
         drop(meta);
         assert_eq!(read(&db).unshipped.replays, 1);
+    }
+
+    /// An operation set aside is in no queue and in no log. The store that holds
+    /// it is not an empty one, whether or not its node has left.
+    #[test]
+    fn an_operation_set_aside_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        meta.set_an_operation_aside_for_tests().unwrap();
+        assert!(meta.pending_replays().unwrap().is_empty());
+        drop(meta);
+        for left in [false, true] {
+            if left {
+                Meta::open(&db).unwrap().note_left().unwrap();
+            }
+            let held = read(&db);
+            assert_eq!(held.left, left);
+            assert!(!held.unshipped.is_empty(), "left {left}");
+            assert!(held.unshipped.own_is_empty(), "it holds no leave up");
+            let lost = held.would_lose().expect("something");
+            assert!(lost.contains("1 operation(s) set aside"), "{lost}");
+        }
+        // One that cannot be decoded counts too, and fails no reading.
+        let meta = Meta::open(&db).unwrap();
+        meta.kv_set("set_aside:00000000000000ff", "x").unwrap();
+        assert!(meta.replays_set_aside().is_err());
+        assert_eq!(meta.unshipped().unwrap().set_aside, 2);
     }
 
     /// A backup's tail is another node's data until the log carries it, whether

@@ -11,6 +11,7 @@
 
 use super::{failed, Manager, Retext};
 use crate::registry::{self, FsEntry, FsOverrides};
+use constellation_control::proto::types::UnshippedReport;
 use constellation_control::proto::ControlError;
 use constellation_meta::{inspect_store, InspectError, Meta};
 use constellation_store_s3::ChunkStore;
@@ -28,6 +29,12 @@ pub trait Daemons: Send + Sync {
     /// Whether the daemon of `state_dir` is alive *and answering*
     /// (bounded: a wedged one that keeps its listener is not).
     fn answers<'a>(&'a self, state_dir: &'a Path) -> BoxFuture<'a, bool>;
+
+    /// `node.unshipped` of the daemon of `state_dir`.
+    fn unshipped<'a>(
+        &'a self,
+        state_dir: &'a Path,
+    ) -> BoxFuture<'a, Result<UnshippedReport, ControlError>>;
 
     /// `node.leave{node_id: None, force}` on the daemon of `state_dir`:
     /// `Ok(Ok(detail))` it left, `Ok(Err(refusal))` it refused, `Err` it
@@ -149,6 +156,20 @@ impl Manager {
         // (`retire` checks the others.)
         if !claimed && lost.is_some() {
             self.own_store(&entry, &dir).await?;
+        }
+        // No leave ships an operation set aside, and once the node has left,
+        // `status` cannot show it any more: refused while it still can.
+        if alive && !force {
+            let held = daemons.unshipped(&dir).await.map_err(|e| {
+                ControlError::failed(format!(
+                    "nothing removed, and the node did not leave: its daemon does not say what \
+                     it holds: {}",
+                    e.message
+                ))
+            })?;
+            if held.set_aside > 0 {
+                return Err(holds_set_aside(name, &dir, held.set_aside));
+            }
         }
         // Whether the daemon shipped everything and left.
         let mut left = false;
@@ -394,13 +415,23 @@ fn locked(name: &str) -> ControlError {
     ))
 }
 
+fn holds_set_aside(name: &str, dir: &Path, count: u64) -> ControlError {
+    ControlError::failed(format!(
+        "nothing removed, and the node did not leave: {} holds {count} operation(s) set aside, \
+         which may not have run and which nobody runs again. Compare each (`held.set_aside` in \
+         `constellation status`) with the file system and repeat by hand what is missing. \
+         Then `constellation export {name} --force` deletes them for good",
+        dir.display()
+    ))
+}
+
 fn holds_unshipped(name: &str, dir: &Path, what: &str, left: bool) -> ControlError {
     let way_out = if left {
         "That node can't be mounted again; --force deletes them for good".to_string()
     } else {
         format!(
-            "Mount {name:?} so that they are shipped, then export again; --force deletes them \
-             for good"
+            "Mount {name:?}, which ships what can be shipped, then export again; --force deletes \
+             them for good"
         )
     };
     ControlError::failed(format!(

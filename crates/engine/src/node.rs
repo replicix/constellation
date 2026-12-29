@@ -2972,6 +2972,19 @@ impl Engine {
                 self.state_dir.display()
             );
         }
+        match self.meta.set_aside_count() {
+            Ok(0) => {}
+            Ok(set_aside) => tracing::warn!(
+                set_aside,
+                "operations that may not have run are set aside on this disk only, and nobody \
+                 runs them again (`held.set_aside` in `constellation status`). Keep the \
+                 state directory {}",
+                self.state_dir.display()
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "whether operations are set aside on this disk cannot be read");
+            }
+        }
         let note =
             (withdraw_holds && changes + kept > 0).then(|| self.note_unsent((changes, kept)));
         // The final exit (not a handover: its successor opens this very

@@ -12192,6 +12192,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "set_aside": {
+          "default": 0,
+          "description": "Operations that may never have run and that nobody runs again\n(`node.status`: `held.set_aside`): deleting the state directory deletes them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "unpublished": {
           "default": 0,
           "description": "Files with writes that a close or an `fsync` could not publish: no other\nnode sees them, and they end with this node's process\n(`node.status`: `unpublished`).",

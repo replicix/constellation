@@ -111,6 +111,7 @@ pub fn open_existing_replica(db_path: &std::path::Path) -> Result<Option<Meta>> 
                 || meta.unshipped_work()?.is_some()
                 || meta.kept_aside_count()? > 0
                 || meta.kept_aside_waiting()? > 0
+                || meta.set_aside_count()? > 0
             {
                 return Ok(Some(meta));
             }
@@ -429,6 +430,18 @@ mod tests {
         }
         assert!(open_existing_replica(&db).unwrap().is_none());
         assert!(!db.exists());
+    }
+
+    /// (Fails before: it was removed.)
+    #[test]
+    fn an_unclaimed_replica_with_an_operation_set_aside_is_not_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        meta.set_an_operation_aside_for_tests().unwrap();
+        drop(meta);
+        let opened = open_existing_replica(&db).unwrap();
+        assert!(opened.is_some() && db.exists());
     }
 
     /// A writing node for these tests: the real core over a real `Meta`,

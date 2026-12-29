@@ -615,6 +615,23 @@ pub(super) mod tests {
         assert_eq!(f.svc.unshipped().unwrap().uploads, before + 1);
     }
 
+    /// The Kubernetes controller deletes the pod of an engine that left, and the
+    /// store with it, if this report is empty. (It was, with an operation set aside.)
+    #[test]
+    fn an_operation_set_aside_is_reported_as_unshipped() {
+        use constellation_meta::MetaStore;
+        let f = fixture(&[&[]]);
+        // (The rows of the new filesystem are shipped.)
+        let rows = f.svc.meta.take_journal(100).unwrap();
+        f.svc.meta.ack_journal(rows.last().unwrap().0).unwrap();
+        assert!(f.svc.unshipped().unwrap().is_empty());
+        f.svc.meta.set_an_operation_aside_for_tests().unwrap();
+        let report = f.svc.unshipped().unwrap();
+        assert!(!report.is_empty(), "{report:?}");
+        let pending = api::pending_line(Some(&report));
+        assert!(pending.starts_with("1 operation(s) set aside"), "{pending}");
+    }
+
     /// Before a node is stopped or removed, people read `node.status`: it shows
     /// what the journal does not have, too. A read that fails shows as unknown.
     #[test]

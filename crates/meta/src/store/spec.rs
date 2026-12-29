@@ -11069,6 +11069,28 @@ impl Meta {
         Ok(())
     }
 
+    /// One operation set aside and nothing else, for the tests of what a store
+    /// that holds one refuses.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_an_operation_aside_for_tests(&self) -> Result<(), MetaError> {
+        let rid = Rid {
+            node: 1,
+            incarnation: 1,
+            seq: 1,
+        };
+        let op = MutateOp::Rmdir {
+            parent: constellation_fs_core::types::ROOT_INO,
+            name: "d".into(),
+        };
+        self.queue_replay(rid, &op, &Default::default())?;
+        for queued in self.pending_replays()? {
+            let reason = "it may have run before".into();
+            let ts_unix = 1;
+            self.set_replay_aside(queued.queue_seq, Refusal { reason, ts_unix })?;
+        }
+        Ok(())
+    }
+
     /// The operations [`Self::set_replay_aside`] keeps, oldest first.
     pub fn replays_set_aside(&self) -> Result<Vec<(Rid, MutateOp, Refusal)>, MetaError> {
         let r = self.db.read_tx();
@@ -11081,6 +11103,21 @@ impl Meta {
             }
         }
         Ok(out)
+    }
+
+    /// How many operations [`Self::set_replay_aside`] keeps. A row that cannot be
+    /// decoded counts as well: it is still the only trace of its operation.
+    pub fn set_aside_count(&self) -> Result<u64, MetaError> {
+        self.set_aside_count_at(&self.db.read_tx())
+    }
+
+    pub(super) fn set_aside_count_at(&self, r: &impl Readable) -> Result<u64, MetaError> {
+        let mut n = 0u64;
+        for guard in r.prefix(&self.local, SET_ASIDE_PREFIX.as_bytes()) {
+            guard.key()?;
+            n = n.saturating_add(1);
+        }
+        Ok(n)
     }
 
     /// Drop `queue_seq` from the replay queue once it is resolved:

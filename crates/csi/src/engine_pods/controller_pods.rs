@@ -4299,6 +4299,26 @@ mod tests {
         assert_eq!(leaves_sent(&fs), 1);
     }
 
+    /// Nor is a pod deleted whose engine left and holds nothing but an operation set
+    /// aside: its store goes with it. (It was.) The report is as the engine sends it.
+    #[tokio::test]
+    async fn a_pod_with_an_operation_set_aside_is_kept() {
+        let report = serde_json::from_value(serde_json::json!({"journal": 0, "uploads": 0,
+            "replays": 0, "held_for_others": 0, "awaiting_log": 0, "set_aside": 1}))
+        .unwrap();
+        let fs = InMemoryControl::default();
+        fs.set_unshipped(Some(UnshippedReport::default()));
+        fs.set_unshipped_after_leave(report);
+        let answer = ask_to_go(POD, &fs).await;
+        assert_eq!(leaves_sent(&fs), 1);
+        let store = running_pod(&[]);
+        let verdict = judge(&answer, &current(&store), false);
+        assert!(
+            matches!(verdict, Verdict::Keep(_)),
+            "{answer:?}: {verdict:?}"
+        );
+    }
+
     /// A status that shows no start may lag: an engine that answers has run.
     #[test]
     fn a_pod_that_reads_as_never_started_is_kept_when_its_engine_answers() {

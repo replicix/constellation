@@ -831,6 +831,10 @@ pub struct UnshippedReport {
     /// deleting its state directory deletes them.
     #[serde(default)]
     pub kept: u64,
+    /// Operations that may never have run and that nobody runs again
+    /// (`node.status`: `held.set_aside`): deleting the state directory deletes them.
+    #[serde(default)]
+    pub set_aside: u64,
     /// Files with writes that a close or an `fsync` could not publish: no other
     /// node sees them, and they end with this node's process
     /// (`node.status`: `unpublished`).
@@ -866,21 +870,35 @@ pub fn pending_line(unshipped: Option<&UnshippedReport>) -> String {
         .filter(|(count, _)| *count > 0)
         .map(|(count, what)| format!("{count} {what}"))
         .collect();
-    let waiting = (!left.is_empty()).then(|| format!("not in S3 yet: {}", left.join(", ")));
-    match (waiting, kept_line(held.kept)) {
-        (None, None) => "nothing pending".into(),
-        (Some(line), None) | (None, Some(line)) => line,
-        (Some(waiting), Some(kept)) => format!("{waiting}; {kept}"),
+    let mut lines = lines_nobody_ships(held);
+    if !left.is_empty() {
+        lines.insert(0, format!("not in S3 yet: {}", left.join(", ")));
     }
+    if lines.is_empty() {
+        return "nothing pending".into();
+    }
+    lines.join("; ")
 }
 
-fn kept_line(kept: u64) -> Option<String> {
-    (kept > 0).then(|| {
-        format!(
-            "{kept} kept change(s), which nobody ships: do not delete the state directory \
-             (see `constellation kept-aside`; they cannot be cleared yet)"
-        )
-    })
+/// What is on no way to S3, a line for each kind there is.
+fn lines_nobody_ships(held: &UnshippedReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if held.kept > 0 {
+        lines.push(format!(
+            "{} kept change(s), which nobody ships: do not delete the state directory \
+             (see `constellation kept-aside`; they cannot be cleared yet)",
+            held.kept
+        ));
+    }
+    if held.set_aside > 0 {
+        lines.push(format!(
+            "{} operation(s) set aside, which may not have run and which nobody runs again: do \
+             not delete the state directory before each was compared with the file system \
+             (`held.set_aside` in `constellation status` lists them)",
+            held.set_aside
+        ));
+    }
+    lines
 }
 
 impl std::fmt::Display for UnshippedReport {
@@ -897,10 +915,10 @@ impl std::fmt::Display for UnshippedReport {
             self.awaiting_log,
             self.unpublished
         )?;
-        match kept_line(self.kept) {
-            Some(line) => write!(f, ", {line}"),
-            None => Ok(()),
+        for line in lines_nobody_ships(self) {
+            write!(f, ", {line}")?;
         }
+        Ok(())
     }
 }
 
@@ -5418,6 +5436,16 @@ mod tests {
             assert_eq!(pending_line(Some(&one)), format!("not in S3 yet: {what}"));
             assert!(pending_line(Some(&all)).ends_with(what));
         }
+        // An operation set aside is on its way nowhere: it has a sentence of its own.
+        let one = UnshippedReport {
+            set_aside: 7,
+            ..Default::default()
+        };
+        let what = "7 operation(s) set aside";
+        assert!(pending_line(Some(&one)).starts_with(what));
+        assert!(one.to_string().contains(what), "{one}");
+        all.set_aside = 7;
+        assert!(pending_line(Some(&all)).contains(&format!("; {what}")));
         assert!(pending_line(None).starts_with("unknown"));
         // (Counts that a report leaves out were not read.)
         let mut report = serde_json::to_value(StatusReport::default()).unwrap();

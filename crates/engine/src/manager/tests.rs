@@ -5,7 +5,7 @@
 use super::*;
 use crate::e2e_pin::{self, PinTarget};
 use crate::registry::{FsOverrides, MountEntry};
-use constellation_control::proto::types::UnlockCredentials;
+use constellation_control::proto::types::{UnlockCredentials, UnshippedReport};
 use constellation_control::proto::{ErrorKind, Secret};
 use constellation_fs_core::types::ROOT_INO;
 use constellation_meta::MetaStore;
@@ -627,6 +627,7 @@ struct FakeDaemons {
     answers: bool,
     leave: Mutex<Option<Result<Result<String, ControlError>, ControlError>>>,
     left: Mutex<Vec<bool>>,
+    unshipped: Result<UnshippedReport, ControlError>,
 }
 
 impl FakeDaemons {
@@ -635,6 +636,7 @@ impl FakeDaemons {
             answers,
             leave: Mutex::new(Some(leave)),
             left: Mutex::new(Vec::new()),
+            unshipped: Ok(UnshippedReport::default()),
         }
     }
 }
@@ -642,6 +644,12 @@ impl FakeDaemons {
 impl Daemons for FakeDaemons {
     fn answers<'a>(&'a self, _: &'a Path) -> futures::future::BoxFuture<'a, bool> {
         Box::pin(async move { self.answers })
+    }
+    fn unshipped<'a>(
+        &'a self,
+        _: &'a Path,
+    ) -> futures::future::BoxFuture<'a, Result<UnshippedReport, ControlError>> {
+        Box::pin(async move { self.unshipped.clone() })
     }
     fn leave<'a>(
         &'a self,
@@ -667,6 +675,12 @@ impl Daemons for StartsNow {
     fn answers<'a>(&'a self, dir: &'a Path) -> futures::future::BoxFuture<'a, bool> {
         *self.daemon.lock().unwrap() = Some(daemon_lock(dir).expect("free"));
         Box::pin(async { false })
+    }
+    fn unshipped<'a>(
+        &'a self,
+        _: &'a Path,
+    ) -> futures::future::BoxFuture<'a, Result<UnshippedReport, ControlError>> {
+        Box::pin(async { Err(ControlError::unavailable("no socket")) })
     }
     fn leave<'a>(
         &'a self,
@@ -1145,6 +1159,64 @@ fn export_keeps_a_store_with_a_kept_change() {
             .any(|n| matches!(n, ExportNote::Discarded(w) if w.contains("kept change"))),
         "{notes:?}"
     );
+}
+
+/// Nor is one that holds nothing but an operation set aside. (Fails before: the
+/// node was retired and the store deleted.)
+#[test]
+fn export_keeps_a_store_with_an_operation_set_aside() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    let url = f.manager.entry("fs").unwrap().unwrap().s3;
+    let (store, _) = f.rt.block_on(f.manager.open(&url, None)).unwrap();
+    let store = store.inner().clone();
+    let id =
+        f.rt.block_on(constellation_store_s3::claim_node_id(store.clone()))
+            .unwrap();
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.kv_set_durable("node_id", &id.to_string()).unwrap();
+    meta.set_an_operation_aside_for_tests().unwrap();
+    drop(meta);
+    let said = f.export("fs", false, &gone());
+    assert!(dir.join("meta.db").exists(), "deleted: {said:?}");
+    kept(&f, &dir, "fs");
+    let e = said.unwrap_err();
+    assert!(e.message.contains("1 operation(s) set aside"), "{e:?}");
+    let node = constellation_store_s3::get_node(store, id);
+    assert!(!f.rt.block_on(node).unwrap().unwrap().retired);
+}
+
+/// A mounted one is refused before its node leaves: afterwards `status` can't show the
+/// operation. One that can't say what it holds is not taken for empty.
+#[test]
+fn export_asks_a_live_daemon_for_operations_set_aside_before_it_leaves() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    let left = || FakeDaemons::new(true, Ok(Ok("left".into())));
+    let mut daemons = left();
+    daemons.unshipped = Ok(UnshippedReport {
+        set_aside: 2,
+        ..Default::default()
+    });
+    let e = f.export("fs", false, &daemons).unwrap_err();
+    for want in [
+        "did not leave",
+        "2 operation(s) set aside",
+        "export fs --force",
+    ] {
+        assert!(e.message.contains(want), "{e:?}");
+    }
+    assert!(daemons.left.lock().unwrap().is_empty(), "it left");
+    assert!(dir.exists() && f.manager.entry("fs").unwrap().is_some());
+    f.export("fs", true, &daemons).unwrap();
+    assert!(!dir.exists());
+
+    let dir = f.registered("fs2");
+    let mut silent = left();
+    silent.unshipped = Err(ControlError::failed("unreadable"));
+    let e = f.export("fs2", false, &silent).unwrap_err();
+    assert!(e.message.contains("unreadable"), "{e:?}");
+    assert!(silent.left.lock().unwrap().is_empty() && dir.exists());
 }
 
 /// A dead node that still has the root lease is not retired, forced or not: nobody

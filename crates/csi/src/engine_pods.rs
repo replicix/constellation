@@ -3684,6 +3684,25 @@ mod tests {
         assert_eq!(entries(&identities).len(), 1);
     }
 
+    /// Nor is one whose store holds nothing but an operation set aside. (It was.)
+    #[tokio::test]
+    async fn a_spent_identity_with_an_operation_set_aside_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let identities = root.path().join("node-identity");
+        let plugin = plugin_at(root.path()).await;
+        let dir = identities.join("unit-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+        meta.set_an_operation_aside_for_tests().unwrap();
+        drop(meta);
+        let said = plugin.forget_unit("unit-a").await;
+        plugin.sweep_spent().await;
+        assert_eq!(entries(&identities).len(), 1, "removed: {said:?}");
+        let e = said.unwrap_err();
+        let want = "1 operation(s) set aside";
+        assert!(e.message.contains(want), "{}", e.message);
+    }
+
     fn entries(dir: &std::path::Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()

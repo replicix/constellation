@@ -382,7 +382,9 @@ constellation export NAME [--force]
 
 1. If the name was never mounted (`fs create` only), or its node already
    left, just deletes the state dir and the registry row.
-2. If the daemon is reachable, sends `Leave` — drains the journal,
+2. If the daemon is reachable and holds no operation
+   [set aside](write-path-hygiene.md) (without `--force`, one refuses the export
+   before the node leaves, while `status` can still show it), sends `Leave` — drains the journal,
    releases leases, tombstones the node's cluster registry record, and
    detaches every view — then waits for it to close.
 3. If the daemon is unreachable but a `node_id` was claimed, retires it

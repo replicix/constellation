@@ -563,6 +563,7 @@ impl EngineControl {
             replays: held.replays,
             held_for_others: held.held_for_others,
             kept: held.kept,
+            set_aside: held.set_aside,
             awaiting_log: held.awaiting_log,
             unpublished: self.engine.failed_count(),
         })
