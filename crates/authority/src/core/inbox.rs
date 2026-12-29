@@ -828,7 +828,10 @@ impl Core {
         // What must not leave yet does not go into the batch. (Asked here, not
         // when it is queued: that may change until the batch is made.)
         let mut queue = std::mem::take(&mut self.inbox.queue);
-        queue.retain(|(rid, _)| !self.held_back(now, *rid, replica, out));
+        queue.retain(|(rid, _)| {
+            !self.held_back(now, *rid, replica, out)
+                && !self.replay_stays_here(now, *rid, false, replica, out)
+        });
         self.inbox.queue = queue;
         let Some(epoch) = self.inbox.queue.iter().map(|(_, e)| *e).max() else {
             // Nothing left to retry (its ops were rerouted or settled): the

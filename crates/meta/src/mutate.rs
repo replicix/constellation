@@ -228,6 +228,29 @@ impl MutateOp {
         crate::record::from_bytes_exact(bytes)
     }
 
+    /// Whether the op, run late, can take away or replace what another node has made
+    /// under the same name or in the same file since: it says what goes only by its
+    /// name, or not on what content it was made.
+    pub fn can_hit_newer(&self) -> bool {
+        match self {
+            MutateOp::Unlink { .. } | MutateOp::Rmdir { .. } | MutateOp::Exchange { .. } => true,
+            // (Without a target to replace it still takes its source by name.)
+            MutateOp::Rename { .. } => true,
+            MutateOp::Publish { noreplace, .. } => !noreplace,
+            MutateOp::Setattr { size, .. } => size.is_some(),
+            MutateOp::SetManifest { base_manifest, .. } => base_manifest.is_none(),
+            MutateOp::Records { records } => records.iter().any(LogRecord::can_hit_newer),
+            MutateOp::Mkdir { .. }
+            | MutateOp::Create { .. }
+            | MutateOp::Symlink { .. }
+            | MutateOp::Mknod { .. }
+            | MutateOp::Link { .. }
+            | MutateOp::SetXattr { .. }
+            | MutateOp::RemoveXattr { .. }
+            | MutateOp::AtimeBatch { .. } => false,
+        }
+    }
+
     /// The refusal this op's replay forgets as satisfied: removing a name
     /// that is already gone is what the op wanted, so no divergence is
     /// noted for it. The one rule the replay and the `--fsync-mode s3`

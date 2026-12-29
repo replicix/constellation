@@ -483,6 +483,54 @@ pub enum LogRecord {
     Unvouched { rid: Rid },
 }
 
+impl LogRecord {
+    /// [`crate::MutateOp::can_hit_newer`] of one record, which applies without a check.
+    pub(crate) fn can_hit_newer(&self) -> bool {
+        use LogRecord as R;
+        match self {
+            R::Unlink { .. }
+            | R::Rmdir { .. }
+            | R::Rename { .. }
+            | R::Exchange { .. }
+            | R::WriteManifest { .. }
+            | R::Clone { .. }
+            // (A snapshot is known by path and name: a later one can have them.)
+            | R::SnapCreate { .. }
+            | R::SnapDelete { .. }
+            | R::SnapHold { .. } => true,
+            R::Setattr { size, .. } => size.is_some(),
+            R::Mkdir { .. }
+            | R::Create { .. }
+            | R::Symlink { .. }
+            | R::Mknod { .. }
+            | R::Link { .. }
+            | R::SetXattr { .. }
+            | R::RemoveXattr { .. }
+            | R::Atime { .. }
+            | R::SetQuota { .. }
+            // (Refused where the name is taken.)
+            | R::SnapCreate2 { .. }
+            | R::Completed { .. }
+            | R::Refused { .. }
+            | R::InboxAck { .. }
+            | R::TailOf { .. }
+            | R::TailFollows { .. }
+            | R::TailFollowsThrough { .. }
+            | R::GroupAbandoned { .. }
+            | R::DropHeld { .. }
+            | R::DelegateNode { .. }
+            | R::DelegateNodeGroup { .. }
+            | R::DelegateNodeEnded { .. }
+            | R::SubtreeReleased { .. }
+            | R::StreamReleased { .. }
+            | R::ReleaseCut { .. }
+            | R::NodeLeaving { .. }
+            | R::RequesterFloor { .. }
+            | R::Unvouched { .. } => false,
+        }
+    }
+}
+
 /// What a granted subtree is (§5.2): `Placed` is the placement policy's
 /// (TTL-ended); `Sticky` a grant that never ends by TTL (§5.4): it ends by
 /// the holder's release or an operator action; `Designated` an

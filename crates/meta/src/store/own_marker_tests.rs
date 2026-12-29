@@ -369,6 +369,16 @@ fn of_the_gate(stored: Stored) -> Stored {
         }
         if ks == "pending_replay" {
             out.insert((ks, nth(&key).to_be_bytes().to_vec()), v);
+        } else if let Some(seq) = (ks == "local")
+            .then(|| key.strip_prefix(b"replay_origin/"))
+            .flatten()
+        {
+            let seq: u64 = std::str::from_utf8(seq)
+                .expect("a number")
+                .parse()
+                .expect("one");
+            let place = nth(&seq.to_be_bytes());
+            out.insert((ks, format!("replay_origin/{place}").into_bytes()), v);
         } else if ks == "local" && key.starts_with(b"queue_place/") {
             out.insert((ks, key), nth(&v).to_be_bytes().to_vec());
         } else {

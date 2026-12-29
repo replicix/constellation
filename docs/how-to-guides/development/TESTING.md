@@ -4404,6 +4404,23 @@ retention to have outcomes trimmed in one.
 | `own_mount_doubted` | a node doubts its own current incarnation | `a_loaded_replica_doubts_only_the_incarnations_before_it` |
 | `no_record_not_doubted` | a node without a mount record doubts nobody | `a_loaded_replica_doubts_only_the_incarnations_before_it` |
 
+Late changes ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)):
+
+| Planted fault | What it does | Test that fails |
+|---|---|---|
+| `late_change_sent` | a late delete goes to another node as something to run | `a_change_does_not_follow_the_lease_to_another_node` |
+| `late_change_run` | a replay begun without the lease runs under a later claim | `what_another_nodes_lease_came_between_is_kept_aside` |
+| `own_change_refused` | an own change is refused on a wrong word about the lease | `a_wrong_word_about_the_lease_does_not_refuse_an_own_change` |
+| `program_waiting_kept` | a change a program asks about stays on this node | `a_change_its_program_still_waits_for_runs_at_the_next_holder` |
+| `drain_runs_late` | the drain runs a late change | `a_late_change_leaves_what_another_node_made_and_is_kept_aside` and 9 more |
+| `gate_runs_late` | a claim runs a late change | `a_node_that_takes_the_lease_back_does_not_run_its_late_change` |
+| `late_change_forgotten` | a refused late change is not kept aside | `a_late_change_leaves_what_another_node_made_and_is_kept_aside` and 9 more |
+| `content_replaces`, `publish_replaces` | late content replaces what is there | `late_content_becomes_a_conflict_copy` |
+| `all_is_late` | a node that was alone all the time keeps its changes aside | `a_node_that_was_alone_all_the_time_runs_its_changes` |
+| `nothing_is_late` | another holder in between does not count | `a_node_that_takes_the_lease_back_does_not_run_its_late_change` and 2 more |
+| `stream_not_seen`, `any_stream` | a change of a live own stream does not run in it, or one of an older stream does | `a_change_of_a_live_own_stream_may_run_in_it` |
+| `copy_row_current` | a row of a given-up group counts as made in this node's tenure | `a_change_of_a_given_up_group_is_kept_aside` |
+
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 
 The requirement: under CPU starvation, scheduling delays, process pauses,

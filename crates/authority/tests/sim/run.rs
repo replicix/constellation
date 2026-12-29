@@ -48,6 +48,15 @@ pub struct LeaveDriver {
 /// reads it before any abandon.
 pub const GROUP_LOSS: &str = "if they never come back, the changes only they had are lost";
 
+/// How the acknowledged ops of [`FaultKind::LateReplays`] come back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateWay {
+    /// A lone holder's, forwarded to the next one.
+    Forward,
+    /// A lone holder's, through the next one's inbox.
+    Inbox,
+}
+
 /// A fault the plan schedules at a simulated time.
 #[derive(Debug, Clone)]
 pub enum FaultKind {
@@ -111,6 +120,21 @@ pub enum FaultKind {
         admin: bool,
         within_ms: u64,
     },
+    /// Directed: an acknowledged op of a tenure that is over is run
+    /// again by its rid after somebody made a new file at its name. With
+    /// files `f1` and `f2` in the log, a singleton (ADR-50) answers its client's
+    /// `op` with `Ok` and crashes before the row ships. A new node joins, takes
+    /// the lease, removes `f1` and `f2` and makes them anew, and the first one
+    /// returns with its disk: its replay is forwarded to the new holder, or
+    /// with `inbox` (it reaches nobody by P2P) left in that one's inbox. The
+    /// new files must stay.
+    LateReplay {
+        op: super::history::NsOp,
+        inbox: bool,
+    },
+    /// [`FaultKind::LateReplay`] with random ops on four names on both
+    /// sides of the takeover, judged by `check::no_op_reaches_a_later_one`.
+    LateReplays(LateWay),
     CrashNode {
         node: NodeId,
         restart_ms: Option<u64>,
@@ -3963,6 +3987,179 @@ async fn r2_later_op(cluster: &Arc<Cluster>, node: NodeId, above: bool) -> Optio
     None
 }
 
+/// One op of `node`'s client, in the history, until it has an outcome or the
+/// node is gone (a call in doubt is made again under a fresh rid).
+async fn directed_op(cluster: &Arc<Cluster>, node: NodeId, op: &NsOp) -> Option<NsRet> {
+    for _ in 0..200 {
+        let handle = cluster.get(node);
+        if !handle.alive() {
+            return None;
+        }
+        let rid = handle.next_rid();
+        let mop = mutate_op(&handle.meta, op)?;
+        // (One in doubt stays open: the next is no later op of its thread.)
+        let thread = (1 << 22) + (rid.seq << 8) + node;
+        cluster.history.invoke(thread, rid, op.clone());
+        match handle.submit(rid, mop).await {
+            Ok(ClientReply::Outcome(o)) => {
+                let ret = ns_ret(&o).ok()?;
+                cluster.history.ret(thread, rid, ret);
+                if ret != NsRet::Erofs {
+                    return Some(ret);
+                }
+            }
+            Ok(ClientReply::InDoubt) | Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    None
+}
+
+/// Until no node has anything to ship, replay or settle.
+async fn quiescent(cluster: &Arc<Cluster>) -> Result<(), String> {
+    for _ in 0..600 {
+        if cluster
+            .ids()
+            .iter()
+            .all(|n| super::node::is_quiescent(&cluster.get(*n).meta))
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err("the nodes do not settle".to_string())
+}
+
+/// [`FaultKind::LateReplays`]. The old tenure's ops are acknowledged and not
+/// shipped; its nodes crash, another node goes on with the same names, and they
+/// return with their disks. `Err`: the scenario did not come about.
+async fn late_replays(cluster: &Arc<Cluster>, way: LateWay) -> Result<String, String> {
+    let mut rng = StdRng::seed_from_u64(cluster.env.seed ^ 0x1a7e_4e91);
+    let names = ["f1", "f2", "f3", "f4"];
+    let some_op = |rng: &mut StdRng| {
+        let a = names[rng.random_range(0..names.len())].to_string();
+        let b = names[rng.random_range(0..names.len())].to_string();
+        match rng.random_range(0..10) {
+            0..=2 => NsOp::Create(a),
+            3..=5 => NsOp::Unlink(a),
+            6 if a != b => NsOp::Link(a, b),
+            7 if a != b => NsOp::Exchange(a, b),
+            _ if a != b => NsOp::Rename(a, b),
+            _ => NsOp::Unlink(a),
+        }
+    };
+    let ids = cluster.ids();
+    for f in &names[..3] {
+        directed_op(cluster, ids[0], &NsOp::Create(f.to_string())).await;
+    }
+    quiescent(cluster).await?;
+    let lease = read_lease(&cluster.env.bucket).await.ok_or("no lease")?;
+    // The node that has the rows, and the one that goes on without them.
+    let (gone, next) = (lease.holder, ids[0] + 1);
+    cluster.env.bucket.set_cut(gone, true);
+    for _ in 0..rng.random_range(2..7) {
+        directed_op(cluster, gone, &some_op(&mut rng)).await;
+    }
+    let disk = cluster.crash(gone);
+    cluster.env.bucket.set_cut(gone, false);
+    cluster.restart(next, None);
+    let mut remade = 0;
+    for _ in 0..rng.random_range(3..9) {
+        let ret = directed_op(cluster, next, &some_op(&mut rng)).await;
+        remade += usize::from(ret == Some(NsRet::Ok));
+    }
+    let bus = &cluster.env.bus;
+    bus.set_partition(gone, next, way == LateWay::Inbox);
+    cluster.host_resumed(gone).await;
+    cluster.restart(gone, Some(disk));
+    // (More ops race the replays.)
+    for _ in 0..rng.random_range(0..5) {
+        directed_op(cluster, next, &some_op(&mut rng)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    bus.set_partition(gone, next, false);
+    Ok(format!("node {gone} returned to {next} after {remade} ops"))
+}
+
+/// [`FaultKind::LateReplay`]. `Err`: the scenario did not come about, or its
+/// rule was broken.
+async fn late_replay(cluster: &Arc<Cluster>, op: &NsOp, inbox: bool) -> Result<String, String> {
+    let ms = |n: u64| tokio::time::sleep(Duration::from_millis(n));
+    let run = |node: NodeId, op: NsOp| async move {
+        match directed_op(cluster, node, &op).await {
+            Some(NsRet::Ok) => Ok(()),
+            // (An attempt in doubt did it.)
+            Some(NsRet::Enoent) if matches!(op, NsOp::Unlink(_)) => Ok(()),
+            Some(NsRet::Eexist) if matches!(op, NsOp::Create(_)) => Ok(()),
+            other => Err(format!("{op:?} on node {node}: {other:?}")),
+        }
+    };
+    let names = ["f1".to_string(), "f2".to_string()];
+    let ids = cluster.ids();
+    let (old, new) = (ids[0], ids[0] + 1);
+    for f in &names {
+        run(old, NsOp::Create(f.clone())).await?;
+    }
+    quiescent(cluster).await?;
+    let holder = read_lease(&cluster.env.bucket).await.map(|l| l.holder);
+    if holder != Some(old) {
+        return Err(format!("node {old} is not the holder: {holder:?}"));
+    }
+    cluster.env.bucket.set_cut(old, true);
+    run(old, op.clone()).await?;
+    let disk = cluster.crash(old);
+    cluster.env.bucket.set_cut(old, false);
+    if constellation_authority::Replica::journal_len(&*disk).map_err(|e| e.to_string())? == 0 {
+        return Err("the op shipped before the crash".into());
+    }
+    // (Its client's first op makes it claim the lease.)
+    cluster.restart(new, None);
+    let mut inos = Vec::new();
+    for f in &names {
+        run(new, NsOp::Unlink(f.clone())).await?;
+        run(new, NsOp::Create(f.clone())).await?;
+        let ino = cluster.get(new).meta.child_ino(ROOT_INO, f);
+        inos.push(ino.map_err(|e| e.to_string())?.ok_or("not created")?);
+    }
+    cluster.env.bus.set_partition(old, new, inbox);
+    cluster.host_resumed(old).await;
+    cluster.restart(old, Some(disk));
+    let mut queued = false;
+    for _ in 0..600 {
+        let waiting = !cluster
+            .get(old)
+            .meta
+            .pending_replays()
+            .map_err(|e| e.to_string())?
+            .is_empty();
+        if queued && !waiting {
+            break;
+        }
+        queued |= waiting;
+        ms(50).await;
+    }
+    cluster.env.bus.set_partition(old, new, false);
+    if !queued {
+        return Err("the op was not queued for replay".into());
+    }
+    quiescent(cluster).await?;
+    for n in [old, new] {
+        for (f, ino) in names.iter().zip(&inos) {
+            let now = cluster.get(n).meta.child_ino(ROOT_INO, f);
+            let now = now.map_err(|e| e.to_string())?;
+            if now != Some(*ino) {
+                return Err(format!(
+                    "a late replay of {op:?} (inbox {inbox}) touched the newer {f}: inode \
+                     {ino} was made there, node {n} has {now:?}"
+                ));
+            }
+        }
+    }
+    Ok(format!(
+        "node {old} returned to {new}: the newer files stayed"
+    ))
+}
+
 /// Plan 46 M0.3 (`Step::TruncCommit`): the open with `O_TRUNC` (a size-only
 /// `Setattr`) and the close that commits the written file (a `SetManifest`),
 /// two client ops in sequence, both recorded in `Cluster::trunc`.
@@ -5460,6 +5657,22 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 cluster.restart(node, keep_journal.then_some(meta));
             }
         }
+        FaultKind::LateReplay { op, inbox } => match late_replay(&cluster, &op, inbox).await {
+            Ok(done) => note(format!("late replay: {done}")),
+            Err(e) => cluster
+                .operator_failures
+                .lock()
+                .unwrap()
+                .push(format!("late_replay: {e}")),
+        },
+        FaultKind::LateReplays(way) => match late_replays(&cluster, way).await {
+            Ok(done) => note(format!("late replays: {done}")),
+            Err(e) => cluster
+                .operator_failures
+                .lock()
+                .unwrap()
+                .push(format!("late_replays: {e}")),
+        },
         FaultKind::SnapshotState { node } => {
             if !cluster.ids().contains(&node) || !cluster.get(node).alive() {
                 return;
@@ -9853,6 +10066,10 @@ async fn run_inner(
         &resumed,
     ) {
         history_err.get_or_insert(lin_context(e));
+    }
+    let late = super::check::no_op_reaches_a_later_one(&oracle, &events, &cluster.history.ticks());
+    if let Some(first) = late.first() {
+        history_err.get_or_insert(lin_context(format!("{} of them: {first}", late.len())));
     }
     // ADR-55 R-H (plan 46 M1.3 step 9): the root's own stream answers `Final`
     // on log rows plus the stream, so a refusal (or success) of such an answer

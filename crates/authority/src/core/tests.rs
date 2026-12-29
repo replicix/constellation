@@ -678,6 +678,14 @@ impl Harness {
         };
         self.core.lease.adopt(self.clk(), lease, tag(), gate);
         self.meta.set_holder_epoch(epoch);
+        // As a claim notes it, over the lease of the epoch before.
+        if self.meta.last_own_epoch().unwrap() != epoch {
+            let before = epoch.saturating_sub(1);
+            let mine = before == self.meta.last_own_epoch().unwrap();
+            self.meta
+                .note_own_claim(epoch, Some((before, mine)))
+                .unwrap();
+        }
     }
 }
 
@@ -9250,7 +9258,12 @@ fn a_delegates_own_write_between_the_takeovers_strand_and_its_replay_lands_after
         "the delegate's rows are unshipped Local rows"
     );
     assert!(h.meta.lookup(dir, "g7").unwrap().is_some());
-    // The gate's strand: the rows are rolled back and queued by rid.
+    // The gate's strand: the rows are rolled back and queued by rid. (The log has the
+    // generation: nobody else had these names. Without it the rename is kept aside:
+    // `lateaside::a_change_of_a_stream_the_log_does_not_have_is_kept_aside`.)
+    let kind = constellation_meta::SubtreeKind::Placed;
+    let granted = LogRecord::delegate_one(2, 1, dir, kind);
+    crate::replica::Replica::apply_segment(&h.meta, 2, 1, 0, &[], &[], &[granted]).unwrap();
     let stranded = h.meta.strand_for_takeover(2, &[1], None).unwrap();
     assert_eq!(stranded.locals, 3, "{stranded:?}");
     assert_eq!(h.meta.pending_replays().unwrap().len(), 3);
@@ -127344,8 +127357,8 @@ mod root_own_sticky {
         Dir(Ino),
     }
 
-    /// `take_back` on a lone root: a drop of the damaged files, or the lease goes to
-    /// another node and comes back, at once or after a tick of the drain (`ticks`).
+    /// `take_back` on a lone root: a drop of the damaged files, or the lease is lost and
+    /// comes back, at once or after a tick of the drain (`ticks`).
     fn take_back(h: &mut Harness, files: &[Ino], drop: bool, ticks: bool) {
         if drop {
             let missing = |file: &&Ino| h.meta.held_summary().inodes.contains_key(*file);
@@ -127375,10 +127388,22 @@ mod root_own_sticky {
     }
 
     /// The lone root is deposed: every row that has not shipped is taken back. The
-    /// clients of `unanswered` heard nothing of their ops.
+    /// clients of `unanswered` heard nothing of their ops. (Nobody else has the lease:
+    /// what another node came in between of would not run again, and it is the order that
+    /// counts here. `what_another_nodes_lease_came_between_is_kept_aside` is that case.)
     fn lose_the_lease(h: &mut Harness, unanswered: &[Rid], out: &mut Vec<Action>) {
+        lose_the_lease_to(h, None, unanswered, out);
+    }
+
+    fn lose_the_lease_to(
+        h: &mut Harness,
+        next: Option<NodeId>,
+        unanswered: &[Rid],
+        out: &mut Vec<Action>,
+    ) {
         let epoch = h.meta.holder_epoch();
         h.core.deposed(h.clk(), epoch + 1, 2, epoch, &h.meta, out);
+        h.core.lease.cached_holder = next;
         tick_without_a_holder(h, out);
         h.core.replay.unacked.extend(unanswered);
         h.meta.strand_below_epoch(epoch + 1).unwrap();
@@ -127389,7 +127414,13 @@ mod root_own_sticky {
     }
 
     fn regain_the_lease(h: &mut Harness, out: &mut Vec<Action>) {
-        h.hold(h.meta.holder_epoch() + 2, None);
+        // (In the next epoch: nobody else has had it, so what was taken back may run.)
+        let next = h.meta.last_own_epoch().unwrap() + 1;
+        regain_the_lease_at(h, next, out);
+    }
+
+    fn regain_the_lease_at(h: &mut Harness, epoch: Epoch, out: &mut Vec<Action>) {
+        h.hold(epoch, None);
         h.core.delegation_sync(h.clk(), &h.meta, out);
         now_lone(h);
         // (The acquisition's end wakes the ops that waited for it at once.)
@@ -127454,6 +127485,110 @@ mod root_own_sticky {
         }
     }
 
+    /// The lease went to another node and came back. What the lone root had answered and
+    /// that could hit something newer does not run again, taken back or queued before: it
+    /// is kept aside and named. A value set in the root's own stream is there.
+    #[test]
+    fn what_another_nodes_lease_came_between_is_kept_aside() {
+        let renamed = MutateOp::Rename {
+            parent: ROOT_INO,
+            name: "g".into(),
+            new_parent: ROOT_INO,
+            new_name: "f".into(),
+            noreplace: false,
+        };
+        let gone = MutateOp::Unlink {
+            parent: ROOT_INO,
+            name: "g".into(),
+        };
+        // (`next`: whether this node hears who has the lease, or sees it at its own claim.)
+        for (ticks, next) in [
+            (false, Some(2)),
+            (true, Some(2)),
+            (false, None),
+            (true, None),
+        ] {
+            for op in [None, Some(&renamed), Some(&gone)] {
+                let (mut h, dirs) = root_with_peer(Some(500));
+                root_dominates(&mut h, dirs[0]);
+                archive_and_step(&mut h);
+                ship_all(&mut h);
+                now_lone(&mut h);
+                let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+                let other = h.meta.create(ROOT_INO, "g", 0o644, 0, 0).unwrap().ino;
+                ship_all(&mut h);
+                let (ran, waits, value) = (h.rid(9), h.rid(8), h.rid(7));
+                let cut = truncate_to(file, 3);
+                let first = op.unwrap_or(&cut);
+                {
+                    let lone = constellation_meta::RowCommit::LONE;
+                    let _class = constellation_meta::PendingClass::set(lone);
+                    constellation_meta::execute_mutate(&h.meta, first, Some(ran)).unwrap();
+                }
+                for (rid, op) in [
+                    (waits, truncate_to(other, 5)),
+                    (value, value_of(dirs[0], "v")),
+                ] {
+                    h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+                }
+                let epoch = h.meta.holder_epoch();
+                let mut out = Vec::new();
+                lose_the_lease_to(&mut h, next, &[], &mut out);
+                if ticks {
+                    tick_without_a_holder(&mut h, &mut out);
+                }
+                regain_the_lease_at(&mut h, epoch + 2, &mut out);
+                for _ in 0..60 {
+                    drain_for(&mut h, 1);
+                    some_ticks(&mut h);
+                    ship_all(&mut h);
+                }
+                let what = format!("{ticks} {next:?} {first:?}");
+                assert_eq!(h.meta.pending_replays().unwrap(), [], "{what}");
+                assert_eq!(h.meta.lookup(ROOT_INO, "f").unwrap().unwrap().ino, file);
+                assert_eq!(h.meta.lookup(ROOT_INO, "g").unwrap().unwrap().ino, other);
+                assert_eq!((size_of(&h, file), size_of(&h, other)), (0, 0), "{what}");
+                let kept = h.meta.replays_set_aside().unwrap();
+                let rids: Vec<Rid> = kept.iter().map(|(rid, ..)| *rid).collect();
+                assert_eq!(rids, [ran, waits], "{what}");
+                for (_, _, why) in &kept {
+                    assert!(why.reason.contains("/g") || why.reason.contains("/f"));
+                }
+                assert_eq!(value_at(&h, dirs[0]).as_deref(), Some(&b"v"[..]), "{what}");
+            }
+        }
+    }
+
+    /// The lone root heard that another node has the lease, which was wrong: its own claim
+    /// follows on its own epoch. What it had begun to refuse as late runs after all.
+    #[test]
+    fn a_wrong_word_about_the_lease_does_not_refuse_an_own_change() {
+        let (mut h, _dirs) = root_with_peer(Some(500));
+        ship_all(&mut h);
+        now_lone(&mut h);
+        let file = h.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        ship_all(&mut h);
+        let rid = h.rid(9);
+        let cut = truncate_to(file, 3);
+        h.meta.queue_replay(rid, &cut, &Default::default()).unwrap();
+        let mut out = Vec::new();
+        lose_the_lease_to(&mut h, Some(2), &[], &mut out);
+        for _ in 0..20 {
+            h.advance(h.core.cfg.replay_drain_ms);
+            tick_without_a_holder(&mut h, &mut out);
+        }
+        assert!(h.core.clients[&rid].settle, "premise: about to be refused");
+        regain_the_lease(&mut h, &mut out);
+        for _ in 0..60 {
+            drain_for(&mut h, 1);
+            some_ticks(&mut h);
+            ship_all(&mut h);
+        }
+        assert_eq!(h.meta.pending_replays().unwrap(), []);
+        assert_eq!(size_of(&h, file), 3);
+        assert_eq!(h.meta.replays_set_aside().unwrap(), []);
+    }
+
     /// A manifest commit ended in doubt, and the lease goes: the loss takes the commit's
     /// row back into the queue, ahead of a later change of the file, whose replay may
     /// wait for the lease already. The writer asks for the commit by its rid, and a new
@@ -127463,12 +127598,15 @@ mod root_own_sticky {
     fn a_commit_asked_for_while_its_replay_is_queued_keeps_its_place() {
         let mut asked_first = 0;
         let mut wrong = Vec::new();
-        for case in 0..2 * 2 * 2 * 5 * 5 {
+        for case in 0..2 * 2 * 2 * 5 * 5 * 2 {
             let [answered, later_live, ask_before_new] = [1, 2, 4].map(|bit| case & bit != 0);
-            let (ask_at, new_at) = (case / 8 % 5, case / 40);
+            let (ask_at, new_at) = (case / 8 % 5, case / 40 % 5);
+            // (Another node had the lease in between: the later change, which nobody
+            // waits for, does not run then.)
+            let elsewhere = case >= 200;
             let name = format!(
                 "answered {answered}, later live {later_live}, ask at {ask_at}, new at {new_at}, \
-                 ask before new {ask_before_new}"
+                 ask before new {ask_before_new}, elsewhere {elsewhere}"
             );
             let (mut h, _dirs) = root_with_peer(Some(500));
             ship_all(&mut h);
@@ -127520,6 +127658,9 @@ mod root_own_sticky {
             let epoch = h.meta.holder_epoch();
             h.core
                 .deposed(h.clk(), epoch + 1, 2, epoch, &h.meta, &mut told);
+            if !elsewhere {
+                h.core.lease.cached_holder = None;
+            }
             if later_live {
                 h.core.on_drain_tick(h.clk(), &h.meta, &mut told);
                 learn(&mut h, &mut told);
@@ -127547,7 +127688,7 @@ mod root_own_sticky {
             learn(&mut h, &mut told);
             arrive(&mut h, 1, &mut told);
             learn(&mut h, &mut told);
-            h.hold(epoch + 2, None);
+            h.hold(epoch + 1 + u64::from(elsewhere), None);
             h.core.delegation_sync(h.clk(), &h.meta, &mut told);
             now_lone(&mut h);
             arrive(&mut h, 2, &mut told);
@@ -127600,21 +127741,25 @@ mod root_own_sticky {
             let accepted =
                 |r: &ClientReply| matches!(r, ClientReply::Outcome(MutateOutcome::Accepted { .. }));
             // (One whose client had no answer may also be refused for good.)
-            let order = if answered || asked.iter().any(accepted) {
-                vec![first, later, new]
-            } else {
-                vec![later, new]
-            };
+            let mut order = vec![first, later, new];
+            order.retain(|rid| match rid.seq {
+                9 => answered || asked.iter().any(accepted),
+                8 => !elsewhere,
+                _ => true,
+            });
+            let kept = h.meta.replays_set_aside().unwrap();
+            let kept: Vec<Rid> = kept.iter().map(|(rid, ..)| *rid).collect();
             let fine = (asked.len(), made.len()) == (1, 1)
                 && accepted(&made[0])
                 && (accepted(&asked[0]) || !answered)
                 && ran == order
+                && kept == if elsewhere { vec![later] } else { vec![] }
                 && size_of(&h, file) == 7;
             if !fine {
                 let ran: Vec<u64> = ran.iter().map(|rid| rid.seq).collect();
                 let size = size_of(&h, file);
                 wrong.push(format!(
-                    "{name}: ran {ran:?}, size {size}, asked {asked:?}, made {made:?}"
+                    "{name}: ran {ran:?}, kept {kept:?}, size {size}, asked {asked:?}, made {made:?}"
                 ));
             }
         }
@@ -141436,6 +141581,9 @@ mod echo_requester {
 
 #[path = "leftover_tests.rs"]
 mod leftover_tests;
+
+#[path = "lateaside_tests.rs"]
+mod lateaside;
 
 #[path = "leavehold_tests.rs"]
 mod leavehold;

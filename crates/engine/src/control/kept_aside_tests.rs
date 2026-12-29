@@ -139,3 +139,41 @@ fn a_kept_change_is_exported_from_the_store_alone() {
     let contents = listed["entries"][0]["contents"].as_str().unwrap();
     assert!(contents.starts_with("not in S3"), "{listed}");
 }
+
+/// A late delete that must not run any more is listed and counted by its id, with the
+/// name it was about; it has no place in a journal.
+#[test]
+fn a_late_change_that_was_set_aside_is_listed() {
+    let f = fixture(&[&[]]);
+    let rid = Rid {
+        node: 9,
+        incarnation: 3,
+        seq: 7,
+    };
+    let gone = constellation_meta::MutateOp::Unlink {
+        parent: 1,
+        name: "g".into(),
+    };
+    let meta = &f.svc.meta;
+    meta.queue_replay(rid, &gone, &Default::default()).unwrap();
+    let queued = meta.pending_replays().unwrap();
+    let why = constellation_meta::Refusal {
+        reason: meta.late_replay_text(&queued[0]).unwrap(),
+        ts_unix: 1,
+    };
+    meta.set_replay_aside(queued[0].queue_seq, why).unwrap();
+
+    let listed = call(&f, "node.kept_aside", json!({}));
+    let entries = listed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{listed}");
+    assert_eq!(entries[0]["id"], "9.3.7", "{listed}");
+    let what = entries[0]["changes"][0].as_str().unwrap();
+    assert!(what.contains("/g"), "{listed}");
+    let status = call(&f, "node.status", json!({}));
+    assert_eq!(status["kept_aside"]["count"], 1, "{status}");
+    let line = status["kept_aside"]["changes"][0].as_str().unwrap();
+    assert!(
+        line.contains("9.3.7") && !line.contains("0:0-0"),
+        "{status}"
+    );
+}

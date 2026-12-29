@@ -2483,7 +2483,11 @@ impl Core {
         replica.set_holder_epoch(0);
         let given_away = match replica.journal_is_empty_for_good() {
             Ok(true) => {
-                let recorded = self.persist_hold_rec(replica, given);
+                let at = self.lease.epoch_hold().unwrap_or(0);
+                let recorded = (replica.note_hold_moves(at))
+                    .inspect_err(|error| tracing::warn!(node = self.cfg.node_id, %error, "an epoch hold's give could not be noted: not given"))
+                    .is_ok()
+                    && self.persist_hold_rec(replica, given);
                 self.stats.epoch_hold_give_persist_failed += u64::from(!recorded);
                 recorded
             }

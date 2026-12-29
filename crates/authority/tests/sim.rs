@@ -31,7 +31,8 @@ mod sim {
 }
 
 use sim::bus::StreamFaults;
-use sim::run::{run_seed, FaultKind, Report, ScheduledFault, SimConfig};
+use sim::history::NsOp;
+use sim::run::{run_seed, FaultKind, LateWay, Report, ScheduledFault, SimConfig};
 use sim::store::{Fault, OpKind, Rule, When};
 
 /// `+links` (`config_variant`): after each op, a link or an exchange with
@@ -445,6 +446,8 @@ fn replay_seed() {
         Ok("singleton-first-peer") => singleton_first_peer_config(),
         Ok("singleton-stale-roster") => singleton_stale_roster_config(),
         Ok("singleton-peer-join") => singleton_peer_join_config(),
+        Ok("late-replays-forward") => late_replays_config(LateWay::Forward),
+        Ok("late-replays-inbox") => late_replays_config(LateWay::Inbox),
         Ok("singleton-stall-takeover") => singleton_stall_takeover_config(),
         Ok("backup-group-cut-ttl") => backup_group_cut_ttl_config(GroupCut::Both),
         Ok("backup-group-cut-ttl-holder-only") => backup_group_cut_ttl_config(GroupCut::HolderOnly),
@@ -10617,6 +10620,8 @@ fn base_config(label: &str) -> SimConfig {
         "singleton-first-peer" => singleton_first_peer_config(),
         "singleton-stale-roster" => singleton_stale_roster_config(),
         "singleton-peer-join" => singleton_peer_join_config(),
+        "late-replays-forward" => late_replays_config(LateWay::Forward),
+        "late-replays-inbox" => late_replays_config(LateWay::Inbox),
         "singleton-stall-takeover" => singleton_stall_takeover_config(),
         "backup-group-cut-ttl" => backup_group_cut_ttl_config(GroupCut::Both),
         "backup-group-cut-ttl-holder-only" => backup_group_cut_ttl_config(GroupCut::HolderOnly),
@@ -11637,6 +11642,14 @@ fn sweep_config() {
                     let reappended = c9(|s| s.own_deleg_rows_reappended);
                     if reappended > 0 {
                         eprintln!("SWEEP-REAPPENDED {label} seed {seed}: {reappended}");
+                    }
+                    let late = c9(|s| s.late_replays_set_aside);
+                    if late > 0 {
+                        eprintln!(
+                            "SWEEP-LATE {label} seed {seed}: {late} late changes kept aside, {} of \
+                             them in an own delegation",
+                            c9(|s| s.late_replays_own_generation)
+                        );
                     }
                     if report.unsettled_held_lost_chunk > 0 {
                         eprintln!(
@@ -34256,4 +34269,88 @@ fn an_unmount_waits_for_what_its_disk_has_a_copy_of() {
             assert_eq!(left, [0, 0], "{holder:?}: not in the log after the wait");
         }
     }
+}
+
+/// `op`, acknowledged and not shipped, comes back by its rid after
+/// another node took over and made new files at its names
+/// ([`sim::run::FaultKind::LateReplay`]).
+fn late_replay_config(op: NsOp, inbox: bool) -> SimConfig {
+    SimConfig {
+        nodes: 1,
+        ops_per_client: 0,
+        random_faults: 0,
+        clock_faults: false,
+        join_fresh: false,
+        // (The singleton answered from its disk: this is what comes of it.)
+        strict_durability: false,
+        faults: vec![ScheduledFault {
+            at_ms: 500,
+            kind: FaultKind::LateReplay { op, inbox },
+        }],
+        ..backup_config()
+    }
+}
+
+/// The same with random ops ([`sim::run::FaultKind::LateReplays`]), for the
+/// sweeps.
+fn late_replays_config(way: LateWay) -> SimConfig {
+    SimConfig {
+        faults: vec![ScheduledFault {
+            at_ms: 500,
+            kind: FaultKind::LateReplays(way),
+        }],
+        ..late_replay_config(NsOp::Unlink("f1".to_string()), false)
+    }
+}
+
+/// A few seeds of each way the acknowledged ops come back. (In those from 68
+/// on, and 0, a later op moved the file away and back before the replay.)
+#[test]
+fn ops_run_again_by_their_rids_leave_what_later_ops_made() {
+    let mut wrong = Vec::new();
+    for way in [LateWay::Forward, LateWay::Inbox] {
+        let (mut refused, mut replayed) = (0, 0);
+        for seed in (0..11).chain([68, 93, 206, 319, 324, 440]) {
+            match run_seed(seed, late_replays_config(way)) {
+                Ok(report) => {
+                    for s in report.stats.values() {
+                        refused += s.late_replays_set_aside;
+                        replayed += s.stranded_replayed;
+                    }
+                }
+                Err(e) => wrong.push(format!(
+                    "{way:?} seed {seed}: {}",
+                    e.lines().next().unwrap_or_default()
+                )),
+            }
+        }
+        assert!(refused > 0 && replayed > 0, "{way:?}: a stale scenario");
+        println!("{way:?}: {refused} refused, {replayed} replayed");
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A complete ordinary failover: no operator, no repair command.
+#[test]
+fn an_op_run_again_by_its_rid_leaves_a_newer_file_alone() {
+    let (f1, f2) = (|| "f1".to_string(), || "f2".to_string());
+    let mut wrong = Vec::new();
+    for op in [
+        NsOp::Unlink(f1()),
+        NsOp::Rename(f1(), f2()),
+        NsOp::Rename(f1(), "f3".to_string()),
+        NsOp::Exchange(f1(), f2()),
+    ] {
+        for inbox in [false, true] {
+            for seed in 1..4 {
+                if let Err(e) = run_seed(seed, late_replay_config(op.clone(), inbox)) {
+                    wrong.push(format!(
+                        "seed {seed} {op:?} inbox {inbox}: {}",
+                        e.lines().next().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }

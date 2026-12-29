@@ -6076,6 +6076,12 @@ impl Core {
             }
             (p, _) => p,
         };
+        // Before the gate runs an entry of the queue. (Not noted, no older change runs
+        // that could hit something newer: it is kept aside.)
+        let replaced = (prev.as_ref()).map(|p| (p.epoch, p.holder == self.cfg.node_id));
+        if let Err(error) = replica.note_own_claim(epoch, replaced) {
+            tracing::warn!(node = self.cfg.node_id, epoch, %error, "the claim could not be noted");
+        }
         tracing::info!(
             node = self.cfg.node_id,
             epoch,
@@ -8309,6 +8315,11 @@ impl Core {
         // answers with are reached only by the flush's segments. The record
         // is written (durably) before the hold is used.
         let mine = self.epoch_hold_epoch_for(0);
+        if let Err(error) = replica.note_hold_moves(mine) {
+            tracing::warn!(node = self.cfg.node_id, %error, "an epoch hold could not be noted: not taken");
+            refuse(self, out, |s| s.epoch_hold_take_persist_failed += 1);
+            return;
+        }
         if !self.persist_hold_rec(
             replica,
             HoldRecord::Held {

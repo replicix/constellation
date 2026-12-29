@@ -406,12 +406,18 @@ impl EngineControl {
     fn kept_aside_status(&self, numbers_given_again: u64) -> Option<api::KeptAsideStatus> {
         const SHOWN: usize = 50;
         let list = self.kept_aside();
-        let (count, bytes) = self.meta.kept_aside_size();
+        let (rows, bytes) = self.meta.kept_aside_size();
+        // (With the changes of the queue that were set aside, which take no row there.)
+        let count = (list.as_ref()).map_or(rows, |list| rows.max(list.entries.len() as u64));
         let mut error = None;
         let changes: Vec<String> = match list {
             Ok(list) => (list.entries.iter().take(SHOWN))
                 .map(|e| {
                     let what = e.changes.join(", ");
+                    // (A change of the queue has no place in a journal.)
+                    if e.epoch == 0 {
+                        return format!("{}:{} {what}", e.kept_on, e.id);
+                    }
                     format!("{}:{}:{}-{} {what}", e.kept_on, e.epoch, e.first, e.last)
                 })
                 .collect(),
@@ -505,6 +511,20 @@ impl EngineControl {
                 refused: e.refused,
                 changes: e.changes,
             });
+        // A change of this node's queue that must not run any more: the operation alone.
+        let set_aside = (self.meta.replays_set_aside())
+            .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?
+            .into_iter()
+            .map(|(rid, _, refusal)| api::KeptAsideEntry {
+                id: format!("{}.{}.{}", rid.node, rid.incarnation, rid.seq),
+                kept_on: self.node_id,
+                origin: Some(rid.node),
+                at_ms: refusal.ts_unix.saturating_mul(1_000),
+                refused: true,
+                changes: vec![refusal.reason],
+                ..api::KeptAsideEntry::default()
+            });
+        let entries = entries.chain(set_aside);
         let not_yet_judged = self
             .meta
             .kept_aside_waiting()

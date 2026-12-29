@@ -1322,7 +1322,7 @@ at `constellation status` and the daemon's log.
 | `gc_unpublished_chunks_lost` | Neither the chunk cache nor S3 has some chunks of files still open for writing or in scratch: check the disk under the state directory and write those files again. |
 | `held_transactions` | Changes wait behind chunks that were lost before their upload: find the files in `status` (`held.inodes`), and bring back the node or disk that has the chunks before you consider [`repair drop-held`](write-path-hygiene.md#constellation-repair-drop-held). |
 | `held_acked_lost_total` | `repair drop-held` undid acknowledged operations for good: repeat the operations its output listed (`acked_lost`). This one survives a restart, so alert on an increase. |
-| `held_set_aside` | Acknowledged operations may or may not have run and will not run again: compare each in `status` (`held.set_aside`) with the file system and repeat it if it is missing. |
+| `held_set_aside` | Acknowledged operations did not run, or may not have, and will not run again: compare each in `status` (`held.set_aside`) with the file system and do what its `reason` says. |
 | `ack_read_holds_refused_total` | Reads got `EIO` because an acknowledged change they need has not come back: bring back the nodes that are down, one of them has it (`ack.read_holds` in `status` falls to 0 when it is back). |
 | `ack_read_holds_abandoned_total` | An operator's `repair abandon` gave up acknowledged changes: check the files that were being changed at that time and repeat what is missing. |
 | `speculation_committed_rolled_back_total` | After an operator's `repair abandon`, acknowledged changes were taken back and run again: keep the node up until `speculation.pending_replay` in `status` is 0, then look for conflict copies. |
@@ -2057,6 +2057,15 @@ The log says "a change is not in the shared log and is kept on this node", or
 that it succeeded ([ADR-140](../../explanation/DECISIONS.md#adr-140-a-change-the-log-does-not-have-is-kept-on-the-node-that-had-it)).
 An entry can also be no loss: the file system may have the change already.
 
+- An entry that says "not run" is a delete, a rename, a truncate or a change of a
+  snapshot that came too late: the program was told that it is done, this node
+  went down or lost the lease before the change reached the log, and another node
+  may have worked on the same names since
+  ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)).
+  Nothing of it happened, and nothing newer is touched. A deleted file is there
+  again. After a rename the new content is still under the old name, for example
+  under a program's temporary name. The entry names both paths and what is left to
+  do. The next `fsync` of an open file it concerns ends with `EIO`.
 - **Keep the state directory** of the node while it holds any. No command
   clears them yet.
 - `constellation kept-aside <fs>` lists them: operation and path, the mode, owner,

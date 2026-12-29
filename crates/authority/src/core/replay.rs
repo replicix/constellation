@@ -6,7 +6,7 @@ use super::client::{completed_as_outcome, Origin, Phase};
 use super::Core;
 use crate::action::{Action, ControlOk};
 use crate::event::Policy;
-use crate::ids::{Now, OpId, WaitMs};
+use crate::ids::{Epoch, Now, OpId, WaitMs};
 use crate::replica::Replica;
 use constellation_fs_core::Ino;
 use constellation_meta::{MutateOp, MutateOutcome, Position, Rid, StrandedOp};
@@ -299,9 +299,17 @@ impl Core {
             // from the queue, every tick: the row keeps the truncate and its
             // before-image for a gate of this node's own).
             let folded = folded_into_later_manifest(head, &queued);
+            // It may not run where it stands now: back into the queue, and judged below.
+            if self.replay_is_misplaced(head, replica) {
+                self.finish_in_doubt(now, head.rid, replica, out);
+                return;
+            }
             let replayed;
             let head = if folded {
                 replayed = as_folded(head);
+                &replayed
+            } else if let Some(checked) = self.checked_if_late(head, replica) {
+                replayed = checked;
                 &replayed
             } else {
                 head
@@ -374,11 +382,8 @@ impl Core {
                     // force refused it for good. Nothing of it may run: no
                     // re-execution, no conflict copy (nobody heard it took
                     // effect).
-                    MutateOutcome::Abandoned => {
-                        self.note_unacked_refused(head);
-                        self.stats.stranded_replayed += 1;
-                        let _ = replica.forget_replay(head.queue_seq);
-                    }
+                    // (Or this node had a late change refused.)
+                    MutateOutcome::Abandoned => self.retire_abandoned(original, replica),
                     // Refused through an inbox (or, plan 30 §M9, by a
                     // holder that journals refusals) before this node saw
                     // it: an outcome, not a re-evaluation. An unacked
@@ -507,6 +512,16 @@ impl Core {
                     }
                     self.replay.stuck_since = None;
                     continue;
+                }
+                self.settle_unexecuted_entry(now, head, replica, out);
+                absorb_keys(&mut behind, &entry_keys(head, replica));
+                continue;
+            }
+            // Never run: the sequencer says what became of it, or refuses it for good,
+            // so that no other copy of it runs either (`retire_abandoned`).
+            if self.replay_is_late(head, replica) {
+                if self.replay_stuck_fallback(now, head.rid, replica, out) {
+                    return;
                 }
                 self.settle_unexecuted_entry(now, head, replica, out);
                 absorb_keys(&mut behind, &entry_keys(head, replica));
@@ -735,8 +750,12 @@ impl Core {
         }
         // A foreign entry's requester is another node's client: it retries
         // by rid for as long as its attempts last (`Deadlines::attempts`), and
-        // that retry is the executing copy. The settle comes after.
-        if entry.foreign && !self.replay.unacked.contains(&entry.rid) {
+        // that retry is the executing copy. The settle comes after. (So does a
+        // client of this node that heard `InDoubt`.)
+        let asks_again = entry.foreign
+            || entry.rid.node != self.cfg.node_id
+            || self.in_doubt_rids.contains(&entry.rid);
+        if asks_again && !self.replay.unacked.contains(&entry.rid) {
             let seen = *self
                 .replay
                 .foreign_seen
@@ -764,7 +783,7 @@ impl Core {
         if !self.settle_backed_off(
             now,
             entry,
-            "settling the rid of an unacknowledged stranded row, which is never executed; no outcome yet",
+            "settling the rid of a stranded change that is not executed (nobody was answered for it, or it is late); no outcome yet",
         ) {
             return;
         }
@@ -1358,7 +1377,8 @@ impl Core {
             rid = ?queued.rid,
             op = ?queued.op,
             reason,
-            "stranded op replay refused; materializing a conflict copy"
+            "a stranded change was refused and is not in the file system; what it wrote, if \
+             anything, is kept as a conflict copy"
         );
         self.stats.replay_conflicts += 1;
         self.try_copy(now, queued, reason, replica, out);
@@ -1368,6 +1388,209 @@ impl Core {
     /// not one of another node, nor one whose reply never left.
     fn was_answered(&self, queued: &StrandedOp) -> bool {
         queued.acked || !queued.foreign && !self.replay.unacked.contains(&queued.rid)
+    }
+
+    /// Whether `queued` is a change that could take away or replace what another node made
+    /// since (`MutateOp::can_hit_newer`), and that this node may not run now. Only the
+    /// node whose queue it is runs one, while it has the lease or the hold itself, or in
+    /// its own stream: to another node it goes as a settle, never as something to run.
+    pub(super) fn replay_is_barred(&self, queued: &StrandedOp, replica: &dyn Replica) -> bool {
+        if !queued.op.can_hit_newer() {
+            return false;
+        }
+        let at = (self.lease.epoch()).filter(|_| !self.lease.lost);
+        !self.replay_is_in_its_stream(queued, replica)
+            && (at.is_none() || !self.replay_is_current(queued, at, replica))
+    }
+
+    /// The stream of this node that `queued` was made in still has its names.
+    fn replay_is_in_its_stream(&self, queued: &StrandedOp, replica: &dyn Replica) -> bool {
+        let own = self.own_stream_of(queued, replica);
+        own.is_some_and(|gen| {
+            gen != 0 && matches!(replica.replay_stream(queued), Ok(g) if g == gen)
+        })
+    }
+
+    /// The generation that has the names of `queued`, if it is this node's; 0: the root's
+    /// names. `None`: another node's, or of more than one.
+    fn own_stream_of(&self, queued: &StrandedOp, replica: &dyn Replica) -> Option<u64> {
+        use constellation_meta::delegation::Ownership;
+        let keys = super::holder::keys_of_op_in(&queued.op, replica);
+        match replica.resolve_ownership(&keys) {
+            Ownership::Root => Some(0),
+            Ownership::Delegated(d) if d.node == self.cfg.node_id => Some(d.gen),
+            _ => None,
+        }
+    }
+
+    /// Nobody but this node can have changed what `queued` names since it was made.
+    fn replay_is_current(
+        &self,
+        queued: &StrandedOp,
+        at: Option<Epoch>,
+        replica: &dyn Replica,
+    ) -> bool {
+        self.own_stream_of(queued, replica).is_some()
+            && matches!(replica.replay_may_run_here(queued, at), Ok(true))
+    }
+
+    /// [`Self::replay_is_barred`] for good. Without a lease anywhere it may still run once
+    /// this node has it again.
+    fn replay_is_late(&self, queued: &StrandedOp, replica: &dyn Replica) -> bool {
+        if queued.refused.is_some()
+            || queued.is_await_retry()
+            || !self.replay_is_barred(queued, replica)
+        {
+            return false;
+        }
+        let mine = self.lease.epoch().is_some() && !self.lease.lost;
+        mine || !self.replay_is_current(queued, None, replica)
+            || self.another_node_had_the_lease(replica)
+    }
+
+    /// As far as this node knows, the lease has been another node's since it had it last.
+    fn another_node_had_the_lease(&self, replica: &dyn Replica) -> bool {
+        let Ok(last) = replica.last_own_epoch() else {
+            return true;
+        };
+        let me = self.cfg.node_id;
+        replica.applied_epoch() > last
+            || (self.lease.cached_holder).is_some_and(|holder| holder != me)
+            || (self.lease.last_seen.as_ref())
+                .is_some_and(|lease| lease.holder != me && lease.epoch >= last)
+    }
+
+    /// Whether the op `rid`, about to leave this node or to run here (`runs`), is a
+    /// replay that must not: it waits then, and the drain takes it back into the queue.
+    pub(super) fn replay_stays_here(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        runs: bool,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let Some(c) = self.clients.get(&rid) else {
+            return false;
+        };
+        // (A program that waits for it hears what became of it: it was not answered.)
+        if !matches!(c.origin, Origin::Replay { .. }) || c.also_client {
+            return false;
+        }
+        let stays = match (c.settle, runs) {
+            // About to be sent.
+            (false, false) => c.op.can_hit_newer(),
+            (false, true) => c.op.can_hit_newer() && !self.queued_may_run(rid, replica),
+            // This node would refuse a change it may run itself.
+            (true, true) => self.queued_may_run(rid, replica),
+            (true, false) => false,
+        };
+        if stays {
+            self.stats.replays_kept_here += 1;
+            self.arm_hold_tick(now, rid, out);
+        }
+        stays
+    }
+
+    /// The queue has a change of `rid` that could hit something newer, was answered, and
+    /// may run here now.
+    fn queued_may_run(&self, rid: Rid, replica: &dyn Replica) -> bool {
+        let Ok(snap) = replica.queue_snapshot() else {
+            return false;
+        };
+        let entry = snap.entries.iter().find(|q| q.rid == rid);
+        entry.is_some_and(|q| {
+            q.op.can_hit_newer()
+                && q.refused.is_none()
+                && !q.is_await_retry()
+                && self.was_answered(q)
+                && !self.replay_is_barred(q, replica)
+        })
+    }
+
+    /// The replay of `head` that is under way waits here for good
+    /// ([`Self::replay_stays_here`]).
+    fn replay_is_misplaced(&self, head: &StrandedOp, replica: &dyn Replica) -> bool {
+        let Some(c) = self.clients.get(&head.rid) else {
+            return false;
+        };
+        if !matches!(c.origin, Origin::Replay { .. })
+            || c.also_client
+            || !matches!(c.phase, Phase::Backoff)
+        {
+            return false;
+        }
+        if c.settle {
+            self.queued_may_run(head.rid, replica)
+        } else {
+            c.op.can_hit_newer() && self.replay_is_late(head, replica)
+        }
+    }
+
+    /// A late change that carries content, as one that replaces nothing: a write on no
+    /// stated content applies to a file without any, a file published over a name to a
+    /// free one. Refused, it is kept as a conflict copy.
+    fn checked_if_late(&self, queued: &StrandedOp, replica: &dyn Replica) -> Option<StrandedOp> {
+        let mut op = match &queued.op {
+            op @ (MutateOp::SetManifest { .. } | MutateOp::Publish { .. })
+                if self.replay_is_late(queued, replica) =>
+            {
+                op.clone()
+            }
+            _ => return None,
+        };
+        match &mut op {
+            MutateOp::SetManifest { base_manifest, .. } => *base_manifest = Some(Vec::new()),
+            MutateOp::Publish { noreplace, .. } => *noreplace = true,
+            _ => return None,
+        }
+        Some(StrandedOp {
+            op,
+            ..queued.clone()
+        })
+    }
+
+    /// The rid of `queued` was refused for good, and nothing of it may run. If its client
+    /// was answered, it is kept aside whole and named: it was a late one
+    /// ([`Self::replay_is_late`]). Else nobody heard that it took effect.
+    fn retire_abandoned(&mut self, queued: &StrandedOp, replica: &dyn Replica) {
+        if !self.was_answered(queued) {
+            self.note_unacked_refused(queued);
+            self.stats.stranded_replayed += 1;
+            let _ = replica.forget_replay(queued.queue_seq);
+            return;
+        }
+        if !self.note_fwd_diverged(queued, replica) {
+            return;
+        }
+        let kept = replica.late_replay_text(queued).and_then(|text| {
+            replica.set_replay_aside(queued.queue_seq, text.clone())?;
+            Ok(text)
+        });
+        match kept {
+            Ok(text) => {
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    rid = ?queued.rid,
+                    op = ?queued.op,
+                    text,
+                    "a change that a program was told is done is not in the file system: it \
+                     is kept aside (`constellation kept-aside`, `status`)"
+                );
+                self.stats.replays_set_aside += 1;
+                self.stats.late_replays_set_aside += 1;
+                let keys = super::holder::keys_of_op_in(&queued.op, replica);
+                let own = self.my_generation_for(&keys, replica).is_some();
+                self.stats.late_replays_own_generation += u64::from(own);
+                replica.note_error_on_open_files(&inodes_of(queued, replica));
+            }
+            Err(error) => tracing::warn!(
+                node = self.cfg.node_id,
+                rid = ?queued.rid,
+                %error,
+                "could not keep a late change aside; retried at the next tick"
+            ),
+        }
     }
 
     /// ADR-88: the log says that `queued` is not run again
@@ -1702,7 +1925,10 @@ impl Core {
             }
             // Plan 43 C2 (§5.3 item 5): the rid was settled by its
             // requester: nothing of it may run, and nobody heard it took
-            // effect (an acknowledged op is never settled).
+            // effect. Or it is a late change its client was answered for: the
+            // entry stays until the refusal is committed, and the drain keeps
+            // it aside then (`retire_abandoned`).
+            Some(MutateOutcome::Abandoned) if self.was_answered(&queued) => return,
             Some(MutateOutcome::Abandoned) => {
                 self.note_unacked_refused(&queued);
                 self.stats.stranded_replayed += 1;
@@ -1858,6 +2084,14 @@ impl Core {
             self.stats.replays_held_for_stream += 1;
             return Ok(());
         }
+        // Nor is a late one that could hit something newer: the drain settles it.
+        let checked = self.checked_if_late(queued, replica);
+        let queued = checked.as_ref().unwrap_or(queued);
+        if completed.is_none() && self.replay_is_late(queued, replica) {
+            held.hold();
+            self.stats.late_replays_held += 1;
+            return Ok(());
+        }
         // ADR-91 (M6): an own tagged replay of an incarnation before file
         // tokens is left to the drain, which holds it for a token memory.
         if self.replay_unmarked_held(queued, now) && completed.is_none() {
@@ -1955,11 +2189,7 @@ impl Core {
                     }
                 }
                 // Settled (see `on_drain_tick`): nothing of it may run.
-                MutateOutcome::Abandoned => {
-                    self.note_unacked_refused(queued);
-                    self.stats.stranded_replayed += 1;
-                    replica.forget_replay(queued.queue_seq)?;
-                }
+                MutateOutcome::Abandoned => self.retire_abandoned(queued, replica),
                 MutateOutcome::Errno(code)
                     if queued.foreign || refusal_is_satisfied(&queued.op, code) =>
                 {

@@ -13604,6 +13604,54 @@ on a disk that keeps what it has synced.
 file may have other content by then); a wait in the dropper for the writer (it may
 never come back; the command already asks the operator to name it as gone).
 
+## ADR-152: A late delete or rename is kept aside, not run
+
+**Status**: decided on 2026-12-29. Replaced by ADR-105 once a change carries what it
+acted on.
+
+**Context**: a node that holds the lease alone answers its programs from its own disk.
+If it dies before the upload, another node takes over without those changes. When the
+first node comes back, it sent each of them to the new holder, or ran it itself once
+it had the lease again. A delete or a rename says a name and not which file: a file
+that the new holder had made under that name was deleted or replaced, on every node,
+and nobody was told. This needs no outage: a node that dies right after the answer is
+enough.
+
+**Decision**: a queued change that could take away or replace something newer runs only
+on the node whose queue has it, only while that node has the lease or the hold itself
+(or the delegation, see below), and only if no other node can have had either since the
+change was made. Otherwise the node has the request refused for good in the log, so
+that no copy of it runs anywhere, and keeps it aside with its paths and what is left to
+do by hand.
+
+- These changes are: delete, rmdir, rename, exchange, truncate, a file published over a
+  name, a commit that states no content it was based on, and a delete, a hold or a
+  release of a snapshot, which is known by path and name only.
+- The two with content are not kept aside. They run as if they replaced nothing, and
+  become a conflict copy if there is something.
+- To another node such a change goes only as the question what became of it. That runs
+  nothing, whatever that node knows of the lease.
+- What can't be told counts as late: a change that another node had accepted, one from a
+  group's copy, and one of a delegated directory whose delegation has ended.
+- In a directory that is delegated to this node, a change made there runs while that
+  delegation lasts, whoever has the lease: nobody else changes these names. A node that
+  takes the lease itself runs them before it ends its own delegations.
+- A node keeps since which epoch nobody else has had the lease, and counts each time the
+  hold of a continuation epoch leaves it or comes to it, because that does not change
+  the number of the epoch.
+- A change that its program still waits for is not affected. It was not answered.
+- Rows that a claim ships again from a backup's copy are not affected. A holder in
+  between says in the log that it carried nothing, and that ends the copy.
+
+**Consequences**: a node that was alone all the time runs everything as before. After a
+takeover by another node, these changes no longer finish by themselves, even where
+nobody has touched the name. A program that saves by writing a temporary file and
+renaming it leaves the new content under the temporary name.
+
+**Rejected**: comparing the name with what the change meant (a new form of the stored
+rows and of the messages: ADR-105); letting the new holder judge (it would need to know
+the whole history of the lease).
+
 ## ADR-163: A direct request names the node it is for
 
 **Status**: accepted.

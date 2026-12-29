@@ -524,6 +524,30 @@ pub trait Replica {
     ) -> Result<(), MetaError>;
     /// ADR-88: keep a queued replay aside (`Meta::set_replay_aside`).
     fn set_replay_aside(&self, queue_seq: u64, reason: String) -> Result<(), MetaError>;
+    /// What a person has to know of a late change that is not run
+    /// (`Meta::late_replay_text`).
+    fn late_replay_text(
+        &self,
+        queued: &constellation_meta::StrandedOp,
+    ) -> Result<String, MetaError>;
+    /// `Meta::replay_stream`.
+    fn replay_stream(&self, queued: &constellation_meta::StrandedOp) -> Result<u64, MetaError>;
+    /// `Meta::replay_may_run_here`.
+    fn replay_may_run_here(
+        &self,
+        queued: &constellation_meta::StrandedOp,
+        at: Option<Epoch>,
+    ) -> Result<bool, MetaError>;
+    /// `Meta::last_own_epoch`.
+    fn last_own_epoch(&self) -> Result<Epoch, MetaError>;
+    /// `Meta::note_own_claim`.
+    fn note_own_claim(
+        &self,
+        epoch: Epoch,
+        replaced: Option<(Epoch, bool)>,
+    ) -> Result<(), MetaError>;
+    /// `Meta::note_hold_moves`.
+    fn note_hold_moves(&self, at: Epoch) -> Result<(), MetaError>;
     /// Plan 30 §M9: a queued replay of an op this node executed but never
     /// acknowledged: refused, it is forgotten, not copied.
     fn mark_replay_unacked(&self, queue_seq: u64) -> Result<(), MetaError>;
@@ -1997,6 +2021,41 @@ impl Replica for Meta {
                 ts_unix: constellation_fs_core::types::now_ns() / 1_000_000_000,
             },
         )
+    }
+
+    fn replay_stream(&self, queued: &constellation_meta::StrandedOp) -> Result<u64, MetaError> {
+        Meta::replay_stream(self, queued)
+    }
+
+    fn late_replay_text(
+        &self,
+        queued: &constellation_meta::StrandedOp,
+    ) -> Result<String, MetaError> {
+        Meta::late_replay_text(self, queued)
+    }
+
+    fn replay_may_run_here(
+        &self,
+        queued: &constellation_meta::StrandedOp,
+        at: Option<Epoch>,
+    ) -> Result<bool, MetaError> {
+        Meta::replay_may_run_here(self, queued, at)
+    }
+
+    fn last_own_epoch(&self) -> Result<Epoch, MetaError> {
+        Meta::last_own_epoch(self)
+    }
+
+    fn note_own_claim(
+        &self,
+        epoch: Epoch,
+        replaced: Option<(Epoch, bool)>,
+    ) -> Result<(), MetaError> {
+        Meta::note_own_claim(self, epoch, replaced)
+    }
+
+    fn note_hold_moves(&self, at: Epoch) -> Result<(), MetaError> {
+        Meta::note_hold_moves(self, at)
     }
 
     fn applied_seq(&self) -> Result<Seq, MetaError> {

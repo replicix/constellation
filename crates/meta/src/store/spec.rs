@@ -826,6 +826,8 @@ pub(crate) fn queue_abandoned_tx(
         &[],
         false,
     )?;
+    // (A copy: it may be of a tenure before others.)
+    note_replay_origin_tx(tx, meta, key, (None, 0), &[])?;
     mark_queued_class_tx(tx, meta, key, row.class)?;
     Ok(true)
 }
@@ -2601,6 +2603,7 @@ fn remove_queued_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, key: u64) -> Resu
     tx.remove(&meta.pending_replay, seq_key(key));
     tx.remove(&meta.local, replay_dest_key(key));
     tx.remove(&meta.local, given_up_key(key));
+    tx.remove(&meta.local, replay_origin_key(key));
     counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
     counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, -1)
 }
@@ -3381,6 +3384,9 @@ fn strand_local_tx(
             before,
             false,
         )?;
+        // (A stream's row: who has the names once the stream has ended is not known.)
+        let made_in = (row.gen == 0).then_some(row.epoch);
+        note_replay_origin_tx(tx, meta, key, (made_in, row.gen), before)?;
         mark_queued_class_tx(tx, meta, key, row.class)?;
     } else if row.gen == 0 && !row.class.gated() && records.iter().any(changes_something) {
         tracing::error!(
@@ -3777,6 +3783,7 @@ fn redo_row_tx(
                         gen,
                         &row.before,
                     )?;
+                    note_replay_origin_tx(tx, meta, key, (None, 0), &row.before)?;
                     if gated {
                         mark_queued_class_tx(tx, meta, key, RowCommit::ROOT_GROUP)?;
                     }
@@ -3834,6 +3841,7 @@ fn redo_row_tx(
                 if let Some((rid, op, tag)) = own {
                     let key =
                         enqueue_acked_replay_tx(tx, meta, row.origin, rid, op, tag, &row.before)?;
+                    note_replay_origin_tx(tx, meta, key, (None, 0), &row.before)?;
                     if gated {
                         mark_queued_class_tx(tx, meta, key, RowCommit::ROOT_GROUP)?;
                     }
@@ -5553,7 +5561,7 @@ pub(crate) fn reset_for_rebuilt_ns_tx(
                     ..
                 } = row.kind
                 {
-                    enqueue_replay_gen_tx(
+                    let key = enqueue_replay_gen_tx(
                         tx,
                         meta,
                         row.origin,
@@ -5563,6 +5571,7 @@ pub(crate) fn reset_for_rebuilt_ns_tx(
                         gen,
                         &row.before,
                     )?;
+                    note_replay_origin_tx(tx, meta, key, (None, 0), &row.before)?;
                 }
             }
             tx.remove(&meta.spec_live, seq_key(*seq));
@@ -5915,6 +5924,191 @@ pub struct ReplayDestination {
     pub name: String,
     /// The source's `(uid, gid, mode)`; `None`: unknown.
     pub owner: Option<(u32, u32, u32)>,
+}
+
+/// What is kept beside a queued change of where it comes from. An entry without it is
+/// one nobody can say this of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReplayOrigin {
+    /// The entry it belongs to: another one can stand at its place.
+    rid: Rid,
+    /// The epoch of this node's own tenure in which it journaled the change. `None`: not
+    /// known who has had the lease or the names since. So it is for a change another
+    /// node accepted (that one may have given its hold on, under the same number), for a
+    /// member copy, and for a delegate's change, whose generation has ended.
+    made_in: Option<u64>,
+    /// This node's own stream it was made in; 0: none. While the stream has its names
+    /// nobody else changes them, whoever has the lease.
+    gen: u64,
+    /// [`OwnTenures::stint`] when it was queued: the one its row was journaled in, as a
+    /// hold is given away only with an empty journal.
+    stint: u64,
+    /// The file or directory the source name of a rename stood for.
+    moved: Option<u64>,
+}
+
+/// This node's tenures, for the question whether another node may have changed
+/// something since a change of its own (`Meta::replay_may_run_here`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OwnTenures {
+    /// No other node has been granted the lease above this epoch and up to `last`.
+    since: u64,
+    /// The highest epoch this node has had, as lease or as an epoch's hold.
+    last: u64,
+    /// Goes up whenever a hold leaves this node or comes to it from another one: those
+    /// do not change the number of the epoch.
+    stint: u64,
+}
+
+const KV_OWN_TENURES: &str = "own_tenures";
+
+fn own_tenures(r: &impl Readable, meta: &Meta) -> Result<OwnTenures, MetaError> {
+    read_faults::check("own tenures")?;
+    match r.get(&meta.local, KV_OWN_TENURES.as_bytes())? {
+        Some(v) => Ok(crate::record::from_bytes_exact(&v)?),
+        None => Ok(OwnTenures::default()),
+    }
+}
+
+impl Meta {
+    fn change_own_tenures(&self, change: impl FnOnce(&mut OwnTenures)) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let mut own = own_tenures(&tx, self)?;
+        change(&mut own);
+        tx.insert(&self.local, KV_OWN_TENURES, postcard::to_allocvec(&own)?);
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// This node was granted the lease at `epoch`, in place of the lease `replaced`:
+    /// `(epoch, whether it was this node's)`.
+    pub fn note_own_claim(
+        &self,
+        epoch: u64,
+        replaced: Option<(u64, bool)>,
+    ) -> Result<(), MetaError> {
+        self.change_own_tenures(|own| {
+            own.since = match replaced {
+                // (A claim that landed just before a crash is not noted: its number
+                // follows on.)
+                Some((prev, true))
+                    if own.last > 0
+                        && prev <= own.last.saturating_add(1)
+                        && epoch <= prev.saturating_add(1) =>
+                {
+                    own.since
+                }
+                // (The hold this node had on that lease goes on as its lease.)
+                Some((_, false)) if epoch == own.last => own.since,
+                // (That node may have journaled after a hold of this one.)
+                Some((prev, false)) if prev <= own.last => epoch,
+                Some((prev, false)) => prev,
+                Some((_, true)) | None => epoch,
+            };
+            own.last = own.last.max(epoch);
+        })
+    }
+
+    /// The hold of a continuation epoch leaves this node, which journaled under `at`, or
+    /// comes to it from another node, to journal under `at`.
+    pub fn note_hold_moves(&self, at: u64) -> Result<(), MetaError> {
+        self.change_own_tenures(|own| {
+            own.stint += 1;
+            own.last = own.last.max(at);
+        })
+    }
+
+    /// Whether the change `queued` may still be run by this node, if it has the lease or
+    /// the hold: no other node has had it since the change was made. `false` as well
+    /// where that is not known. `at`: the epoch this node has it at now, if it does.
+    pub fn replay_may_run_here(
+        &self,
+        queued: &StrandedOp,
+        at: Option<u64>,
+    ) -> Result<bool, MetaError> {
+        let r = self.db.read_tx();
+        let own = own_tenures(&r, self)?;
+        let origin = replay_origin(&r, self, queued.queue_seq, queued.rid)?;
+        // (A claim that could not be noted leaves `last` behind.)
+        Ok(at.is_none_or(|at| at == own.last)
+            && origin.is_some_and(|origin| {
+                origin.stint == own.stint && origin.made_in.is_some_and(|made| made >= own.since)
+            }))
+    }
+
+    /// The stream of this node that `queued` was made in; 0: none.
+    pub fn replay_stream(&self, queued: &StrandedOp) -> Result<u64, MetaError> {
+        let origin = replay_origin(&self.db.read_tx(), self, queued.queue_seq, queued.rid)?;
+        Ok(origin.map_or(0, |origin| origin.gen))
+    }
+
+    /// The highest epoch this node has had, as lease or as an epoch's hold.
+    pub fn last_own_epoch(&self) -> Result<u64, MetaError> {
+        Ok(own_tenures(&self.db.read_tx(), self)?.last)
+    }
+}
+
+fn snapshot_record(rec: &LogRecord) -> bool {
+    matches!(
+        rec,
+        LogRecord::SnapCreate { .. }
+            | LogRecord::SnapCreate2 { .. }
+            | LogRecord::SnapDelete { .. }
+            | LogRecord::SnapHold { .. }
+    )
+}
+
+fn replay_origin_key(queue_seq: u64) -> Vec<u8> {
+    format!("replay_origin/{queue_seq}").into_bytes()
+}
+
+fn replay_origin(
+    r: &impl Readable,
+    meta: &Meta,
+    queue_seq: u64,
+    rid: Rid,
+) -> Result<Option<ReplayOrigin>, MetaError> {
+    let Some(v) = r.get(&meta.local, replay_origin_key(queue_seq))? else {
+        return Ok(None);
+    };
+    let origin: ReplayOrigin = crate::record::from_bytes_exact(&v)?;
+    Ok((origin.rid == rid).then_some(origin))
+}
+
+/// Notes for the entry just queued at `key` when its change was made, and in which stream
+/// of this node. One that ran again
+/// is as old as its last run, and moved what it moved at first.
+fn note_replay_origin_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    key: u64,
+    (made_in, gen): (Option<u64>, u64),
+    before: &Before,
+) -> Result<(), MetaError> {
+    let Some(entry) = queued_at(&*tx, meta, key)? else {
+        return Ok(());
+    };
+    let mut moved = replay_origin(&*tx, meta, key, entry.rid)?.and_then(|o| o.moved);
+    if let MutateOp::Rename { parent, name, .. } = &entry.op {
+        let source = keys::dentry(*parent, name.as_bytes());
+        let was = before.iter().find(|(k, _)| *k == source);
+        if let Some(value) = was.and_then(|(_, value)| value.as_deref()) {
+            moved = Some(constellation_mtree::record::DentryRecord::decode(value)?.ino);
+        }
+    }
+    let origin = ReplayOrigin {
+        rid: entry.rid,
+        made_in,
+        gen,
+        stint: own_tenures(&*tx, meta)?.stint,
+        moved,
+    };
+    tx.insert(
+        &meta.local,
+        replay_origin_key(key),
+        postcard::to_allocvec(&origin)?,
+    );
+    Ok(())
 }
 
 /// The `local` key of [`Meta::replay_destination`].
@@ -6723,7 +6917,9 @@ impl Meta {
             // a stranded shadow of it would be — replayed at once, the
             // takeover gate executed it ahead of the delegate's earlier
             // transactions (locks-released-delegated seed 198670).
-            enqueue_replay_gen_tx(&mut tx, self, key, rid, op.clone(), tag.clone(), gen, &[])?;
+            let key =
+                enqueue_replay_gen_tx(&mut tx, self, key, rid, op.clone(), tag.clone(), gen, &[])?;
+            note_replay_origin_tx(&mut tx, self, key, (None, 0), &[])?;
             tx.commit()?;
             tracing::info!(
                 ?rid,
@@ -11137,7 +11333,10 @@ impl Meta {
     pub fn queue_replay(&self, rid: Rid, op: &MutateOp, tag: &LockTag) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         let key = next_spec_seq_tx(&mut tx, &self.local)?;
-        enqueue_replay_tx(&mut tx, self, key, rid, op.clone(), tag.clone(), &[])?;
+        let key = enqueue_replay_tx(&mut tx, self, key, rid, op.clone(), tag.clone(), &[])?;
+        // (Asked of this node now.)
+        let made_in = Some(own_tenures(&tx, self)?.last);
+        note_replay_origin_tx(&mut tx, self, key, (made_in, 0), &[])?;
         tx.commit()?;
         Ok(())
     }
@@ -11406,6 +11605,102 @@ impl Meta {
             self.set_replay_aside(queued.queue_seq, Refusal { reason, ts_unix })?;
         }
         Ok(())
+    }
+
+    /// What a person has to know to carry out `queued` by hand, which another node's
+    /// newer changes keep from running (`Meta::set_replay_aside`).
+    pub fn late_replay_text(&self, queued: &StrandedOp) -> Result<String, MetaError> {
+        let at = |parent: &u64, name: &str| {
+            let dir = self
+                .path_of(*parent)
+                .unwrap_or_else(|_| format!("inode {parent}"));
+            format!("{}/{name}", dir.trim_end_matches('/'))
+        };
+        let by_hand = match &queued.op {
+            MutateOp::Unlink { parent, name } => format!(
+                "a program deleted {0}. By hand: look at {0}, and delete it if it is still the file that was meant",
+                at(parent, name)
+            ),
+            MutateOp::Rmdir { parent, name } => format!(
+                "a program removed the directory {0}. By hand: remove {0} if it is still the one that was meant",
+                at(parent, name)
+            ),
+            MutateOp::Rename {
+                parent,
+                name,
+                new_parent,
+                new_name,
+                ..
+            } => {
+                let r = self.db.read_tx();
+                let moved = replay_origin(&r, self, queued.queue_seq, queued.rid)?
+                    .and_then(|origin| origin.moved);
+                let now = ns::get_dentry_record(&r, &self.ns, *parent, name)?.map(|d| d.ino);
+                let (from, to) = (at(parent, name), at(new_parent, new_name));
+                if moved.is_some() && moved == now {
+                    format!("a program renamed {from} to {to}. {from} is still there with its content. By hand: compare the two, and rename {from} to {to} if {to} is the older one")
+                } else {
+                    format!("a program renamed {from} to {to}. What {from} is now may not be what was meant: a file that could not keep its name is in a directory {}. By hand: find it there or as {from}, compare it with {to}, and put it there if {to} is the older one", crate::reintegrate::CONFLICT_DIR)
+                }
+            }
+            MutateOp::Exchange {
+                parent,
+                name,
+                new_parent,
+                new_name,
+            } => format!(
+                "a program swapped {0} and {1}. By hand: compare the two, and swap them if they still are what was meant",
+                at(parent, name),
+                at(new_parent, new_name)
+            ),
+            MutateOp::Setattr {
+                size: Some(size), ..
+            } => format!(
+                "a program set {} to {size} bytes. By hand: set it if the content is still what was meant",
+                self.paths_of_op(&queued.op).join(", ")
+            ),
+            MutateOp::Records { records } if records.iter().any(snapshot_record) => {
+                let mut said = Vec::new();
+                for rec in records {
+                    said.extend(self.snapshot_change_text(rec)?);
+                }
+                format!(
+                    "{}. By hand: do it again if the snapshot is still the one that was meant",
+                    said.join(", ")
+                )
+            }
+            op => format!(
+                "a program changed {}. By hand: compare, and make the change again if it is missing",
+                self.paths_of_op(op).join(", ")
+            ),
+        };
+        Ok(format!(
+            "not carried out: another node took over after this change was made (or may have), and it could hit something newer; {by_hand}"
+        ))
+    }
+
+    /// What a queued record did to a snapshot, in words; `None` for any other record.
+    fn snapshot_change_text(&self, rec: &LogRecord) -> Result<Option<String>, MetaError> {
+        Ok(match rec {
+            LogRecord::SnapDelete { path, name, .. } => {
+                Some(format!("the snapshot {path}@{name} was deleted"))
+            }
+            LogRecord::SnapCreate { path, name, .. }
+            | LogRecord::SnapCreate2 { path, name, .. } => {
+                Some(format!("the snapshot {path}@{name} was made"))
+            }
+            LogRecord::SnapHold { id, held, .. } => {
+                let which = (self.snapshot_by_id(id)?)
+                    .map_or_else(|| id.clone(), |row| format!("{}@{}", row.path, row.name));
+                let what = if *held {
+                    "held"
+                } else {
+                    "released from its hold"
+                };
+                Some(format!("the snapshot {which} was {what}"))
+            }
+            _ => None,
+        })
     }
 
     /// The operations [`Self::set_replay_aside`] keeps, oldest first.

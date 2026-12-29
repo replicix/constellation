@@ -724,7 +724,7 @@ speculation log's rollback assumes shadows were captured in it.
 The same counters are exported as `constellation_speculation_*` metrics.
 A rollback logs `segment from a later epoch stranded speculative state`
 (or `takeover stranded speculative state`); a refused replay logs
-`stranded op replay refused; materializing a conflict copy`; a deposition
+`a stranded change was refused and is not in the file system; …`; a deposition
 logs `LEASE LOST` and then `deposition recovered`; a marker logs
 `shipped the takeover's epoch marker`.
 

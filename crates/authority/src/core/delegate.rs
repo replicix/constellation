@@ -5583,6 +5583,12 @@ impl Core {
             return true;
         }
         let keys = super::holder::keys_of_op_in(op, replica);
+        if from == 0
+            && self.my_generation_for(&keys, replica).is_some()
+            && self.replay_stays_here(now, rid, true, replica, out)
+        {
+            return true;
+        }
         let Some(gen) = self.my_generation_for(&keys, replica) else {
             return false;
         };

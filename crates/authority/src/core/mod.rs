@@ -1096,6 +1096,15 @@ pub struct Stats {
     /// the log said so of them (`Core::take_unvouched`).
     pub unvouched_refusals: u64,
     pub replays_set_aside: u64,
+    /// Those of them that were late: another node may have had the lease since.
+    pub late_replays_set_aside: u64,
+    /// Those of these whose names are in a generation this node itself has now.
+    pub late_replays_own_generation: u64,
+    /// Late changes a takeover gate left to the drain, which has them settled.
+    pub late_replays_held: u64,
+    /// How often a replay was kept from leaving this node, or from running in a tenure
+    /// that is not its own.
+    pub replays_kept_here: u64,
     pub epoch_markers: u64,
     pub depositions: u64,
     /// The log was found pruned past this replica's cursor and the

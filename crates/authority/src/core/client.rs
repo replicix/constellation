@@ -2019,7 +2019,7 @@ impl Core {
         }
     }
 
-    fn arm_hold_tick(&mut self, now: Now, rid: Rid, out: &mut Vec<Action>) {
+    pub(super) fn arm_hold_tick(&mut self, now: Now, rid: Rid, out: &mut Vec<Action>) {
         let old = self.clients.get_mut(&rid).and_then(|c| c.timer.take());
         if let Some(t) = old {
             self.cancel_timer(t, out);
@@ -2957,7 +2957,10 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         // (Withdrawing from the inbox, `holder == 0`, sends nothing.)
-        if holder != 0 && self.held_back(now, rid, replica, out) {
+        if holder != 0
+            && (self.held_back(now, rid, replica, out)
+                || self.replay_stays_here(now, rid, false, replica, out))
+        {
             return;
         }
         self.map_tag_ids(rid, replica);
@@ -6063,7 +6066,9 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> MutateOutcome {
-        if self.held_back(now, rid, replica, out) {
+        if self.held_back(now, rid, replica, out)
+            || self.replay_stays_here(now, rid, true, replica, out)
+        {
             return MutateOutcome::held(0);
         }
         let Some((op, policy, deps, tag, settle, fence)) = self.clients.get(&rid).map(|c| {

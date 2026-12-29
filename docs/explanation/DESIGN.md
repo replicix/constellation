@@ -2481,6 +2481,12 @@ CAS are on the same lease version (`config_version`), so exactly one
 wins. A node that is not a listed backup waits 3 s past a `Backup`
 lease's expiry before claiming it, so a backup gets there first.
 
+A node that comes back after another one had the lease does not run what it had
+answered alone if that could take away or replace something newer: a delete, a
+rename, a truncate and their like are refused for good in the log and kept aside
+on that node with their paths
+([ADR-152](DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)).
+
 Under `ack=s3`, every acknowledged record is in a log slot below the
 taker's marker, so any peer may take a silent holder over (silence is
 read from its log stream, so this needs P2P); a holder that renewed its

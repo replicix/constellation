@@ -12,6 +12,7 @@ use super::history::{HistEvt, NsOp, NsRet};
 use super::node::CommitRecord;
 use constellation_authority::segment::{self, Segment};
 use constellation_authority::{BeyondGapClass, BeyondGapNote, Replica, Seq, Stats};
+use constellation_fs_core::Ino;
 use constellation_meta::{BackupTx, LogRecord, Meta, Rid};
 use constellation_store_s3::LogStore;
 use object_store::ObjectStore;
@@ -2043,4 +2044,110 @@ mod hidden_row_tests {
         assert!(!check(false, log(1, vec![6], change("b", 9))));
         assert!(!check(false, BTreeMap::new()));
     }
+}
+
+/// An op that was answered and then stood in the log behind ops that
+/// were invoked after its answer changed nothing that they had put at its
+/// names. Judged from the log's own rows and the clients' history, by inode.
+pub fn no_op_reaches_a_later_one(
+    oracle: &Oracle,
+    events: &[HistEvt],
+    ticks: &[u64],
+) -> Vec<String> {
+    let mut invoked: HashMap<Rid, u64> = HashMap::new();
+    let mut answered: HashMap<Rid, u64> = HashMap::new();
+    for (event, tick) in events.iter().zip(ticks) {
+        match event {
+            HistEvt::Invoke { rid, .. } => {
+                invoked.entry(*rid).or_insert(*tick);
+            }
+            HistEvt::Return {
+                rid,
+                ret: NsRet::Ok,
+                ..
+            } => {
+                answered.entry(*rid).or_insert(*tick);
+            }
+            HistEvt::Return { .. } => {}
+        }
+    }
+    type Name = (Ino, String);
+    // What is at each name, and the op that put it there.
+    let mut names: HashMap<Name, (Ino, Option<Rid>)> = HashMap::new();
+    let mut found = Vec::new();
+    let mut open: Vec<&LogRecord> = Vec::new();
+    for rec in oracle.unfenced.values().flat_map(|seg| &seg.records) {
+        let rid = match rec {
+            LogRecord::Completed { rid } => *rid,
+            LogRecord::Refused { .. } => {
+                open.clear();
+                continue;
+            }
+            rec => {
+                open.push(rec);
+                continue;
+            }
+        };
+        for rec in open.drain(..) {
+            let mut take = |names: &mut HashMap<Name, _>, name: Name| {
+                let (ino, put_by): (Ino, Option<Rid>) = names.remove(&name)?;
+                let later = put_by.filter(|by| {
+                    matches!((answered.get(&rid), invoked.get(by)), (Some(a), Some(i)) if a < i)
+                });
+                if let Some(by) = later {
+                    found.push(format!(
+                        "{rid:?} changed {name:?}, inode {ino}, which {by:?} had put there: \
+                         that op was invoked after the answer to the first"
+                    ));
+                }
+                Some(ino)
+            };
+            match rec {
+                LogRecord::Create {
+                    parent, name, ino, ..
+                }
+                | LogRecord::Mkdir {
+                    parent, name, ino, ..
+                }
+                | LogRecord::Link {
+                    parent, name, ino, ..
+                } => {
+                    names.insert((*parent, name.clone()), (*ino, Some(rid)));
+                }
+                LogRecord::Unlink { parent, name, .. } | LogRecord::Rmdir { parent, name, .. } => {
+                    take(&mut names, (*parent, name.clone()));
+                }
+                LogRecord::Rename {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                    ..
+                } => {
+                    let (from, to) = ((*parent, name.clone()), (*new_parent, new_name.clone()));
+                    if let Some(ino) = take(&mut names, from) {
+                        take(&mut names, to.clone());
+                        names.insert(to, (ino, Some(rid)));
+                    }
+                }
+                LogRecord::Exchange {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                    ..
+                } => {
+                    let (a, b) = ((*parent, name.clone()), (*new_parent, new_name.clone()));
+                    if let (Some(at_a), Some(at_b)) =
+                        (take(&mut names, a.clone()), take(&mut names, b.clone()))
+                    {
+                        names.insert(a, (at_b, Some(rid)));
+                        names.insert(b, (at_a, Some(rid)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }
