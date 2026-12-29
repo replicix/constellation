@@ -13374,5 +13374,33 @@ such a tail from a node that has not; and a stored row without a request (a gran
 example) under the number, which cannot be told from the new one; and
 a backup that hides the old row for the holder's next one and then fails to store that.
 
+**Known faults that this decision does not cure**: all need a holder that lost the end
+of its journal in a power cut and used the same numbers again in the same epoch. All are
+older than this decision. The first two were seen on a mount.
+
+1. A confirmed write can be lost. The node whose program made one of the lost changes goes
+   on showing it, for example a new file that no other node has. An append and `fsync` on
+   that file succeeds, but the data does not reach the nodes that are running. The file
+   disappears, or stays on that node only, when the node takes the lease over; `status`
+   then counts the change as superseded, not as lost. After that node had taken over and
+   published, a node that started from the bucket showed the file with the data, and the
+   ones already running did not. A change made on a third node, neither holder nor backup,
+   may stay in that node's view even after another node has taken over (by reading,
+   untested).
+2. New confirmed changes can be missing on one node. A node that had received the old
+   changes by the pre-S3 stream takes the log's new changes under the same numbers for
+   those it already has, and skips them. It never shows them, also not after a restart or
+   after it has taken the lease over itself, and says nothing.
+3. A new confirmed change can be lost at a takeover (found by reading, not seen in a run).
+   The holder's backup can have the old change in its backup copy and the new one from the
+   stream. If it then takes the lease over, the old one can win, and the new one is lost
+   without a message.
+
+In the runs with the first two: after that node had taken over and published, a node
+that started from the bucket showed the extra files too, lacked two files that a lost
+rename and a lost removal had left on the nodes already running, and had their new
+changes. An empty data folder did not cure it. Before that node had published, a new
+node was right.
+
 **Rejected**: refusing the holder (it would stand still).
 

@@ -2015,7 +2015,13 @@ An entry can also be no loss: the file system may have the change already.
   for you.
 - `status.kept_aside.numbers_given_again` above 0: a node that lost the end of
   its journal in a power cut used the same numbers again, and this node, its
-  backup, kept the old changes.
+  backup, kept the old changes. This node may then show files that no other
+  node has, and miss new ones, without another message. An `fsync` on such an extra file
+  succeeds, but the data does not reach the other running nodes. After that node had taken
+  over and published, a node that started from the bucket showed the extra files too and
+  differed from the nodes already running; an empty data folder did not cure it. See the
+  known faults in
+  [ADR-144](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it).
 - `status.kept_aside.not_yet_judged` counts rows the holder says it shipped that
   this node has not read in the log yet.
 
