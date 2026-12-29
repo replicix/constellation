@@ -26,6 +26,7 @@ use super::Meta;
 use crate::error::MetaError;
 use crate::record::LogRecord;
 use crate::Rid;
+use constellation_fs_core::types::Ino;
 use fjall::{Readable, SingleWriterWriteTx};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -488,7 +489,7 @@ fn keep_tx(
         first = row.tx.first,
         last = row.tx.last,
         rids = ?rids(row).collect::<Vec<_>>(),
-        changes = ?meta.aside_changes(&row.tx.records),
+        changes = ?meta.aside_changes(&row.tx.records, &made_by(&row.tx.records)),
         "a change is not in the shared log and is kept on this node; the program that made it \
          may have been told that it succeeded (see `constellation kept-aside`)"
     );
@@ -654,6 +655,28 @@ pub(crate) fn note_answered_tx(
         tx.insert(&meta.kept_aside, k, postcard::to_allocvec(&entry)?);
     }
     Ok(())
+}
+
+/// Files and folders by the change that makes them: the parent and the name.
+type Made<'a> = HashMap<Ino, (Ino, &'a str)>;
+
+fn made_by<'a>(records: impl IntoIterator<Item = &'a LogRecord>) -> Made<'a> {
+    let name = |record: &'a LogRecord| match record {
+        LogRecord::Mkdir {
+            parent, name, ino, ..
+        }
+        | LogRecord::Create {
+            parent, name, ino, ..
+        }
+        | LogRecord::Symlink {
+            parent, name, ino, ..
+        }
+        | LogRecord::Mknod {
+            parent, name, ino, ..
+        } => Some((*ino, (*parent, name.as_str()))),
+        _ => None,
+    };
+    records.into_iter().filter_map(name).collect()
 }
 
 fn warn_size(bytes: u64) {
@@ -912,10 +935,16 @@ impl Meta {
     pub fn kept_aside(&self) -> Result<Vec<KeptAside>, MetaError> {
         self.judge_kept_aside()?;
         let entries = self.kept_aside_entries()?;
-        entries.iter().map(|(k, e)| self.shown(k, e)).collect()
+        // (The files that only an entry makes have a name nowhere else.)
+        let records = entries.iter().flat_map(|(_, e)| &e.row.tx.records);
+        let made = made_by(records);
+        entries
+            .iter()
+            .map(|(k, e)| self.shown(k, e, &made))
+            .collect()
     }
 
-    fn shown(&self, key: &[u8], e: &Entry) -> Result<KeptAside, MetaError> {
+    fn shown(&self, key: &[u8], e: &Entry, made: &Made) -> Result<KeptAside, MetaError> {
         let size = postcard::to_allocvec(e)?.len() as u64;
         Ok(KeptAside {
             id: id_of(key),
@@ -924,17 +953,38 @@ impl Meta {
             last: e.row.tx.last,
             at_ms: e.at_ms,
             refused: e.refused,
-            changes: self.aside_changes(&e.row.tx.records),
+            changes: self.aside_changes(&e.row.tx.records, made),
             origin: rids(&e.row).next().map(|rid| rid.node),
             size,
         })
     }
 
+    /// The path of `ino`: from the file system, else from the change in `made`
+    /// that makes it. Where no name leads up to the root, the inode's number.
+    fn aside_path(&self, ino: Ino, made: &Made) -> String {
+        let (mut top, mut below) = (ino, String::new());
+        // (`made` can't lead in a circle for longer than it has names.)
+        for _ in 0..=made.len() {
+            if let Ok(Some(chain)) = self.ancestry(top) {
+                let names = chain.iter().skip(1);
+                let path: String = names.map(|(_, name)| format!("/{name}")).collect();
+                let path = path + &below;
+                return if path.is_empty() { "/".into() } else { path };
+            }
+            let Some((parent, name)) = made.get(&top) else {
+                break;
+            };
+            below = format!("/{name}{below}");
+            top = *parent;
+        }
+        format!("inode {top}{below}")
+    }
+
     /// What `records` do, operation and path; where none can be named, the
     /// kinds of the records, so that no entry shows as nothing.
-    fn aside_changes(&self, records: &[LogRecord]) -> Vec<String> {
+    fn aside_changes(&self, records: &[LogRecord], made: &Made) -> Vec<String> {
         use LogRecord as R;
-        let of = |ino| self.path_of(ino).unwrap_or_else(|_| format!("inode {ino}"));
+        let of = |ino| self.aside_path(ino, made);
         let at = |parent, name: &str| format!("{}/{name}", of(parent).trim_end_matches('/'));
         let mut out: Vec<String> = Vec::new();
         for record in records {
@@ -1628,6 +1678,63 @@ mod tests {
         };
         put(&meta, &[book]);
         assert_eq!(paths(&meta), []);
+    }
+
+    /// A new folder with a new file in it, all of it kept aside: a write to the
+    /// file and new attributes name its path, not the root. A file that nothing
+    /// names shows its number.
+    #[test]
+    fn a_file_whose_creation_is_kept_too_shows_its_path() {
+        let meta = Meta::open_in_memory().unwrap();
+        let there = meta.mkdir(1, "there", 0o755, 0, 0).unwrap().ino;
+        let mode = |ino| LogRecord::Setattr {
+            ino,
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+            time_ns: 1,
+        };
+        let folder = LogRecord::Mkdir {
+            parent: there,
+            name: "new".into(),
+            ino: 500,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let file = LogRecord::Create {
+            parent: 500,
+            name: "f".into(),
+            ino: 501,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let changes = [folder, file, mode(501), mode(there), mode(1), mode(777)];
+        for (first, change) in (3..).zip(changes) {
+            let mut kept = row(first, "x").tx;
+            kept.records[0] = change;
+            meta.keep_aside_for_tests(1, kept).unwrap();
+        }
+        let shown: Vec<_> = (meta.kept_aside().unwrap().into_iter())
+            .flat_map(|e| e.changes)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "mkdir /there/new",
+                "create /there/new/f",
+                "set attributes /there/new/f",
+                "set attributes /there",
+                "set attributes /",
+                "set attributes inode 777",
+            ]
+        );
     }
 }
 
