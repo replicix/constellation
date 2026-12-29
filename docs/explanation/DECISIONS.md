@@ -13275,6 +13275,18 @@ An entry refers to content by its chunks and holds no file data. **Before chunk
 deletion in the bucket is turned on, the list must count as a root**; a chunk not
 yet uploaded is never evicted locally.
 
+Another node's committed change that no claim carried, and that this node holds
+only as a streamed entry, is put on the same list when the replay drain takes it
+out of the queue: it is not run (nothing says that nothing newer was made), and
+no refusal is logged for its request, so a node that still has the change can
+ship it. The entry holds names and records, not file data. The bytes are in the
+bucket only if their writer uploaded them; `kept-aside` says for each entry
+whether they are there. Nothing deletes chunks today (ADR-95), so none is held.
+A live delegate's row can pass through the list: it ends when the delegate's
+row is appended. A change that did ship can stay listed, when the log brings its
+outcome and its requester's floor before the drain next looks; nothing is lost
+by that, and the entry does not end by itself.
+
 **Consequences**: the list also holds changes that no program was told of. A
 node's state directory must be kept while it holds any: every place that
 deletes one (the CSI plugin, `fs export`, a replica no node claimed) counts

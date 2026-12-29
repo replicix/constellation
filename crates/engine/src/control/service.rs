@@ -14,6 +14,8 @@ use crate::{
 };
 use constellation_control::proto::types as api;
 use constellation_control::proto::{ControlError, ErrorKind};
+use constellation_fs_core::cache::DiskCache;
+use constellation_fs_core::manifest::{decode_chunk_list, ChunkInfo, Manifest};
 use constellation_store_s3::ChunkStore;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -128,6 +130,83 @@ impl Looks {
         });
         rx.recv_timeout(wait).ok()
     }
+}
+
+/// How long one listing asks the bucket for the contents of kept changes.
+const KEPT_CONTENTS_WITHIN: Duration = Duration::from_secs(10);
+
+/// [`api::KeptAsideEntry::contents`] of a change with `records`.
+pub(super) async fn kept_contents(
+    store: &ChunkStore,
+    cache: &DiskCache,
+    records: &[constellation_meta::LogRecord],
+    deadline: tokio::time::Instant,
+) -> &'static str {
+    let manifests: Vec<&[u8]> = records
+        .iter()
+        .filter_map(|r| match r {
+            constellation_meta::LogRecord::WriteManifest { manifest, .. } => {
+                Some(manifest.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    if manifests.is_empty() {
+        return "";
+    }
+    match tokio::time::timeout_at(deadline, where_are(store, cache, &manifests)).await {
+        Ok(Ok(Contents::InBucket)) => "in S3",
+        Ok(Ok(Contents::Here)) => "not in S3, on this node's disk",
+        Ok(Ok(Contents::Elsewhere)) => {
+            "not in S3 (the node that wrote them may still have them on its disk)"
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the contents of a kept change could not be looked for");
+            "not checked"
+        }
+        Err(_) => "not checked",
+    }
+}
+
+/// Where the chunks of a kept change were found, the worst of them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Contents {
+    InBucket,
+    Here,
+    Elsewhere,
+}
+
+async fn where_are(
+    store: &ChunkStore,
+    cache: &DiskCache,
+    manifests: &[&[u8]],
+) -> anyhow::Result<Contents> {
+    let mut worst = Contents::InBucket;
+    for bytes in manifests {
+        let hashes = match Manifest::decode(bytes)?.chunks {
+            ChunkInfo::Inline(hashes) => hashes,
+            ChunkInfo::Spilled(list) => {
+                if store.has_chunk(&list).await? {
+                    decode_chunk_list(&store.get_chunk(&list).await?)?
+                } else if let Some(data) = cache.get(&list)? {
+                    worst = worst.max(Contents::Here);
+                    decode_chunk_list(&data)?
+                } else {
+                    return Ok(Contents::Elsewhere);
+                }
+            }
+        };
+        for hash in hashes.into_values() {
+            if !store.has_chunk(&hash).await? {
+                worst = worst.max(if cache.contains(&hash) {
+                    Contents::Here
+                } else {
+                    Contents::Elsewhere
+                });
+            }
+        }
+    }
+    Ok(worst)
 }
 
 impl EngineControl {
@@ -393,18 +472,39 @@ impl EngineControl {
             .meta
             .kept_aside()
             .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?;
-        let entries = entries.into_iter().map(|e| api::KeptAsideEntry {
-            id: e.id,
-            kept_on: self.node_id,
-            origin: e.origin,
-            size: e.size,
-            epoch: e.epoch,
-            first: e.first,
-            last: e.last,
-            at_ms: e.at_ms,
-            refused: e.refused,
-            changes: e.changes,
-        });
+        let deadline = tokio::time::Instant::now() + KEPT_CONTENTS_WITHIN;
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|e| {
+                let records = self
+                    .meta
+                    .kept_aside_records(&e.id)
+                    .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?
+                    .unwrap_or_default();
+                let contents = self.rt.block_on(kept_contents(
+                    &ChunkStore::new(self.store.clone()),
+                    &self.cache,
+                    &records,
+                    deadline,
+                ));
+                Ok((e, contents))
+            })
+            .collect::<Result<_, ControlError>>()?;
+        let entries = entries
+            .into_iter()
+            .map(|(e, contents)| api::KeptAsideEntry {
+                contents: contents.to_owned(),
+                id: e.id,
+                kept_on: self.node_id,
+                origin: e.origin,
+                size: e.size,
+                epoch: e.epoch,
+                first: e.first,
+                last: e.last,
+                at_ms: e.at_ms,
+                refused: e.refused,
+                changes: e.changes,
+            });
         let not_yet_judged = self
             .meta
             .kept_aside_waiting()

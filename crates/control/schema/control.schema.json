@@ -5249,8 +5249,13 @@
           },
           "type": "array"
         },
+        "contents": {
+          "default": "",
+          "description": "Whether the bytes of the files the change wrote are in the bucket, asked\nat this listing: `in S3`; `not in S3, on this node's disk`; `not in S3`\n(the node that wrote them may still have them on its disk); `not\nchecked` (the bucket did not answer); or empty (it wrote no content).\nThe entry itself holds names and records only.",
+          "type": "string"
+        },
         "epoch": {
-          "description": "The lease epoch and the journal seqs the change had.",
+          "description": "The lease epoch and the journal seqs the change had; 0 where this\nnode does not know them.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

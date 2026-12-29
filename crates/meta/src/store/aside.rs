@@ -448,6 +448,11 @@ fn keep_tx(
         return Ok(());
     }
     let key = key(epoch, row)?;
+    if let Some(rid) = rids(row).next() {
+        if !one_entry_per_request_tx(tx, meta, rid, row.tx.first)? {
+            return Ok(());
+        }
+    }
     if let Some(there) = tx.get(&meta.kept_aside, &key)? {
         // Listed already by another path: it is displaced all the same, or
         // the next pass would remove it as retired.
@@ -468,6 +473,9 @@ fn keep_tx(
     };
     let stored = postcard::to_allocvec(&entry)?;
     let size = stored.len() as u64;
+    if let Some(rid) = rids(row).next() {
+        tx.insert(&meta.local, request_key(rid), key.clone());
+    }
     tx.insert(&meta.kept_aside, key, stored);
     meta.note_kept_aside(log == InLog::Nothing);
     if log == InLog::Nothing {
@@ -484,6 +492,108 @@ fn keep_tx(
         "a change is not in the shared log and is kept on this node; the program that made it \
          may have been told that it succeeded (see `constellation kept-aside`)"
     );
+    Ok(())
+}
+
+/// The `local` key under which the key of `rid`'s entry is kept: looked up,
+/// never searched for among the entries.
+fn request_key(rid: Rid) -> Vec<u8> {
+    [REQUEST_PREFIX, &rid.to_key()].concat()
+}
+
+const REQUEST_PREFIX: &[u8] = b"aside_request/";
+
+/// One change is listed once, however it came here: from a copy that has its
+/// place (`first`), and from the replay queue, which has none. The one with the
+/// place stays. `false`: the change to be kept is listed already.
+fn one_entry_per_request_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    rid: Rid,
+    first: u64,
+) -> Result<bool, MetaError> {
+    let Some(at) = tx.get(&meta.local, request_key(rid))? else {
+        return Ok(true);
+    };
+    let Some(there) = tx.get(&meta.kept_aside, &at)? else {
+        return Ok(true);
+    };
+    meta.aside_entry_reads.fetch_add(1, Ordering::Relaxed);
+    if first == 0 {
+        return Ok(false);
+    }
+    let entry: Entry = crate::record::from_bytes_exact(&there)?;
+    if entry.row.tx.first == 0 {
+        remove_entry_tx(tx, meta, &at, &entry, there.len() as u64)?;
+    }
+    Ok(true)
+}
+
+/// Remove the entry at `key`, its request's key with it.
+fn remove_entry_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    key: &[u8],
+    entry: &Entry,
+    size: u64,
+) -> Result<(), MetaError> {
+    for rid in rids(&entry.row) {
+        if tx
+            .get(&meta.local, request_key(rid))?
+            .is_some_and(|at| *at == *key)
+        {
+            tx.remove(&meta.local, request_key(rid));
+        }
+    }
+    tx.remove(&meta.kept_aside, key.to_vec());
+    let less = |a: &std::sync::atomic::AtomicU64, by: u64| {
+        let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(by))
+        });
+    };
+    less(&meta.fault.aside.0, 1);
+    less(&meta.fault.aside.1, size);
+    Ok(())
+}
+
+/// A transaction without a request leaves no outcome to know it by. It goes when
+/// the log ships it again under its place: `TailOf` of that epoch and number,
+/// followed by exactly its records.
+pub(crate) fn note_reshipped_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    records: &[LogRecord],
+) -> Result<(), MetaError> {
+    let shipped = |r: &LogRecord| matches!(r, LogRecord::TailOf { .. });
+    if !meta.has_open_kept_aside() || !records.iter().any(shipped) {
+        return Ok(());
+    }
+    let mut gone = Vec::new();
+    for guard in tx.iter(&meta.kept_aside) {
+        let (k, v) = guard.into_inner()?;
+        let entry: Entry = crate::record::from_bytes_exact(&v)?;
+        if entry.row.tx.first == 0 || rids(&entry.row).next().is_some() {
+            continue;
+        }
+        let (epoch, jseq) = ident(entry.epoch, &entry.row);
+        let body = match entry.row.tx.records.split_first() {
+            Some((LogRecord::TailOf { .. }, rest)) => rest,
+            _ => &entry.row.tx.records,
+        };
+        let carried = records.iter().enumerate().any(|(i, r)| {
+            matches!(r, LogRecord::TailOf { epoch: e, jseq: j, .. } if (*e, *j) == (epoch, jseq))
+                && records
+                    .get(i + 1..)
+                    .is_some_and(|after| after.starts_with(body))
+        });
+        if carried {
+            gone.push((k.to_vec(), v.len() as u64, entry));
+        }
+    }
+    for (key, size, entry) in gone {
+        remove_entry_tx(tx, meta, &key, &entry, size)?;
+        meta.aside_gone.fetch_add(1, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -506,7 +616,6 @@ pub(crate) fn note_answered_tx(
     }
     let mut open = 0;
     let mut gone = Vec::new();
-    let mut gone_bytes = 0;
     let mut changed = Vec::new();
     for guard in tx.iter(&meta.kept_aside) {
         let (k, v) = guard.into_inner()?;
@@ -526,8 +635,7 @@ pub(crate) fn note_answered_tx(
             entry.number_reused,
         )? {
             InLog::Carried => {
-                gone.push(k.to_vec());
-                gone_bytes += v.len() as u64;
+                gone.push((k.to_vec(), v.len() as u64, entry));
                 continue;
             }
             InLog::Refused => {
@@ -538,17 +646,9 @@ pub(crate) fn note_answered_tx(
         }
     }
     meta.set_open_kept_aside(open);
-    let less = |a: &std::sync::atomic::AtomicU64, by: u64| {
-        let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(v.saturating_sub(by))
-        });
-    };
-    less(&meta.fault.aside.0, gone.len() as u64);
-    less(&meta.fault.aside.1, gone_bytes);
-    meta.aside_gone
-        .fetch_add(gone.len() as u64, Ordering::Relaxed);
-    for k in gone {
-        tx.remove(&meta.kept_aside, k);
+    for (key, size, entry) in gone {
+        remove_entry_tx(tx, meta, &key, &entry, size)?;
+        meta.aside_gone.fetch_add(1, Ordering::Relaxed);
     }
     for (k, entry) in changed {
         tx.insert(&meta.kept_aside, k, postcard::to_allocvec(&entry)?);
@@ -1528,5 +1628,76 @@ mod tests {
         };
         put(&meta, &[book]);
         assert_eq!(paths(&meta), []);
+    }
+}
+
+#[cfg(test)]
+mod request_key_tests {
+    use super::*;
+    use crate::{BackupTx, TouchSet};
+
+    fn rid(seq: u64) -> Rid {
+        Rid {
+            node: 9,
+            incarnation: 1,
+            seq,
+        }
+    }
+
+    fn row(first: u64, seq: u64) -> MemberTx {
+        let create = LogRecord::Create {
+            parent: 1,
+            name: format!("f{seq}"),
+            ino: (1u64 << 40) | (100 + seq),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        MemberTx::from_backup(BackupTx {
+            first,
+            last: first,
+            records: vec![create, LogRecord::Completed { rid: rid(seq) }],
+            origin: (0, 0),
+        })
+    }
+
+    fn keep(meta: &Meta, rows: impl Iterator<Item = MemberTx>) {
+        let mut tx = meta.db.write_tx();
+        for row in rows {
+            judge_tx(&mut tx, meta, 1, &row, Why::Forgotten).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// A change leaving the replay queue reads the one entry of its request,
+    /// however long the list is.
+    #[test]
+    fn keeping_a_change_reads_its_own_entry_alone() {
+        for listed in [1_000, 10_000] {
+            let meta = Meta::open_in_memory().unwrap();
+            keep(&meta, (1..=listed).map(|n| row(n, n)));
+            let before = meta.aside_entry_reads.load(Ordering::Relaxed);
+            // One that is listed already, and one that is not.
+            keep(&meta, [row(0, 7), row(0, listed + 1)].into_iter());
+            let read = meta.aside_entry_reads.load(Ordering::Relaxed) - before;
+            assert_eq!(read, 1, "{listed} entries");
+            assert_eq!(meta.kept_aside_count().unwrap(), listed + 1);
+        }
+    }
+
+    #[test]
+    fn an_entry_that_ends_leaves_no_key_behind() {
+        let meta = Meta::open_in_memory().unwrap();
+        keep(&meta, [row(0, 1), row(2, 2)].into_iter());
+        for seq in [1, 2] {
+            let records = row(0, seq).tx.records;
+            meta.apply_segment(seq, 1, &records, &TouchSet::default())
+                .unwrap();
+        }
+        meta.judge_kept_aside().unwrap();
+        assert_eq!(meta.kept_aside_count().unwrap(), 0);
+        let r = meta.db.read_tx();
+        assert_eq!(r.prefix(&meta.local, REQUEST_PREFIX).count(), 0);
     }
 }

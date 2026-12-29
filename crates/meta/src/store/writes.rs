@@ -236,6 +236,8 @@ impl Meta {
             || own_marker.is_none_or(|m| m.iter().any(LogRecord::changes_an_entry));
         if let Some(records) = crate::store::member::shipped_tails(&tx, self, journal_seqs)? {
             crate::store::member::look_for_control_rows_again_tx(&tx, self, &records, &[])?;
+            // A tail this node shipped itself, as one it applies.
+            crate::store::aside::note_reshipped_tx(&mut tx, self, &records)?;
         }
         self.ack_rows_tx(&mut tx, journal_seqs, applied_seq, changes)?;
         if let Some(pos) = pos {

@@ -89,6 +89,7 @@ fn a_kept_change_is_exported_from_the_store_alone() {
     let entries = listed["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "{listed}");
     let id = entries[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(entries[0]["contents"], "in S3", "{listed}");
     let status = call(&f, "node.status", json!({}));
     assert_eq!(status["kept_aside"]["count"], 1, "{status}");
     assert!(status["kept_aside"]["bytes"].as_u64().unwrap() > 0);
@@ -129,4 +130,10 @@ fn a_kept_change_is_exported_from_the_store_alone() {
         })
         .unwrap();
     assert!(got == want, "{} bytes, want {}", got.len(), want.len());
+    // Content that the bucket does not have is named as missing.
+    std::fs::remove_dir_all(f.dir.path().join("backend/chunks")).unwrap();
+    let listed = call(&f, "node.kept_aside", json!({}));
+    // (The write that made them is still cached here.)
+    let contents = listed["entries"][0]["contents"].as_str().unwrap();
+    assert!(contents.starts_with("not in S3"), "{listed}");
 }

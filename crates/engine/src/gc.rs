@@ -173,6 +173,10 @@ impl ObjectClass {
 /// a late `PUT` then fills, so a class is switched on only with a test that
 /// proves that impossible for it. There is deliberately no environment
 /// variable or config key for this.
+///
+/// Before [`ObjectClass::Chunk`] is switched on, the kept changes (ADR-140) have
+/// to count as roots: they name chunks that nothing else names, and hold no
+/// hold on them.
 pub const fn deletes_enabled(class: ObjectClass) -> bool {
     match class {
         ObjectClass::Chunk

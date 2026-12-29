@@ -4359,7 +4359,8 @@ pub struct KeptAsideEntry {
     pub origin: Option<u64>,
     /// What the entry takes on the keeping node's disk.
     pub size: u64,
-    /// The lease epoch and the journal seqs the change had.
+    /// The lease epoch and the journal seqs the change had; 0 where this
+    /// node does not know them.
     pub epoch: u64,
     pub first: u64,
     pub last: u64,
@@ -4368,6 +4369,13 @@ pub struct KeptAsideEntry {
     pub refused: bool,
     /// Operation and path, such as `create /a` or `rename /a -> /b`.
     pub changes: Vec<String>,
+    /// Whether the bytes of the files the change wrote are in the bucket, asked
+    /// at this listing: `in S3`; `not in S3, on this node's disk`; `not in S3`
+    /// (the node that wrote them may still have them on its disk); `not
+    /// checked` (the bucket did not answer); or empty (it wrote no content).
+    /// The entry itself holds names and records only.
+    #[serde(default)]
+    pub contents: String,
 }
 
 /// `node.kept_aside`.

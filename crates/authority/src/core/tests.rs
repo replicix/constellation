@@ -10062,70 +10062,140 @@ fn a_retired_former_roots_committed_stream_is_not_dropped() {
 /// `epoch-holder-retired` (plan 46 M1.4 step 4): an epoch hold's owner
 /// streamed a row to this member as committed (its answer waited for the
 /// member's ack) and was retired. The next claim (here a takeover at epoch
-/// 2 that names no tail) queues the member's copy as a committed replay
-/// with the retired owner as its source. The retirement drop forgets only a
-/// source's speculation: the committed row replays, or the client's
-/// acknowledged write is lost (the flex model's `retire_drops_acked`).
+/// 2 that names no tail) queues the member's copy with the retired owner as
+/// its source. The retirement drop forgets only a source's speculation: the
+/// committed row stays, or the client's acknowledged write is lost (the flex
+/// model's `retire_drops_acked`). It is foreign, so it is not run here: the
+/// drain keeps it aside, named with its request, and logs no refusal. A
+/// requester that is alive (node 3, which had forwarded the op to the owner)
+/// then ships it once at its own takeover, and the entry goes; the retired
+/// owner's own request (node 1) stays listed.
 #[test]
-fn a_retired_hold_owners_acked_row_is_replayed() {
-    let mut h = Harness::new(2);
-    h.core.lease.cached_holder = Some(3);
-    let rid = Rid {
-        node: 1,
-        incarnation: 1,
-        seq: 4,
+fn a_retired_hold_owners_acked_row_is_kept_aside() {
+    for requester in [1, 3] {
+        let mut h = Harness::new(2);
+        h.core.lease.cached_holder = Some(3);
+        let rid = Rid {
+            node: requester,
+            incarnation: 1,
+            seq: 4,
+        };
+        let ino = h.meta.allocate_ino(ROOT_INO).unwrap();
+        let records = [
+            LogRecord::Create {
+                parent: ROOT_INO,
+                name: "acked-by-the-member".into(),
+                ino,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 3,
+            },
+            LogRecord::Completed { rid },
+        ];
+        h.meta
+            .install_streamed_committed(1, 1, 2, 3, &records, true, (0, 0))
+            .unwrap();
+        let (proof, carried) = (Default::default(), Default::default());
+        h.meta
+            .reship_at_takeover(
+                Some(constellation_meta::StrandArgs {
+                    epoch: 2,
+                    own_gens: &[],
+                    abandoned: None,
+                    carried: &carried,
+                    proof: &proof,
+                    marker: &[],
+                    own_lost_from: &Default::default(),
+                    reappend_version: 0,
+                }),
+                None,
+            )
+            .unwrap();
+        let queued = h.meta.pending_replays().unwrap();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!((queued[0].foreign, queued[0].source), (true, Some(1)));
+        assert!(queued[0].class.gated(), "{queued:?}");
+        let lease = lease_of(3, 3, h.now.plus(60_000).0).with_retired(1);
+        let now = h.now;
+        h.core.lease.note_object(&lease);
+        let mut out = Vec::new();
+        h.core.on_drain_tick(Now::same(now.0), &h.meta, &mut out);
+        // (A foreign row is taken once its requester's attempts are over.)
+        h.advance(h.core.dl_t().attempts + 1);
+        out.clear();
+        h.core.on_drain_tick(Now::same(h.now.0), &h.meta, &mut out);
+        assert_eq!(h.core.stats.replays_of_retired_dropped, 0);
+        assert!(h.meta.pending_replays().unwrap().is_empty());
+        assert!(
+            h.core.clients().next().is_none(),
+            "the request is not refused: {out:?}"
+        );
+        assert_eq!(h.meta.completed_outcome(rid).unwrap(), None);
+        assert!(h.meta.take_journal_grouped(64).unwrap().is_empty());
+        let kept = h.meta.kept_aside_rows_for_tests().unwrap();
+        assert_eq!(kept, [(vec![rid], records.to_vec())]);
+        let listed = h.meta.kept_aside().unwrap();
+        assert!(
+            listed[0]
+                .changes
+                .iter()
+                .any(|c| c.contains("acked-by-the-member")),
+            "{listed:?}"
+        );
+        if requester == 1 {
+            continue;
+        }
+
+        let shipped = ship_by_its_requester(rid, &records);
+        h.meta
+            .apply_segment(1, 3, &shipped, &constellation_meta::TouchSet::default())
+            .unwrap();
+        h.meta.judge_kept_aside().unwrap();
+        assert_eq!(
+            h.meta.child_ino(ROOT_INO, "acked-by-the-member").unwrap(),
+            Some(ino)
+        );
+        assert_eq!(h.meta.kept_aside().unwrap(), []);
+    }
+}
+
+/// The requester of a streamed change that node 1 answered holds its own
+/// overlay of the answer and replays it at its takeover (epoch 3): the rows
+/// it then ships, with the change in them once.
+fn ship_by_its_requester(rid: Rid, records: &[LogRecord]) -> Vec<LogRecord> {
+    let mut them = Harness::new(rid.node);
+    let op = MutateOp::Records {
+        records: records.to_vec(),
     };
-    let ino = h.meta.allocate_ino(ROOT_INO).unwrap();
-    let records = [
-        LogRecord::Create {
-            parent: ROOT_INO,
-            name: "acked-by-the-member".into(),
-            ino,
-            mode: 0o644,
-            uid: 0,
-            gid: 0,
-            time_ns: 3,
-        },
-        LogRecord::Completed { rid },
-    ];
-    h.meta
-        .install_streamed_committed(1, 1, 2, 3, &records, true, (0, 0))
+    assert!(matches!(
+        them.meta.install_shadow(rid, 1, &op, records),
+        Ok(constellation_meta::ShadowInstall::Installed)
+    ));
+    them.meta
+        .install_streamed_committed(1, 1, 2, 3, records, true, (0, 0))
         .unwrap();
-    let (proof, carried) = (Default::default(), Default::default());
-    h.meta
-        .reship_at_takeover(
-            Some(constellation_meta::StrandArgs {
-                epoch: 2,
-                own_gens: &[],
-                abandoned: None,
-                carried: &carried,
-                proof: &proof,
-                marker: &[],
-                own_lost_from: &Default::default(),
-                reappend_version: 0,
-            }),
-            None,
-        )
-        .unwrap();
-    let queued = h.meta.pending_replays().unwrap();
-    assert_eq!(queued.len(), 1, "{queued:?}");
-    assert_eq!((queued[0].foreign, queued[0].source), (true, Some(1)));
-    assert!(queued[0].class.gated(), "{queued:?}");
-    let lease = lease_of(3, 3, h.now.plus(60_000).0).with_retired(1);
-    let now = h.now;
-    h.core.lease.note_object(&lease);
-    let mut out = Vec::new();
-    h.core.on_drain_tick(Now::same(now.0), &h.meta, &mut out);
-    // (A foreign row is settled once its requester's attempts are over.)
-    h.advance(h.core.dl_t().attempts + 1);
-    out.clear();
-    h.core.on_drain_tick(Now::same(h.now.0), &h.meta, &mut out);
-    assert_eq!(h.core.stats.replays_of_retired_dropped, 0);
-    assert_eq!(h.meta.pending_replays().unwrap().len(), 1);
-    assert!(
-        h.core.clients().any(|(r, _)| r == rid),
-        "the acknowledged row was not replayed: {out:?}"
-    );
+    them.meta.strand_for_takeover(3, &[], None).unwrap();
+    for _ in 0..4 {
+        them.hold(3, None);
+        let now = them.now;
+        them.core
+            .on_drain_tick(Now::same(now.0), &them.meta, &mut Vec::new());
+    }
+    assert!(them.meta.pending_replays().unwrap().is_empty());
+    let shipped: Vec<LogRecord> = them
+        .meta
+        .take_journal_grouped(64)
+        .unwrap()
+        .into_iter()
+        .flat_map(|(_, batch)| batch.into_iter().map(|(_, record)| record))
+        .collect();
+    let made = shipped
+        .iter()
+        .filter(|r| matches!(r, LogRecord::Create { .. }))
+        .count();
+    assert_eq!(made, 1, "{shipped:?}");
+    shipped
 }
 
 /// Read-your-writes across a stranding: while one of this node's own ops
@@ -140750,4 +140820,81 @@ mod end_below_a_backups_copy {
     fn an_end_at_a_backups_last_row_leaves_nothing() {
         assert_eq!(ends_at(2), (Vec::new(), 0));
     }
+}
+
+/// b0 and b35 (B1). How the daemon gets here: node 2 is a member of an epoch hold or a backup.
+/// The root, node 1 (epoch 1), ran a `create` (b0: of its own program; b35: forwarded by node 3),
+/// answered it (the group held it) and streamed it to node 2 as committed. Node 1 is lost before
+/// it ships, and nobody sends the request again (it was answered). Node 2 takes the next lease
+/// with no tail that carries the row (no record of the tenure in the claim: `repair abandon`, or
+/// a joiner with `epoch_slack` 0), so `uncarried_by_takeover` queues it. Node 2 has no
+/// `install_shadow` for it (the request is not its own), so the entry is foreign. The drain runs
+/// past `Deadlines::attempts`. The change is not run (nothing here says that nothing newer was
+/// made); it is kept aside, without an outcome in the log.
+fn an_answered_change_no_tail_carries(requester: NodeId) {
+    let mut h = Harness::new(2);
+    let rid = Rid {
+        node: requester,
+        incarnation: 1,
+        seq: 4,
+    };
+    let ino = h.meta.allocate_ino(ROOT_INO).unwrap();
+    let records = [
+        LogRecord::Create {
+            parent: ROOT_INO,
+            name: "answered".into(),
+            ino,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 3,
+        },
+        LogRecord::Completed { rid },
+    ];
+    h.meta
+        .install_streamed_committed(1, 1, 2, 3, &records, true, (0, 0))
+        .unwrap();
+    h.meta.strand_for_takeover(2, &[], None).unwrap();
+    let queued = h.meta.pending_replays().unwrap();
+    assert_eq!(queued.len(), 1, "set-up: {queued:?}");
+    assert!(queued[0].foreign, "set-up: {queued:?}");
+    h.hold(2, None);
+    for _ in 0..4 {
+        h.advance(h.core.dl_t().attempts + 1);
+        // (The advance ran past the lease's term: node 2 renewed.)
+        h.hold(2, None);
+        let mut out = Vec::new();
+        let now = h.now;
+        h.core.on_drain_tick(Now::same(now.0), &h.meta, &mut out);
+    }
+    assert!(
+        h.meta.pending_replays().unwrap().is_empty(),
+        "set-up: settled"
+    );
+    assert_eq!(
+        h.meta.child_ino(ROOT_INO, "answered").unwrap(),
+        None,
+        "not run"
+    );
+    let aside = h.meta.kept_aside().unwrap();
+    assert_eq!(aside.len(), 1, "answered, then gone: {aside:?}");
+    // No outcome: a node that comes back with its copy can still ship it.
+    assert_eq!(h.meta.completed_outcome(rid).unwrap(), None);
+    assert!(h.meta.take_journal_grouped(64).unwrap().is_empty());
+    // It did: the log has the request, and the entry goes.
+    h.meta
+        .apply_segment(1, 2, &records, &constellation_meta::TouchSet::default())
+        .unwrap();
+    h.meta.judge_kept_aside().unwrap();
+    assert_eq!(h.meta.kept_aside().unwrap(), []);
+}
+
+#[test]
+fn b0_an_answered_change_of_the_dead_roots_own_is_not_dropped_in_silence() {
+    an_answered_change_no_tail_carries(1);
+}
+
+#[test]
+fn b35_an_answered_change_of_a_third_nodes_request_is_not_dropped_in_silence() {
+    an_answered_change_no_tail_carries(3);
 }

@@ -3716,7 +3716,13 @@ fn redo_row_tx(
                 out.superseded += 1;
             }
             SpecKind::Streamed {
-                own, source, gated, ..
+                epoch,
+                first,
+                last,
+                own,
+                source,
+                gated,
+                ..
             } => {
                 out.committed_rolled_back += usize::from(gated);
                 // Plan 30 §M9: the tenure ended without shipping it; its
@@ -3757,6 +3763,10 @@ fn redo_row_tx(
                         if gated {
                             mark_queued_class_tx(tx, meta, key, RowCommit::ROOT_GROUP)?;
                         }
+                    } else if gated {
+                        // No request to queue it by.
+                        let place = Some((epoch, first, last));
+                        keep_foreign_records_tx(tx, meta, place, &row.records)?;
                     }
                     out.hints += 1;
                 }
@@ -8236,6 +8246,7 @@ impl Meta {
         // Plan 43 C1-4: what the log delivered tells the member copies
         // (coverage, `TailFollowsThrough`, an abandon, a newer marker).
         super::member::note_log_tail_tx(tx, self, epoch, all_records, prev_applied)?;
+        super::aside::note_reshipped_tx(tx, self, all_records)?;
         self.retire_and_hole_tx(tx, &rolled)?;
         let member = super::member::member_rules_tx(
             tx,
@@ -11065,6 +11076,9 @@ impl Meta {
             if accepted && !is_here && entry.has_a_place() {
                 return Ok(false);
             }
+            if !accepted {
+                self.keep_foreign_change_tx(&mut tx, &entry)?;
+            }
         }
         remove_queued_tx(&mut tx, self, queue_seq)?;
         tx.commit()?;
@@ -11072,6 +11086,61 @@ impl Meta {
         self.session.notify();
         Ok(true)
     }
+
+    /// An entry that leaves the queue and is another node's committed change:
+    /// this node never runs it, and it may be the only copy of an answered
+    /// change, so it is kept aside in the same transaction. Nothing to do
+    /// where the change was carried out here.
+    fn keep_foreign_change_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        entry: &QueuedReplay,
+    ) -> Result<(), MetaError> {
+        if entry.source.is_none() || !entry.class.gated() {
+            return Ok(());
+        }
+        if matches!(
+            self.completed_outcome(entry.rid)?,
+            Some(crate::CompletedOutcome::Executed { .. })
+        ) {
+            return Ok(());
+        }
+        let MutateOp::Records { records } = &entry.op else {
+            return Ok(());
+        };
+        // (The queue has neither the epoch nor the number the change had.)
+        keep_foreign_records_tx(tx, self, None, records)
+    }
+}
+
+/// Keep another node's committed change aside (`super::aside`), as `status` and
+/// `kept-aside` list it. `place`: the epoch and the journal seqs it had at that
+/// node, where known (0 in the list where not).
+fn keep_foreign_records_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    place: Option<(u64, u64, u64)>,
+    records: &[LogRecord],
+) -> Result<(), MetaError> {
+    let (epoch, first, last) = place.unwrap_or_default();
+    let row = super::member::MemberTx::from_backup(crate::BackupTx {
+        first,
+        last,
+        records: records.to_vec(),
+        origin: (0, 0),
+    });
+    // Nothing is kept of bookkeeping rows, or of a change the log has.
+    let before = meta.aside_moved.load(std::sync::atomic::Ordering::Relaxed);
+    super::aside::judge_tx(tx, meta, epoch, &row, super::aside::Why::Forgotten)?;
+    if meta.aside_moved.load(std::sync::atomic::Ordering::Relaxed) > before {
+        tracing::error!(
+            epoch,
+            first,
+            "another node's change that was answered is not in the shared log and is not run \
+             here (it may still come from its delegate): see `constellation kept-aside`"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

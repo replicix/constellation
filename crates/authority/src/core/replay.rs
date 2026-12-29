@@ -746,6 +746,20 @@ impl Core {
                 return;
             }
         }
+        // Another node's committed change that no claim carried was answered.
+        // Refused, no copy of it could ever run again: it goes aside instead,
+        // without an outcome (`Meta::forget_replay` keeps it).
+        if entry.source.is_some() && entry.class.gated() {
+            if let Err(error) = replica.forget_replay(entry.queue_seq) {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    rid = ?entry.rid,
+                    %error,
+                    "could not set a stranded entry aside; retried at the next tick"
+                );
+            }
+            return;
+        }
         if !self.settle_backed_off(
             now,
             entry,
@@ -1243,9 +1257,9 @@ impl Core {
     /// answer waited for a group or the archive, so this node holds it as
     /// the group's copy; plan 46 M1.4 step 4, an epoch hold's row answered
     /// after this member's `StreamAheadAck`) was acknowledged to a client
-    /// and is not the retired node's to take with it. It replays (ADR-51:
-    /// the fallback for a copy that no claim carried; the flex model's
-    /// `hold_answered_rows_survive_retire`). Keyed on the source, not the
+    /// and is not the retired node's to take with it. It stays queued, and
+    /// since it is foreign it never runs here: the drain takes it out and
+    /// the store keeps it aside (`Meta::forget_replay`). Keyed on the source, not the
     /// requester (`rid.node`): an op a retired node forwarded to a live
     /// holder is that holder's journal and replays, and an op a live node
     /// forwarded to the retired holder went down with the rest of its

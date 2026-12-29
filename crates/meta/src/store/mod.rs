@@ -1091,6 +1091,8 @@ pub struct Meta {
     pub(crate) any_member_copy: std::sync::atomic::AtomicBool,
     /// [`aside`]: rows that may have been answered and are not in the log.
     pub(crate) kept_aside: SingleWriterTxKeyspace,
+    /// Entries of it read to see whether a change is listed already.
+    aside_entry_reads: std::sync::atomic::AtomicU64,
     /// `kept_aside` holds an entry (answered ones too).
     pub(crate) any_kept_aside: std::sync::atomic::AtomicBool,
     /// Entries of it the log has not spoken of (or more).
@@ -2091,6 +2093,7 @@ impl Meta {
             completed,
             backup_tail,
             kept_aside,
+            aside_entry_reads: Default::default(),
             any_kept_aside: std::sync::atomic::AtomicBool::new(false),
             open_kept_aside: Default::default(),
             open_aside_rids: Default::default(),
