@@ -2006,6 +2006,8 @@ An entry can also be no loss: the file system may have the change already.
   clears them yet.
 - `constellation kept-aside <fs>` lists them: operation and path, the node that
   made the change and the node that keeps it, and the size of the entry.
+  An entry can show `/` instead of the file's path if the file's creation is on the
+  list too.
 - `constellation kept-aside <fs> --export <id> --to <new file>` writes a file's
   content as the change had it (`--ino` if the change wrote several files). The
   content must still be in the bucket or in this node's cache.
@@ -2023,9 +2025,10 @@ An entry can also be no loss: the file system may have the change already.
   can also take a file whose `fsync` had been answered before the power cut: the change is
   listed here, but the file is not put back on the other nodes. Never empty this node's
   data folder while entries are listed: that loses the changes. After a takeover a
-  set-aside change can leave the list although other nodes couldn't carry it out, without
-  a message; the list isn't a complete inventory of what was lost. After a power cut,
-  compare the files with a backup.
+  set-aside change can leave the list, or never get there, without a message: other nodes
+  couldn't carry it out, or the log never had it and this node marked it as done all the
+  same. A program that asks again is then told that it succeeded. The list isn't a complete
+  inventory of what was lost. After a power cut, compare the files with a backup.
   See the known faults in
   [ADR-144](../../explanation/DECISIONS.md#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it).
 - `status.kept_aside.not_yet_judged` counts rows the holder says it shipped that

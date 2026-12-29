@@ -13262,7 +13262,8 @@ row is written a second time; `status.kept_aside` shows how many rows wait and
 the space they take. Nothing applies the list
 by itself. `status.kept_aside` shows the count, the size and the number still
 waiting, `constellation kept-aside` lists the entries and exports a file's
-content. An entry goes only when the log shows its request as done. That is no
+content. An entry goes only when this node's own table says that the
+log has its request as done, which can be wrong after reused numbers. It is no
 proof that every node has the change: see the known faults in
 [ADR-144](#adr-144-a-backup-answers-only-for-what-this-bring-up-sent-it).
 
@@ -13378,7 +13379,7 @@ a backup that hides the old row for the holder's next one and then fails to stor
 
 **Known faults that this decision does not cure**: all need a holder that lost the end
 of its journal in a power cut and used the same numbers again in the same epoch. All are
-older than this decision. The first two were seen on a mount.
+older than this decision. The first two and the fourth were seen on a mount.
 
 1. A confirmed write can be lost. The node whose program made one of the lost changes goes
    on showing it, for example a new file that no other node has. An append and `fsync` on
@@ -13397,6 +13398,13 @@ older than this decision. The first two were seen on a mount.
    The holder's backup can have the old change in its backup copy and the new one from the
    stream. If it then takes the lease over, the old one can win, and the new one is lost
    without a message.
+4. A change that the log never had can be marked as done. A node that had received the old
+   change by the pre-S3 stream takes the log's new change under that number for its proof.
+   When it applies the next claim, it can note the old change's request as done in the log.
+   The change then leaves the kept changes without a message, or never gets there, and a
+   program that asks again is told that it succeeded (the first was seen on a mount, the
+   others in tests). A metadata commit carries the mark to nodes that start from it (by
+   reading).
 
 In the runs with the first two: after that node had taken over and published, a node
 that started from the bucket showed the extra files too, lacked two files that a lost
