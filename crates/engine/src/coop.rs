@@ -2766,8 +2766,20 @@ mod tests {
                 "setup: the hedge deadline leaves a margin after the answer"
             );
         }
-        // The connection is up, so the answer's delay is the holder's, not a dial's.
-        assert!(b.peers.ping_node(1).await, "setup: B reaches A");
+        // The connection is up, so the answer's delay is the holder's, not a dial's. (A ping
+        // waits 500 ms, its dial included: too short on a loaded machine, or if the dial's
+        // first packet is lost, which QUIC sends again after about 1 s.)
+        let up = async {
+            while !b.peers.ping_node(1).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), up)
+                .await
+                .is_ok(),
+            "setup: B got no answer from A to any ping for 30 s"
+        );
         let got = b.fetch_for_prefetch(&hash).await;
         let status = b.report();
         assert!(
