@@ -72,6 +72,10 @@ pub struct RegistryDocument {
     pub entry: FsEntry,
 }
 
+/// How long `export` waits for a node that is a little behind the log to read on. Other
+/// commands that change the registry wait as long.
+const CATCH_UP_WAIT: Duration = Duration::from_secs(10);
+
 /// How long `export` waits for a daemon that left to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(30);
 
@@ -158,13 +162,22 @@ impl Manager {
         // No leave ships a kept change or an operation set aside, and once the
         // node has left, no daemon shows or exports them: refused while one can.
         if alive && !force {
-            let held = daemons.unshipped(&dir).await.map_err(|e| {
-                ControlError::failed(format!(
-                    "nothing removed, and the node was not asked to leave: its daemon does not \
-                     say what it holds: {}",
-                    e.message
-                ))
-            })?;
+            let deadline = Instant::now() + CATCH_UP_WAIT;
+            let held = loop {
+                let held = daemons.unshipped(&dir).await.map_err(|e| {
+                    ControlError::failed(format!(
+                        "nothing removed, and the node was not asked to leave: its daemon does \
+                         not say what it holds: {}",
+                        e.message
+                    ))
+                })?;
+                // (A backup gets such rows again and again while others write.)
+                let only_behind = held.not_yet_judged > 0 && held.kept == 0 && held.set_aside == 0;
+                if !only_behind || Instant::now() >= deadline {
+                    break held;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
             if held.kept > 0 || held.set_aside > 0 || held.not_yet_judged > 0 {
                 return Err(holds_for_nobody(name, &dir, &held));
             }
@@ -456,13 +469,19 @@ fn refuse_losses(name: &str, dir: &Path, store: Option<&StoreSummary>) -> Result
         return Ok(());
     };
     let way_out: &str = match (store.left, store.unshipped.only_not_yet_judged()) {
-        (true, true) => "That node can't be mounted again to read them there: keep the directory",
+        // (No word of --force: nothing here has looked for them in the log.)
+        (true, true) => {
+            "Another node says that they are in the shared log; this one left before it had read \
+             that far, and can't any more. Keep the directory. When another node has read the log \
+             to its head, look there whether each change named below is in the file system"
+        }
         (true, false) => {
             "That node can't be mounted again. Keep the directory while they may be needed; \
              --force deletes them for good"
         }
         (false, true) => &format!(
-            "Mount {name:?}: the node reads them there and then drops them. Then {AGAIN_SHORTLY}"
+            "Mount {name:?}: the node looks for them there, drops those it finds and keeps the \
+             others. Then {AGAIN_SHORTLY}"
         ),
         (false, false) => &format!(
             "Mount {name:?}, which ships what can be shipped. {} Then export again; --force \

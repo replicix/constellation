@@ -1575,18 +1575,42 @@ impl Meta {
 
     pub(crate) fn kept_aside_waiting_at(&self, r: &impl Readable) -> Result<(u64, u64), MetaError> {
         let (mut n, mut bytes) = (0u64, 0u64);
+        self.each_waiting(r, |_, stored| {
+            n = n.saturating_add(1);
+            bytes = bytes.saturating_add(stored as u64);
+        })?;
+        Ok((n, bytes))
+    }
+
+    /// What the first `limit` of them do, for a person, and how many there are.
+    pub(super) fn waiting_named(&self, limit: usize) -> Result<(u64, Vec<String>), MetaError> {
+        let (mut n, mut lines) = (0u64, Vec::new());
+        self.each_waiting(&self.db.read_tx(), |t, _| {
+            n = n.saturating_add(1);
+            if lines.len() < limit {
+                lines.push(self.records_named(&t.records));
+            }
+        })?;
+        Ok((n, lines))
+    }
+
+    /// Each of them, with the bytes it is stored in.
+    fn each_waiting(
+        &self,
+        r: &impl Readable,
+        mut see: impl FnMut(&BackupTx, usize),
+    ) -> Result<(), MetaError> {
         for (epoch, _) in self.marks() {
             let passed = super::member::log_passed_through_tx(r, self, epoch)?;
             for guard in r.range(&self.backup_tail, self.hidden_keys(epoch)) {
                 let v = guard.into_inner()?.1;
                 let t: BackupTx = crate::record::from_bytes_exact(&v)?;
                 if t.last > passed && super::aside::changes_something(&t.records) {
-                    n = n.saturating_add(1);
-                    bytes = bytes.saturating_add(v.len() as u64);
+                    see(&t, v.len());
                 }
             }
         }
-        Ok((n, bytes))
+        Ok(())
     }
 
     /// Forget the role and its tail (the holder reconfigured this node out, or

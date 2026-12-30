@@ -628,6 +628,8 @@ struct FakeDaemons {
     leave: Mutex<Option<Result<Result<String, ControlError>, ControlError>>>,
     left: Mutex<Vec<bool>>,
     unshipped: Result<UnshippedReport, ControlError>,
+    /// How often it is asked before it has read what `unshipped` calls not yet judged.
+    behind_for: Mutex<u32>,
 }
 
 impl FakeDaemons {
@@ -637,6 +639,7 @@ impl FakeDaemons {
             leave: Mutex::new(Some(leave)),
             left: Mutex::new(Vec::new()),
             unshipped: Ok(UnshippedReport::default()),
+            behind_for: Mutex::new(u32::MAX),
         }
     }
 }
@@ -649,7 +652,13 @@ impl Daemons for FakeDaemons {
         &'a self,
         _: &'a Path,
     ) -> futures::future::BoxFuture<'a, Result<UnshippedReport, ControlError>> {
-        Box::pin(async move { self.unshipped.clone() })
+        let mut left = self.behind_for.lock().unwrap();
+        let mut held = self.unshipped.clone();
+        if let (0, Ok(held)) = (*left, &mut held) {
+            held.not_yet_judged = 0;
+        }
+        *left = left.saturating_sub(1);
+        Box::pin(async move { held })
     }
     fn leave<'a>(
         &'a self,
@@ -1301,9 +1310,35 @@ fn export_of_a_backup_a_little_behind_says_to_try_again() {
         assert_eq!(e.message.contains("kept change"), kept > 0, "{e:?}");
         assert!(behind.left.lock().unwrap().is_empty() && dir.exists());
     }
-    behind.unshipped = Ok(UnshippedReport::default());
+    // One that reads on while it is asked again leaves. (Fails before: one look decided.)
+    behind.unshipped = Ok(UnshippedReport {
+        not_yet_judged: 2,
+        ..Default::default()
+    });
+    *behind.behind_for.lock().unwrap() = 2;
     f.export("fs", false, &behind).unwrap();
     assert!(!dir.exists());
+
+    // They came during the leave, so this node never looks for them: named, and what is
+    // known of them.
+    let dir = f.registered("fs2");
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.kv_set_durable("node_id", "1").unwrap();
+    meta.wait_for_the_log_for_tests().unwrap();
+    meta.note_left().unwrap();
+    drop(meta);
+    let left = FakeDaemons::new(true, Ok(Ok("left".into())));
+    let e = f.export("fs2", false, &left).unwrap_err();
+    for want in [
+        "Another node says",
+        "Keep the directory",
+        "to its head",
+        "shipped",
+    ] {
+        assert!(e.message.contains(want), "{want}: {e:?}");
+    }
+    assert!(!e.message.contains("--force"), "{e:?}");
+    kept(&f, &dir, "fs2");
 
     let dir = f.registered("fs1");
     let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();

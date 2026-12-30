@@ -386,11 +386,16 @@ impl Meta {
             let (rows, lines) = self.journal_named(NAMED)?;
             Ok((self.journal_len_at(&self.db.read_tx())?, rows, lines))
         };
-        let kinds: [(&str, Named); 4] = [
+        let waiting = || -> Named {
+            let (total, lines) = self.waiting_named(NAMED)?;
+            Ok((total, lines.len() as u64, lines))
+        };
+        let kinds: [(&str, Named); 5] = [
             ("kept change(s)", kept()),
             ("operation(s) set aside", set_aside()),
             ("operation(s) to run again", replays()),
             ("journal row(s)", journal()),
+            ("change(s) not read in the log yet", waiting()),
         ];
         let mut out = Vec::new();
         for (kind, named) in kinds {
@@ -409,18 +414,11 @@ impl Meta {
             }
         }
         match self.unshipped() {
-            Ok(held)
-                if held.uploads
-                    + held.held_for_others
-                    + held.awaiting_log
-                    + held.not_yet_judged
-                    > 0 =>
-            {
+            Ok(held) if held.uploads + held.held_for_others + held.awaiting_log > 0 => {
                 out.push(format!(
                     "only counted, without names: {} chunk(s) not uploaded, {} transaction(s) \
-                     held for other nodes, {} operation(s) another node answered, {} change(s) \
-                     not read in the log yet",
-                    held.uploads, held.held_for_others, held.awaiting_log, held.not_yet_judged
+                     held for other nodes, {} operation(s) another node answered",
+                    held.uploads, held.held_for_others, held.awaiting_log
                 ));
             }
             Ok(_) => {}
@@ -1336,11 +1334,9 @@ mod tests {
         assert!(held.only_not_yet_judged() && !held.is_empty());
         assert!(!held.to_string().contains("do not delete"), "{held}");
         let said = meta.losses_named();
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(
-            said[0].ends_with(", 1 change(s) not read in the log yet"),
-            "{said:?}"
-        );
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0], "1 change(s) not read in the log yet:");
+        assert!(said[1].contains("shipped"), "{said:?}");
         meta.keep_a_change_for_tests().unwrap();
         let held = meta.unshipped().unwrap();
         assert_eq!((held.kept, held.not_yet_judged), (1, 1), "{held}");

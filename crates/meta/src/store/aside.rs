@@ -1283,6 +1283,11 @@ impl Meta {
         Ok((rows, lines.collect()))
     }
 
+    /// What `records` do, on one line.
+    pub(super) fn records_named(&self, records: &[LogRecord]) -> String {
+        self.aside_changes(records, &made_by(records)).join(", ")
+    }
+
     /// The path of `ino`: from the file system, else from the change in `made`
     /// that makes it (`true`: it may have another name by now). Where no name leads
     /// up to the root, the inode's number.
