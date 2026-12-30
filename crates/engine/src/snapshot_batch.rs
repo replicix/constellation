@@ -1333,7 +1333,7 @@ impl BatchHost for EngineBatchHost {
                 };
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let sent = tokio::select! {
-                    reply = self.peers.request_raw_timeout(peer.addr.clone(), &payload, left) => Ok(reply),
+                    reply = self.peers.request_at(peer.addr.clone(), Some(to), &payload, left) => Ok(reply),
                     moved = self.moved(to, &peer.pubkey_hex, deadline) => Err(moved),
                 };
                 let moved = match sent {

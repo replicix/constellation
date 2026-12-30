@@ -13603,3 +13603,42 @@ on a disk that keeps what it has synced.
 **Rejected**: a queue entry that can still run until the refusal is in the log (the
 file may have other content by then); a wait in the dropper for the writer (it may
 never come back; the command already asks the operator to name it as gone).
+
+## ADR-163: A direct request names the node it is for
+
+**Status**: accepted.
+
+The registry maps a node number to a P2P key, and a request goes to whoever has that key.
+Two records can carry one key: a node whose data folder is replaced gets a new number, and
+the record of its dead predecessor stays. What a holder sent to the dead number then
+reached the new node. That one acknowledged the holder's rows, and the lease named the dead
+number as the backup. When the holder died, the new node did not find itself in the lease
+and dropped the rows. A confirmed change was lost, or the claim waited for the dead node.
+
+So the first frame of every direct stream carries the number it is for
+(`message::write_request`), and a node with another number does nothing with it and answers
+`NotThisNode` (`message::read_request`). For the one that asked, that is an error, as for a
+node that cannot be reached, never "I hold nothing". The connection stays, because it is
+also the one to the node that has the key now. The check is in the two places where a stream
+is read, before any handler. So it covers every message on direct streams, those added later
+too, and none of them needs a field of its own. Messages that answer on a stream of their
+own (`StreamAheadAck`, for one) are counted for the node that they name, which the sender's
+key has to match.
+
+Two requests name nobody: a chunk request, whose answer is checked against the hash, and the
+ping by which the pool probes a connection. Gossip has no addressee.
+
+Where the key alone tells who a peer is (its gossip link, the sender of a request), the
+newer of two records counts: that is the node that runs. Two records can still carry one
+key. If the older of the two nodes is the one that runs, the others drop the messages that
+it sends on its own (`SealTail`, `StreamAheadAck`), as they could before: its claim can
+wait, and a hold can stall, until the newer record is gone. Nothing is lost by that.
+
+All nodes have to be updated together. The frame begins with a byte that begins no message,
+so a node with this change and one without it cannot take each other's requests for other
+ones: every request between them fails, and this node's log says that the peer may run
+another version.
+
+**Rejected**: a number in each message that counts as a confirmation (the next such message would
+need it again); leaving out dead numbers when a backup is chosen (whether a number is dead
+is only known once it does not answer).

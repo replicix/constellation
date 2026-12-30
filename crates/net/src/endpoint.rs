@@ -14,7 +14,7 @@
 use crate::addrs::{AddrPolicy, PreferredPaths};
 use crate::allowlist::{Allowlist, Decision};
 use crate::message::{
-    read_payload, write_payload, ChunkDecline, ChunkStatus, Payload, Signed, ALPN, BULK_ALPN,
+    read_payload, write_request, ChunkDecline, ChunkStatus, Payload, Signed, ALPN, BULK_ALPN,
     OLDER_ALPNS,
 };
 use crate::relay::RelayPolicy;
@@ -755,7 +755,7 @@ impl Pool {
         let ping = async {
             let (mut send, mut recv) = conn.open_bi().await?;
             ensure_remote(conn, expect)?;
-            write_payload(&mut send, &Payload::Ping { node_id: 0 }).await?;
+            write_request(&mut send, None, &Payload::Ping { node_id: 0 }).await?;
             send.finish().ok();
             let body = read_payload(&mut recv).await?;
             anyhow::ensure!(matches!(body, Payload::Pong { .. }), "not a pong");
@@ -2777,16 +2777,17 @@ impl P2p {
     /// key: with address publishing disabled the registry record is the
     /// only way to learn how to dial.
     pub async fn request(&self, peer: EndpointAddr, payload: &Payload) -> Result<Payload> {
-        self.request_carried(peer, payload)
+        self.request_carried(peer, None, payload)
             .await
             .map(|(reply, _)| reply)
     }
 
-    /// [`Self::request`], with when the connection that carried it was
-    /// established (`None`: not known).
+    /// [`Self::request`] for the node `to` ([`write_request`]), with when the connection
+    /// that carried it was established (`None`: not known).
     pub(crate) async fn request_carried(
         &self,
         peer: EndpointAddr,
+        to: Option<u64>,
         payload: &Payload,
     ) -> Result<(Payload, Option<Instant>)> {
         let expect = peer.id;
@@ -2809,7 +2810,7 @@ impl P2p {
             // enables it in the TLS config without a switch, so clippy's
             // `disallowed-methods` forbids `into_0rtt`.
             ensure_remote(&conn, expect)?;
-            write_payload(&mut send, payload).await?;
+            write_request(&mut send, to, payload).await?;
             send.finish().ok();
             read_payload(&mut recv).await
         }
@@ -2819,7 +2820,7 @@ impl P2p {
             self.invalidate_connection(expect, conn.stable_id()).await;
         }
         let established = self.pool.established(&expect, &conn);
-        result.map(|reply| (reply, established))
+        Ok((crate::message::answer(result?)?, established))
     }
 
     /// [`Self::request`] on the liveness lane: a connection to `peer` of
@@ -2836,7 +2837,12 @@ impl P2p {
     /// probes, evicts or counts toward the pool's dial watch (the pool
     /// tracks the connection like any other, so an eviction of the peer
     /// closes it too, and the next request re-dials).
-    pub async fn request_liveness(&self, peer: EndpointAddr, payload: &Payload) -> Result<Payload> {
+    pub async fn request_liveness(
+        &self,
+        peer: EndpointAddr,
+        to: Option<u64>,
+        payload: &Payload,
+    ) -> Result<Payload> {
         let expect = peer.id;
         let gate = self
             .liveness
@@ -2866,7 +2872,7 @@ impl P2p {
             let (mut send, mut recv) = conn.open_bi().await.context("opening a stream")?;
             // Unsigned, as in `request`: the connection's key is the author.
             ensure_remote(&conn, expect)?;
-            write_payload(&mut send, payload).await?;
+            write_request(&mut send, to, payload).await?;
             send.finish().ok();
             read_payload(&mut recv).await
         }
@@ -2880,7 +2886,7 @@ impl P2p {
                 *slot = None;
             }
         }
-        result
+        crate::message::answer(result?)
     }
 
     /// Fetch one chunk from `peer`. The control frames use the same
@@ -3013,26 +3019,15 @@ impl P2p {
     pub async fn open_log_stream(
         &self,
         peer: EndpointAddr,
+        to: Option<u64>,
         payload: &Payload,
     ) -> Result<tokio::sync::mpsc::Receiver<LogEvent>> {
-        self.open_log_stream_carried(peer, payload)
-            .await
-            .map(|(rx, _)| rx)
-    }
-
-    /// [`Self::open_log_stream`], with what [`Self::request_carried`] says
-    /// of its connection.
-    pub(crate) async fn open_log_stream_carried(
-        &self,
-        peer: EndpointAddr,
-        payload: &Payload,
-    ) -> Result<(tokio::sync::mpsc::Receiver<LogEvent>, Option<Instant>)> {
         let expect = peer.id;
         let conn = self.connection(&peer).await?;
         let opened = async {
             let (mut send, recv) = conn.open_bi().await.context("opening a log stream")?;
             ensure_remote(&conn, expect)?;
-            write_payload(&mut send, payload).await?;
+            write_request(&mut send, to, payload).await?;
             send.finish().ok();
             anyhow::Ok(recv)
         }
@@ -3103,7 +3098,7 @@ impl P2p {
                 }
             }
         });
-        Ok((rx, self.pool.established(&expect, &conn)))
+        Ok(rx)
     }
 
     /// Plan 30 §M4: every open path of the pooled connection to `id`,
@@ -3161,7 +3156,7 @@ impl P2p {
         let started = std::time::Instant::now();
         let (mut send, mut recv) = conn.open_bi().await.context("opening a chunk stream")?;
         ensure_remote(conn, expect)?;
-        write_payload(&mut send, &Payload::ChunkRequest { hash: *hash }).await?;
+        write_request(&mut send, None, &Payload::ChunkRequest { hash: *hash }).await?;
         send.finish().ok();
         let body = read_payload(&mut recv).await?;
         // The control reply precedes the body, so this is a true
@@ -4240,7 +4235,10 @@ mod tests {
             let incoming = ep.accept().await.expect("no inbound connection");
             let conn = incoming.await.unwrap();
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-            let payload = read_payload(&mut recv).await.unwrap();
+            let payload = crate::message::read_request(&mut recv, 1)
+                .await
+                .unwrap()
+                .unwrap();
             let reply = match payload {
                 Payload::LeaseRequest { part, .. } => Payload::LeaseHandoff {
                     part,
@@ -4251,7 +4249,9 @@ mod tests {
                 },
                 other => panic!("unexpected {other:?}"),
             };
-            write_payload(&mut send, &reply).await.unwrap();
+            crate::message::write_payload(&mut send, &reply)
+                .await
+                .unwrap();
             send.finish().ok();
             // Keep the connection alive until the client has read.
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -4326,10 +4326,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             raw.len(),
-            crate::message::stream_wire_len(&payload),
-            "the frame on the wire is the unsigned payload"
+            crate::message::stream_wire_len(&payload) + 2,
+            "the frame on the wire is the unsigned payload after a mark and its (here absent) number"
         );
-        assert_eq!(&raw[4..], &postcard::to_allocvec(&payload).unwrap()[..]);
+        assert_eq!(&raw[6..], &postcard::to_allocvec(&payload).unwrap()[..]);
         assert!(
             matches!(result.unwrap(), Payload::Pong { node_id: 9, .. }),
             "the unsigned reply is accepted"

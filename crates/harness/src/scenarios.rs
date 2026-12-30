@@ -251,6 +251,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: lease_fencing,
     },
     Scenario {
+        name: "replaced-node-same-key",
+        desc: "node 2 is replaced by a new folder under the same P2P key (node 3): what node 1 confirms while S3 is away outlives it, and node 3 takes over",
+        requires: &[],
+        caps: &[],
+        run: replaced_node_same_key,
+    },
+    Scenario {
         name: "continuation-epoch",
         desc: "cut S3 with all writers on P2P: both keep writing, then flush and converge after heal",
         requires: &[],
@@ -5238,6 +5245,122 @@ pub(crate) fn node_peers(p2p: &serde_json::Value) -> impl Iterator<Item = &serde
 /// directly with a slice for 3+ nodes (plan 30 M0).
 fn wait_for_p2p(clients: &[&Client]) -> Result<()> {
     wait_for_peers(clients)
+}
+
+/// The name each change leaves, and the change.
+type Change = (&'static str, fn(&std::path::Path) -> std::io::Result<()>);
+const OUTAGE_CHANGES: [Change; 4] = [
+    ("folder", |mnt| std::fs::create_dir(mnt.join("folder"))),
+    ("renamed", |mnt| {
+        std::fs::rename(mnt.join("before"), mnt.join("renamed"))
+    }),
+    ("synced", |mnt| {
+        std::fs::File::create(mnt.join("synced"))?.sync_all()
+    }),
+    ("closed", |mnt| {
+        use std::{io::Write as _, os::fd::IntoRawFd as _};
+        let mut f = std::fs::File::create(mnt.join("closed"))?;
+        f.write_all(b"closed")?;
+        // SAFETY: the descriptor is this file's own, and not used again.
+        match unsafe { libc::close(f.into_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }),
+];
+
+/// ADR-163: node 2 dies and comes back with a new data folder under the same P2P key, as
+/// node 3. What node 1 sends to node 2 must not count as a second copy because node 3
+/// received it: node 3 does not find itself in the lease and drops it. So what node 1
+/// confirmed while S3 was away outlives it.
+fn replaced_node_same_key(_seed: u64) -> Result<()> {
+    const NAME: &str = "replaced-node-same-key";
+    let (env, root) = setup(NAME)?;
+    let proxy = env.s3_proxy()?;
+    let backend = format!("s3://{BUCKET}/{NAME}-{}", ts());
+    let node = |name: &str, key: &str| -> Result<Client> {
+        Ok(Client::new(root.path(), name, &env.endpoint, &backend)?
+            .with_env("CONSTELLATION_NODE_KEY", &scenario_key(root.path(), key))
+            .with_env("REPLICIX_LEASE_TTL_MS", "10000")
+            .with_env("CONSTELLATION_LEASE_IDLE_RELEASE_MS", "600000")
+            .with_env("CONSTELLATION_LEASE_PLACEMENT", "off"))
+    };
+    let mut c1 = node("c1", "one")?;
+    let mut c2 = node("c2", "shared")?;
+    let mut c3 = node("c3", "shared")?;
+    c1.fs_create()?;
+    c1.mount()?;
+    c2.mount()?;
+    wait_for_p2p(&[&c1, &c2])?;
+    std::fs::write(c1.mnt.join("before"), b"before")?;
+    let backups = |c: &Client| -> Result<serde_json::Value> {
+        Ok(c.control_status()?["ack"]["backups"].clone())
+    };
+    eventually("node 1 lists node 2", Duration::from_secs(60), || {
+        let now = backups(&c1)?;
+        anyhow::ensure!(now == serde_json::json!([2]), "{now}");
+        Ok(())
+    })?;
+    c2.kill9()?;
+    c3.mount()?;
+    anyhow::ensure!(c3.control_status()?["node_id"] == 3, "not a new node");
+    // (Longer than a dead backup stays in the lease.)
+    let settled = std::time::Instant::now();
+    while settled.elapsed() < Duration::from_secs(30) {
+        std::fs::write(c1.mnt.join("meanwhile"), b"meanwhile")?;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // (Only where it lists node 2 did node 3 answer for that one.)
+    eprintln!("    {NAME}: node 1 lists {}", backups(&c1)?);
+
+    // Changes that are confirmed while S3 is away; what is not, may be lost.
+    proxy.cut()?;
+    let (done, confirmed) = std::sync::mpsc::channel();
+    for (what, change) in OUTAGE_CHANGES {
+        let (mnt, done) = (c1.mnt.clone(), done.clone());
+        std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            match change(&mnt) {
+                Ok(()) => done.send((what, began.elapsed())).unwrap_or_default(),
+                Err(e) => eprintln!("    {NAME}: {what}: {e}"),
+            }
+        });
+    }
+    std::thread::sleep(Duration::from_secs(8));
+    let confirmed: Vec<_> = confirmed.try_iter().collect();
+    eprintln!("    {NAME}: confirmed without S3: {confirmed:.1?}");
+    eprintln!("    {NAME}: node 1 lists at its end {}", backups(&c1)?);
+    c1.kill9()?;
+    proxy.heal()?;
+    anyhow::ensure!(!confirmed.is_empty(), "nothing was confirmed without S3");
+    let began = std::time::Instant::now();
+    let takes_over = |within: u64| {
+        eventually("node 3 takes over", Duration::from_secs(within), || {
+            std::fs::write(c3.mnt.join("after"), b"after")?;
+            Ok(())
+        })
+    };
+    // If it cannot, node 2 comes back, as whoever waits for it would have it do.
+    let alone = takes_over(90);
+    if alone.is_err() {
+        c2.mount()?;
+        takes_over(90)?;
+    }
+    eprintln!("    {NAME}: node 3 wrote after {:.1?}", began.elapsed());
+    let there = |name: &str| c3.mnt.join(name).exists();
+    let lost: Vec<_> = confirmed
+        .iter()
+        .map(|(what, _)| *what)
+        .filter(|what| match *what {
+            "renamed" => !there("renamed") || there("before"),
+            "closed" => std::fs::read(c3.mnt.join("closed")).ok().as_deref() != Some(b"closed"),
+            name => !there(name),
+        })
+        .collect();
+    anyhow::ensure!(lost.is_empty(), "confirmed by node 1 and lost: {lost:?}");
+    alone.context("nothing is lost, but node 3 needed node 2")?;
+    c3.unmount()?;
+    Ok(())
 }
 
 /// A node key path private to this scenario run: `<root>/.<tag>.key`,

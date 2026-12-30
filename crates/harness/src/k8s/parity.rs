@@ -222,6 +222,7 @@ pub const SKIPPED: &[(&str, Skip)] = &[
     ),
     ("lease-cold-claim", Skip::Local(&[KILL, TIMERS])),
     ("lease-fencing", Skip::Local(&[STOP, TIMERS])),
+    ("replaced-node-same-key", Skip::Local(&[KILL, S3_FAULTS, TIMERS])),
     ("continuation-epoch", Skip::Local(&[S3_FAULTS, TIMERS])),
     ("epoch-member-lost", Skip::Local(&[STOP, S3_FAULTS, TIMERS])),
     ("deposed-reintegration", Skip::Local(&[STOP, S3_FAULTS, WRITE_MODE])),

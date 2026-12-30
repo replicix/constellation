@@ -12,7 +12,7 @@
 
 use crate::allowlist::Decision;
 use crate::endpoint::{P2p, PathKind, PeerService};
-use crate::message::{read_payload, write_payload, Payload, Signed, ALPN};
+use crate::message::{read_request, write_payload, Payload, Signed, ALPN};
 use anyhow::Result;
 use iroh::EndpointAddr;
 use std::collections::HashMap;
@@ -248,23 +248,25 @@ impl Peers {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            let (node, flipped) = {
-                let mut map = inner.peers.lock().unwrap();
-                map.values_mut()
-                    .find(|p| p.addr.id == endpoint)
-                    .map(|p| (Some(p.node_id), std::mem::replace(&mut p.connected, false)))
-                    .unwrap_or((None, false))
-            };
+            // (Two records can carry one key: both are down.)
+            let (mut nodes, mut flipped) = (Vec::new(), false);
+            for p in inner.peers.lock().unwrap().values_mut() {
+                if p.addr.id == endpoint {
+                    nodes.push(p.node_id);
+                    flipped |= std::mem::replace(&mut p.connected, false);
+                }
+            }
             if flipped {
                 inner.links_changed();
             }
             // Every connection to it was closed, gossip's included.
             inner.gossip_up.lock().unwrap().remove(&endpoint);
-            if let (Some(node), Ok(rt)) = (node, tokio::runtime::Handle::try_current()) {
+            if let (false, Ok(rt)) = (nodes.is_empty(), tokio::runtime::Handle::try_current()) {
                 // The loops hold the node only while an attempt runs.
-                let (redial, regossip) = (Arc::downgrade(&inner), Arc::downgrade(&inner));
-                rt.spawn(Peers::redial(redial, node));
-                rt.spawn(Peers::regossip(regossip, endpoint));
+                for node in nodes {
+                    rt.spawn(Peers::redial(Arc::downgrade(&inner), node));
+                }
+                rt.spawn(Peers::regossip(Arc::downgrade(&inner), endpoint));
             }
         }));
         Self { inner: Some(inner) }
@@ -456,7 +458,9 @@ impl Peers {
         let mut ids = HashMap::with_capacity(records.len());
         for rec in records {
             allowed.push(rec.pubkey_hex.clone());
-            ids.insert(rec.pubkey_hex.to_ascii_lowercase(), rec.node_id);
+            // (Of two records with one key, the newer is the node that runs.)
+            let id = ids.entry(rec.pubkey_hex.to_ascii_lowercase()).or_insert(0);
+            *id = rec.node_id.max(*id);
             if rec.node_id == inner.node_id {
                 continue; // never dial ourselves
             }
@@ -541,7 +545,12 @@ impl Peers {
             *inner.ids.lock().unwrap() = ids;
         } else {
             inner.p2p.extend_allowed(allowed);
-            inner.ids.lock().unwrap().extend(ids);
+            // (Nor does a scan that missed the newer record give its key to the older.)
+            let mut known = inner.ids.lock().unwrap();
+            for (key, node) in ids {
+                let id = known.entry(key).or_insert(0);
+                *id = node.max(*id);
+            }
         }
         let enrolled: Vec<u64> = {
             let mut map = inner.peers.lock().unwrap();
@@ -810,11 +819,16 @@ impl Peers {
             stamp,
         };
         let id = addr.id;
-        let result = inner.p2p.open_log_stream_carried(addr, &payload).await;
-        let path = inner.p2p.path_kind(id).await;
-        let carried = result.as_ref().ok().and_then(|(_, at)| *at);
-        self.note_rtt(node_id, started, carried, result.is_ok(), path);
-        result.map(|(rx, _)| rx)
+        let result = inner
+            .p2p
+            .open_log_stream(addr, Some(node_id), &payload)
+            .await;
+        match &result {
+            // (No answer yet: that the stream opened does not say that this node has it.)
+            Ok(_) => self.note_path(node_id, inner.p2p.path_kind(id).await),
+            Err(_) => self.note_rtt(node_id, started, None, false, PathKind::Unknown),
+        }
+        result
     }
 
     pub async fn announce_condemned(&self, epoch: u64) {
@@ -865,7 +879,9 @@ impl Peers {
             let started = Instant::now();
             let reply = tokio::time::timeout(
                 REQUEST_TIMEOUT,
-                inner.p2p.request_carried(peer.addr.clone(), &payload),
+                inner
+                    .p2p
+                    .request_carried(peer.addr.clone(), Some(peer.node_id), &payload),
             )
             .await;
             match reply {
@@ -964,7 +980,9 @@ impl Peers {
             }
         }
         let mut map = inner.peers.lock().unwrap();
-        if let Some(p) = map.values_mut().find(|p| p.addr.id == endpoint) {
+        // (Of two records with one key, the newer is the node that runs.)
+        let with_key = map.values_mut().filter(|p| p.addr.id == endpoint);
+        if let Some(p) = with_key.max_by_key(|p| p.node_id) {
             if std::mem::replace(&mut p.connected, up) != up {
                 inner.links_changed();
             }
@@ -1081,48 +1099,41 @@ impl Peers {
     /// wait for its reply, with the same RTT bound as
     /// [`Peers::request_lease`]. For requests that are not one of the
     /// built-in convenience methods (e.g. `DelegationRequest`).
-    pub async fn request_raw(&self, addr: EndpointAddr, payload: &Payload) -> Result<Payload> {
-        self.request_raw_timeout(addr, payload, REQUEST_TIMEOUT)
-            .await
+    #[cfg(test)]
+    async fn request_raw(&self, addr: EndpointAddr, payload: &Payload) -> Result<Payload> {
+        self.request_at(addr, None, payload, REQUEST_TIMEOUT).await
     }
 
-    /// [`Peers::request_raw`] with a caller-chosen bound, for background
-    /// exchanges (cache reconciliation) that must tolerate a WAN round
-    /// trip plus a cold QUIC dial rather than the lease path's 500 ms.
-    pub async fn request_raw_timeout(
+    /// A request to the node `to` ([`crate::message::write_request`]) at `addr`, answered
+    /// within `timeout`.
+    pub async fn request_at(
         &self,
         addr: EndpointAddr,
+        to: Option<u64>,
         payload: &Payload,
         timeout: Duration,
     ) -> Result<Payload> {
         let Some(inner) = self.inner.as_ref() else {
             anyhow::bail!("P2P disabled");
         };
-        let node_id = inner
-            .peers
-            .lock()
-            .unwrap()
-            .values()
-            .find(|p| p.addr.id == addr.id)
-            .map(|p| p.node_id);
         let started = Instant::now();
-        let request = inner.p2p.request_carried(addr.clone(), payload);
+        let request = inner.p2p.request_carried(addr.clone(), to, payload);
         match tokio::time::timeout(timeout, request).await {
             Ok(Ok((reply, carried))) => {
-                if let Some(id) = node_id {
+                if let Some(id) = to {
                     let path = inner.p2p.path_kind(addr.id).await;
                     self.note_rtt(id, started, carried, true, path);
                 }
                 Ok(reply)
             }
             Ok(Err(e)) => {
-                if let Some(id) = node_id {
+                if let Some(id) = to {
                     self.note_rtt(id, started, None, false, PathKind::Unknown);
                 }
                 Err(e)
             }
             Err(_) => {
-                if let Some(id) = node_id {
+                if let Some(id) = to {
                     self.note_rtt(id, started, None, false, PathKind::Unknown);
                 }
                 anyhow::bail!("request timed out")
@@ -1149,12 +1160,19 @@ impl Peers {
 
     /// Whether an open QUIC connection to `node_id` is pooled right now
     /// (see [`crate::endpoint::P2p::connection_alive`]); `false` with P2P
-    /// disabled or the node unknown.
+    /// disabled, the node unknown, or a newer node with its key, whose connection it is.
     pub async fn connection_alive(&self, node_id: u64) -> bool {
         let Some(inner) = self.inner.as_ref() else {
             return false;
         };
-        let id = inner.peers.lock().unwrap().get(&node_id).map(|p| p.addr.id);
+        let id = {
+            let map = inner.peers.lock().unwrap();
+            let id = map.get(&node_id).map(|p| p.addr.id);
+            id.filter(|id| {
+                !map.values()
+                    .any(|p| p.addr.id == *id && p.node_id > node_id)
+            })
+        };
         match id {
             Some(id) => inner.p2p.connection_alive(id).await,
             None => false,
@@ -1169,7 +1187,8 @@ impl Peers {
             .find(|p| p.node_id == node_id)
             .ok_or_else(|| anyhow::anyhow!("no address for node {node_id}"))?
             .addr;
-        self.request_raw(addr, payload).await
+        self.request_at(addr, Some(node_id), payload, REQUEST_TIMEOUT)
+            .await
     }
 
     /// [`Peers::request_to_node`] with a caller-chosen bound.
@@ -1185,7 +1204,7 @@ impl Peers {
             .find(|p| p.node_id == node_id)
             .ok_or_else(|| anyhow::anyhow!("no address for node {node_id}"))?
             .addr;
-        self.request_raw_timeout(addr, payload, timeout).await
+        self.request_at(addr, Some(node_id), payload, timeout).await
     }
 
     /// [`Self::request_to_node_timeout`] on the liveness lane
@@ -1207,7 +1226,12 @@ impl Peers {
             .find(|p| p.node_id == node_id)
             .ok_or_else(|| anyhow::anyhow!("no address for node {node_id}"))?
             .addr;
-        match tokio::time::timeout(timeout, inner.p2p.request_liveness(addr, payload)).await {
+        match tokio::time::timeout(
+            timeout,
+            inner.p2p.request_liveness(addr, Some(node_id), payload),
+        )
+        .await
+        {
             Ok(reply) => reply,
             Err(_) => anyhow::bail!("request timed out"),
         }
@@ -1269,7 +1293,9 @@ impl Peers {
         };
         let _ = inner.p2p.broadcast(&payload).await;
         for p in self.snapshot() {
-            let _ = self.request_raw(p.addr, &payload).await;
+            let _ = self
+                .request_at(p.addr, Some(p.node_id), &payload, REQUEST_TIMEOUT)
+                .await;
         }
     }
 
@@ -1524,9 +1550,15 @@ async fn handle_lane_stream<S: PeerService>(
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
 ) -> Result<()> {
-    let payload = tokio::time::timeout(INBOUND_READ_TIMEOUT, read_payload(&mut recv))
-        .await
-        .map_err(|_| anyhow::anyhow!("inbound stream idle past the read deadline"))??;
+    let payload = tokio::time::timeout(
+        INBOUND_READ_TIMEOUT,
+        read_request(&mut recv, service.node_id()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("inbound stream idle past the read deadline"))??;
+    let Some(payload) = payload else {
+        return write_payload(&mut send, &Payload::NotThisNode).await;
+    };
     match payload {
         Payload::ChunkRequest { hash } => serve_chunk_stream(service, hex, hash, &mut send).await,
         Payload::Ping { .. } => {
@@ -2079,9 +2111,14 @@ async fn handle_stream<S: PeerService>(
     // Bound the wait for the request frame so a peer that opens a stream
     // and then sends nothing cannot pin one of this connection's stream
     // permits (see [`INBOUND_READ_TIMEOUT`]).
-    let payload = tokio::time::timeout(INBOUND_READ_TIMEOUT, read_payload(&mut recv))
-        .await
-        .map_err(|_| anyhow::anyhow!("inbound stream idle past the read deadline"))??;
+    let payload =
+        tokio::time::timeout(INBOUND_READ_TIMEOUT, read_request(&mut recv, inner.node_id))
+            .await
+            .map_err(|_| anyhow::anyhow!("inbound stream idle past the read deadline"))??;
+    let Some(payload) = payload else {
+        tracing::debug!(peer = %hex, "a request for another node, whose P2P key this one has");
+        return write_payload(&mut send, &Payload::NotThisNode).await;
+    };
     let read_us = t0.elapsed().as_micros() as u64;
     // The frame is unsigned: its origin is the connection's key (`hex`),
     // proved by the TLS 1.3 raw-public-key handshake, which also protects
@@ -2744,6 +2781,7 @@ async fn handle_stream<S: PeerService>(
             | Payload::ChunkResponse { .. }
             | Payload::LogFrame { .. }
             | Payload::LogEnd { .. }
+            | Payload::NotThisNode
             | Payload::MutateReply { .. }
             | Payload::ReadIndexReply { .. }
             | Payload::ReadRecalled { .. }
@@ -3062,6 +3100,100 @@ mod tests {
         let svc = service.clone();
         tokio::spawn(async move { serving.serve(svc).await });
         (holder, asker, service)
+    }
+
+    /// Records 2 and 3 carry one key, and node 3 runs. What is sent to node 2 reaches no
+    /// service and gets no answer, so nothing counts as done by node 2, and only node 3
+    /// counts as linked.
+    #[tokio::test]
+    async fn a_request_for_another_number_with_this_key_is_not_answered() {
+        let topic = crate::topic_for(Some(&[3u8; 32]), "fs");
+        let spawn = || P2p::spawn(iroh::SecretKey::generate(), topic);
+        let (a, b) = (spawn().await.unwrap(), spawn().await.unwrap());
+        let record = |node: u64, p: &P2p| {
+            let addr = serde_json::to_value(p.addr()).unwrap();
+            (node, p.pubkey_hex(), addr)
+        };
+        let without_3 = vec![record(1, &a), record(2, &b)];
+        // (In either order: a registry read has none.)
+        let records = [
+            vec![record(1, &a), record(3, &b), record(2, &b)],
+            vec![record(1, &a), record(2, &b), record(3, &b)],
+        ];
+        let (holder, runs) = (Peers::new(a, 1), Peers::new(b, 3));
+        let service = Arc::new(Recorder::default());
+        let (serving, svc) = (runs.clone(), service.clone());
+        tokio::spawn(async move { serving.serve(svc).await });
+        let wait = Duration::from_secs(10);
+        for records in records {
+            holder.refresh_registry(records.clone());
+            runs.refresh_registry(records);
+            let append = Payload::BackupAppend {
+                holder: 1,
+                req_id: 1,
+                epoch: 1,
+                config_version: 1,
+                candidacy: 1,
+                from: 1,
+                txs: Vec::new(),
+                through: 0,
+                sent_ms: 0,
+                expires_ms: 0,
+                clock: 0,
+            };
+            let hold = Payload::BackupHold {
+                holder: 1,
+                epoch: 3,
+                for_ms: 15_000,
+            };
+            let ask = Payload::LeaseRequest {
+                part: "p0".into(),
+                requester: 1,
+                epoch_applied: None,
+            };
+            for request in [&append, &hold, &ask] {
+                let got = holder.request_to_node_timeout(2, request, wait).await;
+                assert!(got.is_err(), "answered for node 2: {got:?}");
+            }
+            let got = holder.request_to_node_liveness(2, &hold, wait).await;
+            assert!(got.is_err(), "answered for node 2: {got:?}");
+            assert!(!holder.ping_node(2).await);
+            if let Ok(mut log) = holder.subscribe_log(2, 1, 1, None).await {
+                assert!(log.recv().await.is_none(), "a log stream for node 2");
+            }
+            assert!(service.holds.lock().unwrap().is_empty());
+            assert!(service.lease_asks.lock().unwrap().is_empty());
+            assert!(service.log_subs.lock().unwrap().is_empty());
+
+            // One connection served all of that: what is for node 2 costs node 3 nothing.
+            assert!(holder.ping_node(3).await);
+            let links = holder
+                .snapshot()
+                .into_iter()
+                .map(|p| (p.node_id, p.connected));
+            assert_eq!(links.collect::<Vec<_>>(), [(2, false), (3, true)]);
+            // What the driver asks after a failure: node 2 is not there, node 3 is.
+            assert!(!holder.connection_alive(2).await && holder.connection_alive(3).await);
+            let of = |p: &Peers| p.inner.as_ref().unwrap().inbound.lock().unwrap().clone();
+            let inbound = of(&runs).into_values().flatten().count();
+            assert_eq!(inbound, 2, "the pooled one and the liveness lane's");
+            holder
+                .request_to_node_timeout(3, &hold, wait)
+                .await
+                .unwrap();
+            holder.request_to_node_timeout(3, &ask, wait).await.unwrap();
+            assert_eq!(std::mem::take(&mut *service.holds.lock().unwrap()).len(), 1);
+            assert_eq!(
+                std::mem::take(&mut *service.lease_asks.lock().unwrap()).len(),
+                1
+            );
+            // Node 3 speaks for itself.
+            let key = runs.pubkey_hex().unwrap();
+            assert_eq!(holder.node_id_for_key(&key), Some(3));
+            // Also after a scan that could not read its record.
+            holder.refresh_registry_scan(without_3.clone(), false);
+            assert_eq!(holder.node_id_for_key(&key), Some(3));
+        }
     }
 
     /// Plan 37 §8: a holder's `BackupHold` reaches its backup's service
@@ -4257,7 +4389,7 @@ mod tests {
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         // Measured from before the request: the serve's own 5 s start there.
         let started = Instant::now();
-        write_payload(&mut send, &Payload::ChunkRequest { hash: a_hash() })
+        crate::message::write_request(&mut send, None, &Payload::ChunkRequest { hash: a_hash() })
             .await
             .unwrap();
         send.finish().unwrap();
@@ -4334,11 +4466,11 @@ mod tests {
                 .unwrap();
             // A stream makes the holder's handler run for it.
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
-            write_payload(&mut send, &Payload::Ping { node_id: 2 })
+            crate::message::write_request(&mut send, None, &Payload::Ping { node_id: 2 })
                 .await
                 .unwrap();
             send.finish().unwrap();
-            read_payload(&mut recv).await.unwrap();
+            crate::message::read_payload(&mut recv).await.unwrap();
             conns.push(conn);
         }
         let started = Instant::now();
@@ -4643,7 +4775,9 @@ mod tests {
                 .await
                 .unwrap();
             let (mut send, _recv) = conn.open_bi().await.unwrap();
-            write_payload(&mut send, &payload).await.unwrap();
+            crate::message::write_request(&mut send, None, &payload)
+                .await
+                .unwrap();
             send.finish().unwrap();
             let closed = tokio::time::timeout(Duration::from_secs(10), conn.closed())
                 .await
@@ -4684,21 +4818,21 @@ mod tests {
             .await
             .unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        write_payload(&mut send, &Payload::Ping { node_id: 2 })
+        crate::message::write_request(&mut send, None, &Payload::Ping { node_id: 2 })
             .await
             .unwrap();
         send.finish().unwrap();
         assert!(matches!(
-            read_payload(&mut recv).await.unwrap(),
+            crate::message::read_payload(&mut recv).await.unwrap(),
             Payload::Pong { .. }
         ));
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        write_payload(&mut send, &Payload::ChunkRequest { hash: a_hash() })
+        crate::message::write_request(&mut send, None, &Payload::ChunkRequest { hash: a_hash() })
             .await
             .unwrap();
         send.finish().unwrap();
         assert!(matches!(
-            read_payload(&mut recv).await.unwrap(),
+            crate::message::read_payload(&mut recv).await.unwrap(),
             Payload::ChunkResponse { .. }
         ));
     }
@@ -4757,17 +4891,17 @@ mod tests {
             .await
             .unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        write_payload(&mut send, &Payload::Ping { node_id: 2 })
+        crate::message::write_request(&mut send, None, &Payload::Ping { node_id: 2 })
             .await
             .unwrap();
         send.finish().unwrap();
         assert!(matches!(
-            read_payload(&mut recv).await.unwrap(),
+            crate::message::read_payload(&mut recv).await.unwrap(),
             Payload::Pong { .. }
         ));
         hinner.p2p.set_allowed(std::iter::empty::<String>());
         let (mut send, _recv) = conn.open_bi().await.unwrap();
-        let _ = write_payload(&mut send, &Payload::Ping { node_id: 2 }).await;
+        let _ = crate::message::write_request(&mut send, None, &Payload::Ping { node_id: 2 }).await;
         let _ = send.finish();
         let closed = tokio::time::timeout(Duration::from_secs(10), conn.closed())
             .await
@@ -5191,11 +5325,11 @@ mod tests {
                 .await
                 .unwrap();
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
-            write_payload(&mut send, &Payload::Ping { node_id: 2 })
+            crate::message::write_request(&mut send, None, &Payload::Ping { node_id: 2 })
                 .await
                 .unwrap();
             send.finish().unwrap();
-            read_payload(&mut recv).await.unwrap();
+            crate::message::read_payload(&mut recv).await.unwrap();
             conns.push(conn);
         }
         lane_wait_for("the oldest lane to be closed", || {
@@ -5863,9 +5997,11 @@ mod tests {
             for conn in live.iter().filter(|c| c.close_reason().is_none()) {
                 let (mut send, mut recv) = conn.open_bi().await.unwrap();
                 let ping = Payload::Ping { node_id: 2 };
-                write_payload(&mut send, &ping).await.unwrap();
+                crate::message::write_request(&mut send, None, &ping)
+                    .await
+                    .unwrap();
                 send.finish().unwrap();
-                let answer = read_payload(&mut recv).await.unwrap();
+                let answer = crate::message::read_payload(&mut recv).await.unwrap();
                 assert!(matches!(answer, Payload::Pong { .. }));
             }
             let done = dialer.stuck_looks();
@@ -6423,12 +6559,14 @@ mod tests {
         let mut pending = Vec::new();
         for _ in 0..2 {
             let (mut send, recv) = conn.open_bi().await.unwrap();
-            write_payload(&mut send, &msg).await.unwrap();
+            crate::message::write_request(&mut send, None, &msg)
+                .await
+                .unwrap();
             send.finish().ok();
             pending.push(recv);
         }
         for mut recv in pending {
-            let body = read_payload(&mut recv).await.unwrap();
+            let body = crate::message::read_payload(&mut recv).await.unwrap();
             assert!(
                 matches!(
                     body,
@@ -6489,7 +6627,9 @@ mod tests {
         let chunk = Payload::ChunkRequest { hash: a_hash() };
         for _ in 0..MAX_CONCURRENT_STREAMS + 4 {
             let (mut send, recv) = conn.open_bi().await.unwrap();
-            write_payload(&mut send, &chunk).await.unwrap();
+            crate::message::write_request(&mut send, None, &chunk)
+                .await
+                .unwrap();
             send.finish().ok();
             // The requester times out: it drops its side.
             drop(recv);
@@ -6497,9 +6637,9 @@ mod tests {
         let ping = Payload::Ping { node_id: 2 };
         let answered = tokio::time::timeout(Duration::from_secs(10), async {
             let (mut send, mut recv) = conn.open_bi().await?;
-            write_payload(&mut send, &ping).await?;
+            crate::message::write_request(&mut send, None, &ping).await?;
             send.finish().ok();
-            read_payload(&mut recv).await
+            crate::message::read_payload(&mut recv).await
         })
         .await;
         assert!(

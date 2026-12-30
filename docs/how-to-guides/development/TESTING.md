@@ -1099,6 +1099,8 @@ for it.
 Phase-4b scenarios cover the availability matrix's S3-down rows and
 stranded-branch recovery:
 
+- `replaced-node-same-key` (ADR-163) replaces node 2 by a new data folder under the same
+  P2P key. What node 1 confirms while S3 is away must outlive it, and node 3 takes over.
 - `continuation-epoch` cuts S3 for both write-eligible nodes while P2P
   remains healthy, asserts the all-member epoch through the control API,
   writes real file data from both nodes (B's write is forwarded to A and

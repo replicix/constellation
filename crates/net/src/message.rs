@@ -1106,6 +1106,9 @@ pub enum Payload {
         epoch_id: String,
         verdict: EpochVerdict,
     },
+    /// ADR-163: the request was for another node, and nothing was done with it. The one that
+    /// asked gets an error, as for a node that cannot be reached ([`answer`]).
+    NotThisNode,
 }
 
 /// A peer's read of the lease object on the wire
@@ -1336,7 +1339,7 @@ pub fn gossip_wire_len(payload: &Payload) -> usize {
 }
 
 /// Size of `payload` as one direct-stream frame: postcard body plus the
-/// four-byte length prefix ([`write_payload`]).
+/// four-byte length prefix ([`write_payload`]). (A request's number is not counted.)
 pub fn stream_wire_len(payload: &Payload) -> usize {
     postcard::to_allocvec(payload).map(|v| v.len()).unwrap_or(0) + 4
 }
@@ -1405,7 +1408,11 @@ impl Signed {
 /// then the postcard body. No signature: the connection's identity is the
 /// author (module docs).
 pub fn encode_payload(payload: &Payload) -> Result<Vec<u8>> {
-    let body = postcard::to_allocvec(payload)?;
+    frame(payload)
+}
+
+fn frame<T: Serialize>(message: &T) -> Result<Vec<u8>> {
+    let body = postcard::to_allocvec(message)?;
     anyhow::ensure!(body.len() <= MAX_FRAME, "message too large: {}", body.len());
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
@@ -1425,23 +1432,99 @@ where
     Ok(())
 }
 
+/// Begins the first frame of a direct stream. No [`Payload`] begins like this (its kind
+/// would be 127 or more), so a node of a version without the number and one with it read
+/// nothing in each other's requests, instead of another request.
+const REQUEST_MARK: u8 = 0xff;
+
+/// Write the first frame of a direct stream: `payload`, for the node `to`. `None`:
+/// for whichever node has the key that was dialled.
+///
+/// Two registry records can carry one key (a node that came back with a new data folder
+/// beside its dead predecessor), so the key alone does not say which node answers.
+pub async fn write_request<W>(w: &mut W, to: Option<u64>, payload: &Payload) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    w.write_all(&frame(&(REQUEST_MARK, to, payload))?).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+/// Read what [`write_request`] wrote, on node `me`. `None`: it is for another node, and
+/// [`Payload::NotThisNode`] is all it may get: whoever sent it would count any other answer
+/// as that node's.
+pub async fn read_request<R>(r: &mut R, me: u64) -> Result<Option<Payload>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let body = read_frame(r).await?;
+    let request = body.strip_prefix(&[REQUEST_MARK]).map(decode);
+    let (to, payload): (Option<u64>, Payload) = match request {
+        Some(Ok(request)) => request,
+        other => {
+            warn_other_version();
+            return Err(match other {
+                Some(Err(e)) => e.context("a request that cannot be read"),
+                _ => anyhow::anyhow!("not the beginning of a request"),
+            });
+        }
+    };
+    Ok(to.is_none_or(|to| to == me).then_some(payload))
+}
+
+/// Said once a minute: such a peer goes on asking.
+fn warn_other_version() {
+    static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut said = SAID.lock().unwrap();
+    if said.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+        *said = Some(std::time::Instant::now());
+        tracing::warn!(
+            "a peer sent a request that this node cannot read: does it run another version? \
+             All nodes of a filesystem have to run the same one"
+        );
+    }
+}
+
+/// What a request got: an error if the node with the dialled key is not the one it was for.
+/// (Not an error of the connection, which that node goes on using.)
+pub fn answer(reply: Payload) -> Result<Payload> {
+    anyhow::ensure!(
+        !matches!(reply, Payload::NotThisNode),
+        "another node has this node's P2P key now"
+    );
+    Ok(reply)
+}
+
 /// Decode exactly one [`Payload`]. Trailing bytes are refused:
 /// `postcard::from_bytes` ignores trailing input, which would let a frame
 /// with a different framing decode as a payload whenever its prefix
 /// happened to parse (see `Signed::decode`).
 pub fn decode_payload(body: &[u8]) -> Result<Payload> {
-    let (payload, rest): (Payload, _) = postcard::take_from_bytes(body)?;
+    decode(body)
+}
+
+fn decode<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
+    let (message, rest): (T, _) = postcard::take_from_bytes(body)?;
     anyhow::ensure!(
         rest.is_empty(),
         "{} trailing bytes after a message",
         rest.len()
     );
-    Ok(payload)
+    Ok(message)
 }
 
 /// Read one unsigned length-prefixed frame. The length is checked against
 /// [`MAX_FRAME`] before anything is allocated.
 pub async fn read_payload<R>(r: &mut R) -> Result<Payload>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    decode_payload(&read_frame(r).await?)
+}
+
+async fn read_frame<R>(r: &mut R) -> Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -1452,7 +1535,7 @@ where
     anyhow::ensure!(len <= MAX_FRAME, "peer announced a {len}-byte frame");
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
-    decode_payload(&buf)
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -1461,6 +1544,80 @@ mod tests {
 
     fn key() -> SecretKey {
         SecretKey::generate()
+    }
+
+    /// One payload or more of every kind, with fields of different sizes.
+    fn payloads_of_every_kind() -> Vec<(u8, Payload)> {
+        let mut found = Vec::new();
+        for kind in 0..127u8 {
+            // (Bytes that decode are found by trying; small ones make short strings.)
+            let mut seed = u64::from(kind) + 1;
+            for limit in [1, 2, 3, 4, 128] {
+                for _ in 0..200 {
+                    let mut body = vec![kind];
+                    body.extend((0..400).map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        (seed >> 32) as u8 % limit
+                    }));
+                    if let Ok((payload, _)) = postcard::take_from_bytes::<Payload>(&body) {
+                        found.push((kind, payload));
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Nodes with and without the number in a request, both ways (the bytes of a payload
+    /// alone are the request without it).
+    #[tokio::test]
+    async fn no_request_is_read_as_another_by_a_node_of_another_version() {
+        let payloads = payloads_of_every_kind();
+        let kinds: std::collections::BTreeSet<u8> = payloads.iter().map(|(k, _)| *k).collect();
+        let last = postcard::to_allocvec(&Payload::NotThisNode).unwrap()[0];
+        assert_eq!(
+            kinds.into_iter().collect::<Vec<_>>(),
+            (0..=last).collect::<Vec<_>>()
+        );
+        let mut all = blake3::Hasher::new();
+        for (kind, payload) in &payloads {
+            let without = encode_payload(payload).unwrap();
+            assert_eq!(without[4], *kind);
+            if *kind != last {
+                all.update(&without);
+            }
+            let read = read_request(&mut &without[..], 3).await;
+            assert!(read.is_err(), "read as {read:?}: {payload:?}");
+            for to in [
+                None,
+                Some(0),
+                Some(1),
+                Some(3),
+                Some(127),
+                Some(300),
+                Some(u64::MAX),
+            ] {
+                let mut with = Vec::new();
+                write_request(&mut with, to, payload).await.unwrap();
+                let read = decode_payload(&with[4..]);
+                assert!(read.is_err(), "read as {read:?}: {payload:?}");
+            }
+        }
+        println!("{} payloads, {}", payloads.len(), all.finalize());
+    }
+
+    #[tokio::test]
+    async fn a_request_is_read_only_by_the_node_it_is_for() {
+        let ping = Payload::Ping { node_id: 1 };
+        for (to, read) in [(None, true), (Some(3), true), (Some(2), false)] {
+            let mut frame = Vec::new();
+            write_request(&mut frame, to, &ping).await.unwrap();
+            let got = read_request(&mut &frame[..], 3).await.unwrap();
+            assert_eq!(got, read.then(|| ping.clone()), "{to:?}");
+        }
     }
 
     #[test]
