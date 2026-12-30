@@ -8754,6 +8754,22 @@ fn drop_held_chain_backed_config() -> SimConfig {
     }
 }
 
+/// `drop-held-chain-backed` with content lost at 5 s and at 8 s instead of 1.8 s, under
+/// more operations: with slow lease reads (`AUTHORITY_SIM_LEASE_READS`) the first root is
+/// only there later, and the other labels then lose nothing and drop nothing.
+fn drop_held_chain_later_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 40,
+        faults: [5_000, 8_000]
+            .map(|at_ms| ScheduledFault {
+                at_ms,
+                kind: FaultKind::LoseDirtyChunks { node: 0 },
+            })
+            .into(),
+        ..drop_held_chain_backed_config()
+    }
+}
+
 /// `drop-held-chain-backed` on the seeds that failed on `aa8466f9`
 /// without the lease-read knob (the defects of the drop on a backed root,
 /// one commit each): every seed passes.
@@ -10717,6 +10733,7 @@ fn base_config(label: &str) -> SimConfig {
         "drop-held-chain" => drop_held_chain_config(),
         "drop-held-chain-requester-dies" => drop_held_chain_requester_dies_config(),
         "drop-held-chain-backed" => drop_held_chain_backed_config(),
+        "drop-held-chain-later" => drop_held_chain_later_config(),
         "flex-tight" => flex_tight_config(),
         "late-proposal" => late_proposal_config(2, sim::epochs::OtherProposal::LateActive),
         "late-proposal-3" => late_proposal_config(3, sim::epochs::OtherProposal::LateActive),
@@ -20240,6 +20257,25 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
         "lost-chunk-late" => {
             assert!(cfg.ops_per_client > 0, "{NO_CHUNK_TO_LOSE}");
             lost_chunk_late(cfg)
+        }
+        // The same again and again, over more names, and the operator drops after 2 s:
+        // many drops in the root's own stream.
+        "lost-chunk-often" => {
+            assert!(cfg.ops_per_client > 0, "{NO_CHUNK_TO_LOSE}");
+            let mut faults = cfg.faults.clone();
+            faults.extend([1_500, 4_000, 7_000, 14_000].map(|at_ms| ScheduledFault {
+                at_ms,
+                kind: FaultKind::LoseDirtyChunks { node: 1 },
+            }));
+            SimConfig {
+                ops_per_client: 48,
+                chunk_writes: 0.6,
+                chunk_write_nodes: vec![1],
+                upload_hold_ms: 3_000,
+                drop_held_after_ms: 2_000,
+                faults,
+                ..cfg
+            }
         }
         // For the bases with writers' windows: the first window's writer loses
         // the chunks of its last 3 s, not up yet, with its rows still in its
