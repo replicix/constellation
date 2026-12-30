@@ -1354,6 +1354,108 @@ fn export_of_a_backup_a_little_behind_says_to_try_again() {
     kept(&f, &dir, "fs1");
 }
 
+/// A daemon answers, and is gone when it is asked to leave. What it left behind, at
+/// whatever step of a leave, is looked at before anybody retires its node: only a member can ship.
+/// (Fails before: the node was retired first, and then the store was refused.)
+#[test]
+fn export_retires_no_node_whose_daemon_ends_during_the_leave_unread() {
+    type Left = fn(&constellation_meta::Meta);
+    // What is on the disk after each step of the leave, whether the export may finish, and
+    // what a refusal says.
+    let steps: [(&str, Left, bool, &str); 7] = [
+        (
+            "before anything was shipped",
+            |meta| {
+                meta.mkdir(ROOT_INO, "acked", 0o755, 0, 0).unwrap();
+            },
+            false,
+            "2 journal rows",
+        ),
+        (
+            "before the chunks were sent",
+            |meta| {
+                let chunk = replicix_chunkfmt::ChunkHash([1; 32]);
+                meta.add_pending_upload(&chunk, 2).unwrap();
+            },
+            false,
+            "1 chunks not uploaded",
+        ),
+        (
+            "after a change was kept aside",
+            |meta| meta.keep_a_change_for_tests().unwrap(),
+            false,
+            "1 kept change(s)",
+        ),
+        ("with all of it shipped", |_| {}, true, ""),
+        (
+            "once the retirement was sent",
+            |meta| meta.kv_set_durable("leave_unsettled", "1").unwrap(),
+            true,
+            "",
+        ),
+        (
+            "before it answered",
+            |meta| meta.note_left().unwrap(),
+            true,
+            "",
+        ),
+        (
+            "once it had left, behind the log",
+            |meta| {
+                meta.wait_for_the_log_for_tests().unwrap();
+                meta.note_left().unwrap();
+            },
+            false,
+            "this one left before it had read that far",
+        ),
+    ];
+    for (step, on_disk, finishes, why) in steps {
+        let f = Fixture::new();
+        let dir = f.registered("fs");
+        let url = f.manager.entry("fs").unwrap().unwrap().s3;
+        let (store, _) = f.rt.block_on(f.manager.open(&url, None)).unwrap();
+        let store = store.inner().clone();
+        let claim = constellation_store_s3::claim_node_id(store.clone());
+        let id = f.rt.block_on(claim).unwrap();
+        let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+        meta.kv_set_durable("node_id", &id.to_string()).unwrap();
+        meta.set_node_prefix(id).unwrap();
+        on_disk(&meta);
+        let left = meta.kv_get("left").unwrap().is_some();
+        drop(meta);
+        let cut_off = || FakeDaemons::new(true, Err(ControlError::unavailable("cut off")));
+        let said = f.export("fs", false, &cut_off());
+        let node = constellation_store_s3::get_node(store.clone(), id);
+        let retired = f.rt.block_on(node).unwrap().unwrap().retired;
+        // (One that left has retired itself: nobody does it again.)
+        assert_eq!(retired, finishes && !left, "{step}: {said:?}");
+        match said {
+            Ok(_) => assert!(finishes && !dir.exists(), "{step}"),
+            Err(e) => {
+                assert!(!finishes, "{step}: {e:?}");
+                kept(&f, &dir, "fs");
+                assert!(e.message.contains(why), "{step}: {e:?}");
+                // (One that left has nothing to finish, and can't be mounted.)
+                for want in ["before its leave was finished", "Mount \"fs\""] {
+                    assert_eq!(e.message.contains(want), !left, "{step}: {want}: {e:?}");
+                }
+            }
+        }
+    }
+
+    // One that can't be read stays, and so does its node, with --force too.
+    for force in [false, true] {
+        let f = Fixture::new();
+        let dir = f.registered("fs");
+        std::fs::create_dir_all(dir.join("meta.db")).unwrap();
+        std::fs::write(dir.join("meta.db/part"), b"x").unwrap();
+        let cut_off = FakeDaemons::new(true, Err(ControlError::unavailable("cut off")));
+        let e = f.export("fs", force, &cut_off).unwrap_err();
+        assert!(e.message.contains("a damaged store"), "{e:?}");
+        kept(&f, &dir, "fs");
+    }
+}
+
 /// A dead node that still has the root lease is not retired, forced or not: nobody
 /// knows yet what ends with it. Once the lease is given back it is. (Fails before: it
 /// was retired, and its lease fenced.)

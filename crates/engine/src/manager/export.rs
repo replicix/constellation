@@ -207,15 +207,25 @@ impl Manager {
                     if lock.is_none() {
                         lock = Some(free()?);
                     }
+                    // Before the node is retired: a retired node can no longer
+                    // ship. A daemon that answered and was gone when asked to
+                    // leave may have left anything, so it is read now.
+                    let store = inspect_store(&db_path).map_err(|e| unread(name, &dir, &e))?;
+                    let has_left = store.as_ref().is_some_and(|s| s.left);
                     if !force {
-                        // Before the node is retired: a retired node can no
-                        // longer ship.
-                        if let Some(Ok(store)) = &before {
-                            refuse_losses(name, &dir, store.as_ref())?;
-                        }
+                        refuse_losses(name, &dir, store.as_ref()).map_err(|e| {
+                            if alive && !has_left {
+                                unfinished(e)
+                            } else {
+                                e
+                            }
+                        })?;
                     }
-                    let node_id = self.retire(name, &entry, &dir).await?;
-                    notes(ExportNote::Retired(node_id));
+                    // (It left, and only its answer was lost.)
+                    if !has_left {
+                        let node_id = self.retire(name, &entry, &dir).await?;
+                        notes(ExportNote::Retired(node_id));
+                    }
                 }
             }
         }
@@ -461,6 +471,14 @@ fn save_kept(name: &str) -> String {
          `constellation kept-aside {name} --export ID --to FILE` saves the content of a file \
          from one."
     )
+}
+
+/// The daemon answered, and was gone when it was asked to leave. Its node has not left.
+fn unfinished(refusal: ControlError) -> ControlError {
+    ControlError::failed(format!(
+        "the daemon ended before its leave was finished: {}",
+        refusal.message
+    ))
 }
 
 /// Refuse if anything would be lost with `store`, in `dir`.
