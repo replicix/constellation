@@ -13656,7 +13656,10 @@ renaming it leaves the new content under the temporary name.
 
 **Rejected**: comparing the name with what the change meant (a new form of the stored
 rows and of the messages: ADR-105); letting the new holder judge (it would need to know
-the whole history of the lease).
+the whole history of the lease); comparing it on the node itself once it has the lease
+again (that needs no message, but the node would have to take the lease before it asks
+what became of the change, which costs a handover per return, and the second late save
+of a name would still be kept aside).
 
 ## ADR-163: A direct request names the node it is for
 
