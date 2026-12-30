@@ -1297,6 +1297,7 @@ dependencies = [
  "replicix-upload-concurrency",
  "serde",
  "serde_json",
+ "sha2",
  "siphasher",
  "smallvec",
  "tempfile",

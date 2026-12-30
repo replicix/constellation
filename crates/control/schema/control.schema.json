@@ -5499,6 +5499,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "fingerprint": {
+          "default": "",
+          "description": "Of the entry as it is stored: another one as soon as it changes.",
+          "type": "string"
+        },
         "first": {
           "format": "uint64",
           "minimum": 0,
@@ -5594,6 +5599,44 @@
       },
       "required": [
         "entries"
+      ],
+      "type": "object"
+    },
+    "KeptAsideSaved": {
+      "description": "A kept change as the caller saw it.",
+      "properties": {
+        "fingerprint": {
+          "description": "[`KeptAsideEntry::fingerprint`].",
+          "type": "string"
+        },
+        "id": {
+          "description": "[`KeptAsideEntry::id`].",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "fingerprint"
+      ],
+      "type": "object"
+    },
+    "KeptAsideSettleParams": {
+      "description": "`node.kept_aside_save`, and `node.kept_aside_settle` once what that gave is\nsafe in a file.",
+      "properties": {
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/KeptAsideSaved"
+          },
+          "type": "array"
+        },
+        "only_copy": {
+          "default": false,
+          "description": "The caller knows that some of the content is in no file of the file\nsystem.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "changes"
       ],
       "type": "object"
     },
@@ -13864,6 +13907,28 @@
         "$ref": "#/$defs/StreamEnd"
       },
       "streaming": "chunks"
+    },
+    "node.kept_aside_save": {
+      "min_role": "admin",
+      "mutating": false,
+      "params": {
+        "$ref": "#/$defs/KeptAsideSettleParams"
+      },
+      "result": {
+        "$ref": "#/$defs/StreamEnd"
+      },
+      "streaming": "chunks"
+    },
+    "node.kept_aside_settle": {
+      "min_role": "admin",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/KeptAsideSettleParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Ack"
+      },
+      "streaming": "none"
     },
     "node.leave": {
       "min_role": "admin",

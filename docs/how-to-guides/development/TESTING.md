@@ -4425,6 +4425,24 @@ Late changes ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-
 | `unread_is_late` | a failed read counts as late | `a_change_waits_while_its_origin_cannot_be_read` |
 | `late_blocks_others` | a late change holds up replays of other files | `a_late_change_does_not_hold_up_other_files` |
 
+`kept-aside --settled` ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)):
+
+| Planted fault | What it does | Test that fails |
+|---|---|---|
+| `removed_first` | the change goes before the file has its name | `a_stop_between_the_file_and_the_removal_loses_nothing` |
+| `not_compared` | the removal does not compare the change with what was saved | `a_change_that_is_not_what_was_saved_stays` |
+| `one_by_one` | the changes before one that is refused are removed | `a_change_that_is_not_what_was_saved_stays` |
+| `no_question` | content that no file has needs no word | `content_that_no_file_has_needs_a_word_and_is_saved` |
+| `content_skipped` | content that can't be read is left out | `content_that_cannot_be_read_keeps_its_change` |
+| `queued_write_ignored` | a change that a queued write needs goes | `a_change_that_a_queued_write_needs_stays` |
+| `cut_off_is_whole` | an archive without its end counts as whole | `an_archive_that_is_cut_off_removes_nothing` |
+| `pod_is_a_place` | a file may be made in a pod | `a_file_is_made_only_where_it_lasts` |
+| `any_checksum` | the checksum of the archive is not compared | `changes_go_for_the_checksum_of_their_archive` |
+| `goes_alone` | the change that makes a file goes without those about it | `a_change_that_another_ones_name_rests_on_goes_with_it` |
+| `not_read_back` | the file is not read back | `a_file_that_does_not_read_back_gets_no_name` |
+| `held_is_named` | a deleted file that something still holds counts as named | `a_deleted_file_that_is_still_held_names_nothing` |
+| `order_counts` | the archive follows the order of the ids in the call | `changes_go_for_the_checksum_of_their_archive` |
+
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 
 The requirement: under CPU starvation, scheduling delays, process pauses,

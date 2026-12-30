@@ -16,6 +16,7 @@ use constellation_control::proto::types as api;
 use constellation_control::proto::{ControlError, ErrorKind};
 use constellation_fs_core::cache::DiskCache;
 use constellation_fs_core::manifest::{decode_chunk_list, ChunkInfo, Manifest};
+use constellation_meta::{MetaError, StoredChange};
 use constellation_store_s3::ChunkStore;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -135,26 +136,17 @@ impl Looks {
 /// How long one listing asks the bucket for the contents of kept changes.
 const KEPT_CONTENTS_WITHIN: Duration = Duration::from_secs(10);
 
-/// [`api::KeptAsideEntry::contents`] of a change with `records`.
+/// [`api::KeptAsideEntry::contents`] of a change that writes `manifests`.
 pub(super) async fn kept_contents(
     store: &ChunkStore,
     cache: &DiskCache,
-    records: &[constellation_meta::LogRecord],
+    manifests: &[&[u8]],
     deadline: tokio::time::Instant,
 ) -> &'static str {
-    let manifests: Vec<&[u8]> = records
-        .iter()
-        .filter_map(|r| match r {
-            constellation_meta::LogRecord::WriteManifest { manifest, .. } => {
-                Some(manifest.as_slice())
-            }
-            _ => None,
-        })
-        .collect();
     if manifests.is_empty() {
         return "";
     }
-    match tokio::time::timeout_at(deadline, where_are(store, cache, &manifests)).await {
+    match tokio::time::timeout_at(deadline, where_are(store, cache, manifests)).await {
         Ok(Ok(Contents::InBucket)) => "in S3",
         Ok(Ok(Contents::Here)) => "not in S3, on this node's disk",
         Ok(Ok(Contents::Elsewhere)) => {
@@ -474,32 +466,24 @@ impl EngineControl {
 
     /// `node.kept_aside`.
     pub(crate) fn kept_aside(&self) -> Result<api::KeptAsideList, ControlError> {
-        let entries = self
-            .meta
-            .kept_aside()
-            .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?;
+        let unreadable =
+            |e: MetaError| ControlError::failed(format!("reading the kept changes: {e}"));
         let deadline = tokio::time::Instant::now() + KEPT_CONTENTS_WITHIN;
-        let entries: Vec<_> = entries
-            .into_iter()
-            .map(|e| {
-                let records = self
-                    .meta
-                    .kept_aside_records(&e.id)
-                    .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?
-                    .unwrap_or_default();
-                let contents = self.rt.block_on(kept_contents(
-                    &ChunkStore::new(self.store.clone()),
-                    &self.cache,
-                    &records,
-                    deadline,
-                ));
-                Ok((e, contents))
-            })
-            .collect::<Result<_, ControlError>>()?;
-        let entries = entries
-            .into_iter()
-            .map(|(e, contents)| api::KeptAsideEntry {
-                contents: contents.to_owned(),
+        let contents = |change: &StoredChange| {
+            let manifests: Vec<_> = (change.manifests().iter()).map(|c| c.manifest).collect();
+            let store = ChunkStore::new(self.store.clone());
+            let found = kept_contents(&store, &self.cache, &manifests, deadline);
+            self.rt.block_on(found).to_owned()
+        };
+        let mut entries = Vec::new();
+        for e in self.meta.kept_aside().map_err(unreadable)? {
+            // (One that the log has shown since is gone.)
+            let Some(change) = self.meta.stored_change(&e.id).map_err(unreadable)? else {
+                continue;
+            };
+            entries.push(api::KeptAsideEntry {
+                contents: contents(&change),
+                fingerprint: change.fingerprint(),
                 id: e.id,
                 kept_on: self.node_id,
                 origin: e.origin,
@@ -511,27 +495,25 @@ impl EngineControl {
                 refused: e.refused,
                 changes: e.changes,
             });
+        }
         // A change of this node's queue that must not run any more: the operation alone.
-        let set_aside = (self.meta.replays_set_aside())
-            .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?
-            .into_iter()
-            .map(|(rid, _, refusal)| api::KeptAsideEntry {
-                id: format!("{}.{}.{}", rid.node, rid.incarnation, rid.seq),
+        for change in self.meta.stored_set_aside().map_err(unreadable)? {
+            entries.push(api::KeptAsideEntry {
+                contents: contents(&change),
+                fingerprint: change.fingerprint(),
                 kept_on: self.node_id,
-                origin: Some(rid.node),
-                at_ms: refusal.ts_unix.saturating_mul(1_000),
+                origin: change.origin(),
+                at_ms: change.since().saturating_mul(1_000),
                 refused: true,
-                changes: vec![refusal.reason],
+                changes: change.reasons(),
+                id: change.id,
                 ..api::KeptAsideEntry::default()
             });
-        let entries = entries.chain(set_aside);
-        let not_yet_judged = self
-            .meta
-            .kept_aside_waiting()
-            .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?;
+        }
+        let not_yet_judged = self.meta.kept_aside_waiting().map_err(unreadable)?;
         Ok(api::KeptAsideList {
             not_yet_judged,
-            entries: entries.collect(),
+            entries,
         })
     }
 
@@ -542,16 +524,14 @@ impl EngineControl {
         id: &str,
         ino: Option<u64>,
     ) -> Result<Vec<u8>, ControlError> {
-        let records = self
+        let change = self
             .meta
-            .kept_aside_records(id)
+            .stored_change(id)
             .map_err(|e| ControlError::failed(format!("reading the kept changes: {e}")))?
             .ok_or_else(|| ControlError::not_found(format!("no kept change {id}")))?;
         let mut files = std::collections::BTreeMap::new();
-        for record in records {
-            if let constellation_meta::LogRecord::WriteManifest { ino, manifest, .. } = record {
-                files.insert(ino, manifest);
-            }
+        for content in change.manifests() {
+            files.insert(content.ino, content.manifest.to_vec());
         }
         if let Some(ino) = ino {
             return files.remove(&ino).ok_or_else(|| {

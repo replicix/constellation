@@ -156,6 +156,7 @@ mod recent_prune_tests;
 pub mod remote;
 mod scratch;
 pub(crate) mod scratch_publish;
+pub mod settle;
 pub mod ship_gate;
 pub(crate) mod snapshot;
 pub mod spec;

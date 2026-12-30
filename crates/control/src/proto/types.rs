@@ -4553,6 +4553,29 @@ pub struct KeptAsideEntry {
     /// The entry itself holds names and records only.
     #[serde(default)]
     pub contents: String,
+    /// Of the entry as it is stored: another one as soon as it changes.
+    #[serde(default)]
+    pub fingerprint: String,
+}
+
+/// A kept change as the caller saw it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptAsideSaved {
+    /// [`KeptAsideEntry::id`].
+    pub id: String,
+    /// [`KeptAsideEntry::fingerprint`].
+    pub fingerprint: String,
+}
+
+/// `node.kept_aside_save`, and `node.kept_aside_settle` once what that gave is
+/// safe in a file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptAsideSettleParams {
+    pub changes: Vec<KeptAsideSaved>,
+    /// The caller knows that some of the content is in no file of the file
+    /// system.
+    #[serde(default)]
+    pub only_copy: bool,
 }
 
 /// `node.kept_aside`.

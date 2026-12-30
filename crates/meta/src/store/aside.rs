@@ -10,8 +10,8 @@
 //! tail's) goes through [`discard_tx`], which says why ([`Why`]) and moves
 //! the row here, in the same transaction, unless the log shows the change.
 //! (`every_removal_of_a_stored_row_is_judged` keeps it so.) Nothing applies
-//! these entries, and nothing but the log showing the change removes one: an
-//! operator lists them and writes a file's content out to a new one.
+//! these entries. One goes when the log shows the change, or when an operator has
+//! it in a file and removes it by its id ([`super::settle`]).
 //!
 //! "May have been answered": a node does not remember that across a restart.
 //! An entry can be momentary (an older tail judged before the claim's re-ship
@@ -243,15 +243,15 @@ pub(crate) fn discard_delegate_tx(
 
 /// One row kept aside.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Entry {
+pub(super) struct Entry {
     /// The lease epoch of the copy the row was in.
     epoch: u64,
-    at_ms: i64,
+    pub(super) at_ms: i64,
     /// The log refused a request the row says was executed.
     refused: bool,
     /// A drop in the log names the row's number or request, and that does not settle it.
     despite_drop: bool,
-    row: MemberTx,
+    pub(super) row: MemberTx,
 }
 
 /// What the log says of a row.
@@ -307,8 +307,18 @@ fn drop_says(
     drop_says_tx(r, meta, (epoch, row.tx.first), row.rid, &row.tx.records)
 }
 
-fn id_of(key: &[u8]) -> String {
+pub(super) fn id_of(key: &[u8]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The key that `id` names, if it is one of [`id_of`].
+pub(super) fn key_of(id: &str) -> Option<Vec<u8>> {
+    let digits = |pair: &[u8]| {
+        let pair = std::str::from_utf8(pair).ok()?;
+        u8::from_str_radix(pair, 16).ok()
+    };
+    let key: Vec<u8> = id.as_bytes().chunks(2).map(digits).collect::<Option<_>>()?;
+    (id_of(&key) == id).then_some(key)
 }
 
 fn now_ms() -> i64 {
@@ -372,7 +382,7 @@ fn users_change(record: &LogRecord) -> bool {
 }
 
 /// The requests the row says it executed.
-fn rids(row: &MemberTx) -> impl Iterator<Item = Rid> + '_ {
+pub(super) fn rids(row: &MemberTx) -> impl Iterator<Item = Rid> + '_ {
     row.tx.records.iter().filter_map(|r| match r {
         LogRecord::Completed { rid } => Some(*rid),
         _ => None,
@@ -543,7 +553,7 @@ fn one_entry_per_request_tx(
 }
 
 /// Remove the entry at `key`, its request's key with it.
-fn remove_entry_tx(
+pub(super) fn remove_entry_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
     key: &[u8],
@@ -663,9 +673,9 @@ pub(crate) fn note_answered_tx(
 }
 
 /// Files and folders by the change that makes them: the parent and the name.
-type Made<'a> = HashMap<Ino, (Ino, &'a str)>;
+pub(super) type Made<'a> = HashMap<Ino, (Ino, &'a str)>;
 
-fn made_by<'a>(records: impl IntoIterator<Item = &'a LogRecord>) -> Made<'a> {
+pub(super) fn made_by<'a>(records: impl IntoIterator<Item = &'a LogRecord>) -> Made<'a> {
     let name = |record: &'a LogRecord| match record {
         LogRecord::Mkdir {
             parent, name, ino, ..
@@ -971,6 +981,12 @@ impl Meta {
             .iter()
             .map(|(k, e)| self.shown(k, e, &made))
             .collect()
+    }
+
+    /// What `entry` does, for a person.
+    pub(super) fn changes_named(&self, entry: &Entry) -> Vec<String> {
+        let records = &entry.row.tx.records;
+        self.aside_changes(records, &made_by(records))
     }
 
     fn shown(&self, key: &[u8], e: &Entry, made: &Made) -> Result<KeptAside, MetaError> {

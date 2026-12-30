@@ -16,7 +16,8 @@
 use super::{blocking, EngineControl};
 use bytes::Bytes;
 use constellation_control::methods::{
-    BrowseRead, EventsSubscribe, NodeKeptAsideExport, NodeLogsTail, StatsSubscribe,
+    BrowseRead, EventsSubscribe, NodeKeptAsideExport, NodeKeptAsideSave, NodeLogsTail,
+    StatsSubscribe,
 };
 use constellation_control::proto::types::{ControlEvent, StatsSample, StatusReport};
 use constellation_control::proto::{ControlError, JsonValue};
@@ -486,6 +487,33 @@ pub(super) fn register_kept_aside_export(r: &mut Router, svc: &Arc<EngineControl
             tokio::task::spawn_blocking(move || {
                 let sent = browser.export(&manifest, |bytes| tx.blocking_send(Ok(bytes)).is_ok());
                 if let Err(e) = sent {
+                    let _ = tx.blocking_send(Err(e));
+                }
+            });
+            Ok(stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            }))
+        }
+    });
+}
+
+pub(super) fn register_kept_aside_save(r: &mut Router, svc: &Arc<EngineControl>) {
+    let svc = svc.clone();
+    r.register_chunks::<NodeKeptAsideSave, _, _, _>(move |ctx, p| {
+        let svc = svc.clone();
+        let principal = ctx.principal.clone();
+        async move {
+            // (A refusal is the call's answer, not the end of a stream.)
+            svc.to_settle(&p)?;
+            let browser = svc.browser(&principal)?;
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, ControlError>>(4);
+            tokio::task::spawn_blocking(move || {
+                let export = |manifest: &[u8], sink: &mut dyn FnMut(Bytes) -> bool| {
+                    browser.export(manifest, sink)
+                };
+                // (An empty piece would end the stream early.)
+                let send = |bytes: Bytes| bytes.is_empty() || tx.blocking_send(Ok(bytes)).is_ok();
+                if let Err(e) = svc.save_kept_aside(&p, export, send) {
                     let _ = tx.blocking_send(Err(e));
                 }
             });

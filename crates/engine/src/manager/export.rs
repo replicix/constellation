@@ -427,7 +427,10 @@ fn holds_for_nobody(name: &str, dir: &Path, held: &UnshippedReport) -> ControlEr
         );
     }
     said += &match held.not_yet_judged {
-        0 => format!(" Then `constellation export {name} --force` deletes them for good"),
+        0 => format!(
+            " Then `constellation kept-aside {name} --settled ID... --to FILE` takes them off the \
+             list, or `constellation export {name} --force` deletes them for good"
+        ),
         // (No word of --force: on a healthy node they are gone in a moment.)
         n => format!(
             " {n} change(s) in {dir} are in the bucket, as another node says, and this node has \

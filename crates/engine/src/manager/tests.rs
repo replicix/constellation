@@ -1184,6 +1184,13 @@ fn export_keeps_a_store_with_an_operation_set_aside() {
     assert!(e.message.contains("1 operation(s) set aside"), "{e:?}");
     let node = constellation_store_s3::get_node(store, id);
     assert!(!f.rt.block_on(node).unwrap().unwrap().retired);
+
+    // Once that is dealt with, it goes without `--force`.
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.settle_all_for_tests().unwrap();
+    drop(meta);
+    f.export("fs", false, &gone()).unwrap();
+    assert!(!dir.exists());
 }
 
 /// `--force` names what it deletes of a mounted one too, before it does. (Fails

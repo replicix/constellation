@@ -138,6 +138,14 @@ fn a_kept_change_is_exported_from_the_store_alone() {
     // (The write that made them is still cached here.)
     let contents = listed["entries"][0]["contents"].as_str().unwrap();
     assert!(contents.starts_with("not in S3"), "{listed}");
+
+    // A row that was kept goes like any other, and with it what it counted for.
+    let named = json!({"changes": [{
+        "id": id, "fingerprint": listed["entries"][0]["fingerprint"],
+    }], "only_copy": true});
+    call(&f, "node.kept_aside_settle", named);
+    assert_eq!(f.svc.meta.kept_aside_count().unwrap(), 0);
+    assert!(f.svc.meta.stored_change(&id).unwrap().is_none());
 }
 
 /// A late delete that must not run any more is listed and counted by its id, with the

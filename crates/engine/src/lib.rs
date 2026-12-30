@@ -75,6 +75,7 @@ mod recovery;
 pub mod registry;
 pub mod reintegrate;
 mod s3_proof;
+pub mod savefile;
 pub mod scan;
 mod ship_gate;
 pub mod shipper;

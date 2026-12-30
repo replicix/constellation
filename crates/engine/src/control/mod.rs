@@ -52,6 +52,7 @@ mod fs;
 mod lifecycle;
 mod ops;
 mod service;
+pub mod settled;
 pub mod snapsched;
 mod snapspace;
 mod streams;
@@ -66,6 +67,8 @@ mod kept_aside_tests;
 mod parity_tests;
 #[cfg(test)]
 mod ping_tests;
+#[cfg(test)]
+mod settled_tests;
 #[cfg(test)]
 pub(crate) mod snapsched_tests;
 #[cfg(test)]
@@ -672,6 +675,8 @@ pub fn register(r: &mut Router, svc: &Arc<EngineControl>) {
     unary::<NodeUnshipped>(r, svc, |s, _, _| s.unshipped());
     unary::<NodeKeptAside>(r, svc, |s, _, _| s.kept_aside());
     streams::register_kept_aside_export(r, svc);
+    streams::register_kept_aside_save(r, svc);
+    unary::<NodeKeptAsideSettle>(r, svc, |s, _, p| s.settle_kept_aside(&p));
     unary::<NodeReintegrate>(r, svc, |s, _, _| ack(s.reintegrate()));
     unary::<NodeLeave>(r, svc, |s, _, p| ack(s.leave(p.node_id, p.force)));
     unary::<NodeSetWriteMode>(r, svc, |s, _, p| ack(s.set_write_mode(&p.mode)));

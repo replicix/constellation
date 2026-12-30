@@ -677,13 +677,13 @@ pub struct CopyWithZeros {
 const COPY_ZEROS_PREFIX: &str = "copy_zeros/";
 
 /// The `local` rows of [`Meta::set_replay_aside`].
-const SET_ASIDE_PREFIX: &str = "set_aside:";
+pub(super) const SET_ASIDE_PREFIX: &str = "set_aside:";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct QueuedReplay {
-    rid: Rid,
-    op: MutateOp,
-    refused: Option<Refusal>,
+pub(super) struct QueuedReplay {
+    pub(super) rid: Rid,
+    pub(super) op: MutateOp,
+    pub(super) refused: Option<Refusal>,
     /// Plan 30 §M9: another node's op, stranded here as pre-S3 streamed
     /// speculation. Queued so reads of its keys wait until the successor
     /// (which re-ships it, or dedups its replay) settles it; a refusal

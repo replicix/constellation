@@ -3701,6 +3701,14 @@ mod tests {
         let e = said.unwrap_err();
         let want = "1 operation(s) set aside";
         assert!(e.message.contains(want), "{}", e.message);
+
+        // Once that is dealt with, nothing keeps it.
+        let kept = identities.join(&entries(&identities)[0]);
+        let meta = constellation_meta::Meta::open(kept.join("meta.db")).unwrap();
+        meta.settle_all_for_tests().unwrap();
+        drop(meta);
+        plugin.sweep_spent().await;
+        assert!(entries(&identities).is_empty());
     }
 
     fn entries(dir: &std::path::Path) -> Vec<String> {

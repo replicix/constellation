@@ -428,6 +428,25 @@ numbers are in `unshipped`.
 S3 (check `spool.last_ship_error`). `spool.conflicts` above 0 means two
 writers raced without a lease and is worth reporting.
 
+**Kept changes of an engine** ([what they are](../reference/features/durability-and-failover.md#kept-changes);
+while there are any, the pod and its state stay). A file in the pod goes with the pod,
+so `--settled` makes none there. Once you have dealt with a change, save it outside the
+pod, and not on this file system. Then remove it with the checksum of the file that you
+have:
+
+```bash
+E="kubectl -n constellation-csi exec <engine-pod> -c engine -- \
+    constellation kept-aside pool --state-dir /var/lib/constellation/state"
+$E
+$E --settled <id>... --to - > kept.tar
+tar -tf kept.tar
+sync kept.tar
+$E --settled <id>... --saved "$(sha256sum < kept.tar | cut -d' ' -f1)"
+```
+
+The daemon makes the archive again and removes the changes only if its checksum is the
+same. If it is not, the file is not whole or something changed since: write it again.
+
 **Who did what** (the engine's control audit log, one JSON line per call,
 naming the caller and the PV it was about):
 

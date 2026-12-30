@@ -230,6 +230,9 @@ fn params_for(name: &str, root_view: u64, backend_dir: &str) -> Value {
         "browse.readdir" | "browse.inspect" | "browse.stat" => json!({"path": "/"}),
         "browse.read" => json!({"path": "/f"}),
         "node.kept_aside_export" => json!({"id": "1:1:1-1"}),
+        "node.kept_aside_save" | "node.kept_aside_settle" => {
+            json!({"changes": [{"id": "9.9.9", "fingerprint": ""}]})
+        }
         "browse.write" => {
             json!({"path": "/f", "data": "cGFyaXR5", "create": true, "truncate": true})
         }
@@ -379,6 +382,13 @@ async fn over_socket(client: &Client, m: &MethodInfo, params: Value) -> Outcome 
                 "node.logs.tail" => {
                     let p = serde_json::from_value(params).unwrap();
                     match client.call_chunks::<NodeLogsTail>(p).await {
+                        Ok(s) => s.collect_bytes().await,
+                        Err(e) => Err(e),
+                    }
+                }
+                "node.kept_aside_save" => {
+                    let p = serde_json::from_value(params).unwrap();
+                    match client.call_chunks::<NodeKeptAsideSave>(p).await {
                         Ok(s) => s.collect_bytes().await,
                         Err(e) => Err(e),
                     }

@@ -18,7 +18,9 @@ mod umount;
 
 // Plan 31 C3: the engine modules live in `constellation-engine`; importing
 // them here keeps every `crate::<module>::…` path in this crate as it was.
+use constellation_engine::control::settled;
 use constellation_engine::manager::{self, Manager};
+use constellation_engine::savefile::NewFile;
 use constellation_engine::{
     atime, backend, cto, doctor, e2e_pin, fsck, gc, lease, locks, log_buffer, logcheck, registry,
     shipper, target, writeback,
@@ -377,6 +379,7 @@ enum Command {
     /// List the kept changes of this node: not in the shared log, though
     /// the program that made them may have been told they succeeded. With
     /// `--export`, write the content one of them gave a file to a new file.
+    /// With `--settled`, take changes off the list that you have dealt with.
     /// Nothing here runs a change again. Keep the state directory while there
     /// are any.
     KeptAside {
@@ -385,11 +388,33 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// The `id` of the change to export.
-        #[arg(long, requires = "to")]
+        #[arg(long, requires = "to", group = "what")]
         export: Option<String>,
-        /// The file to create. It must not exist.
-        #[arg(long, requires = "export")]
+        /// The `id`s of changes that are put right, or are not wanted. Each is
+        /// written in full, with the content it had, to a tar archive (`--to`),
+        /// and is removed from this node when that is synced and read back.
+        /// If one of them changed meanwhile, none is removed.
+        #[arg(long, value_name = "ID", num_args = 1.., requires = "where", group = "what")]
+        settled: Vec<String>,
+        /// The file to create. It must not exist. With `--settled`, it can't be
+        /// on constellation, in memory, in a pod or in the node's state directory;
+        /// `-` writes the archive to standard output, and nothing is removed.
+        #[arg(long, requires = "what", group = "where")]
         to: Option<PathBuf>,
+        /// With `--settled`, after `--to -`: remove the changes, whose archive has
+        /// this checksum where it is now. Take it from that file (`sha256sum`).
+        #[arg(
+            long,
+            value_name = "SHA256",
+            requires = "settled",
+            conflicts_with = "export",
+            group = "where"
+        )]
+        saved: Option<String>,
+        /// With `--settled`: some of the content is in no file of the file system,
+        /// and the archive may be its only copy.
+        #[arg(long, requires = "settled")]
+        only_copy: bool,
         /// Which file, where the change wrote more than one.
         #[arg(long, requires = "export")]
         ino: Option<u64>,
@@ -1264,10 +1289,42 @@ enum FsSetting {
     },
 }
 
-/// Shared boilerplate for the many control commands that take
-/// `TARGET [--state-dir DIR]`: load the registry, resolve `target`
-/// against it, then resolve the effective state dir (explicit wins,
-/// else the registry, else an error naming what's missing).
+/// `kept-aside --settled`.
+async fn settle_kept_aside(
+    dir: &Path,
+    ids: &[String],
+    only_copy: bool,
+    to: Option<&Path>,
+    saved: Option<&str>,
+) -> Result<()> {
+    let removed = match (to, saved) {
+        (Some(to), _) if to == Path::new("-") => {
+            let client = control::connect(dir).await?;
+            settled::send(&client, ids, only_copy, &mut std::io::stdout().lock()).await?;
+            eprintln!(
+                "Nothing is removed yet. Run `sha256sum` on the file that has the archive now, and \
+                 give what it prints with --saved instead of --to"
+            );
+            return Ok(());
+        }
+        (Some(to), _) => {
+            let file = NewFile::create(to, dir)?;
+            let client = control::connect(dir).await?;
+            let (file, removed) =
+                settled::settle(&client, ids, only_copy, file, |_| Ok(())).await?;
+            println!("{}", file.display());
+            removed
+        }
+        (None, Some(saved)) => {
+            let client = control::connect(dir).await?;
+            settled::settle_saved(&client, ids, only_copy, saved).await?
+        }
+        (None, None) => bail!("--settled needs --to or --saved"),
+    };
+    println!("{removed}");
+    Ok(())
+}
+
 /// Write an export to `to`, which this creates: an existing file is refused.
 /// A file not written to its end is removed again.
 async fn export_kept_aside(
@@ -1303,6 +1360,10 @@ async fn export_kept_aside(
     written
 }
 
+/// Shared boilerplate for the many control commands that take
+/// `TARGET [--state-dir DIR]`: load the registry, resolve `target`
+/// against it, then resolve the effective state dir (explicit wins,
+/// else the registry, else an error naming what's missing).
 fn resolve_target(
     target: &impl RawTarget,
     state_dir: Option<PathBuf>,
@@ -2083,10 +2144,18 @@ fn run() -> Result<()> {
             target,
             state_dir,
             export,
+            settled,
             to,
+            saved,
+            only_copy,
             ino,
         } => {
             let (_, dir) = resolve_target(&target, state_dir)?;
+            if !settled.is_empty() {
+                let to = to.as_deref();
+                let settle = settle_kept_aside(&dir, &settled, only_copy, to, saved.as_deref());
+                return rt.block_on(settle);
+            }
             match export.zip(to) {
                 None => ctl::<cm::NodeKeptAside>(&rt, &dir, Default::default(), |l| {
                     if l.not_yet_judged > 0 {

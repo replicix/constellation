@@ -13359,7 +13359,9 @@ node's state directory must be kept while it holds any: every place that
 deletes one (the CSI plugin, `fs export`, a replica no node claimed) counts
 them as content of the store, and `--force` or the forced-delete annotation
 remain the operator's own decision. They do not hold up an unmount or a leave.
-No command removes one yet. A node that has left runs no daemon, so its list
+An operator removes entries by their ids with `kept-aside --settled`, once the command
+has each in full in a file outside constellation
+([ADR-152](#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)). A node that has left runs no daemon, so its list
 cannot be read until a later version; keep its folder. This does not stop a
 change being lost from the log: it keeps it on the node it was on. Changes of a
 node's own that its power loss destroyed are not covered, nor is a node that
@@ -13653,6 +13655,17 @@ do by hand.
 takeover by another node, these changes no longer finish by themselves, even where
 nobody has touched the name. A program that saves by writing a temporary file and
 renaming it leaves the new content under the temporary name.
+
+While a node keeps one, `export` is refused without `--force` and the Kubernetes plugin
+keeps the node's pod and folder. So `kept-aside --settled ID... --to FILE` removes the
+ones that an operator has dealt with, of these and of the
+[kept changes](#adr-140-a-change-the-log-does-not-have-is-kept-on-the-node-that-had-it).
+The file is written first, in full, and is synced and read back. The removal compares
+the stored bytes with what was saved, so a change that came to the list meanwhile, or
+that the log has said something about, stays. There is no form for all of them, and no
+way around content that can't be read. In a pod no file lasts, and the removal of the
+last kept change is what lets the plugin delete the pod: there the archive goes to
+standard output, and a second call removes the changes for the checksum of what arrived.
 
 **Rejected**: comparing the name with what the change meant (a new form of the stored
 rows and of the messages: ADR-105); letting the new holder judge (it would need to know

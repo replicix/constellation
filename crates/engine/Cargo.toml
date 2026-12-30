@@ -41,6 +41,9 @@ object_store.workspace = true
 postcard.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+# `kept-aside --saved`: the checksum that `sha256sum` prints (the version the
+# harness has).
+sha2 = "0.11"
 toml.workspace = true
 tokio.workspace = true
 futures.workspace = true

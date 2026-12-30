@@ -39,7 +39,7 @@
 //! |---|---|---|
 //! | reads, listings, browsing | viewer | `node.ping/status/logs.tail/logs.flush/ops`, `*.list*`, `snapshot.refs/resolve/reclaim/space`, `snapshot.policy.check/simulate/list/show`, `snapshot.sched.status`, `quota.get`, `browse.readdir/inspect/stat/read`, `view.stats`, `peers.list`, `stats.subscribe`, `events.subscribe` |
 //! | node-local mutation (and probes that write to the backend) | operator | `pin.add/remove`, `designation.offline/online/delegate/undelegate`, `sticky.release`, `node.reintegrate/set_write_mode/doctor`, `snapshot.create`, `snapshot.hold`, `snapshot.space.verify` (a heavy read-only probe), `clone.create`, `cache.prune`, `browse.write/mkdir/rename/xattr`, `fs.doctor` |
-//! | destructive or cluster-wide | admin | `node.leave/handoff/lifecycle/kept_aside_export`, `prune.run`, `gc.run`, `fsck.run`, `snapshot.delete/delete_many`, `snapshot.policy.set/remove/pause`, `snapshot.sched.run`, `locks.*`, `repair.abandon`, `quota.set`, `view.mount/unmount`, `browse.delete`, `fs.create/import/export/passwd/unlock` |
+//! | destructive or cluster-wide | admin | `node.leave/handoff/lifecycle/kept_aside_export/kept_aside_save/kept_aside_settle`, `prune.run`, `gc.run`, `fsck.run`, `snapshot.delete/delete_many`, `snapshot.policy.set/remove/pause`, `snapshot.sched.run`, `locks.*`, `repair.abandon`, `quota.set`, `view.mount/unmount`, `browse.delete`, `fs.create/import/export/passwd/unlock` |
 //!
 //! `fsck.run` is admin although a dry run only reads: one method, one role,
 //! and the same method repairs. `browse.xattr` is
@@ -202,6 +202,16 @@ define_methods! {
     /// file permission is asked.
     NodeKeptAsideExport { name: "node.kept_aside_export", role: Admin, mutating: false,
         stream: Chunks, params: KeptAsideExportParams, result: StreamEnd }
+    /// A tar archive with the kept changes that are named, each in full with the
+    /// content it wrote: what is to be in a file before they are removed. Admin:
+    /// no file permission is asked.
+    NodeKeptAsideSave { name: "node.kept_aside_save", role: Admin, mutating: false,
+        stream: Chunks, params: KeptAsideSettleParams, result: StreamEnd }
+    /// Delete the kept changes that are named for good, if each still has the
+    /// fingerprint it is named with. That proves only that the caller saw the
+    /// change, not that it is saved anywhere: to see to that is the caller's part.
+    NodeKeptAsideSettle { name: "node.kept_aside_settle", role: Admin, mutating: true,
+        stream: None, params: KeptAsideSettleParams, result: Ack }
     /// Replay this node's stranded journal against the shared log.
     NodeReintegrate { name: "node.reintegrate", role: Operator, mutating: true, stream: None,
         params: Empty, result: Ack }
@@ -601,12 +611,12 @@ mod tests {
         assert_eq!(unique.len(), METHODS.len(), "duplicate method names");
         assert_eq!(
             METHODS.len(),
-            79,
+            81,
             "36 old methods + 21 new ones + snapshot.hold + snapshot.policy.check/simulate \
              + snapshot.policy.list/show/set/remove/pause \
              + snapshot.resolve/delete_many + snapshot.sched.status/run \
              + snapshot.reclaim/space/space.verify + node.logs.flush + repair.abandon \
-             + sticky.release + node.unshipped + node.kept_aside(_export) \
+             + sticky.release + node.unshipped + node.kept_aside(_export/_save/_settle) \
              + locks.drop_held_preview"
         );
         for m in METHODS {

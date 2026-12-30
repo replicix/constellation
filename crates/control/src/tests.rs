@@ -2331,6 +2331,7 @@ fn stub_router() -> Router {
         NodeStatus,
         NodeUnshipped,
         NodeKeptAside,
+        NodeKeptAsideSettle,
         NodeReintegrate,
         NodeLeave,
         NodeSetWriteMode,
@@ -2403,7 +2404,12 @@ fn stub_router() -> Router {
         FsUnlock,
     );
     stub_events!(StatsSubscribe, EventsSubscribe);
-    stub_chunks!(NodeLogsTail, BrowseRead, NodeKeptAsideExport);
+    stub_chunks!(
+        NodeLogsTail,
+        BrowseRead,
+        NodeKeptAsideExport,
+        NodeKeptAsideSave
+    );
     router
 }
 
@@ -2429,6 +2435,7 @@ fn sample_params(name: &str) -> serde_json::Value {
         "designation.delegate" => json!({"path": "/p", "node": 2}),
         "node.set_write_mode" => json!({"mode": "back"}),
         "node.kept_aside_export" => json!({"id": "00"}),
+        "node.kept_aside_save" | "node.kept_aside_settle" => json!({"changes": []}),
         "node.leave" | "gc.run" | "fsck.run" | "prune.run" | "cache.prune" | "quota.set"
         | "view.list" | "view.stats" | "snapshot.list" | "node.ops" | "node.handoff"
         | "stats.subscribe" | "events.subscribe" | "fs.doctor" => json!({}),
@@ -2510,6 +2517,11 @@ async fn socket_outcome(client: &Client, name: &str, params: serde_json::Value) 
                     id: "00".into(),
                     ..Default::default()
                 })
+                .await
+        ),
+        "node.kept_aside_save" => first_err!(
+            client
+                .call_chunks::<NodeKeptAsideSave>(KeptAsideSettleParams::default())
                 .await
         ),
         "browse.read" => first_err!(

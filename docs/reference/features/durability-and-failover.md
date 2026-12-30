@@ -2071,8 +2071,7 @@ An entry can also be no loss: the file system may have the change already.
   again. After a rename the new content is still under the old name, for example
   under a program's temporary name. The entry names both paths and what is left to
   do. The next `fsync` of an open file it concerns ends with `EIO`.
-- **Keep the state directory** of the node while it holds any. No command
-  clears them yet.
+- **Keep the state directory** of the node while it holds any.
 - `constellation kept-aside <fs>` lists them: operation and path, the mode, owner,
   size and times that were set (a time as `touch -d` takes it), the node that
   made the change and the node that keeps it, and the size of the entry.
@@ -2084,7 +2083,19 @@ An entry can also be no loss: the file system may have the change already.
 - `constellation kept-aside <fs> --export <id> --to <new file>` writes a file's
   content as the change had it (`--ino` if the change wrote several files). The
   content must still be in the bucket or in this node's cache.
-- Both need the node's daemon. After a `leave`, which prints the list before it
+- `constellation kept-aside <fs> --settled <id>... --to <new file>` takes changes off
+  the list, by their ids only: those that you have made again, or do not want. It
+  writes each of them in full, with the content it had, to a tar archive (one folder
+  for each id: `change.json` and the contents), syncs it and reads it back, and only then
+  removes them. If the archive can't be written, or one of the changes is not what was
+  saved any more, none is removed. The archive can't be on constellation, in memory or in the
+  node's state directory. Content that no file has now needs `--only-copy` as well: the
+  archive may be its only copy. A change that can't be read, or whose content can't be, or that a
+  queued write still needs, can't be removed; one that makes a file or directory goes
+  only together with those that are about it (the message names them). In a Kubernetes
+  pod it takes [two calls](../../how-to-guides/kubernetes-csi.md). The daemon's log names each change
+  that was removed.
+- All of these need the node's daemon. After a `leave`, which prints the list before it
   ends, keep the folder; reading it without a daemon comes with a later version.
 - Compare with the file system and make again what is missing. Nothing does it
   for you.

@@ -115,6 +115,7 @@ pub use store::read_faults::{
     run_before_read_on_this_thread_for_tests,
 };
 pub use store::remote::{PendingFile, RemoteBlockers};
+pub use store::settle::{NotSettled, StoredChange};
 pub use store::spec::Replayable;
 pub use store::spec::{
     created_ino_of, AwaitRetry, BeyondGapTx, CopyWithZeros, FwdKind, GivenUp, HintInstall,
