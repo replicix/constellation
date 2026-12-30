@@ -6703,6 +6703,7 @@ impl Meta {
         {
             return Ok(idx);
         }
+        super::read_faults::check("stream_fills_past")?;
         past_stream_fills(&self.db.read_tx(), self, gen, idx)
     }
 

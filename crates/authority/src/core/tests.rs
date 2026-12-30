@@ -73570,7 +73570,7 @@ mod deleg_windows_tests {
         assert!(!g.ended, "ended with the tail drained through 1 of 3");
         assert_eq!(g.cursor, 1);
         assert_eq!(g.recall, RecallPhase::Sealing);
-        assert_eq!(g.sealed_tail.as_ref().map(|t| t.end), Some(3));
+        assert_eq!(g.sealed_tail.as_ref().map(|t| t.last()), Some(3));
         assert_eq!(h.core.stats.deleg_seal_waits, 1);
         assert!(
             !sends(&out)
@@ -73601,6 +73601,245 @@ mod deleg_windows_tests {
                 .any(|(_, m)| matches!(m, PeerMsg::DelegSeal { .. })),
             "{out:?}"
         );
+    }
+
+    /// The record of a drop, in the log, that fills `positions` of generation 7.
+    fn drop_fills(meta: &Meta, positions: &[u64]) {
+        Replica::apply_segment(
+            meta,
+            2,
+            1,
+            1,
+            &[1],
+            &[(0, 0)],
+            &[LogRecord::DropHeld {
+                ino: 5,
+                chunks: Vec::new(),
+                rolled_back: Vec::new(),
+                fills: positions.iter().map(|at| (7, *at)).collect(),
+                queued: Vec::new(),
+            }],
+        )
+        .unwrap();
+    }
+
+    /// ADR-59 part B (drop contiguity): a position that a `DropHeld` of the log fills is
+    /// no gap in a sealed tail. The root's cursor is below the filled position 1 (it
+    /// counted the stream before the record was in the log), the tail begins at 2, which
+    /// waits for a dependency. The backup counted 1 as in the log, so 2 was confirmed
+    /// through it: neither a backup's tail, nor a previous root's, nor the root's own copy
+    /// is done before 2 is appended.
+    #[test]
+    fn a_sealed_tail_goes_on_behind_a_position_that_a_drop_fills() {
+        let mut waits = row_at(2);
+        waits.deps.streams.raise(99, 5);
+
+        // The backup's side: it confirms 2 once the record is in its log.
+        let member = Harness::new(4);
+        let _ = delegated_to_me(&member.meta, 3);
+        drop_fills(&member.meta, &[1]);
+        let confirmed = Replica::deleg_backup_append(&member.meta, 7, &[waits.clone()], 1);
+        assert_eq!(confirmed.unwrap(), 2, "confirmed through the backup");
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Tail {
+            Backup,
+            PreviousRoot,
+            OwnCopy,
+        }
+        let mut lost = Vec::new();
+        let what = "stream_fills_past";
+        let cases = [Tail::Backup, Tail::PreviousRoot, Tail::OwnCopy]
+            .into_iter()
+            .flat_map(|tail| [0, 6].map(|failed| (tail, failed)));
+        // `failed`: so many reads of the filled positions fail, one after the other: more than
+        // one judgement needs.
+        for (tail, failed) in cases {
+            let (mut h, from, seal) = if tail == Tail::Backup {
+                let mut h = root_with_delegate_backed_by(4);
+                h.core.dw.set_until_for_tests(7, w(h.now));
+                let mut out = Vec::new();
+                h.core.on_deleg_expiry(h.clk(), 7, &h.meta, &mut out);
+                let seal = prev_root_seal(&out, 4).expect("the backup is asked");
+                (h, 4, seal)
+            } else {
+                let (h, out) = root_inheriting_a_backup_less_generation(2);
+                let seal = prev_root_seal(&out, 2).expect("the previous root is asked");
+                (h, 2, seal)
+            };
+            drop_fills(&h.meta, &[1]);
+            assert_eq!(Replica::stream_fills_past(&h.meta, 7, 0), 1);
+            assert_eq!(h.core.dl.gens[&7].cursor, 0, "{tail:?}: counted before");
+            let own = tail == Tail::OwnCopy;
+            if own {
+                Replica::deleg_backup_append(&h.meta, 7, &[waits.clone()], 1).unwrap();
+            }
+            constellation_meta::fail_reads_on_this_thread_for_tests(what, 0, failed);
+            h.step(Event::Peer {
+                from,
+                msg: PeerMsg::DelegSealed {
+                    req: seal,
+                    gen: 7,
+                    sealed: !own,
+                    txs: if own { Vec::new() } else { vec![waits.clone()] },
+                    prev_roots: if own { vec![1] } else { Vec::new() },
+                },
+            });
+            let left = constellation_meta::armed_read_faults_for_tests(what);
+            constellation_meta::fail_reads_on_this_thread_for_tests(what, 0, 0);
+            let g = &h.core.dl.gens[&7];
+            let held = g.sealed_tail.is_some() || !g.prev_tails.is_empty();
+            let ended = g.ended;
+            // The dependency arrives: the next event appends 2.
+            Replica::note_stream(&h.meta, 99, 5);
+            h.step(Event::Slack { epoch_slack: 0 });
+            let appended = Replica::stream_applied(&h.meta, 7) == 2;
+            if ended || !held || !appended || left > 0 {
+                lost.push((tail, failed, ended, held, appended, left));
+            }
+        }
+        assert!(
+            lost.is_empty(),
+            "(tail, failed reads, ended without 2, tail kept, 2 appended, reads left to fail): {lost:?}"
+        );
+    }
+
+    /// The delegate drops two of its own rows: the record stands at position 1 and fills 2.
+    /// The root counts 2 with the append of the record, before the record is in the log, so
+    /// the row 3 that only the backup got follows without a gap when the delegate dies.
+    #[test]
+    fn a_root_that_appends_a_delegates_drop_counts_the_positions_it_fills() {
+        let mut h = root_with_delegate_backed_by(4);
+        let mut drop = row_at(1);
+        drop.records = vec![LogRecord::DropHeld {
+            ino: 5,
+            chunks: Vec::new(),
+            rolled_back: Vec::new(),
+            fills: vec![(7, 2)],
+            queued: Vec::new(),
+        }];
+        h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::DelegateStream {
+                req: OpId(11),
+                gen: 7,
+                round: 1,
+                txs: vec![drop],
+                leaving: Vec::new(),
+                leaving_barriers: Vec::new(),
+                released: None,
+                stamp: None,
+            },
+        });
+        assert_eq!(h.core.dl.gens[&7].cursor, 2, "the record's position and 2");
+
+        h.core.dw.set_until_for_tests(7, w(h.now));
+        let mut out = Vec::new();
+        h.core.on_deleg_expiry(h.clk(), 7, &h.meta, &mut out);
+        let req = prev_root_seal(&out, 4).expect("the backup is asked");
+        h.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::DelegSealed {
+                req,
+                gen: 7,
+                sealed: true,
+                txs: vec![row_at(3)],
+                prev_roots: Vec::new(),
+            },
+        });
+        assert_eq!(Replica::stream_applied(&h.meta, 7), 3, "3 is appended");
+    }
+
+    /// The delegate released generation 7 and its root cannot append now. The backup's tail
+    /// goes on behind the position that a drop fills: something is left to append, and the
+    /// generation does not end.
+    #[test]
+    fn a_released_delegation_with_a_row_behind_a_filled_position_waits_for_a_root_that_appends() {
+        let mut h = root_with_delegate_backed_by(4);
+        h.core.dw.set_until_for_tests(7, w(h.now));
+        let mut out = Vec::new();
+        h.core.on_deleg_expiry(h.clk(), 7, &h.meta, &mut out);
+        drop_fills(&h.meta, &[1]);
+        let g = h.core.dl.gens.get_mut(&7).unwrap();
+        g.release_seal = true;
+        g.sealed_tail = Some(std::sync::Arc::new(crate::core::delegate::SealedTail {
+            from: 4,
+            txs: vec![row_at(2)],
+        }));
+        h.now = Ms(h.now.0 + 600_000);
+        let now = h.clk();
+        assert!(!h.core.root_usable(now), "the lease has run out");
+        h.core.deleg_end_sealed(now, 7, 4, true, &h.meta, &mut out);
+        assert!(!h.core.dl.gens[&7].ended, "ended without 2");
+        assert_eq!(h.core.dl.gens[&7].cursor, 1, "the filled position counts");
+    }
+
+    /// The backup holds nothing and position 1 is filled by a drop: the generation's end
+    /// says that 1 is in the log. With 0 a dependency on it would count as lost.
+    #[test]
+    fn a_generation_ends_behind_a_position_that_a_drop_fills() {
+        let mut h = root_with_delegate_backed_by(4);
+        h.core.dw.set_until_for_tests(7, w(h.now));
+        let mut out = Vec::new();
+        h.core.on_deleg_expiry(h.clk(), 7, &h.meta, &mut out);
+        let req = prev_root_seal(&out, 4).expect("the backup is asked");
+        drop_fills(&h.meta, &[1]);
+        h.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::DelegSealed {
+                req,
+                gen: 7,
+                sealed: false,
+                txs: Vec::new(),
+                prev_roots: Vec::new(),
+            },
+        });
+        assert!(h.core.dl.gens[&7].ended);
+        let ends: Vec<u64> = journal_records(&h)
+            .iter()
+            .filter_map(|r| match r {
+                LogRecord::DelegateNodeEnded {
+                    gen: 7, through, ..
+                } => Some(*through),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [1]);
+    }
+
+    /// Two strict members' tails, the log's drops fill 1 and 3: the tail that goes on to 4
+    /// is the one kept, whichever comes first.
+    #[test]
+    fn of_two_tails_the_one_that_goes_on_longer_over_filled_positions_is_kept() {
+        let mut waits = row_at(2);
+        waits.deps.streams.raise(99, 5);
+        let short = vec![waits.clone()];
+        let long = vec![waits, row_at(4)];
+        for (first, second) in [(&long, &short), (&short, &long)] {
+            let mut h = root_with_delegate_backed_by(4);
+            h.core.dw.set_until_for_tests(7, w(h.now));
+            let mut out = Vec::new();
+            h.core.on_deleg_expiry(h.clk(), 7, &h.meta, &mut out);
+            let req = prev_root_seal(&out, 4).expect("the backup is asked");
+            h.core.dl.gens.get_mut(&7).unwrap().sealed_tail =
+                Some(std::sync::Arc::new(crate::core::delegate::SealedTail {
+                    from: 5,
+                    txs: first.clone(),
+                }));
+            drop_fills(&h.meta, &[1, 3]);
+            h.step(Event::Peer {
+                from: 4,
+                msg: PeerMsg::DelegSealed {
+                    req,
+                    gen: 7,
+                    sealed: true,
+                    txs: second.clone(),
+                    prev_roots: Vec::new(),
+                },
+            });
+            let tail = h.core.dl.gens[&7].sealed_tail.as_ref();
+            assert_eq!(tail.map(|t| t.last()), Some(4), "first {first:?}");
+        }
     }
 
     /// Known gap, ignored until it is fixed: see "Known gap: a sealed tail

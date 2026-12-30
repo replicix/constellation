@@ -801,6 +801,8 @@ pub trait Replica {
     fn log_stream_idx_known(&self, gen: u64) -> u64;
     /// ADR-59 part B (drop contiguity): `idx` raised over the consecutive
     /// positions of `gen` right above it that a `DropHeld` of the log fills.
+    /// (Read again on a failure, as [`Self::log_stream_idx_known`]: unread, a
+    /// filled position would be a gap, and a delegation would end before it.)
     fn stream_fills_past(&self, gen: u64, idx: u64) -> u64;
     /// The highest stream index this node assigned as the delegate of
     /// `gen`.
@@ -2632,7 +2634,9 @@ impl Replica for Meta {
     }
 
     fn stream_fills_past(&self, gen: u64, idx: u64) -> u64 {
-        Meta::stream_fills_past(self, gen, idx).unwrap_or(idx)
+        self.must_read_row("the positions of a delegation that a drop fills", || {
+            Meta::stream_fills_past(self, gen, idx)
+        })
     }
 
     fn log_stream_idx(&self, gen: u64) -> u64 {

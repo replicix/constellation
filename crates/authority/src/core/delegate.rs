@@ -672,9 +672,33 @@ pub(crate) struct SealedTail {
     /// The member that sealed and sent it.
     pub from: NodeId,
     pub txs: Vec<constellation_meta::DelegateTx>,
-    /// Where the tail runs to without a gap, counted from the cursor at
-    /// the time it arrived: what the drain must reach.
-    pub end: u64,
+}
+
+impl SealedTail {
+    /// The highest position the tail holds, for the texts an operator reads. Whether it is
+    /// drained is judged by [`sealed_tail_end`].
+    pub(crate) fn last(&self) -> u64 {
+        self.txs.iter().map(|tx| tx.idx).max().unwrap_or(0)
+    }
+}
+
+/// Where a sealed tail of `gen` runs to without a gap from `cursor`: over its rows and over
+/// the positions that a `DropHeld` of the log fills (ADR-59), as the drain goes. Judged anew
+/// each time: the drained rows, or the log, can fill further positions.
+fn sealed_tail_end(
+    replica: &dyn Replica,
+    gen: u64,
+    cursor: u64,
+    txs: &[constellation_meta::DelegateTx],
+) -> u64 {
+    let start = replica.stream_fills_past(gen, cursor);
+    txs.iter().fold(start, |end, tx| {
+        if tx.idx == end + 1 {
+            replica.stream_fills_past(gen, tx.idx)
+        } else {
+            end
+        }
+    })
 }
 
 /// Plan 43 C2: a generation's configuration as the root knows it (the
@@ -2513,7 +2537,7 @@ impl Core {
                         delegate: g.node,
                         waited_ms: ago(g.waiting_since).unwrap_or(0),
                         delegate_heard_ms: ago(self.deleg_delegate_heard(g)),
-                        tail: g.sealed_tail.as_ref().map(|t| (t.from, g.cursor, t.end)),
+                        tail: g.sealed_tail.as_ref().map(|t| (t.from, g.cursor, t.last())),
                         members,
                     }
                 })
@@ -8891,20 +8915,16 @@ impl Core {
             self.deleg_end_sealed(now, gen, from, true, replica, out);
             return;
         }
-        // Where the tail runs to without a gap from the cursor: what the
-        // drain must reach before the generation may end.
-        let end = txs.iter().fold(
-            gs.cursor,
-            |end, tx| {
-                if tx.idx == end + 1 {
-                    tx.idx
-                } else {
-                    end
-                }
-            },
-        );
-        if gs.sealed_tail.as_ref().is_none_or(|t| end > t.end) {
-            gs.sealed_tail = Some(std::sync::Arc::new(SealedTail { from, txs, end }));
+        // (Of two strict members' tails the one that goes on longer.)
+        let cursor = gs.cursor;
+        let end =
+            |txs: &[constellation_meta::DelegateTx]| sealed_tail_end(replica, gen, cursor, txs);
+        if gs
+            .sealed_tail
+            .as_ref()
+            .is_none_or(|t| end(&txs) > end(&t.txs))
+        {
+            gs.sealed_tail = Some(std::sync::Arc::new(SealedTail { from, txs }));
         }
         self.deleg_end_sealed(now, gen, from, true, replica, out);
     }
@@ -8919,7 +8939,7 @@ impl Core {
     /// generation drops them on the delegate rather than replaying them.
     /// The drain is retried after every event ([`Self::deleg_after_event`])
     /// and at the window's end; the seal is not asked again.
-    fn deleg_end_sealed(
+    pub(crate) fn deleg_end_sealed(
         &mut self,
         now: Now,
         gen: u64,
@@ -8947,23 +8967,24 @@ impl Core {
         let mut sealed = false;
         if let Some(tail) = tail {
             sealed = true;
-            let mut drained_to = self.dl.gens[&gen].cursor;
+            let mut drained_to = self.deleg_cursor_past_fills(gen, replica);
             let mut lost = false;
             if ends_recall {
                 (drained_to, lost) =
                     self.deleg_drain_tail(now, gen, &tail.txs, first, replica, out);
             }
+            let end = sealed_tail_end(replica, gen, drained_to, &tail.txs);
             // The drain stopped at a row whose dependency was lost with its
             // generation: no row from there on was acknowledged (its
             // acknowledgement waits for the row's commit, which a lost
             // dependency never gets), so the generation ends before it; the rows strand and are
             // replayed by rid (or dropped, unanswered) on the delegate.
-            if lost && drained_to < tail.end {
+            if lost && drained_to < end {
                 tracing::info!(
                     node = self.me(),
                     gen = %constellation_meta::delegation::GenLabel::of(gen),
                     cursor = drained_to,
-                    tail_end = tail.end,
+                    tail_end = end,
                     "a sealed tail's row depends on one lost with its generation: \
                      the generation ends before it"
                 );
@@ -8974,8 +8995,8 @@ impl Core {
             // gate waiting out the read-delegation quarantine): ending it
             // appends nothing, as an unsealed release ends at once, and the
             // delegate's parked ops would otherwise wait the quarantine out.
-            let nothing_to_append = release_seal && tail.end <= drained_to;
-            if (!ends_recall && !nothing_to_append) || (drained_to < tail.end && !lost) {
+            let nothing_to_append = release_seal && end <= drained_to;
+            if (!ends_recall && !nothing_to_append) || (drained_to < end && !lost) {
                 if first {
                     self.stats.deleg_seal_waits += 1;
                 }
@@ -8984,7 +9005,7 @@ impl Core {
                     gen = %constellation_meta::delegation::GenLabel::of(gen),
                     backup = from,
                     cursor = drained_to,
-                    tail_end = tail.end,
+                    tail_end = end,
                     ends_recall,
                     "a sealed delegation's tail is not drained to its end: the generation is not ended yet"
                 );
@@ -9060,6 +9081,17 @@ impl Core {
         }
     }
 
+    /// ADR-59 part B (drop contiguity): a position a `DropHeld` of the log fills is the
+    /// stream's row there, so the root's cursor of `gen` passes it. Raised and returned
+    /// (0 without the generation). It holds whether or not the root may append, and a
+    /// generation that ends takes its cut from it.
+    fn deleg_cursor_past_fills(&mut self, gen: u64, replica: &dyn Replica) -> u64 {
+        self.dl.gens.get_mut(&gen).map_or(0, |g| {
+            g.cursor = replica.stream_fills_past(gen, g.cursor);
+            g.cursor
+        })
+    }
+
     /// Append the contiguous rows of a sealed tail (`txs`) that follow the
     /// generation's cursor and whose dependencies the root holds; returns the
     /// cursor, and whether the drain stopped at a row whose dependency was
@@ -9076,12 +9108,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> (u64, bool) {
-        let Some(gs) = self.dl.gens.get(&gen) else {
-            return (0, false);
-        };
-        // ADR-59 part B (drop contiguity): a position a `DropHeld` of the log
-        // fills is the stream's row there; the cursor passes it.
-        let mut cursor = replica.stream_fills_past(gen, gs.cursor);
+        let mut cursor = self.deleg_cursor_past_fills(gen, replica);
         let mut drained = 0u64;
         let mut lost = false;
         for tx in txs {
@@ -16200,7 +16227,7 @@ impl Core {
                 .map(|(n, t)| (*n, t.clone()))
                 .collect();
             for (node, tail) in tails {
-                let mut drained_to = self.dl.gens[&gen].cursor;
+                let mut drained_to = self.deleg_cursor_past_fills(gen, replica);
                 let mut lost = false;
                 if self.root_ends_recall(now, gen) {
                     (drained_to, lost) =
@@ -16209,7 +16236,7 @@ impl Core {
                 // A row whose dependency was lost with its generation was
                 // never acknowledged (as for a backup's tail): the drain
                 // stops there and the previous root has nothing more to give.
-                if drained_to >= tail.end || lost {
+                if lost || drained_to >= sealed_tail_end(replica, gen, drained_to, &tail.txs) {
                     self.deleg_prev_root_done(now, gen, node, replica, out);
                 }
             }
@@ -16367,19 +16394,9 @@ impl Core {
             self.deleg_prev_root_done(now, gen, from, replica, out);
             return;
         }
-        let end = txs.iter().fold(
-            gs.cursor,
-            |end, tx| {
-                if tx.idx == end + 1 {
-                    tx.idx
-                } else {
-                    end
-                }
-            },
-        );
         self.stats.deleg_prev_root_rows += txs.iter().filter(|t| t.idx > gs.cursor).count() as u64;
         gs.prev_tails
-            .insert(from, std::sync::Arc::new(SealedTail { from, txs, end }));
+            .insert(from, std::sync::Arc::new(SealedTail { from, txs }));
         self.deleg_prev_roots_step(now, replica, out);
     }
 
@@ -16395,18 +16412,8 @@ impl Core {
             None => None,
         };
         if let (Some(txs), Some(g)) = (txs, self.dl.gens.get_mut(&gen)) {
-            let end = txs.iter().fold(
-                g.cursor,
-                |end, tx| {
-                    if tx.idx == end + 1 {
-                        tx.idx
-                    } else {
-                        end
-                    }
-                },
-            );
             g.prev_tails
-                .insert(me, std::sync::Arc::new(SealedTail { from: me, txs, end }));
+                .insert(me, std::sync::Arc::new(SealedTail { from: me, txs }));
         }
     }
 
@@ -16868,7 +16875,7 @@ impl Core {
                 return Err(format!(
                     "node {}'s tail of generation {gen} is in hand (appended through {} of {}) and is appended as soon as its \
                      dependencies are here; this group is not lost, so it is not abandoned (see delegation.waiting)",
-                    t.from, g.cursor, t.end
+                    t.from, g.cursor, t.last()
                 ));
             }
             // Plan 46 M1.2 step 7 (c3-spec D6): a previous root whose tail is
@@ -17082,16 +17089,16 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> Result<u64, String> {
+        let cursor = self.deleg_cursor_past_fills(gen, replica);
         let Some(g) = self.dl.gens.get(&gen) else {
             return Err(format!("generation {gen} is gone"));
         };
         let known = g
             .sealed_tail
             .iter()
-            .map(|t| t.end)
-            .chain(g.prev_tails.values().map(|t| t.end))
-            .fold(g.cursor, u64::max);
-        let cursor = g.cursor;
+            .chain(g.prev_tails.values())
+            .map(|t| sealed_tail_end(replica, gen, cursor, &t.txs))
+            .fold(cursor, u64::max);
         let (heard_node, heard_role, heard_ms) = forced.unwrap_or((0, "", 0));
         tracing::warn!(
             node = self.me(),
@@ -17468,12 +17475,11 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let Some(g) = self.dl.gens.get(&gen) else {
-            return;
-        };
-        if g.ended {
+        if self.dl.gens.get(&gen).is_none_or(|g| g.ended) {
             return;
         }
+        let cursor = self.deleg_cursor_past_fills(gen, replica);
+        let g = &self.dl.gens[&gen];
         // Plan 46 M1.2 step 7 (c3-spec D6): not while a previous root's tail
         // may hold rows past the cursor (`abandon` is the operator's
         // way out: `abandoned`).
@@ -17507,7 +17513,6 @@ impl Core {
         self.dw.close(gen);
         let node = g.node;
         let dirs = g.dir_list();
-        let cursor = g.cursor;
         let drained = matches!(g.recall, RecallPhase::Drained(_));
         // Plan 46 M1.3 step 4 (coverage): how a sticky stream ended.
         if g.kind() == DelegKind::Sticky {
