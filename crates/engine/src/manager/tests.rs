@@ -1271,6 +1271,47 @@ fn export_asks_a_live_daemon_for_operations_set_aside_before_it_leaves() {
     assert!(silent.left.lock().unwrap().is_empty() && dir.exists());
 }
 
+/// A healthy backup that is a little behind the log: what it has not read there yet is
+/// refused with "try again shortly", mounted or not, and never with a hint at --force,
+/// which would delete it unread. (Fails before: it was called kept changes, to be deleted
+/// for good with --force.)
+#[test]
+fn export_of_a_backup_a_little_behind_says_to_try_again() {
+    let f = Fixture::new();
+    let dir = f.registered("fs");
+    let mut behind = FakeDaemons::new(true, Ok(Ok("left".into())));
+    for (kept, not_yet_judged) in [(0, 2), (1, 2)] {
+        behind.unshipped = Ok(UnshippedReport {
+            kept,
+            not_yet_judged,
+            ..Default::default()
+        });
+        let e = f.export("fs", false, &behind).unwrap_err();
+        for want in ["not asked to leave", "2 change(s)", "try again shortly"] {
+            assert!(e.message.contains(want), "{want}: {e:?}");
+        }
+        assert!(!e.message.contains("--force"), "{e:?}");
+        assert_eq!(e.message.contains("kept change"), kept > 0, "{e:?}");
+        assert!(behind.left.lock().unwrap().is_empty() && dir.exists());
+    }
+    behind.unshipped = Ok(UnshippedReport::default());
+    f.export("fs", false, &behind).unwrap();
+    assert!(!dir.exists());
+
+    let dir = f.registered("fs1");
+    let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+    meta.kv_set_durable("node_id", "1").unwrap();
+    meta.wait_for_the_log_for_tests().unwrap();
+    drop(meta);
+    let e = f.export("fs1", false, &gone()).unwrap_err();
+    for want in ["Mount \"fs1\"", "try again shortly", "1 change(s)"] {
+        assert!(e.message.contains(want), "{want}: {e:?}");
+    }
+    assert!(!e.message.contains("--force"), "{e:?}");
+    assert!(!e.message.contains("kept change"), "{e:?}");
+    kept(&f, &dir, "fs1");
+}
+
 /// A dead node that still has the root lease is not retired, forced or not: nobody
 /// knows yet what ends with it. Once the lease is given back it is. (Fails before: it
 /// was retired, and its lease fenced.)

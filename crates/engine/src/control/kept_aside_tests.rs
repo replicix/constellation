@@ -115,6 +115,8 @@ fn a_kept_change_is_exported_from_the_store_alone() {
     f.svc.meta.backup_trim(1003, 3, &[]).unwrap();
     let status = call(&f, "node.status", json!({}));
     assert_eq!(status["kept_aside"]["not_yet_judged"], 1, "{status}");
+    assert_eq!(status["unshipped"]["not_yet_judged"], 1, "{status}");
+    assert_eq!(status["unshipped"]["kept"], 1, "{status}");
     assert_eq!(call(&f, "node.kept_aside", json!({}))["not_yet_judged"], 1);
 
     // Another node of the same store, with an empty cache.

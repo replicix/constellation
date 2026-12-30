@@ -56,6 +56,10 @@ pub struct Unshipped {
     /// Operations taken out of the replay queue that may never have run and
     /// that nobody runs again ([`Meta::set_replay_aside`]).
     pub set_aside: u64,
+    /// Rows that the sequencer says it shipped and that this node has not read in the
+    /// log yet ([`Meta::kept_aside_waiting`]). A healthy backup has some while it is a
+    /// little behind. Judged as it reads on: they go, or are kept.
+    pub not_yet_judged: u64,
 }
 
 /// Where a store stood as a start of the node began ([`Meta::start_mark`]).
@@ -70,6 +74,18 @@ pub struct StartMark {
 impl Unshipped {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Nothing is here but rows that this node will find in the log, or keep, as it
+    /// reads on.
+    pub fn only_not_yet_judged(&self) -> bool {
+        let not_yet_judged = self.not_yet_judged;
+        not_yet_judged > 0
+            && *self
+                == Self {
+                    not_yet_judged,
+                    ..Self::default()
+                }
     }
 
     /// The transactions held for other nodes without the ends of delegations: no
@@ -126,6 +142,14 @@ impl std::fmt::Display for Unshipped {
                  file system (`constellation status` lists them in `held.set_aside` while the \
                  node runs; the daemon's log named each as it was set aside)",
                 self.set_aside
+            )?;
+        }
+        if self.not_yet_judged > 0 {
+            write!(
+                f,
+                ", {} change(s) that another node says are in the log, where this node has not \
+                 read them yet",
+                self.not_yet_judged
             )?;
         }
         Ok(())
@@ -372,11 +396,18 @@ impl Meta {
             }
         }
         match self.unshipped() {
-            Ok(held) if held.uploads + held.held_for_others + held.awaiting_log > 0 => {
+            Ok(held)
+                if held.uploads
+                    + held.held_for_others
+                    + held.awaiting_log
+                    + held.not_yet_judged
+                    > 0 =>
+            {
                 out.push(format!(
                     "only counted, without names: {} chunk(s) not uploaded, {} transaction(s) \
-                     held for other nodes, {} operation(s) another node answered",
-                    held.uploads, held.held_for_others, held.awaiting_log
+                     held for other nodes, {} operation(s) another node answered, {} change(s) \
+                     not read in the log yet",
+                    held.uploads, held.held_for_others, held.awaiting_log, held.not_yet_judged
                 ));
             }
             Ok(_) => {}
@@ -408,10 +439,9 @@ impl Meta {
                 .iter()
                 .filter(|(_, kind)| kind.awaits_log())
                 .count() as u64,
-            kept: self
-                .kept_aside_count_at(&r)?
-                .saturating_add(self.kept_aside_waiting_at(&r)?.0),
+            kept: self.kept_aside_count_at(&r)?,
             set_aside: self.set_aside_count_at(&r)?,
+            not_yet_judged: self.kept_aside_waiting_at(&r)?.0,
         };
         Ok((unshipped, held.sticky_ends))
     }
@@ -1270,6 +1300,42 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let said = name_losses(&file);
         assert!(said[0].contains("can't be listed"), "{said:#?}");
+    }
+
+    /// What a backup has not read in the log yet is counted apart from kept changes, in
+    /// the counts and in the list, and is gone once it has read it. (Fails before: it
+    /// counted as kept, and the list did not have it.)
+    #[test]
+    fn rows_not_read_in_the_log_yet_are_no_kept_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        meta.wait_for_the_log_for_tests().unwrap();
+        let held = meta.unshipped().unwrap();
+        assert_eq!((held.kept, held.not_yet_judged), (0, 1), "{held}");
+        assert!(held.only_not_yet_judged() && !held.is_empty());
+        assert!(!held.to_string().contains("do not delete"), "{held}");
+        let said = meta.losses_named();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].ends_with(", 1 change(s) not read in the log yet"),
+            "{said:?}"
+        );
+        meta.keep_a_change_for_tests().unwrap();
+        let held = meta.unshipped().unwrap();
+        assert_eq!((held.kept, held.not_yet_judged), (1, 1), "{held}");
+        assert!(!held.only_not_yet_judged());
+        assert_eq!(meta.losses_named()[0], "1 kept change(s):");
+
+        let shipped = [LogRecord::Rmdir {
+            parent: 1,
+            name: "shipped".into(),
+            time_ns: 1,
+        }];
+        meta.apply_segment_rows(1, 1, 1, &[1], &[(0, 0)], &shipped, &Default::default())
+            .unwrap();
+        let held = meta.unshipped().unwrap();
+        assert_eq!((held.kept, held.not_yet_judged), (1, 0), "{held}");
     }
 
     /// A backup's tail is another node's data until the log carries it, whether

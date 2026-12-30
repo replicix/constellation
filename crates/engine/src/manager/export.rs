@@ -13,7 +13,7 @@ use super::{failed, Manager, Retext};
 use crate::registry::{self, FsEntry, FsOverrides};
 use constellation_control::proto::types::UnshippedReport;
 use constellation_control::proto::ControlError;
-use constellation_meta::{inspect_store, name_losses, InspectError, Meta};
+use constellation_meta::{inspect_store, name_losses, InspectError, Meta, StoreSummary};
 use constellation_store_s3::ChunkStore;
 use constellation_types::Code;
 use futures::future::BoxFuture;
@@ -146,10 +146,7 @@ impl Manager {
                 claimed = claimed_and_here;
                 lost = store.as_ref().and_then(|s| s.would_lose());
                 if !claimed && !force {
-                    if let Some(lost) = &lost {
-                        let left = store.as_ref().is_some_and(|s| s.left);
-                        return Err(holds_unshipped(name, &dir, lost, left));
-                    }
+                    refuse_losses(name, &dir, store.as_ref())?;
                 }
             }
             Some(Err(e)) => return Err(unread(name, &dir, e)),
@@ -168,7 +165,7 @@ impl Manager {
                     e.message
                 ))
             })?;
-            if held.kept > 0 || held.set_aside > 0 {
+            if held.kept > 0 || held.set_aside > 0 || held.not_yet_judged > 0 {
                 return Err(holds_for_nobody(name, &dir, &held));
             }
         }
@@ -200,8 +197,8 @@ impl Manager {
                     if !force {
                         // Before the node is retired: a retired node can no
                         // longer ship.
-                        if let Some(lost) = &lost {
-                            return Err(holds_unshipped(name, &dir, lost, false));
+                        if let Some(Ok(store)) = &before {
+                            refuse_losses(name, &dir, store.as_ref())?;
                         }
                     }
                     let node_id = self.retire(name, &entry, &dir).await?;
@@ -223,12 +220,7 @@ impl Manager {
         if !force {
             // Once more, after the daemon.
             match inspect_store(&db_path) {
-                Ok(store) => {
-                    if let Some((lost, left)) = store.and_then(|s| Some((s.would_lose()?, s.left)))
-                    {
-                        return Err(holds_unshipped(name, &dir, &lost, left));
-                    }
-                }
+                Ok(store) => refuse_losses(name, &dir, store.as_ref())?,
                 Err(e) => return Err(unread(name, &dir, &e)),
             }
         } else {
@@ -422,18 +414,30 @@ fn locked(name: &str) -> ControlError {
 
 /// What only this node has and no leave ships.
 fn holds_for_nobody(name: &str, dir: &Path, held: &UnshippedReport) -> ControlError {
-    ControlError::failed(format!(
-        "nothing removed, and the node was not asked to leave: {} holds what nobody ships: {} \
-         kept change(s) and {} operation(s) set aside, which may not have run. {save} \
-         `held.set_aside` in `constellation status {name}` lists the operations: compare each \
-         with the file system and repeat by hand what is missing. Then `constellation export \
-         {name} --force` deletes them for good",
-        dir.display(),
-        held.kept,
-        held.set_aside,
-        save = save_kept(name),
-    ))
+    let dir = dir.display();
+    let mut said = "nothing removed, and the node was not asked to leave.".to_string();
+    if held.kept > 0 || held.set_aside > 0 {
+        said += &format!(
+            " {dir} holds what nobody ships: {} kept change(s) and {} operation(s) set aside, \
+             which may not have run. {} `held.set_aside` in `constellation status {name}` lists \
+             the operations: compare each with the file system and repeat by hand what is missing.",
+            held.kept,
+            held.set_aside,
+            save_kept(name),
+        );
+    }
+    said += &match held.not_yet_judged {
+        0 => format!(" Then `constellation export {name} --force` deletes them for good"),
+        // (No word of --force: on a healthy node they are gone in a moment.)
+        n => format!(
+            " {n} change(s) in {dir} are in the bucket, as another node says, and this node has \
+             not read them there yet. It does by itself: {AGAIN_SHORTLY}"
+        ),
+    };
+    ControlError::failed(said)
 }
+
+const AGAIN_SHORTLY: &str = "try again shortly";
 
 fn save_kept(name: &str) -> String {
     format!(
@@ -443,23 +447,31 @@ fn save_kept(name: &str) -> String {
     )
 }
 
-fn holds_unshipped(name: &str, dir: &Path, what: &str, left: bool) -> ControlError {
-    let way_out = if left {
-        "That node can't be mounted again. Keep the directory while they may be needed; \
-         --force deletes them for good"
-            .to_string()
-    } else {
-        format!(
+/// Refuse if anything would be lost with `store`, in `dir`.
+fn refuse_losses(name: &str, dir: &Path, store: Option<&StoreSummary>) -> Result<(), ControlError> {
+    let Some((store, what)) = store.and_then(|s| Some((s, s.would_lose()?))) else {
+        return Ok(());
+    };
+    let way_out: &str = match (store.left, store.unshipped.only_not_yet_judged()) {
+        (true, true) => "That node can't be mounted again to read them there: keep the directory",
+        (true, false) => {
+            "That node can't be mounted again. Keep the directory while they may be needed; \
+             --force deletes them for good"
+        }
+        (false, true) => &format!(
+            "Mount {name:?}: the node reads them there and then drops them. Then {AGAIN_SHORTLY}"
+        ),
+        (false, false) => &format!(
             "Mount {name:?}, which ships what can be shipped. {} Then export again; --force \
              deletes the rest for good",
             save_kept(name)
-        )
+        ),
     };
-    ControlError::failed(format!(
+    Err(ControlError::failed(format!(
         "nothing removed: {} holds changes that would be lost with it ({what}). {way_out}\n{}",
         dir.display(),
         name_losses(&dir.join("meta.db")).join("\n")
-    ))
+    )))
 }
 
 fn unread(name: &str, dir: &Path, error: &InspectError) -> ControlError {

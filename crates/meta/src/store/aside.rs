@@ -778,6 +778,24 @@ impl Meta {
         Ok(())
     }
 
+    /// One row that the sequencer says it shipped and that this store has not read in
+    /// the log yet, for the same tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn wait_for_the_log_for_tests(&self) -> Result<(), MetaError> {
+        let row = crate::BackupTx {
+            first: 1,
+            last: 1,
+            records: vec![LogRecord::Rmdir {
+                parent: 1,
+                name: "shipped".into(),
+                time_ns: 1,
+            }],
+            origin: (0, 0),
+        };
+        self.backup_append(1, &[row])?;
+        self.backup_trim(1, 1, &[]).map(|_| ())
+    }
+
     /// One kept change (a file created), for the tests of what a store that
     /// holds one refuses.
     #[cfg(any(test, feature = "test-util"))]

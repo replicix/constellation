@@ -566,6 +566,7 @@ impl EngineControl {
             set_aside: held.set_aside,
             awaiting_log: held.awaiting_log,
             unpublished: self.engine.failed_count(),
+            not_yet_judged: held.not_yet_judged,
         })
     }
 

@@ -12455,6 +12455,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "not_yet_judged": {
+          "default": 0,
+          "description": "Changes that another node says are in S3 and that this node has not read there\nyet (`node.kept_aside`: `not_yet_judged`). It compares each as it reads on.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "replays": {
           "description": "Operations waiting to be run again.",
           "format": "uint64",

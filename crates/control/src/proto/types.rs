@@ -840,6 +840,10 @@ pub struct UnshippedReport {
     /// (`node.status`: `unpublished`).
     #[serde(default)]
     pub unpublished: u64,
+    /// Changes that another node says are in S3 and that this node has not read there
+    /// yet (`node.kept_aside`: `not_yet_judged`). It compares each as it reads on.
+    #[serde(default)]
+    pub not_yet_judged: u64,
 }
 
 impl UnshippedReport {
@@ -880,7 +884,7 @@ pub fn pending_line(unshipped: Option<&UnshippedReport>) -> String {
     lines.join("; ")
 }
 
-/// What is on no way to S3, a line for each kind there is.
+/// What is on no way to S3, or on its way already, a line for each kind there is.
 fn lines_nobody_ships(held: &UnshippedReport) -> Vec<String> {
     let mut lines = Vec::new();
     if held.kept > 0 {
@@ -896,6 +900,12 @@ fn lines_nobody_ships(held: &UnshippedReport) -> Vec<String> {
              not delete the state directory before each was compared with the file system \
              (`held.set_aside` in `constellation status` lists them)",
             held.set_aside
+        ));
+    }
+    if held.not_yet_judged > 0 {
+        lines.push(format!(
+            "{} change(s) that this node has not read in S3 yet: look again shortly",
+            held.not_yet_judged
         ));
     }
     lines
@@ -5551,6 +5561,13 @@ mod tests {
         let what = "7 operation(s) set aside";
         assert!(pending_line(Some(&one)).starts_with(what));
         assert!(one.to_string().contains(what), "{one}");
+        let one = UnshippedReport {
+            not_yet_judged: 7,
+            ..Default::default()
+        };
+        let line = pending_line(Some(&one));
+        assert!(line.starts_with("7 change(s) that this node has not read in S3 yet"));
+        assert!(!line.contains("do not delete"), "{line}");
         all.set_aside = 7;
         assert!(pending_line(Some(&all)).contains(&format!("; {what}")));
         assert!(pending_line(None).starts_with("unknown"));

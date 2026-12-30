@@ -385,7 +385,9 @@ constellation export NAME [--force]
 2. If the daemon is reachable and holds no
    [kept change](durability-and-failover.md#kept-changes) and no operation
    [set aside](write-path-hygiene.md) (without `--force`, one refuses the export
-   before the node leaves, while the daemon can still show and export it), sends `Leave` — drains the journal,
+   before the node leaves, while the daemon can still show and export it; so do changes that
+   this node has not read in the bucket yet, `not_yet_judged` in `kept-aside`: a backup has
+   some while it is a little behind, so try again shortly), sends `Leave` — drains the journal,
    releases leases, tombstones the node's cluster registry record, and
    detaches every view — then waits for it to close.
 3. If the daemon is unreachable but a `node_id` was claimed, retires it
