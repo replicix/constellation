@@ -571,6 +571,9 @@ pub trait Replica {
     /// ADR-59 part B (D2): the change of `row`, of `epoch`'s journal, was taken
     /// out by a `DropHeld` this replica applied from the log: it never lands.
     fn row_dropped(&self, epoch: Epoch, row: &BackupTx) -> Result<bool, MetaError>;
+    /// The numbers of the transaction with number `seq` of `epoch`'s journal that a
+    /// `DropHeld` of the log took out: the log lacks nothing there.
+    fn dropped_span(&self, epoch: Epoch, seq: u64) -> Result<Option<(u64, u64)>, MetaError>;
     /// W6: `seq` of `epoch`'s journal lies in the extent of a transaction an
     /// applied segment of the log re-shipped (`TailOf { jseq..=last }`).
     fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError>;
@@ -2078,6 +2081,9 @@ impl Replica for Meta {
 
     fn row_dropped(&self, epoch: Epoch, row: &BackupTx) -> Result<bool, MetaError> {
         Meta::row_dropped(self, epoch, row)
+    }
+    fn dropped_span(&self, epoch: Epoch, seq: u64) -> Result<Option<(u64, u64)>, MetaError> {
+        Meta::dropped_span(self, epoch, seq)
     }
 
     fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError> {

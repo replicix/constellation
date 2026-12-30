@@ -6468,6 +6468,17 @@ is the consequence of that record being in the log.**
     with an ERROR.
   In a delegate's stream only the number and the request count: the record has the lowest
   index that it takes out.
+  **All numbers of a dropped change are done.** `DropHeld` names a transaction by its
+  first number. `DropHeldSpans`, right after it in the same transaction, says how far
+  each reaches. A claim takes these numbers for present, or it would wait for changes
+  that nobody has. A log or a store from before that has the first number only, and no
+  request beside it (an empty value): it is read as it was, and such a claim waits. A
+  program that does not know `DropHeldSpans` stops at the segment. So all nodes are
+  updated together, and there is no way back after the next `drop-held`.
+  **Known limit**: a takeover that checks the end of the tail it claims
+  (`tail_claim_short`) does not ask for dropped numbers. If one lies in that end, it logs
+  an ERROR although that number is not missing, and it stops there: a gap above it is not
+  reported. The text says so. Nothing is held back by it.
   **Still open**: (1) If the dropper is gone for good after the log has the drop and
   before it ran again what the drop took along, confirmed changes among those are gone
   without a name. (2) After a power cut, an older copy of such a change that lies above

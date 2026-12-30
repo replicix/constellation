@@ -8940,7 +8940,9 @@ impl Core {
                     claimed,
                     missing = seq,
                     kept = self.bk.gate_tails_kept,
-                    "the gate claims rows of the sealed tail that neither the store nor the log holds"
+                    "the gate claims rows of the sealed tail that neither the store nor the log holds \
+                     (if `repair drop-held` gave up this number, it is not missing; the numbers \
+                     above it were not checked)"
                 );
             }
         }

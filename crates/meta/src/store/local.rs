@@ -3226,9 +3226,9 @@ impl Meta {
         // checked against the retired set by the gate, before it gets here.)
         let fresh;
         let records = match records.first() {
-            Some(LogRecord::TailOf { epoch, jseq, .. })
+            Some(LogRecord::TailOf { epoch, jseq, last })
                 if matches!(how, Journaled::Plain | Journaled::Adopted)
-                    && drop_says_tx(&*tx, self, (*epoch, *jseq), rid, records)?
+                    && drop_says_tx(&*tx, self, *epoch, (*jseq, *last), rid, records)?
                         != DropSays::Nothing =>
             {
                 fresh = records[1..].to_vec();

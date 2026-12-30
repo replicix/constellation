@@ -166,6 +166,7 @@ impl TouchSet {
             | LogRecord::TailOf { .. }
             | LogRecord::TailFollowsThrough { .. }
             | LogRecord::DropHeld { .. }
+            | LogRecord::DropHeldSpans { .. }
             | LogRecord::TailFollows { .. } => {}
             LogRecord::Clone { nodes, .. } => {
                 for node in nodes {
@@ -1482,6 +1483,7 @@ fn apply_one(
         | LogRecord::TailFollowsThrough { .. }
         | LogRecord::TailOf { .. }
         | LogRecord::DropHeld { .. }
+        | LogRecord::DropHeldSpans { .. }
         | LogRecord::GroupAbandoned { .. } => Ok(Applied::Done),
     }
 }

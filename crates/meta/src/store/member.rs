@@ -70,7 +70,7 @@
 //!    it (M1.2 D1, `drop-held-chain-backed`).
 
 use super::backup::tail_key;
-use super::dropped::{drop_says_tx, row_goes_tx, DropSays};
+use super::dropped::{row_goes_tx, row_says_tx, DropSays};
 use super::local::RowCommit;
 use super::{journal, kv_get_tx, kv_set_tx, Meta};
 use crate::error::MetaError;
@@ -2547,7 +2547,7 @@ fn put_row_inner_tx(
     row: &MemberTx,
     holed: Option<&mut Vec<u64>>,
 ) -> Result<bool, MetaError> {
-    let says = drop_says_tx(&*tx, meta, (epoch, row.tx.first), row.rid, &row.tx.records)?;
+    let says = row_says_tx(&*tx, meta, epoch, row)?;
     // (First: a change whose number was dropped for another one is not settled by it.)
     row_goes_tx(tx, meta, epoch, row, says)?;
     if log_settled_tx(&*tx, meta, epoch, row)? {
@@ -3271,7 +3271,7 @@ pub(crate) fn hole_dropped_tx(tx: &mut SingleWriterWriteTx, meta: &Meta) -> Resu
     }
     for e in epochs_in(&*tx, meta)? {
         for row in rows_in(&*tx, meta, e)? {
-            let says = drop_says_tx(&*tx, meta, (e, row.tx.first), row.rid, &row.tx.records)?;
+            let says = row_says_tx(&*tx, meta, e, &row)?;
             if says == DropSays::Nothing {
                 continue;
             }

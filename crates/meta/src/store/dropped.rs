@@ -66,8 +66,7 @@ fn rid_key(prefix: &[u8], rid: Rid) -> Vec<u8> {
 /// What drops said of a number.
 #[derive(Serialize, Deserialize)]
 struct Numbers {
-    /// The last number of the transaction, as far as the log says it: `DropHeld` names the
-    /// first one alone.
+    /// The last number of the transaction.
     last: u64,
     /// The requests named for it.
     requests: Vec<Option<Rid>>,
@@ -110,12 +109,13 @@ pub(crate) enum DropSays {
 }
 
 /// The one question to ask of a row before it goes into the log or stays out of it as
-/// dropped. `(epoch, first)`: its place in the journal, unless its `TailOf` says another.
+/// dropped. `first..=last`: its numbers in `epoch`'s journal, unless its `TailOf` says others.
 /// `rid`: its request, where the store keeps it beside the records.
 pub(crate) fn drop_says_tx(
     r: &impl Readable,
     meta: &Meta,
-    (epoch, first): Place,
+    epoch: u64,
+    (first, last): (u64, u64),
     rid: Option<Rid>,
     records: &[LogRecord],
 ) -> Result<DropSays, MetaError> {
@@ -123,10 +123,9 @@ pub(crate) fn drop_says_tx(
         return Ok(DropSays::Nothing);
     }
     let at = member::tail_identity(records).unwrap_or((epoch, first));
-    let named = match r.get(&meta.local, place_key(NUMBER, at))? {
-        Some(v) => Some(numbers_from(at.1, &v)?.requests),
-        None => None,
-    };
+    let last = spec::named_last(records).map_or(last, |(_, last)| last);
+    // (Also a row that only shares some of the numbers: they were given twice.)
+    let named = numbers_in(r, meta, at.0, (at.1, last))?.map(|(_, numbers)| numbers.requests);
     if let Some(rid) = rid.or_else(|| spec::completed_rid(records)) {
         if named.iter().flatten().any(|named| *named == Some(rid)) {
             return Ok(DropSays::Dropped);
@@ -149,6 +148,17 @@ pub(crate) fn drop_says_tx(
         Some(_) => DropSays::AnotherChange,
         None => DropSays::Nothing,
     })
+}
+
+/// [`drop_says_tx`] for a row of a copy of `epoch`'s journal.
+pub(crate) fn row_says_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    row: &MemberTx,
+) -> Result<DropSays, MetaError> {
+    let numbers = (row.tx.first, row.tx.last);
+    drop_says_tx(r, meta, epoch, numbers, row.rid, &row.tx.records)
 }
 
 /// A copy of `row`, of `epoch`'s journal, goes, or is not taken, because of what a drop
@@ -181,7 +191,7 @@ pub(crate) fn without_dropped_tx(
 ) -> Result<Option<Vec<BackupTx>>, MetaError> {
     let mut out: Option<Vec<BackupTx>> = None;
     for (i, t) in txs.iter().enumerate() {
-        let says = drop_says_tx(&*tx, meta, (epoch, t.first), None, &t.records)?;
+        let says = drop_says_tx(&*tx, meta, epoch, (t.first, t.last), None, &t.records)?;
         if says == DropSays::Nothing {
             continue;
         }
@@ -198,8 +208,30 @@ pub(crate) fn hole_dropped_tx(tx: &mut SingleWriterWriteTx, meta: &Meta) -> Resu
     super::backup::hole_dropped_tx(tx, meta)
 }
 
-/// What drops said of the number `(_, first)` with the value `v`. A row without a value,
-/// from before these were kept: nobody can tell the request.
+/// The last dropped transaction with a number in `first..=last`: its first number, and
+/// what drops said of it.
+///
+/// The last one is enough: no dropped range lies inside another. A drop is synced before
+/// anybody hears of it, so a power cut takes no number below its own back, and none of these
+/// is given a second time in that epoch.
+fn numbers_in(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    (first, last): (u64, u64),
+) -> Result<Option<(u64, Numbers)>, MetaError> {
+    let upto = place_key(NUMBER, (epoch, 0))..=place_key(NUMBER, (epoch, last));
+    let Some(guard) = r.range(&meta.local, upto).next_back() else {
+        return Ok(None);
+    };
+    let (k, v) = guard.into_inner()?;
+    let (_, dropped) = number_of(&k)?;
+    let numbers = numbers_from(dropped, &v)?;
+    Ok((first <= numbers.last).then_some((dropped, numbers)))
+}
+
+/// The value of the row of the number `first`. One without a value, from before these were
+/// kept: nobody can tell the request, and only the first number is known.
 fn numbers_from(first: u64, v: &[u8]) -> Result<Numbers, MetaError> {
     if v.is_empty() {
         return Ok(Numbers {
@@ -270,9 +302,17 @@ fn add_tx<T: Serialize + serde::de::DeserializeOwned + PartialEq>(
     Ok(())
 }
 
-/// The drops among a segment's `records`, each with its place: the number it had when the
-/// dropper wrote it, also in the segment of a later root (`rows`: the records' numbers in
-/// `epoch`'s journal).
+/// A drop in the log.
+pub(crate) struct Drop<'a> {
+    /// The last number that it had when the dropper wrote it, also in the segment of a later
+    /// root.
+    at: Place,
+    record: &'a LogRecord,
+    /// `LogRecord::DropHeldSpans`.
+    spans: &'a [(Place, u64)],
+}
+
+/// The drops among `records`, whose numbers in `epoch`'s journal are `rows`.
 ///
 /// # Errors
 /// A drop without a number: with a guessed one, later rows of the same requests would count
@@ -281,18 +321,27 @@ pub(crate) fn drops_of<'a>(
     epoch: u64,
     rows: &[u64],
     records: &'a [LogRecord],
-) -> Result<Vec<(Place, &'a LogRecord)>, MetaError> {
+) -> Result<Vec<Drop<'a>>, MetaError> {
     let before = |i: usize| i.checked_sub(1).map(|i| &records[i]);
     records
         .iter()
         .enumerate()
         .filter(|(_, rec)| matches!(rec, LogRecord::DropHeld { .. }))
-        .map(|(i, rec)| match (before(i), rows.get(i)) {
-            (Some(LogRecord::TailOf { epoch, jseq, .. }), _) => Ok(((*epoch, *jseq), rec)),
-            (_, Some(row)) => Ok(((epoch, *row), rec)),
-            (_, None) => Err(MetaError::Invalid(
-                "a segment has a dropped change without the number of its row".into(),
-            )),
+        .map(|(i, record)| {
+            let (last, spans): (_, &[_]) = match records.get(i + 1) {
+                Some(LogRecord::DropHeldSpans { spans }) => (i + 1, spans),
+                _ => (i, &[]),
+            };
+            let at = match (before(i), rows.get(last)) {
+                (Some(LogRecord::TailOf { epoch, last, .. }), _) => (*epoch, *last),
+                (_, Some(row)) => (epoch, *row),
+                (_, None) => {
+                    return Err(MetaError::Invalid(
+                        "a segment has a dropped change without the number of its row".into(),
+                    ))
+                }
+            };
+            Ok(Drop { at, record, spans })
         })
         .collect()
 }
@@ -301,16 +350,16 @@ pub(crate) fn drops_of<'a>(
 pub(crate) fn note_drops_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
-    drops: &[(Place, &LogRecord)],
+    drops: &[Drop<'_>],
 ) -> Result<(), MetaError> {
-    for (at, rec) in drops {
+    for Drop { at, record, spans } in drops {
         let LogRecord::DropHeld {
             ino,
             chunks,
             rolled_back,
             queued,
             ..
-        } = rec
+        } = record
         else {
             continue;
         };
@@ -321,8 +370,9 @@ pub(crate) fn note_drops_tx(
         let stored = postcard::to_allocvec(&gave_up)?;
         tx.insert(&meta.local, place_key(DROP, *at), stored);
         for (number, rid) in rolled_back {
+            let span = spans.iter().find(|(first, _)| first == number);
             let said = Numbers {
-                last: number.1,
+                last: span.map_or(number.1, |(_, last)| *last),
                 requests: vec![*rid],
             };
             note_number_tx(tx, meta, *number, said)?;
@@ -340,7 +390,7 @@ pub(crate) fn note_drops_tx(
 pub(crate) fn apply_drops_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
-    drops: &[(Place, &LogRecord)],
+    drops: &[Drop<'_>],
 ) -> Result<(), MetaError> {
     note_drops_tx(tx, meta, drops)?;
     keep_what_is_held_tx(tx, meta)?;
@@ -378,6 +428,11 @@ pub(crate) fn adopt_drops_tx(
 impl Meta {
     /// The log has a drop of `rid` under `number`, and this node's copies go.
     pub(crate) fn test_drop_number(&self, number: Place, rid: Option<Rid>) {
+        self.test_drop_numbers(number, number.1, rid);
+    }
+
+    /// The same for a change that had the numbers up to `last`.
+    fn test_drop_numbers(&self, number: Place, last: u64, rid: Option<Rid>) {
         let record = LogRecord::DropHeld {
             ino: 1,
             chunks: Vec::new(),
@@ -386,8 +441,12 @@ impl Meta {
             queued: Vec::new(),
         };
         let mut tx = self.db.write_tx();
-        let at = (number.0, number.1 + 1000);
-        apply_drops_tx(&mut tx, self, &[(at, &record)]).unwrap();
+        let drop = Drop {
+            at: (number.0, number.1 + 1000),
+            record: &record,
+            spans: &[(number, last)],
+        };
+        apply_drops_tx(&mut tx, self, &[drop]).unwrap();
         tx.commit().unwrap();
     }
 }
@@ -411,8 +470,22 @@ impl Meta {
     pub fn row_dropped(&self, epoch: u64, row: &BackupTx) -> Result<bool, MetaError> {
         super::read_faults::check("retired row")?;
         let r = self.db.read_tx();
-        let says = drop_says_tx(&r, self, (epoch, row.first), None, &row.records)?;
+        let says = drop_says_tx(&r, self, epoch, (row.first, row.last), None, &row.records)?;
         Ok(says == DropSays::Dropped)
+    }
+
+    /// The numbers of the dropped transaction that has the number `seq` of `epoch`'s
+    /// journal: nothing of them is missing from the log.
+    ///
+    /// # Errors
+    /// What the log said cannot be read.
+    pub fn dropped_span(&self, epoch: u64, seq: u64) -> Result<Option<(u64, u64)>, MetaError> {
+        super::read_faults::check("dropped span")?;
+        if !self.any_retired.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let there = numbers_in(&self.db.read_tx(), self, epoch, (seq, seq))?;
+        Ok(there.map(|(first, numbers)| (first, numbers.last)))
     }
 
     /// Whether a drop named the number `(epoch, jseq)`, for whatever change.
@@ -553,7 +626,34 @@ mod tests {
     }
 
     fn says(meta: &Meta, at: Place, records: &[LogRecord]) -> DropSays {
-        drop_says_tx(&meta.db.read_tx(), meta, at, None, records).unwrap()
+        drop_says_tx(&meta.db.read_tx(), meta, at.0, (at.1, at.1), None, records).unwrap()
+    }
+
+    /// 4 to 5 were dropped. A row that shares one of them had its number given twice.
+    #[test]
+    fn all_numbers_of_a_dropped_change_are_known() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.test_drop_numbers((1, 4), 5, Some(rid(7)));
+        let loaded = load(0, publish(&meta, None).as_ref());
+        for meta in [&meta, &loaded] {
+            let span = |seq| meta.dropped_span(1, seq).unwrap();
+            assert_eq!(
+                [3, 4, 5, 6].map(span),
+                [None, Some((4, 5)), Some((4, 5)), None]
+            );
+            assert_eq!(meta.dropped_span(2, 4).unwrap(), None);
+            let r = meta.db.read_tx();
+            for (first, last, want) in [
+                (2, 3, DropSays::Nothing),
+                (3, 4, DropSays::AnotherChange),
+                (5, 6, DropSays::AnotherChange),
+                (6, 7, DropSays::Nothing),
+            ] {
+                let b = row("b", Some(8));
+                let says = drop_says_tx(&r, meta, 1, (first, last), None, &b).unwrap();
+                assert_eq!(says, want, "{first}..={last}");
+            }
+        }
     }
 
     /// What the log's drop at 1007 says, here and on a replica that is loaded from a
@@ -666,6 +766,8 @@ mod tests {
                 let b = row("b", Some(8));
                 assert_eq!(says(meta, (1, 4), &b), DropSays::AnotherChange);
                 assert_eq!(says(meta, (1, 5), &b), DropSays::Nothing);
+                assert_eq!(meta.dropped_span(1, 4).unwrap(), Some((4, 4)));
+                assert_eq!(meta.dropped_span(1, 5).unwrap(), None);
             }
         }
         let meta = Meta::open_in_memory().unwrap();

@@ -1183,7 +1183,7 @@ fn note_left_ahead(report: &mut ReshipReport, epoch: u64, first: u64) {
 
 /// The epoch and the last seq that a row had in the journal which first held it, if
 /// it was journaled again since.
-fn named_last(records: &[LogRecord]) -> Option<(u64, u64)> {
+pub(crate) fn named_last(records: &[LogRecord]) -> Option<(u64, u64)> {
     match records.first() {
         Some(LogRecord::TailOf { epoch, last, .. }) => Some((*epoch, *last)),
         _ => None,
@@ -2943,7 +2943,8 @@ pub(crate) fn runs_again(rec: &LogRecord) -> bool {
         | LogRecord::TailFollowsThrough { .. }
         | LogRecord::GroupAbandoned { .. }
         // Its dropper lost the lease before it shipped: the drop never happened.
-        | LogRecord::DropHeld { .. } => false,
+        | LogRecord::DropHeld { .. }
+        | LogRecord::DropHeldSpans { .. } => false,
     }
 }
 
@@ -2979,6 +2980,7 @@ fn changes_something(rec: &LogRecord) -> bool {
         | LogRecord::RequesterFloor { .. }
         | LogRecord::Unvouched { .. }
         | LogRecord::DropHeld { .. }
+        | LogRecord::DropHeldSpans { .. }
         // What the tenure that ended had decided for itself.
         | LogRecord::DelegateNode { .. }
         | LogRecord::SubtreeReleased { .. }
@@ -3177,9 +3179,8 @@ fn strand_local_tx(
         // ADR-59 part B (D2, drop contiguity): a row a `DropHeld` of the log
         // retired never lands; the record fills its stream position. Nothing
         // to keep or hold for a successor.
-        let ident = crate::store::member::tail_identity(&records).unwrap_or((row.epoch, first));
         // (Another change under a dropped number is still a row of its stream.)
-        let says = drop_says_tx(&*tx, meta, ident, row.rid, &records)?;
+        let says = drop_says_tx(&*tx, meta, row.epoch, (first, row.last), row.rid, &records)?;
         if strand.recall || strand.superseded || says == DropSays::Dropped {
             #[cfg(any(test, feature = "test-util"))]
             if let (true, Some(hook), Some(rid)) =
@@ -4309,7 +4310,7 @@ fn dropped_streamed_tx(
             continue;
         };
         let rid = own.map(|(rid, ..)| rid);
-        let says = drop_says_tx(&*tx, meta, ident, rid, &row.records)?;
+        let says = drop_says_tx(&*tx, meta, epoch, (first, last), rid, &row.records)?;
         if says == DropSays::Nothing {
             continue;
         }
@@ -9151,7 +9152,9 @@ impl Meta {
                 plan.in_log.insert((ti, i));
                 continue;
             }
-            if drop_says_tx(tx, self, key, None, &bt.records)? != DropSays::Nothing {
+            if drop_says_tx(tx, self, t.epoch, (bt.first, bt.last), None, &bt.records)?
+                != DropSays::Nothing
+            {
                 continue;
             }
             if bt.last <= t.through {
@@ -9173,8 +9176,14 @@ impl Meta {
             stays.push(
                 self.row_in_log_tx(tx, row.epoch, (row.first, row.last))?
                     || self.row_in_log_tx(tx, row.ident.0, (row.ident.1, row.ident_last))?
-                    || drop_says_tx(tx, self, (row.epoch, row.first), None, &row.records)?
-                        != DropSays::Nothing,
+                    || drop_says_tx(
+                        tx,
+                        self,
+                        row.epoch,
+                        (row.first, row.last),
+                        None,
+                        &row.records,
+                    )? != DropSays::Nothing,
             );
         }
 
@@ -9343,7 +9352,7 @@ impl Meta {
         }
         let ident = own.unwrap_or((epoch, bt.first));
         if crate::store::member::has_outcome(&bt.records) {
-            let says = drop_says_tx(tx, self, (epoch, bt.first), None, &bt.records)?;
+            let says = drop_says_tx(tx, self, epoch, (bt.first, bt.last), None, &bt.records)?;
             return Ok(says != DropSays::Dropped && self.reship_in_log_tx(tx, ident, &bt.records)?);
         }
         if crate::store::member::log_named_tx(tx, self, ident)? {
@@ -9405,7 +9414,7 @@ impl Meta {
         report: &mut ReshipReport,
     ) -> Result<(), MetaError> {
         // (Another change under a dropped number is kept aside when the tail goes.)
-        let says = drop_says_tx(tx, self, (t.epoch, bt.first), None, &bt.records)?;
+        let says = drop_says_tx(tx, self, t.epoch, (bt.first, bt.last), None, &bt.records)?;
         if in_log || says != DropSays::Nothing {
             report.tail_beyond_gap_in_log += 1;
             return Ok(());
@@ -9871,7 +9880,7 @@ impl Meta {
             // class, not by owner: a node's own unshipped record read back
             // from its own sealed tail is fenced here too, harmlessly, for
             // its journal row stays and ships by the ordinary path.)
-            let says = drop_says_tx(&tx, self, (t.epoch, bt.first), None, &bt.records)?;
+            let says = drop_says_tx(&tx, self, t.epoch, (bt.first, bt.last), None, &bt.records)?;
             if says != DropSays::Nothing {
                 let row = crate::MemberTx::from_backup(bt.clone());
                 row_goes_tx(&mut tx, self, t.epoch, &row, says)?;

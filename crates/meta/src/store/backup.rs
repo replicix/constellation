@@ -197,7 +197,7 @@ pub(crate) fn hole_dropped_tx(
         let (k, v) = guard.into_inner()?;
         let t: BackupTx = crate::record::from_bytes_exact(&v)?;
         let (epoch, first) = decode_tail_key(&k)?;
-        let says = drop_says_tx(tx, meta, (epoch, first), None, &t.records)?;
+        let says = drop_says_tx(tx, meta, epoch, (first, t.last), None, &t.records)?;
         if says != DropSays::Nothing {
             doomed.push((k.to_vec(), epoch, t, says));
         }

@@ -316,7 +316,8 @@ locally: it journals one `DropHeld` record (an archive-class row with no keys,
 so it ships ahead of everything the seed holds) naming each transaction the
 drop will roll back as a member keys it (the `TailOf` pair if the transaction
 began with one, else its tenure's epoch and first journal sequence) and the
-request id it completes, and persists the plan. The command answers
+request id it completes, with how far its numbers reach (`DropHeldSpans`), and
+persists the plan. The command answers
 `pending` until the archive carries the record; only then does the node
 apply it (strand the seed, redo the rest, refuse the queued seeds, write the
 `Refused` rows, remove the pending rows), and the command prints the final
@@ -340,6 +341,15 @@ power, gives journal numbers again, runs `drop-held`, and is then gone for good.
 can still have an older copy of a change that the drop took along, and put it in the log
 in place of the one that was run again. Until these are cured, run `drop-held` only if
 every node is up and stays up, and back up the files of the affected directory first.
+
+All nodes must run a version that knows `DropHeldSpans` before `drop-held` is used: an
+older one stops at the segment, and there is no way back to it after that.
+
+When a node takes over after a drop, it can log the ERROR "the gate claims rows of the
+sealed tail that neither the store nor the log holds". If the number it names as `missing`
+belongs to the dropped change, that number is not missing. The line then says nothing about
+the numbers after it, up to `claimed`. Without a drop before it, the line means a lost
+change: report it.
 
 A rolled-back transaction that was a row of a delegation stream (the root's
 own sticky stream, say) leaves its index behind, while the drop keeps the

@@ -853,7 +853,8 @@ delegations over the one log instead, below.)
   and `DropHeld` (the decision of an operator's `repair drop-held`: the
   transactions it rolled back, which members and backups retract and no
   replica lets into the log, and the stream positions it fills with a no-op
-  row; §9). The set is an append-only registry, like the manifest
+  row; §9; ADR-59), with `DropHeldSpans` right after it (how far the numbers of
+  those transactions reach). The set is an append-only registry, like the manifest
   entry types.
 - **The commit chain** (plan 28,
   [28-s3-native-metadata-store.md](../plans/v1/done/28-s3-native-metadata-store.md))

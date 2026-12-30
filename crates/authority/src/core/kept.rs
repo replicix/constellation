@@ -42,6 +42,7 @@ use crate::ids::{Epoch, NodeId, Now, OpId, TimerId};
 use crate::replica::Replica;
 use constellation_meta::{BackupRole, BackupTx, TailAppend};
 use replicix_objcas::Lease;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One source's answer about one stream epoch, batch by batch.
@@ -145,6 +146,21 @@ pub(crate) struct KeptUnion {
     pub answers: BTreeMap<(usize, NodeId, Epoch), KeptAnswer>,
     pub partial: bool,
     pub force: bool,
+}
+
+/// The dropped transaction that has the number `seq` ([`Replica::dropped_span`]). One that
+/// cannot be read counts as none and sets `unread`: the attempt must not go on with it.
+fn dropped_span(
+    replica: &dyn Replica,
+    epoch: Epoch,
+    seq: u64,
+    unread: &Cell<bool>,
+) -> Option<(u64, u64)> {
+    replica.dropped_span(epoch, seq).unwrap_or_else(|error| {
+        tracing::error!(epoch, seq, %error, "whether a number was dropped could not be read");
+        unread.set(true);
+        None
+    })
 }
 
 impl Core {
@@ -728,7 +744,9 @@ impl Core {
             return false;
         }
         let through = t.union.as_ref().map_or(0, |(_, through)| *through);
-        let end = Self::kept_follow(&k.targets, &k.answers, ti, replica);
+        // (What cannot be read counts as lost here: the claim waits.)
+        let unread = Cell::new(false);
+        let end = Self::kept_follow(&k.targets, &k.answers, ti, replica, &unread);
         short.any(|a| end.is_none_or(|end| end < Self::kept_tip(a).max(through)))
     }
 
@@ -743,12 +761,13 @@ impl Core {
     /// tenure, or in what the backups stored above their gaps. `None`: none lost any.
     /// (An answer with a stream of this epoch from another node than the tenure's
     /// holder can have rows of the tenure before, whose hold was handed over: none of its
-    /// rows fill a gap.)
+    /// rows fill a gap.) `unread` is set as in [`dropped_span`]: the rows may go on further.
     fn kept_follow(
         targets: &[Target],
         answers: &BTreeMap<(usize, NodeId, Epoch), KeptAnswer>,
         ti: usize,
         replica: &dyn Replica,
+        unread: &Cell<bool>,
     ) -> Option<u64> {
         let (holder, epoch) = targets[ti].tenure;
         let of = |((i, _, e), a): &(&(usize, NodeId, Epoch), &KeptAnswer)| {
@@ -765,8 +784,12 @@ impl Core {
             .collect();
         rows.sort_unstable();
         for (first, last) in rows {
-            while end + 1 < first && replica.row_in_log(epoch, end + 1) {
-                end += 1;
+            while end + 1 < first {
+                end = match dropped_span(replica, epoch, end + 1, unread) {
+                    Some((_, last)) => last,
+                    None if replica.row_in_log(epoch, end + 1) => end + 1,
+                    None => break,
+                };
             }
             if first > end + 1 {
                 break;
@@ -780,7 +803,8 @@ impl Core {
     pub(super) fn kept_short(k: &KeptFetch, replica: &dyn Replica) -> Vec<(NodeId, Epoch, u64)> {
         let mut out = Vec::new();
         for ti in (0..k.targets.len()).filter(|ti| Self::kept_lost(k, *ti, replica)) {
-            let end = Self::kept_follow(&k.targets, &k.answers, ti, replica);
+            let unread = Cell::new(false);
+            let end = Self::kept_follow(&k.targets, &k.answers, ti, replica, &unread);
             let epoch = k.targets[ti].tenure.1;
             let short = (k.answers.iter())
                 .filter(|((i, _, e), a)| (*i, *e) == (ti, epoch) && a.short.is_some());
@@ -1117,6 +1141,7 @@ impl Core {
         // The first number of each epoch that no answer covers and the log lacks.
         let mut lacking: Vec<(Epoch, u64)> = Vec::new();
         let mut forced = false;
+        let unread = Cell::new(false);
         for e in &epochs {
             let mut copies: Vec<(NodeId, BackupTx)> = Vec::new();
             let mut holes: BTreeSet<u64> = BTreeSet::new();
@@ -1126,10 +1151,15 @@ impl Core {
             let follow: Vec<Option<u64>> = (0..u.targets.len())
                 .map(|ti| {
                     (u.targets[ti].tenure.1 == *e)
-                        .then(|| Self::kept_follow(&u.targets, &u.answers, ti, replica))
+                        .then(|| Self::kept_follow(&u.targets, &u.answers, ti, replica, &unread))
                         .flatten()
                 })
                 .collect();
+            if unread.get() {
+                self.stats.kept_install_unreadable += 1;
+                self.end_tail_fetch_attempt(now, replica, out);
+                return false;
+            }
             let strict = follow.iter().any(Option::is_some);
             for (ti, t) in u.targets.iter().enumerate() {
                 if !t.epochs().contains(e) {
@@ -1202,6 +1232,13 @@ impl Core {
             let present = |s: u64| -> bool { replica.row_in_log(*e, s) };
             for tx in all {
                 let first = tx.first;
+                // The numbers that a drop took out right below it are not missing.
+                let mut from = first;
+                while let Some((dropped, _)) =
+                    dropped_span(replica, *e, from.saturating_sub(1), &unread)
+                {
+                    from = dropped;
+                }
                 if gap {
                     above.push((first, tx.last));
                     continue;
@@ -1217,13 +1254,11 @@ impl Core {
                     // under an abandon the member that held the prefix may be
                     // the one that is down, and a copy past that gap would
                     // make the marker name a hold the log does not reach.
-                    None if first == 1
-                        || present(first - 1)
-                        || first - 1 <= carried_through(*e) => {}
+                    None if from <= 1 || present(from - 1) || from - 1 <= carried_through(*e) => {}
                     None => {
                         gap = true;
                         // (Below the first copy: the lowest is not known.)
-                        lacking.push((*e, first - 1));
+                        lacking.push((*e, from - 1));
                         above.push((first, tx.last));
                         continue;
                     }
@@ -1237,11 +1272,13 @@ impl Core {
                     // which `row_in_log` does not show either: a seq between
                     // two copies that lies within it is covered, as a first
                     // row's predecessor is.)
-                    Some(_)
-                        if first > 0
-                            && (present(first - 1) || first - 1 <= carried_through(*e)) => {}
-                    Some(n) => {
+                    Some(n)
+                        if from <= n || present(from - 1) || from - 1 <= carried_through(*e) => {}
+                    Some(mut n) => {
                         gap = true;
+                        while let Some((_, last)) = dropped_span(replica, *e, n, &unread) {
+                            n = last + 1;
+                        }
                         lacking.push((*e, n));
                         above.push((first, tx.last));
                         continue;
@@ -1249,6 +1286,11 @@ impl Core {
                 }
                 next = Some(tx.last + 1);
                 merged.push(tx);
+            }
+            if unread.get() {
+                self.stats.kept_install_unreadable += 1;
+                self.end_tail_fetch_attempt(now, replica, out);
+                return false;
             }
             // The group's tail, fetched before, may have stored them here: the claim
             // carries it, as nothing of this union takes its place.
@@ -1351,8 +1393,8 @@ impl Core {
         // retries. (A two-epoch union's lower epoch may already be written
         // when the upper one ends the attempt: no role, no seal, idempotent on
         // the retry, and trimmed by the next higher-epoch segment.) The fillers
-        // are the record-less spans over the seqs the log carries between the
-        // copies (the merge skipped them).
+        // are the record-less spans over the seqs that the log carries, or that a
+        // drop took out, between the copies (the merge skipped them).
         for (e, merged) in merged_by_epoch.iter_mut().filter(|(_, m)| !m.is_empty()) {
             let Some(stored) = replica.backup_tail(*e) else {
                 self.stats.kept_install_unreadable += 1;
@@ -1365,8 +1407,15 @@ impl Core {
                 return false;
             };
             let (mut filled, cut) = fill_log_carried(&stored, merged, |s| {
-                replica.row_in_log(*e, s) || s <= carried_through(*e)
+                replica.row_in_log(*e, s)
+                    || s <= carried_through(*e)
+                    || dropped_span(replica, *e, s, &unread).is_some()
             });
+            if unread.get() {
+                self.stats.kept_install_unreadable += 1;
+                self.end_tail_fetch_attempt(now, replica, out);
+                return false;
+            }
             // A seq the log does not carry between two copies, with the
             // sources that held it given up (`--force`, an abandon): the union
             // is cut there, as at any other gap past which nothing is carried

@@ -481,6 +481,14 @@ pub enum LogRecord {
     /// as node-local state like [`LogRecord::InboxAck`]. Appended at the end
     /// of the enum (postcard order). Touches no inode or dentry.
     Unvouched { rid: Rid },
+    /// ADR-59 part B: how far the transactions reach that the `DropHeld` right before it,
+    /// in the same transaction, names in `rolled_back` by their first number: `((epoch,
+    /// first), last)`, for each that has more than one. Without it a claim takes the rest
+    /// of a dropped transaction's numbers for lost changes and waits for them. (A log or a
+    /// journal from before this record has none: then only the first number is known as
+    /// dropped. A row of a stream has one index.) Appended at the end of the enum (postcard
+    /// order). Touches no inode or dentry.
+    DropHeldSpans { spans: Vec<((u64, u64), u64)> },
 }
 
 impl LogRecord {
@@ -519,6 +527,7 @@ impl LogRecord {
             | R::TailFollowsThrough { .. }
             | R::GroupAbandoned { .. }
             | R::DropHeld { .. }
+            | R::DropHeldSpans { .. }
             | R::DelegateNode { .. }
             | R::DelegateNodeGroup { .. }
             | R::DelegateNodeEnded { .. }
@@ -611,6 +620,7 @@ impl LogRecord {
             | LogRecord::TailOf { .. }
             | LogRecord::TailFollowsThrough { .. }
             | LogRecord::DropHeld { .. }
+            | LogRecord::DropHeldSpans { .. }
             | LogRecord::DelegateNode { .. }
             | LogRecord::SubtreeReleased { .. }
             | LogRecord::StreamReleased { .. }
@@ -651,7 +661,7 @@ impl LogRecord {
             // here (docs/explanation/DESIGN.md §14).
             LogRecord::SnapCreate { .. } | LogRecord::SnapCreate2 { .. } => (None, &[]),
             // Chunks that are lost, not ones it needs.
-            LogRecord::DropHeld { .. } => (None, &[]),
+            LogRecord::DropHeld { .. } | LogRecord::DropHeldSpans { .. } => (None, &[]),
             LogRecord::Mkdir { .. }
             | LogRecord::Create { .. }
             | LogRecord::Symlink { .. }

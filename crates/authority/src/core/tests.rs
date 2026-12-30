@@ -88922,7 +88922,7 @@ mod await_retry {
     }
 
     /// ADR-59 part B (D1, D4), B3 (iii): the drop decides nothing locally. The
-    /// decision transaction carries one `DropHeld` record, alone, naming the
+    /// decision transaction carries one `DropHeld` record and its spans, naming the
     /// seed (the chmod needs none of the lost content: it is redone, not
     /// named); nothing else changes and no operator is answered until the
     /// log carries it; the `Refused` rows and the answer come with the apply.
@@ -88968,7 +88968,14 @@ mod await_retry {
         let LogRecord::DropHeld { rolled_back, .. } = &record_txs[0].records[0] else {
             panic!("{:?}", record_txs[0].records)
         };
-        assert_eq!(record_txs[0].records.len(), 1, "the record alone");
+        // (With where the numbers of what it names end.)
+        assert!(
+            matches!(
+                record_txs[0].records[1..],
+                [LogRecord::DropHeldSpans { .. }]
+            ),
+            "nothing else with it: {record_txs:?}"
+        );
         let idents: Vec<(u64, u64)> = rolled_back.iter().map(|(i, _)| *i).collect();
         assert_eq!(idents, vec![(1, seed)]);
         assert!(

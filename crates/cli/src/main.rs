@@ -681,6 +681,9 @@ enum RepairCommand {
     /// again what the drop takes along, those changes are lost, and no node says which.
     /// The command names what this node sees of that and what it does not know. Look at
     /// the other nodes too.
+    ///
+    /// There is NO WAY BACK to an older program after it: one that does not know the record
+    /// that a drop writes stops there and cannot read on. Update all nodes first.
     DropHeld {
         target: WholeFs,
         /// The inode `status` lists under `held.inodes` (or, with
@@ -4877,6 +4880,9 @@ fn render_drop_changes(preview: &api::DropHeldPreview) -> Vec<String> {
          lost, and no node says which."
             .into(),
     );
+    out.push(
+        "No older program can read the file system after a drop: update all nodes first.".into(),
+    );
     out.extend(preview.risks.iter().map(|risk| format!("Now: {risk}.")));
     let not_known = preview.not_known.iter();
     out.extend(not_known.map(|what| format!("Not known here: {what}.")));
@@ -6071,7 +6077,11 @@ mod parse_byte_size_tests {
         assert!(lines[3].starts_with("This is not safe if"), "{lines:?}");
         assert_eq!(
             lines[4..],
-            ["Now: S3 is away.", "Not known here: the weather."]
+            [
+                "No older program can read the file system after a drop: update all nodes first.",
+                "Now: S3 is away.",
+                "Not known here: the weather."
+            ]
         );
     }
 

@@ -193,9 +193,17 @@ impl Width {
             fills: Vec::new(),
             queued: Vec::new(),
         };
+        let spans = parse(rows).into_iter();
+        let spans = spans.map(|(number, _)| ((1, self.first_of(number)), self.last_of(number)));
+        let records = [
+            record,
+            LogRecord::DropHeldSpans {
+                spans: spans.collect(),
+            },
+        ];
         let own = self.first_of(9);
         let through = self.last_of(through);
-        crate::segment::encode(ROOT, 1, through, &[own], &[], &[record]).unwrap()
+        crate::segment::encode(ROOT, 1, through, &[own, own + 1], &[], &records).unwrap()
     }
 }
 

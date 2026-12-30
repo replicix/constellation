@@ -769,6 +769,7 @@ fn names_left(
         | LogRecord::TailOf { .. }
         | LogRecord::GroupAbandoned { .. }
         | LogRecord::DropHeld { .. }
+        | LogRecord::DropHeldSpans { .. }
         | LogRecord::DelegateNode { .. }
         | LogRecord::DelegateNodeGroup { .. }
         | LogRecord::DelegateNodeEnded { .. }

@@ -729,14 +729,15 @@ impl Named {
         Ok(Some(Named { named, any_retired }))
     }
 
-    /// The inode to hold the row `ident`, `(first journal seq, request, records)`,
-    /// under: the drop that names it, else `0` for one that a drop in the log
-    /// speaks of (no inode of its own), else `None`.
+    /// The inode to hold the row `ident`, whose last journal seq is `last`, under: the drop
+    /// that names it, else `0` for one that a drop in the log speaks of (no inode of its
+    /// own), else `None`.
     fn holds(
         &self,
         r: &impl Readable,
         meta: &Meta,
         ident: (u64, u64),
+        last: u64,
         rid: Option<crate::rid::Rid>,
         records: &[LogRecord],
     ) -> Result<Option<Ino>, MetaError> {
@@ -746,7 +747,7 @@ impl Named {
         if !self.any_retired {
             return Ok(None);
         }
-        let says = drop_says_tx(r, meta, ident, rid, records)?;
+        let says = drop_says_tx(r, meta, ident.0, (ident.1, last), rid, records)?;
         Ok((says != DropSays::Nothing).then_some(0))
     }
 }
@@ -1793,7 +1794,7 @@ fn plan(
         let hold = match (&named, ident) {
             (Some(n), Some(ident)) => {
                 let records = records_of(&tx);
-                n.holds(r, meta, ident, rid, &records)?
+                n.holds(r, meta, ident, tx.last, rid, &records)?
             }
             _ => None,
         };
@@ -2161,10 +2162,11 @@ fn numbers_reused(
     for (tx, _, _) in plan.held.iter().filter(|(_, seeds, _)| seeds.contains(&0)) {
         let row = local::get_journal_tx(r, meta, tx.first)?;
         let (rid, records) = (tx_rid(tx, row.as_ref()), records_of(tx));
-        let Some(at) = rolled_back_ident(row.map(|row| row.epoch), tx.first, &records) else {
+        let Some(epoch) = row.map(|row| row.epoch) else {
             continue;
         };
-        if drop_says_tx(r, meta, at, rid, &records)? == DropSays::AnotherChange {
+        let says = drop_says_tx(r, meta, epoch, (tx.first, tx.last), rid, &records)?;
+        if says == DropSays::AnotherChange {
             let changes = meta.changes_of(&records);
             out.insert(tx.first, NumberReused { rid, changes });
         }
@@ -2501,11 +2503,12 @@ impl Meta {
             for tx in &plan.ship {
                 let row = super::local::get_journal_tx(&r, self, tx.first)?;
                 let (rid, records) = (tx_rid(tx, row.as_ref()), records_of(tx));
-                if let Some(at) = rolled_back_ident(row.map(|r| r.epoch), tx.first, &records) {
+                if let Some(epoch) = row.map(|r| r.epoch) {
                     debug_assert_eq!(
-                        drop_says_tx(&r, self, at, rid, &records)?,
+                        drop_says_tx(&r, self, epoch, (tx.first, tx.last), rid, &records)?,
                         DropSays::Nothing,
-                        "the ship plan carries the transaction {at:?}, which a DropHeld retired"
+                        "the ship plan carries the transaction {epoch}/{}, which a DropHeld retired",
+                        tx.first
                     );
                 }
             }
@@ -2545,7 +2548,7 @@ impl Meta {
                 .unwrap_or((head.epoch, first));
             let rows = batch[at..].iter().take_while(|(seq, _)| *seq <= head.last);
             let records: Vec<_> = rows.map(|(_, record)| record.clone()).collect();
-            if (named.holds(&r, self, ident, None, &records)?).is_some() {
+            if (named.holds(&r, self, ident, head.last, None, &records)?).is_some() {
                 return Ok(true);
             }
         }
@@ -2973,6 +2976,9 @@ impl Meta {
                 queued: plan.queued.iter().map(|(_, rid)| *rid).collect(),
             },
         )?;
+        if stream.is_none() {
+            self.append_drop_spans_tx(&mut tx, walked.spans.clone())?;
+        }
         tx.insert(&self.local, drop_unshipped_key(jseq), Vec::new());
         self.finish_local(&mut tx, local)?;
         plan.jseq = jseq;
@@ -3003,6 +3009,20 @@ impl Meta {
             pending_epoch: plan.epoch,
             ..DroppedHeld::default()
         })
+    }
+
+    /// Journals how far the transactions reach that the `DropHeld` before it names.
+    fn append_drop_spans_tx(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx,
+        spans: Vec<((u64, u64), u64)>,
+    ) -> Result<(), MetaError> {
+        if !spans.is_empty() {
+            let record = LogRecord::DropHeldSpans { spans };
+            let (journal, local) = (&self.journal_ks, &self.local);
+            journal::append_tx(tx, journal, local, &self.completed, &record)?;
+        }
+        Ok(())
     }
 
     /// Commits a transaction that journaled a `DropHeld`, and syncs the store with it.
@@ -3326,8 +3346,9 @@ impl Meta {
             let ino = *ino;
             self.note_drop_shipped_tx(tx, ino, seq)?;
             // (A stream's holder may have dropped a write that this root sent it.)
-            let at = self.place_of_drop_tx(&*tx, seq)?;
-            super::dropped::apply_drops_tx(tx, self, &[(at, &record)])?;
+            let (epoch, rows, records) = self.drop_transaction_tx(&*tx, seq)?;
+            let drops = super::dropped::drops_of(epoch, &rows, &records)?;
+            super::dropped::apply_drops_tx(tx, self, &drops)?;
             // (The stream positions the record fills are in the log from here
             // on. The session already holds them: the rows were executed or
             // appended here.)
@@ -3347,23 +3368,25 @@ impl Meta {
         epoch
     }
 
-    /// The place of the drop at journal seq `seq`, as [`super::dropped::drops_of`] has it.
-    fn place_of_drop_tx(&self, r: &impl Readable, seq: u64) -> Result<(u64, u64), MetaError> {
-        let before = seq.checked_sub(1).map(journal::seq_key);
-        if let Some(v) = before
-            .map(|k| r.get(&self.journal_ks, k))
-            .transpose()?
-            .flatten()
-        {
-            if let LogRecord::TailOf { epoch, jseq, .. } = LogRecord::from_postcard(&v)? {
-                return Ok((epoch, jseq));
-            }
-        }
+    /// The drop at journal seq `seq` as a segment carries it: the epoch, and the records
+    /// that belong to it with their numbers, the `TailOf` before it and the spans after it.
+    fn drop_transaction_tx(
+        &self,
+        r: &impl Readable,
+        seq: u64,
+    ) -> Result<(u64, Vec<u64>, Vec<LogRecord>), MetaError> {
+        let mut rows = local::journal_records(r, self, seq.saturating_sub(1), seq + 1)?;
+        rows.retain(|(at, record)| match record {
+            LogRecord::TailOf { .. } => *at < seq,
+            LogRecord::DropHeldSpans { .. } => *at > seq,
+            _ => *at == seq,
+        });
+        let (rows, records): (Vec<u64>, _) = rows.into_iter().unzip();
         // (Without the transaction's row only in tests, whose acknowledgement by position has
         // taken it out already: it is of this tenure.)
-        let head = super::local::get_journal_tx_head(r, self, seq)?;
+        let head = local::get_journal_tx_head(r, self, *rows.first().unwrap_or(&seq))?;
         let epoch = head.map_or_else(|| self.tenure_of_a_drop_without_its_row(seq), |h| h.epoch);
-        Ok((epoch, seq))
+        Ok((epoch, rows, records))
     }
 
     /// ADR-59 part B (drop contiguity): a `DropHeld` whose `fills` the log
@@ -4178,6 +4201,9 @@ impl Meta {
                 queued: Vec::new(),
             },
         )?;
+        if stream.is_none() {
+            self.append_drop_spans_tx(&mut tx, walked.spans.clone())?;
+        }
         tx.insert(&self.local, drop_unshipped_key(jseq), Vec::new());
         self.finish_local(&mut tx, local)?;
         plan.idents.extend(idents.iter().map(|(ident, _)| *ident));
@@ -4599,6 +4625,8 @@ struct Walked {
     /// The identity of every transaction the drop rolls back, as a member
     /// keys it, and the rid it completes.
     idents: Vec<((u64, u64), Option<crate::rid::Rid>)>,
+    /// The last number of each of them that has more than one.
+    spans: Vec<((u64, u64), u64)>,
     /// The delegation stream positions of the rolled-back transactions
     /// (`DropHeld::fills`), in walk order.
     fills: Vec<(u64, u64)>,
@@ -4629,6 +4657,7 @@ fn walk_drop(
         dependents: Vec::new(),
         redone: Vec::new(),
         idents: Vec::new(),
+        spans: Vec::new(),
         fills: Vec::new(),
         rows: Vec::new(),
         unidentified: 0,
@@ -4699,6 +4728,10 @@ fn walk_drop(
             Some(ident) => {
                 let rid = rid.or_else(|| spec::completed_rid(&records));
                 out.idents.push((ident, rid));
+                let last = spec::named_last(&records).map_or(t.last, |(_, last)| last);
+                if last > ident.1 {
+                    out.spans.push((ident, last));
+                }
             }
             // A captured transaction (it has before-images) has its head;
             // one without cannot be named to the members, which keep their
@@ -6003,7 +6036,7 @@ mod tests {
                 }];
                 for ident in &plan.idents {
                     assert!(named
-                        .holds(&r, &meta, *ident, None, &any)
+                        .holds(&r, &meta, *ident, ident.1, None, &any)
                         .unwrap()
                         .is_some());
                 }

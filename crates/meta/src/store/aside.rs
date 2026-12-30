@@ -18,7 +18,7 @@
 //! arrived).
 
 use super::backup::{tail_key, BackupTx};
-use super::dropped::{drop_says_tx, row_goes_tx, DropSays};
+use super::dropped::{drop_says_tx, row_goes_tx, row_says_tx, DropSays};
 use super::inbox::{log_outcome_tx, CompletedOutcome};
 use super::member::{
     left_out_tx, log_carries_reship_tx, log_passed_tx, member_epoch, tail_identity, MemberTx,
@@ -200,7 +200,7 @@ pub(crate) fn judge_delegate_tx(
     t: &super::DelegateTx,
 ) -> Result<(), MetaError> {
     let epoch = super::backup::deleg_epoch(gen);
-    let says = drop_says_tx(&*tx, meta, (epoch, t.idx), t.rid, &t.records)?;
+    let says = drop_says_tx(&*tx, meta, epoch, (t.idx, t.idx), t.rid, &t.records)?;
     if says == DropSays::Nothing
         && t.idx
             <= super::kv_number_tx(&*tx, &meta.local, &super::local::deleg_log_idx_key(gen))?
@@ -298,15 +298,6 @@ fn key(epoch: u64, row: &MemberTx) -> Result<Vec<u8>, MetaError> {
     Ok(k)
 }
 
-fn drop_says(
-    r: &impl Readable,
-    meta: &Meta,
-    epoch: u64,
-    row: &MemberTx,
-) -> Result<DropSays, MetaError> {
-    drop_says_tx(r, meta, (epoch, row.tx.first), row.rid, &row.tx.records)
-}
-
 pub(super) fn id_of(key: &[u8]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -369,6 +360,7 @@ fn users_change(record: &LogRecord) -> bool {
         | R::TailFollowsThrough { .. }
         | R::GroupAbandoned { .. }
         | R::DropHeld { .. }
+        | R::DropHeldSpans { .. }
         | R::DelegateNode { .. }
         | R::DelegateNodeGroup { .. }
         | R::DelegateNodeEnded { .. }
@@ -412,7 +404,7 @@ fn in_log_tx(
     if at_hand.peek().is_some() && at_hand.all(|refused| refused == Some(&false)) {
         return Ok(InLog::Carried);
     }
-    if (!despite_drop && drop_says(r, meta, epoch, row)? == DropSays::Dropped)
+    if (!despite_drop && row_says_tx(r, meta, epoch, row)? == DropSays::Dropped)
         || log_carries_reship_tx(r, meta, (ie, ij), body)?
     {
         return Ok(InLog::Carried);
@@ -477,7 +469,7 @@ fn keep_tx(
     if tx.get(&meta.kept_aside, &key)?.is_some() {
         return Ok(());
     }
-    let despite_drop = drop_says(&*tx, meta, epoch, row)? == DropSays::AnotherChange;
+    let despite_drop = row_says_tx(&*tx, meta, epoch, row)? == DropSays::AnotherChange;
     let entry = Entry {
         epoch,
         at_ms: now_ms(),
