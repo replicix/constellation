@@ -635,6 +635,7 @@ impl Meta {
     /// # Errors
     /// A store read that failed.
     pub fn oldest_cause(&self) -> Result<Option<CauseRow>, MetaError> {
+        super::read_faults::check("oldest cause")?;
         if let Some(row) = self.oldest_taken_back(None)? {
             return Ok(Some(row));
         }

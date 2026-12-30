@@ -853,10 +853,18 @@ impl UnshippedReport {
 }
 
 /// [`StatusReport::pending`]. `None`: the counts could not be read, which is
-/// never "nothing".
-pub fn pending_line(unshipped: Option<&UnshippedReport>) -> String {
+/// never "nothing". Nor is a list that could not be read (`not_read`:
+/// [`HeldStatus::not_read`]).
+pub fn pending_line(unshipped: Option<&UnshippedReport>, not_read: &[String]) -> String {
+    let unread =
+        (!not_read.is_empty()).then(|| format!("could not be read: {}", not_read.join(", ")));
     let Some(held) = unshipped else {
-        return "unknown: what is not in S3 yet could not be read".into();
+        let counts = "unknown: what is not in S3 yet could not be read".to_string();
+        return [counts]
+            .into_iter()
+            .chain(unread)
+            .collect::<Vec<_>>()
+            .join("; ");
     };
     let kinds = [
         (held.journal, "journal row(s)"),
@@ -878,6 +886,7 @@ pub fn pending_line(unshipped: Option<&UnshippedReport>) -> String {
     if !left.is_empty() {
         lines.insert(0, format!("not in S3 yet: {}", left.join(", ")));
     }
+    lines.extend(unread);
     if lines.is_empty() {
         return "nothing pending".into();
     }
@@ -1913,9 +1922,10 @@ pub struct WritebackStatus {
     /// Pending rows for chunks other nodes forwarded in a manifest while
     /// they were still uploading there (`--write-mode back` on a
     /// non-owner): what this node's ship waits for their reports on.
-    pub remote_chunks_awaited: u64,
-    /// The oldest of them, in seconds (0: none).
-    pub remote_chunks_oldest_s: u64,
+    /// `None`: they could not be read (`held.not_read` has the error).
+    pub remote_chunks_awaited: Option<u64>,
+    /// The oldest of them, in seconds (0: none; `None`: as above).
+    pub remote_chunks_oldest_s: Option<u64>,
     /// EC2 finding 1: drains that handed their chunks to a peer because
     /// this node's own uploads made no progress (this node's S3 path
     /// was down), how many succeeded, and the chunks they covered.
@@ -2868,8 +2878,11 @@ pub struct WaitingEndStatus {
     /// The files whose chunks it waits for.
     pub files: Vec<HeldFileStatus>,
     /// The nodes that said they still have to upload chunks of these files. Empty:
-    /// none is known, and it is normally `node`.
+    /// none is known, and it is normally `node` (unless `uploaders_error`).
     pub uploaders: Vec<u64>,
+    /// Why `uploaders` could not be read; it is empty then.
+    #[serde(default)]
+    pub uploaders_error: Option<String>,
     /// For how long it has waited here.
     pub age_s: u64,
 }
@@ -2976,6 +2989,10 @@ pub struct HeldStatus {
     /// Why `set_aside` could not be read; it is empty then.
     #[serde(default)]
     pub set_aside_error: Option<String>,
+    /// The lists of this section that could not be read, each as its name and
+    /// the error. An empty list named here does not say that there is nothing.
+    #[serde(default)]
+    pub not_read: Vec<String>,
     /// The conflict copies `repair drop-held` made on this node that have zeros
     /// where content is gone, for as long as they exist. Other nodes do not
     /// list them.
@@ -5573,13 +5590,16 @@ mod tests {
             ),
         ];
         let mut all = UnshippedReport::default();
-        assert_eq!(pending_line(Some(&all)), "nothing pending");
+        assert_eq!(pending_line(Some(&all), &[]), "nothing pending");
         for (set, what) in kinds {
             let mut one = UnshippedReport::default();
             set(&mut one);
             set(&mut all);
-            assert_eq!(pending_line(Some(&one)), format!("not in S3 yet: {what}"));
-            assert!(pending_line(Some(&all)).ends_with(what));
+            assert_eq!(
+                pending_line(Some(&one), &[]),
+                format!("not in S3 yet: {what}")
+            );
+            assert!(pending_line(Some(&all), &[]).ends_with(what));
         }
         // An operation set aside is on its way nowhere: it has a sentence of its own.
         let one = UnshippedReport {
@@ -5587,23 +5607,30 @@ mod tests {
             ..Default::default()
         };
         let what = "7 operation(s) set aside";
-        assert!(pending_line(Some(&one)).starts_with(what));
+        assert!(pending_line(Some(&one), &[]).starts_with(what));
         assert!(one.to_string().contains(what), "{one}");
         let one = UnshippedReport {
             not_yet_judged: 7,
             ..Default::default()
         };
-        let line = pending_line(Some(&one));
+        let line = pending_line(Some(&one), &[]);
         assert!(line.starts_with("7 change(s) that this node has not read in S3 yet"));
         assert!(!line.contains("do not delete"), "{line}");
         all.set_aside = 7;
-        assert!(pending_line(Some(&all)).contains(&format!("; {what}")));
-        assert!(pending_line(None).starts_with("unknown"));
+        assert!(pending_line(Some(&all), &[]).contains(&format!("; {what}")));
+        assert!(pending_line(None, &[]).starts_with("unknown"));
+        // (Nor is it nothing if a list could not be read.)
+        let not_read = ["remote: damaged".to_string()];
+        let line = pending_line(Some(&UnshippedReport::default()), &not_read);
+        assert_eq!(line, "could not be read: remote: damaged");
+        assert!(pending_line(Some(&all), &not_read).ends_with(&line));
+        let unknown = pending_line(None, &not_read);
+        assert!(unknown.starts_with("unknown") && unknown.ends_with(&line));
         // (Counts that a report leaves out were not read.)
         let mut report = serde_json::to_value(StatusReport::default()).unwrap();
         report.as_object_mut().unwrap().remove("unshipped");
         let report: StatusReport = serde_json::from_value(report).unwrap();
-        assert!(pending_line(report.unshipped.as_ref()).starts_with("unknown"));
+        assert!(pending_line(report.unshipped.as_ref(), &[]).starts_with("unknown"));
     }
 
     fn round_trip<T>(value: &T)

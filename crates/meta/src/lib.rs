@@ -114,7 +114,7 @@ pub use store::read_faults::{
     armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests,
     run_before_read_on_this_thread_for_tests,
 };
-pub use store::remote::{PendingFile, RemoteBlockers};
+pub use store::remote::{PendingFile, RemoteBlockers, RemoteChunk};
 pub use store::settle::{NotSettled, StoredChange};
 pub use store::spec::Replayable;
 pub use store::spec::{

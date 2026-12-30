@@ -9,10 +9,12 @@ use constellation_control::proto::types::{
     DropHeldWriter, HeldFileStatus, WaitingEndStatus,
 };
 use constellation_fs_core::cache::DiskCache;
-use constellation_meta::{DropEnd, DropPreview, Meta, PowerCut};
+use constellation_meta::{
+    DropEnd, DropPreview, Meta, MetaError, PowerCut, RemoteChunk, WaitingEnd,
+};
 use constellation_store_s3::{registry_scan, ChunkStore};
 use object_store::ObjectStore;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `status.held.unread_lists`.
 pub(crate) fn unread_lists(
@@ -32,20 +34,35 @@ pub(crate) fn unread_lists(
         .collect()
 }
 
+/// What was read, or nothing and an entry in `status.held.not_read`: an empty list
+/// must not pass for "there is none".
+fn read_or_say<T: Default>(
+    what: &str,
+    read: Result<T, MetaError>,
+    not_read: &mut Vec<String>,
+) -> T {
+    read.unwrap_or_else(|error| {
+        not_read.push(format!("{what}: {error}"));
+        T::default()
+    })
+}
+
 /// `status.held.waiting`: the `ops` operations that wait for a change that is
 /// not in the log, the oldest such change, and what repairs it.
 pub fn waiting(
     meta: &Meta,
     ops: u64,
     oldest_ms: u64,
+    not_read: &mut Vec<String>,
 ) -> Option<constellation_control::proto::types::WaitingOpsStatus> {
     if ops == 0 {
         return None;
     }
-    let row = meta.oldest_cause().ok().flatten();
+    let mut unknown = Vec::new();
+    let row = read_or_say("waiting", meta.oldest_cause(), &mut unknown);
     let inos = row.as_ref().map(|r| r.inos.clone()).unwrap_or_default();
-    let remote = meta.remote_chunks().unwrap_or_default();
-    let lost = meta.unrecoverable_chunks().unwrap_or_default();
+    let remote = read_or_say("remote", meta.remote_chunks(), &mut unknown);
+    let lost = read_or_say("inodes", meta.unrecoverable_chunks(), &mut unknown);
     let repair = if let Some(chunk) = remote.iter().find(|c| inos.contains(&c.ino)) {
         format!(
             "waits for node {} to upload a chunk; only if that node is gone for good: \
@@ -54,9 +71,12 @@ pub fn waiting(
         )
     } else if let Some((_, ino)) = lost.iter().find(|(_, ino)| inos.contains(ino)) {
         format!("a chunk is lost: `constellation repair drop-held <fs> {ino}`")
-    } else {
+    } else if unknown.is_empty() {
         "none: it goes on when the change is in S3".to_string()
+    } else {
+        format!("not known: {}", unknown.join("; "))
     };
+    not_read.extend(unknown);
     let rid = row.as_ref().and_then(|r| r.rid);
     Some(constellation_control::proto::types::WaitingOpsStatus {
         ops,
@@ -76,9 +96,9 @@ pub fn waiting(
 }
 
 /// `status.held.copies_with_zeros`.
-fn copies_with_zeros(meta: &Meta) -> Vec<CopyWithZerosStatus> {
-    let copies = meta.copies_with_zeros().unwrap_or_default().into_iter();
-    copies
+fn copies_with_zeros(meta: &Meta, not_read: &mut Vec<String>) -> Vec<CopyWithZerosStatus> {
+    read_or_say("copies_with_zeros", meta.copies_with_zeros(), not_read)
+        .into_iter()
         .map(|copy| CopyWithZerosStatus {
             path: meta
                 .path_of(copy.ino)
@@ -350,6 +370,31 @@ fn writer_speaks_against(writer: &DropHeldWriter, gone: &[u64]) -> Option<String
     ))
 }
 
+/// `status.held.waiting_ends`; `remote` has the nodes that still upload.
+fn waiting_ends(
+    meta: &Meta,
+    ends: &BTreeMap<u64, WaitingEnd>,
+    remote: &Result<Vec<RemoteChunk>, MetaError>,
+    now_ms: i64,
+) -> Vec<WaitingEndStatus> {
+    let uploaders = |files: &BTreeSet<constellation_fs_core::Ino>| {
+        let theirs = (remote.iter().flatten()).filter(|chunk| files.contains(&chunk.ino));
+        let nodes: BTreeSet<u64> = theirs.map(|chunk| chunk.node).collect();
+        nodes.into_iter().collect()
+    };
+    ends.iter()
+        .map(|(&gen, end)| WaitingEndStatus {
+            gen: constellation_meta::delegation::GenLabel::of(gen).to_string(),
+            node: end.node,
+            dirs: end.dirs.iter().map(|ino| with_path(meta, *ino)).collect(),
+            files: end.files.iter().map(|ino| with_path(meta, *ino)).collect(),
+            uploaders: uploaders(&end.files),
+            uploaders_error: remote.as_ref().err().map(ToString::to_string),
+            age_s: (now_ms - end.since_ms).max(0).unsigned_abs() / 1000,
+        })
+        .collect()
+}
+
 /// `status.held`: what the last ship round held back, per poisoned inode.
 pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
     let summary = meta.held_summary();
@@ -358,33 +403,17 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
     // so the lost chunk is visible; the summary is only refreshed by a
     // ship round, so read the recorded marks directly too.
     let mut inodes = summary.inodes.clone();
-    if let Ok(marks) = meta.unrecoverable_chunks() {
-        for (hash, ino) in marks {
-            let entry = inodes.entry(ino).or_default();
-            if !entry.missing.contains(&hash) {
-                entry.missing.push(hash);
-            }
+    let mut not_read = Vec::new();
+    for (hash, ino) in read_or_say("inodes", meta.unrecoverable_chunks(), &mut not_read) {
+        let entry = inodes.entry(ino).or_default();
+        if !entry.missing.contains(&hash) {
+            entry.missing.push(hash);
         }
     }
     let now_ms = replicix_objcas::lease::now_unix_ms();
-    let remote = meta.remote_chunks().unwrap_or_default();
-    let uploaders = |files: &BTreeSet<constellation_fs_core::Ino>| {
-        let theirs = remote.iter().filter(|chunk| files.contains(&chunk.ino));
-        let nodes: BTreeSet<u64> = theirs.map(|chunk| chunk.node).collect();
-        nodes.into_iter().collect()
-    };
-    let waiting_ends = summary
-        .ends
-        .iter()
-        .map(|(&gen, end)| WaitingEndStatus {
-            gen: constellation_meta::delegation::GenLabel::of(gen).to_string(),
-            node: end.node,
-            dirs: end.dirs.iter().map(|ino| with_path(meta, *ino)).collect(),
-            files: end.files.iter().map(|ino| with_path(meta, *ino)).collect(),
-            uploaders: uploaders(&end.files),
-            age_s: (now_ms - end.since_ms).max(0).unsigned_abs() / 1000,
-        })
-        .collect();
+    let remote = meta.remote_chunks();
+    let waiting_ends = waiting_ends(meta, &summary.ends, &remote, now_ms);
+    let remote = read_or_say("remote", remote, &mut not_read);
     let remote = remote
         .into_iter()
         .map(|r| constellation_control::proto::types::RemoteChunkStatus {
@@ -395,9 +424,7 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
             age_s: (now_ms - r.enrolled_ms).max(0) as u64 / 1000,
         })
         .collect();
-    let awaiting = meta
-        .pending_replays()
-        .unwrap_or_default()
+    let awaiting = read_or_say("awaiting", meta.pending_replays(), &mut not_read)
         .into_iter()
         .filter_map(|q| {
             let placeholder = q.await_retry?;
@@ -427,8 +454,12 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         .collect();
     let (set_aside, set_aside_error) = match meta.replays_set_aside() {
         Ok(rows) => (rows, None),
-        Err(error) => (Vec::new(), Some(error.to_string())),
+        Err(error) => {
+            not_read.push(format!("set_aside: {error}"));
+            (Vec::new(), Some(error.to_string()))
+        }
     };
+    let copies_with_zeros = copies_with_zeros(meta, &mut not_read);
     let set_aside = set_aside
         .into_iter()
         .map(
@@ -469,7 +500,8 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         awaiting,
         set_aside,
         set_aside_error,
-        copies_with_zeros: copies_with_zeros(meta),
+        copies_with_zeros,
+        not_read,
         numbers_reused: numbers_reused(summary.numbers_reused),
         scratch_in_doubt: meta
             .scratch_all_in_doubt()
@@ -648,6 +680,28 @@ mod tests {
         assert!(may_drop(&ask(Some("/f"), true), &there).is_err());
     }
 
+    /// A waiting end whose uploaders cannot be read says so, not "none is known".
+    #[test]
+    fn a_waiting_end_says_that_its_uploaders_could_not_be_read() {
+        let meta = Meta::open_in_memory().unwrap();
+        let hash = replicix_chunkfmt::ChunkHash::of(b"never uploaded");
+        meta.enroll_remote_chunks(7, &[hash], 2).unwrap();
+        let end = WaitingEnd {
+            node: 3,
+            dirs: BTreeSet::new(),
+            files: [7].into(),
+            since_ms: 0,
+        };
+        let ends = BTreeMap::from([(1, end)]);
+        let seen = |remote| {
+            let end = waiting_ends(&meta, &ends, &remote, 1_000).remove(0);
+            (end.uploaders, end.uploaders_error.is_some())
+        };
+        assert_eq!(seen(meta.remote_chunks()), (vec![2], false));
+        constellation_meta::fail_reads_on_this_thread_for_tests("remote chunks", 0, 1);
+        assert_eq!(seen(meta.remote_chunks()), (vec![], true));
+    }
+
     /// `status` names the change the waiting operations need, and the repair.
     #[test]
     fn waiting_names_the_change_and_its_repair() {
@@ -655,8 +709,11 @@ mod tests {
         meta.set_holder_epoch(1);
         meta.mkdir(constellation_fs_core::types::ROOT_INO, "cause", 0o755, 0, 0)
             .unwrap();
-        assert!(waiting(&meta, 0, 0).is_none(), "nothing waits");
-        let status = waiting(&meta, 2, 40).expect("two wait");
+        assert!(
+            waiting(&meta, 0, 0, &mut Vec::new()).is_none(),
+            "nothing waits"
+        );
+        let status = waiting(&meta, 2, 40, &mut Vec::new()).expect("two wait");
         assert_eq!((status.ops, status.oldest_ms), (2, 40));
         let row = status.row.expect("named");
         assert!(
@@ -675,7 +732,7 @@ mod tests {
             .ino;
         let hash = replicix_chunkfmt::ChunkHash::of(b"never uploaded");
         meta.enroll_remote_chunks(ino, &[hash], 2).unwrap();
-        let status = waiting(&meta, 2, 40).unwrap();
+        let status = waiting(&meta, 2, 40, &mut Vec::new()).unwrap();
         assert!(status.repair.contains("node 2"), "{status:?}");
         assert!(
             status.repair.contains(&format!("{ino} --remote")),

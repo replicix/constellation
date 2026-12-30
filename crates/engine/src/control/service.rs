@@ -578,12 +578,13 @@ impl EngineControl {
             .inspect_err(|error| tracing::warn!(%error, "status: what is pending is unknown"))
             .ok();
         let held = self.meta.held_for_others();
+        let status = self.status();
         api::StatusReport {
-            pending: api::pending_line(unshipped.as_ref()),
+            pending: api::pending_line(unshipped.as_ref(), &status.held.not_read),
             unshipped,
             unpublished: self.engine.failed_files(100),
             held_epochs: held.ok().map(|held| held.epochs),
-            ..self.status()
+            ..status
         }
     }
 
@@ -730,7 +731,7 @@ impl EngineControl {
             // (Of an engine that doesn't say so, a controller pod is kept.)
             leave_waits_for_held: true,
             uptime_s: self.started.elapsed().as_secs(),
-            pending: api::pending_line(None),
+            pending: api::pending_line(None, &[]),
             unshipped: None,
             unpublished: Vec::new(),
             held_epochs: None,
@@ -833,8 +834,12 @@ impl EngineControl {
             },
             held: {
                 let mut status = held::status(&self.meta);
-                status.waiting =
-                    held::waiting(&self.meta, stats.deps_cap_open, stats.deps_cap_oldest_ms);
+                let (ops, oldest_ms) = (stats.deps_cap_open, stats.deps_cap_oldest_ms);
+                let mut not_read = std::mem::take(&mut status.not_read);
+                status.waiting = held::waiting(&self.meta, ops, oldest_ms, &mut not_read);
+                not_read.sort();
+                not_read.dedup();
+                status.not_read = not_read;
                 status.drop_sessions_deferred = self.engine.drop_sessions_deferred();
                 status.unread_lists = held::unread_lists(&self.meta, &self.upload);
                 status
@@ -1377,7 +1382,8 @@ impl EngineControl {
                 }
             },
             writeback: {
-                let remote = self.meta.remote_chunks().unwrap_or_default();
+                // (`held.not_read` has the error.)
+                let remote = self.meta.remote_chunks().ok();
                 let probe = self.upload.probe.lock().unwrap();
                 let existence = self.upload.existence.report();
                 api::WritebackStatus {
@@ -1394,15 +1400,13 @@ impl EngineControl {
                     existence_chunk_ref_hits: existence.chunk_ref_hits,
                     existence_misses: existence.misses,
                     existence_peer_hints: existence.peer_hints,
-                    remote_chunks_awaited: remote.len() as u64,
-                    remote_chunks_oldest_s: remote
-                        .iter()
-                        .map(|r| r.enrolled_ms)
-                        .min()
-                        .map(|oldest| {
+                    remote_chunks_awaited: remote.as_ref().map(|chunks| chunks.len() as u64),
+                    remote_chunks_oldest_s: remote.map(|chunks| {
+                        let oldest = chunks.iter().map(|r| r.enrolled_ms).min();
+                        oldest.map_or(0, |oldest| {
                             (replicix_objcas::lease::now_unix_ms() - oldest).max(0) as u64 / 1000
                         })
-                        .unwrap_or(0),
+                    }),
                     handoffs_sent: self
                         .upload
                         .handoff

@@ -628,8 +628,53 @@ pub(super) mod tests {
         f.svc.meta.set_an_operation_aside_for_tests().unwrap();
         let report = f.svc.unshipped().unwrap();
         assert!(!report.is_empty(), "{report:?}");
-        let pending = api::pending_line(Some(&report));
+        let pending = api::pending_line(Some(&report), &[]);
         assert!(pending.starts_with("1 operation(s) set aside"), "{pending}");
+    }
+
+    /// A list of `status.held` that cannot be read is named with its error, and nobody
+    /// is told that nothing is pending.
+    #[test]
+    fn status_names_each_list_that_it_could_not_read() {
+        use constellation_meta::MetaStore;
+        let f = fixture(&[&[]]);
+        // (The rows of the new filesystem are shipped.)
+        let rows = f.svc.meta.take_journal(100).unwrap();
+        f.svc.meta.ack_journal(rows.last().unwrap().0).unwrap();
+        assert_eq!(f.svc.node_status().pending, "nothing pending");
+        let mut wrong = Vec::new();
+        for (read, list) in [
+            ("lost chunks", "inodes"),
+            ("remote chunks", "remote"),
+            ("replay queue", "awaiting"),
+            ("operations set aside", "set_aside"),
+            ("copies with zeros", "copies_with_zeros"),
+        ] {
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, u32::MAX);
+            let status = f.svc.node_status();
+            let waiting = crate::held::waiting(&f.svc.meta, 1, 1, &mut Vec::new()).unwrap();
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, 0);
+            let named = |line: &str| line.contains(&format!("{list}: "));
+            let listed = status.held.not_read.iter().any(|n| named(n));
+            let awaited = status.writeback.remote_chunks_awaited;
+            let no_repair = waiting.repair.starts_with("none");
+            if !listed
+                || !named(&status.pending)
+                || awaited.is_none() != (list == "remote")
+                || no_repair == ["inodes", "remote"].contains(&list)
+            {
+                wrong.push((list, listed, status.pending, awaited, waiting.repair));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(list, in not_read, pending, chunks awaited, repair): {wrong:#?}"
+        );
+        constellation_meta::fail_reads_on_this_thread_for_tests("oldest cause", 0, 1);
+        let mut not_read = Vec::new();
+        let waiting = crate::held::waiting(&f.svc.meta, 1, 1, &mut not_read).unwrap();
+        assert!(waiting.repair.starts_with("not known"), "{waiting:?}");
+        assert!(not_read[0].starts_with("waiting: "), "{not_read:?}");
     }
 
     /// Before a node is stopped or removed, people read `node.status`: it shows

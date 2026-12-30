@@ -2397,6 +2397,7 @@ impl Meta {
 
     /// The unrecoverable pending uploads currently recorded.
     pub fn unrecoverable_chunks(&self) -> Result<Vec<(ChunkHash, Ino)>, MetaError> {
+        super::read_faults::check("lost chunks")?;
         let r = self.db.read_tx();
         Ok(read_poisoned(&r, self)?
             .into_iter()

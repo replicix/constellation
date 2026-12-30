@@ -5006,6 +5006,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "not_read": {
+          "default": [],
+          "description": "The lists of this section that could not be read, each as its name and\nthe error. An empty list named here does not say that there is nothing.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "numbers_reused": {
           "default": [],
           "description": "Changes in this node's journal that never go into the log: `repair drop-held`\ndropped their number, for another change or one that nobody can tell from it. Must\nbe empty. Otherwise keep the state directory and report it.",
@@ -12984,13 +12992,21 @@
           "type": "integer"
         },
         "uploaders": {
-          "description": "The nodes that said they still have to upload chunks of these files. Empty:\nnone is known, and it is normally `node`.",
+          "description": "The nodes that said they still have to upload chunks of these files. Empty:\nnone is known, and it is normally `node` (unless `uploaders_error`).",
           "items": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "type": "array"
+        },
+        "uploaders_error": {
+          "default": null,
+          "description": "Why `uploaders` could not be read; it is empty then.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -13361,16 +13377,22 @@
           "type": "integer"
         },
         "remote_chunks_awaited": {
-          "description": "Pending rows for chunks other nodes forwarded in a manifest while\nthey were still uploading there (`--write-mode back` on a\nnon-owner): what this node's ship waits for their reports on.",
+          "description": "Pending rows for chunks other nodes forwarded in a manifest while\nthey were still uploading there (`--write-mode back` on a\nnon-owner): what this node's ship waits for their reports on.\n`None`: they could not be read (`held.not_read` has the error).",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "remote_chunks_oldest_s": {
-          "description": "The oldest of them, in seconds (0: none).",
+          "description": "The oldest of them, in seconds (0: none; `None`: as above).",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "remote_probe_enabled": {
           "type": "boolean"
@@ -13396,8 +13418,6 @@
         "existence_chunk_ref_hits",
         "existence_misses",
         "existence_peer_hints",
-        "remote_chunks_awaited",
-        "remote_chunks_oldest_s",
         "handoffs_sent",
         "handoffs_ok",
         "handoff_chunks",

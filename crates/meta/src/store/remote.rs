@@ -558,6 +558,7 @@ impl Meta {
 
     /// Every live remote-pending row (for `status`).
     pub fn remote_chunks(&self) -> Result<Vec<RemoteChunk>, MetaError> {
+        super::read_faults::check("remote chunks")?;
         let r = self.db.read_tx();
         let mut out = Vec::new();
         for guard in r.prefix(&self.local, REMOTE_PREFIX) {

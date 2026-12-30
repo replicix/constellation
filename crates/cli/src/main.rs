@@ -2199,7 +2199,10 @@ fn run() -> Result<()> {
             print_json(&s)?;
             // The human blocks go to stderr: stdout stays the JSON that
             // scripts and the harness parse.
-            eprintln!("{}", api::pending_line(s.unshipped.as_ref()));
+            eprintln!(
+                "{}",
+                api::pending_line(s.unshipped.as_ref(), &s.held.not_read)
+            );
             if let Some(error) = &s.spool.last_ship_error {
                 eprintln!("the last sync failed: {error}");
             }
@@ -4644,14 +4647,25 @@ fn render_waiting_ends(held: &api::HeldStatus) -> Vec<String> {
                 let nodes: Vec<String> = end.uploaders.iter().map(u64::to_string).collect();
                 format!("Node {}", nodes.join(", "))
             };
+            // (Without the nodes that may still have it, no advice to discard anything.)
+            let advice = if let Some(error) = &end.uploaders_error {
+                format!(
+                    "Which node has it is not known now (could not be read: {error}): keep every \
+                     node, start those that are down, and ask `status` again"
+                )
+            } else {
+                format!(
+                    "{source} still has it and uploads it by itself: if it is down, start it; if \
+                     it holds uploads back on a metered network, run `sync <file>` there. Only if \
+                     it is gone for good: `constellation repair drop-held <inode>`, which discards \
+                     the changes that need the chunk"
+                )
+            };
             format!(
                 "new delegations are paused (locks are not), and directories that other nodes give \
                  back wait too: delegation {} of node {} ended or gives directories back ({}), and its \
-                 changes there have waited for {} s for a chunk of {} that S3 does not have yet. {source} still has \
-                 it and uploads it by itself: if it is down, start it; if it holds uploads back \
-                 on a metered network, run `sync <file>` there. Only if it is gone for good: \
-                 `constellation repair drop-held <inode>`, which discards the changes that need \
-                 the chunk",
+                 changes there have waited for {} s for a chunk of {} that S3 does not have yet. \
+                 {advice}",
                 end.gen,
                 end.node,
                 names(&end.dirs),
@@ -5926,6 +5940,7 @@ mod parse_byte_size_tests {
             dirs: vec![named(6, Some("/a"))],
             files: vec![named(7, None)],
             uploaders: vec![],
+            uploaders_error: None,
             age_s: 90,
         });
         let lines = render_waiting_ends(&held);
@@ -5947,6 +5962,15 @@ mod parse_byte_size_tests {
         held.waiting_ends[0].uploaders = vec![5];
         let lines = render_waiting_ends(&held);
         assert!(lines[0].contains("Node 5 still has it"), "{}", lines[0]);
+        // Who has it could not be read: no node is named, and nothing is to be discarded.
+        held.waiting_ends[0].uploaders = vec![];
+        held.waiting_ends[0].uploaders_error = Some("damaged".into());
+        let line = render_waiting_ends(&held).remove(0);
+        assert!(line.contains("not known now (could not be read: damaged)"));
+        assert!(
+            !line.contains("normally") && !line.contains("drop-held"),
+            "{line}"
+        );
     }
 
     #[test]

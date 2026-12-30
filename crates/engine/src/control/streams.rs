@@ -284,6 +284,7 @@ pub(crate) fn sample_of(status: &StatusReport) -> StatsSample {
     );
     g("held_transactions", status.held.transactions as f64);
     g("held_set_aside", status.held.set_aside.len() as f64);
+    g("held_not_read", status.held.not_read.len() as f64);
     g(
         "speculation_copies_stalled",
         status.speculation.copies_stalled as f64,
@@ -572,6 +573,7 @@ mod tests {
         status.reship.tail_diverged = number();
         status.gc.unpublished_chunks_lost = number();
         status.held.set_aside = vec![Default::default(); 2];
+        status.held.not_read = vec![Default::default(); 3];
         status.mounts = vec![MountInfo {
             id: 1,
             subtree: "/".into(),

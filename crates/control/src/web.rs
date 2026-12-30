@@ -608,6 +608,11 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.held.set_aside.len()
     );
     gauge!(
+        "constellation_held_not_read",
+        "Lists of `status.held` that could not be read: their counts say nothing.",
+        status.held.not_read.len()
+    );
+    gauge!(
         "constellation_held_acked_lost_total",
         "Acknowledged operations `repair drop-held` rolled back for good.",
         status.held.acked_lost_total

@@ -11534,6 +11534,7 @@ impl Meta {
     /// The conflict copies this node made that have zeros where content is gone,
     /// those that still exist.
     pub fn copies_with_zeros(&self) -> Result<Vec<CopyWithZeros>, MetaError> {
+        read_faults::check("copies with zeros")?;
         let r = self.db.read_tx();
         let mut there = Vec::new();
         for copy in read_copies_with_zeros(&r, self)? {
@@ -11724,6 +11725,7 @@ impl Meta {
 
     /// The operations [`Self::set_replay_aside`] keeps, oldest first.
     pub fn replays_set_aside(&self) -> Result<Vec<(Rid, MutateOp, Refusal)>, MetaError> {
+        read_faults::check("operations set aside")?;
         let r = self.db.read_tx();
         let mut out = Vec::new();
         for guard in r.prefix(&self.local, SET_ASIDE_PREFIX.as_bytes()) {

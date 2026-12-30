@@ -104,9 +104,10 @@ function peerPath(p){
 function heldLine(s){
  // Plan 30 M4: records held back behind unrecoverable pending chunks.
  const h=s.held||{};
- if(!h.transactions&&!(h.inodes||[]).length)return"";
+ const unread=(h.not_read||[]).length?`<br><span class="bad">could not be read: ${esc(h.not_read.join(", "))}</span>`:"";
+ if(!h.transactions&&!(h.inodes||[]).length)return unread;
  const inos=(h.inodes||[]).map(i=>`${esc(i.path||("ino "+i.ino))} (${(i.missing_chunks||[]).length} lost)`).join(", ");
- return `<br><span class="bad">held ${h.transactions||0} tx / ${h.records||0} records${h.opaque?" (all after an uncaptured one)":""}: ${inos}</span> — <code>constellation repair drop-held &lt;ino&gt;</code>`;
+ return `<br><span class="bad">held ${h.transactions||0} tx / ${h.records||0} records${h.opaque?" (all after an uncaptured one)":""}: ${inos}</span> — <code>constellation repair drop-held &lt;ino&gt;</code>${unread}`;
 }
 function peerRow(p){
  const isS3=!!p.s3;

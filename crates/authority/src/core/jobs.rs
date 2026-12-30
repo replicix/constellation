@@ -3154,7 +3154,10 @@ impl Core {
         self.stats.depositions += 1;
         self.stats.local_rolled_back += rolled;
         self.mark_unacked_replays(replica);
-        let queued = replica.pending_replays().map(|q| q.len()).unwrap_or(0);
+        let queued = match replica.pending_replays() {
+            Ok(queue) => queue.len().to_string(),
+            Err(error) => format!("an unknown number of (the queue cannot be read: {error})"),
+        };
         let summary = format!(
             "deposition recovered: {rolled} unshipped transaction(s) {how}; \
              {queued} op(s) queued for replay by rid"
