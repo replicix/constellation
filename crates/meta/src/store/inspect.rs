@@ -228,6 +228,8 @@ pub struct StoreSummary {
     pub node_id: Option<String>,
     /// The node left the cluster (or was retired).
     pub left: bool,
+    /// It left, or how its leave ended is not known ([`Meta::may_be_retired`]).
+    pub may_be_retired: bool,
     pub unshipped: Unshipped,
 }
 
@@ -743,6 +745,7 @@ impl Meta {
         Ok(StoreSummary {
             node_id: self.kv_get("node_id")?,
             left: self.left()?,
+            may_be_retired: self.may_be_retired()?,
             unshipped: self.unshipped()?,
         })
     }

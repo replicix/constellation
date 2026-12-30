@@ -88,7 +88,7 @@ use constellation_control::proto::types::{
 };
 use constellation_control::proto::{ControlError, ErrorKind};
 pub use engines::{
-    Drain, Drift, InMemoryNodeEngines, NodeEngine, NodeEngines, Replacement, UnitPod,
+    Drain, Drift, IdentityHolds, InMemoryNodeEngines, NodeEngine, NodeEngines, Replacement, UnitPod,
 };
 pub use mounter::{FakeMounter, FuseMountOptions, LinuxMounter, MountState, Mounter};
 use replicix_csi_common::credentials::{Refresher, Secrets};

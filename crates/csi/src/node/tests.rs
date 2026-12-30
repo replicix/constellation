@@ -2080,7 +2080,7 @@ async fn an_unreachable_engine_holding_unshipped_changes_is_not_forgotten() {
     rig.unstage().await.unwrap();
     let unit = rig.unit();
     rig.engines.set_identity_aside(&unit).await.unwrap();
-    rig.engines.set_aside_holds(&unit, "3 journal rows");
+    rig.engines.set_holds(&unit, "3 journal rows", false);
     control.mark_unreachable();
     // Not long unanswered: nothing is concluded, and nothing else touches it.
     let done = rig.node.gc_once(&gc_cfg(), now()).await;
@@ -2096,6 +2096,47 @@ async fn an_unreachable_engine_holding_unshipped_changes_is_not_forgotten() {
     );
     assert!(rig.engines.forgotten().is_empty());
     assert!(rig.engines.is_running(&unit));
+}
+
+/// An engine that died during its leave, with changes that only its state has, and
+/// whose pod is gone: the state goes back for the unit's next pod, but not while a pod
+/// may still run on it, nor when it may have left. Until there is a pod, every pass
+/// names it. (Fails before: it was retired unread, and no engine could ship them.)
+#[tokio::test]
+async fn an_identity_aside_with_changes_and_no_pod_goes_back() {
+    let held = "node 7: 3 journal rows";
+    let says = |done: &[(String, gc::Collected)], want: &[&str]| {
+        assert!(
+            matches!(done, [(u, gc::Collected::Kept(why))]
+                if u == "unit-a" && want.iter().all(|w| why.contains(w))),
+            "{want:?}: {done:?}"
+        );
+    };
+    let rig = Rig::new();
+    rig.engines.set_identity_aside("unit-a").await.unwrap();
+    rig.engines.set_holds("unit-a", held, false);
+    rig.engines.set_going("unit-a", true);
+    let done = rig.node.gc_once(&gc_cfg(), now()).await;
+    says(&done, &["not gone yet"]);
+    assert_eq!(rig.engines.aside(), ["unit-a"], "two engines on one state");
+    assert!(rig.engines.forgotten().is_empty());
+
+    rig.engines.set_going("unit-a", false);
+    let done = rig.node.gc_once(&gc_cfg(), now()).await;
+    says(&done, &["back in place", held]);
+    assert!(rig.engines.aside().is_empty() && rig.engines.forgotten().is_empty());
+    for _ in 0..2 {
+        let done = rig.node.gc_once(&gc_cfg(), now()).await;
+        says(&done, &["no engine runs on it", held]);
+    }
+
+    let rig = Rig::new();
+    rig.engines.set_identity_aside("unit-a").await.unwrap();
+    rig.engines.set_holds("unit-a", held, true);
+    let done = rig.node.gc_once(&gc_cfg(), now()).await;
+    says(&done, &["may have left", held]);
+    assert_eq!(rig.engines.aside(), ["unit-a"]);
+    assert!(rig.engines.forgotten().is_empty());
 }
 
 /// A pass that ended with the identity aside is settled by the next: an

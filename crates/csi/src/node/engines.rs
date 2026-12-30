@@ -15,7 +15,7 @@ use crate::engine_pods::{unit_name, unlock_target};
 use async_trait::async_trait;
 use constellation_control::proto::ControlError;
 use replicix_csi_common::credentials::{fingerprint, Secrets};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -136,7 +136,26 @@ pub trait NodeEngines: Send + Sync {
     /// What the state of `unit`'s identity set aside holds that the log
     /// does not, read from its store (`None`: nothing). An error when it
     /// cannot be read, as while an engine has it open.
-    async fn aside_holds(&self, unit: &str) -> Result<Option<String>, ControlError> {
+    async fn aside_holds(&self, unit: &str) -> Result<Option<IdentityHolds>, ControlError> {
+        let _ = unit;
+        Ok(None)
+    }
+
+    /// Whether any pod of `unit` is left on this node, one that is being deleted
+    /// or has ended included: it may still run on the unit's identity.
+    async fn any_pod(&self, unit: &str) -> Result<bool, ControlError> {
+        let _ = unit;
+        Ok(false)
+    }
+
+    /// The units whose identity is in place, with an engine or without.
+    async fn identities_in_place(&self) -> Result<Vec<String>, ControlError> {
+        Ok(Vec::new())
+    }
+
+    /// [`Self::aside_holds`] of `unit`'s identity in place. Only for a unit
+    /// without a pod, and with its gate held: an engine cannot start meanwhile.
+    async fn identity_holds(&self, unit: &str) -> Result<Option<IdentityHolds>, ControlError> {
         let _ = unit;
         Ok(None)
     }
@@ -234,6 +253,15 @@ pub struct UnitPod {
     pub created: Option<u64>,
 }
 
+/// What a node identity's state holds that the log does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityHolds {
+    /// The node's number and the counts.
+    pub what: String,
+    /// Its node left, or may have: no engine starts on it any more.
+    pub may_be_retired: bool,
+}
+
 /// An engine pod whose spec drifted ([`NodeEngines::drifted`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drift {
@@ -314,12 +342,13 @@ pub struct InMemoryNodeEngines {
     /// Units whose identity was forgotten, in order.
     forgotten: Mutex<Vec<String>>,
     /// Units with a fresh identity in place while an older one is aside.
-    fresh: Mutex<std::collections::BTreeSet<String>>,
+    fresh: Mutex<BTreeSet<String>>,
     /// Units whose superseded aside identity was retired, in order.
     discarded: Mutex<Vec<String>>,
     /// unit → what the store of its aside identity holds that the log
     /// does not.
-    aside_holds: Mutex<BTreeMap<String, String>>,
+    holds: Mutex<BTreeMap<String, IdentityHolds>>,
+    going: Mutex<BTreeSet<String>>,
 }
 
 fn unix_now() -> u64 {
@@ -352,7 +381,8 @@ impl InMemoryNodeEngines {
             forgotten: Mutex::default(),
             fresh: Mutex::default(),
             discarded: Mutex::default(),
-            aside_holds: Mutex::default(),
+            holds: Mutex::default(),
+            going: Mutex::default(),
         }
     }
 
@@ -376,12 +406,23 @@ impl InMemoryNodeEngines {
         self.fresh.lock().unwrap().insert(unit.to_string());
     }
 
-    /// The aside identity of `unit` holds `what`, which the log does not.
-    pub fn set_aside_holds(&self, unit: &str, what: &str) {
-        self.aside_holds
-            .lock()
-            .unwrap()
-            .insert(unit.to_string(), what.to_string());
+    /// The identity of `unit` holds `what`, which the log does not.
+    pub fn set_holds(&self, unit: &str, what: &str, may_be_retired: bool) {
+        let holds = IdentityHolds {
+            what: what.to_string(),
+            may_be_retired,
+        };
+        self.holds.lock().unwrap().insert(unit.to_string(), holds);
+    }
+
+    /// The pod of `unit` is being deleted, and may still run (`false`: it is gone).
+    pub fn set_going(&self, unit: &str, going: bool) {
+        let mut set = self.going.lock().unwrap();
+        if going {
+            set.insert(unit.to_string());
+        } else {
+            set.remove(unit);
+        }
     }
 
     /// The units whose superseded aside identity was retired.
@@ -702,8 +743,28 @@ impl NodeEngines for InMemoryNodeEngines {
             .collect())
     }
 
-    async fn aside_holds(&self, unit: &str) -> Result<Option<String>, ControlError> {
-        Ok(self.aside_holds.lock().unwrap().get(unit).cloned())
+    async fn aside_holds(&self, unit: &str) -> Result<Option<IdentityHolds>, ControlError> {
+        Ok(self.holds.lock().unwrap().get(unit).cloned())
+    }
+
+    async fn any_pod(&self, unit: &str) -> Result<bool, ControlError> {
+        let engines = self.engines.lock().unwrap();
+        Ok(engines.get(unit).is_some_and(|e| e.running)
+            || self.going.lock().unwrap().contains(unit))
+    }
+
+    async fn identities_in_place(&self) -> Result<Vec<String>, ControlError> {
+        let aside = self.aside.lock().unwrap();
+        let holds = self.holds.lock().unwrap();
+        Ok(holds
+            .keys()
+            .filter(|u| !aside.contains_key(*u))
+            .cloned()
+            .collect())
+    }
+
+    async fn identity_holds(&self, unit: &str) -> Result<Option<IdentityHolds>, ControlError> {
+        self.aside_holds(unit).await
     }
 
     async fn forget_unit(&self, unit: &str) -> Result<(), ControlError> {

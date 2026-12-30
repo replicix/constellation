@@ -51,7 +51,11 @@
 //! (a stage started a pod on a new one first) means the aside one is an
 //! older incarnation's that can never go back: it is retired, the fresh
 //! one and its pod untouched (a ghost record of the old one is logged as
-//! possible). With no pod to ask (or one not
+//! possible). With no pod to ask, a state that holds changes the log does
+//! not have goes back in place for the unit's next pod, which ships them
+//! (it stays aside while it may have left, or a pod may still run on it);
+//! until there is such a pod, every pass names it with its node number and
+//! its counts. With no pod to ask and nothing held (or one not
 //! answering for five minutes whose state holds nothing the log does not;
 //! otherwise it stays, with a warning) the unit is forgotten: a new pod then
 //! starts as a fresh node, which at worst leaves the old record behind if
@@ -193,6 +197,12 @@ impl NodeService {
                 done.push((pod.unit.clone(), outcome));
             }
         }
+        let named = self
+            .name_unserved(engines.as_ref(), |unit| {
+                units.iter().any(|p| p.unit == unit) || done.iter().any(|(u, _)| u == unit)
+            })
+            .await;
+        done.extend(named);
         done
     }
 
@@ -256,13 +266,13 @@ impl NodeService {
                 },
                 // Left already, or no pod at all to ask.
                 Some(_) => self.forget(engines, &unit, "it left already").await,
-                None if !has_pod => self.forget(engines, &unit, "no engine to ask").await,
+                None if !has_pod => self.settle_unserved(engines, &unit).await,
                 // A pod that has not answered for long: it goes only with a
                 // state that holds nothing the log does not.
                 None if now >= since.saturating_add(300) => {
                     let kept = match engines.aside_holds(&unit).await {
                         Ok(None) => None,
-                        Ok(Some(held)) => Some(format!("its state holds {held}")),
+                        Ok(Some(held)) => Some(format!("its state holds {}", held.what)),
                         Err(e) => Some(format!("its state cannot be read ({e})")),
                     };
                     match kept {
@@ -284,6 +294,101 @@ impl NodeService {
             done.push((unit, outcome));
         }
         done
+    }
+
+    /// An identity aside with no pod to ask: its engine ended before anybody heard
+    /// how the leave did. Changes that only this state has are shipped by the unit's
+    /// next pod, so it goes back for that one; unless a pod may still run on it, or
+    /// its node may have left. The latter is not settled here, where nobody asks the
+    /// bucket: it stays aside, even if the leave never landed. The unit's gate is held.
+    async fn settle_unserved(&self, engines: &dyn NodeEngines, unit: &str) -> Collected {
+        let kept = |why: String| {
+            tracing::warn!(
+                unit,
+                "a node identity aside has no engine to ask, and {why}; kept"
+            );
+            Collected::Kept(why)
+        };
+        // (Before its store is opened, and before it can go back.)
+        match engines.any_pod(unit).await {
+            Ok(false) => {}
+            Ok(true) => return kept("a pod of the unit is not gone yet".into()),
+            Err(e) => return kept(format!("its pods cannot be listed ({e})")),
+        }
+        let held = match engines.aside_holds(unit).await {
+            Ok(None) => return self.forget(engines, unit, "no engine to ask").await,
+            Ok(Some(held)) => held,
+            Err(e) => return kept(format!("its state cannot be read ({e})")),
+        };
+        if held.may_be_retired {
+            return kept(format!("it may have left and holds {}", held.what));
+        }
+        match engines.restore_identity(unit).await {
+            Ok(()) => {
+                let what = held.what;
+                tracing::warn!(
+                    unit,
+                    "the engine ended before it left and its state holds {what}; the node \
+                     identity is back, and the unit's next engine pod ships what can be shipped"
+                );
+                Collected::Kept(format!("its state is back in place and holds {what}"))
+            }
+            Err(e) => kept(format!("restoring its identity: {e}")),
+        }
+    }
+
+    /// The identities in place that hold changes the log does not have, and that no
+    /// engine runs on: named on every pass, since nothing ships them until the unit
+    /// gets a pod again. `skip`: the units with a pod, or settled in this pass.
+    async fn name_unserved(
+        &self,
+        engines: &dyn NodeEngines,
+        skip: impl Fn(&str) -> bool,
+    ) -> Vec<(String, Collected)> {
+        let units = match engines.identities_in_place().await {
+            Ok(units) => units,
+            Err(e) => {
+                tracing::warn!(error = %e, "looking for node identities without an engine");
+                return Vec::new();
+            }
+        };
+        let mut named = Vec::new();
+        for unit in units {
+            if skip(&unit) || self.unit_has_volumes(&unit) {
+                continue;
+            }
+            // Held while the store is open, which would keep an engine from starting.
+            let Ok(_gate) = self.unit_gate(&unit).try_write_owned() else {
+                continue;
+            };
+            if self.unit_has_volumes(&unit) {
+                continue;
+            }
+            match engines.any_pod(&unit).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    tracing::warn!(unit, error = %e, "cannot tell whether a pod runs on this node identity");
+                    continue;
+                }
+            }
+            let what = match engines.identity_holds(&unit).await {
+                Ok(None) => continue,
+                Ok(Some(held)) => format!("holds {}", held.what),
+                Err(e) => format!("cannot be read ({e})"),
+            };
+            tracing::warn!(
+                unit,
+                "no engine runs on this node identity, and it {what}. Nothing ships that until a \
+                 pod on this node uses the unit's volume again; its state is under \
+                 node-identity/ on this node"
+            );
+            named.push((
+                unit,
+                Collected::Kept(format!("no engine runs on it, and it {what}")),
+            ));
+        }
+        named
     }
 
     /// [`NodeEngines::forget_unit`] of a unit that left (or may have).

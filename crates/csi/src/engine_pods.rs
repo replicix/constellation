@@ -117,7 +117,7 @@
 
 use crate::control_client::{ControlClient, Engines, Handle, PoolRef, SocketControlClient};
 use crate::credentials::{is_awaiting_unlock, unlock_params};
-use crate::node::{Drift, NodeEngine, NodeEngines, Replacement};
+use crate::node::{Drift, IdentityHolds, NodeEngine, NodeEngines, Replacement};
 use async_trait::async_trait;
 use constellation_control::fd::OwnedFd;
 use constellation_control::proto::types::{
@@ -132,7 +132,7 @@ use constellation_control::proto::types::{
 use constellation_control::proto::{ControlError, ErrorKind};
 use constellation_control::transport::StreamTransport;
 use constellation_control::{Client, ClientOptions, Principal};
-use constellation_meta::inspect_store;
+use constellation_meta::{inspect_store, StoreSummary};
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, Container, EmptyDirVolumeSource, EnvVar, ExecAction,
@@ -2395,6 +2395,26 @@ fn parse_spent(name: &str) -> Option<(&str, i128)> {
     Some((unit, at.parse().ok()?))
 }
 
+/// What `store` holds that the log does not, with the number of its node.
+fn what_it_holds(store: &StoreSummary) -> String {
+    let node = store.node_id.as_deref().unwrap_or("without a number");
+    format!("node {node}: {}", store.unshipped)
+}
+
+/// What the node identity at `dir` holds, if anything.
+async fn read_identity(dir: std::path::PathBuf) -> Result<Option<IdentityHolds>, ControlError> {
+    let read = tokio::task::spawn_blocking(move || inspect_store(&dir.join("meta.db")))
+        .await
+        .map_err(|e| ControlError::failed(format!("the task that reads the store: {e}")))?
+        .map_err(|e| ControlError::failed(e.to_string()))?;
+    Ok(read
+        .filter(|s| !s.unshipped.is_empty())
+        .map(|s| IdentityHolds {
+            what: what_it_holds(&s),
+            may_be_retired: s.may_be_retired,
+        }))
+}
+
 /// Remove the node identity at `dir`, which no pod will run on again, if its
 /// store was read and holds nothing that is not in the bucket, or there is no
 /// store ([`inspect_store`]). Otherwise it stays, and the error says why.
@@ -2403,7 +2423,7 @@ async fn remove_spent(dir: &std::path::Path) -> Result<(), String> {
     let removed = tokio::task::spawn_blocking(move || match inspect_store(&path.join("meta.db")) {
         Ok(Some(s)) if !s.unshipped.is_empty() => Err(format!(
             "it holds changes that are not in the bucket ({})",
-            s.unshipped
+            what_it_holds(&s)
         )),
         // The stores first, each whole: one in part is refused at open.
         Ok(_) => ["meta.db", "snapacct/db"]
@@ -3176,18 +3196,50 @@ impl NodeEngines for NodeEnginePods {
             .collect())
     }
 
-    async fn aside_holds(&self, unit: &str) -> Result<Option<String>, ControlError> {
-        let db = self
-            .identities_dir()
-            .join(leaving_name(unit))
-            .join("meta.db");
-        let read = tokio::task::spawn_blocking(move || inspect_store(&db))
+    async fn aside_holds(&self, unit: &str) -> Result<Option<IdentityHolds>, ControlError> {
+        read_identity(self.identities_dir().join(leaving_name(unit))).await
+    }
+
+    async fn any_pod(&self, unit: &str) -> Result<bool, ControlError> {
+        let selector = format!(
+            "{LABEL_OWNER}=node,{LABEL_UNIT}={unit},{LABEL_NODE}={}",
+            label_value(&self.node)
+        );
+        let pods = self
+            .pods
+            .list(&ListParams::default().labels(&selector))
             .await
-            .map_err(|e| ControlError::failed(format!("the task that reads the store: {e}")))?
-            .map_err(|e| ControlError::failed(e.to_string()))?;
-        Ok(read
-            .filter(|s| !s.unshipped.is_empty())
-            .map(|s| s.unshipped.to_string()))
+            .map_err(|e| kube_err("listing the engine pods", e))?;
+        Ok(!pods.items.is_empty())
+    }
+
+    async fn identities_in_place(&self) -> Result<Vec<String>, ControlError> {
+        let dir = self.identities_dir();
+        let failed = |e: std::io::Error| {
+            ControlError::failed(format!(
+                "listing the node identities in {}: {e}",
+                dir.display()
+            ))
+        };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(failed(e)),
+        };
+        let mut units = Vec::new();
+        for entry in entries {
+            let name = entry.map_err(failed)?.file_name();
+            let name = name.to_string_lossy();
+            // (`.leaving-` and `.left-` are not in place.)
+            if !name.starts_with('.') {
+                units.push(name.into_owned());
+            }
+        }
+        Ok(units)
+    }
+
+    async fn identity_holds(&self, unit: &str) -> Result<Option<IdentityHolds>, ControlError> {
+        read_identity(self.identities_dir().join(unit)).await
     }
 
     async fn forget_unit(&self, unit: &str) -> Result<(), ControlError> {
@@ -3663,8 +3715,39 @@ mod tests {
         use constellation_meta::MetaStore;
         std::fs::create_dir_all(dir).unwrap();
         let meta = constellation_meta::Meta::open(dir.join("meta.db")).unwrap();
+        meta.kv_set_durable("node_id", "7").unwrap();
         MetaStore::mkdir(&meta, 1, "acked", 0o755, 0, 0).unwrap();
         assert!(!meta.journal_is_empty().unwrap());
+    }
+
+    /// A pod that is being deleted may still run on the unit's identity.
+    #[tokio::test]
+    async fn a_pod_being_deleted_counts_as_a_pod_of_its_unit() {
+        for (items, any) in [
+            (serde_json::json!([]), false),
+            (
+                serde_json::json!([{
+                    "metadata": {"name": "p", "deletionTimestamp": "2026-01-01T00:00:00Z"},
+                    "spec": {"nodeName": "node-a", "containers": []},
+                    "status": {"phase": "Failed"},
+                }]),
+                true,
+            ),
+        ] {
+            let service = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+                let list = serde_json::json!({
+                    "apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": items,
+                });
+                async move {
+                    Ok::<_, std::convert::Infallible>(http::Response::new(
+                        kube::client::Body::from(list.to_string().into_bytes()),
+                    ))
+                }
+            });
+            let client = kube::Client::new(service, "constellation-csi");
+            let plugin = NodeEnginePods::new(client, cfg(), "node-a".into()).await;
+            assert_eq!(plugin.any_pod("unit-a").await.unwrap(), any);
+        }
     }
 
     /// An identity whose store holds nothing but a kept change is not removed.
@@ -3785,7 +3868,23 @@ mod tests {
         let aside = identities.join(leaving_name("unit-a"));
         identity_with_unshipped(&aside);
         let held = plugin.aside_holds("unit-a").await.unwrap().expect("holds");
-        assert!(held.contains("journal rows"), "{held}");
+        assert_eq!(held.what.split(',').next(), Some("node 7: 2 journal rows"));
+        assert!(!held.may_be_retired);
+        let store = constellation_meta::Meta::open(aside.join("meta.db")).unwrap();
+        store
+            .kv_set_durable(constellation_meta::LEAVE_UNSETTLED, "1")
+            .unwrap();
+        drop(store);
+        let held = plugin.aside_holds("unit-a").await.unwrap().expect("holds");
+        assert!(held.may_be_retired);
+        assert_eq!(
+            plugin.identities_in_place().await.unwrap(),
+            Vec::<String>::new()
+        );
+        plugin.restore_identity("unit-a").await.unwrap();
+        assert_eq!(plugin.identities_in_place().await.unwrap(), ["unit-a"]);
+        assert_eq!(plugin.identity_holds("unit-a").await.unwrap(), Some(held));
+        plugin.set_identity_aside("unit-a").await.unwrap();
         let _open = constellation_meta::Meta::open(aside.join("meta.db")).unwrap();
         assert!(plugin.aside_holds("unit-a").await.is_err());
     }
