@@ -4431,7 +4431,7 @@ Late changes ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-
 |---|---|---|
 | `removed_first` | the change goes before the file has its name | `a_stop_between_the_file_and_the_removal_loses_nothing` |
 | `not_compared` | the removal does not compare the change with what was saved | `a_change_that_is_not_what_was_saved_stays` |
-| `one_by_one` | the changes before one that is refused are removed | `a_change_that_is_not_what_was_saved_stays` |
+| `one_by_one` | the changes before one that is refused are removed | `a_change_that_another_ones_name_rests_on_goes_with_it`, `a_change_that_cannot_be_read_stays_and_holds_up_no_other` |
 | `no_question` | content that no file has needs no word | `content_that_no_file_has_needs_a_word_and_is_saved` |
 | `content_skipped` | content that can't be read is left out | `content_that_cannot_be_read_keeps_its_change` |
 | `queued_write_ignored` | a change that a queued write needs goes | `a_change_that_a_queued_write_needs_stays` |
