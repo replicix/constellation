@@ -80,12 +80,19 @@ pub fn waiting(
     let lost = read_or_say("inodes", meta.unrecoverable_chunks(), &mut unknown);
     let repair = if let Some(chunk) = remote.iter().find(|c| inos.contains(&c.ino)) {
         format!(
-            "waits for node {} to upload a chunk; only if that node is gone for good: \
-             `constellation repair drop-held <fs> {} --remote`",
-            chunk.node, chunk.ino
+            "waits for node {} to upload a chunk: start that node with its data folder. Only if it \
+             is gone for good: `constellation repair drop-held <fs> {} --remote`: {}",
+            chunk.node,
+            chunk.ino,
+            constellation_fs_core::DROP_HELD_FIRST
         )
     } else if let Some((_, ino)) = lost.iter().find(|(_, ino)| inos.contains(ino)) {
-        format!("a chunk is lost: `constellation repair drop-held <fs> {ino}`")
+        format!(
+            "a chunk is lost. If the node that wrote it is away, start it with its data folder. \
+             Only if it is gone for good, or has not got it: `constellation repair drop-held <fs> \
+             {ino}`: {}",
+            constellation_fs_core::DROP_HELD_FIRST
+        )
     } else if unknown.is_empty() {
         "none: it goes on when the change is in S3".to_string()
     } else {

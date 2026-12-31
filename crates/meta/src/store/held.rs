@@ -842,7 +842,8 @@ impl DroppedHeld {
         }
         if !self.acked_lost.is_empty() {
             text.push_str(&format!(
-                "; {} acknowledged operation(s) were lost with the data (acked_lost: {})",
+                "; {} operation(s) that may have been confirmed to a program were lost with the \
+                 data (acked_lost: {})",
                 self.acked_lost.len(),
                 self.acked_lost
                     .iter()
@@ -2303,7 +2304,8 @@ impl Meta {
                  that need them are held back (see `status`'s `held`); everything else keeps \
                  shipping. A node that wrote them and is away may still have them: start it again \
                  with its state directory, and it uploads them. Only if that is impossible, \
-                 `constellation repair drop-held <ino>` discards them into a conflict copy"
+                 `constellation repair drop-held <fs> <ino>`: {}",
+                constellation_fs_core::DROP_HELD_FIRST
             );
         }
         Ok(())

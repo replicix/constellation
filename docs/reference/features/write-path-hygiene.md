@@ -362,8 +362,8 @@ done. The entries go by themselves once it is. Two kinds stay until you remove t
 **One case can bring back an older state without saying so.** The root loses its power, gives
 journal numbers again, runs `drop-held`, and is then gone for good. A backup can still have
 an older copy of a change that the drop took along, and put it in the log in place of the
-one that was run again. Until this is cured, run `drop-held` only if every node is up and
-stays up, and back up the files of the affected directory first.
+one that was run again. Until this is cured, run `drop-held` only if every node that is not
+gone for good is up and stays up, and copy the folders of the affected files first.
 
 All nodes must run a version that knows `DropHeldSpans` before `drop-held` is used: an
 older one stops at the segment, and there is no way back to it after that.
@@ -450,6 +450,7 @@ simulation's oracles accept a rollback of an acknowledged request id only if a
 **Acknowledged operations the drop cannot avoid undoing.** A seed's own
 acknowledged write, and an acknowledged operation that needs the lost
 content, are rolled back for good. The command lists each (`acked_lost`),
+also one of which it can't tell whether a program was told (after a restart, for example),
 the node warns once per request id, and `status.held.acked_lost_total`
 counts them: the documented double fault of a lost chunk plus an
 acknowledged operation that needs it. A redone row whose client was told in
@@ -532,14 +533,16 @@ the sequencer finds it in S3). Everything that does not depend on it
 keeps shipping.
 
 If that node is gone for good — its disk with it — the write can never
-complete. The procedure:
+complete. Gone for good also means that nobody starts it with its old data
+folder afterwards. The procedure:
 
 1. On the sequencer, `constellation status` → `held.remote`: note the
    `ino`, `path`, `node` and `age_s` of each awaited chunk. An `age_s`
    growing past any plausible return, with the node absent from the
    registry, is the signal; a node that merely rebooted uploads its
    chunks when it is back, and nothing needs doing.
-2. Decide per inode. `constellation repair drop-held myfs <ino> --remote`
+2. Decide per inode. Without `--confirm` the command lists every change that goes with the
+   lost one; copy the folders of these files first. `constellation repair drop-held myfs <ino> --remote`
    declares that inode's remote chunks unrecoverable (after the same checks as
    without `--remote`: `--confirm`, and `--writer-gone` for that node) and then does what
    `drop-held` does: the manifest becomes a conflict copy with the
@@ -578,7 +581,8 @@ fields and for how a direct path fails over to a relay.
 The file's latest content was lost before it reached S3 (its cache file
 disappeared while its upload was pending). Other files are unaffected.
 If the application can rewrite the file, do so and then run
-`constellation repair drop-held` for the inode; otherwise run it to keep
+`constellation repair drop-held` for the inode (read first when that is not safe, and copy
+the folders of the files it lists); otherwise run it to keep
 what is left (the conflict copy has the surviving chunks). The node
 cannot release its lease while anything is held.
 

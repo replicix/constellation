@@ -529,7 +529,7 @@ impl fmt::Display for Owed {
             (self.journal, "changes not in the log"),
             (
                 self.uploads,
-                "chunks not uploaded (if `status` lists them as held, `repair drop-held` settles their files)",
+                "chunks not uploaded (`constellation status` lists the held ones and why)",
             ),
             (self.replays, "answered operations waiting to run again"),
             (
@@ -820,10 +820,13 @@ pub fn refuse_lost_chunks(
     let files: std::collections::BTreeSet<_> = lost.iter().map(|(_, ino)| *ino).collect();
     Err(format!(
         "this node still has what would be lost with it: {} chunks not uploaded that are gone \
-         from its cache, of {} files; it stays a member; settle them with `repair drop-held` \
-         (`status` lists them as held), then run the leave again",
+         from its cache, of {} files; it stays a member. `constellation status` lists them as \
+         held. If the node that wrote them is away, start it with its data folder. Only if it is \
+         gone for good, or has not got them: `constellation repair drop-held <fs> <inode>`: {}. \
+         Then run the leave again",
         lost.len(),
-        files.len()
+        files.len(),
+        constellation_fs_core::DROP_HELD_FIRST
     ))
 }
 

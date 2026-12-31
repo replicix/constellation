@@ -3279,8 +3279,8 @@ impl Core {
             ?inodes,
             "an operation fails with EIO, not executed: it had to wait until an earlier change is \
              in the log, and that did not ship in time. `constellation status` shows the change \
-             (held.waiting) and what repairs it. If it waits for a chunk on a node that is gone \
-             for good, run `constellation repair drop-held <fs> <ino> --remote`"
+             (held.waiting) and what repairs it. If it waits for a chunk on another node, start \
+             that node with its data folder"
         );
     }
 

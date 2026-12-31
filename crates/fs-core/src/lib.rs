@@ -23,6 +23,13 @@ pub const DEFAULT_CHUNK_SIZE: u32 = 4 * 1024 * 1024;
 /// content-addressed manifest blob (DESIGN.md §3).
 pub const INLINE_CHUNKS_MAX: usize = 8;
 
+/// What a person has to know wherever `constellation repair drop-held` is named as the way out.
+pub const DROP_HELD_FIRST: &str =
+    "it gives up the content that needs the lost chunk (a conflict copy keeps the rest) and tries \
+     later changes that build on it again, which can fail. Without --confirm it only lists them: \
+     read the list, and copy the folders of these files before you confirm. (Gone for good also \
+     means that nobody starts that node with its old data folder afterwards)";
+
 /// Validate a per-filesystem chunk size (power of two, 1–64 MiB).
 pub fn validate_chunk_size(size: u32) -> Result<(), CoreError> {
     const MIN: u32 = 1024 * 1024;

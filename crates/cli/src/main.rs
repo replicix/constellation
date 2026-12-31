@@ -681,7 +681,7 @@ enum RepairCommand {
     /// again what the drop takes along, those changes are missing, and so is the conflict
     /// copy of what was lost: the other nodes list them (`constellation kept-aside`).
     /// The command names what this node sees of that and what it does not know. Look at
-    /// the other nodes too.
+    /// the other nodes too, and copy the folders of the files it names before you confirm.
     ///
     /// There is NO WAY BACK to an older program after it: one that does not know the record
     /// that a drop writes stops there and cannot read on. Update all nodes first.
@@ -4686,8 +4686,9 @@ fn render_waiting_ends(held: &api::HeldStatus) -> Vec<String> {
                 format!(
                     "{source} still has it and uploads it by itself: if it is down, start it; if \
                      it holds uploads back on a metered network, run `sync <file>` there. Only if \
-                     it is gone for good: `constellation repair drop-held <inode>`, which discards \
-                     the changes that need the chunk"
+                     it is gone for good: `constellation repair drop-held <fs> <inode>{}`: {}",
+                    if end.uploaders.is_empty() { "" } else { " --remote" },
+                    constellation_fs_core::DROP_HELD_FIRST
                 )
             };
             format!(
@@ -4879,7 +4880,7 @@ fn render_drop_changes(preview: &api::DropHeldPreview) -> Vec<String> {
          older copy of a dropped change can then come back over newer content. And if this node \
          is gone for good before it has run again what the drop takes along, those changes are \
          missing, and so is the conflict copy of what was lost: the other nodes list them \
-         (`constellation kept-aside`)."
+         (`constellation kept-aside`). Copy the folders of the files named here first."
             .into(),
     );
     out.push(
@@ -6033,6 +6034,7 @@ mod parse_byte_size_tests {
         held.waiting_ends[0].uploaders = vec![5];
         let lines = render_waiting_ends(&held);
         assert!(lines[0].contains("Node 5 still has it"), "{}", lines[0]);
+        assert!(lines[0].contains("<inode> --remote`"), "{}", lines[0]);
         // Who has it could not be read: no node is named, and nothing is to be discarded.
         held.waiting_ends[0].uploaders = vec![];
         held.waiting_ends[0].uploaders_error = Some("damaged".into());
