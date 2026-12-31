@@ -7334,8 +7334,10 @@ impl Core {
         tracing::error!(
             node = self.cfg.node_id,
             "node {} gave numbers of its journal again after it lost its end: epoch {epoch} from \
-             number {}, {} changes held here are kept aside (`constellation kept-aside`); keep \
-             this node's state folder",
+             number {}, {} changes held here are kept aside. This node may show OLD file contents: \
+             the main node lost changes in a power cut that this node already had. Do not open, \
+             change or save files on this node; keep its state folder. See `constellation \
+             kept-aside`",
             self.bk.role.map_or(0, |r| r.holder),
             given.from,
             given.kept,

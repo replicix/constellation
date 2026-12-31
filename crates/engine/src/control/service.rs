@@ -394,6 +394,29 @@ impl EngineControl {
         }
     }
 
+    /// What `status` shows of the [`constellation_meta::GivenAgainNote`]. A read that fails
+    /// says so: never "nothing".
+    fn old_contents_status(&self) -> Option<api::OldContentsStatus> {
+        match self.meta.given_again_note() {
+            Ok(note) => note.map(|n| api::OldContentsStatus {
+                warning: api::OLD_CONTENTS_WARNING.into(),
+                epoch: n.epoch,
+                first_number: n.from,
+                found_unix_ms: n.found_unix_ms,
+                times: n.times,
+                kept_changes: n.kept,
+                error: None,
+            }),
+            Err(e) => Some(api::OldContentsStatus {
+                warning: "could not read whether this node may show OLD file contents; keep its \
+                          state folder"
+                    .into(),
+                error: Some(e.to_string()),
+                ..Default::default()
+            }),
+        }
+    }
+
     /// What `status` shows of the kept changes. A read that fails says
     /// so: never "nothing".
     fn kept_aside_status(&self, numbers_given_again: u64) -> Option<api::KeptAsideStatus> {
@@ -734,6 +757,7 @@ impl EngineControl {
         let staging_damaged_latest = damaged.latest.iter().map(|ino| self.name_of(*ino));
         api::StatusReport {
             kept_aside: self.kept_aside_status(stats.numbers_given_again),
+            old_contents: self.old_contents_status(),
             gc: self.gc_status(),
             handover: self.host.handover_status(),
             fs_uuid: self.fs_uuid.clone(),

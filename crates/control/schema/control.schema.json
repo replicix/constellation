@@ -7441,6 +7441,61 @@
       ],
       "type": "object"
     },
+    "OldContentsStatus": {
+      "description": "`status.old_contents`: the node that took the writes gave numbers of its journal again after\na power cut, over changes that this node held. Kept for good in the state directory. That it\nis absent is no proof that a node's contents are current.",
+      "properties": {
+        "epoch": {
+          "description": "The main node's epoch, the first time it was found.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "default": null,
+          "description": "The note could not be read: the numbers above say nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "first_number": {
+          "description": "The first journal number with another change, the first time.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "found_unix_ms": {
+          "description": "When it was first found, in milliseconds since 1970.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "kept_changes": {
+          "description": "The changes held here that were then kept aside, all times together.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "times": {
+          "description": "How often it was found.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "warning": {
+          "description": "What to tell the user.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "warning",
+        "epoch",
+        "first_number",
+        "found_unix_ms",
+        "times",
+        "kept_changes"
+      ],
+      "type": "object"
+    },
     "OpEntry": {
       "description": "One operation in flight, as `node.ops` lists it.",
       "properties": {
@@ -11739,6 +11794,18 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "old_contents": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OldContentsStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set once this node may show old file contents. No restart clears it."
         },
         "own_s3": {
           "$ref": "#/$defs/OwnS3Status",

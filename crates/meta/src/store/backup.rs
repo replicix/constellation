@@ -57,6 +57,8 @@ const KV_DEPOSED_SEAL: &str = "deposed_seal_mark";
 /// ADR-51: the `(epoch, source)` streams this node sealed for a claimant's
 /// kept fetch, as `holder:epoch` pairs joined by commas.
 const KV_SEALED_TENURES: &str = "sealed_tenures";
+/// [`GivenAgainNote`].
+const KV_GIVEN_AGAIN: &str = "given_again_note";
 
 /// What an append does about a gap, and about a hole over a row.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +98,23 @@ pub struct NumbersGiven {
     /// The first number with another change.
     pub from: u64,
     /// How many transactions held here went to the kept-aside list.
+    pub kept: u64,
+}
+
+/// What this node keeps for good once a holder gave numbers again ([`NumbersGiven`]): it may
+/// show old contents from then on. Written in the transaction that finds it. Nothing removes
+/// it: a rebuild of the replica carries changes of the old tree over, only a new store does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenAgainNote {
+    /// The holder's epoch, the first time.
+    pub epoch: u64,
+    /// The first number with another change, the first time.
+    pub from: u64,
+    /// When that was found, in milliseconds since 1970.
+    pub found_unix_ms: i64,
+    /// How often it was found.
+    pub times: u64,
+    /// The transactions that went to the kept-aside list, all times together.
     pub kept: u64,
 }
 
@@ -922,6 +941,9 @@ impl Meta {
         if from != marked {
             tx.insert(&self.local, mark_key(epoch).into_bytes(), from.to_string());
         }
+        if let Some(given) = given_again {
+            self.note_given_again_tx(&mut tx, epoch, given)?;
+        }
         tx.commit()?;
         if from != marked {
             self.set_tail_from(epoch, from);
@@ -934,6 +956,43 @@ impl Meta {
         }
         *self.backup_tail_top.lock().unwrap() = top;
         Ok((TailAppend::Held, given_again))
+    }
+
+    /// Adds `given` to the [`GivenAgainNote`]: the first time's epoch, number and moment stay.
+    fn note_given_again_tx(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx,
+        epoch: u64,
+        given: NumbersGiven,
+    ) -> Result<(), MetaError> {
+        let note = match tx.get(&self.local, KV_GIVEN_AGAIN)? {
+            Some(v) => {
+                let first: GivenAgainNote = crate::record::from_bytes_exact(&v)?;
+                GivenAgainNote {
+                    times: first.times.saturating_add(1),
+                    kept: first.kept.saturating_add(given.kept),
+                    ..first
+                }
+            }
+            None => GivenAgainNote {
+                epoch,
+                from: given.from,
+                found_unix_ms: super::aside::now_ms(),
+                times: 1,
+                kept: given.kept,
+            },
+        };
+        tx.insert(&self.local, KV_GIVEN_AGAIN, postcard::to_allocvec(&note)?);
+        Ok(())
+    }
+
+    /// The [`GivenAgainNote`], if a holder ever gave numbers again over what this node held.
+    pub fn given_again_note(&self) -> Result<Option<GivenAgainNote>, MetaError> {
+        let r = self.db.read_tx();
+        match r.get(&self.local, KV_GIVEN_AGAIN)? {
+            Some(v) => Ok(Some(crate::record::from_bytes_exact(&v)?)),
+            None => Ok(None),
+        }
     }
 
     /// Makes room for `new`, a row above everything its bring-up sent, among the stored
@@ -1302,6 +1361,10 @@ impl Meta {
             tx.rollback();
             return Ok(TailTrimmed::default());
         }
+        let given_again = given.map(|(from, _)| NumbersGiven { from, kept: moved });
+        if let Some(given) = given_again {
+            self.note_given_again_tx(&mut tx, epoch, given)?;
+        }
         tx.commit()?;
         for (e, _) in older {
             self.set_tail_from(e, 0);
@@ -1314,7 +1377,7 @@ impl Meta {
         }
         Ok(TailTrimmed {
             gone: n + hidden - counted,
-            given_again: given.map(|(from, _)| NumbersGiven { from, kept: moved }),
+            given_again,
         })
     }
 
@@ -2416,6 +2479,102 @@ mod tests {
         let held = meta.backup_adopt(1, &tail).unwrap();
         assert_eq!(held, TailAppend::Held);
         assert_eq!(meta.backup_tail(1).unwrap(), [hole]);
+    }
+
+    /// The note of an append that finds numbers given again: kept over a restart, added to
+    /// by the next one, and none for a row sent again as it was.
+    #[test]
+    fn a_number_given_again_at_an_append_leaves_a_note_for_good() {
+        let row = |first, seq| BackupTx {
+            first,
+            last: first,
+            records: vec![
+                LogRecord::Create {
+                    parent: 1,
+                    name: format!("f{seq}"),
+                    ino: 1000 + seq,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                },
+                LogRecord::Completed {
+                    rid: Rid {
+                        node: 1,
+                        incarnation: 1,
+                        seq,
+                    },
+                },
+            ],
+            origin: (0, 0),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let given = |meta: &Meta, t: BackupTx| {
+            let stored = meta.backup_append_above(3, &[t], false).unwrap();
+            stored.expect("stored").given_again
+        };
+        let first_kept = {
+            let meta = Meta::open(&db).unwrap();
+            let rows = [row(1, 1), row(2, 2), row(3, 3)];
+            meta.backup_append(3, &rows).unwrap();
+            assert_eq!(given(&meta, row(2, 2)), None);
+            assert_eq!(meta.given_again_note().unwrap(), None);
+            given(&meta, row(2, 12)).expect("found").kept
+        };
+        assert!(first_kept > 0);
+        let meta = Meta::open(&db).unwrap();
+        let first = meta.given_again_note().unwrap().expect("noted");
+        let want = (3, 2, 1, first_kept);
+        assert_eq!((first.epoch, first.from, first.times, first.kept), want);
+        assert!(first.found_unix_ms > 0);
+        let second_kept = given(&meta, row(1, 11)).expect("found again").kept;
+        let want = GivenAgainNote {
+            times: 2,
+            kept: first_kept + second_kept,
+            ..first
+        };
+        assert_eq!(meta.given_again_note().unwrap(), Some(want));
+    }
+
+    /// The same of a trim by a segment that has another change under a stored number.
+    #[test]
+    fn a_number_given_again_at_a_trim_leaves_a_note_for_good() {
+        let row = |first| BackupTx {
+            first,
+            last: first,
+            records: vec![
+                LogRecord::Create {
+                    parent: 1,
+                    name: format!("f{first}"),
+                    ino: 1000 + first,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                },
+                LogRecord::Completed {
+                    rid: Rid {
+                        node: 1,
+                        incarnation: 1,
+                        seq: first,
+                    },
+                },
+            ],
+            origin: (0, 0),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        {
+            let meta = Meta::open(&db).unwrap();
+            meta.backup_append(3, &[row(1), row(2)]).unwrap();
+            let trimmed = meta.backup_trim(3, 0, &[1]).unwrap();
+            assert!(trimmed.given_again.is_some(), "{trimmed:?}");
+        }
+        let meta = Meta::open(&db).unwrap();
+        let note = meta.given_again_note().unwrap().expect("noted");
+        assert_eq!((note.epoch, note.from, note.times), (3, 1, 1));
+        assert!(note.kept > 0);
     }
 
     /// Nor does a row that a `DropHeld` of the log took back, of whichever tail it is.

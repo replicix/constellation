@@ -193,6 +193,13 @@ The node that held the lease last is the *holder*. With one backup:
 If a backup has taken over already, leave the old holder off until its state
 directory is copied.
 
+**If the holder lost power and came back as holder**, every other node that stayed on
+may show old file contents, whatever its `status` says. Do not open, change or save
+files on those nodes, and keep their state directories. Some of them say so
+([`status.old_contents`](#old-contents-on-a-node)). One that does not may show them all
+the same: this was seen after a power cut during an S3 outage, with `status` saying
+"nothing pending".
+
 ### Layer A: requesters keep what they were acknowledged
 
 Always on, and free for the holder's own writes. A holder whose roster
@@ -2054,6 +2061,27 @@ See [Configuration](../configuration.md) for parsing rules.
 
 ## Troubleshooting
 
+### Old contents on a node
+
+`status.old_contents` is set, and `constellation status` begins with "this node may show
+OLD file contents". The holder (the warning calls it the main node) lost the end of its
+journal in a power cut and used the same numbers again for other changes, and this node
+had the old ones. This node may go on showing them. A save made here can overwrite a
+newer change of the holder, also one that was `fsync`ed. It says "may": the node can
+have held the old changes as a backup only, without ever showing them, and it does not
+tell the two apart.
+
+- Do not open, change or save files on this node. Keep its state directory.
+- `constellation kept-aside <fs>` lists the changes this node set aside
+  ([Kept changes](#kept-changes)).
+- The note says the holder's epoch and the first number, how often it was found and how
+  many changes were then set aside. A restart does not clear it, and no command or
+  repair does: the program has no way to rebuild a node's file tree from the bucket with
+  nothing of the old one carried over.
+- **Set, it is a sure sign that the holder lost changes this node had. Missing, it is
+  no proof of anything.** A node can show old contents without it, see
+  [after a power cut](#after-a-power-cut-which-node-to-start-first).
+
 ### Kept changes
 
 The log says "a change is not in the shared log and is kept on this node", or
@@ -2100,7 +2128,8 @@ An entry can also be no loss: the file system may have the change already.
   ends, keep the folder; reading it without a daemon comes with a later version.
 - Compare with the file system and make again what is missing. Nothing does it
   for you.
-- `status.kept_aside.numbers_given_again` above 0: a node that lost the end of
+- `status.kept_aside.numbers_given_again` above 0 (it counts from the daemon's start;
+  [`status.old_contents`](#old-contents-on-a-node) stays): a node that lost the end of
   its journal in a power cut used the same numbers again, and this node, its
   backup, kept the old changes. This node may then show files that no other
   node has, and miss new ones, without another message. An `fsync` on such an extra file
@@ -2330,9 +2359,7 @@ an encrypted file system are in it unencrypted, readable only by you.
 **Run it before you add a node or trust a new snapshot**
 
 - after a power cut of the node that takes the writes, and
-- if `status.kept_aside.numbers_given_again` was ever above 0 on any node
-  ([Kept changes](#kept-changes)). It counts from the daemon's start, so a
-  restart hides it: the message stays in the daemon's log.
+- if `status.old_contents` is set on any node ([Old contents on a node](#old-contents-on-a-node)).
 
 Check again after the next commit: a node with a wrong view may not have
 published it yet.

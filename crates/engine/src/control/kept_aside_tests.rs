@@ -185,3 +185,62 @@ fn a_late_change_that_was_set_aside_is_listed() {
         "{status}"
     );
 }
+
+/// Numbers that a holder gives again over rows stored here show in `status`. A row sent again
+/// as it was does not. The rows here are of the stored tail only and never reached this node's
+/// tree, so its contents are not old: the warning says "may", as the two are not told apart.
+#[test]
+fn numbers_given_again_show_in_the_status() {
+    let f = fixture(&[&[]]);
+    let row = |seq| BackupTx {
+        first: 1,
+        last: 1,
+        records: vec![
+            LogRecord::Create {
+                parent: 1,
+                name: format!("held{seq}"),
+                ino: 1000 + seq,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::Completed {
+                rid: Rid {
+                    node: 9,
+                    incarnation: 1,
+                    seq,
+                },
+            },
+        ],
+        origin: (0, 0),
+    };
+    let send = |seq| {
+        f.svc
+            .meta
+            .backup_append_above(1001, &[row(seq)], false)
+            .unwrap()
+    };
+    f.svc.meta.backup_append(1001, &[row(1)]).unwrap();
+    send(1);
+    let status = call(&f, "node.status", json!({}));
+    assert_eq!(status["old_contents"], Value::Null, "{status}");
+
+    send(2);
+    let status = call(&f, "node.status", json!({}));
+    let old = &status["old_contents"];
+    assert_eq!(old["warning"], api::OLD_CONTENTS_WARNING, "{status}");
+    assert!(
+        api::OLD_CONTENTS_WARNING.starts_with("this node may show OLD file contents"),
+        "not that it does"
+    );
+    for name in ["held1", "held2"] {
+        let got = constellation_meta::MetaStore::lookup(&*f.svc.meta, 1, name).unwrap();
+        assert!(got.is_none(), "{name} never reached the tree");
+    }
+    assert_eq!(old["epoch"], 1001, "{status}");
+    assert_eq!(old["first_number"], 1, "{status}");
+    assert_eq!(old["times"], 1, "{status}");
+    assert_eq!(old["kept_changes"], 1, "{status}");
+    assert_eq!(old["error"], Value::Null, "{status}");
+}

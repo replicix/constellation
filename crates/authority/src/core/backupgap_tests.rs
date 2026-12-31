@@ -2701,6 +2701,10 @@ fn a_change_of_another_length_under_a_stored_number_is_found() {
             b.core
                 .apply_incoming(now, seq, &segment, &b.meta, &mut Vec::new())
                 .unwrap();
+            // (An ordinary trim: the log has what is stored.)
+            if seq == 1 {
+                assert_eq!(b.meta.given_again_note().unwrap(), None, "{case}");
+            }
         }
         let tail = b.meta.backup_tail(1).unwrap();
         let tail: Vec<(u64, u64)> = tail.iter().map(|t| (t.first, t.last)).collect();
@@ -2714,6 +2718,8 @@ fn a_change_of_another_length_under_a_stored_number_is_found() {
         );
         let found = u64::from(left.len() < stored.len());
         assert_eq!(b.core.stats.numbers_given_again, found, "{case}");
+        let noted = b.meta.given_again_note().unwrap().map_or(0, |n| n.times);
+        assert_eq!(noted, found, "{case}");
         if found == 1 {
             // What a claim would count: `Core::trim_stored` lowers `acked` and `stored` to the log
             // and the rows that it left, never below them.
@@ -3130,6 +3136,8 @@ fn a_number_given_again_leaves_the_old_rows_out_of_a_takeover() {
         assert!(p.backup_has(seq), "and node 2 has it");
     }
     assert_eq!(p.b.core.stats.numbers_given_again, 1, "said once");
+    let note = p.b.meta.given_again_note().unwrap().expect("noted");
+    assert_eq!((note.epoch, note.times), (1, 1));
     let watch = p.b.core.bk.watch_timer.expect("watching node 1");
     p.fail_over(watch);
     let here = |name: &str| p.b.meta.lookup(ROOT_INO, name).unwrap().is_some();
@@ -3231,6 +3239,7 @@ fn a_resend_of_the_same_rows_is_no_number_given_again() {
     assert!(p.answered.contains(&p.h.rid(13)), "confirmed");
     assert!(p.backup_has(13) && p.backup_has(3) && p.backup_has(4));
     assert_eq!(p.b.core.stats.numbers_given_again, 0);
+    assert_eq!(p.b.meta.given_again_note().unwrap(), None);
     assert!(p.b.meta.aside_rids_for_tests().unwrap().is_empty());
 }
 

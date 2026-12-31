@@ -2203,6 +2203,9 @@ fn run() -> Result<()> {
             print_json(&s)?;
             // The human blocks go to stderr: stdout stays the JSON that
             // scripts and the harness parse.
+            if let Some(line) = render_old_contents(s.old_contents.as_ref()) {
+                eprintln!("{line}");
+            }
             eprintln!(
                 "{}",
                 api::pending_line(s.unshipped.as_ref(), &s.held.not_read)
@@ -4574,6 +4577,19 @@ fn render_waiting_for_group(lease: &api::LeaseStatus) -> Option<String> {
     })
 }
 
+/// The `status` line of a node that may show old file contents.
+fn render_old_contents(old: Option<&api::OldContentsStatus>) -> Option<String> {
+    let old = old?;
+    Some(match &old.error {
+        Some(error) => format!("WARNING: {} ({error})", old.warning),
+        None => format!(
+            "WARNING: {} (first found in epoch {} from number {}; found {} time(s), {} change(s) \
+             kept aside)",
+            old.warning, old.epoch, old.first_number, old.times, old.kept_changes
+        ),
+    })
+}
+
 /// The `status` line for a backup that cannot be removed yet.
 fn render_removal_wait(ack: &api::AckStatus) -> Option<String> {
     let w = ack.removal_waits.as_ref()?;
@@ -6373,6 +6389,31 @@ mod upgrade_tests {
         Refuses,
         /// It exits before answering, and no image serves after it.
         ExitsBeforeAnswering,
+    }
+
+    #[test]
+    fn a_node_that_may_show_old_contents_says_so_first() {
+        assert_eq!(render_old_contents(None), None);
+        let mut old = api::OldContentsStatus {
+            warning: api::OLD_CONTENTS_WARNING.into(),
+            epoch: 3,
+            first_number: 7,
+            times: 2,
+            kept_changes: 5,
+            ..Default::default()
+        };
+        let line = render_old_contents(Some(&old)).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "WARNING: {} (first found in epoch 3 from number 7; found 2 time(s), 5 change(s) \
+                 kept aside)",
+                api::OLD_CONTENTS_WARNING
+            )
+        );
+        old.error = Some("boom".into());
+        let line = render_old_contents(Some(&old)).unwrap();
+        assert!(line.ends_with("(boom)"), "{line}");
     }
 
     fn status(generation: u32, last_error: Option<String>) -> api::StatusReport {

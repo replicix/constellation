@@ -1162,6 +1162,9 @@ pub struct StatusReport {
     /// `kept-aside`.
     #[serde(default)]
     pub kept_aside: Option<KeptAsideStatus>,
+    /// Set once this node may show old file contents. No restart clears it.
+    #[serde(default)]
+    pub old_contents: Option<OldContentsStatus>,
 }
 
 /// What the node's kernel cache invalidator did since start.
@@ -4544,6 +4547,33 @@ pub struct BrowseReadParams {
     pub offset: u64,
     #[serde(default)]
     pub length: Option<u64>,
+}
+
+/// What [`OldContentsStatus::warning`] says.
+pub const OLD_CONTENTS_WARNING: &str = "this node may show OLD file contents: the main node lost \
+     changes in a power cut that this node already had. Do not open, change or save files on this \
+     node; keep its state folder. See `constellation kept-aside`.";
+
+/// `status.old_contents`: the node that took the writes gave numbers of its journal again after
+/// a power cut, over changes that this node held. Kept for good in the state directory. That it
+/// is absent is no proof that a node's contents are current.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OldContentsStatus {
+    /// What to tell the user.
+    pub warning: String,
+    /// The main node's epoch, the first time it was found.
+    pub epoch: u64,
+    /// The first journal number with another change, the first time.
+    pub first_number: u64,
+    /// When it was first found, in milliseconds since 1970.
+    pub found_unix_ms: i64,
+    /// How often it was found.
+    pub times: u64,
+    /// The changes held here that were then kept aside, all times together.
+    pub kept_changes: u64,
+    /// The note could not be read: the numbers above say nothing.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// `status.kept_aside`.

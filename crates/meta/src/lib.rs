@@ -73,7 +73,8 @@ pub use store::backup::{
     fail_store_reads_after_on_this_thread_for_tests,
 };
 pub use store::backup::{
-    rows_in_doubt, BackupRole, BackupTx, NumbersGiven, TailAppend, TailStored, TailTrimmed,
+    rows_in_doubt, BackupRole, BackupTx, GivenAgainNote, NumbersGiven, TailAppend, TailStored,
+    TailTrimmed,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use store::held::{

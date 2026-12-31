@@ -343,7 +343,7 @@ pub(super) fn key_of(id: &str) -> Option<Vec<u8>> {
     (id_of(&key) == id).then_some(key)
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
