@@ -578,31 +578,50 @@ async fn replay(
     report: &mut Report,
 ) -> Checked<()> {
     let mut max_epoch = 0;
+    let range = (1, applied);
+    let each = |seq: u64, segment: &Segment, step: &Replayed| {
+        report.segments += 1;
+        match step {
+            Replayed::Fenced => report.fenced += 1,
+            Replayed::Applied(done) => {
+                report.hit_nothing.skipped += done.skipped as u64;
+                let found = &mut report.hit_nothing;
+                note_misses(meta, seq, segment, options.max_differences, found)?;
+            }
+        }
+        Ok(())
+    };
+    replay_range(log, meta, range, &mut max_epoch, &*options.progress, each).await
+}
+
+/// Apply the segments `range.0..=range.1` to `meta`, as a node that tails the
+/// log does, and tell `each` what came of every one. `max_epoch` carries over
+/// from the segments before the range.
+async fn replay_range(
+    log: &LogStore,
+    meta: &Meta,
+    (from, to): (u64, u64),
+    max_epoch: &mut u64,
+    progress: &(dyn Fn(&str) + Send + Sync),
+    mut each: impl FnMut(u64, &Segment, &Replayed) -> Checked<()>,
+) -> Checked<()> {
     let mut told = Instant::now();
-    let mut next = 1;
-    let mut coming = (applied > 0).then(|| tokio::spawn(fetch(log.clone(), 1, applied)));
+    let mut next = from;
+    let mut coming = (from <= to).then(|| tokio::spawn(fetch(log.clone(), from, to)));
     while let Some(window) = coming.take() {
         let window = window.await.map_err(failed)??;
         next += window.len() as u64;
-        if next <= applied {
-            coming = Some(tokio::spawn(fetch(log.clone(), next, applied)));
+        if next <= to {
+            coming = Some(tokio::spawn(fetch(log.clone(), next, to)));
         }
         for (seq, body) in window {
             let segment = decode(&body).map_err(|e| unreadable(seq, &e))?;
-            let step = replay_segment(meta, seq, &segment, &mut max_epoch)
+            let step = replay_segment(meta, seq, &segment, max_epoch)
                 .with_context(|| format!("replaying log segment {seq}"));
-            report.segments += 1;
-            match step.map_err(failed)? {
-                Replayed::Fenced => report.fenced += 1,
-                Replayed::Applied(done) => {
-                    report.hit_nothing.skipped += done.skipped as u64;
-                    let found = &mut report.hit_nothing;
-                    note_misses(meta, seq, &segment, options.max_differences, found)?;
-                }
-            }
+            each(seq, &segment, &step.map_err(failed)?)?;
             if told.elapsed() >= PROGRESS_EVERY {
                 told = Instant::now();
-                (options.progress)(&format!("segment {seq} of {applied}"));
+                progress(&format!("segment {seq} of {to}"));
             }
             // (Applying does not wait for anything: let a stop through.)
             tokio::task::yield_now().await;
@@ -1040,12 +1059,66 @@ fn compare_at(
     options: &Options,
     report: &mut Report,
 ) -> Checked<()> {
-    use std::cmp::Ordering;
     let commit = &sides.commit;
+    let theirs = commit.tree.cursor(&commit.root);
+    let mut theirs = theirs.map_err(|e| commit.error(e))?;
+    let theirs = move || {
+        let entry = theirs.entry().map_err(|e| commit.error(e))?;
+        let entry = entry.map(|(key, value)| (key.to_vec(), value.to_vec()));
+        if entry.is_some() {
+            theirs.next().map_err(|e| commit.error(e))?;
+        }
+        Ok(entry)
+    };
+    let in_commit = walk(
+        (commit, theirs),
+        (log, log.entries()),
+        options.max_differences,
+        &options.stop,
+        &*options.progress,
+        report,
+    )?;
+    if in_commit != sides.keys {
+        return Err(Stop::NotCheckable(format!(
+            "its tree has {in_commit} entries and the commit says {}; `fsck` tells more",
+            sides.keys
+        )));
+    }
+    Ok(())
+}
+
+type Entry = Option<(Vec<u8>, Vec<u8>)>;
+
+impl LogSide<'_> {
+    /// All entries in key order, one a call, as a publish writes them.
+    fn entries(&self) -> impl FnMut() -> Checked<Entry> + '_ {
+        let mut all = self.meta.ns_from_at(self.snap, &[]);
+        move || {
+            let Some((key, value)) = all.next().transpose().map_err(failed)? else {
+                return Ok(None);
+            };
+            let value = self.published(&key, &value)?;
+            Ok(Some((key, value)))
+        }
+    }
+}
+
+/// Walk two sides, each with its entries in key order, and note in `report`
+/// what differs. The first is the one that is judged: what `report` calls the
+/// commit. Returns how many entries it has.
+fn walk(
+    (commit, mut theirs): (&dyn Side, impl FnMut() -> Checked<Entry>),
+    (log, mut ours): (&dyn Side, impl FnMut() -> Checked<Entry>),
+    keep: usize,
+    stop: &watch::Receiver<bool>,
+    progress: &(dyn Fn(&str) + Send + Sync),
+    report: &mut Report,
+) -> Checked<u64> {
+    use std::cmp::Ordering;
     let mut found = Findings {
         commit,
         log,
-        keep: options.max_differences,
+        keep,
         report,
         xattrs_of: None,
         top_folder_times: false,
@@ -1055,46 +1128,38 @@ fn compare_at(
     let before = found.report.different;
     let mut told = Instant::now();
     let (mut walked, mut in_commit) = (0u64, 0u64);
-    let theirs = commit.tree.cursor(&commit.root);
-    let mut theirs = theirs.map_err(|e| commit.error(e))?;
-    let mut ours = log.meta.ns_from_at(log.snap, &[]);
-    let mut our = ours.next().transpose().map_err(failed)?;
+    let mut their = theirs()?;
+    let mut our = ours()?;
     loop {
-        let their = theirs.entry().map_err(|e| commit.error(e))?;
         let order = match (&their, &our) {
             (None, None) => break,
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
-            (Some((their, _)), Some((our, _))) => (*their).cmp(our.as_slice()),
+            (Some((their, _)), Some((our, _))) => their.cmp(our),
         };
-        if order != Ordering::Less {
-            // The log has it, the commit perhaps.
-            if let Some((key, value)) = &our {
-                let value = log.published(key, value)?;
-                let theirs = their.filter(|_| order == Ordering::Equal);
-                let theirs = theirs.map(|(_, value)| value);
-                if theirs != Some(value.as_slice()) {
-                    found.differs(key, theirs, Some(&value))?;
-                }
+        match (order, &their, &our) {
+            (Ordering::Less, Some((key, value)), _) => found.differs(key, Some(value), None)?,
+            (Ordering::Greater, _, Some((key, value))) => found.differs(key, None, Some(value))?,
+            (Ordering::Equal, Some((key, theirs)), Some((_, value))) if theirs != value => {
+                found.differs(key, Some(theirs), Some(value))?;
             }
-        } else if let Some((key, value)) = their {
-            found.differs(key, Some(value), None)?;
+            _ => {}
         }
         if order != Ordering::Greater {
             in_commit += 1;
-            theirs.next().map_err(|e| commit.error(e))?;
+            their = theirs()?;
         }
         if order != Ordering::Less {
-            our = ours.next().transpose().map_err(failed)?;
+            our = ours()?;
         }
         walked += 1;
         if walked.is_multiple_of(1024) {
-            if *options.stop.borrow() {
+            if *stop.borrow() {
                 return Err(interrupted());
             }
             if told.elapsed() >= PROGRESS_EVERY {
                 told = Instant::now();
-                (options.progress)(&format!("comparing: {walked} entries so far"));
+                progress(&format!("comparing: {walked} entries so far"));
             }
         }
     }
@@ -1113,13 +1178,7 @@ fn compare_at(
         let line = "the times of the top folder: not compared";
         found.report.not_compared.push(line.to_string());
     }
-    if in_commit != sides.keys {
-        return Err(Stop::NotCheckable(format!(
-            "its tree has {in_commit} entries and the commit says {}; `fsck` tells more",
-            sides.keys
-        )));
-    }
-    Ok(())
+    Ok(in_commit)
 }
 
 /// How far two values of one key are the same.
@@ -1182,9 +1241,9 @@ fn named(side: &dyn Side, parent: Ino, name: &[u8], value: Option<&[u8]>) -> Che
 /// Turns entries that differ into files and names that differ. A file that is
 /// missing on one side is three entries or more, and one line: the entry of its
 /// name reports it, and the others look there, as nothing may be remembered.
-struct Findings<'a, 'l> {
-    commit: &'a CommitSide,
-    log: &'a LogSide<'l>,
+struct Findings<'a> {
+    commit: &'a dyn Side,
+    log: &'a dyn Side,
     keep: usize,
     report: &'a mut Report,
     /// The last file whose separate xattrs were seen to differ.
@@ -1196,7 +1255,7 @@ struct Findings<'a, 'l> {
     other_seen: bool,
 }
 
-impl Findings<'_, '_> {
+impl Findings<'_> {
     /// Both sides' value at `key` are the same.
     fn same(&self, key: &[u8]) -> Checked<bool> {
         Ok(self.commit.get(key)? == self.log.get(key)?)
@@ -1207,7 +1266,7 @@ impl Findings<'_, '_> {
     }
 
     fn differs(&mut self, key: &[u8], commit: Option<&[u8]>, log: Option<&[u8]>) -> Checked<()> {
-        let side: &dyn Side = match commit {
+        let side = match commit {
             Some(_) => self.commit,
             None => self.log,
         };
