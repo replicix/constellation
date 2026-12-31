@@ -71705,6 +71705,48 @@ mod deleg_group {
         );
     }
 
+    /// The end says how far the root had journaled the rows, so the ones up to there were
+    /// committed, and answered. If the log lacks one of them all the same (a claimant went on
+    /// without it, or an operator gave it up), this node may be the only one that has it.
+    #[test]
+    fn an_answered_row_within_the_cut_that_the_log_lacks_runs_again() {
+        let (mut h, dir, _, _) = delegate_renewed_once();
+        h.core.dl.mine.get_mut(&7).unwrap().backup = Some(4);
+        record_group(&mut h, dir, 2, 1, vec![4]);
+        let mut rids = Vec::new();
+        for n in 1..=2 {
+            let (rid, out) = own_create(&mut h, dir, n);
+            let (req, _) = backup_append(&out).expect("appended to the backup");
+            let out = h.step(Event::Peer {
+                from: 4,
+                msg: PeerMsg::DelegBackupAck {
+                    req,
+                    gen: 7,
+                    acked: n,
+                    sealed: false,
+                },
+            });
+            assert_eq!(client_answers(&out).len(), 1, "row {n}: {out:?}");
+            rids.push(rid);
+        }
+        let rows = h.meta.delegate_txs_from(7, 1, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        let mut records = rows[0].records.clone();
+        let n = records.len() as u64;
+        records.push(LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 7,
+            through: 2,
+        });
+        let numbers: Vec<u64> = (1..=n + 1).collect();
+        let mut origins = vec![(7, 1); n as usize];
+        origins.push((0, 0));
+        Replica::apply_segment(&h.meta, 3, 1, n + 1, &numbers, &origins, &records).unwrap();
+        let queued = h.meta.pending_replays().unwrap();
+        let queued: Vec<Rid> = queued.iter().map(|q| q.rid).collect();
+        assert_eq!(queued, vec![rids[1]], "the second one is gone");
+    }
+
     /// Rows past the cut that a delegate answered to nobody (they waited for
     /// the group) are dropped at the generation's end: no replay by rid; the
     /// requester retries at the new owner (`Busy` for the parked answer).
@@ -102624,18 +102666,28 @@ mod step9_one_stream_per_node {
         // (Plan 46 M1.3 step 14: and not before the log ends the stream, the
         // root's generation being live until its `DelegateNodeEnded`.)
         assert!(control_answer(&out, 77).is_none(), "{out:?}");
+        // (The log has the stream's rows before its end.)
+        let (mut records, mut origins) = (Vec::new(), Vec::new());
+        for t in h.meta.delegate_txs_from(7, 1, 10).unwrap() {
+            origins.extend(t.records.iter().map(|_| (7, t.idx)));
+            records.extend(t.records);
+        }
+        assert_eq!(origins.last(), Some(&(7, 2)));
+        origins.push((0, 0));
+        records.push(LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 7,
+            through: 2,
+        });
+        let rows: Vec<u64> = (1..=records.len() as u64).collect();
         crate::replica::Replica::apply_segment(
             &h.meta,
             2,
             1,
-            0,
-            &[],
-            &[],
-            &[LogRecord::DelegateNodeEnded {
-                node: 3,
-                gen: 7,
-                through: 2,
-            }],
+            rows.len() as u64,
+            &rows,
+            &origins,
+            &records,
         )
         .unwrap();
         let mut out = Vec::new();

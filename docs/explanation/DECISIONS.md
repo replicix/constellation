@@ -13920,3 +13920,34 @@ fault of S3); dropping kept writes when the file is deleted elsewhere (many edit
 replacing the file, so that is a newer version too).
 
 See: `crates/engine/src/view/give_way.rs` and its tests `kept_save_tests`.
+
+## ADR-170: The end of a delegation drops only changes that nobody was told are saved
+
+**Status**: accepted.
+
+When the log ends a delegation, the former delegate takes out what it still has of it. A
+change whose answer was to wait for a second copy was dropped then, without a word: its
+program had no answer yet and would ask again. But that was judged by how the change was to
+be answered, which is noted when it is made. Once the second copy exists, the program has
+its answer, and the note says the same as before.
+
+An ordinary end covers every answered change: the root had journaled it, or the end waited
+for the group's copy. Three cases it does not:
+
+- The change is within the end's cut, so the root had it, but the log lacks it. A claimant
+  went on without it, or an operator gave it up.
+- An operator gave up rows with the end. That can take the grant itself, so that the
+  delegation ends at 0, although the delegate is alive and has answered.
+- The change rests on one of another delegation that the log lacks, as when that one ended
+  without it because an operator gave its rows up. The stream stops below such a change, so
+  the end is an ordinary one, but the group's copy may have answered it, and those after it.
+
+**Decision**: whether a program may have been told is decided by the end of the delegation,
+at the moment the change is taken out. In the three cases above, and where the cut can't be
+read, the change goes into the replay queue as any other does. There it is checked by its
+request against the log, so it never runs twice, and a late delete or rename is kept aside
+([ADR-152](#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)). The node logs each
+one. What lies past the cut of an ordinary end is dropped as before.
+
+**Rejected**: a note at each answer (one more write per change of a delegate); running every
+change again (one that nobody was told of would run beside its program's own retry).

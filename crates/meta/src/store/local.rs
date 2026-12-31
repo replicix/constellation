@@ -7480,6 +7480,144 @@ mod verbatim_append_tests {
         .unwrap();
     }
 
+    /// An operator gives up the root's rows, and with them the grant that this node, the
+    /// delegate, ran a change under. Its group had the change, so a program was told that it
+    /// is saved, and this node still has it.
+    #[test]
+    fn an_abandon_that_takes_the_grant_runs_the_delegates_changes_again() {
+        const GEN: u64 = (1 << 32) | 1;
+        let meta = Meta::open_in_memory().unwrap();
+        let grant = LogRecord::delegate_one(1, GEN, ROOT_INO, crate::record::SubtreeKind::Placed);
+        meta.install_streamed_committed(1, 2, 1, 1, &[grant], true, (0, 0))
+            .unwrap();
+        let op = crate::mutate::MutateOp::Create {
+            parent: ROOT_INO,
+            name: "a".into(),
+            ino: meta.allocate_ino(ROOT_INO).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        {
+            let _c = crate::store::journal::PendingClass::set(RowCommit::DELEG_GROUP);
+            meta.delegate_execute(
+                &op,
+                Some(rid(1)),
+                GEN,
+                Default::default(),
+                &Default::default(),
+                constellation_types::clock::Now::same(0),
+            )
+            .unwrap();
+        }
+        let gone = LogRecord::GroupAbandoned {
+            epoch: 1,
+            gen: 0,
+            through_known: 0,
+        };
+        let applied = meta
+            .apply_segment(1, 2, &[gone], &Default::default())
+            .unwrap();
+        assert_eq!(applied.stranded.deleg_dropped, 0);
+        let queued = meta.pending_replays().unwrap();
+        assert_eq!(queued.len(), 1, "{:?}", applied.stranded);
+        assert_eq!(queued[0].rid, rid(1));
+    }
+
+    /// Two changes of a delegate, made while `X`, change 5 of another node's stream, was not in
+    /// the log. The first rests on `rests_on` of that stream (0: on none). The log then gets
+    /// `segments`. How many of them run again.
+    fn run_again_after_a_lost_cause(rests_on: u64, segments: &[&[LogRecord]]) -> usize {
+        const GEN: u64 = (1 << 32) | 1;
+        const OTHER: u64 = (2 << 32) | 1;
+        let meta = Meta::open_in_memory().unwrap();
+        let grant = |node, gen, dir| {
+            LogRecord::delegate_one(node, gen, dir, crate::record::SubtreeKind::Placed)
+        };
+        let grants = [grant(3, GEN, ROOT_INO), grant(4, OTHER, (4 << 40) | 1)];
+        meta.apply_segment(1, 1, &grants, &Default::default())
+            .unwrap();
+        // (Its root has `X`, and lets it be read.)
+        meta.session().note_stream(OTHER, 5);
+        for i in 1..=2 {
+            let op = crate::mutate::MutateOp::Create {
+                parent: ROOT_INO,
+                name: format!("r{i}"),
+                ino: meta.allocate_ino(ROOT_INO).unwrap(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            };
+            // (The second rests on the first, as all of one stream do.)
+            let mut deps = crate::session::Position::ZERO;
+            if i == 1 {
+                deps = deps.with_streams_wire(&[(OTHER, rests_on)]);
+            }
+            let _c = crate::store::journal::PendingClass::set(RowCommit::DELEG_GROUP);
+            let now = constellation_types::clock::Now::same(0);
+            meta.delegate_execute(&op, Some(rid(i)), GEN, deps, &Default::default(), now)
+                .unwrap();
+        }
+        for (seq, records) in (2..).zip(segments) {
+            meta.apply_segment(seq, 1, records, &Default::default())
+                .unwrap();
+        }
+        meta.pending_replays().unwrap().len()
+    }
+
+    /// The end of the delegate's stream is an ordinary one, below the first change whose cause
+    /// is lost. A copy of its group may have answered that one, and those above it.
+    #[test]
+    fn changes_whose_cause_is_lost_run_again_at_an_ordinary_end() {
+        let end = |node, gen, through| LogRecord::DelegateNodeEnded { node, gen, through };
+        let ends = [end(4, (2 << 32) | 1, 4), end(3, (1 << 32) | 1, 0)];
+        for segments in [&[&ends[..1], &ends[1..]][..], &[&ends[..]]] {
+            assert_eq!(run_again_after_a_lost_cause(5, segments), 2);
+            assert_eq!(
+                run_again_after_a_lost_cause(4, segments),
+                0,
+                "nobody was told"
+            );
+        }
+        // (The delegate had the first end from a root that lost it.)
+        assert_eq!(run_again_after_a_lost_cause(5, &[&ends[1..]]), 2);
+        assert_eq!(run_again_after_a_lost_cause(0, &[&ends[1..]]), 0);
+    }
+
+    /// A row that changes nothing for a program, such as a release, is no lost change: it is
+    /// dropped, also if the end's cut covers it, and counted.
+    #[test]
+    fn a_release_row_within_the_cut_is_dropped() {
+        const GEN: u64 = (1 << 32) | 1;
+        let meta = Meta::open_in_memory().unwrap();
+        let release = LogRecord::SubtreeReleased {
+            node: 3,
+            gen: GEN,
+            dir: ROOT_INO,
+            at: 0,
+        };
+        let op = crate::mutate::MutateOp::Records {
+            records: vec![release],
+        };
+        {
+            let _c = crate::store::journal::PendingClass::set(RowCommit::DELEG_GROUP);
+            let now = constellation_types::clock::Now::same(0);
+            let (deps, tag) = Default::default();
+            meta.delegate_execute(&op, None, GEN, deps, &tag, now)
+                .unwrap();
+        }
+        let end = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: GEN,
+            through: 1,
+        };
+        let applied = meta
+            .apply_segment(1, 1, &[end], &Default::default())
+            .unwrap();
+        assert_eq!(applied.stranded.deleg_dropped, 1);
+        assert!(meta.pending_replays().unwrap().is_empty());
+    }
+
     /// The re-ship's `hold_ms` (the core's `reship_duration_ms_max`) reads the
     /// node's wait clock, not the host's: with the clock fixed, a writer that
     /// takes 20 ms of real time still holds 0 ms (fail-before: the host

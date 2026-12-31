@@ -111,6 +111,7 @@
 //! it deletes that row, along with the holder's in-memory `recent` answer.
 
 use super::dropped::{drop_says_tx, row_goes_tx, DropSays};
+use super::kv_number_tx;
 use crate::error::MetaError;
 use crate::locks::LockTag;
 use crate::mutate::MutateOp;
@@ -1737,13 +1738,17 @@ struct Strand<'a> {
     /// entries a takeover gate's tail re-applies.
     quiet: Option<&'a HashSet<u64>>,
     /// Plan 43 C2 (§3.8): the pass is a generation's recall. A delegate's
-    /// gated row (`gen` != 0) it strands is dropped, not replayed: its
-    /// client was never answered (the answer waits for the row's commit,
-    /// and a row at or below the cut is in the log, not stranded), so it
-    /// retries by rid at the generation's new owner. An ungated (`Lone`)
-    /// row was answered on the delegate's disk alone and is replayed as
-    /// before.
+    /// gated row (`gen` != 0) past the cut is dropped, not replayed: its
+    /// client was never answered (the answer waits for the row's commit),
+    /// so it retries by rid at the generation's new owner. One that may have been
+    /// answered (`may_be_answered_tx`) and an ungated (`Lone`)
+    /// row, which was answered on the delegate's disk alone, are replayed.
     recall: bool,
+    /// An operator gave rows up with that end.
+    given_up: bool,
+    /// Per ended generation, its first row that rests on a lost one of another stream
+    /// (`first_without_cause_tx`).
+    lost_from: Option<&'a HashMap<u64, u64>>,
     /// A committed row the pass moves to the member copy (or a delegate row
     /// this root appended, to its generation's) holds reads of its keys
     /// until the log carries it again (ADR-57, `Meta::hold_row_tx`): a
@@ -1785,9 +1790,11 @@ impl Strand<'static> {
         member: false,
         quiet: None,
         recall: false,
+        given_up: false,
         hold: false,
         deps_of: None,
         superseded: false,
+        lost_from: None,
         gate: None,
         redo_skipped: None,
     };
@@ -3369,7 +3376,31 @@ fn strand_local_tx(
     // waited for the row was aborted at the end (`drop_delegate_state`).
     // (A root's append is `appended`, handled above.)
     if recall && row.class.gated() && row.gen != 0 {
-        return Ok(Stranding::Dropped);
+        if !may_be_answered_tx(&*tx, meta, strand, &row)? {
+            return Ok(Stranding::Dropped);
+        }
+        let gen = crate::delegation::GenLabel::of(row.gen);
+        // (A release row, say, is no change of a program's: there is nothing to run.)
+        if records.iter().any(changes_something) {
+            if row.op.is_none() && derive_replay_op(&records).is_none() {
+                tracing::error!(
+                    %gen,
+                    idx = row.idx,
+                    rid = ?row.rid,
+                    ?records,
+                    "a change that a program may have been told was saved is gone: the log ended the delegation without it, and this node cannot run it again"
+                );
+                return Ok(Stranding::AnsweredLost);
+            }
+            tracing::warn!(
+                %gen,
+                idx = row.idx,
+                rid = ?row.rid,
+                "the log ended a delegation without this change of its delegate, which a program may have been told is saved: it runs again"
+            );
+        } else {
+            return Ok(Stranding::Dropped);
+        }
     }
     // (A gated row of this node's own tenure that a deposition queues for
     // replay is a bug: it would be re-executed by a node whose client was
@@ -5003,10 +5034,99 @@ fn strand_tx(
     staged: &UsageTracker,
     strands: impl Fn(&LiveEntry) -> bool,
     member: bool,
-    recall: bool,
     hold: bool,
     gate: Option<(u64, &RefCell<Vec<LeftQueue>>)>,
     quiet: impl Fn(&LiveEntry) -> bool,
+) -> Result<Stranded, MetaError> {
+    let strand = Strand {
+        member,
+        hold,
+        gate,
+        ..Strand::PLAIN
+    };
+    strand_as_tx(tx, meta, staged, strands, quiet, strand)
+}
+
+/// Whether a program may have been told that the delegate's change `row`, which the log's end
+/// of the delegation leaves out, is saved (ADR-170). Told by the end, not by the row: its
+/// class says how it was to be answered, not whether it was. Every answered row is within the
+/// cut, for the root journaled it or the end waited for the group's copy; but not where an
+/// operator gave rows up.
+fn may_be_answered_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    strand: Strand<'_>,
+    row: &local::JournalTx,
+) -> Result<bool, MetaError> {
+    let cut = kv_number_tx(r, &meta.local, &local::deleg_void_cut_key(row.gen))?;
+    let causeless =
+        (strand.lost_from).is_some_and(|l| l.get(&row.gen).is_some_and(|i| *i <= row.idx));
+    Ok(strand.given_up || causeless || cut.is_none_or(|cut| row.idx <= cut))
+}
+
+/// The first change of the own stream `gen` that rests on one of another stream which ended
+/// without that one, or which the log doesn't have. The stream ends below it, however it ends,
+/// and it or a later one may have been answered from the copy of this stream's group.
+fn first_without_cause_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    gen: u64,
+) -> Result<Option<u64>, MetaError> {
+    for at in local::journal_origins_from(r, meta, gen, 0)? {
+        let (idx, first) = at?;
+        let row = local::get_journal_tx(r, meta, first)?;
+        let Some(row) = row.filter(|row| !row.appended) else {
+            continue;
+        };
+        for (other, at) in row.deps.streams.iter().filter(|(g, _)| *g != gen) {
+            // (The delegate may know that end from a root whose own rows never got there.)
+            let has = match kv_number_tx(r, &meta.local, &local::deleg_void_cut_key(other))? {
+                Some(cut) => cut,
+                None => {
+                    let has = kv_number_tx(r, &meta.local, &local::deleg_log_idx_key(other))?;
+                    has.unwrap_or(0)
+                }
+            };
+            if at > has {
+                return Ok(Some(idx));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The log ended the delegations `gens`: what this node still has of them is taken out.
+/// `given_up`: an operator gave rows up with it (`LogRecord::GroupAbandoned`).
+fn strand_ended_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    staged: &UsageTracker,
+    gens: &HashSet<u64>,
+    given_up: bool,
+) -> Result<Stranded, MetaError> {
+    let mut lost_from = HashMap::new();
+    for gen in gens {
+        if let Some(idx) = first_without_cause_tx(&*tx, meta, *gen)? {
+            lost_from.insert(*gen, idx);
+        }
+    }
+    let strand = Strand {
+        recall: true,
+        given_up,
+        lost_from: Some(&lost_from),
+        ..Strand::PLAIN
+    };
+    let ended = |entry: &LiveEntry| entry.stranded_by_recall(gens);
+    strand_as_tx(tx, meta, staged, ended, |_| false, strand)
+}
+
+fn strand_as_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    staged: &UsageTracker,
+    strands: impl Fn(&LiveEntry) -> bool,
+    quiet: impl Fn(&LiveEntry) -> bool,
+    strand: Strand<'_>,
 ) -> Result<Stranded, MetaError> {
     let live: HashMap<u64, LiveEntry> = read_live(tx, meta)?.into_iter().collect();
     let stranded: HashSet<u64> = live
@@ -5023,14 +5143,8 @@ fn strand_tx(
         .filter(|seq| live.get(seq).is_some_and(&quiet))
         .collect();
     let strand = Strand {
-        member,
         quiet: Some(&quiet),
-        recall,
-        hold,
-        deps_of: None,
-        superseded: false,
-        gate,
-        redo_skipped: None,
+        ..strand
     };
     Ok(rewind_tx(tx, meta, staged, &live, &stranded, cutoff, strand, None)?.0)
 }
@@ -5634,9 +5748,11 @@ pub(crate) fn reset_for_rebuilt_ns_tx(
                 member: true,
                 quiet: None,
                 recall: false,
+                given_up: false,
                 hold: true,
                 deps_of: Some(&deps_of),
                 superseded: false,
+                lost_from: None,
                 gate: None,
                 redo_skipped: None,
             },
@@ -7358,7 +7474,6 @@ impl Meta {
                     &staged,
                     |e| matches!(e, LiveEntry::Local { first, .. } if sup.contains(first)),
                     true,
-                    false,
                     true,
                     None,
                     |e| matches!(e, LiveEntry::Local { first, .. } if sup.contains(first)),
@@ -8107,21 +8222,11 @@ impl Meta {
         {
             // (What the holder rolled back is not queued for replay here:
             // its queue owns the replay or the refusal.)
-            strand_tx(
-                tx,
-                self,
-                staged,
-                strands,
-                true,
-                false,
-                true,
-                None,
-                |entry| {
-                    matches!(entry, LiveEntry::Streamed { ident, .. } if rolled.contains(ident))
-                        || matches!(entry, LiveEntry::Local { first, .. } if superseded_appends.contains(first))
-                        || matches!(entry, LiveEntry::Local { first, .. } if filled_own.contains(first))
-                },
-            )?
+            strand_tx(tx, self, staged, strands, true, true, None, |entry| {
+                matches!(entry, LiveEntry::Streamed { ident, .. } if rolled.contains(ident))
+                    || matches!(entry, LiveEntry::Local { first, .. } if superseded_appends.contains(first))
+                    || matches!(entry, LiveEntry::Local { first, .. } if filled_own.contains(first))
+            })?
         } else {
             Stranded::default()
         };
@@ -8617,21 +8722,18 @@ impl Meta {
         // appended is before the `DelegateNodeEnded` record, hence retired above).
         let mut stranded = stranded;
         if !recalled.is_empty() {
-            let more = strand_tx(
+            let more = strand_ended_tx(
                 tx,
                 self,
                 staged,
-                |entry| entry.stranded_by_recall(&recalled),
-                false,
-                true,
-                false,
-                None,
-                |_| false,
+                &recalled,
+                (all_records.iter()).any(|r| matches!(r, LogRecord::GroupAbandoned { .. })),
             )?;
             stranded.shadows += more.shadows;
             stranded.hints += more.hints;
             stranded.locals += more.locals;
             stranded.deleg_dropped += more.deleg_dropped;
+            stranded.answered_lost += more.answered_lost;
             stranded.deleg_append_queued += more.deleg_append_queued;
             // L1: the log ended these generations, so no `Local` row of
             // them is left to order (`local::note_deleg_streamed_tx`). Here
@@ -8726,7 +8828,6 @@ impl Meta {
             &staged,
             |entry| entry.stranded_by_takeover(epoch),
             true,
-            false,
             true,
             None,
             |_| false,
@@ -8795,17 +8896,7 @@ impl Meta {
     ) -> Result<Stranded, MetaError> {
         let mut tx = self.db.write_tx();
         let staged = UsageTracker::staging();
-        let stranded = strand_tx(
-            &mut tx,
-            self,
-            &staged,
-            pred,
-            true,
-            false,
-            true,
-            None,
-            |_| false,
-        )?;
+        let stranded = strand_tx(&mut tx, self, &staged, pred, true, true, None, |_| false)?;
         if !stranded.any() {
             return Ok(stranded);
         }
@@ -10635,7 +10726,6 @@ impl Meta {
                         .is_some_and(|i| taken.contains(&i) || returned.contains(&i))
             },
             true,
-            false,
             true,
             Some((epoch, &left_queue)),
             // (An append that moves is dropped from the journal, not copied:
@@ -10690,7 +10780,6 @@ impl Meta {
                 staged,
                 |entry| matches!(entry, LiveEntry::Local { gen, .. } if *gen != 0 && unlisted_own.contains(gen)),
                 true,
-                false,
                 // No hold: these generations end below (the cut at what the
                 // log holds), their rows never come back under the grant
                 // that was never in the log, and nothing would release it.
@@ -10737,21 +10826,12 @@ impl Meta {
                 local::mark_deleg_ended_at_gate_tx(tx, &self.local, *gen);
             }
             let ended: HashSet<u64> = orphaned.iter().copied().collect();
-            let more = strand_tx(
-                tx,
-                self,
-                staged,
-                |entry| entry.stranded_by_recall(&ended),
-                false,
-                true,
-                false,
-                None,
-                |_| false,
-            )?;
+            let more = strand_ended_tx(tx, self, staged, &ended, proof.upto.is_some())?;
             stranded.shadows += more.shadows;
             stranded.hints += more.hints;
             stranded.locals += more.locals;
             stranded.deleg_dropped += more.deleg_dropped;
+            stranded.answered_lost += more.answered_lost;
             stranded.deleg_append_queued += more.deleg_append_queued;
             for gen in &orphaned {
                 local::clear_deleg_streamed_tx(tx, &self.local, *gen);
@@ -11011,7 +11091,6 @@ impl Meta {
             },
             false,
             false,
-            false,
             None,
             |_| false,
         )?;
@@ -11072,9 +11151,7 @@ impl Meta {
         let lost = |entry: &LiveEntry| matches!(entry, LiveEntry::Local { first, .. } if doomed.contains(first));
         // (Every stranded row is "quiet": dropped, not queued, as a row the
         // log supersedes.)
-        let stranded = strand_tx(
-            &mut tx, self, &staged, lost, false, false, false, None, lost,
-        )?;
+        let stranded = strand_tx(&mut tx, self, &staged, lost, false, false, None, lost)?;
         let from = journal_from(&tx, self)?;
         compact_tx(&mut tx, self, from)?;
         let (bytes, files) = staged.raw_delta();
@@ -11126,7 +11203,6 @@ impl Meta {
                 self,
                 &staged,
                 |entry| matches!(entry, LiveEntry::Shadow { rid: r, .. } if *r == rid),
-                false,
                 false,
                 false,
                 None,
@@ -11249,17 +11325,7 @@ impl Meta {
         }
         let mut tx = self.db.write_tx();
         let staged = UsageTracker::staging();
-        let stranded = strand_tx(
-            &mut tx,
-            self,
-            &staged,
-            stale,
-            true,
-            false,
-            false,
-            None,
-            |_| false,
-        )?;
+        let stranded = strand_tx(&mut tx, self, &staged, stale, true, false, None, |_| false)?;
         if !stranded.any() {
             return Ok(stranded);
         }
