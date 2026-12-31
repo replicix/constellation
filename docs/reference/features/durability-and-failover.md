@@ -193,7 +193,7 @@ The node that held the lease last is the *holder*. With one backup:
 If a backup has taken over already, leave the old holder off until its state
 directory is copied.
 
-**If the holder lost power or crashed and came back as holder**, every other node that stayed on
+**If the holder's machine lost power or crashed and it came back as holder**, every other node that stayed on
 may show old file contents, whatever its `status` says. Do not open, change or save
 files on those nodes, and keep their state directories: such a directory can have the
 only copy of changes that the node confirmed in the last seconds before the power cut
