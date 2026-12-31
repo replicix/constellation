@@ -4899,6 +4899,7 @@ impl Core {
                 seq,
                 write_eligible,
                 read_only,
+                replaced,
                 complete,
                 lapses,
                 issued,
@@ -4909,12 +4910,16 @@ impl Core {
                     seq,
                     write_eligible,
                     read_only,
+                    replaced,
                     complete,
                     lapses,
                     issued,
                 };
                 if !self.roster.install_read(read) {
                     return out;
+                }
+                if let Some(w) = self.bk.group_wait.as_mut() {
+                    w.replaced.clone_from(&self.roster.replaced);
                 }
                 // A link the last read spoke for and this one does not.
                 self.roster.note_linked(self.cfg.node_id, now.wait);

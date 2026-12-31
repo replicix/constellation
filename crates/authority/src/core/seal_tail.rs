@@ -155,6 +155,10 @@ pub(crate) struct GroupWait {
     pub answered: Vec<NodeId>,
     /// The nodes that had not answered when an attempt last ended.
     pub silent: Vec<NodeId>,
+    /// The nodes whose P2P key a newer node has ([`super::roster::Roster::replaced`]).
+    pub replaced: BTreeSet<NodeId>,
+    /// The holder of the lease is not to be started: it is this node, or was retired.
+    pub holder_out: bool,
     /// The nodes that refused in any attempt of this wait and have not handed
     /// their rows over since: they may hold some.
     /// (Only a kept fetch takes a node out again. One that answers a tail
@@ -211,9 +215,15 @@ pub(crate) struct GapWait {
     pub answered: Vec<NodeId>,
 }
 
+/// `nodes` as a message names them.
+fn list(nodes: &[NodeId]) -> String {
+    let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
+    nodes.join(", ")
+}
+
 impl GroupWait {
-    /// A wait for the lease `prev` that begins now.
-    fn new(now: Now, prev: &Lease) -> GroupWait {
+    /// A wait of `me` for the lease `prev` that begins now.
+    fn new(now: Now, prev: &Lease, me: NodeId) -> GroupWait {
         GroupWait {
             epoch: prev.epoch,
             since: now.wait,
@@ -226,11 +236,18 @@ impl GroupWait {
             kept: None,
             answered: Vec::new(),
             silent: Vec::new(),
+            replaced: BTreeSet::new(),
+            holder_out: GroupWait::holder_out(prev, me),
             refused_by: Vec::new(),
             gap: None,
             gap_seen: false,
             in_doubt: None,
         }
+    }
+
+    /// Whether the holder of `prev` is not to be started: it is `me`, or was retired.
+    fn holder_out(prev: &Lease, me: NodeId) -> bool {
+        prev.holder == me || prev.retired.contains(&prev.holder)
     }
 
     /// The wait as `status` shows it.
@@ -248,11 +265,7 @@ impl GroupWait {
 
     /// The wait as `status` shows it while nobody asks. `back`: the silent
     /// nodes heard from since. `needed`: an op here waits all the same.
-    fn shown_idle(&self, now: Now, back: &[NodeId], needed: bool) -> WaitingForGroup {
-        let list = |nodes: &[NodeId]| {
-            let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
-            nodes.join(", ")
-        };
+    pub(crate) fn shown_idle(&self, now: Now, back: &[NodeId], needed: bool) -> WaitingForGroup {
         let mut missing = self.without_answered(&self.silent);
         missing.retain(|n| !back.contains(n));
         let mut shown = self.shown(now);
@@ -269,9 +282,9 @@ impl GroupWait {
             advice += &format!("{}; ", shown.advice);
         } else if !missing.is_empty() {
             advice += &format!(
-                "start node(s) {}, each with its own data folder, and delete no data folder; if \
-                 they never come back, the changes only they had are lost; ",
-                list(&missing)
+                "{}, and delete no data folder; {}; ",
+                self.start(&missing),
+                self.cost(&missing)
             );
         }
         if !back.is_empty() {
@@ -331,6 +344,61 @@ impl GroupWait {
         !self.refused() && self.gap.as_ref().is_some_and(|g| g.may_have.is_empty())
     }
 
+    /// To start `nodes`, the holder of the lease first, but none that was replaced.
+    fn start(&self, nodes: &[NodeId]) -> String {
+        let mut wanted = nodes.to_vec();
+        wanted.retain(|n| !self.was_replaced(*n));
+        wanted.sort_by_key(|n| *n != self.key.holder);
+        let not_again = self.not_again(nodes);
+        if wanted.is_empty() {
+            let way_out = if self.holder_out || self.answered.contains(&self.key.holder) {
+                "no node named here can end the wait: keep every node and report it".into()
+            } else {
+                format!(
+                    "node {}, which held the lease, can usually end the wait if its data folder \
+                     is still there",
+                    self.key.holder
+                )
+            };
+            return format!("{}; {way_out}", not_again.trim_start_matches("; "));
+        }
+        format!(
+            "start node(s) {}, each with its own data folder{not_again}",
+            list(&wanted)
+        )
+    }
+
+    /// What it costs if `nodes` stay away.
+    fn cost(&self, nodes: &[NodeId]) -> &'static str {
+        if nodes.iter().any(|n| self.was_replaced(*n)) {
+            "changes may be in the folder of one node only"
+        } else {
+            "if they never come back, the changes only they had are lost"
+        }
+    }
+
+    /// Whether a newer node has the P2P key of `node`, and `node` was no holder but a
+    /// backup. A holder that ran before ADR-163 may have confirmed changes for it that the
+    /// newer node received and dropped: started again, it takes the lease over without
+    /// them. The holder has its own changes: it is started, replaced or not.
+    fn was_replaced(&self, node: NodeId) -> bool {
+        node != self.key.holder && self.replaced.contains(&node)
+    }
+
+    /// Not to start those of `nodes` that were replaced.
+    fn not_again(&self, nodes: &[NodeId]) -> String {
+        let mut replaced = nodes.to_vec();
+        replaced.retain(|n| self.was_replaced(*n));
+        if replaced.is_empty() {
+            return String::new();
+        }
+        format!(
+            "; do NOT start node(s) {} again: a newer node runs with the P2P key, and changes may \
+             be missing there",
+            list(&replaced)
+        )
+    }
+
     pub(super) fn without_answered(&self, nodes: &[NodeId]) -> Vec<NodeId> {
         let answered = |n: &NodeId| self.answered.contains(n);
         nodes.iter().copied().filter(|n| !answered(n)).collect()
@@ -340,18 +408,14 @@ impl GroupWait {
     /// `status` and a refused leave. It offers no `repair abandon`: that gives
     /// up the rows of a node that comes back unseen, too.
     pub(crate) fn advice(&self) -> String {
-        let list = |nodes: &[NodeId]| {
-            let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
-            nodes.join(", ")
-        };
         // (Not one that has answered the attempt under way.)
         let silent = self.without_answered(&self.silent);
         if let Some(doubt) = &self.in_doubt {
             let others = match silent.as_slice() {
                 [] => String::new(),
                 nodes => format!(
-                    " start node(s) {}, which may have a sound copy;",
-                    list(nodes)
+                    " another node may have a sound copy: {};",
+                    self.start(nodes)
                 ),
             };
             return format!(
@@ -367,7 +431,11 @@ impl GroupWait {
         if self.refused() {
             let missing = match silent.as_slice() {
                 [] => String::new(),
-                nodes => format!(" (no answer from node(s) {})", list(nodes)),
+                nodes => format!(
+                    " (no answer from node(s) {}){}",
+                    list(nodes),
+                    self.not_again(nodes)
+                ),
             };
             return format!(
                 "node(s) {} refused and may hold acknowledged rows: keep every node and its data \
@@ -388,9 +456,10 @@ impl GroupWait {
                     list(&gap.answered)
                 ),
                 nodes => format!(
-                    "node(s) {} may have it: start them, each with its data folder, or move that \
-                     folder to another machine and mount there",
-                    list(nodes)
+                    "node(s) {} may have it (a data folder can also be moved to another machine \
+                     and mounted there): {}",
+                    list(nodes),
+                    self.start(nodes)
                 ),
             };
             return format!(
@@ -410,11 +479,12 @@ impl GroupWait {
             );
         }
         format!(
-            "no answer from node(s) {0} for the rows of epoch {1}: start them, each with its own \
-             data folder, and delete no data folder; report it before you give anything up; if \
-             they never come back, the changes only they had are lost",
+            "no answer from node(s) {} for the rows of epoch {}: {}, and delete no data folder; \
+             report it before you give anything up; {}",
             list(&silent),
-            self.epoch
+            self.epoch,
+            self.start(&silent),
+            self.cost(&silent)
         )
     }
 }
@@ -2056,7 +2126,7 @@ impl Core {
                         InDoubt::of(me, prev.epoch, &txs).map(|doubt| GroupWait {
                             in_doubt: Some(doubt),
                             since,
-                            ..GroupWait::new(self.clk, prev)
+                            ..GroupWait::new(self.clk, prev, me)
                         });
                     return false;
                 }
@@ -2180,13 +2250,13 @@ impl Core {
     /// as this attempt sees it: kept across the attempts for the same lease,
     /// however long nobody tried (the group stood still all the time).
     pub(super) fn open_group_wait(&mut self, now: Now, prev: &Lease, sources: Vec<NodeId>) {
-        let stale_after = self.group_wait_stale_after();
+        let (me, stale_after) = (self.cfg.node_id, self.group_wait_stale_after());
         let wait = self
             .bk
             .group_wait
-            .get_or_insert_with(|| GroupWait::new(now, prev));
+            .get_or_insert_with(|| GroupWait::new(now, prev, me));
         if wait.key != prev.renewal_key() {
-            *wait = GroupWait::new(now, prev);
+            *wait = GroupWait::new(now, prev, me);
         } else {
             if now.wait.since(wait.last_attempt) > stale_after {
                 wait.asking_since = now.wait;
@@ -2198,6 +2268,8 @@ impl Core {
         }
         wait.asked_at = now.wait;
         wait.last_attempt = now.wait;
+        wait.replaced.clone_from(&self.roster.replaced);
+        wait.holder_out = GroupWait::holder_out(prev, me);
         wait.sources = sources;
         wait.answered.clear();
     }

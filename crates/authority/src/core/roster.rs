@@ -49,6 +49,7 @@ pub(crate) struct RosterRead {
     pub(crate) seq: u64,
     pub(crate) write_eligible: Vec<NodeId>,
     pub(crate) read_only: Vec<NodeId>,
+    pub(crate) replaced: Vec<NodeId>,
     pub(crate) complete: bool,
     pub(crate) lapses: u64,
     pub(crate) issued: WaitMs,
@@ -84,6 +85,9 @@ pub(crate) struct Roster {
     write_eligible: Vec<NodeId>,
     /// The last complete read's read-only members.
     read_only: BTreeSet<NodeId>,
+    /// The nodes whose P2P key a newer node has, of the last complete read: nobody is told
+    /// to start one of them again.
+    pub(crate) replaced: BTreeSet<NodeId>,
     /// The last complete read installed: `None` until one has arrived.
     installed: Option<ReadStamp>,
     /// An incomplete read newer than `installed`: who the peers are is
@@ -125,6 +129,7 @@ impl Roster {
             added: BTreeSet::new(),
             write_eligible: Vec::new(),
             read_only: BTreeSet::new(),
+            replaced: BTreeSet::new(),
             installed: None,
             last_incomplete: None,
             heard: BTreeMap::new(),
@@ -160,6 +165,7 @@ impl Roster {
         if read.complete {
             self.listed = read.write_eligible.into_iter().collect();
             self.read_only = read.read_only.into_iter().collect();
+            self.replaced = read.replaced.into_iter().collect();
             self.installed = Some(stamp);
             self.lapse_reread = None;
             if self.last_incomplete.is_some_and(|l| l.seq < read.seq) {
@@ -573,6 +579,7 @@ mod tests {
             seq,
             write_eligible: write_eligible.to_vec(),
             read_only: Vec::new(),
+            replaced: Vec::new(),
             complete,
             lapses: 0,
             issued: w(seq as i64),
@@ -778,6 +785,7 @@ mod tests {
         assert!(!r.singleton(1));
         assert!(r.install_read(RosterRead {
             read_only: vec![5],
+            replaced: Vec::new(),
             ..read(8, &[1], true)
         }));
         assert!(r.singleton(1), "a read-only node cannot take the lease");
@@ -787,6 +795,7 @@ mod tests {
         assert!(r.install_read(RosterRead {
             lapses: 1,
             read_only: vec![5],
+            replaced: Vec::new(),
             ..read(9, &[1], true)
         }));
         assert!(r.singleton(1));

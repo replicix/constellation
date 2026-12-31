@@ -13704,6 +13704,22 @@ key. If the older of the two nodes is the one that runs, the others drop the mes
 it sends on its own (`SealTail`, `StreamAheadAck`), as they could before: its claim can
 wait, and a hold can stall, until the newer record is gone. Nothing is lost by that.
 
+A lease can still list a number that was replaced: from before the update, or because the
+holder died before it had dropped that backup. In the first case the replaced node may lack
+changes that were confirmed in its name. Started again, it finds itself in the lease and
+takes it over without them. So the advice of a claim that waits says not to start a node
+whose P2P key a newer live node has, and names the holder of the lease first, whose own
+folder has the changes (`GroupWait::start`). The holder is named even if it was replaced
+itself, for the same reason.
+
+Limits. The registry shows a replacement only while both records carry one key. The advice
+of a node that waits for the answer to a proposed epoch (`wait_advice`) does not look at it,
+nor does the advice for a delegation that waits for its group (`deleg_wait_advice`, `status`).
+And the replaced node can be the one that is needed: when it has every confirmed change and
+the old holder is gone for good, or when it was a member of a continuation epoch or had its
+hold, and has the only sound copy of those rows. The advice does not end such a wait. It
+says to keep every folder and to report it.
+
 All nodes have to be updated together. The frame begins with a byte that begins no message,
 so a node with this change and one without it cannot take each other's requests for other
 ones: every request between them fails, and this node's log says that the peer may run
@@ -13711,4 +13727,8 @@ another version.
 
 **Rejected**: a number in each message that counts as a confirmation (the next such message would
 need it again); leaving out dead numbers when a backup is chosen (whether a number is dead
-is only known once it does not answer).
+is only known once it does not answer); a guard by which a replaced node does not take the
+lease over on the strength of a listing. It may also have every confirmed change, and
+starting it is then the way out when the old holder is gone for good. It cannot tell the two
+cases apart, so the guard would block that too. New false confirmations no longer arise, so
+it would serve only leases that listed the replaced node before the update.

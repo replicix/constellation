@@ -621,6 +621,7 @@ mod tests {
                 seq: 0,
                 write_eligible: vec![id],
                 read_only: Vec::new(),
+                replaced: Vec::new(),
                 complete: true,
                 lapses: 0,
                 issued: crate::locks::now().wait,

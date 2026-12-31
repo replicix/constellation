@@ -460,6 +460,8 @@ pub struct RosterRead {
     pub write_eligible: Vec<u64>,
     /// The live read-only members the scan read.
     pub read_only: Vec<u64>,
+    /// The live nodes whose P2P key a newer live node has ([`RegistryScan::replaced`]).
+    pub replaced: Vec<u64>,
     /// Every object under `nodes/` was read and parsed: the two lists are
     /// the whole membership. Otherwise they are what was read, and a node
     /// missing from them may be a member.
@@ -545,8 +547,23 @@ impl RegistryScan {
         RosterRead {
             write_eligible,
             read_only,
+            replaced: self.replaced(),
             complete: self.is_complete(),
         }
+    }
+
+    /// The live nodes whose P2P key a newer live node has: that one was started in their
+    /// place, with a new state directory. Nobody reaches them any more (ADR-163).
+    fn replaced(&self) -> Vec<u64> {
+        let live = self.live();
+        let newer = |old: &NodeInfo| {
+            live.iter()
+                .any(|n| n.node_id > old.node_id && n.pubkey == old.pubkey)
+        };
+        live.iter()
+            .filter(|n| n.pubkey.is_some() && newer(n))
+            .map(|n| n.node_id)
+            .collect()
     }
 
     /// Whether every object under `nodes/` was read and parsed (retired
@@ -1067,6 +1084,7 @@ mod tests {
             RosterRead {
                 write_eligible: vec![writer],
                 read_only: vec![reader],
+                replaced: Vec::new(),
                 complete: true,
             }
         );
@@ -1080,9 +1098,29 @@ mod tests {
             RosterRead {
                 write_eligible: vec![writer],
                 read_only: vec![reader],
+                replaced: Vec::new(),
                 complete: false,
             }
         );
+    }
+
+    /// A node counts as replaced once a newer live one has its key, and only then: not for
+    /// a key of its own, for none at all, or once the newer one was retired.
+    #[tokio::test]
+    async fn a_node_whose_key_a_newer_one_has_is_replaced() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for key in [Some("a"), Some("b"), Some("b"), None, None] {
+            let id = claim_node_id(store.clone()).await.unwrap();
+            if let Some(key) = key {
+                publish_p2p(store.clone(), id, key, serde_json::json!({}), "test")
+                    .await
+                    .unwrap();
+            }
+        }
+        let replaced = |scan: RegistryScan| scan.roster_read().replaced;
+        assert_eq!(replaced(registry_scan(store.as_ref()).await.unwrap()), [2]);
+        leave_node(store.clone(), 3).await.unwrap();
+        assert!(replaced(registry_scan(store.as_ref()).await.unwrap()).is_empty());
     }
 
     /// A retired node is in neither list.

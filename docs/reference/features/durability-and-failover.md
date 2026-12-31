@@ -1598,7 +1598,8 @@ Operational rules:
   `status.epoch.waits_for` names the nodes it waits for, normally the one
   that proposed the epoch; `status.epoch.unblock` and, once a minute, the log
   name the epoch, those nodes and what helps. Start that node, and any other
-  member of the epoch that is down: each may know the answer, and a leave gives up
+  member of the epoch that is down, but
+  [none that was replaced](#do-not-start-a-replaced-node-again): each may know the answer, and a leave gives up
   the acknowledged changes that only the node had. If the node runs, restore the
   connection to it; if its `status.epoch.fault` is set, look into that first, and
   don't retire it. Only if it is gone for good, with its data, and the others are
@@ -2126,7 +2127,34 @@ An entry can also be no loss: the file system may have the change already.
 backups, and this node, claiming it, has not yet heard from any of them
 (`sources`) with the tail they acknowledged. The claim keeps asking; it
 goes on by itself as soon as one answers. Start every one of them that may
-come back.
+come back, but none that was replaced.
+
+#### Do not start a replaced node again
+
+Node N was replaced if a newer node was started in its place with a new data folder, and
+with the same P2P key. A lease holder of a version before ADR-163 may have confirmed
+changes in the name of node N that are not in its folder. Started again, node N takes the
+lease over without them, and they are lost.
+
+`advice` and the log then say "do NOT start node(s) N again". `sources` lists the node all
+the same. Start the node that held the lease, with its own data folder. That is usually
+enough; if it waits as well, follow its `status`. Keep the folder of node N. If the folder
+of the node that held the lease is gone for good, or if the advice says that no node named
+there can end the wait, report it before you start any other.
+
+This also worked after a simulated power cut of the node that held the lease. Two cases are
+not covered: a cut within a fraction of a second after a change was confirmed, and a drive
+that loses writes it reported as synced.
+
+If node N was started all the same, look at `constellation kept-aside` on the other nodes:
+the lost changes can be listed there. The list can also name a change that the file system
+has. Compare before you repeat one.
+
+This holds for every place on this page that says to start the nodes that are down. The
+registry shows a replacement only while both nodes have one P2P key, so think of it yourself
+too.
+
+#### What the advice means
 
 When the programs that needed the lease give up, nobody asks any more, but the
 group still has no holder: the entry stays, with `asking` false. `advice` then
@@ -2141,7 +2169,8 @@ again, or when a claim got the rows and failed later. The next claim shows it
 again.
 
 If `refused_by` names a node, that node refused, now or earlier in the
-wait, and may hold acknowledged rows: keep every node and its data folder, start the nodes that are down,
+wait, and may hold acknowledged rows: keep every node and its data folder, start the nodes that are down
+(but [none that was replaced](#do-not-start-a-replaced-node-again)),
 and look at `status` on all of them.
 
 If the advice says that nodes have changes that follow a missing one, some
@@ -2156,9 +2185,9 @@ can end the wait: keep every node and its data folder, and report it. An abandon
 would give up the changes that are there as well.
 
 The log line, `status` and a refused `leave` name the nodes that have not
-answered. Start each with its own data folder, delete no data folder, and report
-it before you give anything up. If they never come back, the changes only they
-had are lost.
+answered, and first the one that held the lease. Start each with its own data folder,
+delete no data folder, and report it before you give anything up. If they never come
+back, the changes only they had are lost.
 
 `constellation repair abandon myfs --epoch E` (admin) lets the claim go on
 without the tail. Do not use it to end this wait without a report: it can also
@@ -2206,8 +2235,9 @@ What works:
 
 - A claim that fetched the gapped answer (the log line is on that node, and
   `status.lease.waiting_for_group` names the epoch) goes on once another node
-  of the group hands over a tail without the gap: start them all, delete no data
-  folder, and report it. (An abandon of the epoch would give up the whole copy,
+  of the group hands over a tail without the gap: start them all
+  (but [none that was replaced](#do-not-start-a-replaced-node-again)),
+  delete no data folder, and report it. (An abandon of the epoch would give up the whole copy,
   the rows below the gap too.)
 - A self-sealed holder whose own member copy has the gap (the log line is on
   the node that held the epoch): `repair abandon --epoch E` is refused
@@ -2257,7 +2287,8 @@ carries the tail of one that has no gap, or its own once the nodes that answered
 every missing row between them (a node that was no backup can have it as well). It never
 leaves out the rows above the gap. Until the missing rows are there it waits
 ([A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail)):
-start the nodes that `status` names.
+start the nodes that `status` names, but
+[none that was replaced](#do-not-start-a-replaced-node-again).
 
 After a restart, a backup whose log has not caught up yet cannot tell. It
 answers no claimant from the tail until it can, and the claimant asks again.
@@ -2364,7 +2395,8 @@ that no node was asked, the claim is tried again. If it keeps saying so, check
 that P2P is on, then go on with step 1.
 
 1. Start the nodes that did not answer, the holder first, with their old state
-   directories, or restore the network to them. This is the only step that
+   directories, or restore the network to them. Apart from the holder, start
+   [none that was replaced](#do-not-start-a-replaced-node-again). This is the only step that
    loses nothing.
 2. Read `constellation status` on every old node that still runs. A member of
    an epoch (`status.epoch`: `members`, `carrier`) gives no promise and waits,

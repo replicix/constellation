@@ -1848,7 +1848,9 @@ group has handed over the tail the root needs to end the generation (see
 member of the group, which is asked again every backup-takeover window, and
 with none reachable only the operator's `abandon-group` (below) ends it. Writes
 under the subtree wait. Bring the delegate or its backup back (their disks
-hold the tail), or, if they are gone for good,
+hold the tail). The delegate comes first if the backup was replaced: do not start
+[a replaced node](durability-and-failover.md#do-not-start-a-replaced-node-again) again.
+The advice in the log and in `status` does not look at that. Or, if they are gone for good,
 `constellation repair abandon TARGET --gen G` on the root: rows only
 that group held are lost. It is refused while the root heard from the delegate
 or a member within the delegation's ttl; confirm from another node that they

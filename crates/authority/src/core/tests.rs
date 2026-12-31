@@ -34,6 +34,7 @@ fn roster_ro_ev(nodes: Vec<NodeId>, read_only: Vec<NodeId>, issued: WaitMs) -> E
         seq: next_roster_seq(),
         write_eligible: nodes,
         read_only,
+        replaced: Vec::new(),
         complete: true,
         lapses: 0,
         issued,
@@ -51,6 +52,7 @@ fn roster_ev_seq(seq: u64, nodes: Vec<NodeId>, complete: bool, issued: WaitMs) -
         seq,
         write_eligible: nodes,
         read_only: Vec::new(),
+        replaced: Vec::new(),
         complete,
         lapses: 0,
         issued,
@@ -19963,7 +19965,8 @@ mod m10 {
             to: 3,
             outage: true,
         });
-        let advice = h.core.pr.check.as_ref().unwrap().advice();
+        let check = h.core.pr.check.as_ref().unwrap();
+        let advice = check.advice(&BTreeSet::new());
         assert!(
             advice.contains("no answer from nodes {3}: start"),
             "{advice}"
@@ -19971,6 +19974,13 @@ mod m10 {
         assert!(advice.contains("nodes [2] are alive"), "{advice}");
         assert!(!advice.contains("goes on"), "{advice}");
         assert!(advice.contains("before starting a new node"), "{advice}");
+        // A newer node has node 3's P2P key.
+        let advice = check.advice(&BTreeSet::from([3]));
+        assert!(
+            advice.contains("nodes {3}: do NOT start them again"),
+            "{advice}"
+        );
+        assert!(!advice.contains("{3}: start"), "{advice}");
     }
 
     /// A fenced lease is claimed before its observation ran out, and nobody
@@ -19985,7 +19995,8 @@ mod m10 {
         let fenced = lease.fenced_for_retirement(2, h.now.0);
         let out = acquire_against(&mut h, fenced);
         assert!(promise_requests(&out).is_empty(), "{out:?}");
-        let advice = h.core.pr.check.as_ref().unwrap().advice();
+        let check = h.core.pr.check.as_ref().unwrap();
+        let advice = check.advice(&BTreeSet::new());
         assert_eq!(
             advice,
             "no node was asked for a promise; the claim is tried again"
@@ -22376,6 +22387,7 @@ mod backup_crash {
                 seq: next_roster_seq(),
                 write_eligible: vec![1],
                 read_only: Vec::new(),
+                replaced: Vec::new(),
                 complete: true,
                 lapses,
                 issued: WaitMs(i64::MAX),
@@ -22456,6 +22468,7 @@ mod backup_crash {
                 seq: next_roster_seq(),
                 write_eligible: vec![1],
                 read_only: Vec::new(),
+                replaced: Vec::new(),
                 complete: true,
                 lapses,
                 issued: w(h.now),
@@ -22520,6 +22533,7 @@ mod backup_crash {
             seq: next_roster_seq(),
             write_eligible: vec![1],
             read_only: Vec::new(),
+            replaced: Vec::new(),
             complete: true,
             lapses: 1,
             issued: w(h.now),
@@ -76321,6 +76335,121 @@ mod c1_tail_fetch {
         }
     }
 
+    /// A newer node has node 2's P2P key: nobody is told to start node 2 again, and the
+    /// holder is named first. Node 1 may have confirmed changes for node 2 that the newer
+    /// node received: with node 2 back, the lease goes on without them. Fails before: "start
+    /// node(s) 1, 2".
+    #[test]
+    fn a_replaced_node_is_not_to_be_started_again() {
+        let h0 = Harness::new(3);
+        let (mut h, _) = claimant(3, &expired(&h0, vec![2]));
+        let read = |replaced: Vec<NodeId>| Event::Roster {
+            seq: next_roster_seq(),
+            write_eligible: vec![1, 2, 3],
+            read_only: Vec::new(),
+            replaced,
+            complete: true,
+            lapses: 0,
+            issued: WaitMs(i64::MAX),
+        };
+        let bar = "do NOT start node(s) 2 again";
+        for replaced in [true, false] {
+            h.step(read(if replaced { vec![2] } else { Vec::new() }));
+            let now = h.clk();
+            let wait = h.core.bk.group_wait.as_mut().expect("it waits");
+            wait.silent = vec![1, 2];
+            let asks = wait.shown(now);
+            let idle = wait.shown_idle(now, &[], false);
+            for says in [asks.advice, idle.advice] {
+                let start = if replaced {
+                    "start node(s) 1, each"
+                } else {
+                    "start node(s) 1, 2, each"
+                };
+                assert!(says.contains(start), "{says}");
+                assert_eq!(says.contains(bar), replaced, "{says}");
+                assert!(says.contains("delete no data folder"), "{says}");
+            }
+            wait.refused_by = vec![4];
+            assert_eq!(wait.advice().contains(bar), replaced, "{}", wait.advice());
+            wait.refused_by.clear();
+            // The holder first, whatever its number, and replaced or not.
+            wait.key.holder = 2;
+            assert!(wait.advice().contains("start node(s) 2, 1, each"));
+            wait.key.holder = 1;
+            wait.silent = vec![2];
+            let says = wait.advice();
+            assert_eq!(
+                says.contains(&format!("epoch 1: {bar}")),
+                replaced,
+                "{says}"
+            );
+            let way_out = "node 1, which held the lease, can usually end the wait";
+            assert_eq!(says.contains(way_out), replaced, "{says}");
+        }
+        // The holder was replaced: its changes are in its folder alone.
+        h.step(read(vec![1]));
+        let wait = h.core.bk.group_wait.as_mut().expect("it waits");
+        wait.silent = vec![1, 2];
+        let says = wait.advice();
+        assert!(says.contains("start node(s) 1, 2, each"), "{says}");
+        assert!(!says.contains("do NOT"), "{says}");
+    }
+
+    /// Only a replaced node is missing. The holder is a way out unless it answered, was
+    /// retired, or is this node: then none is named. Fails before: the holder was named in
+    /// each of these.
+    #[test]
+    fn a_holder_that_cannot_end_the_wait_is_not_named_as_the_way_out() {
+        use crate::core::seal_tail::{GapWait, InDoubt};
+        let h0 = Harness::new(3);
+        let lease = expired(&h0, vec![2]);
+        let retired = Lease {
+            retired: vec![1],
+            ..lease.clone()
+        };
+        let own = Lease {
+            holder: 3,
+            ..lease.clone()
+        };
+        for (what, prev, answered) in [
+            ("a way out", &lease, vec![]),
+            ("answered", &lease, vec![1]),
+            ("retired", &retired, vec![]),
+            ("this node", &own, vec![]),
+        ] {
+            let mut h = Harness::new(3);
+            let now = h.clk();
+            h.core.open_group_wait(now, prev, vec![1, 2]);
+            let wait = h.core.bk.group_wait.as_mut().expect("it waits");
+            (wait.silent, wait.answered) = (vec![2], answered);
+            wait.replaced = BTreeSet::from([2]);
+            let mut said = vec![wait.advice(), wait.shown_idle(now, &[], false).advice];
+            wait.gap = Some(GapWait {
+                lacking: vec![(1, 7)],
+                keepers: vec![4],
+                may_have: vec![2],
+                answered: vec![4],
+            });
+            said.push(wait.advice());
+            wait.gap = None;
+            wait.in_doubt = Some(InDoubt {
+                node: 4,
+                epoch: 1,
+                rows: vec![(7, 8)],
+            });
+            said.push(wait.advice());
+            for says in said {
+                let named = says.contains("which held the lease, can usually end the wait");
+                assert_eq!(named, what == "a way out", "{what}: {says}");
+                let none = says.contains("no node named here can end the wait");
+                assert_eq!(none, what != "a way out", "{what}: {says}");
+                assert!(says.contains("do NOT start node(s) 2 again"), "{says}");
+                assert!(!says.contains("if they never come back"), "{says}");
+            }
+        }
+    }
+
     /// Nobody answers: the claim waits (G4), however long, and says so;
     /// no CAS is ever issued. The operator's abandon lets it go on, and its
     /// marker says so. Fails on the parent: it claimed without the tail.
@@ -76352,7 +76481,9 @@ mod c1_tail_fetch {
         let wait = h.core.bk.group_wait.as_ref().expect("it waits");
         let advice = wait.advice();
         assert!(
-            advice.starts_with("no answer from node(s) 1, 2 for the rows of epoch 1: start them"),
+            advice.starts_with(
+                "no answer from node(s) 1, 2 for the rows of epoch 1: start node(s) 1, 2"
+            ),
             "{advice}"
         );
         assert!(!advice.contains("abandon"), "{advice}");
@@ -91197,6 +91328,7 @@ mod m11_step5 {
             seq: next_roster_seq(),
             write_eligible: vec![1],
             read_only: vec![3],
+            replaced: Vec::new(),
             complete: true,
             lapses: 0,
             issued: WaitMs(i64::MAX),

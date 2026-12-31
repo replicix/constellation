@@ -144,11 +144,12 @@ pub enum Event {
     /// `complete`: the scan read every node record. If not, `write_eligible`
     /// lists what was read: the core learns of those nodes, loses none, and
     /// treats the peer set as unknown (a peer could exist) until the next
-    /// complete read.
+    /// complete read. `replaced`: the live nodes whose P2P key a newer one has.
     Roster {
         seq: u64,
         write_eligible: Vec<NodeId>,
         read_only: Vec<NodeId>,
+        replaced: Vec<NodeId>,
         complete: bool,
         lapses: u64,
         issued: WaitMs,

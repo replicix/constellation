@@ -364,17 +364,29 @@ pub(crate) struct Check {
 }
 
 impl Check {
-    /// What the operator is told when the claim is refused.
-    pub(crate) fn advice(&self) -> String {
+    /// What the operator is told when the claim is refused. Nobody but the
+    /// holder of the lease is told to start again if a newer node has its key
+    /// (`replaced`, [`super::roster::Roster::replaced`]).
+    pub(crate) fn advice(&self, replaced: &BTreeSet<NodeId>) -> String {
         if self.silent.is_empty() && self.replies.is_empty() {
             return "no node was asked for a promise; the claim is tried again".into();
         }
         let mut advice = Vec::new();
-        if !self.silent.is_empty() {
+        let (barred, silent): (BTreeSet<NodeId>, BTreeSet<NodeId>) = self
+            .silent
+            .iter()
+            .copied()
+            .partition(|n| *n != self.key.holder && replaced.contains(n));
+        if !silent.is_empty() {
             advice.push(format!(
-                "no answer from nodes {:?}: start them with their old state directories, or \
-                 restore the network to them",
-                self.silent
+                "no answer from nodes {silent:?}: start them with their old state directories, or \
+                 restore the network to them"
+            ));
+        }
+        if !barred.is_empty() {
+            advice.push(format!(
+                "no answer from nodes {barred:?}: do NOT start them again, a newer node runs with \
+                 the P2P key; keep their state directories and report it"
             ));
         }
         let declined: Vec<NodeId> = self
@@ -2153,7 +2165,7 @@ impl Core {
                 ?verdict,
                 "takeover refused: too few promises outlast the lease (a continuation \
                  epoch may hold it): {}",
-                check.advice()
+                check.advice(&self.roster.replaced)
             );
             self.stats.takeovers_refused_promises += 1;
             self.promise_check_finish(now, false, replica, out);

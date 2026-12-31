@@ -8073,6 +8073,7 @@ mod tests {
                     seq,
                     write_eligible: nodes.to_vec(),
                     read_only: Vec::new(),
+                    replaced: Vec::new(),
                     complete,
                     lapses: 0,
                     issued: constellation_authority::WaitMs(0),
