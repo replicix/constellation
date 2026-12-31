@@ -339,6 +339,94 @@ fn a_drop_takes_out_its_change_and_no_other() {
     }
 }
 
+/// A drop takes along a change that builds on the lost one, and that the backup confirmed. The
+/// root is gone for good once the log has the drop, before it ran that change again. Whoever
+/// takes over must name it. Fails before: no node had it any more, and none said so.
+#[test]
+fn a_change_that_a_drop_took_along_is_named_if_the_dropper_is_gone() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (h, broken) = root_with_a_file(dir.path());
+    h.meta.set_parent_taint_conservative(true);
+    let (write, along) = (await_retry::rid_of(1, 100), await_retry::rid_of(1, 101));
+    lose_write(&h, broken, write);
+    let chmod = await_retry::chmod(broken, 0o600);
+    await_retry::exec_as(&h, constellation_meta::RowCommit::LONE, along, &chmod);
+    let sent = tail_of(&h);
+    let backup = backup_with(other.path(), broken, &sent);
+    let (mut h, out) = decided(h, broken);
+    let (_, payload) = uploaded_segment(&mut h, out);
+    let segment = drop_in(&payload);
+    crate::replica::Replica::apply_segment(
+        &backup.meta,
+        2,
+        1,
+        segment.through,
+        &segment.rows,
+        &segment.origins,
+        &segment.records,
+    )
+    .unwrap();
+    assert_eq!(backup.meta.kept_aside_count().unwrap(), 0, "too early");
+    let through = sent.last().unwrap().last;
+    let marker = [LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through,
+    }];
+    let at = constellation_meta::JournalPos { epoch: 2, jseq: 0 };
+    backup.meta.ack_own_marker(3, at, &marker).unwrap();
+    takes_over(&backup, through);
+    let aside = backup.meta.aside_rids_for_tests().unwrap();
+    assert_eq!(aside, [along].into_iter().collect());
+}
+
+/// The same, and the node that takes over never had a copy of these changes. It does not take
+/// over without a word: it lists the requests of the lost write and of what was taken along.
+#[test]
+fn who_takes_over_without_a_copy_names_what_a_drop_took_out() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (h, broken) = root_with_a_file(dir.path());
+    h.meta.set_parent_taint_conservative(true);
+    let (write, along) = (await_retry::rid_of(1, 100), await_retry::rid_of(1, 101));
+    lose_write(&h, broken, write);
+    let chmod = await_retry::chmod(broken, 0o600);
+    await_retry::exec_as(&h, constellation_meta::RowCommit::LONE, along, &chmod);
+    let mut holes = tail_of(&h);
+    holes.iter_mut().for_each(|row| row.records.clear());
+    let through = holes.last().unwrap().last;
+    let next = backup_with(other.path(), broken, &holes);
+    let (mut h, out) = decided(h, broken);
+    let (_, payload) = uploaded_segment(&mut h, out);
+    let segment = drop_in(&payload);
+    crate::replica::Replica::apply_segment(
+        &next.meta,
+        2,
+        1,
+        segment.through,
+        &segment.rows,
+        &segment.origins,
+        &segment.records,
+    )
+    .unwrap();
+    assert_eq!(next.meta.kept_aside_count().unwrap(), 0, "too early");
+    let marker = [LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through,
+    }];
+    let at = constellation_meta::JournalPos { epoch: 2, jseq: 0 };
+    next.meta.ack_own_marker(3, at, &marker).unwrap();
+    takes_over(&next, through);
+    let named = next.meta.kept_aside().unwrap();
+    let named: Vec<&str> = named.iter().map(|kept| kept.changes[0].as_str()).collect();
+    assert_eq!(named.len(), 2, "{named:?}");
+    for rid in [write, along] {
+        let request = format!("request {} of node {},", rid.seq, rid.node);
+        assert!(
+            named.iter().any(|name| name.starts_with(&request)),
+            "{named:?}"
+        );
+    }
+}
+
 /// `h` runs `rid`, which writes [`GONE`] to `ino`, and the chunk is lost before its upload.
 fn lose_write(h: &Harness, ino: Ino, rid: Rid) {
     let (lost, size) = (replicix_chunkfmt::ChunkHash::of(GONE), GONE.len() as u64);

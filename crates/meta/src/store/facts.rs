@@ -782,8 +782,6 @@ pub(crate) fn adopt_rebuilt_facts_tx(
         let (gen, idx) = local::decode_deleg_fill_key(&k)?;
         local::note_stream_fill_tx(tx, meta, gen, idx)?;
     }
-    // (What its drops say was taken over first: `dropped::adopt_drops_tx`.)
-    crate::store::dropped::hole_dropped_tx(tx, meta)?;
     let theirs = kv_get_tx(side_snap, &side.local, KV_LOG_FACTS)?;
     let mine = kv_get_tx(&*tx, &meta.local, KV_LOG_FACTS)?;
     let applied = meta.applied_seq_at(&*tx)?;

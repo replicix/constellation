@@ -472,6 +472,9 @@ pub struct Owed {
     /// the log does not have yet: as their backup, or streamed to it as a
     /// member of a continuation epoch.
     pub held_for_others: u64,
+    /// Copies of changes that `repair drop-held` took out, and which the log does not show as
+    /// run again yet: this one may be the last.
+    pub taken_out: u64,
     /// The lease epochs whose holders' rows are among those.
     pub held_epochs: Vec<u64>,
     /// The lease as last read ([`LeaveGate::set_named`]) is this node's or
@@ -500,7 +503,9 @@ impl Owed {
         let others = meta.held_for_others().map_err(failed)?;
         let held = meta.unshipped().map_err(failed)?;
         Ok(Self {
-            held_for_others: others.total() + streamed.values().sum::<u64>(),
+            held_for_others: others.total() - others.taken_out_total()
+                + streamed.values().sum::<u64>(),
+            taken_out: others.taken_out_total(),
             held_epochs: others.epochs.into_keys().collect(),
             named: view.leave_gate.named.load(Ordering::SeqCst).into(),
             running,
@@ -534,6 +539,10 @@ impl fmt::Display for Owed {
             (
                 self.held_for_others,
                 "rows held for other nodes that are not in the log",
+            ),
+            (
+                self.taken_out,
+                "changes that `repair drop-held` took out and that have not run again yet",
             ),
             (self.named, "lease that still names this node"),
         ] {
@@ -896,7 +905,7 @@ pub async fn finish_leave(
     // The retired record keeps a note of changes that only this node has
     // (`NodeInfo::unsent`): not one that is over.
     let left = meta.unshipped().map_err(persisting)?;
-    let kept = meta.kept_aside_count().map_err(persisting)?;
+    let kept = meta.kept_changes_count().map_err(persisting)?;
     if left.own_file_changes() == 0 && kept == 0 {
         let any = u32::MAX;
         constellation_store_s3::take_back_unsent(store.clone(), node_id, claim.as_deref(), any)
@@ -1311,6 +1320,40 @@ mod tests {
             let scan = registry_scan(store.as_ref()).await.unwrap();
             assert_eq!(scan.has_unsent(id), !sent || kept);
         }
+    }
+
+    /// A node without a copy lists the request of a change that a drop took out. Only that is
+    /// no change of this node's: the note goes.
+    #[tokio::test]
+    async fn a_request_alone_is_no_reason_to_keep_the_note() {
+        use constellation_store_s3::{note_unsent, registry_scan, Unsent};
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let id = claim_node_id(store.clone()).await.unwrap();
+        let meta = open_meta();
+        let note = Unsent {
+            incarnation: 1,
+            stopped_unix: 1,
+            changes: 1,
+            kept: 0,
+        };
+        note_unsent(store.clone(), id, None, note).await.unwrap();
+        let rid = constellation_meta::Rid {
+            node: 99,
+            incarnation: 1,
+            seq: 1,
+        };
+        drop_in_the_log(&meta, rid);
+        let end = constellation_meta::LogRecord::NodeLeaving {
+            node: 98,
+            req: 1,
+            leaving: false,
+        };
+        meta.apply_segment(2, 2, &[end], &Default::default())
+            .unwrap();
+        assert_eq!(meta.kept_aside_count().unwrap(), 1);
+        finish_leave(store.clone(), &meta, id).await.unwrap();
+        let scan = registry_scan(store.as_ref()).await.unwrap();
+        assert!(!scan.has_unsent(id));
     }
 
     /// The retirement's answer is lost. Whether it landed or not, the leave
@@ -1966,6 +2009,19 @@ mod tests {
         refuse_open_epoch(&epochs).unwrap();
     }
 
+    /// The log's first segment: a drop of the change `rid`, number 1 of epoch 1.
+    fn drop_in_the_log(meta: &Meta, rid: constellation_meta::Rid) {
+        let drop = constellation_meta::LogRecord::DropHeld {
+            ino: 9,
+            chunks: Vec::new(),
+            rolled_back: vec![((1, 1), Some(rid))],
+            fills: Vec::new(),
+            queued: Vec::new(),
+        };
+        meta.apply_segment_rows(1, 1, 0, &[1_000], &[], &[drop], &Default::default())
+            .unwrap();
+    }
+
     fn owed_now(meta: &Meta) -> Owed {
         read_owed(meta, &crate::lease::LeaseView::default())
     }
@@ -2049,6 +2105,31 @@ mod tests {
             meta.forwarded_awaiting_log().unwrap(),
             [(rid(3), constellation_meta::FwdKind::Hint)]
         );
+        assert!(owed_now(&meta).is_empty());
+
+        // A copy of a change that a drop took out, until the log shows that it ran again.
+        let meta = open_meta();
+        let done = constellation_meta::LogRecord::Completed { rid: rid(4) };
+        let change = [records[0].clone(), done];
+        let copy = constellation_meta::BackupTx {
+            first: 1,
+            last: 2,
+            records: change.to_vec(),
+            origin: (0, 0),
+        };
+        meta.backup_append(1, &[copy]).unwrap();
+        drop_in_the_log(&meta, rid(4));
+        let owed = owed_now(&meta);
+        assert_eq!(
+            owed,
+            Owed {
+                taken_out: 1,
+                ..Owed::default()
+            }
+        );
+        assert!(owed.to_string().contains("drop-held"), "{owed}");
+        meta.apply_segment(2, 1, &change, &Default::default())
+            .unwrap();
         assert!(owed_now(&meta).is_empty());
 
         // One to run again counts once, as that.

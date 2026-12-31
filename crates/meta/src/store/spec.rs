@@ -3188,6 +3188,16 @@ fn strand_local_tx(
             {
                 hook(row.gen, row.idx, rid);
             }
+            if says == DropSays::Dropped {
+                let mut held = crate::MemberTx::from_backup(crate::BackupTx {
+                    first,
+                    last: row.last,
+                    records,
+                    origin: (row.gen, row.idx),
+                });
+                held.rid = row.rid;
+                row_goes_tx(tx, meta, row.epoch, &held, says)?;
+            }
             return Ok(Stranding::Dropped);
         }
         // The row was acknowledged to its requester by the delegate, and its
@@ -3248,6 +3258,14 @@ fn strand_local_tx(
         if let (Some(rid), Some(op)) = (rid, op) {
             super::dropped::keep_tx(tx, meta, Some(key), rid, &op)?;
         }
+        let t = super::DelegateTx {
+            idx: row.idx,
+            rid: row.rid,
+            records,
+            deps: row.deps,
+        };
+        // (The apply notes the place as filled only after this.)
+        super::dropped::logged_stream_row_goes_tx(tx, meta, row.gen, &t, true)?;
         return Ok(Stranding::Dropped);
     }
     // Plan 43 C1-4 (§5.2 item 2, §5.6): a row this node's client was told
@@ -7689,6 +7707,7 @@ impl Meta {
         crate::store::note_applied_seq_tx(&mut tx, &self.local, seq, changes)?;
         crate::store::note_applied_pos_tx(&mut tx, &self.local, seg_pos)?;
         super::member::note_ahead_tx(&mut tx, self, epoch, rows, records)?;
+        super::dropped::settle_along_tx(&mut tx, self)?;
         let (bytes, files) = staged.raw_delta();
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
         tx.commit()?;
@@ -8126,6 +8145,9 @@ impl Meta {
         // segment notes them in `own_drop_segment` too: idempotent.)
         for rec in records {
             self.note_drop_fills_tx(tx, rec.stream_fills())?;
+        }
+        if !drops.is_empty() {
+            super::dropped::hole_streamed_tx(tx, self)?;
         }
         if origins.iter().any(|o| o.0 != 0) {
             tracing::trace!(
@@ -11862,6 +11884,9 @@ fn keep_foreign_records_tx(
         records: records.to_vec(),
         origin: (0, 0),
     });
+    if place.is_none() && super::dropped::unplaced_row_goes_tx(tx, meta, &row)? {
+        return Ok(());
+    }
     // Nothing is kept of bookkeeping rows, or of a change the log has.
     let before = meta.aside_moved.load(std::sync::atomic::Ordering::Relaxed);
     super::aside::judge_tx(tx, meta, epoch, &row, super::aside::Why::Forgotten)?;

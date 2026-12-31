@@ -3348,11 +3348,11 @@ impl Meta {
             // (A stream's holder may have dropped a write that this root sent it.)
             let (epoch, rows, records) = self.drop_transaction_tx(&*tx, seq)?;
             let drops = super::dropped::drops_of(epoch, &rows, &records)?;
-            super::dropped::apply_drops_tx(tx, self, &drops)?;
             // (The stream positions the record fills are in the log from here
             // on. The session already holds them: the rows were executed or
             // appended here.)
             self.note_drop_fills_tx(tx, fills)?;
+            super::dropped::apply_drops_tx(tx, self, &drops)?;
         }
         Ok(())
     }
@@ -4285,14 +4285,12 @@ fn strand_named_leftovers(
         let Some(row) = local::get_journal_tx(&*tx, meta, *first)? else {
             // (An uncaptured one-row transaction has no `journal_tx` row.)
             if let Some(v) = tx.get(&meta.journal_ks, journal::seq_key(*first))? {
+                let record = LogRecord::from_postcard(&v)?;
                 tx.remove(&meta.journal_ks, journal::seq_key(*first));
                 meta.ship_holds_stale
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                journal::note_rows_stranded_tx(
-                    tx,
-                    meta,
-                    [(*first, &LogRecord::from_postcard(&v)?)],
-                )?;
+                forget_outcomes_tx(tx, meta, *first..=*first, None, [&record])?;
+                journal::note_rows_stranded_tx(tx, meta, [(*first, &record)])?;
             }
             continue;
         };
@@ -4308,6 +4306,8 @@ fn strand_named_leftovers(
             continue;
         }
         let rows = local::journal_records(&*tx, meta, *first, row.last)?;
+        let records = rows.iter().map(|(_, record)| record);
+        forget_outcomes_tx(tx, meta, *first..=row.last, row.rid, records)?;
         journal::note_rows_stranded_tx(tx, meta, rows.iter().map(|(s, r)| (*s, r)))?;
         for seq in *first..=row.last {
             tx.remove(&meta.journal_ks, journal::seq_key(seq));
@@ -4324,6 +4324,26 @@ fn strand_named_leftovers(
         counter_add_tx(tx, &meta.local, count, -1)?;
     }
     Ok((left.len(), redo_skipped))
+}
+
+/// The journal rows `rows` go unshipped, and so do the outcomes of `rid`, their request, and
+/// in their `records`. Else a request would count as answered in the log, which never had it.
+fn forget_outcomes_tx<'a>(
+    tx: &mut fjall::SingleWriterWriteTx,
+    meta: &Meta,
+    rows: std::ops::RangeInclusive<u64>,
+    rid: Option<crate::rid::Rid>,
+    records: impl IntoIterator<Item = &'a LogRecord>,
+) -> Result<(), MetaError> {
+    let in_records = records.into_iter().filter_map(|record| match record {
+        LogRecord::Completed { rid } | LogRecord::Refused { rid, .. } => Some(*rid),
+        _ => None,
+    });
+    for rid in rid.into_iter().chain(in_records) {
+        meta.forget_stranded_outcome_tx(tx, rid, rows.clone())?;
+        meta.forget_recent(rid);
+    }
+    Ok(())
 }
 
 /// ADR-59 part B: what a decided drop persists (`local["drop_plan:{ino}"]`)
@@ -4816,6 +4836,46 @@ fn stream_drop_class() -> journal::PendingClassGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows of a named transaction without a spec entry are removed by hand, and its
+    /// outcome with them: the log never had it.
+    #[test]
+    fn a_leftover_that_a_drop_removes_does_not_count_as_shipped() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_node_prefix(1).unwrap();
+        meta.set_holder_epoch(1);
+        let rid = |seq| crate::rid::Rid {
+            node: 1,
+            incarnation: 1,
+            seq,
+        };
+        let mut firsts = Vec::new();
+        for seq in [7, 8] {
+            firsts.push(meta.journal_tip().unwrap() + 1);
+            let create = crate::mutate::MutateOp::Create {
+                parent: 1,
+                name: format!("f{seq}"),
+                ino: 100 + seq,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            };
+            crate::mutate::execute(&meta, &create, Some(rid(seq))).unwrap();
+        }
+        let mut tx = meta.db.write_tx();
+        let mut row = local::get_journal_tx(&tx, &meta, firsts[0])
+            .unwrap()
+            .unwrap();
+        row.spec_seq = None;
+        local::put_journal_tx(&mut tx, &meta, firsts[0], &row).unwrap();
+        let staged = UsageTracker::staging();
+        let named = [(1, firsts[0])];
+        let (left, _) = strand_named_leftovers(&mut tx, &meta, &staged, &named).unwrap();
+        assert_eq!(left, 1);
+        let outcome = |seq| crate::store::inbox::completed_outcome_tx(&tx, &meta, rid(seq));
+        assert_eq!(outcome(7).unwrap(), None);
+        assert!(outcome(8).unwrap().is_some(), "not named");
+    }
 
     /// The version before wrote a plan without the time.
     #[test]

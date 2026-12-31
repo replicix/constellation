@@ -210,6 +210,25 @@ pub(crate) fn log_outcome_tx(
     completed_outcome_tx(r, meta, rid)
 }
 
+/// [`log_outcome_tx`], or this node's own that has shipped: its row left the journal. (The
+/// outcome of a row that leaves unshipped goes with it: [`Meta::forget_stranded_outcome_tx`].)
+pub(crate) fn shipped_outcome_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    rid: Rid,
+) -> Result<Option<CompletedOutcome>, MetaError> {
+    let Some(position) = outcome_position_tx(r, meta, rid)? else {
+        return Ok(None);
+    };
+    if position != 0
+        && r.get(&meta.journal_ks, journal::seq_key(position))?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    completed_outcome_tx(r, meta, rid)
+}
+
 /// The position of `rid`'s `completed` row: this node's journal seq, 0 for an
 /// outcome from the log.
 fn outcome_position_tx(r: &impl Readable, meta: &Meta, rid: Rid) -> Result<Option<u64>, MetaError> {

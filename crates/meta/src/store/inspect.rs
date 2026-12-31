@@ -174,11 +174,24 @@ pub struct HeldForOthers {
     /// designation among them, by the delegate: only the row ends that. The
     /// delegate keeps it until the log has it.
     pub sticky_ends: BTreeMap<u64, u64>,
+    /// Copies of changes that a `repair drop-held` took out, and which the log does not show
+    /// as run again yet, by the lease epoch whose root is to run them. (Each was one of the
+    /// rows above until then.)
+    pub taken_out: BTreeMap<u64, u64>,
+    /// The same of those that the holder of a stream is to run again, by generation.
+    pub taken_out_of_streams: BTreeMap<u64, u64>,
 }
 
 impl HeldForOthers {
     pub fn total(&self) -> u64 {
-        self.root + self.epochs.values().sum::<u64>() + self.streams.values().sum::<u64>()
+        self.root
+            + self.epochs.values().sum::<u64>()
+            + self.streams.values().sum::<u64>()
+            + self.taken_out_total()
+    }
+
+    pub fn taken_out_total(&self) -> u64 {
+        self.taken_out.values().sum::<u64>() + self.taken_out_of_streams.values().sum::<u64>()
     }
 }
 
@@ -589,6 +602,13 @@ impl Meta {
         #[cfg(any(test, feature = "test-util"))]
         super::backup::injected_read_fault()?;
         let mut held = HeldForOthers::default();
+        for epoch in super::dropped::copies_that_wait(r, self)? {
+            let of = match super::backup::gen_of_deleg_slot(epoch) {
+                Some(gen) => held.taken_out_of_streams.entry(gen),
+                None => held.taken_out.entry(epoch),
+            };
+            *of.or_default() += 1;
+        }
         let mut logged = (0, 0);
         let mut table = None;
         // (A tail is trimmed after its segment is applied, not with it.)

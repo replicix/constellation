@@ -678,7 +678,8 @@ enum RepairCommand {
     /// since (with S3 and all nodes there), if S3 was away or is, or if a node that keeps copies of the changes cannot be
     /// reached. An older copy of a dropped change can then go into the file system
     /// after all, over newer content; and if this node is gone for good before it has run
-    /// again what the drop takes along, those changes are lost, and no node says which.
+    /// again what the drop takes along, those changes are missing, and so is the conflict
+    /// copy of what was lost: the other nodes list them (`constellation kept-aside`).
     /// The command names what this node sees of that and what it does not know. Look at
     /// the other nodes too.
     ///
@@ -4877,7 +4878,8 @@ fn render_drop_changes(preview: &api::DropHeldPreview) -> Vec<String> {
          was away or is, or if a node that keeps copies of the changes cannot be reached: an \
          older copy of a dropped change can then come back over newer content. And if this node \
          is gone for good before it has run again what the drop takes along, those changes are \
-         lost, and no node says which."
+         missing, and so is the conflict copy of what was lost: the other nodes list them \
+         (`constellation kept-aside`)."
             .into(),
     );
     out.push(

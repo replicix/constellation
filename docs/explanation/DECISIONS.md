@@ -6479,11 +6479,30 @@ is the consequence of that record being in the log.**
   (`tail_claim_short`) does not ask for dropped numbers. If one lies in that end, it logs
   an ERROR although that number is not missing, and it stops there: a gap above it is not
   reported. The text says so. Nothing is held back by it.
-  **Still open**: (1) If the dropper is gone for good after the log has the drop and
-  before it ran again what the drop took along, confirmed changes among those are gone
-  without a name. (2) After a power cut, an older copy of such a change that lies above
-  the drop's number is taken for the one that was run again, and is shipped. Only the
-  number of the process that gave a row its number can tell them apart.
+  **What a drop took out is named until the log has its outcome.** The dropper runs again
+  what the drop took along, and makes the copy of the lost write, but it may be gone for good
+  before that. So every node that has the drop from the log, or from a checkpoint, remembers each
+  request that the drop names (`dropped_along/{rid}`), and with it the change, if it had a copy
+  that the drop took out (not of the lost write itself). For a row of a delegate's stream it does
+  so when it applies the drop, not when the stream ends: the root's drop names such a row by its
+  number in the root's journal, and `fills` says which place of the stream that is. The first
+  outcome of the request in the log ends it. If a later root's log has none (for the drop of a
+  stream's holder: once the stream has ended), the change is kept aside with an ERROR; a node
+  without a copy keeps the request alone, until one comes (from the replay queue too, where nobody can tell
+  whether it is older than the drop). A copy that waits is counted with
+  the rows that this node holds for others, so it does not leave with it: the refusal names the node
+  that is to run the change again. That wait ends without the requester: if it does not come back,
+  the dropper settles the request (`drop_held_await`, at most the client deadline), and the copy is
+  kept aside as refused. So a claim that takes the dropped numbers for present never goes through
+  without a word. A clean drop leaves no trace, and if the
+  change is run again after all, the entry goes. Outcomes are trimmed after a while: where
+  one may have been, the node says that the change may be in the log, not that it is missing.
+  A transaction without a request is not named by anyone. It changes no file: each one that does
+  completes a request, its op's or one of its own (`spec::runs_again`, `Meta::finish_local`). So
+  these are grants, their ends and notes on requests.
+  **Still open**: after a power cut, an older copy of such a change that lies above the
+  drop's number is taken for the one that was run again, and is shipped. Only the number
+  of the process that gave a row its number can tell them apart.
 - **D3, an answer is what the store says at its release.** A parked answer
   (`Reply`, `Finish`) is released from the rid's outcome read at that
   moment: `Executed` as it was parked releases as is, `Refused` releases the

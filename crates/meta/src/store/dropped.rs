@@ -24,11 +24,11 @@
 //! The rows that a drop rolls back and that do not name the lost content are the
 //! dropper's to run again.
 
-use super::backup::BackupTx;
+use super::backup::{deleg_epoch, gen_of_deleg_slot, BackupTx};
 use super::held::names_any;
-use super::inbox::{completed_outcome_tx, CompletedOutcome};
+use super::inbox::{completed_outcome_tx, log_outcome_tx, shipped_outcome_tx, CompletedOutcome};
 use super::member::{self, MemberTx};
-use super::{aside, misc, spec, Meta};
+use super::{aside, local, misc, spec, DelegateTx, Meta};
 use crate::error::MetaError;
 use crate::mutate::MutateOp;
 use crate::record::LogRecord;
@@ -37,7 +37,7 @@ use constellation_fs_core::{ChunkInfo, Ino, Manifest};
 use fjall::{Readable, SingleWriterWriteTx};
 use replicix_chunkfmt::ChunkHash;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 /// The rows below are kept for ever, a few bytes for each dropped change, and a commit
@@ -51,6 +51,9 @@ const REQUEST: &[u8] = b"dropped_rid/";
 const DROP: &[u8] = b"dropped_at/";
 /// This node's own: the entry for its copy of the request was queued.
 const KEPT: &[u8] = b"dropped_kept/";
+/// A request that a drop named -> what this node knows of its change ([`Along`]), until the
+/// log has an outcome of it. Of this node only.
+const ALONG: &[u8] = b"dropped_along/";
 
 /// `(epoch, journal seq)`: a row's number, or a drop record's.
 pub(crate) type Place = (u64, u64);
@@ -90,6 +93,64 @@ impl GaveUp {
                 if chunks.values().any(|chunk| self.lost.contains(chunk)))
         })
     }
+}
+
+/// A change that a drop took out, and of which the log has no outcome yet.
+#[derive(Serialize, Deserialize)]
+struct Along {
+    /// Of the journal, or the slot of the stream, of the node that is to run it again.
+    epoch: u64,
+    /// The change, if this node had a copy and it is not the lost write itself.
+    row: Option<MemberTx>,
+    /// It was kept aside, for the log went on without an outcome.
+    named: bool,
+}
+
+fn put_along_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    rid: Rid,
+    along: &Along,
+) -> Result<(), MetaError> {
+    let stored = postcard::to_allocvec(along)?;
+    tx.insert(&meta.local, rid_key(ALONG, rid), stored);
+    Ok(())
+}
+
+/// A drop took `rid` out. This node may have no copy of the change: then its request is all
+/// that is known of it. `epoch`: as in [`Along`].
+fn expect_outcome_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    rid: Rid,
+    epoch: u64,
+) -> Result<(), MetaError> {
+    if tx.get(&meta.local, rid_key(ALONG, rid))?.is_some()
+        || log_outcome_tx(&*tx, meta, rid)?.is_some()
+        || meta.outcome_trimmed_tx(&*tx, rid)?
+    {
+        return Ok(());
+    }
+    let along = Along {
+        epoch,
+        row: None,
+        named: false,
+    };
+    put_along_tx(tx, meta, rid, &along)
+}
+
+/// The changes that a drop took out and that this node still has a copy of, until each has its
+/// outcome in the log or is kept aside: [`Along::epoch`] of each.
+pub(crate) fn copies_that_wait(r: &impl Readable, meta: &Meta) -> Result<Vec<u64>, MetaError> {
+    let mut of = Vec::new();
+    if !meta.any_retired.load(Ordering::Relaxed) {
+        return Ok(of);
+    }
+    for guard in r.prefix(&meta.local, ALONG) {
+        let along: Along = crate::record::from_bytes_exact(&guard.into_inner()?.1)?;
+        of.extend(along.row.map(|_| along.epoch));
+    }
+    Ok(of)
 }
 
 fn gave_up_at(r: &impl Readable, meta: &Meta, drop: Place) -> Result<GaveUp, MetaError> {
@@ -173,12 +234,245 @@ pub(crate) fn row_goes_tx(
 ) -> Result<(), MetaError> {
     match says {
         DropSays::Nothing => Ok(()),
-        DropSays::Dropped => keep_row_tx(tx, meta, row),
+        DropSays::Dropped => {
+            keep_row_tx(tx, meta, row)?;
+            remember_tx(tx, meta, epoch, row)
+        }
         DropSays::AnotherChange => {
             let why = aside::Why::LeftOut(&Default::default());
             aside::judge_tx(tx, meta, epoch, row, why)
         }
     }
+}
+
+/// A drop took `row` out. What it took along, the dropper runs again, but it may be gone
+/// for good before that. Then this can be the last copy of a confirmed change:
+/// [`settle_along_tx`]. `epoch`: as in [`Along`].
+fn remember_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    row: &MemberTx,
+) -> Result<(), MetaError> {
+    let Some(rid) = row.rid.or_else(|| spec::completed_rid(&row.tx.records)) else {
+        return Ok(());
+    };
+    if !aside::could_be_missed(row) || log_outcome_tx(&*tx, meta, rid)?.is_some() {
+        return Ok(());
+    }
+    let drops = drops_of_request(&*tx, meta, rid)?;
+    if is_lost_write(&*tx, meta, &drops, &row.tx.records)? {
+        return Ok(());
+    }
+    // (An entry is known by the request among its records.)
+    let mut row = row.clone();
+    if spec::completed_rid(&row.tx.records).is_none() {
+        row.tx.records.push(LogRecord::Completed { rid });
+    }
+    #[cfg(any(test, feature = "test-util"))]
+    meta.had_a_copy.lock().unwrap().insert(rid);
+    let along = Along {
+        epoch,
+        row: Some(row),
+        named: false,
+    };
+    put_along_tx(tx, meta, rid, &along)
+}
+
+/// The places of the drops that named `rid`.
+fn drops_of_request(r: &impl Readable, meta: &Meta, rid: Rid) -> Result<Vec<Place>, MetaError> {
+    Ok(read(r, meta, &rid_key(REQUEST, rid))?.unwrap_or_default())
+}
+
+/// Whether `records` surely write what one of `drops` gave up.
+fn is_lost_write(
+    r: &impl Readable,
+    meta: &Meta,
+    drops: &[Place],
+    records: &[LogRecord],
+) -> Result<bool, MetaError> {
+    for drop in drops {
+        if gave_up_at(r, meta, *drop)?.is_written_by(records) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Another node's change that was confirmed here leaves the replay queue, and nobody runs it.
+/// Whether a drop named its request: then it is kept here. The queue has no place of the row, so
+/// nobody can tell whether it is from before the drop or a second run that is lost now
+/// ([`drop_says_tx`] would take it for the former, and let it go).
+pub(crate) fn unplaced_row_goes_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    row: &MemberTx,
+) -> Result<bool, MetaError> {
+    let Some(rid) = spec::completed_rid(&row.tx.records) else {
+        return Ok(false);
+    };
+    let drops = drops_of_request(&*tx, meta, rid)?;
+    let Some(&(last_drop, _)) = drops.iter().max() else {
+        return Ok(false);
+    };
+    // (If the holder of a stream is to run it again, its request waits for that stream.)
+    let waits: Option<Along> = read(&*tx, meta, &rid_key(ALONG, rid))?;
+    let stream = waits.filter(|along| gen_of_deleg_slot(along.epoch).is_some());
+    let epoch = stream.map_or(last_drop, |along| along.epoch);
+    if log_outcome_tx(&*tx, meta, rid)?.is_none() && !log_is_past_tx(&*tx, meta, epoch)? {
+        remember_tx(tx, meta, epoch, row)?;
+    } else if !is_lost_write(&*tx, meta, &drops, &row.tx.records)? {
+        aside::keep_along_tx(tx, meta, epoch, row, &Default::default())?;
+    }
+    Ok(true)
+}
+
+/// Whether a drop in the log took out `t`, a row of the stream `gen`: then what it was is
+/// remembered, and the caller must not keep it.
+pub(crate) fn stream_row_goes_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    gen: u64,
+    t: &DelegateTx,
+) -> Result<bool, MetaError> {
+    if t.records.is_empty() || !meta.any_retired.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    // (Before the log has its place, whoever takes over still counts it as a row.)
+    let filled = local::is_stream_fill_tx(&*tx, meta, gen, t.idx)?;
+    let in_log = super::kv_number_tx(&*tx, &meta.local, &local::deleg_log_idx_key(gen))?;
+    if !filled && in_log.is_none_or(|in_log| in_log < t.idx) {
+        return Ok(false);
+    }
+    logged_stream_row_goes_tx(tx, meta, gen, t, filled)
+}
+
+/// [`stream_row_goes_tx`] for a row whose place the log has. `filled`: a drop fills it.
+///
+/// The drop of the stream's holder names the row by its place in the stream. That of the root
+/// names it by the number that it had in the root's journal, and says beside it which
+/// places of streams it fills.
+pub(crate) fn logged_stream_row_goes_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    gen: u64,
+    t: &DelegateTx,
+    filled: bool,
+) -> Result<bool, MetaError> {
+    let slot = deleg_epoch(gen);
+    let row = MemberTx::from_delegate(t);
+    if drop_says_tx(&*tx, meta, slot, (t.idx, t.idx), t.rid, &t.records)? == DropSays::Dropped {
+        row_goes_tx(tx, meta, slot, &row, DropSays::Dropped)?;
+        return Ok(true);
+    }
+    let Some(rid) = spec::completed_rid(&row.tx.records) else {
+        return Ok(false);
+    };
+    if !filled {
+        return Ok(false);
+    }
+    let drops: Option<Vec<Place>> = read(&*tx, meta, &rid_key(REQUEST, rid))?;
+    let Some((epoch, _)) = drops.into_iter().flatten().max() else {
+        return Ok(false);
+    };
+    row_goes_tx(tx, meta, epoch, &row, DropSays::Dropped)?;
+    Ok(true)
+}
+
+/// [`stream_row_goes_tx`] for the copies of streams that this node holds. Those that go become
+/// holes. (Now, not when the stream ends: by then the log may have trimmed their outcomes. The
+/// caller has noted the places that the drops fill.)
+pub(crate) fn hole_streamed_tx(tx: &mut SingleWriterWriteTx, meta: &Meta) -> Result<(), MetaError> {
+    if !meta.any_retired.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    for (gen, t) in super::backup::deleg_rows_tx(&*tx, meta)? {
+        if stream_row_goes_tx(tx, meta, gen, &t)? {
+            super::backup::hole_deleg_row_tx(tx, meta, gen, &t)?;
+        }
+    }
+    Ok(())
+}
+
+/// The changes that drops took out ([`Along`]). One that the log says was executed is
+/// forgotten; one that a later root refused is kept aside as refused. One that nobody here has
+/// again once the log is past the journal it was in (its stream has ended, or a later epoch has
+/// begun) is kept aside too, and if this node never had a copy, its request is: whoever takes
+/// over after a drop names what it lacks. (It goes from there if it is run again after all.)
+///
+/// This reads what the store says of the log, not what just came: the caller asks after
+/// every step that can bring any of it.
+pub(crate) fn settle_along_tx(tx: &mut SingleWriterWriteTx, meta: &Meta) -> Result<(), MetaError> {
+    if !meta.any_retired.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut waiting = Vec::new();
+    for guard in tx.prefix(&meta.local, ALONG) {
+        let (k, v) = guard.into_inner()?;
+        let along: Along = crate::record::from_bytes_exact(&v)?;
+        let rid = Rid::from_key(&k[ALONG.len()..])
+            .ok_or_else(|| MetaError::Invalid("the key of a change taken along".into()))?;
+        waiting.push((k.to_vec(), rid, along));
+    }
+    // (Read once, and only if a change needs it.)
+    let mut again: Option<HashSet<Rid>> = None;
+    for (key, rid, mut along) in waiting {
+        let epoch = along.epoch;
+        match shipped_outcome_tx(&*tx, meta, rid)? {
+            Some(CompletedOutcome::Executed { .. }) => {}
+            Some(CompletedOutcome::Refused { code }) => {
+                if let Some(row) = &along.row {
+                    let refusal = [LogRecord::Refused { rid, code }];
+                    aside::keep_along_tx(tx, meta, epoch, row, &aside::Now::of(&refusal))?;
+                }
+            }
+            // (An outcome that has not shipped is that of a second run here.)
+            None if along.named
+                || completed_outcome_tx(&*tx, meta, rid)?.is_some()
+                || !log_is_past_tx(&*tx, meta, epoch)? =>
+            {
+                continue
+            }
+            None => {
+                if again.is_none() {
+                    again = Some(run_again_tx(&*tx, meta)?);
+                }
+                if again.as_ref().is_some_and(|again| again.contains(&rid)) {
+                    continue;
+                }
+                match along.row.take() {
+                    Some(row) => aside::keep_along_tx(tx, meta, epoch, &row, &Default::default())?,
+                    None => aside::keep_request_tx(tx, meta, epoch, rid)?,
+                }
+                // (It stays as named: an operator who removed the entry isn't told again.)
+                along.named = true;
+                put_along_tx(tx, meta, rid, &along)?;
+                continue;
+            }
+        }
+        tx.remove(&meta.local, key);
+    }
+    Ok(())
+}
+
+/// Whether the log can bring no more rows of `epoch`'s journal, or of the stream that the
+/// number stands for.
+fn log_is_past_tx(r: &impl Readable, meta: &Meta, epoch: u64) -> Result<bool, MetaError> {
+    if let Some(gen) = gen_of_deleg_slot(epoch) {
+        let end = local::deleg_void_cut_key(gen);
+        return Ok(super::kv_get_tx(r, &meta.local, &end)?.is_some());
+    }
+    Ok(super::applied_pos_at(r, &meta.local)?.is_some_and(|pos| epoch < pos.epoch))
+}
+
+/// The requests that this node is to run again, or of which it has a copy of a row in which
+/// another node did.
+fn run_again_tx(r: &impl Readable, meta: &Meta) -> Result<HashSet<Rid>, MetaError> {
+    let mut rids = super::backup::tail_completes_tx(r, meta)?;
+    rids.extend(spec::read_queue(r, meta)?.iter().map(|queued| queued.rid));
+    let copies = member::rows_with_records(r, meta)?;
+    rids.extend((copies.iter()).filter_map(|row| spec::completed_rid(&row.tx.records)));
+    Ok(rids)
 }
 
 /// `txs`, rows of `epoch`'s journal that come in, with a hole of the same span for each
@@ -381,6 +675,20 @@ pub(crate) fn note_drops_tx(
         for rid in rids.chain(queued.iter().copied()) {
             add_tx(tx, meta, rid_key(REQUEST, rid), *at)?;
         }
+        // (The holder of a stream runs its rows again: they wait for its end.)
+        let of_streams = rolled_back
+            .iter()
+            .filter_map(|(number, rid)| Some((number.0, (*rid)?)));
+        let of_streams = of_streams.filter(|(epoch, _)| gen_of_deleg_slot(*epoch).is_some());
+        let journal = rolled_back
+            .iter()
+            .filter(|(number, _)| gen_of_deleg_slot(number.0).is_none());
+        let journal = journal
+            .filter_map(|(_, rid)| *rid)
+            .chain(queued.iter().copied());
+        for (epoch, rid) in of_streams.chain(journal.map(|rid| (at.0, rid))) {
+            expect_outcome_tx(tx, meta, rid, epoch)?;
+        }
         meta.any_retired.store(true, Ordering::Relaxed);
     }
     Ok(())
@@ -394,7 +702,54 @@ pub(crate) fn apply_drops_tx(
 ) -> Result<(), MetaError> {
     note_drops_tx(tx, meta, drops)?;
     keep_what_is_held_tx(tx, meta)?;
-    hole_dropped_tx(tx, meta)
+    hole_dropped_tx(tx, meta)?;
+    hole_streamed_tx(tx, meta)
+}
+
+/// The same for what a checkpoint or another store's log says of drops, whose records are not at
+/// hand.
+fn expect_outcomes_tx(tx: &mut SingleWriterWriteTx, meta: &Meta) -> Result<(), MetaError> {
+    for (rid, epoch) in dropped_requests(&*tx, meta)? {
+        expect_outcome_tx(tx, meta, rid, epoch)?;
+    }
+    Ok(())
+}
+
+/// Each request that a drop named, and what [`Along::epoch`] is for it: the slot of the stream
+/// that it was a row of, else the epoch of the last drop. (Named for both: the stream while it
+/// lives.)
+fn dropped_requests(r: &impl Readable, meta: &Meta) -> Result<Vec<(Rid, u64)>, MetaError> {
+    let mut out = Vec::new();
+    for guard in r.prefix(&meta.local, REQUEST) {
+        let (k, v) = guard.into_inner()?;
+        let rid = Rid::from_key(&k[REQUEST.len()..])
+            .ok_or_else(|| MetaError::Invalid("the key of a dropped request".into()))?;
+        let at: Vec<Place> = crate::record::from_bytes_exact(&v)?;
+        out.extend(at.into_iter().max().map(|(epoch, _)| (rid, epoch)));
+    }
+    if out.is_empty() {
+        return Ok(out);
+    }
+    let (mut slots, mut journal) = (HashMap::new(), HashSet::new());
+    for guard in r.prefix(&meta.local, NUMBER) {
+        let (k, v) = guard.into_inner()?;
+        let (epoch, first) = number_of(&k)?;
+        let requests = numbers_from(first, &v)?.requests.into_iter().flatten();
+        if gen_of_deleg_slot(epoch).is_some() {
+            slots.extend(requests.map(|rid| (rid, epoch)));
+        } else {
+            journal.extend(requests);
+        }
+    }
+    for (rid, epoch) in &mut out {
+        match slots.get(rid) {
+            Some(slot) if !journal.contains(rid) || !log_is_past_tx(r, meta, *slot)? => {
+                *epoch = *slot;
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// The same for the drops in a log that `side` was rebuilt from.
@@ -462,6 +817,18 @@ impl Meta {
         Ok(())
     }
 
+    /// The drops of a store that was just opened, loaded from a checkpoint or rebuilt: these
+    /// bring them, and not what this node is to remember of them.
+    pub(crate) fn expect_outcomes_of_drops(&self) -> Result<(), MetaError> {
+        if !self.any_retired.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut tx = self.db.write_tx();
+        expect_outcomes_tx(&mut tx, self)?;
+        settle_along_tx(&mut tx, self)?;
+        Ok(tx.commit()?)
+    }
+
     /// Whether the change of `row`, of `epoch`'s journal, was dropped: it never goes into
     /// the log.
     ///
@@ -486,6 +853,12 @@ impl Meta {
         }
         let there = numbers_in(&self.db.read_tx(), self, epoch, (seq, seq))?;
         Ok(there.map(|(first, numbers)| (first, numbers.last)))
+    }
+
+    /// The changes that a drop took out here, of this node's copies, since it was opened.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn dropped_copies_for_tests(&self) -> HashSet<Rid> {
+        self.had_a_copy.lock().unwrap().clone()
     }
 
     /// Whether a drop named the number `(epoch, jseq)`, for whatever change.
@@ -741,6 +1114,468 @@ mod tests {
             .collect();
         assert_eq!(left, [(1, false), (3, false), (5, true)]);
         assert_eq!(meta.kept_aside_count().unwrap(), 0);
+    }
+
+    /// What a drop took along is remembered. It is kept aside once a later holder's log has
+    /// no outcome of it, and only then. What came late to the log takes it back.
+    #[test]
+    fn a_change_that_a_drop_took_along_waits_for_its_outcome() {
+        // (The epoch whose segment has the outcome, and those that come without.)
+        for (without, outcome_in) in [(0, 1), (0, 2), (1, 2), (2, 3)] {
+            let meta = Meta::open_in_memory().unwrap();
+            let sent = BackupTx {
+                first: 1,
+                last: 2,
+                records: row("a", Some(7)),
+                origin: (0, 0),
+            };
+            meta.backup_append(1, &[sent]).unwrap();
+            let drop = LogRecord::DropHeld {
+                ino: 1,
+                chunks: Vec::new(),
+                rolled_back: vec![((1, 1), Some(rid(7)))],
+                fills: Vec::new(),
+                queued: Vec::new(),
+            };
+            let remembered = || along(&meta).0;
+            segment(&meta, 1, 1, &[drop]);
+            assert_eq!((remembered(), meta.kept_aside_count().unwrap()), (1, 0));
+            for epoch in 1..=without {
+                segment(&meta, 1 + epoch, epoch, &row("other", Some(8 + epoch)));
+            }
+            let named = u64::from(without > 1);
+            assert_eq!(remembered() as u64, 1 - named, "{without}");
+            assert_eq!(meta.kept_aside_count().unwrap(), named, "{without}");
+            segment(&meta, 2 + without, outcome_in, &row("a", Some(7)));
+            assert_eq!((remembered(), meta.kept_aside_count().unwrap()), (0, 0));
+        }
+    }
+
+    /// A copy of a change that a drop took out is what this node holds for others until the
+    /// change has its outcome or is kept aside: a node does not leave with it, nor is its store
+    /// removed. Fails before: it was counted nowhere.
+    #[test]
+    fn a_copy_that_waits_for_its_outcome_is_counted() {
+        for run_again in [true, false] {
+            let meta = Meta::open_in_memory().unwrap();
+            let sent = BackupTx {
+                first: 1,
+                last: 2,
+                records: row("a", Some(7)),
+                origin: (0, 0),
+            };
+            meta.backup_append(1, &[sent]).unwrap();
+            segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+            let held = meta.held_for_others().unwrap();
+            assert_eq!((held.taken_out.clone(), held.total()), ([(1, 1)].into(), 1));
+            assert_eq!(meta.unshipped().unwrap().held_for_others, 1);
+            assert!(meta.unshipped_work().unwrap().is_some());
+            segment(&meta, 2, 2, &row("a", Some(if run_again { 7 } else { 8 })));
+            assert_eq!(meta.held_for_others().unwrap().total(), 0);
+            let kept = meta.unshipped().unwrap().kept;
+            assert_eq!(kept, u64::from(!run_again));
+        }
+        // (A request alone is no copy.)
+        let meta = Meta::open_in_memory().unwrap();
+        segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+        assert_eq!(along(&meta), (1, 0));
+        assert_eq!(meta.held_for_others().unwrap().total(), 0);
+    }
+
+    /// The holder of a stream runs again what its own drop took out, whoever is the root. A node
+    /// that has the drop from a checkpoint waits for the end of that stream too. Fails before: it
+    /// named the change at the next root.
+    #[test]
+    fn a_change_of_a_stream_waits_for_its_end_after_a_checkpoint_too() {
+        let gen = 5;
+        let number = (super::super::backup::deleg_epoch(gen), 2);
+        let from = Meta::open_in_memory().unwrap();
+        segment(&from, 1, 1, &[drop_of_number(number)]);
+        let meta = load(1, publish(&from, None).as_ref());
+        segment(&meta, 2, 2, &row("other", Some(8)));
+        assert_eq!(along(&meta), (1, 0));
+        let end = LogRecord::DelegateNodeEnded {
+            node: 2,
+            gen,
+            through: 2,
+        };
+        segment(&meta, 3, 2, &[end]);
+        assert_eq!(along(&meta), (0, 1));
+    }
+
+    /// The same for a node that gets its copy from the replay queue, in the drop's epoch or in a
+    /// later one: it waits for that stream, and says so. Fails before: it went by the epoch of the
+    /// drop's place in the log, and named a change that the holder may still run again.
+    #[test]
+    fn a_queued_change_of_a_stream_waits_for_its_end() {
+        let gen = 5;
+        let number = (super::super::backup::deleg_epoch(gen), 2);
+        for later_epoch in [false, true] {
+            let meta = Meta::open_in_memory().unwrap();
+            segment(&meta, 1, 1, &[drop_of_number(number)]);
+            let again = row("a", Some(7));
+            meta.install_streamed_committed(1, 2, 5, 6, &again, true, (0, 0))
+                .unwrap();
+            meta.strand_for_takeover(2, &[], None).unwrap();
+            let queued = meta.pending_replays().unwrap();
+            assert_eq!((queued.len(), queued[0].rid), (1, rid(7)), "setup");
+            if later_epoch {
+                segment(&meta, 2, 2, &row("other", Some(8)));
+            }
+            meta.forget_replay(queued[0].queue_seq).unwrap();
+            assert_eq!(along(&meta), (1, 0), "later epoch {later_epoch}");
+            let held = meta.held_for_others().unwrap();
+            assert_eq!(held.taken_out_of_streams, [(gen, 1)].into());
+            assert_eq!(held.total(), 1);
+
+            segment(&meta, 3, 2, &row("more", Some(9)));
+            assert_eq!(along(&meta), (1, 0), "later epoch {later_epoch}");
+            let end = LogRecord::DelegateNodeEnded {
+                node: 2,
+                gen,
+                through: 2,
+            };
+            segment(&meta, 4, 2, &[end]);
+            assert_eq!(along(&meta), (0, 1), "later epoch {later_epoch}");
+            let kept = meta.kept_aside().unwrap();
+            let records = meta.kept_aside_records(&kept[0].id).unwrap();
+            assert_eq!(records, Some(again));
+        }
+    }
+
+    /// A row whose request is only beside its records is kept with it, so the outcome takes the
+    /// entry off.
+    #[test]
+    fn a_change_is_remembered_with_its_request() {
+        let meta = Meta::open_in_memory().unwrap();
+        segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+        let mut held = MemberTx::from_backup(BackupTx {
+            first: 1,
+            last: 2,
+            records: row("a", None),
+            origin: (0, 0),
+        });
+        held.rid = Some(rid(7));
+        let mut tx = meta.db.write_tx();
+        row_goes_tx(&mut tx, &meta, 1, &held, DropSays::Dropped).unwrap();
+        tx.commit().unwrap();
+        segment(&meta, 2, 2, &row("other", Some(8)));
+        assert_eq!(along(&meta), (0, 1));
+        assert!(meta.aside_rids_for_tests().unwrap().contains(&rid(7)));
+        segment(&meta, 3, 2, &row("a", Some(7)));
+        assert_eq!(along(&meta), (0, 0));
+    }
+
+    /// (The numbers of its rows are above all those that a test names.)
+    fn segment(meta: &Meta, seq: u64, epoch: u64, records: &[LogRecord]) {
+        let rows: Vec<u64> = (1_000 * seq..).take(records.len()).collect();
+        let none = Default::default();
+        meta.apply_segment_rows(seq, epoch, 0, &rows, &[], records, &none)
+            .unwrap();
+    }
+
+    fn drop_of_number(number: Place) -> LogRecord {
+        LogRecord::DropHeld {
+            ino: 1,
+            chunks: Vec::new(),
+            rolled_back: vec![(number, Some(rid(7)))],
+            fills: Vec::new(),
+            queued: Vec::new(),
+        }
+    }
+
+    /// How many changes a node still waits for, and how many it has kept aside.
+    fn along(meta: &Meta) -> (usize, u64) {
+        let r = meta.db.read_tx();
+        let rows = r.prefix(&meta.local, ALONG).map(|guard| {
+            let (_, v) = guard.into_inner().unwrap();
+            crate::record::from_bytes_exact::<Along>(&v).unwrap()
+        });
+        let waits = rows.filter(|along| !along.named).count();
+        (waits, meta.kept_aside_count().unwrap())
+    }
+
+    /// Prints what each segment costs while `n` changes that a drop took along wait.
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_cost_of_a_segment_while_changes_wait() {
+        for n in [1_000u64, 10_000] {
+            let meta = Meta::open_in_memory().unwrap();
+            let sent = |first, seq| BackupTx {
+                first,
+                last: first + 1,
+                records: row("a", Some(seq)),
+                origin: (0, 0),
+            };
+            let first: Vec<_> = (0..n).map(|i| sent(1 + 2 * i, i)).collect();
+            meta.backup_append(1, &first).unwrap();
+            let drop = LogRecord::DropHeld {
+                ino: 1,
+                chunks: Vec::new(),
+                rolled_back: (0..n).map(|i| ((1, 1 + 2 * i), Some(rid(i)))).collect(),
+                fills: Vec::new(),
+                queued: Vec::new(),
+            };
+            let time = |what: &str, seq: u64, epoch: u64, records: &[LogRecord]| {
+                let from = std::time::Instant::now();
+                let rows: Vec<u64> = (100_000 * seq..).take(records.len()).collect();
+                let none = Default::default();
+                meta.apply_segment_rows(seq, epoch, 0, &rows, &[], records, &none)
+                    .unwrap();
+                println!("n={n} {what}: {:?}, {:?}", from.elapsed(), along(&meta));
+            };
+            let other = |i: u64| row("other", Some(1_000_000 + i));
+            time("the drop", 1, 1, &[drop]);
+            time("same epoch", 2, 1, &other(2));
+            // The second half ran again, in the copy of the dropper's journal.
+            let again: Vec<_> = (n / 2..n).map(|i| sent(1_000_000 + 2 * i, i)).collect();
+            meta.backup_append(1, &again).unwrap();
+            time("later epoch, half is named", 3, 2, &other(3));
+            time("later epoch, half waits", 4, 2, &other(4));
+        }
+    }
+
+    /// The backup of a delegate's stream learns of what a drop took along only when the
+    /// stream has ended: then it is named.
+    #[test]
+    fn what_a_drop_took_out_of_an_ended_stream_is_named() {
+        let gen = 5;
+        let meta = Meta::open_in_memory().unwrap();
+        let row = super::super::DelegateTx {
+            idx: 2,
+            rid: Some(rid(7)),
+            records: row("a", None),
+            deps: crate::session::Position::ZERO,
+        };
+        meta.deleg_backup_append(gen, 0, &[row]).unwrap();
+        let number = (super::super::backup::deleg_epoch(gen), 2);
+        segment(&meta, 1, 1, &[drop_of_number(number)]);
+        let end = LogRecord::DelegateNodeEnded {
+            node: 2,
+            gen,
+            through: 2,
+        };
+        segment(&meta, 2, 1, &[end]);
+        meta.deleg_backup_clear(gen).unwrap();
+        assert_eq!(along(&meta), (0, 1));
+    }
+
+    /// The change ran again and is in the log, and its outcome was trimmed before the stream
+    /// ended: its backup does not say that it is missing.
+    #[test]
+    fn what_ran_again_is_not_named_after_its_outcome_was_trimmed() {
+        let gen = 5;
+        let meta = Meta::open_in_memory().unwrap();
+        let row_of_stream = super::super::DelegateTx {
+            idx: 2,
+            rid: Some(rid(7)),
+            records: row("a", None),
+            deps: crate::session::Position::ZERO,
+        };
+        meta.deleg_backup_append(gen, 0, &[row_of_stream]).unwrap();
+        let number = (super::super::backup::deleg_epoch(gen), 2);
+        let drop = [drop_of_number(number)];
+        meta.apply_segment_rows(1, 1, 0, &[1_000], &[(gen, 2)], &drop, &Default::default())
+            .unwrap();
+        segment(&meta, 2, 1, &row("a", Some(7)));
+        trim(&meta, 3);
+        assert!(meta.outcome_trimmed(rid(7)).unwrap(), "setup");
+        let end = LogRecord::DelegateNodeEnded {
+            node: 2,
+            gen,
+            through: 2,
+        };
+        segment(&meta, 4, 2, &[end]);
+        meta.deleg_backup_clear(gen).unwrap();
+        assert_eq!(along(&meta), (0, 0));
+    }
+
+    /// This node has no copy of a change that a drop took out, and takes the log on after the
+    /// dropper is gone: it names the request, once, until the log has its outcome.
+    #[test]
+    fn a_request_is_named_where_nobody_has_a_copy() {
+        for loaded in [false, true] {
+            for refused in [false, true] {
+                let mut meta = Meta::open_in_memory().unwrap();
+                segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+                if loaded {
+                    meta = load(1, publish(&meta, None).as_ref());
+                }
+                assert_eq!(along(&meta), (1, 0), "loaded {loaded}");
+                segment(&meta, 2, 2, &row("other", Some(8)));
+                assert_eq!(along(&meta), (0, 1), "loaded {loaded}");
+                let kept = &meta.kept_aside().unwrap()[0];
+                assert!(kept.changes[0].contains("request 7 of node 1"), "{kept:?}");
+                assert!(meta.aside_rids_for_tests().unwrap().is_empty());
+                let outcome = match refused {
+                    true => vec![LogRecord::Refused {
+                        rid: rid(7),
+                        code: constellation_types::Code::Exists,
+                    }],
+                    false => row("a", Some(7)),
+                };
+                segment(&meta, 3, 2, &outcome);
+                assert_eq!(along(&meta), (0, 0), "refused {refused}");
+            }
+        }
+    }
+
+    /// An operator who removed the entry is not told again, not after a restart either.
+    #[test]
+    fn a_named_request_that_was_settled_is_not_named_again() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let meta = Meta::open(dir.path()).unwrap();
+            segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+            segment(&meta, 2, 2, &row("other", Some(8)));
+            assert_eq!(along(&meta), (0, 1));
+            meta.settle_all_for_tests().unwrap();
+            segment(&meta, 3, 2, &row("another", Some(9)));
+            assert_eq!(along(&meta), (0, 0));
+        }
+        let meta = Meta::open(dir.path()).unwrap();
+        segment(&meta, 4, 3, &row("a third", Some(10)));
+        assert_eq!(along(&meta), (0, 0));
+    }
+
+    /// A node comes back with an old copy after the outcome of the second run was trimmed, and
+    /// takes the log in by a rebuild. It cannot tell: it keeps its copy, and says that the change
+    /// may be in the log. Without a copy it says nothing.
+    #[test]
+    fn a_node_that_is_back_late_does_not_say_that_a_change_is_missing() {
+        for copy in [false, true] {
+            let side = Meta::open_in_memory().unwrap();
+            segment(&side, 1, 1, &[drop_of_number((1, 1))]);
+            segment(&side, 2, 2, &row("a", Some(7)));
+            trim(&side, 3);
+            let meta = Meta::open_in_memory().unwrap();
+            let sent = BackupTx {
+                first: 1,
+                last: 2,
+                records: row("a", Some(7)),
+                origin: (0, 0),
+            };
+            if copy {
+                meta.member_copy_put(1, 1, &[sent]).unwrap();
+            }
+            meta.replace_ns_from_rebuilt(&side, &Default::default())
+                .unwrap();
+            assert_eq!(along(&meta), (0, u64::from(copy)));
+            for kept in meta.kept_aside().unwrap() {
+                assert!(kept.changes[1].contains("may have run again"), "{kept:?}");
+            }
+        }
+    }
+
+    /// The requester says that it is done with `rid(7)`, and its outcome is pruned.
+    fn trim(meta: &Meta, seq: u64) {
+        let floor = LogRecord::RequesterFloor {
+            node: 1,
+            incarnation: 1,
+            floor: 8,
+            pins: Vec::new(),
+        };
+        segment(meta, seq, 2, &[floor]);
+        meta.prune_completed(i64::MAX / 2, 0).unwrap();
+    }
+
+    /// A later epoch has begun, and the backup's copy of the dropper's journal has the second
+    /// run of the change: nothing is missing.
+    #[test]
+    fn what_ran_again_in_a_copy_of_the_journal_is_not_named() {
+        let meta = Meta::open_in_memory().unwrap();
+        let sent = |first| BackupTx {
+            first,
+            last: first + 1,
+            records: row("a", Some(7)),
+            origin: (0, 0),
+        };
+        meta.backup_append(1, &[sent(1)]).unwrap();
+        segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+        meta.backup_append(1, &[sent(2_000)]).unwrap();
+        assert_eq!(along(&meta), (1, 0));
+        segment(&meta, 3, 2, &row("other", Some(8)));
+        assert_eq!(along(&meta), (1, 0));
+    }
+
+    /// A node that takes the log in by a rebuild applies neither the drop nor the later
+    /// epoch: what the drop took along is named all the same, and not if the log has it.
+    #[test]
+    fn what_a_drop_took_along_is_named_after_a_rebuild() {
+        for (run_again, want) in [(false, 1), (true, 0)] {
+            let side = Meta::open_in_memory().unwrap();
+            segment(&side, 1, 1, &[drop_of_number((1, 1))]);
+            let request = if run_again { 7 } else { 8 };
+            segment(&side, 2, 2, &row("a", Some(request)));
+            let meta = Meta::open_in_memory().unwrap();
+            let copy = BackupTx {
+                first: 1,
+                last: 2,
+                records: row("a", Some(7)),
+                origin: (0, 0),
+            };
+            meta.member_copy_put(1, 1, &[copy]).unwrap();
+            meta.replace_ns_from_rebuilt(&side, &Default::default())
+                .unwrap();
+            assert_eq!(along(&meta), (0, want), "{run_again}");
+        }
+    }
+
+    /// The node that runs such a change again itself forgets it once that has shipped, not
+    /// before; pruning the outcome then names nothing.
+    #[test]
+    fn what_a_drop_took_along_is_forgotten_by_the_node_that_ships_it() {
+        let meta = Meta::open_in_memory().unwrap();
+        let sent = BackupTx {
+            first: 1,
+            last: 2,
+            records: row("a", Some(7)),
+            origin: (0, 0),
+        };
+        meta.backup_append(1, &[sent]).unwrap();
+        segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+        assert_eq!(along(&meta), (1, 0));
+        meta.set_holder_epoch(2);
+        let create = MutateOp::Create {
+            parent: 1,
+            name: "a".into(),
+            ino: 100,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        crate::mutate::execute(&meta, &create, Some(rid(7))).unwrap();
+        let rows = meta.peek_journal_after(0).unwrap();
+        let (seqs, records): (Vec<u64>, Vec<LogRecord>) = rows.into_iter().unzip();
+        assert_eq!(along(&meta), (1, 0));
+        let pos = crate::session::JournalPos {
+            epoch: 2,
+            jseq: *seqs.last().unwrap(),
+        };
+        meta.ack_shipped(&seqs, 2, Some((pos, &records))).unwrap();
+        assert_eq!(along(&meta), (0, 0));
+    }
+
+    /// The later root can refuse what the first one confirmed, e.g. if the name exists by
+    /// now: it is kept, as refused.
+    #[test]
+    fn what_a_drop_took_along_is_kept_if_its_second_run_is_refused() {
+        let meta = Meta::open_in_memory().unwrap();
+        let sent = BackupTx {
+            first: 1,
+            last: 2,
+            records: row("a", Some(7)),
+            origin: (0, 0),
+        };
+        meta.backup_append(1, &[sent]).unwrap();
+        segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+        let refusal = LogRecord::Refused {
+            rid: rid(7),
+            code: constellation_types::Code::Exists,
+        };
+        segment(&meta, 2, 2, &[refusal]);
+        assert_eq!(along(&meta), (0, 1));
+        assert!(meta.kept_aside().unwrap()[0].refused);
     }
 
     /// The stored forms of a number, in a store and in a checkpoint of it: the one from before

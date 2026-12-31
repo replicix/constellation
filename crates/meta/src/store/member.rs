@@ -1301,6 +1301,23 @@ pub struct MemberTx {
 }
 
 impl MemberTx {
+    /// A row of a delegate's stream. Its request is among its records.
+    pub(crate) fn from_delegate(t: &super::DelegateTx) -> MemberTx {
+        let mut records = t.records.clone();
+        if let Some(rid) = t.rid {
+            let done = LogRecord::Completed { rid };
+            if !records.contains(&done) {
+                records.push(done);
+            }
+        }
+        MemberTx::from_backup(BackupTx {
+            first: t.idx,
+            last: t.idx,
+            records,
+            origin: (0, 0),
+        })
+    }
+
     /// A transaction a backup held (the group held it): `RootGroup`.
     pub fn from_backup(tx: BackupTx) -> MemberTx {
         MemberTx {

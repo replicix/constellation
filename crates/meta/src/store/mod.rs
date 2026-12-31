@@ -931,6 +931,10 @@ pub struct Meta {
     pub(crate) premise_refused_once: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) append_rule_off: std::sync::atomic::AtomicBool,
+    /// Tests only: the changes that a drop took out and of which this node had a copy, since it
+    /// was opened.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) had_a_copy: std::sync::Mutex<std::collections::HashSet<crate::Rid>>,
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) root_change_rule_off: std::sync::atomic::AtomicBool,
     /// ADR-59 part B (D3): whether a drop plan may be stored here, as
@@ -2179,6 +2183,8 @@ impl Meta {
             #[cfg(any(test, feature = "test-util"))]
             premise_refused_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
+            had_a_copy: Default::default(),
+            #[cfg(any(test, feature = "test-util"))]
             append_rule_off: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             root_change_rule_off: std::sync::atomic::AtomicBool::new(false),
@@ -2379,6 +2385,7 @@ impl Meta {
     /// retirements, the stream fills, the generations and the position.
     pub(crate) fn read_log_state(&self) -> Result<(), MetaError> {
         self.refresh_retired_flag()?;
+        self.expect_outcomes_of_drops()?;
         self.forget_deleted_copies()?;
         self.load_stream_fills()?;
         // The table and the speculatively ended generations, one snapshot

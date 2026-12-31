@@ -14002,6 +14002,18 @@ impl Core {
         for (epoch, rows) in &held.epochs {
             parts.push(format!("{rows} rows of the root of lease epoch {epoch}"));
         }
+        // (Such a change waits no longer than the dropper does: that node runs it, or settles its
+        // request if its requester does not come back. Once another root's epoch has begun, it is
+        // kept aside here.)
+        for (epoch, n) in &held.taken_out {
+            let lease = self.lease.last_seen.as_ref();
+            let node = lease.filter(|l| l.epoch == *epoch).map(|l| l.holder);
+            let node = node.map_or(String::new(), |node| format!("node {node}, "));
+            parts.push(format!(
+                "{node}the root of lease epoch {epoch}, to run {n} changes again that `repair \
+                 drop-held` took out (start it if it is off)"
+            ));
+        }
         let gen_label = constellation_meta::delegation::GenLabel;
         let owners: BTreeMap<u64, NodeId> = replica
             .delegation_table()
@@ -14013,6 +14025,16 @@ impl Core {
                 Some(node) => format!("{rows} rows of node {node}'s stream {}", gen_label(*gen)),
                 None => format!("{rows} rows of the ended stream {}", gen_label(*gen)),
             });
+        }
+        for (gen, n) in &held.taken_out_of_streams {
+            let node = owners.get(gen).map_or(String::new(), |node| {
+                format!(" (node {node}: start it if it is off. {HOLDER_LOST})")
+            });
+            parts.push(format!(
+                "the holder of stream {} to run {n} changes again that `repair drop-held` took \
+                 out{node}",
+                gen_label(*gen)
+            ));
         }
         match self.streams_backed_by(self.me(), replica) {
             Some(gens) => parts.extend(gens.iter().map(|(gen, node)| {

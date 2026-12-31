@@ -211,6 +211,21 @@ pub(crate) fn hole_dropped_tx(
     Ok(())
 }
 
+/// The requests that the rows of the holder's tail complete.
+pub(crate) fn tail_completes_tx(
+    r: &impl Readable,
+    meta: &Meta,
+) -> Result<std::collections::HashSet<crate::rid::Rid>, MetaError> {
+    let tail = tail_key(0, 0)..tail_key(super::member::MEMBER_COPY_BASE, 0);
+    let mut rids = std::collections::HashSet::new();
+    for guard in r.range(&meta.backup_tail, tail) {
+        let (_, v) = guard.into_inner()?;
+        let row: BackupTx = crate::record::from_bytes_exact(&v)?;
+        rids.extend(super::spec::completed_rid(&row.records));
+    }
+    Ok(rids)
+}
+
 /// Forget the holder's tail rows, in the caller's transaction, keeping aside
 /// what nothing carries on (`aside`). `carried`: at a claimant's gate, the
 /// rows (epoch, first seq) it carries on itself: re-journaled, kept in its
@@ -1808,6 +1823,38 @@ pub(crate) fn deleg_member_copy_put_tx(
     Ok(())
 }
 
+/// The rows of delegates' streams that this node keeps, each with its generation.
+pub(crate) fn deleg_rows_tx(
+    r: &impl Readable,
+    meta: &Meta,
+) -> Result<Vec<(u64, super::DelegateTx)>, MetaError> {
+    let mut out = Vec::new();
+    for guard in r.range(&meta.backup_tail, tail_key(DELEG_BACKUP_BASE, 0)..) {
+        let (k, v) = guard.into_inner()?;
+        let (slot, _) = decode_tail_key(&k)?;
+        let gen = gen_of_deleg_slot(slot)
+            .ok_or_else(|| MetaError::Invalid("delegate backup slot".into()))?;
+        out.push((gen, crate::record::from_bytes_exact(&v)?));
+    }
+    Ok(out)
+}
+
+/// `t`, a row of the stream `gen` whose place the log has, becomes a hole.
+pub(crate) fn hole_deleg_row_tx(
+    tx: &mut fjall::SingleWriterWriteTx,
+    meta: &Meta,
+    gen: u64,
+    t: &super::DelegateTx,
+) -> Result<(), MetaError> {
+    let hole = super::DelegateTx {
+        idx: t.idx,
+        rid: None,
+        records: Vec::new(),
+        deps: t.deps,
+    };
+    deleg_member_copy_put_tx(tx, meta, gen, &hole)
+}
+
 impl Meta {
     /// A delegate's transactions `txs` of generation `gen`, persisted by
     /// its backup (idempotent: a retransmission rewrites the same keys).
@@ -1858,6 +1905,10 @@ impl Meta {
                 }
             }
             tx.insert(&self.backup_tail, key, bytes);
+            // (Sent again, or late: the log had the drop of it before.)
+            if super::dropped::stream_row_goes_tx(&mut tx, self, gen, t)? {
+                hole_deleg_row_tx(&mut tx, self, gen, t)?;
+            }
         }
         tx.commit()?;
         self.deleg_backup_acked(gen, in_log)
@@ -1973,6 +2024,7 @@ impl Meta {
         for (k, v) in rows {
             super::aside::discard_delegate_tx(&mut tx, self, gen, k, &v)?;
         }
+        super::dropped::settle_along_tx(&mut tx, self)?;
         // The rows are in the log: the reads a deposition held for them go.
         self.release_slot_tx(&mut tx, e)?;
         tx.commit()?;

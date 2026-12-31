@@ -251,6 +251,7 @@ impl Meta {
             crate::store::note_applied_pos_tx(&mut tx, &self.local, pos)?;
             crate::store::member::note_ahead_tx(&mut tx, self, pos.epoch, journal_seqs, records)?;
         }
+        crate::store::dropped::settle_along_tx(&mut tx, self)?;
         // Plan 30 §M5: with nothing left unshipped, no key is behind an
         // unshipped record any more (`Meta::unshipped_overlaps`).
         // One seek, not a count of the backlog: this runs under the writer

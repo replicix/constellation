@@ -571,31 +571,33 @@ macro_rules! cases {
 const P1: Starts = &[(1, 1)];
 
 // Whoever dropped a change told its program so only after the log had the drop.
+// The dropper is gone right after that: no request that it dropped has an outcome in the log,
+// so the changes are kept aside.
 cases! {
     /// The member missed the drop of A and of B, which needs A.
     d_drop_both: 1, 2, [
         frame(2, 1, P1, "1A 2B"),
         Dropped { rows: "1A 2B", through: 0 },
-    ] => ships("", "");
+    ] => ships("", "AB");
 
     /// The claimant heard of it, another member did not.
     d_drop_heard: 1, 3, [
         frame(2, 1, P1, "1A 2B"),
         frame(3, 1, P1, "1- 2-"),
         Dropped { rows: "1A 2B", through: 0 },
-    ] => ships("", "");
+    ] => ships("", "AB");
 
     /// The segment ends above them.
     d_drop_passed: 1, 2, [
         frame(2, 1, P1, "1A 2B"),
         Dropped { rows: "1A 2B", through: 2 },
-    ] => ships("", "");
+    ] => ships("", "AB");
 
     /// A was lost in a power cut, given again as 2, and dropped there. The member has it as 1.
     d_drop_other_number: 1, 2, [
         frame(2, 1, P1, "1A"),
         Dropped { rows: "2A", through: 0 },
-    ] => ships("", "");
+    ] => ships("", "A");
 
     /// The dropped 2 was given after a power cut that lost B: B was never dropped.
     d_drop_other_change: 1, 2, [
@@ -616,11 +618,11 @@ cases! {
         Dropped { rows: "1A 2B", through: 9 },
         // (9 is the drop's own.)
         frame(2, 1, P1, "3- 4- 5- 6- 7- 8- 9- 10B"),
-    ] => ships("10B", "");
+    ] => ships("10B", "A");
 
     /// What does not need A ships.
     d_drop_one: 1, 2, [
         frame(2, 1, P1, "1A 2B 3D"),
         Dropped { rows: "1A", through: 0 },
-    ] => ships("2B 3D", "");
+    ] => ships("2B 3D", "A");
 }

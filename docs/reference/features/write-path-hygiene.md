@@ -170,8 +170,9 @@ constellation repair drop-held myfs <ino> --confirm <file> --may-lose-other-chan
 
 An older copy of a dropped change can then come back over newer content. And if this
 node is gone for good before it has run again what the drop takes along, those changes
-are lost, and no node says which. So the command does nothing without
-`--may-lose-other-changes`. Without it, it shows every change it would touch (operation,
+are missing, and so is the conflict copy of the lost write: the other nodes list them
+(`constellation kept-aside`). So the command
+does nothing without `--may-lose-other-changes`. Without it, it shows every change it would touch (operation,
 file, request) and what becomes of it: given up (its content goes to a copy), taken out and
 tried again, or staying. One that is tried again builds on content that is gone. It can fail,
 and is then lost or ends as a conflict copy; the drop's answer names it (`acked_lost`). A
@@ -333,14 +334,36 @@ replay (this node's queue owns the replay or the refusal). A parked answer
 of a request id the drop refused is settled with the refusal, and any parked
 answer is what the store says when it is released, never a snapshot.
 
-**Two cases lose changes without naming them.** They need a second failure around the
-drop. (1) The node that ran `drop-held` is gone for good right after the log has the
-drop. It had taken along changes that build on the lost one and had not run them again
-yet. Confirmed ones among these are gone, and no node lists them. (2) The root loses its
-power, gives journal numbers again, runs `drop-held`, and is then gone for good. A backup
-can still have an older copy of a change that the drop took along, and put it in the log
-in place of the one that was run again. Until these are cured, run `drop-held` only if
-every node is up and stays up, and back up the files of the affected directory first.
+**What the drop took out.** Changes that build on the lost one are rolled back with it. The
+node that ran `drop-held` runs them again, and makes the conflict copy of the lost write (a
+writer that is another node makes its own). If it is gone for good before that:
+
+- The changes are missing. Every node lists them (`constellation kept-aside`) and logs an
+  ERROR: with their content where it had a copy, otherwise by their request alone ("this
+  node has no copy of the change, another may list it"). Look at all nodes.
+- Until then a node with a copy doesn't leave: `leave` says which node has to run the change again.
+  Start that node. If it is gone for good, a write on another node has that one take over, and the
+  change is listed; for the holder of a stream, read
+  [Lost nodes](delegations.md#lost-nodes).
+- The conflict copy is missing too, also where a later write to the same file has all its
+  content. Its request is listed the same way.
+
+This can also show after a mere restart of that node, if another one takes over before it is
+done. The entries go by themselves once it is. Two kinds stay until you remove them
+(`constellation kept-aside --settled`):
+
+- Marked as refused: the later root refused the change, for example because the name was
+  taken by then. It can also be the lost write itself, whose copy was made: a node can't tell
+  if the list of the file's chunks is stored as an object of its own.
+- Marked `may have run again since`: the node was away for longer than the log keeps outcomes
+  (15 minutes by default). Compare with the file before you repeat such a change, or
+  you put older content over newer.
+
+**One case can bring back an older state without saying so.** The root loses its power, gives
+journal numbers again, runs `drop-held`, and is then gone for good. A backup can still have
+an older copy of a change that the drop took along, and put it in the log in place of the
+one that was run again. Until this is cured, run `drop-held` only if every node is up and
+stays up, and back up the files of the affected directory first.
 
 All nodes must run a version that knows `DropHeldSpans` before `drop-held` is used: an
 older one stops at the segment, and there is no way back to it after that.

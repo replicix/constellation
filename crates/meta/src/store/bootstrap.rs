@@ -749,6 +749,8 @@ impl Meta {
         // (First what its drops took back: a settled row goes, and with it the only
         // name of the content this node may still have.)
         crate::store::dropped::adopt_drops_tx(&mut tx, self, &side_snap, side)?;
+        // (A copy of a dropped change goes as one, before the log's word settles its row.)
+        crate::store::dropped::hole_dropped_tx(&mut tx, self)?;
         // ... and the member copies already here are judged by it.
         crate::store::member::drop_settled_rows_tx(&mut tx, self)?;
         let side_pos = crate::store::applied_pos_at(&side_snap, &side.local)?;
@@ -757,6 +759,7 @@ impl Meta {
         // The reset moved this node's acknowledged rows the rebuilt log lacks
         // to member copies and held reads of their keys (ADR-57); a row the
         // log carries (the facts adopted above) is not rolled back for good.
+        crate::store::dropped::hole_dropped_tx(&mut tx, self)?;
         crate::store::member::drop_settled_rows_tx(&mut tx, self)?;
         // ADR-43 (review S-1): what the rebuilt log holds of each
         // generation's stream and the cut of each end it carries
@@ -834,6 +837,7 @@ impl Meta {
                 v.to_vec(),
             );
         }
+        crate::store::dropped::hole_streamed_tx(&mut tx, self)?;
         tx.insert(
             &self.local,
             KV_USAGE_BYTES.as_bytes().to_vec(),
@@ -873,6 +877,11 @@ impl Meta {
             self.read_generation_seeds(&side_table, self.speculatively_ended_generations()?)
         });
         self.seed_session_generations(seeds);
+        // (Now that the floors are committed: they say which outcomes may be trimmed. What
+        // fails here is done by the next segment or start.)
+        if let Err(error) = self.expect_outcomes_of_drops() {
+            tracing::warn!(%error, "what the log's drops took out is not judged yet");
+        }
         Ok(())
     }
 }

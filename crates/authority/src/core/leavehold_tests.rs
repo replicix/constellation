@@ -993,6 +993,114 @@ fn a_leaving_backup_of_a_delegate_waits_for_the_streams_rows() {
     }
 }
 
+/// The log's segment `seq` of `epoch`, with the numbers of its rows.
+fn numbered(
+    h: &mut Harness,
+    (seq, epoch): (u64, u64),
+    streams: &[(u64, u64)],
+    records: &[LogRecord],
+) -> Vec<Action> {
+    let rows: Vec<u64> = (1_000 * seq..).take(records.len()).collect();
+    Replica::apply_segment(&h.meta, seq, epoch, 0, &rows, streams, records).unwrap();
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    out
+}
+
+/// A change of node 3 whose request a drop names, with this node's copy of it: a row of the
+/// root's journal, or of node 3's stream.
+fn dropped_copy(h: &mut Harness, of_stream: bool) -> Vec<LogRecord> {
+    let mut tx = stream_tx(1);
+    tx.records.insert(
+        0,
+        LogRecord::Create {
+            parent: ROOT_INO,
+            name: "taken".into(),
+            ino: (3 << 40) | 9,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        },
+    );
+    let (rid, records) = (tx.rid, tx.records.clone());
+    let number = if of_stream {
+        h.meta.deleg_backup_append(7, 0, &[tx]).unwrap();
+        ((1 << 62) + 7, 1)
+    } else {
+        let row = constellation_meta::BackupTx {
+            first: 1,
+            last: 2,
+            records: records.clone(),
+            origin: (0, 0),
+        };
+        h.meta.backup_append(1, &[row]).unwrap();
+        (1, 1)
+    };
+    let drop = LogRecord::DropHeld {
+        ino: 9,
+        chunks: Vec::new(),
+        rolled_back: vec![(number, rid)],
+        fills: Vec::new(),
+        queued: Vec::new(),
+    };
+    let streams: &[_] = if of_stream { &[(7, 1)] } else { &[] };
+    numbered(h, (3, 1), streams, &[group(2, &[]), drop]);
+    records
+}
+
+/// A drop took a change out, and this node has a copy. The node that is to run it again is off:
+/// the leave waits, and says which node to start. It ends once the log has the change, a
+/// refusal (the requester did not come back, so the dropper settled the request), or, if the
+/// dropper is gone for good, a later root's epoch: then the copy is kept aside.
+#[test]
+fn a_leave_names_the_node_that_is_to_run_a_dropped_change_again() {
+    for of_stream in [false, true] {
+        for end in ["run again", "abandoned", "another root"] {
+            let mut h = over_a_backed_stream(4);
+            h.core.lease.last_seen = Some(lease_of(1, 1, h.now.0 + 10_000));
+            let records = dropped_copy(&mut h, of_stream);
+            let out = release_grants(&mut h, 5);
+            let mut out = root_knows(&mut h, &out);
+            out.extend(leave_tick(&mut h, 500));
+            let what = format!("of a stream: {of_stream}, {end}");
+            assert_eq!(control_answer(&out, 5), None, "{what}");
+            let on = h.core.deleg_view().leave_waits_on.unwrap_or_default();
+            let node = if of_stream {
+                "(node 3: start it"
+            } else {
+                "node 1, the root of lease epoch 1"
+            };
+            assert!(
+                on.contains(node) && on.contains("1 changes again"),
+                "{what}: {on}"
+            );
+            assert_eq!(on.contains("Lost nodes"), of_stream, "{what}: {on}");
+
+            let rid = stream_tx(1).rid.unwrap();
+            let refused = LogRecord::Refused {
+                rid,
+                code: constellation_meta::ABANDONED_CODE,
+            };
+            let ended = LogRecord::DelegateNodeEnded {
+                node: 3,
+                gen: 7,
+                through: 1,
+            };
+            let (epoch, segment, kept) = match end {
+                "run again" => (1, records, 0),
+                "abandoned" => (1, vec![refused], 1),
+                _ => (2, vec![ended], 1),
+            };
+            let mut out = numbered(&mut h, (4, epoch), &[], &segment);
+            out.extend(leave_tick(&mut h, 500));
+            let on = h.core.deleg_view().leave_waits_on;
+            assert_eq!(control_answer(&out, 5), Some(Ok(())), "{what}: {on:?}");
+            assert_eq!(h.meta.kept_changes_count().unwrap(), kept, "{what}");
+        }
+    }
+}
+
 /// A leave that ran out of time: the backup answers its delegate again.
 #[test]
 fn a_backup_of_a_delegate_whose_leave_failed_answers_again() {

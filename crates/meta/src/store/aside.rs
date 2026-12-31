@@ -188,7 +188,47 @@ pub(crate) fn judge_tx(
             &none
         }
     };
-    keep_tx(tx, meta, epoch, row, now)
+    keep_tx(tx, meta, epoch, row, now, false)
+}
+
+/// Keep `row`, which a drop took along, and which nobody ran again, or whose request was
+/// refused then (`now`).
+pub(crate) fn keep_along_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    row: &MemberTx,
+    now: &Now,
+) -> Result<(), MetaError> {
+    keep_tx(tx, meta, epoch, row, now, true)
+}
+
+/// Keep the request `rid` of a change that a drop took out, of which this node has no copy,
+/// and which nobody ran again: all that it can say.
+pub(crate) fn keep_request_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    rid: Rid,
+) -> Result<(), MetaError> {
+    // (0: it has no place. A copy with one takes its place in the list.)
+    let row = MemberTx::from_backup(BackupTx {
+        first: 0,
+        last: 0,
+        records: vec![LogRecord::Completed { rid }],
+        origin: (0, 0),
+    });
+    keep_tx(tx, meta, epoch, &row, &Now::default(), true)
+}
+
+/// Whether `row` is that of [`keep_request_tx`].
+fn is_request_only(row: &MemberTx) -> bool {
+    row.tx.first == 0 && matches!(row.tx.records[..], [LogRecord::Completed { .. }])
+}
+
+/// Whether `row` holds a change of which a client can have been told.
+pub(crate) fn could_be_missed(row: &MemberTx) -> bool {
+    row.tx.records.iter().any(users_change) && !row.class.is_archive()
 }
 
 /// A row of a delegate's stream that goes: kept (`aside`) unless the log has
@@ -199,6 +239,9 @@ pub(crate) fn judge_delegate_tx(
     gen: u64,
     t: &super::DelegateTx,
 ) -> Result<(), MetaError> {
+    if super::dropped::stream_row_goes_tx(tx, meta, gen, t)? {
+        return Ok(());
+    }
     let epoch = super::backup::deleg_epoch(gen);
     let says = drop_says_tx(&*tx, meta, epoch, (t.idx, t.idx), t.rid, &t.records)?;
     if says == DropSays::Nothing
@@ -208,19 +251,7 @@ pub(crate) fn judge_delegate_tx(
     {
         return Ok(());
     }
-    let mut records = t.records.clone();
-    if let Some(rid) = t.rid {
-        let done = LogRecord::Completed { rid };
-        if !records.contains(&done) {
-            records.push(done);
-        }
-    }
-    let row = MemberTx::from_backup(BackupTx {
-        first: t.idx,
-        last: t.idx,
-        records,
-        origin: (0, 0),
-    });
+    let row = MemberTx::from_delegate(t);
     // (The log's index also counts a position that a drop fills.)
     if says != DropSays::Nothing {
         return row_goes_tx(tx, meta, epoch, &row, says);
@@ -431,6 +462,14 @@ fn in_log_tx(
     })
 }
 
+/// Whether the log may have had an outcome of the row's change that is trimmed by now.
+fn may_be_in_log_tx(r: &impl Readable, meta: &Meta, row: &MemberTx) -> Result<bool, MetaError> {
+    match rids(row).next() {
+        Some(rid) => meta.outcome_trimmed_tx(r, rid),
+        None => Ok(false),
+    }
+}
+
 /// Whether the row's change has a request, and the log neither has an outcome of it nor retired
 /// the row.
 pub(crate) fn log_lacks_tx(
@@ -452,29 +491,30 @@ fn keep_tx(
     epoch: u64,
     row: &MemberTx,
     now: &Now,
+    along: bool,
 ) -> Result<(), MetaError> {
-    if !row.tx.records.iter().any(users_change) || row.class.is_archive() {
+    if !could_be_missed(row) && !is_request_only(row) {
         return Ok(());
     }
-    let log = in_log_tx(&*tx, meta, epoch, row, now, false)?;
+    let log = in_log_tx(&*tx, meta, epoch, row, now, along)?;
     if log == InLog::Carried {
         return Ok(());
     }
     let key = key(epoch, row)?;
     if let Some(rid) = rids(row).next() {
-        if !one_entry_per_request_tx(tx, meta, rid, row.tx.first)? {
+        if !one_entry_per_request_tx(tx, meta, rid, row)? {
             return Ok(());
         }
     }
     if tx.get(&meta.kept_aside, &key)?.is_some() {
         return Ok(());
     }
-    let despite_drop = row_says_tx(&*tx, meta, epoch, row)? == DropSays::AnotherChange;
+    let another = row_says_tx(&*tx, meta, epoch, row)? == DropSays::AnotherChange;
     let entry = Entry {
         epoch,
         at_ms: now_ms(),
         refused: log == InLog::Refused,
-        despite_drop,
+        despite_drop: another || along,
         row: row.clone(),
     };
     let stored = postcard::to_allocvec(&entry)?;
@@ -488,7 +528,30 @@ fn keep_tx(
         meta.open_aside_rids.lock().unwrap().extend(rids(row));
     }
     meta.note_aside_size(1, size);
-    if despite_drop {
+    if along {
+        let what = meta
+            .entry_changes(&entry, &made_by(&row.tx.records))
+            .join(", ");
+        if may_be_in_log_tx(&*tx, meta, row)? {
+            tracing::warn!(
+                epoch,
+                first = row.tx.first,
+                what,
+                "`repair drop-held` took this change out. It may have run again since: the log \
+                 no longer says. It is kept aside: compare it with the file"
+            );
+        } else {
+            tracing::error!(
+                epoch,
+                first = row.tx.first,
+                what,
+                "`repair drop-held` took this change out, and the node that was to run it again, \
+                 or to copy what was lost, is gone or has not done so yet. It is listed by \
+                 `constellation kept-aside`"
+            );
+        }
+    }
+    if another {
         meta.numbers_reused.fetch_add(1, Ordering::Relaxed);
         tracing::error!(
             epoch,
@@ -520,12 +583,13 @@ const REQUEST_PREFIX: &[u8] = b"aside_request/";
 
 /// One change is listed once, however it came here: from a copy that has its
 /// place (`first`), and from the replay queue, which has none. The one with the
-/// place stays. `false`: the change to be kept is listed already.
+/// place stays, and a request alone ([`keep_request_tx`]) gives way to every copy of
+/// its change. `false`: the change to be kept is listed already.
 fn one_entry_per_request_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
     rid: Rid,
-    first: u64,
+    row: &MemberTx,
 ) -> Result<bool, MetaError> {
     let Some(at) = tx.get(&meta.local, request_key(rid))? else {
         return Ok(true);
@@ -534,10 +598,11 @@ fn one_entry_per_request_tx(
         return Ok(true);
     };
     meta.aside_entry_reads.fetch_add(1, Ordering::Relaxed);
-    if first == 0 {
+    let entry: Entry = crate::record::from_bytes_exact(&there)?;
+    let gives_way = is_request_only(&entry.row) && !is_request_only(row);
+    if row.tx.first == 0 && !gives_way {
         return Ok(false);
     }
-    let entry: Entry = crate::record::from_bytes_exact(&there)?;
     if entry.row.tx.first == 0 {
         remove_entry_tx(tx, meta, &at, &entry, there.len() as u64)?;
     }
@@ -646,6 +711,10 @@ pub(crate) fn note_answered_tx(
                 gone.push((k.to_vec(), v.len() as u64, entry));
                 continue;
             }
+            // (There is nothing to do again from a request alone.)
+            InLog::Refused if is_request_only(&entry.row) => {
+                gone.push((k.to_vec(), v.len() as u64, entry));
+            }
             InLog::Refused => {
                 entry.refused = true;
                 changed.push((k.to_vec(), entry));
@@ -695,10 +764,12 @@ fn warn_size(bytes: u64) {
 }
 
 impl Meta {
-    /// The requests of the rows kept aside.
+    /// The requests of the rows kept aside. (Not of one that is a request alone: it is named,
+    /// but its change is not kept.)
     #[cfg(any(test, feature = "test-util"))]
     pub fn aside_rids_for_tests(&self) -> Result<std::collections::HashSet<Rid>, MetaError> {
         Ok((self.kept_aside_entries()?.iter())
+            .filter(|(_, e)| !is_request_only(&e.row))
             .flat_map(|(_, e)| rids(&e.row))
             .collect())
     }
@@ -956,6 +1027,13 @@ impl Meta {
         Ok(self.kept_aside_entries()?.len() as u64)
     }
 
+    /// Those of them that have the change itself, not its request alone ([`keep_request_tx`]).
+    pub fn kept_changes_count(&self) -> Result<u64, MetaError> {
+        let entries = self.kept_aside_entries()?;
+        let changes = entries.iter().filter(|(_, e)| !is_request_only(&e.row));
+        Ok(changes.count() as u64)
+    }
+
     /// The records of the entry `id` names.
     pub fn kept_aside_records(&self, id: &str) -> Result<Option<Vec<LogRecord>>, MetaError> {
         let entries = self.kept_aside_entries()?;
@@ -977,8 +1055,27 @@ impl Meta {
 
     /// What `entry` does, for a person.
     pub(super) fn changes_named(&self, entry: &Entry) -> Vec<String> {
-        let records = &entry.row.tx.records;
-        self.aside_changes(records, &made_by(records))
+        self.entry_changes(entry, &made_by(&entry.row.tx.records))
+    }
+
+    fn entry_changes(&self, entry: &Entry, made: &Made) -> Vec<String> {
+        let row = &entry.row;
+        let mut changes = match row.tx.records[..] {
+            [LogRecord::Completed { rid }] if is_request_only(row) => vec![format!(
+                "request {} of node {}, taken out by `repair drop-held`: this node has no copy of \
+                 the change, another may list it",
+                rid.seq, rid.node
+            )],
+            _ => self.aside_changes(&row.tx.records, made),
+        };
+        // (Unreadable: said below the list, by whoever reads the log's outcomes.)
+        if entry.despite_drop
+            && !entry.refused
+            && may_be_in_log_tx(&self.db.read_tx(), self, row).unwrap_or(true)
+        {
+            changes.push("[may have run again since: compare before you repeat it]".into());
+        }
+        changes
     }
 
     fn shown(&self, key: &[u8], e: &Entry, made: &Made) -> Result<KeptAside, MetaError> {
@@ -990,7 +1087,7 @@ impl Meta {
             last: e.row.tx.last,
             at_ms: e.at_ms,
             refused: e.refused,
-            changes: self.aside_changes(&e.row.tx.records, made),
+            changes: self.entry_changes(e, made),
             origin: rids(&e.row).next().map(|rid| rid.node),
             size,
         })
@@ -1002,7 +1099,7 @@ impl Meta {
         let entries = self.kept_aside_entries()?;
         let made = made_by(entries.iter().flat_map(|(_, e)| &e.row.tx.records));
         let lines = entries.iter().take(limit).map(|(k, e)| {
-            let changes = self.aside_changes(&e.row.tx.records, &made);
+            let changes = self.entry_changes(e, &made);
             format!("{}: {}", id_of(k), changes.join(", "))
         });
         Ok((entries.len() as u64, lines.collect()))

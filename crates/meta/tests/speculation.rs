@@ -2234,6 +2234,121 @@ fn a_dropped_write_of_a_streams_holder_is_queued() {
     kept_until_refused(&meta, &write, 3);
 }
 
+/// The root's drop of another file takes along a confirmed change of this node's stream. The root
+/// is gone for good before it runs it again: the holder of the stream, and its backup, which
+/// both had the change, name it once a later root's log has no outcome of it, and not if it has.
+/// Fails before: both let it go without a word.
+#[test]
+fn a_change_of_a_stream_that_the_roots_drop_took_along_is_named() {
+    a_change_that_the_roots_drop_took_is_named(false);
+}
+
+/// The same at the backup of the stream.
+#[test]
+fn a_change_of_a_stream_that_the_roots_drop_took_along_is_named_by_its_backup() {
+    a_change_that_the_roots_drop_took_is_named(true);
+}
+
+fn a_change_that_the_roots_drop_took_is_named(backup: bool) {
+    const STREAM: u64 = 5;
+    let drop = LogRecord::DropHeld {
+        ino: ino(91),
+        chunks: vec![replicix_chunkfmt::ChunkHash::of(b"other")],
+        rolled_back: vec![((1, 2), Some(rid(31)))],
+        fills: vec![(STREAM, 1)],
+        queued: Vec::new(),
+    };
+    for run_again in [false, true] {
+        let meta = Meta::open_in_memory().unwrap();
+        let (write, records) = write_of_a(&meta);
+        if backup {
+            let row = constellation_meta::DelegateTx {
+                idx: 1,
+                rid: Some(rid(31)),
+                records: records[..1].to_vec(),
+                deps: Position::ZERO,
+            };
+            meta.deleg_backup_append(STREAM, 0, &[row]).unwrap();
+        } else {
+            let (tag, now) = (Default::default(), Now::same(0));
+            meta.delegate_execute(&write, Some(rid(31)), STREAM, Position::ZERO, &tag, now)
+                .unwrap();
+        }
+        apply(&meta, 2, 1, std::slice::from_ref(&drop));
+        assert_eq!(meta.kept_aside_count().unwrap(), 0, "too early");
+        let done = if run_again { rid(31) } else { rid(32) };
+        apply(&meta, 3, 3, &[records[0].clone(), completed(done)]);
+        if backup {
+            meta.deleg_backup_clear(STREAM).unwrap();
+        }
+        let named = u64::from(!run_again);
+        let what = format!("backup {backup}, run again {run_again}");
+        assert_eq!(meta.kept_aside_count().unwrap(), named, "{what}");
+        // (With its content, not the request alone.)
+        let kept = meta.aside_rids_for_tests().unwrap();
+        assert_eq!(kept.contains(&rid(31)), !run_again, "{what}");
+    }
+}
+
+/// This node has no copy of a change that a drop took out. A later root (or the same one) runs it
+/// again and confirms it here, and is gone too. Its row gives this node the change: one entry is
+/// left, with the content, whether the log has refused the request by then or does it later.
+/// Fails before: the copy was taken for one from before the drop, and the request alone kept the
+/// content out besides.
+#[test]
+fn a_copy_that_comes_later_takes_the_place_of_the_request_alone() {
+    let refusal = || {
+        let code = constellation_types::Code::Exists;
+        [LogRecord::Refused { rid: rid(31), code }]
+    };
+    for (later_root, refused_first) in [(true, false), (true, true), (false, false)] {
+        let what = format!("later root {later_root}, refused first {refused_first}");
+        let meta = Meta::open_in_memory().unwrap();
+        let drop = LogRecord::DropHeld {
+            ino: ino(91),
+            chunks: vec![replicix_chunkfmt::ChunkHash::of(b"other")],
+            rolled_back: vec![((1, 2), Some(rid(31)))],
+            fills: Vec::new(),
+            queued: Vec::new(),
+        };
+        apply(&meta, 1, 1, &[drop]);
+        if later_root {
+            apply(&meta, 2, 2, &[create("b", ino(92), 10), completed(rid(32))]);
+        }
+        let listed = meta.kept_aside_count().unwrap();
+        assert_eq!(listed, u64::from(later_root), "{what}: the request");
+        assert_eq!(meta.kept_changes_count().unwrap(), 0, "{what}");
+
+        let again = [create("a", ino(90), 10), completed(rid(31))];
+        meta.install_streamed_committed(2, HOLDER, 5, 6, &again, true, (0, 0))
+            .unwrap();
+        meta.strand_for_takeover(3, &[], None).unwrap();
+        let queued = meta.pending_replays().unwrap();
+        assert_eq!((queued.len(), queued[0].rid), (1, rid(31)), "{what}: setup");
+        if refused_first {
+            apply(&meta, 3, 3, &refusal());
+        }
+        meta.forget_replay(queued[0].queue_seq).unwrap();
+        if !later_root {
+            assert_eq!(meta.held_for_others().unwrap().total(), 1, "{what}");
+            apply(&meta, 2, 3, &[create("b", ino(92), 10), completed(rid(32))]);
+        }
+        let kept = meta.kept_aside().unwrap();
+        assert_eq!(kept.len(), 1, "{what}: {kept:?}");
+        let records = meta.kept_aside_records(&kept[0].id).unwrap().unwrap();
+        assert_eq!(records, again, "{what}");
+
+        if !refused_first {
+            apply(&meta, 3, 3, &refusal());
+        }
+        let kept = meta.kept_aside().unwrap();
+        assert!(
+            matches!(&kept[..], [one] if one.refused),
+            "{what}: {kept:?}"
+        );
+    }
+}
+
 /// The writer holds the change as the holder of a tenure that ended, and in its
 /// queue, and its log is rebuilt in the middle: it is queued once. Fails before: with
 /// the log rebuilt, the write was gone.
