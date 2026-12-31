@@ -4600,8 +4600,9 @@ pub fn acks_the_named_row(named: &BTreeMap<Rid, BTreeSet<(u64, u64)>>, ack: &Ack
 
 /// ADR-59 part B: of [`drop_named_rids`], those the log ends with neither a
 /// `Refused` nor a `Completed` of: a decision whose effect no one applied (its
-/// dropper died with the record in the log), the maintainer-accepted residual,
-/// reported with the rids.
+/// dropper died with the record in the log). A node that runs has to list each, or to run
+/// it again (`dropped_and_not_listed`), with its content if one had a copy
+/// (`dropped_content_not_listed`).
 pub fn drop_decided_unapplied(log: &super::check::Oracle) -> BTreeSet<Rid> {
     let refused: HashSet<Rid> = log
         .unfenced

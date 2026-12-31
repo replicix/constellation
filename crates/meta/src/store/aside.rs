@@ -774,6 +774,16 @@ impl Meta {
             .collect())
     }
 
+    /// The requests that this node lists as neither executed nor refused, also those of which it
+    /// has no more than the request.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn named_missing_for_tests(&self) -> Result<std::collections::HashSet<Rid>, MetaError> {
+        Ok((self.kept_aside_entries()?.iter())
+            .filter(|(_, e)| !e.refused)
+            .flat_map(|(_, e)| rids(&e.row))
+            .collect())
+    }
+
     /// The requests a row of which is still stored for what it was: in the
     /// journal, in a tail or a copy, or queued to run again.
     #[cfg(any(test, feature = "test-util"))]

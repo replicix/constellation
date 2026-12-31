@@ -855,6 +855,12 @@ impl Meta {
         Ok(there.map(|(first, numbers)| (first, numbers.last)))
     }
 
+    /// Whether this node has a drop from the log.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn knows_a_drop_for_tests(&self) -> Result<bool, MetaError> {
+        Ok(self.db.read_tx().prefix(&self.local, DROP).next().is_some())
+    }
+
     /// The changes that a drop took out here, of this node's copies, since it was opened.
     #[cfg(any(test, feature = "test-util"))]
     pub fn dropped_copies_for_tests(&self) -> HashSet<Rid> {

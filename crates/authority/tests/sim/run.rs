@@ -334,6 +334,10 @@ pub enum FaultKind {
         within_ms: u64,
         restart_ms: Option<u64>,
     },
+    /// Kill the lease holder that ran `repair drop-held` for good, once another node has the drop
+    /// from the log (waiting up to `within_ms`): what it took out may not have run again yet. It
+    /// is started again only if nobody can take over without it.
+    CrashDropper { within_ms: u64 },
     /// Once the holder `node` has sealed its own epoch for a claimant (waiting up to
     /// `within_ms`): crash every other node, back after `restart_ms`, so that no claim
     /// uses the rows it gave and `node` can take its lease again.
@@ -6863,6 +6867,66 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             ))
             .await;
         }
+        FaultKind::CrashDropper { within_ms } => {
+            let up = || {
+                let ids = cluster.ids().into_iter();
+                ids.filter(|id| cluster.get(*id).alive())
+            };
+            let holder = || async {
+                let lease = read_lease(&cluster.env.bucket).await;
+                lease.and_then(|lease| up().find(|id| *id == lease.holder))
+            };
+            let mut dropper = None;
+            for _ in 0..within_ms {
+                let heard = |id| cluster.get(id).meta.knows_a_drop_for_tests().unwrap();
+                // (A node that lost the lease before its drop was in the log dropped nothing.)
+                dropper = holder().await.filter(|id| {
+                    let stats = cluster.get(*id).view().stats;
+                    stats.drops_decided > 0
+                        && stats.drops_applied > 0
+                        && up().any(|other| other != *id && heard(other))
+                });
+                if dropper.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let Some(node) = dropper else {
+                note(format!("t={} crash-dropper: nobody dropped", fault.at_ms));
+                return;
+            };
+            let kind = FaultKind::CrashNode {
+                node,
+                restart_ms: None,
+                keep_journal: true,
+            };
+            note(format!(
+                "t={} the log has the drop of node {node}: kill it for good",
+                cluster.env.clock.elapsed_ms()
+            ));
+            Box::pin(run_fault(
+                cluster.clone(),
+                ScheduledFault { at_ms: 0, kind },
+                log.clone(),
+            ))
+            .await;
+            // Only this node may have the last rows of its lease. A claim waits for it then, and
+            // says that it is to be started again.
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if holder().await.is_some() {
+                    return;
+                }
+            }
+            eprintln!("SWEEP-DROPPER nobody can take over from node {node}: start it again");
+            note(format!(
+                "t={} nobody can take over from node {node}: start it again",
+                cluster.env.clock.elapsed_ms()
+            ));
+            cluster.host_resumed(node).await;
+            let meta = cluster.get(node).meta.clone();
+            cluster.restart(node, Some(meta));
+        }
         FaultKind::CrashPeersWhenSealed {
             node,
             within_ms,
@@ -11671,11 +11735,58 @@ async fn run_inner(
     // Last, so that every older oracle reports first.
     if converged_checkable {
         let (mut stored, mut aside) = (HashSet::new(), HashSet::new());
+        // What the nodes that run list, or will run again: one of them is enough. (Not what lies
+        // in a tail or a copy: nobody is told of that. Nor in a journal: at rest, a row there that
+        // has not shipped is a fault of its own. And nobody can ask a node that is gone for good.)
+        let mut found = HashSet::new();
+        // The same, with the change itself and not its request alone; and the changes that a
+        // drop took out of a copy of theirs.
+        let (mut content, mut copies) = (HashSet::new(), HashSet::new());
         for id in cluster.ids() {
-            let meta = &cluster.get(id).meta;
+            let node = cluster.get(id);
+            let meta = &node.meta;
             let read = |e| format!("node {id:?}: reading what it stores: {e}");
             stored.extend(meta.stored_rids_for_tests().map_err(read)?);
-            aside.extend(meta.aside_rids_for_tests().map_err(read)?);
+            let kept = meta.aside_rids_for_tests().map_err(read)?;
+            aside.extend(kept.iter().copied());
+            if !node.alive() {
+                continue;
+            }
+            content.extend(kept);
+            copies.extend(meta.dropped_copies_for_tests());
+            let missing = meta.named_missing_for_tests().map_err(read)?;
+            let wrong = missing.iter().filter(|rid| {
+                oracle.completed.contains_key(rid) || oracle.refused_at.contains_key(rid)
+            });
+            if let Some(rid) = wrong.min() {
+                return Err(format!(
+                    "named_though_in_log: node {id:?} lists {rid:?} as missing, and the log has \
+                     its outcome\n  faults: {:?}",
+                    report.faults
+                ));
+            }
+            found.extend(missing);
+            content.extend(meta.pending_replays().map_err(read)?.iter().map(|q| q.rid));
+            let refused = meta.replays_set_aside().map_err(read)?;
+            content.extend(refused.iter().map(|(rid, _, _)| *rid));
+        }
+        found.extend(content.iter().copied());
+        let open = super::oracle::drop_decided_unapplied(&oracle);
+        let bare = |rid: &&Rid| copies.contains(rid) && !content.contains(rid);
+        if let Some(rid) = open.iter().find(bare) {
+            return Err(format!(
+                "dropped_content_not_listed: a drop took {rid:?} out, the log has no outcome, and \
+                 a node that runs had a copy: no node lists its content or will run it again\n  \
+                 faults: {:?}",
+                report.faults
+            ));
+        }
+        if let Some(rid) = open.iter().find(|rid| !found.contains(rid)) {
+            return Err(format!(
+                "dropped_and_not_listed: a drop took {rid:?} out, the log has no \
+                 outcome, and no node that runs lists it or will run it again\n  faults: {:?}",
+                report.faults
+            ));
         }
         let refused_replays = cluster.env.refused_replays.lock().unwrap().clone();
         report.dropped = check::check_dropped_are_kept(

@@ -8770,6 +8770,24 @@ fn drop_held_chain_later_config() -> SimConfig {
     }
 }
 
+/// `drop-held-chain-backed`, and the root is gone for good as soon as the log has its drop: it may
+/// not have run again what the drop took along. The backup confirmed these changes, so whoever
+/// is left has to run them again or to list them (`dropped_and_not_listed`). In 14 of the first 200
+/// seeds only the killed root had the last rows of its lease: the takeover waits for it then, as it
+/// does without a drop, and the root is started again.
+///
+/// Not in the regular sweep yet: seeds 93 and 160 are red (`tail_claim_short`), and nothing is lost
+/// there. The claim of the next root names a number that the drop took out, the check takes it for
+/// missing, and `kept-aside` lists that very number.
+fn drop_held_chain_dropper_dies_config() -> SimConfig {
+    let mut c = drop_held_chain_backed_config();
+    c.faults.push(ScheduledFault {
+        at_ms: 1_900,
+        kind: FaultKind::CrashDropper { within_ms: 20_000 },
+    });
+    c
+}
+
 /// `drop-held-chain-backed` on the seeds that failed on `aa8466f9`
 /// without the lease-read knob (the defects of the drop on a backed root,
 /// one commit each): every seed passes.
@@ -10734,6 +10752,7 @@ fn base_config(label: &str) -> SimConfig {
         "drop-held-chain-requester-dies" => drop_held_chain_requester_dies_config(),
         "drop-held-chain-backed" => drop_held_chain_backed_config(),
         "drop-held-chain-later" => drop_held_chain_later_config(),
+        "drop-held-chain-dropper-dies" => drop_held_chain_dropper_dies_config(),
         "flex-tight" => flex_tight_config(),
         "late-proposal" => late_proposal_config(2, sim::epochs::OtherProposal::LateActive),
         "late-proposal-3" => late_proposal_config(3, sim::epochs::OtherProposal::LateActive),
@@ -20259,7 +20278,10 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
             lost_chunk_late(cfg)
         }
         // The same again and again, over more names, and the operator drops after 2 s:
-        // many drops in the root's own stream.
+        // many drops in the root's own stream. Known red under `far-root-writes` with
+        // `AUTHORITY_SIM_LEASE_READS=0:0:800:1000`: seeds 131 and 168. A change that was sent to
+        // the sequencer before the drop may neither be sent again (ADR-152) nor run under its
+        // node's own grant (ADR-54/55), and waits for good. It is so without the cure of the drop too.
         "lost-chunk-often" => {
             assert!(cfg.ops_per_client > 0, "{NO_CHUNK_TO_LOSE}");
             let mut faults = cfg.faults.clone();
