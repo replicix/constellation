@@ -2,6 +2,7 @@
 //! `Engine::start` itself, on a bucket in a local directory.
 
 use crate::{Engine, EngineConfig, EngineProfile, P2pMode};
+use constellation_fs_core::types::ROOT_INO;
 use constellation_meta::Meta;
 use constellation_platform::HostServices;
 use constellation_store_s3::{ChunkStore, FsMeta};
@@ -346,6 +347,98 @@ fn a_refused_start_changes_nothing_in_the_bucket() {
     let repair = crate::mount_record::reassert(store, &info, &dir);
     let err = format!("{:#}", f.rt.block_on(repair).unwrap_err());
     assert!(err.contains("retired"), "nor is it repaired: {err}");
+}
+
+/// A start that refuses a retired node writes nothing to its directory first:
+/// its files and the rows of its store are as they were. (Fails before: the
+/// start dropped the scratch files, then refused.)
+#[test]
+fn a_retired_nodes_directory_is_refused_as_it_was() {
+    let f = Fixture::new();
+    f.run("state");
+    let meta = f.closed("state");
+    let ino = meta.allocate_ino(ROOT_INO).unwrap();
+    meta.scratch_create(ROOT_INO, "private", ino, 0o600, 0, 0)
+        .unwrap();
+    drop(meta);
+    let id = f.node_id("state");
+    f.rt.block_on(constellation_store_s3::leave_node(f.store(), id))
+        .unwrap();
+
+    let before = directory(&f, "state");
+    let err = f.refused("state");
+    assert!(err.contains("is retired in the registry"), "{err}");
+    assert_eq!(
+        directory(&f, "state"),
+        before,
+        "the directory changed: {err}"
+    );
+    assert!(f.closed("state").scratch_getattr(ino).unwrap().is_some());
+}
+
+/// The same directory on a host of another name: the node's record names the
+/// host that claimed the id, and no start asks which one that was.
+#[test]
+fn a_retired_nodes_directory_is_refused_under_another_host_name() {
+    let f = Fixture::new();
+    f.run("state");
+    let id = f.node_id("state");
+    let record = f.bucket().join(format!("nodes/{id:08x}.json"));
+    let mut info: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_ne!(info["hostname"], "elsewhere");
+    info["hostname"] = "elsewhere".into();
+    info["retired"] = true.into();
+    std::fs::write(&record, serde_json::to_vec(&info).unwrap()).unwrap();
+
+    let before = directory(&f, "state");
+    let err = f.refused("state");
+    assert!(err.contains("is retired in the registry"), "{err}");
+    assert_eq!(
+        directory(&f, "state"),
+        before,
+        "the directory changed: {err}"
+    );
+}
+
+/// With the bucket out of reach at the start, a retired node's directory is
+/// refused too, and left as it was. Once the bucket answers again it is refused
+/// as retired.
+#[test]
+fn a_retired_nodes_directory_is_refused_with_the_bucket_away() {
+    let f = Fixture::new();
+    f.run("state");
+    let id = f.node_id("state");
+    f.rt.block_on(constellation_store_s3::leave_node(f.store(), id))
+        .unwrap();
+    let before = directory(&f, "state");
+
+    let away = f.dir("bucket-away");
+    std::fs::rename(f.bucket(), &away).unwrap();
+    std::fs::write(f.bucket(), b"not a directory").unwrap();
+    let started = f.start(&f.rt, "state").map(drop);
+    std::fs::remove_file(f.bucket()).unwrap();
+    std::fs::rename(&away, f.bucket()).unwrap();
+    assert!(started.is_err(), "it started with the bucket away");
+    assert_eq!(directory(&f, "state"), before);
+
+    let err = f.refused("state");
+    assert!(err.contains("is retired in the registry"), "{err}");
+}
+
+/// What the state directory `dir` holds: every file but the store's own, and
+/// every row of the store.
+fn directory(
+    f: &Fixture,
+    dir: &str,
+) -> (
+    BTreeMap<PathBuf, Vec<u8>>,
+    BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>,
+) {
+    let rows = f.closed(dir).rows_for_tests().unwrap();
+    let mut outside = files(&f.dir(dir));
+    outside.retain(|path, _| !path.starts_with(f.dir(dir).join("meta.db")));
+    (outside, rows)
 }
 
 /// What `meta` says of its node and holds of it: every name of its root, what is not

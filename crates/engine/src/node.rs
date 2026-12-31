@@ -77,6 +77,17 @@ fn departed(meta: &Meta, why: String) -> anyhow::Error {
     anyhow::anyhow!("{why}\n{held}")
 }
 
+/// The refusal to start a node whose registry record is retired.
+fn retired(meta: &Meta, node: u64) -> anyhow::Error {
+    departed(
+        meta,
+        format!(
+            "node {node} is retired in the registry; use a fresh --state-dir to re-enroll under \
+             a new id"
+        ),
+    )
+}
+
 /// Everything that opens one node of one filesystem (plan 31 §4): what
 /// the daemon's `mount` flags and the registry say about it.
 pub struct EngineConfig {
@@ -760,6 +771,20 @@ impl Engine {
             phase(&on_phase, "checking whose state directory this is");
             let registry = store.inner().clone();
             rt.block_on(crate::mount_record::check(registry, &meta, &state_dir))?;
+            // A retired node is refused here, before the start changes the
+            // directory: it may be the only holder of what it has. (Not while a
+            // leave of its own is unsettled: the settling below notes its end.)
+            if let Some(node) = known_id {
+                if meta.kv_get(constellation_meta::LEAVE_UNSETTLED)?.is_none() {
+                    let registry = store.inner().clone();
+                    let record = rt
+                        .block_on(constellation_store_s3::get_node(registry, node))
+                        .with_context(|| format!("reading the registry record of node {node}"))?;
+                    if record.is_some_and(|info| info.retired) {
+                        return Err(retired(&meta, node));
+                    }
+                }
+            }
         }
         meta.serve_a_node()?;
         meta.scratch_purge_all()?;
@@ -831,15 +856,7 @@ impl Engine {
             None => {
                 return Err(crate::mount_record::not_registered(node_id, &state_dir));
             }
-            Some(info) if info.retired => {
-                return Err(departed(
-                    &meta,
-                    format!(
-                        "node {node_id} is retired in the registry; use a fresh --state-dir \
-                         to re-enroll under a new id"
-                    ),
-                ))
-            }
+            Some(info) if info.retired => return Err(retired(&meta, node_id)),
             Some(info) => (info.ro, info.claim),
         };
         // The registry has the mode since the id was claimed; it is recorded

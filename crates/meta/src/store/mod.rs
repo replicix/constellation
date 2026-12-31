@@ -1993,6 +1993,26 @@ impl Meta {
         Ok(())
     }
 
+    /// Tests only: every row of every keyspace, for a test that says a store was
+    /// left as it was. (Its files change at every open.)
+    #[cfg(any(test, feature = "test-util"))]
+    #[allow(clippy::type_complexity)]
+    pub fn rows_for_tests(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, MetaError> {
+        let snap = self.db.read_tx();
+        let mut out = std::collections::BTreeMap::new();
+        for name in self.db.inner().list_keyspace_names() {
+            let keyspace = self.db.keyspace(&name, KeyspaceCreateOptions::default)?;
+            let rows = snap
+                .iter(&keyspace)
+                .map(|g| g.into_inner().map(|(k, v)| (k.to_vec(), v.to_vec())))
+                .collect::<Result<Vec<_>, _>>()?;
+            out.insert(name.to_string(), rows);
+        }
+        Ok(out)
+    }
+
     /// Tests only: drop the store the way a power loss leaves it. Commits
     /// reach the OS but not the disk until [`Meta::sync`]: every journal
     /// goes back to its bytes at the last completed sync since
