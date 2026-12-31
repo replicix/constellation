@@ -2831,11 +2831,12 @@ impl Engine {
         self.shutdown_started.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::Relaxed);
         self.handing_off.store(true, Ordering::SeqCst);
-        let backlog = constellation_meta::MetaStore::journal_len(&*self.meta).unwrap_or(0);
-        let pending = self.meta.pending_upload_count().unwrap_or(0);
+        let backlog =
+            crate::held::count_or_unread(constellation_meta::MetaStore::journal_len(&*self.meta));
+        let pending = crate::held::count_or_unread(self.meta.pending_upload_count());
         tracing::info!(
-            journal_backlog = backlog,
-            pending_uploads = pending,
+            journal_backlog = %backlog,
+            pending_uploads = %pending,
             backups_holding = ?held,
             "stopping for a handoff on this state dir: the successor ships what is left"
         );
@@ -3255,11 +3256,12 @@ impl Engine {
             tracing::info!("node already left; skipping final drain");
             return Ok(());
         }
-        let pending = self.meta.pending_upload_count().unwrap_or(0);
-        let backlog = constellation_meta::MetaStore::journal_len(&*self.meta).unwrap_or(0);
+        let pending = crate::held::count_or_unread(self.meta.pending_upload_count());
+        let backlog =
+            crate::held::count_or_unread(constellation_meta::MetaStore::journal_len(&*self.meta));
         tracing::info!(
-            pending_uploads = pending,
-            journal_backlog = backlog,
+            pending_uploads = %pending,
+            journal_backlog = %backlog,
             "clean unmount drain starting"
         );
         while crate::fault::drain_held() {

@@ -515,6 +515,7 @@ impl Meta {
     }
 
     pub fn pending_upload_count(&self) -> Result<u64, MetaError> {
+        super::read_faults::check("pending upload count")?;
         self.pending_upload_count_at(&self.db.read_tx())
     }
 
@@ -1431,6 +1432,7 @@ impl Meta {
     }
 
     pub fn unmarked_journal_len(&self) -> Result<u64, MetaError> {
+        super::read_faults::check("unmarked journal count")?;
         let r = self.db.read_tx();
         crate::store::journal::unmarked_len(&r, &self.journal_ks, &self.reintegration)
     }

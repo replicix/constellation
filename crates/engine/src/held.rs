@@ -41,10 +41,25 @@ fn read_or_say<T: Default>(
     read: Result<T, MetaError>,
     not_read: &mut Vec<String>,
 ) -> T {
-    read.unwrap_or_else(|error| {
-        not_read.push(format!("{what}: {error}"));
-        T::default()
-    })
+    read_or_none(what, read, not_read).unwrap_or_default()
+}
+
+/// The same for a number: `null` in the report, never 0.
+pub(crate) fn read_or_none<T>(
+    what: &str,
+    read: Result<T, MetaError>,
+    not_read: &mut Vec<String>,
+) -> Option<T> {
+    read.inspect_err(|error| not_read.push(format!("{what}: {error}")))
+        .ok()
+}
+
+/// A count for a text or a log line, never 0 if it could not be read.
+pub fn count_or_unread(read: Result<u64, MetaError>) -> String {
+    match read {
+        Ok(count) => count.to_string(),
+        Err(error) => format!("an unreadable number of ({error})"),
+    }
 }
 
 /// `status.held.waiting`: the `ops` operations that wait for a change that is

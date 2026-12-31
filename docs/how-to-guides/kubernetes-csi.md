@@ -465,7 +465,8 @@ directory's `control.path`.
 would be lost with the engine's state: `nothing pending`, or what and how many
 (its own changes and chunks, changes that another node answered to its clients,
 copies it holds for other nodes), or `unknown` if that could not be read. The
-numbers are in `unshipped`.
+numbers are in `unshipped`. A number of the report that could not be read is `null`, never 0,
+and `held.not_read` has the error.
 `spool.journal_backlog` that keeps growing means the engine cannot ship to
 S3 (check `spool.last_ship_error`). `spool.conflicts` above 0 means two
 writers raced without a lease and is worth reporting.

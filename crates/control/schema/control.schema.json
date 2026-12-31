@@ -5008,7 +5008,7 @@
         },
         "not_read": {
           "default": [],
-          "description": "The lists of this section that could not be read, each as its name and\nthe error. An empty list named here does not say that there is nothing.",
+          "description": "What this report could not read, each as its name and the error: lists of this\nsection, and numbers of others, which are `null` then. An empty list named here\ndoes not say that there is nothing.",
           "items": {
             "type": "string"
           },
@@ -8546,13 +8546,16 @@
           "type": "boolean"
         },
         "stranded_records": {
+          "description": "`null`: it could not be read (`held.not_read` has the error).",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
-        "stranded_records",
         "conflicts_materialized",
         "in_progress"
       ],
@@ -11281,7 +11284,10 @@
           "description": "Plan 30 §M3b: this node's own journaled transactions captured as\nspeculation and not yet shipped (a holder's unshipped journal).\nUnlike `outstanding`, these do not stop a publish: the publisher\nsubstitutes their before-images.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "local_rolled_back": {
           "description": "Plan 30 §M3b: this node's own unshipped transactions rolled back\nbecause it was deposed (and queued for replay by rid), since start.",
@@ -11296,16 +11302,22 @@
           "type": "integer"
         },
         "outstanding": {
-          "description": "Outstanding shadows (accepted forwarded ops) and `Exists` hints not\nyet confirmed by the log. While non-zero this node does not publish\ncommits.",
+          "description": "Outstanding shadows (accepted forwarded ops) and `Exists` hints not\nyet confirmed by the log. While non-zero this node does not publish\ncommits. `null`, as `pending_replay` and `local`: it could not be read\n(`held.not_read` has the error).",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "pending_replay": {
           "description": "Changes that a takeover took back and that wait to run again.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "refused_settles_pending": {
           "default": 0,
@@ -11340,12 +11352,9 @@
         }
       },
       "required": [
-        "outstanding",
-        "pending_replay",
         "rolled_back",
         "stranded_replayed",
         "replay_conflicts",
-        "local",
         "local_rolled_back",
         "depositions",
         "epoch_markers",
@@ -11377,10 +11386,13 @@
           "type": "integer"
         },
         "journal_backlog": {
-          "description": "Journal records not yet shipped to S3.",
+          "description": "Journal records not yet shipped to S3. `null`: it could not be read\n(`held.not_read` has the error).",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "last_ship_error": {
           "description": "Last sync error, if the most recent round failed (S3 outage), or the log\nsegment that this node cannot read.",
@@ -11403,7 +11415,6 @@
         }
       },
       "required": [
-        "journal_backlog",
         "head_seq",
         "conflicts",
         "ship_rounds_completed",
@@ -11548,8 +11559,11 @@
           "type": "array"
         },
         "enrolled": {
-          "description": "Whether this node's registry record is present and not retired.\nFalse after a successful `leave`, or when an admin retired us.",
-          "type": "boolean"
+          "description": "Whether this node's registry record is present and not retired.\nFalse after a successful `leave`, or when an admin retired us.\n`null`: whether it left could not be read (`held.not_read` has the error).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "epoch": {
           "$ref": "#/$defs/EpochStatus",
@@ -11734,8 +11748,15 @@
           "description": "Retention pruning (plan 22). Default (no marked roots) leaves\nevery counter zero."
         },
         "quota": {
-          "$ref": "#/$defs/QuotaStatus",
-          "description": "Optional cluster-wide logical byte cap and current used bytes."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuotaStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional cluster-wide logical byte cap and current used bytes.\n`null`: it could not be read (`held.not_read` has the error)."
         },
         "readdir": {
           "$ref": "#/$defs/ReaddirStatus",
@@ -11835,7 +11856,6 @@
         "mounts",
         "node_id",
         "version",
-        "enrolled",
         "uptime_s",
         "spool",
         "cache",
@@ -11869,7 +11889,6 @@
         "replays_waiting_on_client",
         "own_s3",
         "inbox",
-        "quota",
         "gc",
         "atime",
         "prune",
@@ -13372,9 +13391,13 @@
           "type": "string"
         },
         "pending_uploads": {
+          "description": "`null`: it could not be read (`held.not_read` has the error).",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "remote_chunks_awaited": {
           "description": "Pending rows for chunks other nodes forwarded in a manifest while\nthey were still uploading there (`--write-mode back` on a\nnon-owner): what this node's ship waits for their reports on.\n`None`: they could not be read (`held.not_read` has the error).",
@@ -13410,7 +13433,6 @@
       "required": [
         "mode",
         "dirty_bytes",
-        "pending_uploads",
         "upload_concurrency",
         "remote_probe_enabled",
         "remote_probe_hit_rate",

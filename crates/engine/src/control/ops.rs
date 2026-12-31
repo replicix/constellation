@@ -677,6 +677,83 @@ pub(super) mod tests {
         assert!(not_read[0].starts_with("waiting: "), "{not_read:?}");
     }
 
+    /// A number of `status` that cannot be read is `null`, not 0 or a default, and
+    /// named with its error; nobody is told that nothing is pending.
+    #[test]
+    fn status_shows_no_number_that_it_could_not_read() {
+        use constellation_meta::MetaStore;
+        let f = fixture(&[&[]]);
+        // (The rows of the new filesystem are shipped.)
+        let rows = f.svc.meta.take_journal(100).unwrap();
+        f.svc.meta.ack_journal(rows.last().unwrap().0).unwrap();
+        // (Its journal is counted as stranded only then.)
+        f.svc.meta.kv_set("lease_lost", "1").unwrap();
+        const NUMBERS: [&str; 8] = [
+            "/writeback/pending_uploads",
+            "/spool/journal_backlog",
+            "/reintegration/stranded_records",
+            "/speculation/outstanding",
+            "/speculation/pending_replay",
+            "/speculation/local",
+            "/quota",
+            "/enrolled",
+        ];
+        let shown = || {
+            let status = serde_json::to_value(f.svc.node_status()).unwrap();
+            let number = |at: &&str| status.pointer(at).unwrap().is_null();
+            let null: Vec<_> = NUMBERS.into_iter().filter(|at| number(at)).collect();
+            let text = |at: &str| status.pointer(at).unwrap().to_string();
+            (null, text("/held/not_read"), text("/pending"))
+        };
+        let all_read = (vec![], "[]".to_string(), "\"nothing pending\"".to_string());
+        assert_eq!(shown(), all_read);
+        let mut wrong = Vec::new();
+        for (read, name, numbers) in [
+            ("pending upload count", "pending_uploads", &NUMBERS[..1]),
+            ("journal count", "journal_backlog", &NUMBERS[1..2]),
+            ("unmarked journal count", "stranded_records", &NUMBERS[2..3]),
+            ("speculation counts", "speculation", &NUMBERS[3..6]),
+            ("quota", "quota", &NUMBERS[6..7]),
+        ] {
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, u32::MAX);
+            let (null, not_read, pending) = shown();
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, 0);
+            let named = |text: &str| text.contains(&format!("{name}: "));
+            if null != numbers || !named(&not_read) || !named(&pending) {
+                wrong.push((read, null, not_read, pending));
+            }
+        }
+        // (The marks `left` and `lease_lost` are the same kind of read.)
+        constellation_meta::fail_reads_on_this_thread_for_tests("kv_get", 0, u32::MAX);
+        let (null, not_read, _) = shown();
+        constellation_meta::fail_reads_on_this_thread_for_tests("kv_get", 0, 0);
+        let named = not_read.contains("enrolled: ") && not_read.contains("stranded_records: ");
+        if null != ["/reintegration/stranded_records", "/enrolled"] || !named {
+            wrong.push(("kv_get", null, not_read, String::new()));
+        }
+        assert!(
+            wrong.is_empty(),
+            "(read, null, not_read, pending): {wrong:#?}"
+        );
+        assert_eq!(shown(), all_read);
+        // The list of prune policies does not call one "inert" for a quota nobody read.
+        let policy = b"lru(high=85%, low=70%)";
+        let name = constellation_meta::PRUNE_XATTR;
+        let mode = constellation_meta::SetXattrMode::Set;
+        f.svc.meta.set_xattr(1, name, policy, mode).unwrap();
+        let note = f.svc.prune_ls().unwrap().remove(0).note;
+        assert!(note.unwrap().starts_with("inert"));
+        constellation_meta::fail_reads_on_this_thread_for_tests("quota", 0, 1);
+        assert!(f
+            .svc
+            .prune_ls()
+            .unwrap_err()
+            .starts_with("reading the quota"));
+        // A mark that is read says what it says.
+        f.svc.meta.kv_set("left", "1").unwrap();
+        assert_eq!(f.svc.node_status().enrolled, Some(false));
+    }
+
     /// Before a node is stopped or removed, people read `node.status`: it shows
     /// what the journal does not have, too. A read that fails shows as unknown.
     #[test]
@@ -727,7 +804,7 @@ pub(super) mod tests {
             "not in S3 yet: 1 operation(s) another node answered"
         );
         assert_eq!(shown.unshipped.expect("read").awaiting_log, 1);
-        assert_eq!(shown.spool.journal_backlog, 0);
+        assert_eq!(shown.spool.journal_backlog, Some(0));
         // An operation in the replay queue counts, whoever will answer it.
         let queued = Rid { seq: 1, ..rid };
         let meta = &f.svc.meta;

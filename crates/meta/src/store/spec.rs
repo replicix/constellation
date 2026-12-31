@@ -11182,6 +11182,7 @@ impl Meta {
     }
 
     pub fn speculation_counts(&self) -> Result<SpeculationCounts, MetaError> {
+        read_faults::check("speculation counts")?;
         let r = self.db.read_tx();
         Ok(SpeculationCounts {
             outstanding: counter_get(&r, &self.local, KV_SPEC_LIVE_COUNT)?,

@@ -732,9 +732,10 @@ fn commit(node: &Arc<NodeRuntime>, started: Instant) -> Result<HandoffReport, Co
         node.mounts.lock().unwrap().remove(&t.id);
     }
     node.close_headless_view();
+    use constellation_engine::held::count_or_unread;
     let backlog = (
-        constellation_meta::MetaStore::journal_len(&**engine.meta()).unwrap_or(0),
-        engine.meta().pending_upload_count().unwrap_or(0),
+        count_or_unread(constellation_meta::MetaStore::journal_len(&**engine.meta())),
+        count_or_unread(engine.meta().pending_upload_count()),
     );
     let holding = match engine.stop_for_local_handoff() {
         Ok(holding) => holding,

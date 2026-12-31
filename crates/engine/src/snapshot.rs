@@ -428,7 +428,7 @@ impl SnapshotManager {
             bail!(
                 "snapshot path {path} (ino {ino}) is not in metadata commit {seq} yet \
                  (found kind {kind:?}, {} journal rows unshipped); retry",
-                self.meta.journal_len().unwrap_or(0)
+                crate::held::count_or_unread(self.meta.journal_len())
             );
         }
         let snapshot = SnapshotRoot { seq, root, ino };

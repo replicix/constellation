@@ -1701,6 +1701,7 @@ impl MetaStore for Meta {
     }
 
     fn quota(&self) -> Result<Option<u64>, MetaError> {
+        super::read_faults::check("quota")?;
         self.read_quota()
     }
 
@@ -2434,6 +2435,7 @@ impl MetaStore for Meta {
     }
 
     fn journal_len(&self) -> Result<u64, MetaError> {
+        super::read_faults::check("journal count")?;
         self.journal_len_at(&self.db.read_tx())
     }
 

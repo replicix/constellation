@@ -3920,6 +3920,25 @@ async fn attach_views(
     Ok(AttachOutcome::Attached)
 }
 
+/// What the daemon still ships, for whoever waits for its end.
+fn drain_left(status: &api::StatusReport) -> String {
+    let left = (
+        status.writeback.pending_uploads,
+        status.spool.journal_backlog,
+    );
+    match left {
+        (Some(0), Some(0)) => "shipping its last records and releasing its leases".into(),
+        (Some(uploads), Some(records)) => format!(
+            "{uploads} uploads ({}B) and {records} journal records left",
+            snapshot_cli::human_bytes(status.writeback.dirty_bytes)
+        ),
+        _ => format!(
+            "what is left could not be read ({})",
+            status.held.not_read.join(", ")
+        ),
+    }
+}
+
 /// The control socket the state dir's locator names, by identity (device
 /// and inode): a daemon that binds the same path anew has another one.
 fn socket_identity(state_dir: &Path) -> Option<(u64, u64)> {
@@ -4002,20 +4021,10 @@ async fn wait_for_daemon_exit(
         match status {
             Ok(status) => {
                 last_answer = Instant::now();
-                let pending = status.writeback.pending_uploads;
-                let backlog = status.spool.journal_backlog;
-                report(if pending > 0 || backlog > 0 {
-                    format!(
-                        "waiting for the daemon's clean-unmount drain: {pending} uploads ({}B) \
-                         and {backlog} journal records left ({elapsed}s)…",
-                        snapshot_cli::human_bytes(status.writeback.dirty_bytes)
-                    )
-                } else {
-                    format!(
-                        "waiting for the daemon's clean-unmount drain: shipping its last \
-                         records and releasing its leases ({elapsed}s)…"
-                    )
-                });
+                report(format!(
+                    "waiting for the daemon's clean-unmount drain: {} ({elapsed}s)…",
+                    drain_left(&status)
+                ));
             }
             Err(error) => {
                 let mute = last_answer.elapsed();
@@ -5869,6 +5878,32 @@ mod parse_byte_size_tests {
         st.streams[0].disk_only = true;
         assert!(render_sticky(&st)[0].contains("confirmed on this machine's disk only"));
         assert!(lines[1].contains("command"), "{}", lines[1]);
+    }
+
+    /// An unmount that waits must not read as nearly done on a number nobody read.
+    #[test]
+    fn the_wait_for_the_drain_says_what_it_could_not_read() {
+        let mut status = api::StatusReport::default();
+        status.held.not_read = vec!["pending_uploads: damaged".into()];
+        for (uploads, records, says) in [
+            (Some(0), Some(0), "shipping its last records"),
+            (
+                Some(2),
+                Some(0),
+                "2 uploads (0B) and 0 journal records left",
+            ),
+            (
+                None,
+                Some(0),
+                "could not be read (pending_uploads: damaged)",
+            ),
+            (Some(0), None, "could not be read"),
+        ] {
+            status.writeback.pending_uploads = uploads;
+            status.spool.journal_backlog = records;
+            let line = drain_left(&status);
+            assert!(line.contains(says), "{uploads:?} {records:?}: {line}");
+        }
     }
 
     #[test]

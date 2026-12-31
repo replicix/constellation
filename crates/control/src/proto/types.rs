@@ -977,7 +977,8 @@ pub struct StatusReport {
     pub version: String,
     /// Whether this node's registry record is present and not retired.
     /// False after a successful `leave`, or when an admin retired us.
-    pub enrolled: bool,
+    /// `null`: whether it left could not be read (`held.not_read` has the error).
+    pub enrolled: Option<bool>,
     /// A leave of this node that is under way, or whose outcome is unknown
     /// until S3 answers.
     pub leave: Option<String>,
@@ -1098,7 +1099,8 @@ pub struct StatusReport {
     pub inbox: InboxStatus,
     pub placement_reason: Option<String>,
     /// Optional cluster-wide logical byte cap and current used bytes.
-    pub quota: QuotaStatus,
+    /// `null`: it could not be read (`held.not_read` has the error).
+    pub quota: Option<QuotaStatus>,
     /// What bucket GC may not delete, and what waits for it (ADR-95).
     pub gc: GcStatus,
     /// Read-time atime (plan 20). Default (`off`) leaves every counter
@@ -1911,7 +1913,8 @@ pub struct FsyncStatus {
 pub struct WritebackStatus {
     pub mode: String,
     pub dirty_bytes: u64,
-    pub pending_uploads: u64,
+    /// `null`: it could not be read (`held.not_read` has the error).
+    pub pending_uploads: Option<u64>,
     pub upload_concurrency: u32,
     pub remote_probe_enabled: bool,
     pub remote_probe_hit_rate: f64,
@@ -2091,7 +2094,8 @@ pub struct EpochStatus {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ReintegrationStatus {
-    pub stranded_records: u64,
+    /// `null`: it could not be read (`held.not_read` has the error).
+    pub stranded_records: Option<u64>,
     pub conflicts_materialized: u64,
     pub in_progress: bool,
 }
@@ -2145,10 +2149,11 @@ pub struct ReshipStatus {
 pub struct SpeculationStatus {
     /// Outstanding shadows (accepted forwarded ops) and `Exists` hints not
     /// yet confirmed by the log. While non-zero this node does not publish
-    /// commits.
-    pub outstanding: u64,
+    /// commits. `null`, as `pending_replay` and `local`: it could not be read
+    /// (`held.not_read` has the error).
+    pub outstanding: Option<u64>,
     /// Changes that a takeover took back and that wait to run again.
-    pub pending_replay: u64,
+    pub pending_replay: Option<u64>,
     /// Speculative entries rolled back because a later epoch stranded
     /// them, since start.
     pub rolled_back: u64,
@@ -2161,7 +2166,7 @@ pub struct SpeculationStatus {
     /// speculation and not yet shipped (a holder's unshipped journal).
     /// Unlike `outstanding`, these do not stop a publish: the publisher
     /// substitutes their before-images.
-    pub local: u64,
+    pub local: Option<u64>,
     /// Plan 30 §M3b: this node's own unshipped transactions rolled back
     /// because it was deposed (and queued for replay by rid), since start.
     pub local_rolled_back: u64,
@@ -2989,8 +2994,9 @@ pub struct HeldStatus {
     /// Why `set_aside` could not be read; it is empty then.
     #[serde(default)]
     pub set_aside_error: Option<String>,
-    /// The lists of this section that could not be read, each as its name and
-    /// the error. An empty list named here does not say that there is nothing.
+    /// What this report could not read, each as its name and the error: lists of this
+    /// section, and numbers of others, which are `null` then. An empty list named here
+    /// does not say that there is nothing.
     #[serde(default)]
     pub not_read: Vec<String>,
     /// The conflict copies `repair drop-held` made on this node that have zeros
@@ -3477,8 +3483,9 @@ pub struct WaitingForGroupStatus {
 /// Spool observability (DESIGN.md §12): outstanding unflushed metadata.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SpoolStatus {
-    /// Journal records not yet shipped to S3.
-    pub journal_backlog: u64,
+    /// Journal records not yet shipped to S3. `null`: it could not be read
+    /// (`held.not_read` has the error).
+    pub journal_backlog: Option<u64>,
     /// Highest log segment sequence shipped or applied so far.
     pub head_seq: u64,
     /// Foreign records skipped because a pending local op won (phase 2

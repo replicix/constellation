@@ -32,8 +32,9 @@ use constellation_control::proto::types::{
     FsListing, FsUnlockParams, HandoffParams, HandoffReport, LeaveParams, MkdirParams, PathParams,
     PeerListing, Pong, QuotaGetParams, QuotaStatus, RenameParams, SetQuotaParams,
     SnapshotCreateParams, SnapshotCreated, SnapshotDeleteParams, SnapshotHeld, SnapshotHoldParams,
-    SnapshotListParams, SnapshotListing, UnshippedReport, ViewInfo, ViewListParams, ViewListing,
-    ViewMountParams, ViewStatsParams, ViewStatsReport, ViewUnmountParams, XattrParams, XattrResult,
+    SnapshotListParams, SnapshotListing, StatusReport, UnshippedReport, ViewInfo, ViewListParams,
+    ViewListing, ViewMountParams, ViewStatsParams, ViewStatsReport, ViewUnmountParams, XattrParams,
+    XattrResult,
 };
 use constellation_control::proto::ControlError;
 use constellation_control::Client;
@@ -264,18 +265,37 @@ impl ControlClient for SocketControlClient {
     }
 
     async fn node_membership(&self) -> Result<Membership, ControlError> {
-        let status = self.call::<NodeStatus>(Default::default()).await?;
-        Ok(Membership {
-            enrolled: status.enrolled,
-            leave: status.leave,
-            leave_waits_for_held: status.leave_waits_for_held,
-        })
+        Ok(membership(
+            self.call::<NodeStatus>(Default::default()).await?,
+        ))
+    }
+}
+
+fn membership(status: StatusReport) -> Membership {
+    Membership {
+        // (Unknown: as one that has not left, whose state nobody deletes.)
+        enrolled: status.enrolled.unwrap_or(true),
+        leave: status.leave,
+        leave_waits_for_held: status.leave_waits_for_held,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The controller deletes the pod and the state of an engine that left.
+    #[test]
+    fn an_engine_that_cannot_read_whether_it_left_counts_as_enrolled() {
+        let of = |enrolled| {
+            let status = StatusReport {
+                enrolled,
+                ..Default::default()
+            };
+            membership(status).enrolled
+        };
+        assert_eq!([Some(true), None, Some(false)].map(of), [true, true, false]);
+    }
 
     #[test]
     fn only_the_root_is_the_filesystem_wide_cap() {

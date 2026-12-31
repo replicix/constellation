@@ -18,10 +18,10 @@ pub struct ReintegrationState {
 
 impl ReintegrationState {
     /// `stranded`: journal rows still waiting on a deposition recovery;
-    /// `conflicts`: refused replays materialized as conflict copies.
+    /// (`None`: they cannot be read); `conflicts`: refused replays materialized as conflict copies.
     pub fn snapshot(
         &self,
-        stranded: u64,
+        stranded: Option<u64>,
         conflicts: u64,
     ) -> constellation_control::proto::types::ReintegrationStatus {
         constellation_control::proto::types::ReintegrationStatus {

@@ -588,6 +588,14 @@ impl EngineControl {
         }
     }
 
+    /// The journal rows that wait for the recovery after this node lost its lease.
+    fn stranded_records(&self) -> Result<u64, constellation_meta::MetaError> {
+        if self.meta.kv_get("lease_lost")?.as_deref() != Some("1") {
+            return Ok(0);
+        }
+        self.meta.unmarked_journal_len()
+    }
+
     pub(crate) fn status(&self) -> api::StatusReport {
         let (mounts, fuse) = self.mounts_and_fuse();
         let core = self.core.lock().unwrap().clone();
@@ -703,11 +711,24 @@ impl EngineControl {
             dial_stalled: self.peers.dial_stalled(),
             peers,
         };
-        let enrolled = !self.departed.load(std::sync::atomic::Ordering::Relaxed)
-            && !matches!(
-                self.meta.kv_get("left").ok().flatten().as_deref(),
-                Some("1")
-            );
+        let mut not_read = Vec::new();
+        let enrolled = if self.departed.load(std::sync::atomic::Ordering::Relaxed) {
+            Some(false)
+        } else {
+            let left = self.meta.kv_get("left");
+            held::read_or_none("enrolled", left, &mut not_read)
+                .map(|left| left.as_deref() != Some("1"))
+        };
+        let stranded = self.stranded_records();
+        let stranded = held::read_or_none("stranded_records", stranded, &mut not_read);
+        let backlog = constellation_meta::MetaStore::journal_len(&*self.meta);
+        let backlog = held::read_or_none("journal_backlog", backlog, &mut not_read);
+        let uploads = self.meta.pending_upload_count();
+        let uploads = held::read_or_none("pending_uploads", uploads, &mut not_read);
+        let counts = self.meta.speculation_counts();
+        let counts = held::read_or_none("speculation", counts, &mut not_read);
+        let quota = constellation_meta::MetaStore::quota(&*self.meta);
+        let quota = held::read_or_none("quota", quota, &mut not_read);
         let damaged = self.staging_budget.damaged_files();
         let staging_damaged_latest = damaged.latest.iter().map(|ino| self.name_of(*ino));
         api::StatusReport {
@@ -736,8 +757,7 @@ impl EngineControl {
             unpublished: Vec::new(),
             held_epochs: None,
             spool: api::SpoolStatus {
-                journal_backlog: constellation_meta::MetaStore::journal_len(&*self.meta)
-                    .unwrap_or(0),
+                journal_backlog: backlog,
                 head_seq: core.ship.as_ref().map(|s| s.head_seq).unwrap_or(0),
                 conflicts: stats.conflicts,
                 last_ship_error: core.last_error.clone(),
@@ -782,17 +802,7 @@ impl EngineControl {
             damaged_designations: self.designations.damaged(),
             unsent_nodes: self.unsent_nodes.lock().unwrap().clone(),
             epoch,
-            reintegration: self.reintegration.snapshot(
-                if matches!(
-                    self.meta.kv_get("lease_lost").ok().flatten().as_deref(),
-                    Some("1")
-                ) {
-                    self.meta.unmarked_journal_len().unwrap_or(0)
-                } else {
-                    0
-                },
-                speculation.2,
-            ),
+            reintegration: self.reintegration.snapshot(stranded, speculation.2),
             reship: api::ReshipStatus {
                 superseded: stats.committed_superseded,
                 tail_applied: stats.backup_tail_applied,
@@ -808,14 +818,13 @@ impl EngineControl {
                 sync_failed: stats.reship_sync_failed,
             },
             speculation: {
-                let counts = self.meta.speculation_counts().unwrap_or_default();
                 api::SpeculationStatus {
-                    outstanding: counts.outstanding,
-                    pending_replay: counts.pending_replay,
+                    outstanding: counts.map(|c| c.outstanding),
+                    pending_replay: counts.map(|c| c.pending_replay),
                     rolled_back: speculation.0,
                     stranded_replayed: speculation.1,
                     replay_conflicts: speculation.2,
-                    local: counts.local,
+                    local: counts.map(|c| c.local),
                     local_rolled_back: stats.local_rolled_back,
                     depositions: stats.depositions,
                     epoch_markers: stats.epoch_markers,
@@ -835,7 +844,7 @@ impl EngineControl {
             held: {
                 let mut status = held::status(&self.meta);
                 let (ops, oldest_ms) = (stats.deps_cap_open, stats.deps_cap_oldest_ms);
-                let mut not_read = std::mem::take(&mut status.not_read);
+                not_read.append(&mut status.not_read);
                 status.waiting = held::waiting(&self.meta, ops, oldest_ms, &mut not_read);
                 not_read.sort();
                 not_read.dedup();
@@ -1392,7 +1401,7 @@ impl EngineControl {
                         .cache
                         .dirty_bytes()
                         .saturating_add(self.staging_budget.active()),
-                    pending_uploads: self.meta.pending_upload_count().unwrap_or(0),
+                    pending_uploads: uploads,
                     upload_concurrency: self.upload.gate.target() as u32,
                     remote_probe_enabled: probe.enabled(),
                     remote_probe_hit_rate: probe.hit_rate(),
@@ -1502,13 +1511,10 @@ impl EngineControl {
                     skew_clamped: s.skew_clamped.load(Relaxed),
                 }
             },
-            quota: {
-                use constellation_meta::MetaStore;
-                api::QuotaStatus {
-                    max_bytes: self.meta.quota().ok().flatten(),
-                    used_bytes: self.meta.usage().0,
-                }
-            },
+            quota: quota.map(|max_bytes| api::QuotaStatus {
+                max_bytes,
+                used_bytes: constellation_meta::MetaStore::usage(&*self.meta).0,
+            }),
             prune: {
                 use std::sync::atomic::Ordering::Relaxed;
                 let s = &self.prune_stats;
@@ -2762,7 +2768,9 @@ impl EngineControl {
                     )) = policy.lru_watermarks()
                     {
                         use constellation_meta::MetaStore;
-                        if self.meta.quota().ok().flatten().unwrap_or(0) == 0 {
+                        let quota = self.meta.quota();
+                        let quota = quota.map_err(|e| format!("reading the quota: {e}"))?;
+                        if quota.unwrap_or(0) == 0 {
                             Some("inert: lru percentage needs a quota".to_string())
                         } else {
                             None

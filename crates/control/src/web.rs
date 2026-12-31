@@ -457,7 +457,16 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
             output.push_str(&format!(concat!($name, " {}\n"), $value));
         };
     }
-    gauge!(
+    // A number that could not be read is left out: 0 would say that there is nothing
+    // (`constellation_held_not_read` counts it).
+    macro_rules! gauge_if_read {
+        ($name:literal, $help:literal, $value:expr) => {
+            if let Some(value) = $value {
+                gauge!($name, $help, value);
+            }
+        };
+    }
+    gauge_if_read!(
         "constellation_spool_backlog",
         "Unshipped metadata records.",
         status.spool.journal_backlog
@@ -467,12 +476,12 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         "Highest observed log sequence.",
         status.spool.head_seq
     );
-    gauge!(
+    gauge_if_read!(
         "constellation_speculation_outstanding",
         "Shadows and hints applied ahead of the log, not yet confirmed.",
         status.speculation.outstanding
     );
-    gauge!(
+    gauge_if_read!(
         "constellation_speculation_pending_replay",
         "Stranded ops queued for replay by rid.",
         status.speculation.pending_replay
@@ -497,7 +506,7 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         "1 while every P2P dial has timed out for over twice the dial timeout (a stuck endpoint, not dead peers).",
         u8::from(status.p2p.dial_stalled)
     );
-    gauge!(
+    gauge_if_read!(
         "constellation_speculation_local",
         "This node's own unshipped transactions captured as speculation.",
         status.speculation.local
@@ -609,7 +618,7 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
     );
     gauge!(
         "constellation_held_not_read",
-        "Lists of `status.held` that could not be read: their counts say nothing.",
+        "Lists and numbers of `status` that could not be read: `held.not_read` names them.",
         status.held.not_read.len()
     );
     gauge!(
@@ -812,7 +821,7 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         "Bytes of chunks not uploaded yet.",
         status.writeback.dirty_bytes
     );
-    gauge!(
+    gauge_if_read!(
         "constellation_writeback_pending_uploads",
         "Chunks waiting for their upload.",
         status.writeback.pending_uploads

@@ -276,7 +276,10 @@ pub(crate) fn sample_of(status: &StatusReport) -> StatsSample {
     let mut g = |name: &str, v: f64| {
         gauges.insert(format!("constellation_{name}"), v);
     };
-    g("spool_backlog", status.spool.journal_backlog as f64);
+    // (Left out if it could not be read, as on `/metrics`.)
+    if let Some(backlog) = status.spool.journal_backlog {
+        g("spool_backlog", backlog as f64);
+    }
     g("spool_head_sequence", status.spool.head_seq as f64);
     g(
         "gc_unpublished_chunks_lost",
@@ -313,10 +316,9 @@ pub(crate) fn sample_of(status: &StatusReport) -> StatsSample {
     g("lease_held", u8::from(status.lease.held) as f64);
     g("lease_epoch", status.lease.epoch as f64);
     g("writeback_dirty_bytes", status.writeback.dirty_bytes as f64);
-    g(
-        "writeback_pending_uploads",
-        status.writeback.pending_uploads as f64,
-    );
+    if let Some(uploads) = status.writeback.pending_uploads {
+        g("writeback_pending_uploads", uploads as f64);
+    }
     g("fsync_waiting", status.fsync.waiting as f64);
     g("fsync_longest_wait_ms", status.fsync.longest_wait_ms as f64);
     g("prefetch_inflight", status.prefetch.inflight as f64);
@@ -548,7 +550,8 @@ mod tests {
         };
         status.cache.staging_damaged_files = number();
         status.writeback.dirty_bytes = number();
-        status.writeback.pending_uploads = number();
+        status.writeback.pending_uploads = Some(number());
+        status.spool.journal_backlog = Some(number());
         status.forwarded_ok = number();
         status.forwarded_err = number();
         status.s3.get = number();
@@ -582,6 +585,33 @@ mod tests {
             transport: None,
         }];
         status
+    }
+
+    /// 0 pending would say that the node can go.
+    #[test]
+    fn a_number_that_could_not_be_read_is_no_metric() {
+        let mut status = StatusReport::default();
+        let shown = |status: &StatusReport| {
+            let page = render_metrics(status, None);
+            let on_page = |name: &str| page.lines().any(|l| l.starts_with(&format!("{name} ")));
+            let gauges = sample_of(status).gauges;
+            [
+                on_page("constellation_spool_backlog"),
+                on_page("constellation_writeback_pending_uploads"),
+                on_page("constellation_speculation_outstanding"),
+                on_page("constellation_speculation_pending_replay"),
+                on_page("constellation_speculation_local"),
+                gauges.contains_key("constellation_spool_backlog"),
+                gauges.contains_key("constellation_writeback_pending_uploads"),
+            ]
+        };
+        assert_eq!(shown(&status), [false; 7]);
+        status.spool.journal_backlog = Some(0);
+        status.writeback.pending_uploads = Some(0);
+        status.speculation.outstanding = Some(0);
+        status.speculation.pending_replay = Some(0);
+        status.speculation.local = Some(0);
+        assert_eq!(shown(&status), [true; 7]);
     }
 
     /// A number added to the stream but not to the page is one no alert can
