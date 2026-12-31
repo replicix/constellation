@@ -221,6 +221,17 @@ pub(crate) fn keep_request_tx(
     keep_tx(tx, meta, epoch, &row, &Now::default(), true)
 }
 
+#[cfg(any(test, feature = "test-util"))]
+impl Meta {
+    /// [`keep_request_tx`], for the tests of `heal keep`.
+    pub fn keep_request_for_tests(&self, epoch: u64, rid: Rid) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        keep_request_tx(&mut tx, self, epoch, rid)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// Whether `row` is that of [`keep_request_tx`].
 fn is_request_only(row: &MemberTx) -> bool {
     row.tx.first == 0 && matches!(row.tx.records[..], [LogRecord::Completed { .. }])

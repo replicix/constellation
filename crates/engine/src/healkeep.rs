@@ -1876,6 +1876,15 @@ async fn keep(
             (false, _) => not_found.push(line),
         }
     }
+    // Of these the node has the request and nothing else: a change that was
+    // confirmed may be missing, and nothing here holds it.
+    let mut told: BTreeSet<_> = read.answered.iter().map(|(rid, _)| *rid).collect();
+    for rid in &read.request_only {
+        let outcome = logged.completed.contains(rid) || logged.refused.contains(rid);
+        if !outcome && !changed.contains(rid) && told.insert(*rid) {
+            noted.push(format!("request {}", request(*rid)));
+        }
+    }
 
     let designations = designations_of(&backend, node.kv_get("node_id")?).await?;
     let mut contents = Contents {

@@ -910,6 +910,75 @@ async fn a_request_that_only_a_note_names_is_listed() {
     assert!(out.listing.contains("only a note"), "{}", out.listing);
 }
 
+/// The exit code and what is listed as only a note, of a node with no answer
+/// noted and what `note` puts into its store.
+async fn only_noted(note: impl FnOnce(&Meta)) -> (i32, usize, String) {
+    let mut world = World::new().await;
+    world.meta().mkdir(ROOT_INO, "d", 0o755, 0, 0).unwrap();
+    world.ship().await;
+    note(world.meta());
+    let out = world.run().await.unwrap();
+    let noted = world.json("list.json")["only_a_note"]
+        .as_array()
+        .unwrap()
+        .len();
+    (out.code, noted, out.listing)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_change_known_by_its_request_alone_is_listed() {
+    let (code, noted, listing) =
+        only_noted(|meta| meta.keep_request_along_for_tests(RID, false).unwrap()).await;
+    assert_eq!((code, noted), (13, 1), "{listing}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_aside_request_without_a_change_is_listed() {
+    let (code, noted, listing) =
+        only_noted(|meta| meta.keep_request_for_tests(EPOCH, RID).unwrap()).await;
+    assert_eq!((code, noted), (13, 1), "{listing}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_request_that_was_kept_aside_is_not_listed_twice() {
+    let (_, noted, listing) =
+        only_noted(|meta| meta.keep_request_along_for_tests(RID, true).unwrap()).await;
+    assert_eq!(noted, 0, "{listing}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_request_that_the_log_has_an_outcome_of_is_not_listed() {
+    let mut world = World::new().await;
+    world.segment(&[LogRecord::Completed { rid: RID }]).await;
+    world
+        .meta()
+        .keep_request_along_for_tests(RID, false)
+        .unwrap();
+    let out = world.run().await.unwrap();
+    let noted = &world.json("list.json")["only_a_note"];
+    assert_eq!(noted.as_array().unwrap().len(), 0, "{}", out.listing);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_request_whose_change_another_table_has_is_not_only_noted() {
+    let mut world = World::new().await;
+    queued(
+        &world,
+        1,
+        MutateOp::Records {
+            records: vec![created("a", 901)],
+        },
+    );
+    let rid = Rid { seq: 1, ..RID };
+    world
+        .meta()
+        .keep_request_along_for_tests(rid, false)
+        .unwrap();
+    let out = world.run().await.unwrap();
+    let noted = &world.json("list.json")["only_a_note"];
+    assert_eq!(noted.as_array().unwrap().len(), 0, "{}", out.listing);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_noted_as_logged_that_no_segment_has_is_not_passed_over() {
     let mut world = World::new().await;

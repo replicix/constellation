@@ -384,6 +384,9 @@ pub struct KeepRead {
     pub answered: Vec<(Rid, u64)>,
     /// Every request that a row names, with a change or without.
     pub named: BTreeSet<Rid>,
+    /// Requests of changes that a drop took out or the log went on without, of
+    /// which the row that says so holds nothing but the request.
+    pub request_only: Vec<Rid>,
     /// Inodes that this node noticed to differ.
     pub diverged: Vec<Ino>,
     /// Other notes of the node, key and value as stored: where the conflict
@@ -851,6 +854,13 @@ impl Meta {
                     let decoded = from_bytes_exact::<Entry>(&value);
                     if let Some(entry) = at.decoded(&key, &value, decoded) {
                         let row = entry.into_row();
+                        if !changes_something(&row.tx.records) {
+                            let requests = row.tx.records.iter().filter_map(|r| match r {
+                                LogRecord::Completed { rid } => Some(*rid),
+                                _ => None,
+                            });
+                            at.out.request_only.extend(requests);
+                        }
                         at.row(Source::KeptAside, row.rid, row.tx.records);
                     }
                 }
@@ -1050,9 +1060,14 @@ impl Meta {
                     // (The rest of the key is bytes.)
                     if let Some(request) = key.strip_prefix(b"dropped_along/") {
                         let copy = super::dropped::copy_along(&value);
-                        if let Some(Some(row)) = at.decoded(&key, &value, copy) {
-                            let rid = Rid::from_key(request);
-                            at.row(Source::DroppedAlong, rid, row.tx.records);
+                        match (at.decoded(&key, &value, copy), Rid::from_key(request)) {
+                            (Some(_), None) => at.bad(&key, &value, "no request's key".into()),
+                            (Some((Some(row), _)), rid) => {
+                                at.row(Source::DroppedAlong, rid, row.tx.records);
+                            }
+                            // (Kept aside since: listed there, or settled.)
+                            (Some((None, false)), Some(rid)) => at.out.request_only.push(rid),
+                            (Some((None, true)), _) | (None, _) => {}
                         }
                     }
                     let ino = text.and_then(|t| t.strip_prefix("fwd_diverged/"));
