@@ -195,7 +195,11 @@ directory is copied.
 
 **If the holder lost power and came back as holder**, every other node that stayed on
 may show old file contents, whatever its `status` says. Do not open, change or save
-files on those nodes, and keep their state directories. Some of them say so
+files on those nodes, and keep their state directories: such a directory can have the
+only copy of changes that the node confirmed in the last seconds before the power cut
+(up to about 30 s with default kernel settings); starting the node again doesn't bring
+them back, `kept-aside` doesn't list all of them, and `fsck --from-log` doesn't notice
+that they are missing. Some of them say so
 ([`status.old_contents`](#old-contents-on-a-node)). One that does not may show them all
 the same: this was seen after a power cut during an S3 outage, with `status` saying
 "nothing pending".
@@ -203,7 +207,10 @@ the same: this was seen after a power cut during an S3 outage, with `status` say
 **An unmount that did not finish** says to start the node again. Do not, if another node
 was the holder, its machine lost power while this node ran, and it has been the holder
 again since: started again, this node can become the holder, with old contents. Keep its
-state directory. In every other case start it again: it may have the only copy of what it
+state directory: it can have the only copy of changes that this node confirmed in the last
+seconds before the power cut (up to about 30 s with default kernel settings); starting
+the node again doesn't bring them back, `kept-aside` doesn't list all of them, and
+`fsck --from-log` doesn't notice that they are missing. In every other case start it again: it may have the only copy of what it
 did not upload (after a power cut, in the order of the table below).
 
 ### Layer A: requesters keep what they were acknowledged
@@ -2077,7 +2084,11 @@ newer change of the holder, also one that was `fsync`ed. It says "may": the node
 have held the old changes as a backup only, without ever showing them, and it does not
 tell the two apart.
 
-- Do not open, change or save files on this node. Keep its state directory.
+- Do not open, change or save files on this node. Keep its state directory: it can have
+  the only copy of changes that this node confirmed in the last seconds before the power
+  cut (up to about 30 s with default kernel settings); starting the node again doesn't
+  bring them back, `kept-aside` doesn't list all of them, and `fsck --from-log` doesn't
+  notice that they are missing.
 - Go on with the files on the main node. This node stays out of use until a later version
   can rebuild it.
 - `constellation kept-aside <fs>` lists the changes this node set aside
