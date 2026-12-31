@@ -99,11 +99,19 @@ damaged. Nothing was changed. The older version still starts on the directory,
 and the file system in the bucket is not affected. Keep the directory: what the
 node had not shipped is in it alone.
 
-If you upgrade and a node is refused, let the older version finish its work:
+**Going back is allowed only if no node of the new version has run on this file
+system yet**, on any computer, neither on a state directory nor on the bucket. (A
+refused start does not count, it changed nothing.) If one has run, or you are not
+sure: keep the refused directory as it is, start neither version on it, and report
+it. An older version does not always refuse what a newer one wrote, not even with an
+empty `--state-dir`: it ignores some records, in the state directory and in the
+bucket, and could apply a change twice.
 
-1. Stop every node. Old and new versions do not run side by side, and nothing
-   refuses the mix. This holds too if only one node went back to the old version
-   after a refused `daemon --upgrade`.
+If no node of the new version has run yet, let the older version finish its work:
+
+1. Stop every node. Old and new versions must not run side by side, and nothing
+   refuses the mix reliably. After a refused `daemon --upgrade` the older version is
+   running again: stop that one too.
 2. Mount every directory with the older version again, all of them together, not
    only the refused ones. Wait until `constellation status` shows nothing pending
    on every node.
@@ -115,21 +123,23 @@ If you upgrade and a node is refused, let the older version finish its work:
    finished: do not force it, and end nothing by hand.
 4. Unmount the others. With the new version, first mount the nodes that keep
    their own directory, then the ones that left, each with a new, empty
-   `--state-dir`. Do not use the file system until all are up. A node that is
-   refused only now took part in a takeover since: go back to step 1.
+   `--state-dir`. Do not use the file system until all are up. If a node is
+   refused only now, do not go back: nodes of the new version have run. Keep its
+   directory as it is, start neither version on it, and report it.
 
 To avoid the refusal, do steps 2 to 4 before the upgrade, with step 3 on every
 node.
 
-Do not go back to the older version once files were changed, or a node crashed,
-under the new one: an older version ignores the records that it cannot read, a
-node's promise not to acknowledge for a dead holder among them. In that case,
-and if the version that wrote the directory refuses it too (the
-record is damaged), keep the directory and report it.
+If the version that wrote the directory refuses it too, the record is damaged: keep
+the directory and report it.
 
 An engine pod of the CSI driver has its directory on the node (under
-`<hostRoot>/node-identity/`). Keep that as well, and go back to the older image
-for step 2. Do not delete a controller's engine pod: its directory goes with it.
+`<hostRoot>/node-identity/`). Keep that as well. The image is the same for all pools
+of a release, so go back to the older image for step 2 only if no engine of the new
+version has run on **any** pool of the release. The controller starts one on every
+pool with volumes soon after the upgrade, so this is rarely so. Otherwise keep the
+directory as it is, start neither version on it, and report it. Do not delete a
+controller's engine pod: its directory goes with it.
 
 ### The bucket went back
 

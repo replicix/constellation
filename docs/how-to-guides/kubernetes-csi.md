@@ -350,8 +350,8 @@ every engine pod uses it, then revoke the old pair. The chart README's
 
 ## 11. Upgrades
 
-- **Engine pods** (a new image, or a changed `engineProfile` value): each
-  node plugin replaces its engine pods one at a time by **handing their
+- **Engine pods** (a changed `engineProfile` value; for a new engine image follow
+  the steps below instead): each node plugin replaces its engine pods one at a time by **handing their
   FUSE sessions over** to the replacement (`node.handoff`, plan 37 §8).
   Writers see a pause, never `ENOTCONN`. K5's gate measured 20 runs under
   a writing, creating and reading load with zero errors. The
@@ -363,6 +363,48 @@ every engine pod uses it, then revoke the old pair. The chart README's
   plugin restart. Engine pods hold the FUSE connections, not the plugin.
   `node.maxUnavailable` paces the DaemonSet.
 - `helm upgrade --reuse-values` is safe for numeric values.
+
+**Engines of an old and a new version must not run side by side on one pool.** The
+chart does not see to that: with a new image it also replaces node plugins and engine
+pods one at a time.
+
+The steps below are only for pools that a single release of the chart uses, in one
+cluster. **Do not upgrade the engine image for a pool that several clusters or
+releases share:** the controller's engine of the other one would go on running the
+old version, and there are no steps for that case yet.
+
+The steps have not been tested as a whole:
+
+1. Stop all workloads that use volumes of this driver, on all pools. Stop and unmount
+   every mount of these pools outside Kubernetes too. Create, delete, resize or
+   snapshot no volume until step 7.
+2. Wait until every engine of every pool says `nothing pending` (the command is
+   under "Before `helm uninstall`" in the troubleshooting section). If an engine does
+   not answer, or its pod is not ready, stop here and do not upgrade: its folder may
+   hold changes that are nowhere else.
+3. Wait until the engine pods of the nodes have ended. A node plugin ends one that
+   has served no volume for `engineProfile.idleTtl` (10 minutes): its engine leaves
+   the pool first. With `idleTtl: 0` they stay: cordon the nodes, then the plugins end
+   them within a minute or so. Do not delete the pods or their folders on the node by
+   hand.
+4. Check that none is left: `kubectl -n constellation-csi get pods` shows only the
+   engine pods whose name ends in `-controller`, one for each pool. These do not end
+   while their pool has volumes.
+5. If you cordoned nodes, uncordon them: the new pods could not start otherwise.
+6. Run `helm upgrade`, with `purge.interval` above 0 (the default is 5 minutes). The
+   controller then replaces its own engine pods in its next passes: the old engine
+   leaves the pool, its pod is deleted, and only then does the new one start. Do not
+   delete these pods by force.
+7. Wait until all node plugins are replaced and every `-controller` engine pod runs
+   the new image, then start the workloads. If one stays on the old image, its event
+   says why; start nothing on that pool until it is replaced.
+
+**Do not go back to an older version** (`helm rollback`, or an older image tag) once
+an engine of the new version has run on the file system, and start no older version
+on its bucket, not even with an empty state directory. The older version does not
+always refuse, and could apply a change twice. If an engine is refused after an
+upgrade, see
+[A directory of an older version](operations/restore-a-state-directory.md#a-directory-of-an-older-version).
 
 ## 12. SELinux-enforcing nodes
 
