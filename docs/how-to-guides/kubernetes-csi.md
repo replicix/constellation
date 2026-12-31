@@ -524,7 +524,7 @@ what only it held is lost, and no event says so.
 An engine that ends by itself with changes left exits non-zero, and a killed
 one counts as failed too: the pod's `restartPolicy: OnFailure` starts the
 container again on the same `emptyDir`, and it ships them. If another node was
-the main node (the lease holder), its machine lost power while the pod ran, and
+the main node (the lease holder), its machine lost power or crashed while the pod ran, and
 it has been the main node again since, that container can show old contents, and
 it is still started again by itself: see [After a power
 cut: which node to start first](../reference/features/durability-and-failover.md#after-a-power-cut-which-node-to-start-first).

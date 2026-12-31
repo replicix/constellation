@@ -169,8 +169,8 @@ lost the lease itself) still ends its unmount, and the unmount is not
 clean if changes made there are only on its disk. `umount` and the daemon
 then exit non-zero and say how many changes are left. Keep the state
 directory and start the node again: it ships them then. **Do not, if
-another node was the main node (the lease holder), its machine lost power while
-this node ran, and it has been the main node again since**: keep the directory
+another node was the main node (the lease holder), its machine lost power or
+crashed while this node ran, and it has been the main node again since**: keep the directory
 and see [After a power cut: which node to start
 first](durability-and-failover.md#after-a-power-cut-which-node-to-start-first).
 In every other case start this node again.

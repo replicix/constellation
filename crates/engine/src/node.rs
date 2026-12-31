@@ -338,16 +338,16 @@ fn fault_forward_reply_delay_ms() -> u64 {
 const SYNC_IDLE_MAX_MS: u64 = 10_000;
 
 /// What an unfinished unmount adds to "start the node again". A node that ran on while the main
-/// node's machine lost power can show old contents once that one is the main node again; in any
-/// other case it may have the only copy of changes, and has to start. `holder`: who holds the
-/// lease as far as this node knows, if another node.
+/// node's machine lost power or crashed can show old contents once that one is the main node
+/// again; in any other case it may have the only copy of changes, and has to start. `holder`:
+/// who holds the lease as far as this node knows, if another node.
 fn not_after_a_loss(holder: Option<u64>) -> String {
     let now = holder.map_or_else(String::new, |holder| {
         format!(" (as far as this node knows, node {holder} holds the lease now)")
     });
     format!(
-        "If another node was the main node{now}, its machine lost power while this node ran, \
-         and it has been the main node again since: don't start this node again; keep the \
+        "If another node was the main node{now}, its machine lost power or crashed while this \
+         node ran, and it has been the main node again since: don't start this node again; keep the \
          directory and see the docs, section \"After a power cut: which node to start first\". \
          In every other case start this node again."
     )
@@ -4374,14 +4374,14 @@ mod tests {
             format!("{} change(s) are only on this node's disk", left.journal),
             format!("Keep the state directory {}", node.state_dir().display()),
             "start the node again".to_string(),
-            format!(
-                "If another node was the main node (as far as this node knows, node {} holds \
-                 the lease now), its machine lost power while this node ran, and it has been the \
-                 main node again since: don't start this node again; keep the directory and see \
-                 the docs, section \"After a power cut: which node to start first\". In every \
-                 other case start this node again.",
-                holder.node_id()
-            ),
+            // (The lease holder is named only once this node has read the lease, which it
+            // may not have at so early a stop: `not_after_a_loss` has both forms.)
+            "If another node was the main node".to_string(),
+            "its machine lost power or crashed while this node ran, and it has been the main \
+             node again since: don't start this node again; keep the directory and see the \
+             docs, section \"After a power cut: which node to start first\". In every other \
+             case start this node again."
+                .to_string(),
         ] {
             assert!(said.contains(&part), "{said}");
         }
@@ -4396,6 +4396,25 @@ mod tests {
         let changes = format!("with {} change(s) that only its disk had", left.journal);
         assert!(told.len() == 1 && told[0].contains(&changes), "{told:?}");
         holder.shutdown().expect("a clean shutdown");
+    }
+
+    #[test]
+    fn the_unmount_text_names_the_lease_holder_it_knows() {
+        let tail = "its machine lost power or crashed while this node ran, and it has been the \
+                    main node again since: don't start this node again; keep the directory and \
+                    see the docs, section \"After a power cut: which node to start first\". In \
+                    every other case start this node again.";
+        assert_eq!(
+            not_after_a_loss(None),
+            format!("If another node was the main node, {tail}")
+        );
+        assert_eq!(
+            not_after_a_loss(Some(7)),
+            format!(
+                "If another node was the main node (as far as this node knows, node 7 holds the \
+                 lease now), {tail}"
+            )
+        );
     }
 
     /// A node that stops with nothing to send but a change kept aside: its unmount

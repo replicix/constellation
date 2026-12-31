@@ -193,7 +193,7 @@ The node that held the lease last is the *holder*. With one backup:
 If a backup has taken over already, leave the old holder off until its state
 directory is copied.
 
-**If the holder lost power and came back as holder**, every other node that stayed on
+**If the holder lost power or crashed and came back as holder**, every other node that stayed on
 may show old file contents, whatever its `status` says. Do not open, change or save
 files on those nodes, and keep their state directories: such a directory can have the
 only copy of changes that the node confirmed in the last seconds before the power cut
@@ -205,13 +205,14 @@ the same: this was seen after a power cut during an S3 outage, with `status` say
 "nothing pending".
 
 **An unmount that did not finish** says to start the node again. Do not, if another node
-was the holder, its machine lost power while this node ran, and it has been the holder
-again since: started again, this node can become the holder, with old contents. Keep its
-state directory: it can have the only copy of changes that this node confirmed in the last
-seconds before the power cut (up to about 30 s with default kernel settings); starting
-the node again doesn't bring them back, `kept-aside` doesn't list all of them, and
-`fsck --from-log` doesn't notice that they are missing. In every other case start it again: it may have the only copy of what it
-did not upload (after a power cut, in the order of the table below).
+was the holder, its machine lost power or crashed while this node ran, and it has been the
+holder again since: started again, this node can become the holder, with old contents.
+Keep its state directory: it can have the only copy of changes that this node confirmed in
+the last seconds before the power cut (up to about 30 s with default kernel settings);
+starting the node again doesn't bring them back, `kept-aside` doesn't list all of them,
+and `fsck --from-log` doesn't notice that they are missing. In every other case start it
+again: it may have the only copy of what it did not upload (after a power cut, in the
+order of the table below).
 
 ### Layer A: requesters keep what they were acknowledged
 
