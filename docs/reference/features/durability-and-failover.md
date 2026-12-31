@@ -200,6 +200,12 @@ files on those nodes, and keep their state directories. Some of them say so
 the same: this was seen after a power cut during an S3 outage, with `status` saying
 "nothing pending".
 
+**An unmount that did not finish** says to start the node again. Do not, if another node
+was the holder, its machine lost power while this node ran, and it has been the holder
+again since: started again, this node can become the holder, with old contents. Keep its
+state directory. In every other case start it again: it may have the only copy of what it
+did not upload (after a power cut, in the order of the table below).
+
 ### Layer A: requesters keep what they were acknowledged
 
 Always on, and free for the holder's own writes. A holder whose roster
@@ -2064,14 +2070,16 @@ See [Configuration](../configuration.md) for parsing rules.
 ### Old contents on a node
 
 `status.old_contents` is set, and `constellation status` begins with "this node may show
-OLD file contents". The holder (the warning calls it the main node) lost the end of its
-journal in a power cut and used the same numbers again for other changes, and this node
+OLD file contents". The holder (the warning calls it the main node) probably lost the
+end of its journal in a power cut: it used the same numbers again for other changes, and this node
 had the old ones. This node may go on showing them. A save made here can overwrite a
 newer change of the holder, also one that was `fsync`ed. It says "may": the node can
 have held the old changes as a backup only, without ever showing them, and it does not
 tell the two apart.
 
 - Do not open, change or save files on this node. Keep its state directory.
+- Go on with the files on the main node. This node stays out of use until a later version
+  can rebuild it.
 - `constellation kept-aside <fs>` lists the changes this node set aside
   ([Kept changes](#kept-changes)).
 - The note says the holder's epoch and the first number, how often it was found and how

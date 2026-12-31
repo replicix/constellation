@@ -965,15 +965,22 @@ impl Meta {
         epoch: u64,
         given: NumbersGiven,
     ) -> Result<(), MetaError> {
-        let note = match tx.get(&self.local, KV_GIVEN_AGAIN)? {
-            Some(v) => {
-                let first: GivenAgainNote = crate::record::from_bytes_exact(&v)?;
-                GivenAgainNote {
-                    times: first.times.saturating_add(1),
-                    kept: first.kept.saturating_add(given.kept),
-                    ..first
-                }
-            }
+        // (A note that cannot be read is written anew: failing here would stop this node from
+        // storing or trimming the tail at all.)
+        let old = tx.get(&self.local, KV_GIVEN_AGAIN)?.and_then(|v| {
+            crate::record::from_bytes_exact::<GivenAgainNote>(&v)
+                .inspect_err(|error| {
+                    tracing::error!(%error, "the note of numbers given again cannot be read; \
+                                    it is written anew")
+                })
+                .ok()
+        });
+        let note = match old {
+            Some(first) => GivenAgainNote {
+                times: first.times.saturating_add(1),
+                kept: first.kept.saturating_add(given.kept),
+                ..first
+            },
             None => GivenAgainNote {
                 epoch,
                 from: given.from,
@@ -2535,6 +2542,30 @@ mod tests {
             ..first
         };
         assert_eq!(meta.given_again_note().unwrap(), Some(want));
+    }
+
+    /// A note that cannot be read stops neither: the append stores, and the note is new.
+    #[test]
+    fn a_note_that_cannot_be_read_stops_no_append() {
+        let row = |parent| BackupTx {
+            first: 1,
+            last: 1,
+            records: vec![LogRecord::Unlink {
+                parent,
+                name: "f".into(),
+                time_ns: 1,
+            }],
+            origin: (0, 0),
+        };
+        let meta = Meta::open_in_memory().unwrap();
+        meta.backup_append(3, &[row(1)]).unwrap();
+        meta.kv_set(KV_GIVEN_AGAIN, "x").unwrap();
+        assert!(meta.given_again_note().is_err(), "premise: damaged");
+        let stored = meta.backup_append_above(3, &[row(2)], false).unwrap();
+        assert!(stored.expect("stored").given_again.is_some());
+        assert_eq!(meta.backup_tail(3).unwrap(), [row(2)]);
+        let note = meta.given_again_note().unwrap().expect("written anew");
+        assert_eq!((note.epoch, note.from, note.times), (3, 1, 1));
     }
 
     /// The same of a trim by a segment that has another change under a stored number.

@@ -337,6 +337,22 @@ fn fault_forward_reply_delay_ms() -> u64 {
 /// saving on latency rather than banking it.
 const SYNC_IDLE_MAX_MS: u64 = 10_000;
 
+/// What an unfinished unmount adds to "start the node again". A node that ran on while the main
+/// node's machine lost power can show old contents once that one is the main node again; in any
+/// other case it may have the only copy of changes, and has to start. `holder`: who holds the
+/// lease as far as this node knows, if another node.
+fn not_after_a_loss(holder: Option<u64>) -> String {
+    let now = holder.map_or_else(String::new, |holder| {
+        format!(" (as far as this node knows, node {holder} holds the lease now)")
+    });
+    format!(
+        "If another node was the main node{now}, its machine lost power while this node ran, \
+         and it has been the main node again since: don't start this node again; keep the \
+         directory and see the docs, section \"After a power cut: which node to start first\". \
+         In every other case start this node again."
+    )
+}
+
 /// What an exiting node leaves behind ([`Engine::left_unshipped`]).
 #[derive(Debug)]
 struct Left {
@@ -2925,16 +2941,20 @@ impl Engine {
                 let holder = self.lease.status().holder;
                 let next = if matches!(self.meta.kv_get("left"), Ok(Some(v)) if v == "1") {
                     "the node has left the cluster and cannot ship them".to_string()
-                } else if self.lease_mode() == replicix_objcas::LeaseMode::SingleWriter
-                    && holder != 0
-                    && holder != self.node_id
-                {
-                    format!(
-                        "start the node again, and node {holder}, which alone can write the log \
-                         on this store: {then}"
-                    )
                 } else {
-                    format!("start the node again: {then}")
+                    let other = (holder != 0 && holder != self.node_id).then_some(holder);
+                    let start = match other {
+                        Some(holder)
+                            if self.lease_mode() == replicix_objcas::LeaseMode::SingleWriter =>
+                        {
+                            format!(
+                                "start the node again, and node {holder}, which alone can write \
+                                 the log on this store: {then}"
+                            )
+                        }
+                        _ => format!("start the node again: {then}"),
+                    };
+                    format!("{start}. {}", not_after_a_loss(other))
                 };
                 let message = format!(
                     "{why}; {left}. Keep the state directory {}; {next}",
@@ -4354,6 +4374,14 @@ mod tests {
             format!("{} change(s) are only on this node's disk", left.journal),
             format!("Keep the state directory {}", node.state_dir().display()),
             "start the node again".to_string(),
+            format!(
+                "If another node was the main node (as far as this node knows, node {} holds \
+                 the lease now), its machine lost power while this node ran, and it has been the \
+                 main node again since: don't start this node again; keep the directory and see \
+                 the docs, section \"After a power cut: which node to start first\". In every \
+                 other case start this node again.",
+                holder.node_id()
+            ),
         ] {
             assert!(said.contains(&part), "{said}");
         }

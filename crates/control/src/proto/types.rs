@@ -4550,8 +4550,8 @@ pub struct BrowseReadParams {
 }
 
 /// What [`OldContentsStatus::warning`] says.
-pub const OLD_CONTENTS_WARNING: &str = "this node may show OLD file contents: the main node lost \
-     changes in a power cut that this node already had. Do not open, change or save files on this \
+pub const OLD_CONTENTS_WARNING: &str = "this node may show OLD file contents: the main node probably \
+     lost changes in a power cut that this node already had. Do not open, change or save files on this \
      node; keep its state folder. See `constellation kept-aside`.";
 
 /// `status.old_contents`: the node that took the writes gave numbers of its journal again after

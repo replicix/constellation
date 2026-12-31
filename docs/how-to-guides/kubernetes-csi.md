@@ -523,7 +523,12 @@ what only it held is lost, and no event says so.
 
 An engine that ends by itself with changes left exits non-zero, and a killed
 one counts as failed too: the pod's `restartPolicy: OnFailure` starts the
-container again on the same `emptyDir`, and it ships them. That does not hold
+container again on the same `emptyDir`, and it ships them. If another node was
+the main node (the lease holder), its machine lost power while the pod ran, and
+it has been the main node again since, that container can show old contents, and
+it is still started again by itself: see [After a power
+cut: which node to start first](../reference/features/durability-and-failover.md#after-a-power-cut-which-node-to-start-first).
+That restart does not hold
 for a pod that is being deleted: its container is not started again, and its
 `emptyDir` goes with it. Before you delete a controller's engine pod by hand,
 check that the command below says `nothing pending`.
