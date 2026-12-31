@@ -79333,6 +79333,34 @@ mod c1_member_copy {
         assert_eq!(h.core.stats.tail_claim_short, 1);
     }
 
+    /// A number that a drop of the log took out is passed over, and the numbers above it are
+    /// looked at: one that no drop names is missing.
+    #[test]
+    fn a_claimed_number_that_a_drop_took_out_is_not_missing_and_the_next_one_is() {
+        for above in [0, 1] {
+            let (mut h, txs, hold) = tail_of_three(true, false);
+            let dropped = (1, txs[1].first);
+            let records = [
+                LogRecord::DropHeld {
+                    ino: 5,
+                    chunks: Vec::new(),
+                    rolled_back: vec![(dropped, None)],
+                    fills: Vec::new(),
+                    queued: Vec::new(),
+                },
+                LogRecord::DropHeldSpans {
+                    spans: vec![(dropped, txs[1].last)],
+                },
+            ];
+            Replica::apply_segment(&h.meta, 1, 2, 2, &[1, 2], &[(0, 0); 2], &records).unwrap();
+            h.core.bk.tail_through = hold;
+            h.core.bk.gate_claimed.insert(1, txs[2].last + above);
+            h.core.apply_backup_tail(1, &h.meta).unwrap();
+            assert_eq!(h.core.stats.tail_claim_short, above);
+            assert_eq!(h.core.take_claim_drops(), [dropped]);
+        }
+    }
+
     /// Opus review SHOULD-3: a transaction that straddles a claimed extent
     /// (`first <= claimed < last`) is the claim's: a cut, not unacked; one
     /// that straddles the abandon's cut is not excused by it.

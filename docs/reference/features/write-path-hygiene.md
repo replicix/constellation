@@ -372,11 +372,9 @@ one that was run again. Until this is cured, don't run `drop-held`: follow
 All nodes must run a version that knows `DropHeldSpans` before `drop-held` is used: an
 older one stops at the segment, and there is no way back to it after that.
 
-When a node takes over after a drop, it can log the ERROR "the gate claims rows of the
-sealed tail that neither the store nor the log holds". If the number it names as `missing`
-belongs to the dropped change, that number is not missing. The line then says nothing about
-the numbers after it, up to `claimed`. Without a drop before it, the line means a lost
-change: report it.
+When a node takes over after a drop, its claim can name a number that the drop took out. It
+says so with a warning, and looks at the numbers after it too. The ERROR "the gate claims rows
+of the sealed tail that neither the store nor the log holds" means a lost change: report it.
 
 A rolled-back transaction that was a row of a delegation stream (the root's
 own sticky stream, say) leaves its index behind, while the drop keeps the

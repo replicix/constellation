@@ -8776,9 +8776,8 @@ fn drop_held_chain_later_config() -> SimConfig {
 /// seeds only the killed root had the last rows of its lease: the takeover waits for it then, as it
 /// does without a drop, and the root is started again.
 ///
-/// Not in the regular sweep yet: seeds 93 and 160 are red (`tail_claim_short`), and nothing is lost
-/// there. The claim of the next root names a number that the drop took out, the check takes it for
-/// missing, and `kept-aside` lists that very number.
+/// Not in the regular sweep. In seeds 93 and 160 the claim of the next root names a number that the
+/// drop took out: `tail_claim_short` passes over it, for a node that runs lists the change.
 fn drop_held_chain_dropper_dies_config() -> SimConfig {
     let mut c = drop_held_chain_backed_config();
     c.faults.push(ScheduledFault {

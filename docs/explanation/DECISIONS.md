@@ -6475,10 +6475,8 @@ is the consequence of that record being in the log.**
   request beside it (an empty value): it is read as it was, and such a claim waits. A
   program that does not know `DropHeldSpans` stops at the segment. So all nodes are
   updated together, and there is no way back after the next `drop-held`.
-  **Known limit**: a takeover that checks the end of the tail it claims
-  (`tail_claim_short`) does not ask for dropped numbers. If one lies in that end, it logs
-  an ERROR although that number is not missing, and it stops there: a gap above it is not
-  reported. The text says so. Nothing is held back by it.
+  A takeover that checks the end of the tail it claims (`tail_claim_short`) passes over a
+  number that a drop in the log names, with a warning, and goes on with the ones above it.
   **What a drop took out is named until the log has its outcome.** The dropper runs again
   what the drop took along, and makes the copy of the lost write, but it may be gone for good
   before that. So every node that has the drop from the log, or from a checkpoint, remembers each

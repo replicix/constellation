@@ -10554,6 +10554,11 @@ async fn run_inner(
             && !(cluster.ids().contains(&l.holder) && cluster.get(l.holder).alive())
     });
     let converged_checkable = quiescent && !failover_pending;
+    if !converged_checkable {
+        let claim_drops = oracles.claim_drops.lock().unwrap().clone();
+        super::oracle::claim_drops_verdict(&oracle, &claim_drops, None)
+            .map_err(|e| format!("{e}\n  faults: {:?}", report.faults))?;
+    }
     if converged_checkable {
         let (log, replicas) = replicas_level_with_log(&cluster, &bucket)
             .await
@@ -11741,7 +11746,7 @@ async fn run_inner(
         // What the nodes that run list, or will run again: one of them is enough. (Not what lies
         // in a tail or a copy: nobody is told of that. Nor in a journal: at rest, a row there that
         // has not shipped is a fault of its own. And nobody can ask a node that is gone for good.)
-        let mut found = HashSet::new();
+        let (mut found, mut listed) = (HashSet::new(), HashSet::new());
         // The same, with the change itself and not its request alone; and the changes that a
         // drop took out of a copy of theirs.
         let (mut content, mut copies) = (HashSet::new(), HashSet::new());
@@ -11755,6 +11760,8 @@ async fn run_inner(
             if !node.alive() {
                 continue;
             }
+            // (Also one that a root refused since: it stays in the list, marked so.)
+            listed.extend(kept.iter().copied());
             content.extend(kept);
             copies.extend(meta.dropped_copies_for_tests());
             let missing = meta.named_missing_for_tests().map_err(read)?;
@@ -11768,6 +11775,7 @@ async fn run_inner(
                     report.faults
                 ));
             }
+            listed.extend(missing.iter().copied());
             found.extend(missing);
             content.extend(meta.pending_replays().map_err(read)?.iter().map(|q| q.rid));
             let refused = meta.replays_set_aside().map_err(read)?;
@@ -11784,6 +11792,9 @@ async fn run_inner(
                 report.faults
             ));
         }
+        let claim_drops = oracles.claim_drops.lock().unwrap().clone();
+        super::oracle::claim_drops_verdict(&oracle, &claim_drops, Some(&listed))
+            .map_err(|e| format!("{e}\n  faults: {:?}", report.faults))?;
         if let Some(rid) = open.iter().find(|rid| !found.contains(rid)) {
             return Err(format!(
                 "dropped_and_not_listed: a drop took {rid:?} out, the log has no \

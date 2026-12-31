@@ -379,6 +379,9 @@ pub struct Oracles {
     /// I5 on the root's own stream: the row's rollback is the holder's, not
     /// a requester's shadow of its answer).
     pub rolled_back_nodes: Mutex<BTreeMap<Rid, BTreeSet<NodeId>>>,
+    /// The numbers (epoch, first) that a takeover's claim named and a drop had taken out
+    /// (`Core::take_claim_drops`): each has to be listed by a node that runs.
+    pub claim_drops: Mutex<BTreeSet<(u64, u64)>>,
     /// R2 (`FaultKind::DarkOnAnswer`): what the probe saw.
     pub r2: Mutex<R2Probe>,
     /// R2X (ADR-75, `check::r2_dark_holder`): every run of a peer's forward
@@ -1066,6 +1069,7 @@ impl Oracles {
             hand_events: Mutex::new(Vec::new()),
             tables: Mutex::new(Vec::new()),
             rolled_back_nodes: Mutex::new(BTreeMap::new()),
+            claim_drops: Mutex::new(BTreeSet::new()),
             bucket,
             stores: Mutex::new(BTreeMap::new()),
             told: Mutex::new(BTreeMap::new()),
@@ -4495,6 +4499,42 @@ pub fn drop_named_idents(log: &super::check::Oracle) -> BTreeMap<Rid, BTreeSet<(
         }
     }
     out
+}
+
+/// Judges the claimed numbers that a takeover did not find and passed over because a drop in the
+/// log names them (`Core::take_claim_drops`). Each is excused only if every change that a drop
+/// names for it is in `listed`, what the nodes that run list; one named without a request never
+/// is. `None`: the run did not come to rest, or a takeover was pending. Nothing is excused then.
+pub fn claim_drops_verdict(
+    log: &super::check::Oracle,
+    claim_drops: &BTreeSet<(u64, u64)>,
+    listed: Option<&HashSet<Rid>>,
+) -> Result<(), String> {
+    for number in claim_drops {
+        let of = (log.unfenced.values().flat_map(|seg| seg.records.iter()))
+            .filter_map(|rec| match rec {
+                LogRecord::DropHeld { rolled_back, .. } => Some(rolled_back),
+                _ => None,
+            })
+            .flatten();
+        let named: Vec<_> = (of.filter(|(at, _)| at == number).map(|(_, rid)| *rid)).collect();
+        let Some(listed) = listed else {
+            return Err(format!(
+                "tail_claim_short: a claim names {number:?}, neither the store nor the log has it, \
+                 and the run ended not at rest (requests {named:?})"
+            ));
+        };
+        let there = |rid: &Option<Rid>| rid.is_some_and(|rid| listed.contains(&rid));
+        if named.is_empty() || !named.iter().all(there) {
+            let there: Vec<_> = named.iter().map(there).collect();
+            return Err(format!(
+                "tail_claim_short: a claim names {number:?}, neither the store nor the log has it, \
+                 and no node that runs lists every change dropped there (requests {named:?}, \
+                 listed {there:?})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The numbers of the transactions that the simulator saw in the nodes' journals, as each
@@ -8355,6 +8395,47 @@ mod tests {
         };
         let j = w.judge(1, &hold, r);
         assert_eq!(j.class, Some(Judged::Final), "{}", j.detail);
+    }
+
+    /// A claimed number that a drop took out is excused only in a run at rest, and only if all of
+    /// its changes are listed. Fails before: one of two was enough, and a run that ended not at
+    /// rest was not judged.
+    #[test]
+    fn a_dropped_number_is_excused_only_at_rest_and_if_all_its_changes_are_listed() {
+        let (a, b) = (rid(1, 1), rid(2, 1));
+        let drop = |at: (u64, u64), rid| LogRecord::DropHeld {
+            ino: 5,
+            chunks: Vec::new(),
+            rolled_back: vec![(at, rid)],
+            fills: Vec::new(),
+            queued: Vec::new(),
+        };
+        let judge = |records: Vec<LogRecord>, numbers: &[(u64, u64)], listed: Option<&[Rid]>| {
+            let mut s = seg(1, &[]);
+            s.records = records;
+            let numbers = numbers.iter().copied().collect();
+            let listed = listed.map(|of| of.iter().copied().collect::<HashSet<_>>());
+            claim_drops_verdict(&log_with(s, &[]), &numbers, listed.as_ref()).is_ok()
+        };
+        let one = [(1, 7)];
+        let two = || vec![drop((1, 7), Some(a)), drop((1, 7), Some(b))];
+        assert!(judge(two(), &one, Some(&[a, b])));
+        assert!(!judge(two(), &one, Some(&[a])));
+        assert!(!judge(two(), &one, Some(&[b])));
+        assert!(!judge(two(), &one, None), "not at rest");
+        assert!(judge(two(), &[], None), "nothing was passed over");
+        let unknown = vec![drop((1, 7), Some(a)), drop((1, 7), None)];
+        assert!(!judge(unknown, &one, Some(&[a])), "one without a request");
+        assert!(
+            !judge(vec![drop((1, 8), Some(a))], &one, Some(&[a])),
+            "another number"
+        );
+        assert!(!judge(Vec::new(), &one, Some(&[a])), "no drop");
+        let next = vec![drop((1, 7), Some(a)), drop((1, 8), Some(b))];
+        assert!(
+            !judge(next, &[(1, 7), (1, 8)], Some(&[a])),
+            "the second number"
+        );
     }
 
     /// A log with one applied segment whose completion of `r` is at record

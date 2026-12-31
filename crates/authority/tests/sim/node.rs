@@ -4450,6 +4450,8 @@ impl Driver {
             self.core.released_through(),
             self.core.take_beyond_gap_notes(),
         );
+        let drops = self.core.take_claim_drops();
+        self.oracles.claim_drops.lock().unwrap().extend(drops);
     }
 
     /// M12 round 2: the daemon's FUSE fast path (`SimConfig::fast_path`).

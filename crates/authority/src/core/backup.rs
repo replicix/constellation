@@ -1170,6 +1170,9 @@ pub(crate) struct BackupState {
     /// A diagnostic ring: the oldest go once it holds
     /// [`BEYOND_GAP_NOTES_MAX`].
     pub(crate) beyond_gap_notes: VecDeque<BeyondGapNote>,
+    /// The first numbers of the dropped changes that [`Core::note_claim_short`] passed over, for
+    /// the sim's oracle (`Core::take_claim_drops`). At most [`BEYOND_GAP_NOTES_MAX`].
+    pub(crate) claim_drops: VecDeque<(Epoch, u64)>,
     /// With `gate_tails_kept`: the lowest tenure epoch of the fetch (the
     /// marker names every epoch from it).
     pub(crate) gate_tails_from: Epoch,
@@ -8885,7 +8888,8 @@ impl Core {
     /// has neither a stored row nor the log's copy: the claim names rows no
     /// store holds, and the row-wise check above cannot see a row that is
     /// gone. Counts once per epoch. The abandon's cut bounds the extent of an
-    /// abandoned epoch.
+    /// abandoned epoch. A number that a `DropHeld` of the log took out is not
+    /// missing, and the ones above it are looked at too.
     fn note_claim_short(
         &mut self,
         args: constellation_meta::TailArgs,
@@ -8914,9 +8918,33 @@ impl Core {
                 } else if replica.row_in_log(epoch, seq) {
                     seq = seq.saturating_add(1);
                 } else {
-                    match replica.log_names_seq(epoch, seq) {
-                        Ok(true) => seq = seq.saturating_add(1),
-                        Ok(false) => {
+                    let dropped = match replica.log_names_seq(epoch, seq) {
+                        Ok(true) => {
+                            seq = seq.saturating_add(1);
+                            continue;
+                        }
+                        Ok(false) => replica.dropped_span(epoch, seq),
+                        Err(error) => Err(error),
+                    };
+                    match dropped {
+                        Ok(Some((first, last))) => {
+                            tracing::warn!(
+                                node = self.cfg.node_id,
+                                epoch,
+                                first,
+                                last,
+                                claimed,
+                                "the gate claims a change that `repair drop-held` took out: it \
+                                 is not missing"
+                            );
+                            if self.bk.claim_drops.len() >= BEYOND_GAP_NOTES_MAX {
+                                self.bk.claim_drops.pop_front();
+                                self.stats.beyond_gap_notes_lost += 1;
+                            }
+                            self.bk.claim_drops.push_back((epoch, first));
+                            seq = last.max(seq).saturating_add(1);
+                        }
+                        Ok(None) => {
                             missing = Some(seq);
                             break;
                         }
@@ -8942,9 +8970,7 @@ impl Core {
                     claimed,
                     missing = seq,
                     kept = self.bk.gate_tails_kept,
-                    "the gate claims rows of the sealed tail that neither the store nor the log holds \
-                     (if `repair drop-held` gave up this number, it is not missing; the numbers \
-                     above it were not checked)"
+                    "the gate claims rows of the sealed tail that neither the store nor the log holds"
                 );
             }
         }
@@ -8954,6 +8980,12 @@ impl Core {
     /// last call.
     pub fn take_beyond_gap_notes(&mut self) -> Vec<BeyondGapNote> {
         std::mem::take(&mut self.bk.beyond_gap_notes).into()
+    }
+
+    /// The first numbers of the dropped changes passed over since the last call
+    /// ([`Self::note_claim_short`]).
+    pub fn take_claim_drops(&mut self) -> VecDeque<(Epoch, u64)> {
+        std::mem::take(&mut self.bk.claim_drops)
     }
 
     /// The tail alone, as before the strand joined it (the core tests that
