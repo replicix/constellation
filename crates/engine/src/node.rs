@@ -3022,7 +3022,12 @@ impl Engine {
     /// Tells the other nodes that this one stops with changes only it has: those it
     /// sends once it runs again, and those kept aside.
     fn note_unsent(&self, changes: (u64, u64)) -> Option<tokio::task::JoinHandle<()>> {
-        let claim = self.meta.kv_get(crate::leave::CLAIM).ok()?;
+        let claim = self.meta.kv_get(crate::leave::CLAIM);
+        let claim = claim
+            .inspect_err(|error| {
+                tracing::warn!(%error, "the other nodes are not told of this node's unsent changes")
+            })
+            .ok()?;
         let store = self.store.inner().clone();
         let stop = (self.node_id, self.incarnation);
         let note = crate::unsent::note_at_stop(store, stop, claim, changes);

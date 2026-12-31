@@ -278,13 +278,12 @@ async fn run_held(
         // A percentage-watermark `of=fs` lru with no quota is inert: it
         // can never trigger, so report it and move on.
         if let Some((Watermark::Percent(_), _low, Of::Fs)) = policy.lru_watermarks() {
-            if deps.meta.quota().ok().flatten().unwrap_or(0) == 0 {
+            let quota = deps.meta.quota();
+            if quota.as_ref().is_ok_and(|quota| quota.unwrap_or(0) == 0) {
                 inc(&deps.stats.inert_roots, 1);
-                report.roots.push(root_report_note(
-                    &path,
-                    &policy,
-                    "inert: lru percentage needs a quota",
-                ));
+            }
+            if let Some(note) = note_without_quota(quota) {
+                report.roots.push(root_report_note(&path, &policy, &note));
                 continue;
             }
         }
@@ -429,6 +428,18 @@ async fn run_held(
         .store(now_unix_ms(), Ordering::Relaxed);
     write_audit(deps, &report).await;
     Ok(report)
+}
+
+/// Why a percentage of the quota triggers nothing now, if it does not. A quota that
+/// cannot be read is not "none": only the next run can tell.
+fn note_without_quota(quota: Result<Option<u64>, constellation_meta::MetaError>) -> Option<String> {
+    match quota {
+        Ok(quota) if quota.unwrap_or(0) > 0 => None,
+        Ok(_) => Some("inert: lru percentage needs a quota".into()),
+        Err(error) => Some(format!(
+            "skipped in this run: the quota could not be read ({error})"
+        )),
+    }
 }
 
 fn root_report_note(path: &str, policy: &Policy, note: &str) -> RootReport {
@@ -1048,6 +1059,18 @@ mod tests {
         // Coldest first: f1 (900-150=750), f2 (750-150=600<=700 stop).
         let names: Vec<_> = out.iter().map(|v| v.name.clone()).collect();
         assert_eq!(names, vec!["f1".to_string(), "f2".to_string()]);
+    }
+
+    #[test]
+    fn a_quota_that_cannot_be_read_is_not_called_missing() {
+        let meta = Meta::open_in_memory().unwrap();
+        let inert = note_without_quota(meta.quota()).unwrap();
+        assert!(inert.starts_with("inert"), "{inert}");
+        constellation_meta::fail_reads_on_this_thread_for_tests("quota", 0, 1);
+        let unread = note_without_quota(meta.quota()).unwrap();
+        assert!(unread.contains("could not be read"), "{unread}");
+        meta.set_quota(Some(1)).unwrap();
+        assert_eq!(note_without_quota(meta.quota()), None);
     }
 
     #[test]
