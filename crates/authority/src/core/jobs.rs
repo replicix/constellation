@@ -1308,6 +1308,9 @@ impl Core {
             // re-shipped rows' identities that follow it are what drop and
             // retire the copy, and they find it there. (Not the tail that this
             // node's own claim carries.)
+            // A role whose read failed at start is read first. If that fails again the tail stays
+            // as it is, and the next segment asks again.
+            let _ = self.read_role_again(replica);
             if let Some(role) = self.bk.role.filter(|r| r.epoch < seg.epoch) {
                 if !self.claim_carries(role.epoch, seg.epoch, replica)
                     && self.keep_tail_as_member_copy(role, replica)

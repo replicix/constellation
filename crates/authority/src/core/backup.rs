@@ -1597,6 +1597,8 @@ pub struct AckView {
     /// is not known, and nothing is acknowledged or answered as a backup
     /// until it reads (plan 43 C2e review).
     pub sealed_unread: bool,
+    /// The persisted backup role could not be read since the start ([`Core::backup_role_known`]).
+    pub role_unread: bool,
     /// Plan 43 C2 (D9): this node answers its own clients as a lone
     /// sequencer — the root lease's (`Core::root_lone`), or a delegation's
     /// it holds (the class it last published for the generation's own
@@ -1720,6 +1722,7 @@ impl Core {
             close_waits: self.epoch_close_waits(),
             member_copies: self.bk.member_epochs.len(),
             sealed_unread: self.bk.sealed_unread,
+            role_unread: self.bk.role_unread,
             lone: self.root_lone() || self.dl.reported.values().any(|r| r.commit.is_singleton()),
             ungated_shadows: self.stats.ungated_shadows,
             ungated_shadows_non_stealable: self.stats.ungated_shadows_non_stealable,
@@ -1739,22 +1742,38 @@ impl Core {
     /// failed at start (`false`: still unknown, no append is answered and no
     /// claim is made on it).
     pub(crate) fn backup_role_known(&mut self, replica: &dyn Replica) -> bool {
+        let read = self.read_role_again(replica);
+        if let Ok(Some(role)) = read {
+            self.lease.name_holder(role.holder, self.clk.honour);
+        }
+        read.is_ok()
+    }
+
+    /// Reads the persisted backup role again if its read failed at start. Returns the role if it
+    /// was read just now, or the error of a read that failed again, which changes nothing.
+    ///
+    /// Its holder is not named as the present one: a segment that comes meanwhile
+    /// ([`Core::apply_incoming`]) can be of a later one.
+    pub(crate) fn read_role_again(
+        &mut self,
+        replica: &dyn Replica,
+    ) -> Result<Option<BackupRole>, constellation_meta::MetaError> {
         if !self.bk.role_unread {
-            return true;
+            return Ok(None);
         }
-        match replica.backup_role() {
-            Ok(role) => {
-                self.bk.role_unread = false;
-                if let Some(role) = role {
-                    self.bk.role = Some(role);
-                    self.load_hold(role.epoch, replica);
-                    self.bk.restarted = true;
-                    self.lease.name_holder(role.holder, self.clk.honour);
-                }
-                true
-            }
-            Err(_) => false,
+        let role = replica.backup_role()?;
+        self.bk.role_unread = false;
+        if let Some(role) = role {
+            self.bk.role = Some(role);
+            self.load_hold(role.epoch, replica);
+            self.bk.restarted = true;
         }
+        tracing::info!(
+            node = self.cfg.node_id,
+            ?role,
+            "the persisted backup role reads again"
+        );
+        Ok(role)
     }
 
     /// Whether the highest sealed epoch is known: read again if its read

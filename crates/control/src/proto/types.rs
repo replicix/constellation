@@ -3184,6 +3184,11 @@ pub struct AckStatus {
     /// nothing as a backup until it reads.
     #[serde(default)]
     pub sealed_unread: bool,
+    /// The persisted backup role could not be read since the start: this
+    /// node may hold changes for another node's lease. It keeps them, and
+    /// acknowledges and claims nothing as a backup until the role reads.
+    #[serde(default)]
+    pub role_unread: bool,
     /// This node answers its own clients as a lone sequencer (no peer in
     /// the RTT budget): the root lease's, or a delegation's it holds. Other
     /// nodes' requests are then answered once in the log (plan 43 C2).

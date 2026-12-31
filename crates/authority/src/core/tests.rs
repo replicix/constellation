@@ -138856,6 +138856,9 @@ mod backupgap;
 #[path = "model_tests.rs"]
 mod model;
 
+#[path = "roleunread_tests.rs"]
+mod roleunread;
+
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's
 /// forward while a renewal the root answered is fresh, but a fresh renewal

@@ -413,6 +413,11 @@
           "default": null,
           "description": "A backup is to be removed from the lease and stays in it for now;\n`null` otherwise."
         },
+        "role_unread": {
+          "default": false,
+          "description": "The persisted backup role could not be read since the start: this\nnode may hold changes for another node's lease. It keeps them, and\nacknowledges and claims nothing as a backup until the role reads.",
+          "type": "boolean"
+        },
         "s3_fast_takeovers": {
           "format": "uint64",
           "minimum": 0,

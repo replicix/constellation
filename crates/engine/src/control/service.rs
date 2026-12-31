@@ -893,6 +893,7 @@ impl EngineControl {
                     sealed_epoch: a.sealed_epoch,
                     member_copies: a.member_copies as u64,
                     sealed_unread: a.sealed_unread,
+                    role_unread: a.role_unread,
                     lone: a.lone,
                     ungated_shadows: a.ungated_shadows,
                     ungated_shadows_non_stealable: a.ungated_shadows_non_stealable,
