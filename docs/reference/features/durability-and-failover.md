@@ -2418,6 +2418,74 @@ have no effect on any node and don't count as a difference, but the programs tha
 made them may have been told that they succeeded. Renames whose source the
 log doesn't have are not counted.
 
+### Getting out what only one node has
+
+A node whose view is wrong, or that can't go on, may be the only holder of file
+contents or changes. Before you do anything to its state directory, stop its
+daemon and write them out:
+
+```sh
+constellation heal keep myfs --state-dir DIR --to /another/disk/keep
+constellation heal keep myfs --state-dir DIR --to /another/disk/keep --dry-run
+```
+
+The command copies the node's store and opens the copy, replays the log, and
+reads the bucket and the node's cache. It changes nothing in `DIR` (it may
+create `daemon.lock` there, which it holds while it runs) and nothing in the
+bucket. It ships, registers, retires and deletes nothing.
+
+The result is the folder that `--to` names, readable by you alone. It gets that
+name only when everything is written and read back; until then it is
+`keep.unfinished`, which is no result and which you delete yourself after a run
+that was interrupted.
+
+| In the folder | What it is |
+|---|---|
+| `list.txt`, `list.json` | where the node's view differs from the log, every change its rows hold and whether it is also in the log or in its view (`NOWHERE ELSE`: in neither), and every version with where it was found |
+| `files/` | the contents, one file a version; `.incomplete` ones have holes where the bytes are nowhere |
+| `node.json` | which node, how far it had applied, the counts and the exit code |
+| `SHA256SUMS` | checksums of all of it (`sha256sum -c`) |
+| `unreadable/` | only if a row could not be read: its raw key and value |
+
+Nothing says which of several versions of a file is the right one. A version is
+marked `OLDER than the log's` where the log had those bytes and replaced them:
+don't put it back over the newer one. Where the log never had the bytes, the
+list says that it can't tell which is newer. A version whose contents are the
+log's newest but whose mode, owner, attributes or name differ on this node says
+so: the difference is in `list.txt` and nowhere else.
+
+Changes that the node had not sent are run by the file system's own rules on a
+copy of what the log has, and what they leave is written as versions, under the
+last name. What the rules refuse is listed as not applied. Where the order of
+the changes of one file is not kept (they are held in more than one table of the
+node's store, or are changes set aside whose order isn't known) and they leave
+it differently, every state is written and marked `which is later can't be
+told`. Files that
+were written and not closed (`DIR/staging`) are only listed, and the program may
+not have finished them. Answers that are older than the node still notes are not
+listed. An encrypted file system needs `--plain`, since contents and names are
+written unencrypted. A held clone, snapshot, quota or exchange without a request
+number can't be looked up in the view, so it is always listed as not in the log.
+The result may not be put on a `constellation` mount. Put
+it on a local disk; on another FUSE file system the command warns, and you check
+the copy there with `sha256sum -c`.
+
+A row that can't be read is kept raw and the rest is saved (exit code 14). If
+the node's database itself can't be opened, nothing is saved: the state directory
+is unchanged, keep it and copy all of it while the node is stopped.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Nothing was found that only this node has |
+| 10 | Saved, and all of it complete |
+| 13 | Saved, but something is missing: a chunk that is nowhere, an answered change that was not found, or a change read from the node that the command did not account for (`NOT ACCOUNTED FOR`) |
+| 14 | Saved, but some rows couldn't be read (this goes before 13 and 10) |
+| 12 | The node can't be compared with the log: a segment is missing or can't be read. Nothing saved |
+| 1 | Failed or refused. Nothing saved |
+
+Keep `DIR` in every case: the result is a copy of what the command understands.
+With 12 and 1, copy `DIR` as it is, don't start the node and don't retire it.
+
 ### Writes got slower after a second node joined
 
 A peer within `CONSTELLATION_BACKUP_RTT_BUDGET_MS` became a backup:

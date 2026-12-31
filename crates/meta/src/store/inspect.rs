@@ -675,7 +675,7 @@ impl Meta {
         self.kv_set_durable(STREAM_ACKED, &list.join(","))
     }
 
-    fn stream_acked(&self) -> Result<BTreeSet<u64>, MetaError> {
+    pub(super) fn stream_acked(&self) -> Result<BTreeSet<u64>, MetaError> {
         self.stream_acked_at(&self.db.read_tx())
     }
 

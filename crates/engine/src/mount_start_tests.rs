@@ -426,15 +426,12 @@ fn a_retired_nodes_directory_is_refused_with_the_bucket_away() {
     assert!(err.contains("is retired in the registry"), "{err}");
 }
 
+type Directory = (BTreeMap<PathBuf, Vec<u8>>, Rows);
+type Rows = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
+
 /// What the state directory `dir` holds: every file but the store's own, and
 /// every row of the store.
-fn directory(
-    f: &Fixture,
-    dir: &str,
-) -> (
-    BTreeMap<PathBuf, Vec<u8>>,
-    BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>,
-) {
+fn directory(f: &Fixture, dir: &str) -> Directory {
     let rows = f.closed(dir).rows_for_tests().unwrap();
     let mut outside = files(&f.dir(dir));
     outside.retain(|path, _| !path.starts_with(f.dir(dir).join("meta.db")));

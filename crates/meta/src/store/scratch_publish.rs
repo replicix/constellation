@@ -38,6 +38,12 @@ fn key(ino: Ino) -> Vec<u8> {
     [PUBLISH, &ino.to_be_bytes()].concat()
 }
 
+/// The file that the publish record under `key` is of; `None`: another key.
+pub(super) fn published_ino(key: &[u8]) -> Option<Ino> {
+    let ino = key.strip_prefix(PUBLISH)?.try_into().ok()?;
+    Some(u64::from_be_bytes(ino))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Publish {
     parent: Ino,

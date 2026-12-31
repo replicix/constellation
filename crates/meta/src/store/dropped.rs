@@ -139,6 +139,32 @@ fn expect_outcome_tx(
     put_along_tx(tx, meta, rid, &along)
 }
 
+/// The copy of its change that a `dropped_along/` row holds, for `heal keep`.
+pub(super) fn copy_along(value: &[u8]) -> Result<Option<MemberTx>, MetaError> {
+    let along: Along = crate::record::from_bytes_exact(value)?;
+    Ok(along.row)
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Meta {
+    /// A change that a drop took out and of which this node kept its copy, for the tests of
+    /// `heal keep`.
+    pub fn keep_along_for_tests(&self, row: crate::BackupTx) -> Result<(), MetaError> {
+        let row = MemberTx::from_backup(row);
+        let rid = spec::completed_rid(&row.tx.records)
+            .ok_or_else(|| MetaError::Invalid("a row that names no request".into()))?;
+        let along = Along {
+            epoch: 1,
+            row: Some(row),
+            named: false,
+        };
+        let mut tx = self.db.write_tx();
+        put_along_tx(&mut tx, self, rid, &along)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// The changes that a drop took out and that this node still has a copy of, until each has its
 /// outcome in the log or is kept aside: [`Along::epoch`] of each.
 pub(crate) fn copies_that_wait(r: &impl Readable, meta: &Meta) -> Result<Vec<u64>, MetaError> {

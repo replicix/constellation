@@ -41,6 +41,7 @@ pub mod fsck;
 pub mod fsync_wait;
 pub mod gc;
 pub mod guard;
+pub mod healkeep;
 pub mod held;
 pub mod holds;
 mod host;

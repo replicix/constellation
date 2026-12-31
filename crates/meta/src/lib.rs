@@ -64,7 +64,7 @@ pub use session::{
     STREAMS_CAP,
 };
 pub use snapsched::{SnapPolicy, SNAPSHOT_POLICY_XATTR};
-pub use store::aside::KeptAside;
+pub use store::aside::{users_change, KeptAside};
 #[cfg(any(test, feature = "test-util"))]
 pub use store::backup::{
     append_contiguous_read_faults_on_this_thread_for_tests,

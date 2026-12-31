@@ -17,10 +17,17 @@ use constellation_vfs::{
 use replicix_chunkfmt::ChunkHash;
 use std::sync::Arc;
 
-pub(super) struct Node {
+pub(crate) struct Node {
     pub(super) engine: Arc<Engine>,
-    pub(super) rt: tokio::runtime::Runtime,
+    pub(crate) rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
+}
+
+impl Node {
+    /// The folder that holds `state` and `backend`.
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        self._dir.path()
+    }
 }
 
 impl Drop for Node {
@@ -29,12 +36,12 @@ impl Drop for Node {
     }
 }
 
-pub(super) fn node(fsync_s3: bool, write_mode: crate::writeback::WriteMode) -> Node {
+pub(crate) fn node(fsync_s3: bool, write_mode: crate::writeback::WriteMode) -> Node {
     node_with(fsync_s3, write_mode, Some(None))
 }
 
 /// [`node`] with `--fsync-timeout` (`EngineConfig::fsync_timeout`).
-fn node_with(
+pub(crate) fn node_with(
     fsync_s3: bool,
     write_mode: crate::writeback::WriteMode,
     fsync_timeout: Option<Option<std::time::Duration>>,
@@ -76,7 +83,7 @@ fn node_with(
     }
 }
 
-pub(super) fn view(node: &Node) -> Arc<super::View> {
+pub(crate) fn view(node: &Node) -> Arc<super::View> {
     node.engine
         .open_view(
             crate::ViewSpec::new("/"),
@@ -92,7 +99,7 @@ fn cx(kind: OpKind, caller: &Caller) -> OpCtx<'_> {
 
 /// Create `name`, write `data` and close it — no `fsync` — as one process
 /// (`writer`) on `view`.
-pub(super) fn write_and_close(view: &super::View, writer: &Caller, name: &str, data: &[u8]) -> u64 {
+pub(crate) fn write_and_close(view: &super::View, writer: &Caller, name: &str, data: &[u8]) -> u64 {
     let root = view.view_root();
     let (entry, opened) = Blocking::run(|r| {
         view.create(
@@ -149,7 +156,7 @@ pub(super) fn open_fsync_close(view: &super::View, caller: &Caller, ino: u64) {
 }
 
 /// [`open_fsync_close`], answering what the `fsync` answered.
-pub(super) fn try_open_fsync_close(
+pub(crate) fn try_open_fsync_close(
     view: &super::View,
     caller: &Caller,
     ino: u64,
@@ -189,7 +196,7 @@ pub(super) fn try_open_fsync_close(
     result
 }
 
-fn pending_of(node: &Node, ino: u64) -> Vec<ChunkHash> {
+pub(crate) fn pending_of(node: &Node, ino: u64) -> Vec<ChunkHash> {
     node.engine
         .meta()
         .pending_uploads()
@@ -200,14 +207,14 @@ fn pending_of(node: &Node, ino: u64) -> Vec<ChunkHash> {
         .collect()
 }
 
-fn in_bucket(node: &Node, hash: &ChunkHash) -> bool {
+pub(crate) fn in_bucket(node: &Node, hash: &ChunkHash) -> bool {
     node.rt
         .block_on(node.engine.store().chunk_durable(hash))
         .unwrap()
 }
 
 /// Bytes that do not repeat at any chunk boundary (xorshift).
-pub(super) fn noise(seed: u64, len: usize) -> Vec<u8> {
+pub(crate) fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut x = seed | 1;
     (0..len)
         .map(|_| {

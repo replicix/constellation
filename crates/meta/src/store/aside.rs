@@ -285,6 +285,12 @@ pub(super) struct Entry {
     pub(super) row: MemberTx,
 }
 
+impl Entry {
+    pub(super) fn into_row(self) -> MemberTx {
+        self.row
+    }
+}
+
 /// What the log says of a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InLog {
@@ -358,7 +364,7 @@ fn at_seconds(ns: i64) -> String {
 
 /// Whether a record is a change a user made. No wildcard: a new kind has to
 /// be decided here.
-fn users_change(record: &LogRecord) -> bool {
+pub fn users_change(record: &LogRecord) -> bool {
     use LogRecord as R;
     match record {
         R::Mkdir { .. }
@@ -1049,6 +1055,12 @@ impl Meta {
         let entries = self.kept_aside_entries()?;
         let found = entries.into_iter().find(|(k, _)| id_of(k) == id);
         Ok(found.map(|(_, e)| e.row.tx.records))
+    }
+
+    /// What `records` do, one line a change, as a kept-aside entry shows it.
+    /// `all`: the records among which the files are made that have no name yet.
+    pub fn describe_changes(&self, records: &[LogRecord], all: &[LogRecord]) -> Vec<String> {
+        self.aside_changes(records, &made_by(all.iter()))
     }
 
     pub fn kept_aside(&self) -> Result<Vec<KeptAside>, MetaError> {

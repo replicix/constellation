@@ -22,8 +22,8 @@ use constellation_engine::control::settled;
 use constellation_engine::manager::{self, Manager};
 use constellation_engine::savefile::NewFile;
 use constellation_engine::{
-    atime, backend, cto, doctor, e2e_pin, fsck, gc, lease, locks, log_buffer, logcheck, registry,
-    shipper, target, writeback,
+    atime, backend, cto, doctor, e2e_pin, fsck, gc, healkeep, lease, locks, log_buffer, logcheck,
+    registry, shipper, target, writeback,
 };
 
 use anyhow::{bail, Context, Result};
@@ -652,10 +652,50 @@ enum Command {
         #[arg(long, requires = "from_log", value_name = "K", default_value_t = 100)]
         max_differences: usize,
     },
+    /// Get out what only one node has.
+    Heal {
+        #[command(subcommand)]
+        command: HealCommand,
+    },
     /// Repair verbs for a running mount (plan 30 §M4).
     Repair {
         #[command(subcommand)]
         command: RepairCommand,
+    },
+}
+
+/// `constellation heal ...`.
+#[derive(Subcommand)]
+enum HealCommand {
+    /// Write out the file contents and changes that only the state directory of
+    /// a stopped node has, as far as it and the bucket tell. Changes neither.
+    ///
+    /// The result is the new folder --to names: files, list.txt, list.json,
+    /// node.json and SHA256SUMS. It exists only when it is finished. Keep the
+    /// state directory as well. Exit code: 0 nothing that only this node has;
+    /// 10 saved, all complete; 13 saved, something is missing; 14 saved, but
+    /// some rows couldn't be read (before 13 and 10); 12 the node can't be
+    /// compared with the log, nothing saved; 1 failed or refused, nothing saved.
+    #[command(verbatim_doc_comment)]
+    Keep {
+        /// The file system, as for the other commands.
+        target: WholeFs,
+        /// Its bucket, where TARGET doesn't say it.
+        #[arg(long)]
+        s3: Option<String>,
+        /// The stopped node's state directory.
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+        /// The new folder for the result, on another disk if the node's is in doubt.
+        #[arg(long, value_name = "KEEP")]
+        to: PathBuf,
+        /// List what a run would keep, and keep nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Needed for an encrypted file system: the contents and names are
+        /// written unencrypted.
+        #[arg(long)]
+        plain: bool,
     },
 }
 
@@ -2844,6 +2884,44 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Command::Heal {
+            command:
+                HealCommand::Keep {
+                    target,
+                    s3,
+                    state_dir,
+                    to,
+                    dry_run,
+                    plain,
+                },
+        } => {
+            let t = resolve(&target)?;
+            let s3 = target::s3_url(s3, &t)?;
+            let pin = e2e_pin::PinTarget::for_target(&t, &s3);
+            let Some(state_dir) = target::state_dir_opt(state_dir, &t) else {
+                bail!("name the node's state directory with --state-dir");
+            };
+            let request = HealKeep {
+                state_dir,
+                to,
+                dry_run,
+                plain,
+                progress: Box::new(|line| eprintln!("{line}")),
+            };
+            std::process::exit(match rt.block_on(heal_keep(&s3, &pin, request)) {
+                Ok(outcome) => {
+                    if dry_run {
+                        print!("{}", outcome.listing);
+                    }
+                    eprintln!("{}", outcome.summary);
+                    outcome.code
+                }
+                Err(error) => {
+                    eprintln!("{error}\n{}", healkeep::NOTHING_SAVED);
+                    error.exit_code()
+                }
+            });
+        }
         Command::ControlRelay {
             socket,
             ping,
@@ -4253,6 +4331,85 @@ async fn check_from_log(
         progress: Box::new(|line| eprintln!("{line}")),
     };
     logcheck::run(backend, keys, options).await
+}
+
+struct HealKeep {
+    state_dir: PathBuf,
+    to: PathBuf,
+    dry_run: bool,
+    plain: bool,
+    progress: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+/// `heal keep`. The state directory's `daemon.lock` is held from before the
+/// first read to the end: a daemon that starts would evict chunks from the
+/// cache and delete what was written and not closed.
+async fn heal_keep(
+    s3: &str,
+    pin: &e2e_pin::PinTarget,
+    request: HealKeep,
+) -> Result<healkeep::Outcome, healkeep::Error> {
+    let HealKeep {
+        state_dir,
+        to,
+        dry_run,
+        plain,
+        progress,
+    } = request;
+    // (Before the lock: taking it makes the directory.)
+    if !state_dir.join("meta.db").is_dir() {
+        return Err(anyhow::anyhow!(
+            "{} has no meta.db: it is no node's state directory",
+            state_dir.display()
+        )
+        .into());
+    }
+    let Some(_lock) = daemon_lock::try_lock(&state_dir)? else {
+        return Err(anyhow::anyhow!(
+            "a daemon runs on {} or is starting; stop it first",
+            state_dir.display()
+        )
+        .into());
+    };
+    backend::refuse_missing_folder(s3)?;
+    let backend = constellation_engine::guard::read_only(backend::open_backend(s3).await?);
+    let fsmeta = ChunkStore::new(backend.clone())
+        .load_fs()
+        .await
+        .map_err(anyhow::Error::from)?;
+    let pin = e2e_pin::check(pin, &fsmeta)?;
+    let keys = if fsmeta.e2e {
+        if !plain {
+            return Err(anyhow::anyhow!(
+                "this file system is encrypted, and the contents are written unencrypted: \
+                 pass --plain to do that"
+            )
+            .into());
+        }
+        let secret = passphrase("CONSTELLATION_PASSPHRASE", "Filesystem passphrase: ")?;
+        Some(fsmeta.unlock(&secret).map_err(anyhow::Error::from)?)
+    } else {
+        None
+    };
+    pin.confirm(keys.as_deref())?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = stop.send(true);
+        }
+    });
+    let bucket_folder =
+        (!s3.starts_with("s3://")).then(|| PathBuf::from(s3.strip_prefix("file://").unwrap_or(s3)));
+    let options = healkeep::Options {
+        state_dir,
+        to,
+        dry_run,
+        bucket_folder,
+        stop: stopped,
+        progress,
+        step: Box::new(|_| Ok(())),
+    };
+    healkeep::run(backend, keys, &fsmeta, options).await
 }
 
 async fn run_fsck_cli(
@@ -6210,6 +6367,92 @@ mod target_tests {
         assert!(!bucket.exists());
     }
 
+    /// `heal keep` holds the directory's lock until it has its result, takes
+    /// none where there is no store, and refuses one that is held.
+    #[test]
+    fn heal_keep_holds_the_lock_and_makes_no_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("bucket");
+        std::fs::create_dir(&bucket).unwrap();
+        let url = format!("file://{}", bucket.display());
+        let pin = e2e_pin::PinTarget::for_target(&target::Target::Raw("fs".into()), &url);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let fsmeta = FsMeta::new(1 << 20, "raw");
+        let backend = rt.block_on(backend::open_backend(&url)).unwrap();
+        rt.block_on(ChunkStore::new(backend).create_fs(&fsmeta))
+            .unwrap();
+        let state = dir.path().join("state");
+        let asked = |progress: Box<dyn Fn(&str) + Send + Sync>| HealKeep {
+            state_dir: state.clone(),
+            to: dir.path().join("keep"),
+            dry_run: false,
+            plain: false,
+            progress,
+        };
+        let none = rt.block_on(heal_keep(&url, &pin, asked(Box::new(|_| {}))));
+        assert!(none.is_err());
+        assert!(!state.exists());
+
+        let meta = constellation_meta::Meta::open(state.join("meta.db")).unwrap();
+        meta.kv_set("fs_uuid", &fsmeta.uuid.to_string()).unwrap();
+        drop(meta);
+        let held = daemon_lock::try_lock(&state).unwrap().unwrap();
+        let Err(refused) = rt.block_on(heal_keep(&url, &pin, asked(Box::new(|_| {})))) else {
+            panic!("a result beside a daemon");
+        };
+        assert!(refused.to_string().contains("a daemon runs"), "{refused}");
+        drop(held);
+
+        // At every stage, the lock can't be taken.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (told, of) = (seen.clone(), state.clone());
+        let progress = Box::new(move |line: &str| {
+            let free = daemon_lock::try_lock(&of).unwrap().is_some();
+            told.lock().unwrap().push((line.to_string(), free));
+        });
+        rt.block_on(heal_keep(&url, &pin, asked(progress))).unwrap();
+        let seen = seen.lock().unwrap();
+        let last = seen.iter().any(|(line, _)| line == "writing the files");
+        assert!(last, "{seen:?}");
+        assert!(seen.iter().all(|(_, free)| !free), "{seen:?}");
+        assert!(daemon_lock::try_lock(&state).unwrap().is_some());
+    }
+
+    /// The contents are written unencrypted, so an encrypted file system
+    /// wants `--plain`.
+    #[test]
+    fn heal_keep_of_an_encrypted_file_system_wants_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("bucket");
+        std::fs::create_dir(&bucket).unwrap();
+        let url = format!("file://{}", bucket.display());
+        let pin = e2e_pin::PinTarget::for_target(&target::Target::Raw("fs".into()), &url);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut fsmeta = FsMeta::new(1 << 20, "raw");
+        fsmeta.e2e = true;
+        fsmeta.keyring = Some(replicix_chunkfmt::create_keyring_block("pw").unwrap());
+        let backend = rt.block_on(backend::open_backend(&url)).unwrap();
+        rt.block_on(ChunkStore::new(backend).create_fs(&fsmeta))
+            .unwrap();
+        let state = dir.path().join("state");
+        let meta = constellation_meta::Meta::open(state.join("meta.db")).unwrap();
+        meta.kv_set("fs_uuid", &fsmeta.uuid.to_string()).unwrap();
+        drop(meta);
+        let keep = dir.path().join("keep");
+        let request = HealKeep {
+            state_dir: state,
+            to: keep.clone(),
+            dry_run: false,
+            plain: false,
+            progress: Box::new(|_| {}),
+        };
+        let Err(refused) = rt.block_on(heal_keep(&url, &pin, request)) else {
+            panic!("contents of an encrypted file system without --plain");
+        };
+        assert!(refused.to_string().contains("--plain"), "{refused}");
+        assert!(!keep.exists());
+    }
+
     /// Every command with a TARGET (written `@`).
     const COMMANDS: &[(&str, Takes)] = &[
         ("mount @", Subtree),
@@ -6248,6 +6491,7 @@ mod target_tests {
         ("write-mode @ back", WholeFs),
         ("lifecycle @ resumed", WholeFs),
         ("fsck @", WholeFs),
+        ("heal keep @ --to /k", WholeFs),
         ("repair drop-held @ 5", WholeFs),
         ("repair abandon @ --epoch 1", WholeFs),
         ("repair designation @ 5", WholeFs),

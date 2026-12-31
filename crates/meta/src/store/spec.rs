@@ -343,7 +343,7 @@ pub(super) struct SpecRow {
     /// path (a foreign record suppressed by this node's own pending
     /// journal is left out, so the redo cannot resurrect it). Empty for a
     /// `Local` row, whose records are its journal rows.
-    records: Vec<LogRecord>,
+    pub(super) records: Vec<LogRecord>,
     /// `(key, value before this row first touched it)`, in touch order.
     before: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// `(bytes, files)` this row moved the usage counters by.
@@ -426,7 +426,7 @@ impl MergeEntry {
 /// (possibly large) records. `Shadow` and `Hint` are what `spec_live`
 /// stores; `Local` is derived from `journal_tx`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum LiveEntry {
+pub(super) enum LiveEntry {
     Shadow {
         rid: Rid,
         epoch: u64,

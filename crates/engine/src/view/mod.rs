@@ -159,7 +159,7 @@ mod foreign_cut_tests;
 #[cfg(test)]
 mod foreign_file_restart_tests;
 #[cfg(test)]
-mod fsync_drain_tests;
+pub(crate) mod fsync_drain_tests;
 #[cfg(test)]
 mod grant_ready_tests;
 #[cfg(test)]

@@ -4011,7 +4011,7 @@ fn remove_live_subtree(meta: &Meta, view: &View, path: &str) -> Result<()> {
 }
 
 /// The bytes free to this process on the disk of `path`, where the system says.
-fn free_bytes(path: &std::path::Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &std::path::Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();

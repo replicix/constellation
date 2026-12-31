@@ -126,6 +126,7 @@ mod held_reads;
 pub mod inbox;
 pub mod inspect;
 pub(crate) mod journal;
+pub mod keep;
 #[cfg(test)]
 mod live_scan_tests;
 pub(crate) mod local;
@@ -1993,6 +1994,35 @@ impl Meta {
         Ok(())
     }
 
+    /// Every row of `table` gone.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn clear_table_for_tests(&self, table: &str) -> Result<(), MetaError> {
+        let table = self.db.keyspace(table, KeyspaceCreateOptions::default)?;
+        let keys: Vec<Vec<u8>> = self
+            .db
+            .read_tx()
+            .iter(&table)
+            .map(|guard| guard.key().map(|key| key.to_vec()))
+            .collect::<Result<_, _>>()?;
+        for key in keys {
+            table.remove(key)?;
+        }
+        Ok(())
+    }
+
+    /// A row under `key` of `table`, whatever the table holds.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn insert_raw_for_tests(
+        &self,
+        table: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), MetaError> {
+        let table = self.db.keyspace(table, KeyspaceCreateOptions::default)?;
+        table.insert(key, value)?;
+        Ok(())
+    }
+
     /// Tests only: every row of every keyspace, for a test that says a store was
     /// left as it was. (Its files change at every open.)
     #[cfg(any(test, feature = "test-util"))]
@@ -2063,7 +2093,10 @@ impl Meta {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MetaError> {
-        let path = path.as_ref();
+        Self::open_as(path.as_ref(), true)
+    }
+
+    fn open_as(path: &Path, to_serve: bool) -> Result<Self, MetaError> {
         // A store fault an earlier run recorded: refused while it stands.
         let recorded = Self::recorded_fault(path)?;
         let db = SingleWriterTxDatabase::builder(path)
@@ -2075,7 +2108,25 @@ impl Meta {
                 fjall::Error::Damaged(what) => MetaError::Damaged(what),
                 e => e.into(),
             })?;
-        Self::init(db, Some(path.to_path_buf()), path.to_path_buf(), recorded)
+        Self::init(
+            db,
+            Some(path.to_path_buf()),
+            path.to_path_buf(),
+            recorded,
+            to_serve,
+        )
+    }
+
+    /// Open a COPY of a node's store to read what it holds (`heal keep`):
+    /// without the steps of [`Self::open`] that set counts, marks and caches
+    /// right for a node that goes on. They decode rows, and one that does not
+    /// decode would keep every other row from being read. Opening still writes
+    /// (the database's own recovery): never on a node's own store.
+    ///
+    /// # Errors
+    /// The database can't be opened, or is of another format.
+    pub fn open_copy_to_read(path: impl AsRef<Path>) -> Result<Self, MetaError> {
+        Self::open_as(path.as_ref(), false)
     }
 
     /// A `temporary(true)` database in a fresh tempdir, cleaned up on
@@ -2092,7 +2143,7 @@ impl Meta {
             .max_journaling_size(MAX_JOURNALING_SIZE)
             .temporary(true)
             .open()?;
-        Self::init(db, None, dir, None)
+        Self::init(db, None, dir, None, true)
     }
 
     /// Tests only: [`Self::open`] over a copy of a state directory that is
@@ -2106,7 +2157,7 @@ impl Meta {
             .max_journaling_size(MAX_JOURNALING_SIZE)
             .temporary(true)
             .open()?;
-        Self::init(db, None, dir, None)
+        Self::init(db, None, dir, None, true)
     }
 
     fn init(
@@ -2114,6 +2165,7 @@ impl Meta {
         path: Option<PathBuf>,
         dir: PathBuf,
         recorded: Option<store_fault::RecordedFault>,
+        to_serve: bool,
     ) -> Result<Self, MetaError> {
         let _no_wait = crate::NoWait::enter();
         let ns = db.keyspace("ns", ns_options)?;
@@ -2354,28 +2406,34 @@ impl Meta {
                 store_fault::unwritable(&failed.text, store_fault::is_full(failed.kind))
             })?;
         }
-        meta.init_trims()?;
-        meta.init_root_tx_hint()?;
-        meta.init_replays_queued()?;
-        meta.bootstrap()?;
-        meta.refresh_member_copy_flag()?;
-        meta.load_kept_aside()?;
-        meta.load_tail_marks()?;
-        meta.load_read_holds()?;
-        meta.refresh_holder_append_tip()?;
-        meta.load_own_cut_flag()?;
-        meta.load_ended_dirs_flag()?;
-        meta.load_released_whole_flag()?;
-        meta.build_pending_by_ino()?;
-        meta.verify_mark_counts()?;
-        {
-            let r = meta.db.read_tx();
-            meta.acked_lost.store(
-                counter_get(&r, &meta.local, KV_ACKED_LOST_TOTAL)?,
-                Ordering::Relaxed,
-            );
+        // (Before `bootstrap`: a store that is still empty here has trimmed
+        // nothing.)
+        if to_serve {
+            meta.init_trims()?;
+            meta.init_root_tx_hint()?;
+            meta.init_replays_queued()?;
         }
-        meta.read_log_state()?;
+        meta.bootstrap()?;
+        if to_serve {
+            meta.refresh_member_copy_flag()?;
+            meta.load_kept_aside()?;
+            meta.load_tail_marks()?;
+            meta.load_read_holds()?;
+            meta.refresh_holder_append_tip()?;
+            meta.load_own_cut_flag()?;
+            meta.load_ended_dirs_flag()?;
+            meta.load_released_whole_flag()?;
+            meta.build_pending_by_ino()?;
+            meta.verify_mark_counts()?;
+            {
+                let r = meta.db.read_tx();
+                meta.acked_lost.store(
+                    counter_get(&r, &meta.local, KV_ACKED_LOST_TOTAL)?,
+                    Ordering::Relaxed,
+                );
+            }
+            meta.read_log_state()?;
+        }
         store_fault::reserve_record(&meta.dir).map_err(|e| {
             store_fault::unwritable(&e.to_string(), store_fault::is_full(Some(e.kind())))
         })?;

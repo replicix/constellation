@@ -301,14 +301,14 @@ impl Report {
 
 /// Why a check ends without having compared everything.
 #[derive(Debug)]
-enum Stop {
+pub(crate) enum Stop {
     /// What the bucket holds does not allow a comparison.
     NotCheckable(String),
     /// The check itself failed. It says nothing of the bucket.
     Failed(anyhow::Error),
 }
 
-type Checked<T> = std::result::Result<T, Stop>;
+pub(crate) type Checked<T> = std::result::Result<T, Stop>;
 
 /// For what the check's own store or disk answers.
 fn failed(error: impl Into<anyhow::Error>) -> Stop {
@@ -597,7 +597,7 @@ async fn replay(
 /// Apply the segments `range.0..=range.1` to `meta`, as a node that tails the
 /// log does, and tell `each` what came of every one. `max_epoch` carries over
 /// from the segments before the range.
-async fn replay_range(
+pub(crate) async fn replay_range(
     log: &LogStore,
     meta: &Meta,
     (from, to): (u64, u64),
@@ -770,7 +770,7 @@ fn note(report: &mut Report, keep: usize, line: Difference) {
 }
 
 /// A name for a terminal: no control characters.
-fn readable(name: &[u8]) -> String {
+pub(crate) fn readable(name: &[u8]) -> String {
     let mut out = String::new();
     for c in String::from_utf8_lossy(name).chars() {
         if c.is_control() {
@@ -938,8 +938,10 @@ struct LogSide<'a> {
     meta: &'a Meta,
     snap: &'a fjall::Snapshot,
     blobs: &'a BlobStore,
-    /// Empty: this store has no work of its own.
+    /// Empty: this store has no work of its own, or all of it is to be seen.
     view: LogPrefixView,
+    /// Keys that are left out of a comparison, on both its sides.
+    skip: &'a BTreeSet<Vec<u8>>,
 }
 
 impl LogSide<'_> {
@@ -956,6 +958,9 @@ impl LogSide<'_> {
 
 impl Side for LogSide<'_> {
     fn get(&self, key: &[u8]) -> Checked<Option<Vec<u8>>> {
+        if self.skip.contains(key) {
+            return Ok(None);
+        }
         let value = self.meta.ns_get_at(self.snap, key).map_err(failed)?;
         value.map(|value| self.published(key, &value)).transpose()
     }
@@ -963,7 +968,10 @@ impl Side for LogSide<'_> {
     fn scan(&self, range: &KeyRange, visit: Visit<'_>) -> Checked<()> {
         for entry in self.meta.ns_from_at(self.snap, range.start()) {
             let (key, value) = entry.map_err(failed)?;
-            if !key.starts_with(range.prefix()) || !visit(&key, &self.published(&key, &value)?)? {
+            if !key.starts_with(range.prefix()) {
+                break;
+            }
+            if !self.skip.contains(&key) && !visit(&key, &self.published(&key, &value)?)? {
                 break;
             }
         }
@@ -993,6 +1001,7 @@ fn compare(sides: &Sides, meta: &Meta, options: &Options, report: &mut Report) -
                 snap,
                 blobs: &sides.blobs,
                 view: LogPrefixView::default(),
+                skip: &BTreeSet::new(),
             };
             Ok(compare_at(sides, &log, options, report).and_then(|()| {
                 (options.progress)("compared; now the commit against itself");
@@ -1093,12 +1102,14 @@ impl LogSide<'_> {
     /// All entries in key order, one a call, as a publish writes them.
     fn entries(&self) -> impl FnMut() -> Checked<Entry> + '_ {
         let mut all = self.meta.ns_from_at(self.snap, &[]);
-        move || {
+        move || loop {
             let Some((key, value)) = all.next().transpose().map_err(failed)? else {
                 return Ok(None);
             };
-            let value = self.published(&key, &value)?;
-            Ok(Some((key, value)))
+            if !self.skip.contains(&key) {
+                let value = self.published(&key, &value)?;
+                return Ok(Some((key, value)));
+            }
         }
     }
 }
@@ -1179,6 +1190,44 @@ fn walk(
         found.report.not_compared.push(line.to_string());
     }
     Ok(in_commit)
+}
+
+/// How a node's own view differs from the log replayed to where the node says
+/// it is, for `heal keep`. In the report, "commit" is the node.
+pub(crate) fn compare_stores(
+    node: &Meta,
+    replayed: &Meta,
+    blobs: &BlobStore,
+    skip: &BTreeSet<Vec<u8>>,
+    stop: &watch::Receiver<bool>,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Checked<Report> {
+    let mut report = Report::new(Verdict::Equal);
+    let compared = node.read_consistent(|node_snap| {
+        replayed.read_consistent(
+            |log_snap| -> Result<Checked<u64>, constellation_meta::MetaError> {
+                let side = |meta, snap| LogSide {
+                    meta,
+                    snap,
+                    blobs,
+                    view: LogPrefixView::default(),
+                    skip,
+                };
+                let theirs = side(node, node_snap);
+                let ours = side(replayed, log_snap);
+                Ok(walk(
+                    (&theirs, theirs.entries()),
+                    (&ours, ours.entries()),
+                    usize::MAX,
+                    stop,
+                    progress,
+                    &mut report,
+                ))
+            },
+        )
+    });
+    compared.map_err(failed)??;
+    Ok(report)
 }
 
 /// How far two values of one key are the same.

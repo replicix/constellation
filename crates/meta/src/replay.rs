@@ -809,6 +809,132 @@ impl Meta {
     }
 }
 
+impl Meta {
+    /// [`Self::apply_foreign`] with nothing pending, saying why each record
+    /// that was not applied was not. For `heal keep`, which runs a node's
+    /// changes that the log lacks on a copy of its own.
+    ///
+    /// `whole`: where one is not applied, none is.
+    pub fn rerun_records(
+        &self,
+        records: &[LogRecord],
+        whole: bool,
+    ) -> Result<Vec<(usize, &'static str)>, MetaError> {
+        let mut tx = self.db.write_tx();
+        let staged = crate::store::UsageTracker::staging();
+        let cx = ApplyCx {
+            dirty: self.dirty_for_ns(),
+            durable: true,
+            logged: true,
+        };
+        let mut skipped = Vec::new();
+        for (at, record) in records.iter().enumerate() {
+            let why = match self.lacks(&mut tx, record)? {
+                Some(why) => Some(why),
+                None => apply_record(&mut tx, self, cx, record, &staged)?,
+            };
+            skipped.extend(why.map(|why| (at, why)));
+        }
+        if whole && !skipped.is_empty() {
+            return Ok(skipped);
+        }
+        tx.commit()?;
+        self.lower_deleg_any();
+        Ok(skipped)
+    }
+
+    /// What `record` acts on and this store does not have. A replica takes
+    /// such a record of the log for one that is done; a node's change that was
+    /// never in the log was not.
+    fn lacks(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        record: &LogRecord,
+    ) -> Result<Option<&'static str>, MetaError> {
+        use LogRecord as R;
+        // (Every kind is named: a new one has to be decided here.)
+        Ok(match record {
+            R::Unlink { parent, name, .. } | R::Rmdir { parent, name, .. } => {
+                ns::get_dentry_record(tx, &self.ns, *parent, name)?
+                    .is_none()
+                    .then_some("there is no such name")
+            }
+            R::Rename { parent, name, .. } => {
+                match ns::get_dentry_record(tx, &self.ns, *parent, name)? {
+                    None => Some("there is no such name"),
+                    Some(dentry) => ns::get_inode_record(tx, &self.ns, dentry.ino)?
+                        .is_none()
+                        .then_some("there is no such file"),
+                }
+            }
+            R::Exchange {
+                parent,
+                name,
+                new_parent,
+                new_name,
+                ..
+            } => (ns::get_dentry_record(tx, &self.ns, *parent, name)?.is_none()
+                || ns::get_dentry_record(tx, &self.ns, *new_parent, new_name)?.is_none())
+            .then_some("there is no such name"),
+            // (A small set of attributes is in the inode's record, a large
+            // one in rows of their own.)
+            R::RemoveXattr { ino, name, .. } => match ns::get_inode_record(tx, &self.ns, *ino)? {
+                None => Some("there is no such file"),
+                Some(rec) => {
+                    let there = match rec.xattrs_spilled {
+                        true => tx
+                            .get(&self.ns, keys::xattr(*ino, name.as_bytes()))?
+                            .is_some(),
+                        false => rec.xattrs.iter().any(|(n, _)| n == name.as_bytes()),
+                    };
+                    (!there).then_some("there is no such attribute")
+                }
+            },
+            R::Link { ino, .. }
+            | R::Setattr { ino, .. }
+            | R::WriteManifest { ino, .. }
+            | R::SetXattr { ino, .. } => ns::get_inode_record(tx, &self.ns, *ino)?
+                .is_none()
+                .then_some("there is no such file"),
+            R::SnapDelete { id, .. } | R::SnapHold { id, .. } => {
+                let key = keys::subsystem(keys::Subsystem::Snapshot, id.as_bytes());
+                tx.get(&self.ns, key)?
+                    .is_none()
+                    .then_some("there is no such snapshot")
+            }
+            // Whether what these make can be made, `apply_record` says
+            // itself; the rest are no changes of a user's.
+            R::Mkdir { .. }
+            | R::Create { .. }
+            | R::Symlink { .. }
+            | R::Mknod { .. }
+            | R::SetQuota { .. }
+            | R::Clone { .. }
+            | R::SnapCreate { .. }
+            | R::SnapCreate2 { .. }
+            | R::Atime { .. }
+            | R::Completed { .. }
+            | R::Refused { .. }
+            | R::InboxAck { .. }
+            | R::TailOf { .. }
+            | R::TailFollows { .. }
+            | R::TailFollowsThrough { .. }
+            | R::GroupAbandoned { .. }
+            | R::DropHeld { .. }
+            | R::DropHeldSpans { .. }
+            | R::DelegateNode { .. }
+            | R::DelegateNodeGroup { .. }
+            | R::DelegateNodeEnded { .. }
+            | R::SubtreeReleased { .. }
+            | R::StreamReleased { .. }
+            | R::ReleaseCut { .. }
+            | R::NodeLeaving { .. }
+            | R::RequesterFloor { .. }
+            | R::Unvouched { .. } => None,
+        })
+    }
+}
+
 /// Apply `records` in order inside `tx`, skipping (and counting) any that
 /// collide with `pending` or that `apply_one` itself skips. Returns the
 /// skip count and — when `keep` is set — the records that were actually
