@@ -2410,13 +2410,14 @@ impl Core {
         true
     }
 
-    /// A retry of a forwarded op whose reply is parked: attach it.
+    /// A retry of a forwarded op whose reply is parked: attach it. So is a `settle`,
+    /// which only takes over the answer: it is no newer message of the op.
     pub(crate) fn reattach_parked(
         &mut self,
         now: Now,
         from: NodeId,
         req: OpId,
-        rid: Rid,
+        (rid, settle): (Rid, bool),
         retry_run_by: Option<HonourMs>,
         out: &mut Vec<Action>,
     ) -> bool {
@@ -2449,7 +2450,9 @@ impl Core {
                 ..
             }) => {
                 // (The retry is a fresh arrival of the rid's latest message.)
-                *arrived = now.wait;
+                if !settle {
+                    *arrived = now.wait;
+                }
                 // ADR-88 (DF4): and its echo, if valid, is a later bound for
                 // the run than the park arrived with (a requester asks again
                 // at its backoff with the stamp it has just heard); never an

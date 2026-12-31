@@ -108569,7 +108569,7 @@ mod step5_sticky_release {
         batches.into_iter().flat_map(|(_, batch)| batch).collect()
     }
 
-    /// Root 1 ships what it journaled as `segment`, and the holder reads it. The
+    /// The root ships what it journaled as `segment`, and the holder reads it. The
     /// records in it.
     fn holder_reads_the_log(
         h: &mut Harness,
@@ -108577,33 +108577,128 @@ mod step5_sticky_release {
         segment: u64,
         out: &mut Vec<Action>,
     ) -> Vec<LogRecord> {
+        let (records, bytes) = root_ships(r);
+        reads_segment(h, segment, &bytes, out);
+        records
+    }
+
+    /// What the root has journaled leaves in a segment: its records and its bytes.
+    fn root_ships(r: &Harness) -> (Vec<LogRecord>, Vec<u8>) {
         let (seqs, records): (Vec<u64>, Vec<LogRecord>) = journal_of(r).into_iter().unzip();
         let origins = r.meta.journal_origins(&seqs).unwrap();
         let through = *seqs.last().expect("nothing to ship");
-        let bytes = crate::segment::encode(1, 2, through, &seqs, &origins, &records).unwrap();
+        let (root, epoch) = tenure(r);
+        let bytes =
+            crate::segment::encode(root, epoch, through, &seqs, &origins, &records).unwrap();
         constellation_meta::MetaStore::ack_journal(&r.meta, through).unwrap();
+        (records, bytes)
+    }
+
+    fn reads_segment(h: &mut Harness, segment: u64, bytes: &[u8], out: &mut Vec<Action>) {
         // (The fixtures apply what comes before it to the store alone.)
         h.core.ship.next_seq = segment;
         let now = h.clk();
         h.core
-            .apply_incoming(now, segment, &bytes, &h.meta, out)
+            .apply_incoming(now, segment, bytes, &h.meta, out)
             .unwrap();
-        records
     }
 
-    /// The holder and root 1 exchange messages, and their timers run, for a second.
+    /// The root's number and the epoch of its lease.
+    fn tenure(r: &Harness) -> (NodeId, Epoch) {
+        (r.core.node_id(), r.core.lease.epoch().unwrap())
+    }
+
+    /// The driver tells the core of each request that did not reach its node: `there` is
+    /// the only one up.
+    fn not_delivered(h: &mut Harness, said: &[Action], there: Option<NodeId>) -> Vec<Action> {
+        let lost: Vec<(OpId, NodeId)> = sends(said)
+            .iter()
+            .filter(|(to, _)| Some(*to) != there)
+            .filter_map(|(to, m)| m.requests().map(|req| (req, *to)))
+            .collect();
+        let told = lost.into_iter().map(|(req, to)| Event::PeerFailed {
+            req,
+            to,
+            outage: true,
+        });
+        told.flat_map(|e| h.step(e)).collect()
+    }
+
+    /// What the driver answers to what `x` has `said`: S3 gives `lease` to who reads it,
+    /// says that another was first to who wants it, has no more of the log (`reads_segment`
+    /// brings that), and keeps what goes to the inbox (nobody reads that here).
+    fn driver_says(x: &Harness, said: &[Action], lease: &Lease) -> Vec<Event> {
+        let s3 = s3_ops(said).into_iter();
+        let mut answers: Vec<Event> = s3
+            .filter(|(op, _)| x.core.s3.contains_key(op))
+            .filter_map(|(op, req)| {
+                let result = match req {
+                    S3Op::LeaseGet => S3Result::LeaseGet(Ok(Some((lease.clone(), tag())))),
+                    S3Op::LeaseSwap { .. } | S3Op::LeaseCreate { .. } => {
+                        S3Result::LeasePut(Err(CasFailure::Conflict))
+                    }
+                    S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                    S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                    S3Op::InboxPut { .. } => S3Result::InboxPut(Ok(())),
+                    S3Op::InboxLastN { .. } => S3Result::InboxLastN(Ok(None)),
+                    S3Op::InboxTombstone { .. } => S3Result::InboxTombstone(Ok(())),
+                    S3Op::InboxDelete { .. } => S3Result::InboxDelete(Ok(())),
+                    _ => return None,
+                };
+                Some(Event::S3 { op, result })
+            })
+            .collect();
+        answers.extend(said.iter().filter_map(|a| match a {
+            Action::UploadDirtyChunks { op, .. } => Some(Event::UploadsDone {
+                op: *op,
+                result: UploadResult::Done { held: 0 },
+            }),
+            Action::Publish { op, .. } => Some(Event::PublishDone { op: *op, ok: true }),
+            Action::ConflictCopy { queue_seq, .. } => Some(Event::ConflictCopyDone {
+                queue_seq: *queue_seq,
+                ok: true,
+            }),
+            _ => None,
+        }));
+        answers
+    }
+
+    fn due(x: &Harness) -> Vec<TimerId> {
+        let now = x.clk();
+        let timers = x.core.timers.iter();
+        timers
+            .filter(|(_, (_, at))| match at {
+                TimerAt::Wait(at) => *at <= now.wait,
+                TimerAt::Honour(at) => *at <= now.honour,
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The holder and the root exchange messages, and their timers run, for a second.
     /// What the holder asked its driver for.
     fn talk(h: &mut Harness, r: &mut Harness, mut from_holder: Vec<Action>) -> Vec<Action> {
-        let due = |x: &Harness| -> Vec<TimerId> {
-            let now = x.clk().wait;
-            let timers = x.core.timers.iter();
-            timers
-                .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= now))
-                .map(|(id, _)| *id)
-                .collect()
-        };
-        for (x, peer) in [(&mut *h, 1), (&mut *r, 3)] {
-            x.step(Event::Peers {
+        let mut all = Vec::new();
+        for _ in 0..10 {
+            from_holder = talk_once(h, r, from_holder, &mut all);
+        }
+        all
+    }
+
+    /// A tenth of a second of [`talk`]: what the holder says next.
+    fn talk_once(
+        h: &mut Harness,
+        r: &mut Harness,
+        mut from_holder: Vec<Action>,
+        all: &mut Vec<Action>,
+    ) -> Vec<Action> {
+        let (root, epoch) = tenure(r);
+        let mut from_root = Vec::new();
+        for (x, peer, says) in [
+            (&mut *h, root, &mut from_holder),
+            (&mut *r, 3, &mut from_root),
+        ] {
+            says.extend(x.step(Event::Peers {
                 registry_complete: true,
                 links: vec![crate::event::PeerLink {
                     node: peer,
@@ -108613,59 +108708,52 @@ mod step5_sticky_release {
                     since: None,
                 }],
                 lapses: 0,
-            });
+            }));
         }
-        let mut all = Vec::new();
-        for _ in 0..10 {
-            // (A designee's rows leave once they are on its disk.)
-            let synced: Vec<(u64, u64)> = from_holder
-                .iter()
-                .filter_map(|a| match a {
-                    Action::SyncDelegStream { gen, through } => Some((*gen, *through)),
-                    _ => None,
-                })
-                .collect();
-            let mut from_root = Vec::new();
-            for (_, m) in sends(&from_holder).iter().filter(|(to, _)| *to == 1) {
-                let msg = (*m).clone();
-                from_root.extend(r.step(Event::Peer { from: 3, msg }));
-            }
-            all.append(&mut from_holder);
-            for (gen, through) in synced {
-                let (now, mut out) = (h.clk(), Vec::new());
-                h.core
-                    .on_deleg_stream_synced(now, gen, through, true, &h.meta, &mut out);
-                from_holder.extend(out);
-            }
-            // (S3 names root 1 to whoever asks for the holder.)
-            let asked: Vec<OpId> = s3_ops(&all)
-                .iter()
-                .filter(|(op, req)| matches!(req, S3Op::LeaseGet) && h.core.s3.contains_key(op))
-                .map(|(op, _)| *op)
-                .collect();
-            for op in asked {
-                let lease = Lease {
-                    ttl_ms: 30_000,
-                    ..lease_of(1, 2, h.now.0 + 30_000)
-                };
-                let result = S3Result::LeaseGet(Ok(Some((lease, tag()))));
-                from_holder.extend(h.step(Event::S3 { op, result }));
-            }
-            h.advance(100);
-            r.advance(100);
-            r.hold(2, None);
-            for id in due(r) {
-                from_root.extend(r.step(Event::Timer { id }));
-            }
-            for (_, m) in sends(&from_root).iter().filter(|(to, _)| *to == 3) {
-                let msg = (*m).clone();
-                from_holder.extend(h.step(Event::Peer { from: 1, msg }));
-            }
-            for id in due(h) {
-                from_holder.extend(h.step(Event::Timer { id }));
-            }
+        // (A designee's rows leave once they are on its disk.)
+        let synced: Vec<(u64, u64)> = from_holder
+            .iter()
+            .filter_map(|a| match a {
+                Action::SyncDelegStream { gen, through } => Some((*gen, *through)),
+                _ => None,
+            })
+            .collect();
+        let failed = not_delivered(h, &from_holder, Some(root));
+        for (_, m) in sends(&from_holder).iter().filter(|(to, _)| *to == root) {
+            let msg = (*m).clone();
+            from_root.extend(r.step(Event::Peer { from: 3, msg }));
         }
-        all
+        let before = all.len();
+        all.append(&mut from_holder);
+        from_holder.extend(failed);
+        for (gen, through) in synced {
+            let (now, mut out) = (h.clk(), Vec::new());
+            h.core
+                .on_deleg_stream_synced(now, gen, through, true, &h.meta, &mut out);
+            from_holder.extend(out);
+        }
+        // (S3 names the root to whoever asks for the holder.)
+        let lease = Lease {
+            ttl_ms: 30_000,
+            ..lease_of(root, epoch, h.now.0 + 30_000)
+        };
+        for said in driver_says(h, &all[before..], &lease) {
+            from_holder.extend(h.step(said));
+        }
+        h.advance(100);
+        r.advance(100);
+        r.hold(epoch, None);
+        for id in due(r) {
+            from_root.extend(r.step(Event::Timer { id }));
+        }
+        for (_, m) in sends(&from_root).iter().filter(|(to, _)| *to == 3) {
+            let msg = (*m).clone();
+            from_holder.extend(h.step(Event::Peer { from: root, msg }));
+        }
+        for id in due(h) {
+            from_holder.extend(h.step(Event::Timer { id }));
+        }
+        from_holder
     }
 
     /// A sticky stream whose holder's replica was rebuilt from the log while row 1,
@@ -108825,13 +108913,13 @@ mod step5_sticky_release {
                 let out = create_in(&mut h, a, seq);
                 assert!(answered_ok(&h, &out, seq), "premise: {out:?}");
             }
-            assert_eq!(h.meta.session().stream_applied(7), 3);
+            assert_eq!(Replica::stream_applied(&h.meta, 7), 3);
             let side = constellation_meta::Meta::open_in_memory().unwrap();
             Replica::apply_segment(&side, 1, 1, 0, &[], &[], &log).unwrap();
             h.meta
                 .replace_ns_from_rebuilt(&side, &Default::default())
                 .unwrap();
-            assert_eq!(h.meta.session().stream_applied(7), 0);
+            assert_eq!(Replica::stream_applied(&h.meta, 7), 0);
             let queued = h.meta.pending_replays().unwrap();
             let named: Vec<_> = queued.iter().map(|q| q.deps.get(7)).collect();
             assert_eq!(named, [None, Some(1), Some(2)], "premise");
@@ -108923,6 +109011,627 @@ mod step5_sticky_release {
         assert_eq!(h.core.stats.deleg_rows_lost_stopped, 1);
         let (_, log) = settle(&mut h, &mut r);
         assert_eq!(times_made(&log, "f1"), 1);
+    }
+
+    /// The holder of a stream answered `later` of file `f1` after a write whose
+    /// bytes are lost now, and `repair drop-held` took both back: `later` waits to run
+    /// again, and the stream goes on. With the root, what the holder says next, the file and
+    /// the log.
+    fn a_drop_took_back(
+        kind: SubtreeKind,
+        later: fn(constellation_fs_core::Ino, constellation_fs_core::Ino) -> MutateOp,
+    ) -> (
+        (Harness, Harness, Vec<Action>),
+        constellation_fs_core::Ino,
+        Log,
+    ) {
+        let mut h = Harness::new(3);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let (a, made) = mkdir(&h, "a");
+        let mut log = Log {
+            records: vec![made, LogRecord::delegate_one(3, 7, a, kind)],
+            segments: Vec::new(),
+        };
+        Replica::apply_segment(&h.meta, 1, 1, 0, &[], &[], &log.records).unwrap();
+        let mut r = root_from_log(1, &log.records);
+        let mut sent = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut sent);
+        sent.extend(create_in(&mut h, a, 1));
+        for _ in 0..10 {
+            sent = talk_and_ship(&mut h, &mut r, sent, &mut log);
+        }
+        let f = h.meta.lookup(a, "f1").unwrap().unwrap().ino;
+        let lost = ChunkHash::of(b"bytes that are gone");
+        h.meta.add_pending_upload(&lost, f).unwrap();
+        let manifest = Manifest {
+            layout: ChunkLayout::new(4096),
+            file_len: 19,
+            chunks: ChunkInfo::Inline([(0u64, lost)].into_iter().collect()),
+        }
+        .encode();
+        let write = MutateOp::SetManifest {
+            ino: f,
+            base_manifest: None,
+            manifest,
+            size: 19,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        for (seq, op) in [(2, write), (3, later(a, f))] {
+            let rid = h.rid(seq);
+            let mut next = std::mem::take(&mut sent);
+            next.extend(h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            }));
+            let answered = (0..10).any(|_| {
+                let done = answered_ok(&h, &next, seq);
+                next = talk_and_ship(&mut h, &mut r, std::mem::take(&mut next), &mut log);
+                done
+            });
+            assert_eq!(answered, kind == SubtreeKind::Sticky, "premise");
+            sent = next;
+        }
+        h.meta
+            .note_unrecoverable_chunks(&[(lost, f)], true)
+            .unwrap();
+        let mut next = sent;
+        next.extend(drop_held_decide_via_core(&mut h, f));
+        for _ in 0..50 {
+            next = talk_and_ship(&mut h, &mut r, next, &mut log);
+            let queue = h.meta.pending_replays().unwrap();
+            if queue.iter().any(|q| q.rid == h.rid(3)) {
+                // (A placed holder has not answered. Once it restarts it can't tell.)
+                if kind == SubtreeKind::Placed {
+                    next = holder_restarts(&mut h);
+                }
+                return ((h, r, next), f, log);
+            }
+        }
+        panic!("premise: {:?}", h.meta.pending_replays().unwrap());
+    }
+
+    fn cut_to_3(_: constellation_fs_core::Ino, ino: constellation_fs_core::Ino) -> MutateOp {
+        MutateOp::Setattr {
+            ino,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: Some(3),
+            atime_ns: None,
+            mtime_ns: None,
+        }
+    }
+
+    /// What a drop took back in a stream that goes on runs again there, once: the root is
+    /// asked first what became of it, and that nobody ran it. Fails before (ADR-152): it
+    /// was neither sent, as it could hit something newer, nor run, as the root had to be
+    /// asked, and everything after it waited for ever.
+    #[test]
+    fn a_change_that_a_drop_took_back_runs_again_in_its_stream() {
+        let kinds = [SubtreeKind::Sticky, SubtreeKind::Placed];
+        let cases = [
+            (false, Root::Same),
+            (true, Root::Same),
+            (false, Root::Restarted),
+            (false, Root::Next),
+        ];
+        for (kind, (restarts, root)) in kinds.into_iter().flat_map(|k| cases.map(|c| (k, c))) {
+            let ((mut h, mut r, mut next), f, mut log) = a_drop_took_back(kind, cut_to_3);
+            root_becomes(root, &mut h, &mut r, &log);
+            if restarts {
+                next = holder_restarts(&mut h);
+            }
+            let mut asked = 0;
+            for _ in 0..80 {
+                next = talk_and_ship(&mut h, &mut r, next, &mut log);
+                for (_, m) in sends(&next) {
+                    if let PeerMsg::MutateRequest { rid, settle, .. } = m {
+                        assert!(*rid != h.rid(3) || *settle, "sent to run: {m:?}");
+                        asked += u32::from(*rid == h.rid(3));
+                    }
+                }
+            }
+            assert!(asked > 0, "{kind:?} {restarts} {root:?}: not asked");
+            let case = format!("{kind:?} restarts {restarts} root {root:?}");
+            cut_once(&case, [&h, &r], f, &log.records);
+        }
+    }
+
+    /// The log of a test: its records, those of segment 1 first, and the other segments.
+    struct Log {
+        records: Vec<LogRecord>,
+        segments: Vec<(u64, Vec<u8>)>,
+    }
+
+    /// [`talk_once`], and what the root has journaled goes to the log.
+    fn talk_and_ship(
+        h: &mut Harness,
+        r: &mut Harness,
+        next: Vec<Action>,
+        log: &mut Log,
+    ) -> Vec<Action> {
+        let mut next = talk_once(h, r, next, &mut Vec::new());
+        // (As each round of the driver does.)
+        next.extend(poke(h));
+        if !journal_of(r).is_empty() {
+            let segment = Replica::applied_seq(&h.meta).unwrap() + 1;
+            let (records, bytes) = root_ships(r);
+            reads_segment(h, segment, &bytes, &mut next);
+            log.records.extend(records);
+            log.segments.push((segment, bytes));
+            h.core.complete_ready(h.clk(), &h.meta, &mut next);
+        }
+        next
+    }
+
+    fn is_cut(x: &LogRecord) -> bool {
+        matches!(x, LogRecord::Setattr { size: Some(3), .. })
+    }
+
+    /// `f` was cut to 3 bytes once, by the log and on both nodes, and nothing is left
+    /// to run.
+    fn cut_once(
+        case: &str,
+        nodes: [&Harness; 2],
+        f: constellation_fs_core::Ino,
+        log: &[LogRecord],
+    ) {
+        let mut left = nodes[0].meta.pending_replays().unwrap();
+        // (The dropped write waits for its copy, which the engine makes.)
+        left.retain(|q| !q.dropped);
+        assert!(left.is_empty(), "{case}: {left:?}");
+        assert_eq!(
+            log.iter().filter(|x| is_cut(x)).count(),
+            1,
+            "{case}: {log:?}"
+        );
+        assert!(
+            nodes[0].meta.replays_set_aside().unwrap().is_empty(),
+            "{case}"
+        );
+        for x in nodes {
+            assert_eq!(x.meta.getattr(f).unwrap().unwrap().size, 3, "{case}");
+        }
+    }
+
+    /// The first send of a change that runs in its own stream again comes to the root at
+    /// any time, before the question what became of it, between the answer and its row or
+    /// after the row, or lies in the inbox of a new root: the change is made once.
+    #[test]
+    fn a_first_send_that_comes_late_does_not_run_beside_the_stream() {
+        let kinds = [SubtreeKind::Sticky, SubtreeKind::Placed];
+        let ways = [
+            (false, Root::Same),
+            (true, Root::Same),
+            (true, Root::Restarted),
+            (false, Root::Next),
+            (true, Root::Next),
+        ];
+        for (kind, (by_inbox, root)) in kinds.into_iter().flat_map(|k| ways.map(|w| (k, w))) {
+            for comes in 0..16 {
+                let case = format!("{kind:?} inbox {by_inbox} root {root:?} at {comes}");
+                let ((mut h, mut r, mut next), f, mut log) = a_drop_took_back(kind, cut_to_3);
+                let op = cut_to_3(f, f);
+                for round in 0..80 {
+                    if round == comes {
+                        root_becomes(root, &mut h, &mut r, &log);
+                    }
+                    if round >= comes && by_inbox {
+                        // (One that has to wait is read again.)
+                        let mut batch = inbox_batch(3, 0, 3, &op);
+                        batch.ops[0].from_journal = true;
+                        batch.ops[0].touched_gen = u64::MAX;
+                        let (now, mut out) = (r.clk(), Vec::new());
+                        r.core
+                            .inbox_drain(now, vec![batch], now.wait, &r.meta, &mut out)
+                            .unwrap();
+                        next = answered(&mut h, r.core.node_id(), &out, next);
+                    } else if round == comes {
+                        let msg = first_send(h.rid(3), op.clone());
+                        let out = r.step(Event::Peer { from: 3, msg });
+                        next = answered(&mut h, r.core.node_id(), &out, next);
+                    }
+                    next = talk_and_ship(&mut h, &mut r, next, &mut log);
+                }
+                cut_once(&case, [&h, &r], f, &log.records);
+            }
+        }
+    }
+
+    /// The root takes the delegation back for someone else while the holder asks what
+    /// became of its change, and then the first send of the change comes.
+    #[test]
+    fn a_question_while_the_grant_is_taken_back_refuses_nothing() {
+        for kind in [SubtreeKind::Sticky, SubtreeKind::Placed] {
+            for (back, later) in (0..8).flat_map(|b| (0..6).map(move |l| (b, l))) {
+                let case = format!("{kind:?} taken back at {back}, copy {later} later");
+                let ((mut h, mut r, mut next), f, mut log) = a_drop_took_back(kind, cut_to_3);
+                for round in 0..80 {
+                    let (now, mut out) = (r.clk(), Vec::new());
+                    if round == back {
+                        r.core.start_recall(now, 7, &mut out);
+                    }
+                    if round == back + later {
+                        let msg = first_send(h.rid(3), cut_to_3(f, f));
+                        out.extend(r.step(Event::Peer { from: 3, msg }));
+                    }
+                    next = answered(&mut h, r.core.node_id(), &out, next);
+                    next = talk_and_ship(&mut h, &mut r, next, &mut log);
+                }
+                let aside = h.meta.replays_set_aside().unwrap();
+                // (With the delegation gone before the change ran, it may be late. Not
+                // when the question is what the root has got: the copy goes first.)
+                if back == 3 || aside.is_empty() {
+                    cut_once(&case, [&h, &r], f, &log.records);
+                } else {
+                    let rids: Vec<_> = aside.iter().map(|(rid, ..)| *rid).collect();
+                    assert_eq!(rids, [h.rid(3)], "{case}");
+                    assert!(!log.records.iter().any(is_cut), "{case}: {:?}", log.records);
+                }
+            }
+        }
+    }
+
+    /// The holder is cut off at any time around its question, and the delegation ends
+    /// without it. The first send of the change comes to the root then, and the holder comes
+    /// back: the change is made once, whoever ran it, and nothing asks on.
+    #[test]
+    fn a_first_send_after_a_grant_that_ended_without_its_holder_runs_once() {
+        for kind in [SubtreeKind::Sticky, SubtreeKind::Placed] {
+            let mut both_ran = 0;
+            for cut in 0..10 {
+                let case = format!("{kind:?} cut off at {cut}");
+                let ((mut h, mut r, mut next), f, mut log) = a_drop_took_back(kind, cut_to_3);
+                for _ in 0..cut {
+                    next = talk_and_ship(&mut h, &mut r, next, &mut log);
+                }
+                cut_off_until_the_grant_ends(&mut h, &mut r, next);
+                let ran_here = h.meta.getattr(f).unwrap().unwrap().size == 3;
+                let msg = first_send(h.rid(3), cut_to_3(f, f));
+                r.step(Event::Peer { from: 3, msg });
+                let (records, bytes) = root_ships(&r);
+                both_ran += u32::from(ran_here && records.iter().any(is_cut));
+                let segment = log.segments.last().map_or(2, |(s, _)| s + 1);
+                log.records.extend(records);
+                log.segments.push((segment, bytes));
+                next = Vec::new();
+                let has = Replica::applied_seq(&h.meta).unwrap();
+                for (at, bytes) in log.segments.iter().filter(|(at, _)| *at > has) {
+                    reads_segment(&mut h, *at, bytes, &mut next);
+                }
+                h.core.complete_ready(h.clk(), &h.meta, &mut next);
+                let waits = |h: &Harness| {
+                    let queue = h.meta.pending_replays().unwrap();
+                    queue.iter().any(|q| !q.dropped)
+                };
+                let mut quiet = 0;
+                for _ in 0..600 {
+                    next = talk_and_ship(&mut h, &mut r, next, &mut log);
+                    let asks = |(_, m): &(NodeId, &PeerMsg)| matches!(m, PeerMsg::MutateRequest { rid, .. } if *rid == h.rid(3));
+                    let said = sends(&next).iter().any(asks);
+                    quiet = if waits(&h) || said { 0 } else { quiet + 1 };
+                    if quiet == 50 {
+                        break;
+                    }
+                }
+                assert_eq!(quiet, 50, "{case}: asks on");
+                cut_once(&case, [&h, &r], f, &log.records);
+            }
+            assert!(both_ran > 0, "premise: {kind:?} never ran on both");
+        }
+    }
+
+    /// Neither hears the other until the root has ended the delegation: a placed one by
+    /// its time, a sticky one as `repair abandon` does.
+    fn cut_off_until_the_grant_ends(h: &mut Harness, r: &mut Harness, mut next: Vec<Action>) {
+        let (_, epoch) = tenure(r);
+        r.core.start_recall(r.clk(), 7, &mut Vec::new());
+        for round in 0..400 {
+            for a in std::mem::take(&mut next) {
+                if let Action::SyncDelegStream { gen, through } = a {
+                    let now = h.clk();
+                    h.core
+                        .on_deleg_stream_synced(now, gen, through, true, &h.meta, &mut next);
+                }
+            }
+            h.advance(500);
+            r.advance(500);
+            r.hold(epoch, None);
+            for id in due(r) {
+                r.step(Event::Timer { id });
+            }
+            poke(r);
+            for id in due(h) {
+                next.extend(h.step(Event::Timer { id }));
+            }
+            next.extend(poke(h));
+            let sticky = r
+                .core
+                .dl
+                .gens
+                .get(&7)
+                .filter(|g| g.kind() == DelegKind::Sticky);
+            if let (Some(known), 40) = (sticky.map(|g| g.cursor), round) {
+                let now = r.clk();
+                r.core
+                    .end_generation(now, 7, Some(known), &r.meta, &mut Vec::new());
+            }
+            if r.core.dl.gens.get(&7).is_none_or(|g| g.ended) {
+                return;
+            }
+        }
+        panic!("premise: the grant did not end");
+    }
+
+    /// A copy that waits at the root doesn't get younger by a question of its sender: too
+    /// old when its wait ends, it doesn't run.
+    #[test]
+    fn a_question_does_not_keep_a_waiting_copy_fresh() {
+        let bound = Deadlines::new(&Harness::new(1).core.cfg).inbox_read_fresh;
+        for asks in [false, true] {
+            let (_, log) = sticky_grant_in_the_log(&Harness::new(3));
+            let mut r = root_from_log(1, &log);
+            let op = r.create("p");
+            let msg = |settle| {
+                let mut msg = first_send(
+                    Rid {
+                        node: 3,
+                        incarnation: 1,
+                        seq: 1,
+                    },
+                    op.clone(),
+                );
+                if let PeerMsg::MutateRequest {
+                    deps,
+                    settle: s,
+                    routed_gen,
+                    ..
+                } = &mut msg
+                {
+                    assert!(deps.streams.raise(5, 3));
+                    *s = settle;
+                    *routed_gen = if settle { 7 } else { 0 };
+                }
+                Event::Peer { from: 3, msg }
+            };
+            r.step(msg(false));
+            assert!(r.core.has_deps_parks(), "premise");
+            r.advance(bound - 1);
+            r.hold(2, None);
+            if asks {
+                r.step(msg(true));
+                assert!(r.core.has_deps_parks(), "the question dropped the copy");
+            }
+            r.advance(2);
+            r.hold(2, None);
+            crate::replica::Replica::note_stream(&r.meta, 5, 3);
+            let mut out = Vec::new();
+            r.core.complete_ready(r.clk(), &r.meta, &mut out);
+            assert!(
+                r.meta.lookup(ROOT_INO, "p").unwrap().is_none(),
+                "asks {asks}: {out:?}"
+            );
+            assert_eq!(r.core.stats.stale_parks_dropped, 1, "asks {asks}");
+        }
+    }
+
+    /// The root is lost, another takes over and is lost too, soon after, while the holder
+    /// waits to hear what became of its change. A third takes over: the change is made
+    /// once, reaches the log, and nothing waits.
+    #[test]
+    fn a_successor_that_dies_leaves_no_change_waiting() {
+        for kind in [SubtreeKind::Sticky, SubtreeKind::Placed] {
+            for (first, lives, dark, ships) in (0..8)
+                .flat_map(|f| (0..8).map(move |l| (f, l)))
+                .flat_map(|(f, l)| [0, 10, 100].map(|d| (f, l, d)))
+                .flat_map(|(f, l, d)| [true, false].map(|s| (f, l, d, s)))
+            {
+                let case =
+                    format!("{kind:?} first {first} lives {lives} dark {dark} ships {ships}");
+                let ((mut h, mut r, mut next), f, mut log) = a_drop_took_back(kind, cut_to_3);
+                for _ in 0..first {
+                    next = talk_and_ship(&mut h, &mut r, next, &mut log);
+                }
+                next = without_a_root(tenure(&r), &mut h, next, dark);
+                next.extend(follows(2, ships, &mut h, &mut r, &mut log));
+                for round in 0..lives {
+                    next = if ships || round + 1 < lives {
+                        talk_and_ship(&mut h, &mut r, next, &mut log)
+                    } else {
+                        // (What it has not shipped yet is lost with it.)
+                        talk_once(&mut h, &mut r, next, &mut Vec::new())
+                    };
+                }
+                next = without_a_root(tenure(&r), &mut h, next, dark);
+                next.extend(follows(4, ships, &mut h, &mut r, &mut log));
+                for _ in 0..WAITS_AT_MOST {
+                    if log.records.iter().any(is_cut) {
+                        break;
+                    }
+                    next = talk_and_ship(&mut h, &mut r, next, &mut log);
+                }
+                for _ in 0..30 {
+                    next = talk_and_ship(&mut h, &mut r, next, &mut log);
+                }
+                cut_once(&case, [&h, &r], f, &log.records);
+            }
+        }
+    }
+
+    /// Rounds of 100 ms.
+    const WAITS_AT_MOST: usize = 600;
+
+    /// The holder alone for `rounds` of 100 ms: nobody has the lease, what it sends is lost.
+    fn without_a_root(
+        old: (NodeId, Epoch),
+        h: &mut Harness,
+        mut next: Vec<Action>,
+        rounds: usize,
+    ) -> Vec<Action> {
+        for _ in 0..rounds {
+            let mut more = not_delivered(h, &next, None);
+            let said_now = std::mem::take(&mut next);
+            for a in &said_now {
+                if let Action::SyncDelegStream { gen, through } = a {
+                    let now = h.clk();
+                    h.core
+                        .on_deleg_stream_synced(now, *gen, *through, true, &h.meta, &mut more);
+                }
+            }
+            let lease = Lease {
+                ttl_ms: 30_000,
+                ..lease_of(old.0, old.1, h.now.0)
+            };
+            for said in driver_says(h, &said_now, &lease) {
+                more.extend(h.step(said));
+            }
+            h.advance(100);
+            for id in due(h) {
+                more.extend(h.step(Event::Timer { id }));
+            }
+            more.extend(poke(h));
+            next = more;
+        }
+        next
+    }
+
+    /// `node` takes the lease over and knows the log. The holder hears of it from the
+    /// log and the lease object.
+    /// (`hears`: the first message of `node` arrives.)
+    fn follows(
+        node: NodeId,
+        hears: bool,
+        h: &mut Harness,
+        r: &mut Harness,
+        log: &mut Log,
+    ) -> Vec<Action> {
+        let (_, epoch) = tenure(r);
+        let mut next = Harness::new(node);
+        next.core.cfg.delegation = true;
+        next.core.cfg.p2p = true;
+        next.now = h.now;
+        Replica::apply_segment(&next.meta, 1, 1, 0, &[], &[], &log.records[..2]).unwrap();
+        for (segment, bytes) in &log.segments {
+            reads_segment(&mut next, *segment, bytes, &mut Vec::new());
+        }
+        // (Every takeover writes its marker before its gate opens; all read it in the log.)
+        let segment = Replica::applied_seq(&next.meta).unwrap() + 1;
+        let no_tail = [LogRecord::TailFollowsThrough {
+            prev_epoch: epoch,
+            through: 0,
+        }];
+        let marker = crate::segment::encode(node, epoch + 1, 0, &[], &[], &no_tail).unwrap();
+        let pos = constellation_meta::JournalPos {
+            epoch: epoch + 1,
+            jseq: 0,
+        };
+        Replica::ack_own_marker(&next.meta, segment, pos, &no_tail).unwrap();
+        let mut told = Vec::new();
+        reads_segment(h, segment, &marker, &mut told);
+        log.segments.push((segment, marker));
+        next.hold(epoch + 1, None);
+        next.core.roster.mark_seen_for_test(true);
+        let mut says = Vec::new();
+        next.core.delegation_sync(next.clk(), &next.meta, &mut says);
+        *r = next;
+        if !hears {
+            return told;
+        }
+        answered(h, node, &says, told)
+    }
+
+    /// What the holder says once it is there again.
+    fn holder_restarts(h: &mut Harness) -> Vec<Action> {
+        // (Which ops wait is known to the process only.)
+        for rid in h.meta.locks().registered_ops() {
+            h.meta.locks().end_hold(rid);
+        }
+        h.core = Core::new(h.core.cfg.clone());
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        h.core.lease.cached_holder = Some(1);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        out
+    }
+
+    /// Who has the lease while the holder waits.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Root {
+        Same,
+        /// It starts again: it knows what its store has, which is the log.
+        Restarted,
+        /// Another node took the lease over, and knows the log.
+        Next,
+    }
+
+    fn root_becomes(root: Root, h: &mut Harness, r: &mut Harness, log: &Log) {
+        assert!(journal_of(r).is_empty(), "premise");
+        let (_, epoch) = tenure(r);
+        match root {
+            Root::Same => return,
+            Root::Restarted => {
+                r.core = Core::new(r.core.cfg.clone());
+                r.hold(epoch, None);
+            }
+            Root::Next => {
+                let mut next = Harness::new(2);
+                next.core.cfg.delegation = true;
+                next.core.cfg.p2p = true;
+                next.now = r.now;
+                Replica::apply_segment(&next.meta, 1, 1, 0, &[], &[], &log.records[..2]).unwrap();
+                for (segment, bytes) in &log.segments {
+                    reads_segment(&mut next, *segment, bytes, &mut Vec::new());
+                }
+                next.hold(epoch + 1, None);
+                h.core.lease.cached_holder = Some(2);
+                *r = next;
+            }
+        }
+        r.core.roster.mark_seen_for_test(true);
+        r.core.delegation_sync(r.clk(), &r.meta, &mut Vec::new());
+        assert!(r.core.dl.gens.get(&7).is_some_and(|g| !g.ended), "premise");
+    }
+
+    /// What the root sent the holder reaches it: what the holder says next, after `next`.
+    fn answered(
+        h: &mut Harness,
+        root: NodeId,
+        from_root: &[Action],
+        mut next: Vec<Action>,
+    ) -> Vec<Action> {
+        for (_, m) in sends(from_root).iter().filter(|(to, _)| *to == 3) {
+            let msg = (*m).clone();
+            next.extend(h.step(Event::Peer { from: root, msg }));
+        }
+        next
+    }
+
+    /// `op` as a queue sends it: not bound to a time (`echo_exempt`), and where it was
+    /// before is not known.
+    fn first_send(rid: Rid, op: MutateOp) -> PeerMsg {
+        PeerMsg::MutateRequest {
+            req: OpId(990_001),
+            rid,
+            op,
+            acked_through: 0,
+            deps: Position::ZERO,
+            applied: 0,
+            tag: Default::default(),
+            settle: false,
+            routed_gen: 0,
+            touched_gen: u64::MAX,
+            inbox_ever: true,
+            echo: None,
+            df: crate::event::DoubtFence {
+                from_journal: true,
+                ..Default::default()
+            },
+        }
     }
 
     /// It ends the stream at its start, and all it answered is done once, in order.

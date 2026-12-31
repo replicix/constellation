@@ -2963,9 +2963,10 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         // (Withdrawing from the inbox, `holder == 0`, sends nothing.)
+        let asks = (self.replay_asks(rid, replica)).filter(|_| holder != 0);
         if holder != 0
             && (self.held_back(now, rid, replica, out)
-                || self.replay_stays_here(now, rid, false, replica, out))
+                || (asks.is_none() && self.replay_stays_here(now, rid, false, replica, out)))
         {
             return;
         }
@@ -3029,12 +3030,15 @@ impl Core {
             return;
         }
         c.phase = Phase::Forwarded { req, holder };
-        c.fwd_settle = c.settle.then_some(req);
+        // (As a settle it runs nothing, and from the holder of its names it is only
+        // asked after.)
+        let settle = c.settle || asks.is_some();
+        c.fwd_settle = settle.then_some(req);
         c.timer = Some(timer);
         c.mark_sent();
         // ADR-77: a non-settle forward routed by a generation may run at its
         // holder; it stays open until the holder says it ran nothing.
-        c.ns_counted_req = (!c.settle && routed_gen != 0).then_some(req);
+        c.ns_counted_req = (!settle && routed_gen != 0).then_some(req);
         if c.ns_counted_req.is_some() {
             c.ns_open_sends = c.ns_open_sends.saturating_add(1);
         }
@@ -3058,8 +3062,9 @@ impl Core {
                 deps,
                 applied: replica.applied_seq().unwrap_or(0),
                 tag: c.tag.clone(),
-                settle: c.settle,
-                routed_gen,
+                settle,
+                // (Its own generation says that it only asks: `Core::delegate_asks`.)
+                routed_gen: asks.unwrap_or(routed_gen),
                 touched_gen: c.touched_gen,
                 inbox_ever: c.inbox_ever,
                 echo,

@@ -13674,6 +13674,22 @@ do by hand.
 - In a directory that is delegated to this node, a change made there runs while that
   delegation lasts, whoever has the lease: nobody else changes these names. A node that
   takes the lease itself runs them before it ends its own delegations.
+  A change that is taken from the queue may have been sent to the root before. So the
+  node first asks the root what became of it, also for a change that must not be sent.
+  The question runs nothing, refuses nothing and leaves a copy that waits at the root
+  alone, and the root doesn't take the delegation back for it. Only when the root answers that nobody carried it out does the
+  change run here. A copy of it that reaches the root or its inbox later changes
+  nothing: while the delegation lasts the root runs nothing in it, and when the node gives
+  it back it ends only behind the row of the change, which carries the request's number.
+  When it ends without the node (a placed one by its time, a sticky one by `repair
+  abandon`), a late copy can run at the root first. Then the number alone keeps the
+  change from being made twice.
+  A copy that reaches the root before the change has run makes it take a placed
+  delegation back. Either that copy is carried out, once, or the change is late, as any
+  change of a delegation that has ended. After `repair drop-held` that is a size change
+  of the damaged file. It is a delete, a rename or an exchange only if that did not
+  apply again as before without the dropped write. What writes content becomes a
+  conflict copy instead.
 - A node keeps since which epoch nobody else has had the lease, and counts each time the
   hold of a continuation epoch leaves it or comes to it, because that does not change
   the number of the epoch.

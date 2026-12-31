@@ -1525,6 +1525,23 @@ impl Core {
         stays
     }
 
+    /// The replay `rid` may run in a stream of this node, whose generation this is, once
+    /// the root has said what became of it: it may have been sent there before. The root
+    /// is asked without anything to run.
+    pub(super) fn replay_asks(&self, rid: Rid, replica: &dyn Replica) -> Option<u64> {
+        let c = self.clients.get(&rid)?;
+        if !matches!(c.origin, Origin::Replay { .. })
+            || c.also_client
+            || c.settle
+            || !c.op.can_hit_newer()
+            || c.may_run_here()
+            || !self.queued_may_run(rid, replica)
+        {
+            return None;
+        }
+        self.my_generation_for(&super::holder::keys_of_op_in(&c.op, replica), replica)
+    }
+
     /// The queue has a change of `rid` that could hit something newer, was answered, and
     /// may run here now.
     fn queued_may_run(&self, rid: Rid, replica: &dyn Replica) -> bool {

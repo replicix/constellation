@@ -546,6 +546,16 @@ impl Core {
         self.rid_executed_here(now, rid, replica, out);
     }
 
+    /// The delegate of a generation asks only what became of its op
+    /// (`Core::replay_asks`): nothing is recalled, refused or dropped for that. No other
+    /// settle carries a generation of its sender (`Core::send_forward`), and none may: it
+    /// would not be decided while the root knows the generation.
+    fn delegate_asks(&self, from: NodeId, settle: bool, fence: Fence) -> bool {
+        settle
+            && from != self.cfg.node_id
+            && (self.dl.gens.get(&fence.routed_gen)).is_some_and(|g| g.node == from)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mutate_request(
         &mut self,
@@ -571,9 +581,11 @@ impl Core {
             self.place_note(from, dirs);
         }
         // (A settle the delegate fence turns back leaves the matching
-        // attempt's park alone: it is not the attempt's replacement.)
+        // attempt's park alone: it is not the attempt's replacement. Nor is
+        // a delegate's question, which decides nothing.)
         if settle
             && req != OpId(0)
+            && !self.delegate_asks(from, settle, fence)
             && !self.fenced_at_delegate(now, from, &op, (fence, settle), replica)
             && self.drop_unexecuted_park(rid, out)
         {
@@ -585,7 +597,8 @@ impl Core {
         let retry_run_by = (!settle && from != self.cfg.node_id)
             .then(|| self.echo_run_by(now, fence.echo).ok())
             .flatten();
-        if req != OpId(0) && self.reattach_parked(now, from, req, rid, retry_run_by, out) {
+        if req != OpId(0) && self.reattach_parked(now, from, req, (rid, settle), retry_run_by, out)
+        {
             return;
         }
         // ADR-88 (DF0): a copy of a rid at or below its requester's floor
@@ -1007,6 +1020,7 @@ impl Core {
             }
             if self.cfg.delegation && self.deleg_known() {
                 let keys = keys_of_op_in(&op, replica);
+                let delegate_asks = self.delegate_asks(from, settle, fence);
                 let mut answered_from_outcome = false;
                 // ADR-64 (R1): a settle whose keys lie under subtrees a
                 // delegate's cut row stopped (and the root's own) is
@@ -1048,8 +1062,12 @@ impl Core {
                     // (A non-stealable grant is never recalled: its designee's own op
                     // is held as it was, and `deleg_recall_plan` refuses.)
                     let non_stealable = self.dl.gens.get(&d.gen).is_some_and(|g| g.non_stealable());
-                    let disowned =
-                        from == d.node && !non_stealable && !self.grant_in_flight(now, d.gen);
+                    // (Nor one whose delegate says that it has it.)
+                    let held = delegate_asks && fence.routed_gen == d.gen;
+                    let disowned = from == d.node
+                        && !held
+                        && !non_stealable
+                        && !self.grant_in_flight(now, d.gen);
                     if disowned && live.is_some_and(|g| g.recall == RecallPhase::None) {
                         self.stats.deleg_disowned_recalls += 1;
                     }
@@ -1092,6 +1110,7 @@ impl Core {
                     // recall below instead and is answered `Held` with the
                     // outwait. (An execution is still redirected.)
                     let unheard_inherited = settle
+                        && !held
                         && !non_stealable
                         && self
                             .dl
@@ -1200,6 +1219,28 @@ impl Core {
                 let Ok(has_outcome) = self.rid_has_outcome(rid, replica) else {
                     return self.answer_outcome_unreadable(from, req, rid, out);
                 };
+                if delegate_asks && !has_outcome {
+                    // Its generation ends here or has ended. Once it knows, the op is
+                    // late, and it has the root refuse it.
+                    if req != OpId(0) {
+                        out.push(Action::Send {
+                            to: from,
+                            msg: PeerMsg::MutateReply {
+                                req,
+                                outcome: MutateOutcome::held(self.cfg.recall_hold_ms.max(50)),
+                                base: None,
+                                position: Position::ZERO,
+                                gen: 0,
+                                own_chunks: OwnChunks::None,
+                                own_rows: None,
+                                committed: false,
+                                non_stealable: false,
+                                stamp: None,
+                            },
+                        });
+                    }
+                    return;
+                }
                 let plan = if answered_from_outcome || cut_settle {
                     // (Nothing runs: no recall for the delegation the
                     // requester's table lacked, nor for a settle at a cut.)

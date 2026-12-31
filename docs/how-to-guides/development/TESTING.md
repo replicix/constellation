@@ -4424,6 +4424,13 @@ Late changes ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-
 | `taken_hold_keeps_since` | a row from before a taken hold counts as current | `a_row_from_before_a_taken_hold_is_late` |
 | `unread_is_late` | a failed read counts as late | `a_change_waits_while_its_origin_cannot_be_read` |
 | `late_blocks_others` | a late change holds up replays of other files | `a_late_change_does_not_hold_up_other_files` |
+| `asks_never` | the root isn't asked about a change of a live own stream that must not be sent | `a_change_that_a_drop_took_back_runs_again_in_its_stream` |
+| `ask_disowns` | the root takes back a placed grant whose node only asks | the same |
+| `ask_may_run` | the question carries the change to run | the same |
+| `ask_refuses` | the root refuses the change for good when the node asks while its grant is being taken back | `a_question_while_the_grant_is_taken_back_refuses_nothing` |
+| `ask_drops` | the node's question drops the copy of the change that waits at the root for the grant's end | `a_first_send_that_comes_late_does_not_run_beside_the_stream` |
+| `ask_keeps_fresh` | the node's question makes a copy that waits at the root count as new | `a_question_does_not_keep_a_waiting_copy_fresh` |
+| `late_copy_runs` | the root, or its inbox, runs a late copy although the log has a row with its number (that the root runs nothing in a live delegation is not shown by it) | `a_first_send_that_comes_late_does_not_run_beside_the_stream` |
 
 `kept-aside --settled` ([ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)):
 
