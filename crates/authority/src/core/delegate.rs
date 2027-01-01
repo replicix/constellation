@@ -13978,7 +13978,8 @@ impl Core {
             parts.push(match self.pr.carried {
                 Some(c) if c.node != self.me() => format!(
                     "the continuation epoch to close whose lease node {n} carries (if node {n} is \
-                     gone for good, `leave --node-id {n}` here first)",
+                     off, start it again with its own state directory; only if its disk is really \
+                     lost is `leave --node-id {n}` here the way out: read \"A node whose disk is lost\" in docs/how-to-guides/operations/stuck-changes.md first)",
                     n = c.node
                 ),
                 _ => "the continuation epoch it is in to close".into(),
@@ -16949,10 +16950,10 @@ impl Core {
             if !force && (!g.prev_roots.is_empty() || !g.prev_tails.is_empty()) {
                 return Err(format!(
                     "generation {gen} still waits for the tail of previous root(s) {:?} ({} tail(s) in hand): rows only a previous \
-                     root held, acknowledged to their clients, would be lost. Confirm from elsewhere that they are down, then run \
-                     the command again with --force",
+                     root held, acknowledged to their clients, would be lost. It refuses this without --force. Don't force it: {}",
                     g.prev_roots,
-                    g.prev_tails.len()
+                    g.prev_tails.len(),
+                    constellation_fs_core::KEEP_AND_REPORT
                 ));
             }
             // ADR-87: a sticky or designated stream's holder answers its own
@@ -16963,9 +16964,9 @@ impl Core {
                     "generation {gen} is node {}'s sticky or designated stream. Its holder may be alive and cut off, still \
                      answering its own clients from rows the log does not have. Abandoning it discards every write that holder \
                      acknowledged to its own clients past the root's cursor. Writes it acknowledged to other nodes are in the \
-                     bucket or on the epoch's group, and are kept. If you have confirmed from elsewhere that node {} is down for good, run the command \
-                     again with --force",
-                    g.node, g.node
+                     bucket or on the epoch's group, and are kept. It refuses this without --force. Don't force it: {}",
+                    g.node,
+                    constellation_fs_core::KEEP_AND_REPORT
                 ));
             }
             // The discriminator (C2e follow-up): a delegate or a strict
@@ -16977,12 +16978,12 @@ impl Core {
                 return Err(format!(
                     "this root took generation {gen} over {} ms ago and has not heard from node {} \
                      ({}) since, within abandon_heard_window ({} ms): it may be alive, holding rows its \
-                     clients were told are committed. Confirm from elsewhere that the delegate and the members \
-                     of its group are down, then run the command again with --force",
+                     clients were told are committed. It refuses this without --force. Don't force it: {}",
                     h.ago_ms,
                     h.node,
                     h.role,
-                    self.dl_t().abandon_heard_window
+                    self.dl_t().abandon_heard_window,
+                    constellation_fs_core::KEEP_AND_REPORT
                 ));
             }
             if let (false, Some(h)) = (force, heard) {
@@ -16990,9 +16991,9 @@ impl Core {
                 return Err(format!(
                     "this root heard from node {node} ({role} of generation {gen}) {ago} ms ago, within \
                      delegation_ttl_ms ({} ms): it may be alive and cut from this node only, holding rows its \
-                     clients were told are committed. Confirm from elsewhere that the delegate and the members \
-                     of its group are down, then run the command again with --force",
-                    self.cfg.delegation_ttl_ms
+                     clients were told are committed. It refuses this without --force. Don't force it: {}",
+                    self.cfg.delegation_ttl_ms,
+                    constellation_fs_core::KEEP_AND_REPORT
                 ));
             }
             if !self.root_ends_recall(now, gen) {

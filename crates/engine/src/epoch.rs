@@ -1606,8 +1606,8 @@ fn wait_advice(epoch_id: &str, nodes: &[u64], roster: &[u64]) -> String {
     );
     if !leaves.is_empty() {
         advice += &format!(
-            "; only if one is gone for good, with its data, and the others are up, run {} \
-             (changes only that node had are lost, also acknowledged ones)",
+            "; only if the disk of one is really lost, and the others are up: read \"A node whose disk is lost\" in docs/how-to-guides/operations/stuck-changes.md \
+             first, then run {} (changes only that node had are lost, also acknowledged ones)",
             leaves.join(" or ")
         );
     }

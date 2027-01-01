@@ -470,7 +470,7 @@ root's cursor (should it come back after all, it replays them, and keeps aside
 those that could hit something newer:
 [ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)).
 Writes it acknowledged to other nodes are in the bucket or on the
-epoch's group, and are kept. Confirm from elsewhere that the node is down for good first. After the read delegations that
+epoch's group, and are kept. Report it first, and confirm from elsewhere that the node is down for good. After the read delegations that
 holder granted are recalled from the other nodes, or waited out
 (`read_delegation_ttl_ms` plus the expiry margin), the root ends them at its
 cursor.

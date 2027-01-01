@@ -798,8 +798,8 @@ enum RepairCommand {
         /// to other nodes are in the bucket or on the epoch's group, and are kept). Also: abandon
         /// although the root heard from a delegate or a member within the
         /// delegation's ttl (refused otherwise), or a previous root is
-        /// unsettled. Confirm from elsewhere that those nodes are down
-        /// first: a node cut from the root only may hold the rows, and may
+        /// unsettled. Report it first, and confirm from elsewhere that those
+        /// nodes are down: a node cut from the root only may hold the rows, and may
         /// still answer readers that did not get the root's request to drop
         /// its read delegations.
         #[arg(long)]

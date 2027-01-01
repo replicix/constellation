@@ -2530,7 +2530,8 @@ impl PurgeBackend for EnginePodManager {
             "{} engine(s) of this pool are not connected, and nothing here confirms that they \
              ended: {}{}. Each may still run, hold changes that are not in the bucket, or serve \
              another cluster, so none is retired. While it is listed, a single live node does not \
-             count as alone. If its machine or pod is gone for good: constellation leave <target> \
+             count as alone. Start it again with its state directory. Only if its disk is lost: read \
+             docs/how-to-guides/operations/stuck-changes.md, then constellation leave <target> \
              --node-id <id>; this gives up the changes that only it holds",
             records.len(),
             listed(shown),
