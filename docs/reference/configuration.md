@@ -412,6 +412,10 @@ What changes for applications:
   and that the daemon still runs the same program file as before. A command from
   before this check can say just `upgraded`: look for `rolling back` in the
   daemon's log.
+- In these two cases a second try ends the same way: unmount and remount. After a
+  rollback for another reason, name the new program with `--binary` when you try
+  again: without it the daemon looks for the file that it still runs, and takes
+  that one again if it was renamed, or doesn't find it if it was replaced.
 
 ### Per-filesystem settings
 
