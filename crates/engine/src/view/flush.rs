@@ -2398,9 +2398,10 @@ impl View {
             if *given_up.get_or_insert_with(|| self.writes.is_given_up(ino)) {
                 crate::locks::note_lapsed();
                 self.refuse_commit(ino, &commit, give_way::NEWER_VERSION);
+                let older = self.older_than(ino, current, &commit.base, ws.base_is_own);
                 REFUSED_COMMIT.with(|r| {
                     if let Some(refused) = &mut *r.borrow_mut() {
-                        refused.newer = current;
+                        refused.older = older;
                     }
                 });
                 return Err(Code::Io);
@@ -2555,8 +2556,8 @@ struct RefusedCommit {
     dirty: Vec<ChunkHash>,
     /// Why it is not published, for whoever finds the copy.
     reason: &'static str,
-    /// The newer version, if another node answered with it.
-    newer: Option<Vec<u8>>,
+    /// It gives way to a newer version: the older ones ([`View::older_than`]).
+    older: Vec<Vec<u8>>,
 }
 
 thread_local! {
@@ -2579,7 +2580,7 @@ impl View {
         let reason = refused.as_ref().map_or("", |c| c.reason);
         let path = self.place_of(ino).map(|place| place.path);
         let path = path.unwrap_or_else(|| format!("ino-{ino}"));
-        let newer = refused.as_ref().and_then(|c| c.newer.clone());
+        let older = refused.as_ref().map_or(Vec::new(), |c| c.older.clone());
         let kept = refused.is_some_and(|c| self.keep_refused_commit(c));
         if !kept && give_way::gives_way(reason) {
             tracing::error!(
@@ -2604,7 +2605,6 @@ impl View {
         self.retire_writes(ino, Retired::Uncommitted);
         // (Of a deleted file that is closed, no close would forget it.)
         if reason != give_way::REMOVED {
-            let older = self.older_than(ino, newer, ws.base.as_ref());
             self.writes.note_gave_way(ino, older);
         }
         if kept {
@@ -2642,7 +2642,7 @@ impl View {
                 size: commit.file_len,
                 dirty: commit.dirty.clone(),
                 reason,
-                newer: None,
+                older: Vec::new(),
             })
         });
     }

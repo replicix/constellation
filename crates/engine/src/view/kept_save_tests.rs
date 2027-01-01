@@ -4,6 +4,7 @@
 
 use super::chunk_image_tests::{read_all, shared, view};
 use super::commit_doubt_tests::{conflict_copy, old, sequencer, with, Nodes};
+use super::flush::{CUT_UNCLEAR, GRANT_ENDED};
 use super::staged_damage_tests::Files;
 use super::*;
 use crate::kernel_inval::KernelInvalidator;
@@ -1564,47 +1565,72 @@ fn an_append_does_not_go_to_the_end_of_a_save_that_gave_way() {
     }
 }
 
-/// The same while node 2's version is known here only as the sequencer's refusal. The old
-/// version, which is still shown, is as long as the failed save, so the place looks right.
-#[test]
-fn an_append_waits_for_the_version_that_a_save_gave_way_to() {
-    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+/// The save gives way to node 2's version, which is known here only as the sequencer's
+/// refusal, and not at all if the sequencer repeats one without it (`told`: false). The
+/// old version, which is still shown, is as long as the failed save.
+fn gives_way_to_a_refusal(told: bool) -> (Nodes, Fh) {
     let mut nodes = Nodes::new();
     failed_save(&mut nodes, Session::Write);
     nodes.ask_another();
     let mut theirs = nodes.here.load_manifest(nodes.ino).unwrap();
     theirs.file_len -= 1;
     let refusal = ClientReply::Outcome(MutateOutcome::Conflict {
-        manifest: Some(theirs.encode()),
+        manifest: told.then(|| theirs.encode()),
     });
-    let (fh, flags) = (Files::new(&nodes.here).open(nodes.ino), OpenFlags::WRITE);
+    let fh = Files::new(&nodes.here).open(nodes.ino);
     let closed = nodes.close(false, |_| {}, |_, _, _| refusal.clone());
     assert_eq!(closed, Err(Code::Io), "setup");
     assert!(
         !nodes.here.writes.has_session(nodes.ino),
         "setup: still kept"
     );
-    nodes.served(|nodes| {
-        let end = old().len();
-        assert_eq!(
-            nodes.here.current_attr(nodes.ino).unwrap().unwrap().size,
-            end as u64
-        );
-        assert_eq!(write_with(nodes, fh, end, b"line", append), Err(Code::Io));
-        assert_eq!(
-            write_with(nodes, fh, end, b"line", flags),
-            Ok(()),
-            "no append"
-        );
-        nodes.here.drop_writes(nodes.ino);
-        save_there(nodes, &newer());
-        let end = newer().len();
-        assert_eq!(write_with(nodes, fh, end, b"line", append), Ok(()));
-        let files = Files::new(&nodes.here);
-        assert_eq!(files.fsync(nodes.ino, fh), Err(Code::Io), "owed");
-        assert_eq!(files.fsync(nodes.ino, fh), Ok(()));
-    });
-    assert_eq!(nodes.file(), [&newer()[..], b"line"].concat());
+    (nodes, fh)
+}
+
+/// The same while node 2's version has not arrived: the place looks right, but is not.
+#[test]
+fn an_append_waits_for_the_version_that_a_save_gave_way_to() {
+    let (append, flags) = (OpenFlags::WRITE | OpenFlags::APPEND, OpenFlags::WRITE);
+    for told in [true, false] {
+        let (mut nodes, fh) = gives_way_to_a_refusal(told);
+        nodes.served(|nodes| {
+            let (end, ino) = (old().len(), nodes.ino);
+            let size = nodes.here.current_attr(ino).unwrap().unwrap().size;
+            assert_eq!(size, end as u64);
+            let line = write_with(nodes, fh, end, b"line", append);
+            assert_eq!(line, Err(Code::Io), "told {told}");
+            let line = write_with(nodes, fh, end, b"line", flags);
+            assert_eq!(line, Ok(()), "told {told}: no append");
+            nodes.here.drop_writes(ino);
+            save_there(nodes, &newer());
+            let line = write_with(nodes, fh, newer().len(), b"line", append);
+            assert_eq!(line, Ok(()), "told {told}");
+            let files = Files::new(&nodes.here);
+            assert_eq!(files.fsync(ino, fh), Err(Code::Io), "told {told}: owed");
+            assert_eq!(files.fsync(ino, fh), Ok(()), "told {told}");
+        });
+        assert_eq!(nodes.file(), [&newer()[..], b"line"].concat());
+    }
+}
+
+/// The same if the program writes on meanwhile, and a lock takes those writes: what was
+/// waited for has not arrived by that.
+#[test]
+fn an_append_waits_for_the_newer_version_after_a_lock_took_writes_too() {
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    for way in LOCK_TAKES {
+        let (mut nodes, fh) = gives_way_to_a_refusal(true);
+        nodes.served(|nodes| {
+            let end = old().len();
+            assert_eq!(write_with(nodes, fh, 0, b"on", OpenFlags::WRITE), Ok(()));
+            a_lock_takes_the_writes(&nodes.here, nodes.ino, way);
+            let line = write_with(nodes, fh, end, b"line", append);
+            assert_eq!(line, Err(Code::Io), "{way}");
+            save_there(nodes, &newer());
+            let end = newer().len();
+            assert_eq!(write_with(nodes, fh, end, b"line", append), Ok(()), "{way}");
+        });
+    }
 }
 
 /// Two shells append right after each other, or a program's only close makes the save give
@@ -1653,55 +1679,57 @@ fn an_append_right_after_the_last_close_is_refused_too() {
 #[test]
 fn an_append_waits_for_the_newer_version_after_a_save_in_doubt_too() {
     let append = OpenFlags::WRITE | OpenFlags::APPEND;
-    let mut nodes = Nodes::new();
-    let ino = nodes.ino;
-    not_the_holder(&mut nodes);
-    let fh = Files::new(&nodes.here).open(ino);
-    nodes.here.do_write(ino, AT as u64, FAILED).unwrap();
-    let first = Mutex::new(None);
-    let closed = nodes.close(
-        false,
-        |_| {},
-        |_, op, rid| {
-            *first.lock().unwrap() = Some((op.clone(), rid));
-            ClientReply::InDoubt
-        },
-    );
-    assert_eq!(closed, Err(Code::Io));
-    let (op, landed) = first.into_inner().unwrap().unwrap();
-    nodes.here.do_write(ino, 40, b"since").unwrap();
-    nodes.here.note_left(ino, Code::Io);
-    let mut theirs = nodes.here.load_manifest(ino).unwrap();
-    theirs.file_len -= 1;
-    let closed = nodes.close(
-        false,
-        |_| {},
-        |_, _, rid| {
-            ClientReply::Outcome(match rid == landed {
-                true => MutateOutcome::Accepted {
-                    epoch: 1,
-                    records: Vec::new(),
-                },
-                false => MutateOutcome::Conflict {
-                    manifest: Some(theirs.encode()),
-                },
-            })
-        },
-    );
-    assert_eq!(closed, Err(Code::Io));
-    assert!(!nodes.here.writes.has_session(ino), "setup: still kept");
-    nodes.served(|nodes| {
-        let end = old().len();
-        let line = write_with(nodes, fh, end, b"line", append);
-        assert_eq!(line, Err(Code::Io), "the content from before");
-        sequencer(&nodes.s, &op, landed);
-        assert_eq!(nodes.file(), with(old(), AT, FAILED), "setup: it arrives");
-        let line = write_with(nodes, fh, end, b"line", append);
-        assert_eq!(line, Err(Code::Io), "the save itself");
-        save_there(nodes, &newer());
-        let end = newer().len();
-        assert_eq!(write_with(nodes, fh, end, b"line", append), Ok(()));
-    });
+    for told in [true, false] {
+        let mut nodes = Nodes::new();
+        let ino = nodes.ino;
+        not_the_holder(&mut nodes);
+        let fh = Files::new(&nodes.here).open(ino);
+        nodes.here.do_write(ino, AT as u64, FAILED).unwrap();
+        let first = Mutex::new(None);
+        let closed = nodes.close(
+            false,
+            |_| {},
+            |_, op, rid| {
+                *first.lock().unwrap() = Some((op.clone(), rid));
+                ClientReply::InDoubt
+            },
+        );
+        assert_eq!(closed, Err(Code::Io));
+        let (op, landed) = first.into_inner().unwrap().unwrap();
+        nodes.here.do_write(ino, 40, b"since").unwrap();
+        nodes.here.note_left(ino, Code::Io);
+        let mut theirs = nodes.here.load_manifest(ino).unwrap();
+        theirs.file_len -= 1;
+        let closed = nodes.close(
+            false,
+            |_| {},
+            |_, _, rid| {
+                ClientReply::Outcome(match rid == landed {
+                    true => MutateOutcome::Accepted {
+                        epoch: 1,
+                        records: Vec::new(),
+                    },
+                    false => MutateOutcome::Conflict {
+                        manifest: told.then(|| theirs.encode()),
+                    },
+                })
+            },
+        );
+        assert_eq!(closed, Err(Code::Io));
+        assert!(!nodes.here.writes.has_session(ino), "setup: still kept");
+        nodes.served(|nodes| {
+            let end = old().len();
+            let line = write_with(nodes, fh, end, b"line", append);
+            assert_eq!(line, Err(Code::Io), "told {told}: the content from before");
+            sequencer(&nodes.s, &op, landed);
+            assert_eq!(nodes.file(), with(old(), AT, FAILED), "setup: it arrives");
+            let line = write_with(nodes, fh, end, b"line", append);
+            assert_eq!(line, Err(Code::Io), "told {told}: the save itself");
+            save_there(nodes, &newer());
+            let end = newer().len();
+            assert_eq!(write_with(nodes, fh, end, b"line", append), Ok(()));
+        });
+    }
 }
 
 /// Node 2 has saved the old content again, and that arrives here: the save gives way, and
@@ -1724,33 +1752,39 @@ fn an_append_to_the_old_content_saved_again_is_not_refused() {
     assert_eq!(nodes.file(), [&old()[..], b"line"].concat());
 }
 
+const LOCK_TAKES: [&str; 4] = [GRANT_ENDED, CUT_UNCLEAR, "recalled", "at the flush"];
+
+/// The kept writes go because their lock ended, or because their cut is unclear.
+fn a_lock_takes_the_writes(here: &View, ino: Ino, way: &'static str) {
+    match way {
+        "recalled" => assert!(here.discard_lock_writes(ino)),
+        "at the flush" => {
+            let gone = Some(Default::default());
+            here.writes.lock(ino).get_mut(&ino).unwrap().under = gone;
+            assert_eq!(here.flush_inode(ino, false), Err(Code::Io), "setup");
+        }
+        reason => {
+            let ws = here.writes.detach(ino).unwrap();
+            here.refuse_session(ino, &ws, reason).unwrap();
+            crate::locks::take_lapsed();
+            here.end_refused(ino, ws, Code::Io);
+        }
+    }
+    assert!(!here.writes.has_session(ino), "{way}: setup");
+}
+
 /// Writes that made the file longer go because their lock ended, or because their cut is
 /// unclear: the kernel has their length, as after a save that gave way.
 #[test]
 fn an_append_does_not_go_to_the_end_of_writes_that_a_lock_took() {
-    use super::flush::{CUT_UNCLEAR, GRANT_ENDED};
     let append = OpenFlags::WRITE | OpenFlags::APPEND;
-    for way in [GRANT_ENDED, CUT_UNCLEAR, "recalled", "at the flush"] {
+    for way in LOCK_TAKES {
         let mut nodes = Nodes::new();
         nodes.served(|nodes| {
             let (files, ino, here) = (Files::new(&nodes.here), nodes.ino, &nodes.here);
             let fh = files.open(ino);
             files.write(ino, fh, 70, b"later");
-            match way {
-                "recalled" => assert!(here.discard_lock_writes(ino)),
-                "at the flush" => {
-                    let gone = Some(Default::default());
-                    here.writes.lock(ino).get_mut(&ino).unwrap().under = gone;
-                    assert_eq!(here.flush_inode(ino, false), Err(Code::Io), "setup");
-                }
-                reason => {
-                    let ws = here.writes.detach(ino).unwrap();
-                    here.refuse_session(ino, &ws, reason).unwrap();
-                    crate::locks::take_lapsed();
-                    here.end_refused(ino, ws, Code::Io);
-                }
-            }
-            assert!(!here.writes.has_session(ino), "{way}: setup");
+            a_lock_takes_the_writes(here, ino, way);
             let line = write_with(nodes, fh, 75, b"line", append);
             assert_eq!(line, Err(Code::Io), "{way}");
             let end = old().len();

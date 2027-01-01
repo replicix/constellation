@@ -331,23 +331,28 @@ impl View {
         }
     }
 
-    /// The versions of `ino` that can be seen here before `newer` is, which another node
-    /// told of: the one shown now, and `base` (a commit of this node, perhaps, that has
-    /// not arrived either).
+    /// The versions of `ino` that can be seen here before the one is for which a commit
+    /// over `base` was refused: the one shown now, and `base`, which is a commit of this
+    /// node that may not have arrived either if `base_is_own`. The refusal came with
+    /// `newer`. Without it, either this node ran the commit, and the newer version is
+    /// here, or it is the repeated answer of another one.
     pub(super) fn older_than(
         &self,
         ino: Ino,
         newer: Option<Vec<u8>>,
-        base: Option<&Manifest>,
+        base: &Manifest,
+        base_is_own: bool,
     ) -> Vec<Vec<u8>> {
         let shown = self.load_manifest(ino).ok().map(|m| m.encode());
-        if newer.is_none() || newer == shown {
+        let base = Some(base.encode());
+        let is_here = match newer {
+            Some(_) => newer == shown,
+            None => shown != base && !base_is_own,
+        };
+        if is_here {
             return Vec::new();
         }
-        shown
-            .into_iter()
-            .chain(base.map(Manifest::encode))
-            .collect()
+        shown.into_iter().chain(base).collect()
     }
 
     /// A program appends to `ino` (`O_APPEND`), and the kernel has chosen `off` by the

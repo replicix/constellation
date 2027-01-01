@@ -13864,6 +13864,9 @@ old writes. `status` lists the file all that time.
   because their lock ended, or whose cut is unclear. An append that is asked for write by
   write (`RWF_APPEND`) is not recognised. Without a failed save, appends of two nodes to one
   file still overwrite each other: as on NFS, appending is not atomic across nodes.
+  One gap of microseconds is left: if another program's last close of the file, and the
+  notification, come between the two steps of an open (the kernel checks the permission,
+  then asks this node), that open can still append at the old length.
 - Duplicated descriptors and child processes share one open file description, and the
   closes of some have a result that nobody reads. So if the writes that gave way came
   through it, each of its closes answers `EIO`, until an `fsync` through it has. Other
