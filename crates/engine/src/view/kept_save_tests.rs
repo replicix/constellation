@@ -1465,6 +1465,87 @@ fn kept_writes_do_not_come_back_over_a_cut_whose_answer_was_lost() {
     assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
 }
 
+/// Fills `cache` with chunks that are not in S3: nothing can be published then, nor kept
+/// as a conflict copy.
+fn fill(cache: &DiskCache) -> Vec<ChunkHash> {
+    let mut filler = Vec::new();
+    for len in [1024, 32, 8] {
+        loop {
+            let mut data = vec![0; len];
+            data[..8].copy_from_slice(&filler.len().to_le_bytes());
+            let hash = ChunkHash::of(&data);
+            if cache.insert(&hash, &data, ChunkState::Dirty).is_err() {
+                break;
+            }
+            filler.push(hash);
+        }
+    }
+    filler
+}
+
+/// Kept writes are left to a cut that empties the file, as the cache is full. While the
+/// cut is at the sequencer there is room again, and another thread's `fsync` comes: it
+/// does not publish them, before the cut is `made` or after it. (Emptying an `empty` file
+/// does not change its content, so they would not give way after it either.)
+#[test]
+fn a_flush_does_not_publish_what_is_left_to_a_cut() {
+    for (empty, made) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("empty {empty}, made {made}");
+        let mut s = shared();
+        s.cache = Arc::new(DiskCache::open(s.dir.path().join("small"), 1 << 15).unwrap());
+        let mut nodes = Nodes::on(s);
+        if empty {
+            nodes.there.truncate(nodes.ino, 0).unwrap();
+            nodes.there.flush_inode(nodes.ino, false).unwrap();
+        }
+        let before = nodes.file();
+        nodes.served(|nodes| {
+            let (files, ino, here) = (Files::new(&nodes.here), nodes.ino, &nodes.here);
+            let fh = files.open(ino);
+            files.write(ino, fh, 0, FAILED);
+            let filler = fill(&nodes.s.cache);
+            assert!(files.fsync(ino, fh).is_err(), "{what}: setup");
+            let file = FileRef::exact(ino);
+            let mut waiter = super::lock_gate::Waiter::cancel(None);
+            let begun = here.lock_and_begin_truncate(file, 0, None, &mut waiter);
+            let (op, truncating, _) = begun.unwrap();
+            drop(op);
+            let truncating = truncating.unwrap();
+            assert!(here.writes.has_session(ino), "{what}: setup");
+            let make = || {
+                let cut = constellation_meta::MutateOp::Setattr {
+                    ino,
+                    mode: None,
+                    uid: None,
+                    gid: None,
+                    size: Some(0),
+                    atime_ns: None,
+                    mtime_ns: None,
+                };
+                here.change(file, cut).unwrap();
+            };
+            if made {
+                make();
+            }
+            for hash in &filler {
+                nodes.s.cache.remove(hash).unwrap();
+            }
+            assert_eq!(files.fsync(ino, fh), Err(Code::Io), "{what}");
+            let now = if made { Vec::new() } else { before };
+            assert_eq!(nodes.file(), now, "{what}");
+            if !made {
+                make();
+            }
+            here.end_truncate(truncating, ino, 0).unwrap();
+            assert!(!here.writes.has_session(ino), "{what}");
+            files.close(ino, fh).unwrap();
+        });
+        assert_eq!(nodes.file(), b"", "{what}");
+        let copies = nodes.here.meta.pending_replays().unwrap();
+        assert!(copies.is_empty(), "{what}: {copies:?}");
+    }
+}
+
 /// A cut clears the error of writes that gave way for it, and no other: not that of writes
 /// that were discarded because their lock had ended, here while the cut settles them, or
 /// while it is at the sequencer.
