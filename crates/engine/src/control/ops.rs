@@ -615,15 +615,21 @@ pub(super) mod tests {
         assert_eq!(f.svc.unshipped().unwrap().uploads, before + 1);
     }
 
+    /// The rows of the new filesystem are shipped. (The engine ships them by itself,
+    /// too, and may have been first.)
+    fn ship_all(f: &Fixture) {
+        use constellation_meta::MetaStore;
+        if let Some((last, ..)) = f.svc.meta.take_journal(100).unwrap().last() {
+            f.svc.meta.ack_journal(*last).unwrap();
+        }
+    }
+
     /// The Kubernetes controller deletes the pod of an engine that left, and the
     /// store with it, if this report is empty. (It was, with an operation set aside.)
     #[test]
     fn an_operation_set_aside_is_reported_as_unshipped() {
-        use constellation_meta::MetaStore;
         let f = fixture(&[&[]]);
-        // (The rows of the new filesystem are shipped.)
-        let rows = f.svc.meta.take_journal(100).unwrap();
-        f.svc.meta.ack_journal(rows.last().unwrap().0).unwrap();
+        ship_all(&f);
         assert!(f.svc.unshipped().unwrap().is_empty());
         f.svc.meta.set_an_operation_aside_for_tests().unwrap();
         let report = f.svc.unshipped().unwrap();
@@ -636,11 +642,8 @@ pub(super) mod tests {
     /// is told that nothing is pending.
     #[test]
     fn status_names_each_list_that_it_could_not_read() {
-        use constellation_meta::MetaStore;
         let f = fixture(&[&[]]);
-        // (The rows of the new filesystem are shipped.)
-        let rows = f.svc.meta.take_journal(100).unwrap();
-        f.svc.meta.ack_journal(rows.last().unwrap().0).unwrap();
+        ship_all(&f);
         assert_eq!(f.svc.node_status().pending, "nothing pending");
         let mut wrong = Vec::new();
         for (read, list) in [
@@ -683,9 +686,7 @@ pub(super) mod tests {
     fn status_shows_no_number_that_it_could_not_read() {
         use constellation_meta::MetaStore;
         let f = fixture(&[&[]]);
-        // (The rows of the new filesystem are shipped.)
-        let rows = f.svc.meta.take_journal(100).unwrap();
-        f.svc.meta.ack_journal(rows.last().unwrap().0).unwrap();
+        ship_all(&f);
         // (Its journal is counted as stranded only then.)
         f.svc.meta.kv_set("lease_lost", "1").unwrap();
         const NUMBERS: [&str; 8] = [
@@ -758,11 +759,9 @@ pub(super) mod tests {
     /// what the journal does not have, too. A read that fails shows as unknown.
     #[test]
     fn status_shows_what_another_node_answered_and_the_log_lacks() {
-        use constellation_meta::{LogRecord, MetaStore, MutateOp, Rid};
+        use constellation_meta::{LogRecord, MutateOp, Rid};
         let f = fixture(&[&[]]);
-        // (The rows of the new filesystem are shipped.)
-        let rows = f.svc.meta.take_journal(100).unwrap();
-        f.svc.meta.ack_journal(rows.last().unwrap().0).unwrap();
+        ship_all(&f);
         let router = router(&f.svc);
         let status = || -> api::StatusReport {
             let asked =
