@@ -748,41 +748,52 @@ fn what_was_written_since_a_landed_save_gives_way_if_a_call_failed_since() {
 }
 
 /// A commit of the kept writes themselves runs late, and its record arrives after that:
-/// it is no newer version, and the rest is published by the next close.
+/// it is no newer version, and the rest is published by the next close. So it is if the
+/// commit has a later time than what was written since: node 2 changed the mode before.
 #[test]
 fn a_kept_save_does_not_give_way_to_its_own_commit() {
-    let mut nodes = Nodes::new();
-    let ino = nodes.ino;
-    not_the_holder(&mut nodes);
-    nodes.here.do_write(ino, AT as u64, FAILED).unwrap();
-    let first = Mutex::new(None);
-    let closed = nodes.close(
-        false,
-        |_| {},
-        |_, _, rid| {
-            *first.lock().unwrap() = Some(rid);
-            ClientReply::InDoubt
-        },
-    );
-    assert_eq!(closed, Err(Code::Io));
-    nodes.here.do_write(ino, 40, b"since").unwrap();
-    let first = first.into_inner().unwrap();
-    let closed = nodes.close(
-        false,
-        |_| {},
-        |n, op, rid| match Some(rid) == first {
-            true => sequencer(&n.s, op, rid),
-            false => ClientReply::Outcome(MutateOutcome::Errno(Code::Io)),
-        },
-    );
-    assert_eq!(closed, Err(Code::Io));
-    nodes.here.note_left(ino, Code::Io);
-    let landed = with(old(), AT, FAILED);
-    assert_eq!(nodes.file(), landed, "setup: it landed");
-    arrives(&nodes, record_of(&nodes));
-    assert!(listed(&nodes), "gave way to itself");
-    assert_eq!(nodes.close_until_known(), Ok(()));
-    assert_eq!(nodes.file(), with(landed, 40, b"since"));
+    for mode_changed in [false, true] {
+        let mut nodes = Nodes::new();
+        let ino = nodes.ino;
+        not_the_holder(&mut nodes);
+        nodes.here.do_write(ino, AT as u64, FAILED).unwrap();
+        let first = Mutex::new(None);
+        let closed = nodes.close(
+            false,
+            |_| {},
+            |_, _, rid| {
+                *first.lock().unwrap() = Some(rid);
+                ClientReply::InDoubt
+            },
+        );
+        assert_eq!(closed, Err(Code::Io));
+        nodes.here.do_write(ino, 40, b"since").unwrap();
+        if mode_changed {
+            let meta = &nodes.s.meta;
+            meta.setattr(ino, Some(0o600), None, None, None, None, None)
+                .unwrap();
+        }
+        let first = first.into_inner().unwrap();
+        let closed = nodes.close(
+            false,
+            |_| {},
+            |n, op, rid| match Some(rid) == first {
+                true => sequencer(&n.s, op, rid),
+                false => ClientReply::Outcome(MutateOutcome::Errno(Code::Io)),
+            },
+        );
+        assert_eq!(closed, Err(Code::Io));
+        nodes.here.note_left(ino, Code::Io);
+        let landed = with(old(), AT, FAILED);
+        assert_eq!(nodes.file(), landed, "setup: it landed");
+        arrives(&nodes, record_of(&nodes));
+        assert!(
+            listed(&nodes),
+            "gave way to itself, mode changed: {mode_changed}"
+        );
+        assert_eq!(nodes.close_until_known(), Ok(()));
+        assert_eq!(nodes.file(), with(landed, 40, b"since"));
+    }
 }
 
 /// The kept writes went into a conflict copy while a program had the file open: its
@@ -882,6 +893,30 @@ fn a_dead_programs_save_leaves_a_newer_version_alone_without_a_trigger() {
         assert!(!nodes.here.writes.has_session(nodes.ino));
     }
     assert!(wrong.is_empty(), "the save is over it: {wrong:?}");
+}
+
+/// The release can't publish the save, and another program has the file open for writing.
+/// Nobody hears of that failure; the save counts as failed all the same, and the other
+/// program's close does not lay it over the newer version.
+#[test]
+fn a_save_whose_release_failed_leaves_a_newer_version_alone() {
+    let mut nodes = Nodes::new();
+    let (hash, bytes) = built_on(&nodes);
+    let closed = nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let (fh, other) = (files.open(ino), files.open(ino));
+        files.write(ino, fh, AT as u64, FAILED);
+        nodes.s.cache.remove(&hash).unwrap();
+        release(nodes, fh);
+        assert!(nodes.here.writes.has_session(ino), "setup: not kept");
+        let cache = &nodes.s.cache;
+        cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+        save_there(nodes, &newer());
+        files.close(ino, other)
+    });
+    assert_eq!(nodes.file(), newer());
+    assert_eq!(closed, Err(Code::Io));
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
 }
 
 /// Node 1's cache disk is full of chunks still to be uploaded, and S3 and the other
@@ -2390,4 +2425,61 @@ fn writes_discarded_for_a_lock_are_told_of_once() {
         assert_eq!(close_one(nodes, fh), Err(Code::Io));
         assert_eq!(close_one(nodes, fh), Ok(()));
     });
+}
+
+/// A lock ends and takes the writes while their close waits for another call on the file:
+/// nothing is left to publish then, and the close does not say that they are saved.
+#[test]
+fn a_close_tells_of_writes_that_a_lock_took_while_it_waited() {
+    let mut nodes = Nodes::new();
+    let closed = nodes.served(|nodes| {
+        let (files, ino, here) = (Files::new(&nodes.here), nodes.ino, &nodes.here);
+        let fh = files.open(ino);
+        files.write(ino, fh, AT as u64, FAILED);
+        let op = here.inode_ops.lock(ino);
+        std::thread::scope(|scope| {
+            let close = scope.spawn(|| close_one(nodes, fh));
+            let waits = || {
+                let ops = here.watch.ops();
+                ops.iter()
+                    .any(|op| op.op == "flush" && op.stage == "inode operation lock")
+            };
+            let started = std::time::Instant::now();
+            while !waits() {
+                assert!(started.elapsed() < Duration::from_secs(60), "never waits");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(here.discard_lock_writes(ino), "setup: nothing to take");
+            here.meta.locks().note_discard(ino);
+            drop(op);
+            close.join().unwrap()
+        })
+    });
+    assert_eq!(closed, Err(Code::Io));
+    assert_eq!(nodes.file(), old());
+}
+
+/// The kernel writes a page of a mapping back through any descriptor of the file. Its
+/// program wrote nothing: it hears once that the page gave way, not at each close.
+#[test]
+fn a_descriptor_that_a_page_was_written_back_through_tells_of_it_once() {
+    let mut nodes = Nodes::new();
+    let (hash, bytes) = built_on(&nodes);
+    nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let fh = files.open(ino);
+        let caller = Caller::new(0, 0, None);
+        let page = OpCtx::new(OpKind::Write, &caller).with_page_writeback(true);
+        let (at, data) = (AT as u64, WriteData::Borrowed(FAILED));
+        Blocking::run(|r| (nodes.here).write(&page, ino, fh, at, data, OpenFlags::WRITE, r))
+            .unwrap();
+        nodes.s.cache.remove(&hash).unwrap();
+        assert_eq!(close_one(nodes, fh), Err(Code::Io), "setup");
+        let cache = &nodes.s.cache;
+        cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+        save_there(nodes, &newer());
+        assert_eq!(close_one(nodes, fh), Err(Code::Io), "it gives way");
+        assert_eq!(close_one(nodes, fh), Ok(()), "told again");
+    });
+    assert_eq!(nodes.file(), newer());
 }
