@@ -2133,11 +2133,13 @@ fn run() -> Result<()> {
                 (None, Some(dir)) => dir,
                 (None, None) => bail!("TARGET (a registered filesystem name) or --state-dir"),
             };
-            rt.block_on(cmd_daemon_upgrade(
+            let done = rt.block_on(cmd_daemon_upgrade(
                 &dir,
                 binary,
                 std::time::Duration::from_secs(timeout_s),
-            ))
+            ))?;
+            println!("{done}");
+            Ok(())
         }
         Command::Doctor { target, s3 } => {
             let t = resolve(&target)?;
@@ -5413,10 +5415,15 @@ fn print_quota(q: api::QuotaStatus) -> Result<()> {
 /// whose shape changes in place, `handover::HANDOVER_VERSION`, or cannot
 /// resume) hands them back, and the previous binary resumes them as a
 /// rollback, at a higher generation too. The daemon's process then still runs
-/// the file that it ran before ([`file_of`]), where another one was wanted.
-/// That fails the command: the views are intact, and a remount moves them to
-/// the new build. (The versions don't tell: two builds can carry the same.
-/// Nor would a word in `status`: it is the old build that answers then.)
+/// the file that it ran before ([`program_of`]). If another one was wanted,
+/// that fails the command: the views are intact, and a remount moves them to
+/// the new build. Without `--binary` that is the one that is now at the path
+/// of the daemon's program ([`installed_over`]). If it is the same file, or
+/// none, the command can't tell: a path follows its file when that is
+/// renamed, and the one that the daemon re-executes only the daemon knows. So
+/// the answer says that it is the same program. (The versions don't tell: two
+/// builds can carry the same. Nor would a word in `status`: it is the old
+/// build that answers then.)
 ///
 /// The daemon answers the request before it hands over, and the `exec`
 /// can close the call's connection before that answer is out (with
@@ -5431,7 +5438,7 @@ async fn cmd_daemon_upgrade(
     state_dir: &Path,
     binary: Option<PathBuf>,
     within: std::time::Duration,
-) -> Result<()> {
+) -> Result<String> {
     let status =
         |timeout| control::call_bounded::<cm::NodeStatus>(state_dir, Default::default(), timeout);
     let before = status(daemon_lock::control_timeout())
@@ -5440,7 +5447,11 @@ async fn cmd_daemon_upgrade(
     let binary = binary
         .map(|b| std::fs::canonicalize(&b).with_context(|| format!("{}", b.display())))
         .transpose()?;
-    let programs = programs(before.handover.pid, binary.as_deref());
+    let wanted = match &binary {
+        Some(binary) => Some(file_of(binary)?),
+        None => installed_over(before.handover.pid),
+    };
+    let old = program_of(before.handover.pid);
     match control::try_call::<cm::NodeHandoff>(
         state_dir,
         api::HandoffParams {
@@ -5464,7 +5475,6 @@ async fn cmd_daemon_upgrade(
         ),
         Err(e) => bail!("upgrade refused: {}", e.message),
     }
-    let (old, wanted) = programs.context("the daemon was asked to upgrade, but not checked")?;
     let started = std::time::Instant::now();
     let mut gone = 0;
     loop {
@@ -5500,26 +5510,37 @@ async fn cmd_daemon_upgrade(
         }
         if let Ok(now) = now {
             if now.handover.generation > before.handover.generation && !now.handover.upgrading {
-                if wanted != old && file_of(&running_program(now.handover.pid))? == old {
-                    bail!(
-                        "the running program could not be replaced: it goes on serving unchanged \
-                         (pid {} generation {} version {}, {} view(s) intact). The new one could \
-                         not take the views over and rolled back; the daemon's log says why. \
-                         Unmount and mount again to move to the new build",
-                        now.handover.pid,
-                        now.handover.generation,
-                        now.version,
-                        now.mounts.len()
-                    );
-                }
-                println!(
-                    "upgraded: pid {} generation {} version {} serving {} view(s)",
-                    now.handover.pid,
+                let pid = now.handover.pid;
+                let serving = format!(
+                    "pid {pid} generation {} version {} serving {} view(s)",
                     now.handover.generation,
                     now.version,
                     now.mounts.len()
                 );
-                return Ok(());
+                let unchecked = || {
+                    format!(
+                        "the daemon was asked to upgrade and serves again ({serving}), but \
+                         which program it runs could not be checked; see its log for \
+                         `rolling back`"
+                    )
+                };
+                let old = old.with_context(unchecked)?;
+                if program_of(pid).with_context(unchecked)? != old {
+                    return Ok(format!("upgraded: {serving}"));
+                }
+                if wanted.is_some_and(|wanted| wanted != old) {
+                    bail!(
+                        "the running program could not be replaced: it goes on serving unchanged \
+                         ({serving}). The new one could not take the views over and rolled back; \
+                         the daemon's log says why. Unmount and mount again to move to the new \
+                         build"
+                    );
+                }
+                return Ok(format!(
+                    "upgraded: {serving} (still runs the same program file as before: if a new one \
+                     was installed, it could not take the views over, and the daemon's log says \
+                     why)"
+                ));
             }
             if !now.handover.upgrading {
                 if let Some(error) = now.handover.last_error {
@@ -5531,9 +5552,17 @@ async fn cmd_daemon_upgrade(
     }
 }
 
-/// The file that process `pid` runs, also when its path has another one since.
-fn running_program(pid: u32) -> PathBuf {
-    format!("/proc/{pid}/exe").into()
+/// The file that process `pid` runs, wherever its path leads by now.
+fn program_of(pid: u32) -> Result<(u64, u64)> {
+    file_of(Path::new(&format!("/proc/{pid}/exe")))
+}
+
+/// The file that is now at the path of the program that process `pid` runs.
+fn installed_over(pid: u32) -> Option<(u64, u64)> {
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let path = path.to_str()?;
+    // (So the kernel names a file that is gone, or that another one has replaced.)
+    file_of(Path::new(path.strip_suffix(" (deleted)").unwrap_or(path))).ok()
 }
 
 /// Which file `path` leads to (device and inode).
@@ -5541,22 +5570,6 @@ fn file_of(path: &Path) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).with_context(|| format!("{}", path.display()))?;
     Ok((meta.dev(), meta.ino()))
-}
-
-/// The program that the daemon `pid` runs, and the one that it is to run: `binary`, or
-/// what is now at the path that it was started from.
-fn programs(pid: u32, binary: Option<&Path>) -> Result<((u64, u64), (u64, u64))> {
-    let running = running_program(pid);
-    let old = file_of(&running)?;
-    let wanted = match binary {
-        Some(binary) => file_of(binary)?,
-        None => {
-            let started_from = std::fs::read_link(&running)?;
-            let started_from = started_from.to_string_lossy();
-            file_of(Path::new(started_from.trim_end_matches(" (deleted)")))?
-        }
-    };
-    Ok((old, wanted))
 }
 
 /// `<data dir>/<uuid>` (`constellation_engine::default_state_dir`, for
@@ -6715,53 +6728,122 @@ mod upgrade_tests {
         );
     }
 
+    /// A running program at `path`.
+    struct Running {
+        process: std::process::Child,
+        path: PathBuf,
+    }
+
+    impl Running {
+        fn in_dir(dir: &Path) -> Self {
+            let path = dir.join("sleep");
+            // (Copied by another process: a descriptor of ours that is open for writing
+            // could go to a child of another test, and the file could not be run.)
+            let script = "cp \"$(command -v sleep)\" \"$0\"";
+            let copied = std::process::Command::new("sh")
+                .args(["-c", script])
+                .arg(&path)
+                .status();
+            assert!(copied.unwrap().success());
+            let process = std::process::Command::new(&path).arg("600").spawn();
+            Self {
+                process: process.unwrap(),
+                path,
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.process.id()
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    const REPLACED: &str = "could not be replaced: it goes on serving unchanged";
+    const SAME: &str = "still runs the same program file as before";
+
     /// The new program hands the views back, and the old one serves on, at the next
-    /// generation: the command fails, although both carry the same version.
+    /// generation: the command fails, although both carry the same version. So it does
+    /// without `--binary` if the new file has replaced the old one.
     #[test]
     fn an_upgrade_that_was_rolled_back_fails() {
+        for named in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let old = Running::in_dir(dir.path());
+            let new = dir.path().join("new");
+            std::fs::write(&new, "new").unwrap();
+            let binary = if named {
+                Some(new)
+            } else {
+                std::fs::rename(&new, &old.path).unwrap();
+                None
+            };
+            let error = upgrade_to(binary, old.pid(), old.pid()).expect_err("the old one serves");
+            let error = format!("{error:#}");
+            assert!(error.contains(REPLACED), "named {named}: {error}");
+        }
+    }
+
+    /// The same program serves afterwards. It was asked for, or nobody here can know: the
+    /// old file was moved away before the new one was installed. The answer says so.
+    #[test]
+    fn an_upgrade_to_the_same_program_says_so() {
         let dir = tempfile::tempdir().unwrap();
-        let new = dir.path().join("new");
-        let abi = format!(
-            "#!/bin/sh\necho '{{\"version\": \"{}\"}}'\n",
-            env!("CONSTELLATION_VERSION")
-        );
-        std::fs::write(&new, abi).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&new, mode).unwrap();
-        let error = upgrade_to(Some(new), std::process::id()).expect_err("the old one serves");
+        let old = Running::in_dir(dir.path());
+        let moved = dir.path().join("sleep.old");
+        let same = Some(old.path.clone());
+        let mut answers = vec![
+            upgrade_to(same, old.pid(), old.pid()),
+            upgrade_to(None, old.pid(), old.pid()),
+        ];
+        std::fs::rename(&old.path, moved).unwrap();
+        std::fs::write(&old.path, "new").unwrap();
+        answers.push(upgrade_to(None, old.pid(), old.pid()));
+        for answer in answers {
+            let answer = answer.unwrap();
+            assert!(answer.starts_with("upgraded: pid "), "{answer}");
+            assert!(answer.contains(SAME), "{answer}");
+        }
+    }
+
+    /// Another program serves afterwards.
+    #[test]
+    fn an_upgrade_that_took_place_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = Running::in_dir(dir.path());
+        for binary in [Some(new.path.clone()), None] {
+            let answer = upgrade_to(binary, std::process::id(), new.pid()).unwrap();
+            assert!(answer.starts_with("upgraded: pid "), "{answer}");
+            assert!(!answer.contains(SAME), "{answer}");
+        }
+    }
+
+    /// It serves, but nobody can say which program: no process has that number.
+    #[test]
+    fn an_upgrade_that_cannot_be_checked_says_so() {
+        let error = upgrade_to(None, std::process::id(), u32::MAX).expect_err("it was not checked");
         let error = format!("{error:#}");
         assert!(
-            error.contains("could not be replaced: it goes on serving unchanged"),
+            error.contains("serves again") && error.contains("could not be checked"),
             "{error}"
         );
     }
 
-    /// Another program serves afterwards, or the same one was asked for.
-    #[test]
-    fn an_upgrade_that_took_place_succeeds() {
-        let mut next = std::process::Command::new("sleep")
-            .arg("120")
-            .spawn()
-            .unwrap();
-        let sleep = std::fs::canonicalize(running_program(next.id())).unwrap();
-        let upgraded = upgrade_to(Some(sleep), next.id());
-        next.kill().unwrap();
-        next.wait().unwrap();
-        upgraded.expect("another program");
-        let same = std::env::current_exe().unwrap();
-        upgrade_to(Some(same), std::process::id()).expect("the same program");
+    fn upgrade_of_a_stand_in(old: OldImage) -> Result<String> {
+        upgrade(old, None, std::process::id(), std::process::id())
     }
 
-    fn upgrade_of_a_stand_in(old: OldImage) -> Result<()> {
-        upgrade(old, None, std::process::id())
+    /// Process `pid` serves before it, and `next_pid` after it.
+    fn upgrade_to(binary: Option<PathBuf>, pid: u32, next_pid: u32) -> Result<String> {
+        upgrade(OldImage::ExecsBeforeAnswering, binary, pid, next_pid)
     }
 
-    /// Process `next_pid` serves after it.
-    fn upgrade_to(binary: Option<PathBuf>, next_pid: u32) -> Result<()> {
-        upgrade(OldImage::ExecsBeforeAnswering, binary, next_pid)
-    }
-
-    fn upgrade(old: OldImage, binary: Option<PathBuf>, next_pid: u32) -> Result<()> {
+    fn upgrade(old: OldImage, binary: Option<PathBuf>, pid: u32, next_pid: u32) -> Result<String> {
         let root = tempfile::tempdir().unwrap();
         let state_dir = root.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
@@ -6777,7 +6859,7 @@ mod upgrade_tests {
         let (events, stand_in_events) = std::sync::mpsc::channel::<bool>();
         let exec_tx = events.clone();
         let mut router = constellation_control::Router::new();
-        router.register::<cm::NodeStatus, _, _>(|_, _| async { Ok(status(0, std::process::id())) });
+        router.register::<cm::NodeStatus, _, _>(move |_, _| async move { Ok(status(0, pid)) });
         router.register::<cm::NodeHandoff, _, _>(move |_, _| {
             let exec_tx = exec_tx.clone();
             async move {
