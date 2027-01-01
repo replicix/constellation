@@ -2101,8 +2101,10 @@ its stream when the next writer asks for the directory. The one find of the old
 labels, a restarted holder that left the free lease alone, is
 the test `a_restarted_holder_takes_the_free_lease_for_its_row`.
 
-In every run that destroys chunks the nodes check at a ship that S3 has the chunks, as
-the daemon always does, and a row whose chunk is not there stays back. The
+In every run with `LoseDirtyChunks` the nodes check at a ship that S3 has the chunks, as
+the daemon always does, and a row whose chunk is not there stays back. So these runs may
+no longer show a program that forgets that some content is not uploaded and is stopped only
+by this check. Two seeds of `drop_held_chain_backed_regression_seeds` run without it too. The
 simulator's check knows exactly what S3 has; the daemon goes by proofs that run
 out, which the engine's tests cover. `a_lost_chunk_is_named_by_no_segment`
 switches the check off and must find a segment that names a lost chunk.

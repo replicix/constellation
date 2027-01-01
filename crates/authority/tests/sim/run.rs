@@ -1331,8 +1331,9 @@ pub struct SimConfig {
     /// fast path ignores `Core::ack_gated`, so a holder answers its own op
     /// from its local disk while a backup is committed.
     pub plant_ungated_fast_path: bool,
-    /// Test-only (`a_lost_chunk_is_named_by_no_segment`): no node checks at a ship that
-    /// S3 has the chunks.
+    /// Test-only (`a_lost_chunk_is_named_by_no_segment`,
+    /// `drop_held_chain_backed_regression_seeds`): no node checks at a ship that S3 has the
+    /// chunks.
     pub plant_no_ship_gate: bool,
     /// Check every change of a node's refusal set against a read of the
     /// whole journal (costs that read per change; on in debug builds).

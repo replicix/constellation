@@ -8832,6 +8832,17 @@ fn drop_held_chain_backed_regression_seeds() {
             )
         });
     }
+    // The chunk gaps must not come back behind the check at the ship either: it holds such a
+    // row back, and the log would not show that the program forgot what is not uploaded.
+    for seed in [1476, 1851] {
+        let cfg = SimConfig {
+            plant_no_ship_gate: true,
+            ..drop_held_chain_backed_config()
+        };
+        run_seed(seed, cfg).unwrap_or_else(|e| {
+            panic!("drop-held-chain-backed seed {seed}, no check at a ship: {e}")
+        });
+    }
 }
 
 /// ADR-59 part B (D3, the release rule): `drop-held-chain-backed+commit`
