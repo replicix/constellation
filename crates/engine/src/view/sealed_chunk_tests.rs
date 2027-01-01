@@ -86,6 +86,13 @@ fn with(mut there: Vec<u8>, own: &[u8]) -> Vec<u8> {
     there
 }
 
+/// Another node's new version, which has the old bytes where this one writes: after a
+/// try that failed, only changes of other parts are merged (ADR-173).
+fn new_elsewhere(chunks: u32) -> Vec<u8> {
+    let new = pattern((chunks * CHUNK) as usize, 77);
+    with(new, &old()[AT..AT + OWN.len()])
+}
+
 #[test]
 fn a_cut_to_nothing_leaves_only_what_was_written_here() {
     let nodes = Nodes::sealed(&old(), OWN);
@@ -232,7 +239,7 @@ fn what_follows_a_cut_here_after_one_that_came_at_the_open_stays() {
 /// this one lacks: it reads, and composes first, what it did before.
 #[test]
 fn a_failed_close_does_not_forget_a_cut_that_came_at_the_open() {
-    let new = pattern(5 * CHUNK as usize, 77);
+    let new = new_elsewhere(5);
     let nodes = opened_across_a_cut();
     nodes.write_there(0, &new);
     let seen = || {
@@ -352,7 +359,7 @@ fn the_new_base_is_evicted() {
 #[test]
 fn the_new_base_cannot_be_read() {
     let nodes = Nodes::sealed(&old(), OWN);
-    let new = pattern(4 * CHUNK as usize, 77);
+    let new = new_elsewhere(4);
     nodes.write_there(0, &new);
     let base = nodes.published(1);
     let bytes = nodes.s.cache.get_shared(&base).unwrap().expect("cached");

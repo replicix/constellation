@@ -3,6 +3,7 @@
 //! commits a write session's manifest (locally, or forwarded with rebase).
 
 use super::commit_doubt::{Commit, Settled};
+use super::give_way::{BOTH_CHANGED, NEWER_VERSION};
 use super::shards::{Failed, Place};
 use super::*;
 use crate::recovery::conflict_name_for_path;
@@ -2396,23 +2397,20 @@ impl View {
             // ADR-173. (Asked at the first conflict: `commit` has the session over
             // its own base then.)
             if *given_up.get_or_insert_with(|| self.writes.is_given_up(ino)) {
-                crate::locks::note_lapsed();
-                self.refuse_commit(ino, &commit, give_way::NEWER_VERSION);
-                let older = self.older_than(ino, current, &commit.base, ws.base_is_own);
-                REFUSED_COMMIT.with(|r| {
-                    if let Some(refused) = &mut *r.borrow_mut() {
-                        refused.older = older;
-                    }
-                });
-                return Err(Code::Io);
+                let own = ws.base_is_own;
+                return Err(self.give_way_to_newer(ino, &commit, current, own, NEWER_VERSION));
             }
             // `None` means whichever node executed the mutation was us,
             // so our own replica already holds the authoritative image.
             let superseded_len = commit.base.file_len;
-            base = match current {
-                Some(bytes) => Manifest::decode(&bytes).map_err(|_| Code::Io)?,
+            base = match &current {
+                Some(bytes) => Manifest::decode(bytes).map_err(|_| Code::Io)?,
                 None => self.load_manifest(ino)?,
             };
+            if self.writes.has_failed(ino) && self.both_changed(ws, &commit.base, &base)? {
+                let own = ws.base_is_own;
+                return Err(self.give_way_to_newer(ino, &commit, current, own, BOTH_CHANGED));
+            }
             cut_meanwhile |= base.file_len < superseded_len;
             // A cut that was newer than the manifest the session was opened
             // on is in this one, and so is what was written after it. What is
@@ -2631,6 +2629,27 @@ impl View {
         let events = self.meta.locks().note_discard_after(ino);
         KEPT_ASIDE.set((kept && give_way::gives_way(reason)).then_some(events));
         errno
+    }
+
+    /// `commit` was refused for the version `newer` ([`Self::older_than`]), and gives way
+    /// to it for `reason`.
+    fn give_way_to_newer(
+        &self,
+        ino: Ino,
+        commit: &Commit,
+        newer: Option<Vec<u8>>,
+        base_is_own: bool,
+        reason: &'static str,
+    ) -> Code {
+        crate::locks::note_lapsed();
+        self.refuse_commit(ino, commit, reason);
+        let older = self.older_than(ino, newer, &commit.base, base_is_own);
+        REFUSED_COMMIT.with(|r| {
+            if let Some(refused) = &mut *r.borrow_mut() {
+                refused.older = older;
+            }
+        });
+        Code::Io
     }
 
     /// `commit` is not to be published: `publish_inode` keeps it.

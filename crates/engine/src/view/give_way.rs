@@ -6,7 +6,8 @@
 //! Until a call has ended without publishing them they are not kept writes: two
 //! programs that write different parts of a file at the same time are merged
 //! ([`View::commit_manifest_with_rebase`]), also while one of them waits out a
-//! failure of S3.
+//! failure of S3. If a try of that one has failed, and both wrote the same part, it
+//! gives way as well ([`View::both_changed`]).
 
 use super::flush::KEPT_ASIDE;
 use super::shards::Place;
@@ -17,13 +18,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The reason of a conflict copy of kept writes.
 pub(super) const NEWER_VERSION: &str =
     "it could not be saved in time, and another node has saved a newer version of the file since";
+/// The same for writes that a call still waits for.
+pub(super) const BOTH_CHANGED: &str =
+    "it could not be saved at first, and another node has changed the same part of the file since";
 pub(super) const REMOVED: &str =
     "it could not be saved in time, and another node has deleted or replaced the file since";
 const CUT_SINCE: &str = "it could not be saved in time, and the file was cut here since";
 
 /// Whether a session refused for `reason` is kept if no conflict copy can be made now.
 pub(super) fn gives_way(reason: &str) -> bool {
-    [NEWER_VERSION, REMOVED, CUT_SINCE].contains(&reason)
+    [NEWER_VERSION, BOTH_CHANGED, REMOVED, CUT_SINCE].contains(&reason)
 }
 
 /// What a truncate has found of writes that are given up ([`View::settle_before_cut`]).
@@ -398,5 +402,61 @@ impl View {
             true => Err(Code::Io),
             false => Ok(()),
         }
+    }
+
+    /// Whether what `ws` has written, or punched, is at a place where `then`, the
+    /// content it was laid over, and `now`, the one that the file has got since, differ.
+    /// Reads only chunks that `ws` has changed and that are not the same any more, one
+    /// pair after the other. `Err`: one of them can't be read, and nothing is decided.
+    /// (The session's own truncate: [`View::cut_over`].)
+    pub(super) fn both_changed(
+        &self,
+        ws: &WriteState,
+        then: &Manifest,
+        now: &Manifest,
+    ) -> Result<bool, Code> {
+        let past_the_end = ws.written.overlapping(now.file_len, u64::MAX).next();
+        if now.file_len < then.file_len && past_the_end.is_some() {
+            return Ok(true);
+        }
+        let cs = u64::from(self.chunk_size);
+        let (before, after) = (self.chunk_list(then)?, self.chunk_list(now)?);
+        // (Where neither has a chunk, both have zeros.)
+        let indices: std::collections::BTreeSet<u64> =
+            before.keys().chain(after.keys()).copied().collect();
+        for idx in indices {
+            let start = idx * cs;
+            let ours: Vec<(u64, u64)> = match ws.zeroed.contains(idx) {
+                true => vec![(start, start + cs)],
+                false => ws.written.overlapping(start, start + cs).collect(),
+            };
+            // (With how much of it is the file's.)
+            let of = |list: &SparseChunks, len: u64| {
+                let chunk = list.get(&idx).filter(|_| start < len);
+                chunk.map(|hash| (*hash, len.min(start + cs) - start))
+            };
+            let (then, now) = (of(&before, then.file_len), of(&after, now.file_len));
+            if ours.is_empty() || then == now {
+                continue;
+            }
+            let content = |chunk: Option<(ChunkHash, u64)>| -> Result<Vec<u8>, Code> {
+                let mut data = Vec::new();
+                if let Some((hash, len)) = chunk {
+                    data.extend_from_slice(&self.fetch_chunk(&hash)?);
+                    data.truncate(len as usize);
+                }
+                data.resize(cs as usize, 0);
+                Ok(data)
+            };
+            let (then, now) = (content(then)?, content(now)?);
+            let same = |(from, to): (u64, u64)| {
+                let part = (from - start) as usize..(to - start) as usize;
+                then[part.clone()] == now[part]
+            };
+            if !ours.into_iter().all(same) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

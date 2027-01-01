@@ -13896,14 +13896,24 @@ call failed after it was written.
 
 - Different parts of a file that is open on two nodes, written and not closed yet.
 - A call that **still waits**, for example for S3, while another node saves a newer
-  version, and then succeeds. The two saves overlap, and the bytes of the one that ends
-  later are laid over the other. The wait can be long: a node that was cut off for minutes
-  closes its files once it is connected again. If both programs wrote the whole file, the
-  result is then a mixture (the later one's bytes, then the rest of the longer other one),
-  both were told that their save succeeded, and there is no conflict copy. This decision
-  leaves that open. Comparing the two versions at the places where the waiting call wrote,
-  once a try of it has failed, would find it. Two programs that save the same file on two
-  nodes at the same time need a lock also without an outage.
+  version, and then succeeds: see below.
+
+**A call that still waits after a try that failed**: the wait can be long, as a node that
+was cut off for minutes closes its files once it is connected again. If the content is
+another one by then, the two versions are compared at the places where the waiting writes
+go (written bytes, punched chunks, what was put behind the old end).
+
+- Nothing changed there: the other node wrote other parts, and the file then holds the
+  changes of both, as before.
+- Something changed there, or the file now ends before such a place: the newer version
+  stays, and the waiting writes go into a conflict copy. The call answers `EIO`.
+- A chunk that has to be compared cannot be read: nothing is published and nothing is
+  decided. If the call ends with an error, its writes are kept and give way to the newer
+  version at the next try, as above.
+
+Chunks with the same hash are not read. Before, two programs that each saved the whole
+file got a mixture of both, were both told that their save succeeded, and there was no
+conflict copy.
 
 **Limits**:
 
@@ -13911,13 +13921,24 @@ call failed after it was written.
   kept writes were made on, the sequencer sees no change. The node that has the kept
   writes notices it when that record arrives, by its time. If it tries again before that,
   or if the other node's clock is behind, the kept writes are published over it.
+- If no try of the waiting call has failed, for example because one single upload takes
+  that long, its bytes are laid over the newer version as before. Two programs that save
+  the same file on two nodes at the same time need a lock, also without an outage. The
+  same holds if an earlier commit of the call turns out to have landed: what was written
+  since counts as not tried yet.
+- An append behind the old end is merged with a version that is as long as the old one,
+  though what is before the append has changed.
+- A page of a mapping counts as written whole. So two programs that change different bytes
+  of one page can get a conflict copy where nothing was lost. Comparing byte by byte would
+  not be enough: the page's other bytes would also have to be kept out of the file.
 - A file that another node only makes longer, without writing, counts as unchanged.
 - Kept writes are in the node's process only, until they are published or queued as a copy.
 
-**Rejected**: giving up writes at the first try that fails inside a waiting call (two
-programs that write different parts of a file would get conflict copies after each short
-fault of S3); dropping kept writes when the file is deleted elsewhere (many editors save by
-replacing the file, so that is a newer version too).
+**Rejected**: giving up writes at the first try that fails inside a waiting call, without
+looking at the places (two programs that write different parts of a file would get
+conflict copies after each short fault of S3); dropping kept writes when the file is
+deleted elsewhere (many editors save by replacing the file, so that is a newer version
+too).
 
 See: `crates/engine/src/view/give_way.rs` and its tests `kept_save_tests`.
 

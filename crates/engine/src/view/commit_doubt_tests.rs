@@ -13,7 +13,7 @@ use constellation_meta::{MutateOp, MutateOutcome, Rid, RowCommit};
 use constellation_vfs::{CancelToken, FallocateMode};
 use replicix_objcas::lease::now_unix_ms;
 
-const CHUNK: usize = 16;
+pub(super) const CHUNK: usize = 16;
 /// What node 1 writes: the second half of chunk 1 and the first of chunk 2.
 const AT: usize = 24;
 const OWN: &[u8] = b"written here, C1";
@@ -570,11 +570,11 @@ fn the_close_after_one_that_never_landed_publishes_everything() {
     }
 }
 
-/// The commit never lands, and node 2 changed the file meanwhile, so all of the
-/// session is laid over node 2's file: also what it cut off and how far it
-/// extended the file before the commit in doubt.
+/// The commit never lands, and node 2 changed the file meanwhile. What node 1 cut off
+/// before the commit in doubt is cut off node 2's file, which changed in another part. What
+/// it wrote past the old end is not put behind node 2's, which is shorter now.
 #[test]
-fn a_cut_and_an_end_from_before_the_doubt_are_kept_over_a_newer_file() {
+fn a_cut_from_before_the_doubt_is_made_in_a_newer_file_and_an_append_gives_way() {
     let close_twice = |change: &dyn Fn(&View, Ino), change_there: &dyn Fn(&Nodes)| {
         let mut nodes = Nodes::new();
         change(&nodes.here, nodes.ino);
@@ -600,11 +600,10 @@ fn a_cut_and_an_end_from_before_the_doubt_are_kept_over_a_newer_file() {
                 false => sequencer(&n.s, op, rid),
             },
         );
-        assert_eq!(closed, Ok(()));
-        nodes.file()
+        (closed, nodes.file(), nodes)
     };
 
-    let cut = close_twice(
+    let (closed, cut, _) = close_twice(
         &|here, ino| {
             here.truncate(ino, 28).unwrap();
             here.truncate(ino, 50).unwrap();
@@ -614,9 +613,10 @@ fn a_cut_and_an_end_from_before_the_doubt_are_kept_over_a_newer_file() {
     let mut expected = with(old(), 0, b"there");
     expected.truncate(28);
     expected.resize(50, 0);
+    assert_eq!(closed, Ok(()));
     assert_eq!(cut, expected, "what was cut off is back");
 
-    let extended = close_twice(
+    let (closed, extended, nodes) = close_twice(
         &|here, ino| {
             here.do_write(ino, 70, b"later").unwrap();
         },
@@ -625,7 +625,9 @@ fn a_cut_and_an_end_from_before_the_doubt_are_kept_over_a_newer_file() {
             nodes.there.flush_inode(nodes.ino, false).unwrap();
         },
     );
-    assert_eq!(extended, with(old()[..30].to_vec(), 70, b"later"));
+    assert_eq!(closed, Err(Code::Io));
+    assert_eq!(extended, old()[..30]);
+    assert_eq!(conflict_copy(&nodes.here), with(old(), 70, b"later"));
 }
 
 /// As long as nobody knows what became of a commit, every close is `EIO`, asks

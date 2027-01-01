@@ -3,7 +3,7 @@
 //! what the failed save held is kept beside it.
 
 use super::chunk_image_tests::{read_all, shared, view};
-use super::commit_doubt_tests::{conflict_copy, old, sequencer, with, Nodes};
+use super::commit_doubt_tests::{conflict_copy, old, sequencer, with, Nodes, CHUNK};
 use super::flush::{CUT_UNCLEAR, GRANT_ENDED};
 use super::staged_damage_tests::Files;
 use super::*;
@@ -11,7 +11,8 @@ use crate::kernel_inval::KernelInvalidator;
 use constellation_authority::ClientReply;
 use constellation_meta::MutateOutcome;
 use constellation_vfs::{
-    Blocking, Caller, CancelToken, Durability, Fh, LockOwner, OpCtx, OpKind, Vfs, WriteData,
+    Blocking, Caller, CancelToken, Durability, FallocateMode, Fh, LockOwner, OpCtx, OpKind, Vfs,
+    WriteData,
 };
 
 /// Inside chunk 1: what it builds on is read when it is published.
@@ -403,34 +404,133 @@ fn a_save_whose_program_died_waiting_leaves_a_newer_version_alone() {
     assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
 }
 
-/// The `fsync` still waits for S3 when node 2 saves the file, and succeeds after it:
+/// Node 1's `fsync` waits for S3 while `meanwhile` is done on node 2: what it answers,
+/// and then what the close does. `fails`: its first try fails, and a later one does not.
+fn waiting(
+    nodes: &mut Nodes,
+    fails: bool,
+    write: impl FnOnce(&Nodes, &Files, Fh) + Send,
+    meanwhile: impl FnOnce(&Nodes),
+) -> [Result<(), Code>; 2] {
+    not_the_holder(nodes);
+    let mut meanwhile = Some(meanwhile);
+    nodes.served_with(
+        |nodes| {
+            let files = Files::new(&nodes.here);
+            let fh = files.open(nodes.ino);
+            write(nodes, &files, fh);
+            let synced = fsync(nodes, fh, &CancelToken::new());
+            [synced, files.close(nodes.ino, fh)]
+        },
+        |nodes| match meanwhile.take() {
+            Some(meanwhile) => {
+                meanwhile(nodes);
+                match fails {
+                    true => s3_is_away(),
+                    false => Ok(()),
+                }
+            }
+            None => Ok(()),
+        },
+    )
+}
+
+/// Node 2 saves the whole file while the `fsync` waits, and no try of that has failed:
 /// the two saves overlap, and the later one's bytes are laid over the other.
 #[test]
 fn a_save_that_still_waits_is_merged_with_one_made_meanwhile() {
     let mut nodes = Nodes::new();
-    not_the_holder(&mut nodes);
-    let mut tries = 0;
-    let synced = nodes.served_with(
-        |nodes| {
-            let files = Files::new(&nodes.here);
-            let fh = files.open(nodes.ino);
-            Session::Write.run(nodes, &files, fh);
-            let synced = fsync(nodes, fh, &CancelToken::new());
-            assert_eq!(files.close(nodes.ino, fh), Ok(()));
-            synced
-        },
-        |nodes| {
-            tries += 1;
-            if tries > 1 {
-                return Ok(());
-            }
-            save_there(nodes, &newer());
-            s3_is_away()
-        },
-    );
-    assert!(tries > 1, "setup: it did not wait");
-    assert_eq!(synced, Ok(()));
+    let write = |nodes: &Nodes, files: &Files, fh| Session::Write.run(nodes, files, fh);
+    let synced = waiting(&mut nodes, false, write, |nodes| {
+        save_there(nodes, &newer());
+    });
+    assert_eq!(synced, [Ok(()); 2]);
     assert_eq!(nodes.file(), with(newer(), AT, FAILED));
+    assert!(nodes.here.meta.pending_replays().unwrap().is_empty());
+}
+
+/// The same after a try that failed: what both wrote is the newer one's.
+#[test]
+fn a_waiting_save_that_failed_once_gives_way_where_both_wrote() {
+    type Write = fn(&Nodes, &Files, Fh);
+    type Meanwhile = fn(&Nodes);
+    let write: Write = |nodes, files, fh| Session::Write.run(nodes, files, fh);
+    let append: Write = |nodes, files, fh| {
+        files.write(nodes.ino, fh, old().len() as u64, b"one more");
+    };
+    let punch: Write = |nodes, _, _| {
+        let (chunk, mode) = (
+            CHUNK as u64,
+            FallocateMode::PUNCH_HOLE | FallocateMode::KEEP_SIZE,
+        );
+        nodes
+            .here
+            .do_fallocate(nodes.ino, chunk, chunk, mode)
+            .unwrap();
+    };
+    let cases: [(&str, Write, Meanwhile); 4] = [
+        ("saved whole", write, |nodes| save_there(nodes, &newer())),
+        ("both appended", append, |nodes| {
+            nodes.write_there(old().len(), b"there");
+        }),
+        ("cut before the append", append, |nodes| {
+            nodes.there.truncate(nodes.ino, 10).unwrap();
+            nodes.there.flush_inode(nodes.ino, false).unwrap();
+        }),
+        ("written where it punched", punch, |nodes| {
+            nodes.write_there(CHUNK + 2, b"there");
+        }),
+    ];
+    for (what, write, meanwhile) in cases {
+        let mut nodes = Nodes::new();
+        let there = Mutex::new(Vec::new());
+        let synced = waiting(&mut nodes, true, write, |nodes| {
+            meanwhile(nodes);
+            *there.lock().unwrap() = nodes.file();
+        });
+        assert_eq!(synced, [Err(Code::Io), Ok(())], "{what}");
+        assert_eq!(nodes.file(), there.into_inner().unwrap(), "{what}");
+        assert_eq!(
+            nodes.here.meta.pending_replays().unwrap().len(),
+            1,
+            "{what}"
+        );
+    }
+}
+
+/// If the two can't be compared, the call fails and its save is kept, and from then on it
+/// gives way to any newer version: the close does that.
+#[test]
+fn a_waiting_save_that_cannot_be_compared_is_kept() {
+    const WHOLE: &[u8] = b"all of a chunk!!";
+    let mut nodes = Nodes::new();
+    // (Of a chunk written whole, nothing else has to be read.)
+    let write = |nodes: &Nodes, files: &Files, fh| {
+        files.write(nodes.ino, fh, CHUNK as u64, WHOLE);
+    };
+    let synced = waiting(&mut nodes, true, write, |nodes| {
+        let (hash, _) = built_on(nodes);
+        nodes.write_there(CHUNK, b"!");
+        nodes.s.cache.remove(&hash).unwrap();
+    });
+    assert_eq!(synced, [Err(Code::Io); 2]);
+    assert_eq!(nodes.file(), with(old(), CHUNK, b"!"));
+    assert_eq!(nodes.here.meta.pending_replays().unwrap().len(), 1);
+}
+
+/// And what only one of them wrote is merged, also in one chunk.
+#[test]
+fn a_waiting_save_that_failed_once_is_merged_with_other_parts() {
+    let mut nodes = Nodes::new();
+    let write = |nodes: &Nodes, files: &Files, fh| Session::Write.run(nodes, files, fh);
+    let at = AT + FAILED.len();
+    let synced = waiting(&mut nodes, true, write, |nodes| {
+        nodes.write_there(at, b"!");
+        nodes.write_there(40, b"there");
+    });
+    assert_eq!(synced, [Ok(()); 2]);
+    let there = with(with(old(), at, b"!"), 40, b"there");
+    assert_eq!(nodes.file(), with(there, AT, FAILED));
     assert!(nodes.here.meta.pending_replays().unwrap().is_empty());
 }
 

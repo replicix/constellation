@@ -485,6 +485,10 @@ pub(super) struct Failed {
     pub(super) given_up: bool,
     /// The same for what was written since a commit that is in doubt.
     given_up_since: bool,
+    /// A try to publish what the session holds has failed, though the call may still wait
+    /// and try again: it is merged only with changes of other parts of the file
+    /// ([`View::both_changed`]).
+    tried: bool,
     /// The log has said that they cannot be kept aside yet, though the file is deleted.
     told: bool,
     /// Where the file was, for a conflict copy made once it is gone.
@@ -508,6 +512,7 @@ impl Failed {
             error: None,
             given_up: false,
             given_up_since: false,
+            tried: false,
             told: false,
             place: None,
         }
@@ -765,6 +770,13 @@ impl WriteShards {
         let failed = failed.entry(ino).or_insert_with(Failed::now);
         failed.len = len;
         failed.error = Some(error);
+        failed.tried = true;
+    }
+
+    /// Whether a try to publish `ino`'s session has failed ([`Failed::tried`]).
+    pub(super) fn has_failed(&self, ino: Ino) -> bool {
+        let failed = self.failed.lock().unwrap();
+        failed.get(&ino).is_some_and(|f| f.tried)
     }
 
     /// Whether `ino`'s session is one that gives way to a newer version of the file
@@ -785,6 +797,7 @@ impl WriteShards {
     pub(super) fn landed(&self, ino: Ino) {
         if let Some(f) = self.failed.lock().unwrap().get_mut(&ino) {
             f.given_up = std::mem::take(&mut f.given_up_since);
+            f.tried = false;
         }
     }
 

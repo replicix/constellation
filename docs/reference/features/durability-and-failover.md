@@ -1231,6 +1231,10 @@ These are older, per-mount knobs that combine with the policies above:
   Until the next of these tries this node can go on reading its own old writes, if the
   connection to the other node broke while it was saving them; `status` lists the file
   all that time.
+  A call that still waits for S3, after a try that failed, gives way too if another node
+  has changed the same part of the file meanwhile, or cut it before that part: it fails
+  with `EIO`, and its version is the conflict copy. If the other node changed other
+  parts, the file then holds both changes.
   The same goes for pages of a mapping that arrive after the file was closed, and for a
   program killed while it waited ([ADR-173](../../explanation/DECISIONS.md#adr-173-a-save-that-failed-gives-way-to-a-newer-version)).
   If they
