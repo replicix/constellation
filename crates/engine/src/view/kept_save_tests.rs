@@ -178,7 +178,9 @@ fn a_kept_save_leaves_a_newer_version_alone() {
                 _ => file == newer,
             };
             let copies = nodes.here.meta.pending_replays().unwrap().len();
-            if !kept || copies != 1 {
+            // (An unmount names what would be lost, and the copy is there.)
+            let named = trigger == Trigger::Unmount && !ok;
+            if !kept || copies != 1 || named {
                 let file = String::from_utf8_lossy(&file).into_owned();
                 wrong.push(format!(
                     "{session:?}, {trigger:?}: ok {ok}, {copies} copies, {file:?}"
@@ -844,6 +846,37 @@ fn release(nodes: &Nodes, fh: Fh) {
     let cx = OpCtx::new(OpKind::Release, &caller);
     let flags = OpenFlags::WRITE | OpenFlags::READ;
     let _ = Blocking::run(|r| nodes.here.release(&cx, nodes.ino, fh, flags, None, r));
+}
+
+/// The kernel writes a page back while the last descriptor's release is at work, and
+/// node 2 saves the file: no program waits for the page, so it is not laid over that.
+#[test]
+fn a_page_that_comes_during_a_release_leaves_a_newer_version_alone() {
+    const LIMIT: Duration = Duration::from_secs(60);
+    let mut nodes = Nodes::new();
+    nodes.served(|nodes| {
+        let files = Files::new(&nodes.here);
+        let fh = files.open(nodes.ino);
+        let (published, has_published) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                super::ops::BEFORE_WRITER_GONE.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        published.send(()).unwrap();
+                        may_go_on.recv_timeout(LIMIT).unwrap();
+                    }));
+                });
+                release(nodes, fh);
+            });
+            has_published.recv_timeout(LIMIT).unwrap();
+            Session::Mapping.run(nodes, &files, fh);
+            save_there(nodes, &newer());
+            go_on.send(()).unwrap();
+        });
+    });
+    assert_eq!(nodes.file(), newer());
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
 }
 
 /// Node 1 is cut off, and its program is killed: while its `fsync` waits, or so that
