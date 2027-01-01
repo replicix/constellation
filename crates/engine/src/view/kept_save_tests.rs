@@ -1299,6 +1299,209 @@ fn a_later_change_is_not_mixed_with_a_kept_save() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A program cuts the file through the descriptor that its failed writes came through, and
+/// they give way in that. What it wrote before the new length is not in the file, so its
+/// next `fsync` or close says so. An emptied file misses nothing.
+#[test]
+fn a_cut_does_not_hide_that_the_programs_own_writes_gave_way() {
+    for (size, sync) in [(0, true), (0, false), (40, true), (40, false)] {
+        let mut nodes = Nodes::new();
+        let (hash, bytes) = built_on(&nodes);
+        nodes.served(|nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let fh = files.open(ino);
+            files.write(ino, fh, AT as u64, FAILED);
+            nodes.s.cache.remove(&hash).unwrap();
+            assert_eq!(files.fsync(ino, fh), Err(Code::Io), "setup");
+            let cache = &nodes.s.cache;
+            cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+            save_there(nodes, &newer());
+            cut(nodes, Some(fh), size).unwrap();
+            let told = if size > 0 { Err(Code::Io) } else { Ok(()) };
+            if sync {
+                assert_eq!(files.fsync(ino, fh), told, "{size}");
+                assert_eq!(files.close(ino, fh), Ok(()), "{size}");
+            } else {
+                assert_eq!(close_one(nodes, fh), told, "{size}");
+                assert_eq!(files.close(ino, fh), told, "{size}");
+            }
+        });
+        assert_eq!(nodes.file(), newer()[..size as usize], "{size}");
+        assert_eq!(
+            conflict_copy(&nodes.here),
+            with(old(), AT, FAILED),
+            "{size}"
+        );
+    }
+}
+
+/// Cuts the file through `fh`, or by its path.
+fn cut(nodes: &Nodes, fh: Option<Fh>, size: u64) -> Result<(), Code> {
+    let set = constellation_vfs::SetAttr {
+        size: Some(size),
+        ..Default::default()
+    };
+    let caller = Caller::new(0, 0, None);
+    let cx = OpCtx::new(OpKind::Setattr, &caller);
+    Blocking::run(|r| nodes.here.setattr(&cx, nodes.ino, fh, &set, r))
+        .map(drop)
+        .map_err(|e| e.code())
+}
+
+/// An open that empties the file.
+fn open_emptied(nodes: &Nodes) -> Result<(), Code> {
+    use constellation_vfs::{Name, OpenOwner};
+    let root = constellation_fs_core::types::ROOT_INO;
+    let caller = Caller::new(0, 0, None);
+    let cx = OpCtx::new(OpKind::Create, &caller);
+    let flags = OpenFlags::WRITE | OpenFlags::READ | OpenFlags::TRUNC;
+    let (f, owner) = (Name::new("f"), OpenOwner::NONE);
+    Blocking::run(|r| (nodes.here).create(&cx, root, f, 0o644, flags, owner, r))
+        .map(drop)
+        .map_err(|e| e.code())
+}
+
+/// What node 2 saves while a cut is at the sequencer.
+const NEWEST: &[u8] = b"saved while node 1's cut was at the sequencer, which refused that";
+
+/// A cut settles the kept writes first, and then the sequencer does not make it. Nothing
+/// is given up for it: the writes are in the conflict copy, or still kept if there can be
+/// none, and every descriptor is still owed the error, the one that cut too.
+#[test]
+fn a_cut_that_fails_gives_up_nothing() {
+    let refused: fn(&Nodes) -> Option<ClientReply> =
+        |_| Some(ClientReply::Outcome(MutateOutcome::Errno(Code::ReadOnly)));
+    let away: fn(&Nodes) -> Option<ClientReply> = |_| Some(ClientReply::InDoubt);
+    let newest: fn(&Nodes) -> Option<ClientReply> = |nodes| {
+        save_there(nodes, NEWEST);
+        Some(ClientReply::InDoubt)
+    };
+    for (fails, newest) in [(refused, false), (away, false), (newest, true)] {
+        for case in 0..16 {
+            // (A file that is opened for it is emptied.)
+            let (size, by) = ([0, 40][case & 1], case >> 1 & 3);
+            let readable = case & 8 != 0;
+            if by == 3 && size > 0 {
+                continue;
+            }
+            let what = format!("newest {newest}, size {size}, by {by}, readable {readable}");
+            let mut nodes = Nodes::new();
+            nodes.ask_another();
+            let (hash, bytes) = built_on(&nodes);
+            let cache = nodes.s.cache.clone();
+            let again = || cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+            nodes.served(|nodes| {
+                let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+                let (own, other) = (files.open(ino), files.open(ino));
+                files.write(ino, own, AT as u64, FAILED);
+                cache.remove(&hash).unwrap();
+                assert_eq!(files.fsync(ino, own), Err(Code::Io), "{what}: setup");
+                if readable {
+                    again();
+                    save_there(nodes, &newer());
+                }
+                *nodes.at_a_cut.lock().unwrap() = Some(fails);
+                let cut = match by {
+                    0 => cut(nodes, None, size),
+                    1 => cut(nodes, Some(own), size),
+                    2 => cut(nodes, Some(other), size),
+                    _ => open_emptied(nodes),
+                };
+                assert!(cut.is_err(), "{what}");
+                *nodes.at_a_cut.lock().unwrap() = None;
+                let copies = nodes.here.meta.pending_replays().unwrap().len();
+                assert_eq!(copies, usize::from(readable), "{what}");
+                assert_eq!(nodes.here.writes.has_session(ino), !readable, "{what}");
+                assert_eq!(nodes.here.failed_count(), u64::from(!readable), "{what}");
+                for fh in [own, other] {
+                    assert_eq!(files.fsync(ino, fh), Err(Code::Io), "{what}");
+                }
+                if !readable {
+                    again();
+                    let reached = newest && size == 0;
+                    let told = if reached { Err(Code::Io) } else { Ok(()) };
+                    assert_eq!(files.fsync(ino, own), told, "{what}: readable again");
+                }
+            });
+            let failed = with(old(), AT, FAILED);
+            // (A cut to a length is not even asked for while the writes are kept.)
+            let wanted = match (readable, newest && (readable || size == 0)) {
+                (_, true) => (NEWEST.to_vec(), true),
+                (true, false) => (newer(), true),
+                (false, false) => (failed.clone(), false),
+            };
+            assert_eq!(nodes.file(), wanted.0, "{what}");
+            if wanted.1 {
+                assert_eq!(conflict_copy(&nodes.here), failed, "{what}");
+            }
+        }
+    }
+}
+
+/// The sequencer makes the cut, and its answer is lost: the kept writes that it was to get
+/// rid of are not laid over the emptied file later.
+#[test]
+fn kept_writes_do_not_come_back_over_a_cut_whose_answer_was_lost() {
+    let mut nodes = Nodes::new();
+    nodes.ask_another();
+    let (hash, bytes) = built_on(&nodes);
+    nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let fh = files.open(ino);
+        files.write(ino, fh, AT as u64, FAILED);
+        nodes.s.cache.remove(&hash).unwrap();
+        assert_eq!(files.fsync(ino, fh), Err(Code::Io), "setup");
+        *nodes.at_a_cut.lock().unwrap() = Some(|nodes| {
+            nodes.there.truncate(nodes.ino, 0).unwrap();
+            nodes.there.flush_inode(nodes.ino, false).unwrap();
+            Some(ClientReply::InDoubt)
+        });
+        assert!(cut(nodes, Some(fh), 0).is_err());
+        let cache = &nodes.s.cache;
+        cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+        assert_eq!(files.fsync(ino, fh), Err(Code::Io));
+    });
+    assert_eq!(nodes.file(), b"");
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// A cut clears the error of writes that gave way for it, and no other: not that of writes
+/// that were discarded because their lock had ended, here while the cut settles them, or
+/// while it is at the sequencer.
+#[test]
+fn a_cut_does_not_clear_the_error_of_a_lock_that_ended() {
+    for (size, meanwhile) in [(0, false), (0, true), (40, false), (40, true)] {
+        let what = format!("{size}, meanwhile {meanwhile}");
+        let mut nodes = Nodes::new();
+        nodes.ask_another();
+        let (hash, bytes) = built_on(&nodes);
+        nodes.served(|nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let (fh, other) = (files.open(ino), files.open(ino));
+            files.write(ino, fh, AT as u64, FAILED);
+            nodes.s.cache.remove(&hash).unwrap();
+            assert_eq!(files.fsync(ino, fh), Err(Code::Io), "{what}: setup");
+            let cache = &nodes.s.cache;
+            cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+            if meanwhile {
+                save_there(nodes, &newer());
+                *nodes.at_a_cut.lock().unwrap() = Some(|nodes| {
+                    nodes.here.meta.locks().note_discard(nodes.ino);
+                    None
+                });
+            } else {
+                let mut writes = nodes.here.writes.lock(ino);
+                writes.get_mut(&ino).unwrap().under = Some(Default::default());
+            }
+            assert_eq!(cut(nodes, Some(other), size), Ok(()), "{what}");
+            for fh in [fh, other] {
+                assert_eq!(files.fsync(ino, fh), Err(Code::Io), "{what}");
+                assert_eq!(files.fsync(ino, fh), Ok(()), "{what}: again");
+            }
+        });
+    }
+}
+
 /// The ways to cut a file: through a descriptor (above), by its path, and by an open that
 /// asks for it.
 #[test]

@@ -26,6 +26,23 @@ pub(super) fn gives_way(reason: &str) -> bool {
     [NEWER_VERSION, REMOVED, CUT_SINCE].contains(&reason)
 }
 
+/// What a truncate has found of writes that are given up ([`View::settle_before_cut`]).
+/// It gives up nothing more before it is made.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Settled {
+    /// There are none left. If they gave way for it: the file's error events before that
+    /// and of it ([`KEPT_ASIDE`]). Writes that were discarded, as for a lock, are not that.
+    GaveWay(Option<(u64, u64)>),
+    /// They can neither be published nor be kept aside. They go with the cut.
+    Left,
+}
+
+impl Default for Settled {
+    fn default() -> Self {
+        Self::GaveWay(None)
+    }
+}
+
 /// Another node's change of a file's content.
 struct Saved {
     ino: Ino,
@@ -293,34 +310,25 @@ impl View {
     /// may have to give way, and the cut would go with them, while what the program
     /// writes after it would be laid over the newer version. One try to publish them, or
     /// they are kept aside as they are. `Err`: neither, and nothing may be cut.
-    pub(super) fn settle_before_cut(&self, ino: Ino, size: u64) -> Result<(), Code> {
+    pub(super) fn settle_before_cut(&self, ino: Ino, size: u64) -> Result<Settled, Code> {
         KEPT_ASIDE.take();
         let Err(error) = self.flush_inode(ino, false) else {
-            return Ok(());
+            return Ok(Settled::default());
         };
-        if KEPT_ASIDE.take() {
-            return Ok(());
+        let gave_way = KEPT_ASIDE.take();
+        if gave_way.is_some() {
+            return Ok(Settled::GaveWay(gave_way));
         }
         // (By its path alone the file is not cut then, as with any unpublished writes.)
         if !self.writers.lock().unwrap().contains_key(&ino) {
             return Err(error);
         }
-        if self.keep_aside(ino, CUT_SINCE).is_ok() {
-            return Ok(());
+        match self.keep_aside(ino, CUT_SINCE) {
+            Ok(()) => Ok(Settled::GaveWay(KEPT_ASIDE.take())),
+            Err(_) if size > 0 => Err(error),
+            // Emptying the file is how a program gets rid of writes that nothing can read.
+            Err(_) => Ok(Settled::Left),
         }
-        if size > 0 {
-            return Err(error);
-        }
-        // Emptying the file is how a program gets rid of writes that nothing can read.
-        tracing::warn!(
-            ino,
-            path = self.path_below_view_root(ino),
-            %error,
-            "dropped the unpublished writes of a file that was emptied: they could neither be \
-             published nor be kept as a conflict copy"
-        );
-        self.drop_writes(ino);
-        Ok(())
     }
 
     /// `ino`'s session goes into a conflict copy. `Err`: there is none, and the session

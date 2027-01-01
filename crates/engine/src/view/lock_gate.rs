@@ -668,13 +668,19 @@ impl View {
         current != 0 && self.handles.take_error(fh, ino, current)
     }
 
-    /// Writes that had failed before were kept aside for a cut through `fh`, which
-    /// succeeds: it does not owe its program an error for that. One it owed by `told` it
-    /// still owes.
-    pub(super) fn caught_up(&self, fh: constellation_vfs::Fh, ino: Ino, told: u64) {
-        let current = self.meta.locks().error_seq(ino);
-        if current != told && self.handles.has_seen(fh, told) {
-            self.handles.mark_seen(fh, current);
+    /// The file is cut to `size` through `fh`. Kept writes gave way for that, which was
+    /// the error `event`, after `before` ([`super::give_way::Settled`]): `fh` does not owe
+    /// its program that one, unless what the program itself wrote before the new length is
+    /// not in the file now. An error that it owed by then, or owes since, it still owes.
+    pub(super) fn caught_up(
+        &self,
+        fh: constellation_vfs::Fh,
+        size: u64,
+        (before, event): (u64, u64),
+    ) {
+        let own_lost = size > 0 && self.handles.has_given_way(fh);
+        if !own_lost && self.handles.has_seen(fh, before) {
+            self.handles.mark_seen(fh, event);
             self.handles.take_given_way(fh);
         }
     }

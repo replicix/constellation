@@ -573,6 +573,7 @@ impl Vfs for View {
             self.atime.purge(ino);
         }
         let mut truncating = None;
+        let mut settled = give_way::Settled::default();
         if let Some(new_size) = set.size {
             // truncate(2): `EISDIR` for a directory, `EINVAL` for anything
             // else that is not a regular file (the kernel checks this
@@ -611,15 +612,12 @@ impl Vfs for View {
                 r.done(self.ino_err(ino, code));
                 return;
             }
-            let told = self.meta.locks().error_seq(ino);
             let begun =
                 self.lock_and_begin_truncate(file, new_size, cx.deadline, &mut waiter!(cx, r));
-            if let (Some(fh), Ok(_)) = (fh_of_setattr, &begun) {
-                self.caught_up(fh, ino, told);
-            }
             match begun {
                 // The sequencer cuts it, with no lock held meanwhile.
                 Ok((_, Some(begun), of_scratch)) => {
+                    settled = begun.settled;
                     (truncating, private) = (Some(begun), Some(of_scratch));
                 }
                 // Cut here, once the other attributes are set (nothing can
@@ -725,7 +723,14 @@ impl Vfs for View {
             self.current_attr(ino)?.ok_or(Code::NotFound)
         });
         match result {
-            Ok(attr) => r.done(Ok(self.attr_out(&attr))),
+            Ok(attr) => {
+                if let (Some(fh), Some(size), give_way::Settled::GaveWay(Some(events))) =
+                    (fh_of_setattr, set.size, settled)
+                {
+                    self.caught_up(fh, size, events);
+                }
+                r.done(Ok(self.attr_out(&attr)))
+            }
             Err(error) => r.done(self.ino_err(ino, error)),
         }
     }
@@ -2279,7 +2284,7 @@ impl Vfs for View {
             }
             // (Looked at again: what the call waited for may have been refused
             // meanwhile. The barrier reports that to one description only.)
-            (_, gave_way) if owed || gave_way || view.takes_error(ino, fh) => Err(Code::Io),
+            (_, gave_way) if view.takes_error(ino, fh) || owed || gave_way => Err(Code::Io),
             (result, _) => result,
         };
         let finish =

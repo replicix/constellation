@@ -6942,10 +6942,15 @@ impl LockTables {
     /// event's sequence number (what a description that is told now
     /// records as seen).
     pub fn note_discard(&self, ino: u64) -> u64 {
+        self.note_discard_after(ino).1
+    }
+
+    /// [`Self::note_discard`], and the event before it (0: none).
+    pub fn note_discard_after(&self, ino: u64) -> (u64, u64) {
         let mut g = self.lock();
         let seq = self.error_events.fetch_add(1, Ordering::Relaxed) + 1;
-        g.errors.insert(ino, seq);
-        seq
+        let before = g.errors.insert(ino, seq);
+        (before.unwrap_or(0), seq)
     }
 
     /// The sequence number of `ino`'s latest discard error event (0:

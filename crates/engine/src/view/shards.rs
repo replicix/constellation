@@ -880,7 +880,8 @@ pub(super) struct FlushFail {
 
 /// The files whose truncate the sequencer has not answered yet
 /// ([`View::begin_truncate`]). They have no write session, and get none
-/// before the answer: there is nothing to undo when it is a refusal.
+/// before the answer: there is nothing to undo when it is a refusal. (Or one that is
+/// not published before it, [`give_way::Settled::Left`].)
 #[derive(Default)]
 pub(super) struct Truncates {
     inodes: Mutex<HashSet<Ino>>,
@@ -891,12 +892,16 @@ pub(super) struct Truncates {
 impl Truncates {
     /// Under the inode's operation lock, which orders it with
     /// [`Self::running`].
-    fn begin(&self, ino: Ino) -> Truncating<'_> {
+    fn begin(&self, ino: Ino, settled: give_way::Settled) -> Truncating<'_> {
         let new = self.inodes.lock().unwrap().insert(ino);
         debug_assert!(new, "one truncate of a file at a time");
         self.count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Truncating { of: self, ino }
+        Truncating {
+            of: self,
+            ino,
+            settled,
+        }
     }
 
     pub(super) fn running(&self, ino: Ino) -> bool {
@@ -909,6 +914,7 @@ impl Truncates {
 pub(super) struct Truncating<'a> {
     of: &'a Truncates,
     ino: Ino,
+    pub(super) settled: give_way::Settled,
 }
 
 impl Drop for Truncating<'_> {
@@ -995,24 +1001,27 @@ impl View {
             writes.get(&ino).is_some_and(|ws| !ws.changed_nothing())
         };
         let private = matches!(self.meta.scratch_getattr(ino), Ok(Some(_)));
+        let mut settled = give_way::Settled::default();
         if unpublished(ino) && self.writes.is_given_up(ino) && !private {
-            self.settle_before_cut(ino, size)?;
+            settled = self.settle_before_cut(ino, size)?;
         } else if unpublished(ino) && !self.writers.lock().unwrap().contains_key(&ino) {
             // No close will come that publishes the cut (one that could only
             // read publishes nothing).
             self.flush_inode(ino, false)?;
         }
-        if unpublished(ino) {
-            return Ok(None);
+        if settled != give_way::Settled::Left {
+            if unpublished(ino) {
+                return Ok(None);
+            }
+            // (What a refused first write left holds nothing.)
+            self.drop_writes(ino);
         }
-        // (What a refused first write left holds nothing.)
-        self.drop_writes(ino);
         // Its token is the one of a lock that is still good here: a grant that
         // comes while the sequencer is asked is not taken for it.
         crate::locks::current_tag_for(|| vec![ino])?;
         self.stage_under(ino, None, WrittenBy::Program)?;
         self.quota_check(ino, size)?;
-        Ok(Some(self.truncates.begin(ino)))
+        Ok(Some(self.truncates.begin(ino, settled)))
     }
 
     /// The sequencer has made `ino` `size` long: `ino`'s record here says so,
@@ -1034,7 +1043,7 @@ impl View {
         size: u64,
     ) -> Result<(), Code> {
         let _op = self.inode_ops.lock(ino);
-        drop(truncating);
+        self.drop_cut_writes(truncating);
         // (Gone since: nothing to make longer.)
         if self.meta.getattr(ino).map_err(|e| e.code())?.is_none() {
             return Ok(());
@@ -1056,6 +1065,19 @@ impl View {
         };
         self.drop_writes(ino);
         published
+    }
+
+    /// The truncate is made, and ends. Writes that were left to it go.
+    fn drop_cut_writes(&self, truncating: Truncating<'_>) {
+        let ino = truncating.ino;
+        if truncating.settled == give_way::Settled::Left && self.drop_writes(ino) {
+            tracing::warn!(
+                ino,
+                path = self.path_below_view_root(ino),
+                "dropped the unpublished writes of a file that was emptied: they could neither \
+                 be published nor be kept as a conflict copy"
+            );
+        }
     }
 
     /// A session that makes `manifest` as long as the record of `ino`.
@@ -1226,7 +1248,7 @@ impl View {
         size: u64,
     ) -> Result<(), Code> {
         let _op = self.inode_ops.lock(ino);
-        drop(truncating);
+        self.drop_cut_writes(truncating);
         self.cut(FileRef::exact(ino), size)
     }
 }

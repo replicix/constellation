@@ -32,6 +32,9 @@ pub(super) struct Nodes {
     /// The closer's signal ends its wait for the lock token, under these locks.
     interrupted: Option<Arc<crate::locks::ClusterLocks>>,
     asked: Mutex<HashSet<Rid>>,
+    /// Called for each truncate that the sequencer is asked for: its answer, if it does not
+    /// make it.
+    pub(super) at_a_cut: Mutex<Option<fn(&Self) -> Option<ClientReply>>>,
     /// Node 1 loses its lease while it waits for its answer to be durable.
     deposed_at_the_answer: bool,
 }
@@ -75,10 +78,10 @@ pub(super) fn sequencer(s: &Shared, op: &MutateOp, rid: Rid) -> ClientReply {
 }
 
 /// What `program` answers, with the other end of its view's `SyncHandle` served:
-/// `upload` says whether the chunks are in S3, and `s` is the sequencer's.
+/// `upload` says whether the chunks are in S3, and `answer` is the sequencer's.
 pub(super) fn serve<T: Send>(
     core: &mut tokio::sync::mpsc::UnboundedReceiver<SyncRequest>,
-    s: &Shared,
+    mut answer: impl FnMut(&MutateOp, Rid) -> ClientReply,
     program: impl FnOnce() -> T + Send,
     mut upload: impl FnMut() -> Result<(), crate::sync::SyncFailure>,
 ) -> T {
@@ -91,7 +94,7 @@ pub(super) fn serve<T: Send>(
                     let _ = reply.send(upload());
                 }
                 Ok(SyncRequest::Submit { op, rid, reply, .. }) => {
-                    let _ = reply.send(sequencer(s, &op, rid));
+                    let _ = reply.send(answer(&op, rid));
                 }
                 Ok(_) => {}
                 Err(_) if program.is_finished() => break,
@@ -128,8 +131,15 @@ impl Nodes {
             core,
             interrupted: None,
             asked: Mutex::default(),
+            at_a_cut: Mutex::default(),
             deposed_at_the_answer: false,
         }
+    }
+
+    /// Another node is the sequencer from now on: node 1 asks it.
+    pub(super) fn ask_another(&mut self) {
+        let sync = self.here.sync.as_mut().unwrap();
+        sync.lease = Arc::new(crate::lease::LeaseView::default());
     }
 
     pub(super) fn write_there(&self, at: usize, data: &[u8]) {
@@ -243,7 +253,13 @@ impl Nodes {
     ) -> T {
         let mut core = std::mem::replace(&mut self.core, tokio::sync::mpsc::unbounded_channel().1);
         let nodes = &*self;
-        let answered = serve(&mut core, &nodes.s, move || op(nodes), || upload(nodes));
+        let answer = |op: &MutateOp, rid| {
+            let cuts = matches!(op, MutateOp::Setattr { size: Some(_), .. });
+            let hook = nodes.at_a_cut.lock().unwrap().filter(|_| cuts);
+            hook.and_then(|hook| hook(nodes))
+                .unwrap_or_else(|| sequencer(&nodes.s, op, rid))
+        };
+        let answered = serve(&mut core, answer, move || op(nodes), || upload(nodes));
         self.core = core;
         answered
     }

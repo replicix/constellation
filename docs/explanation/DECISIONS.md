@@ -13835,10 +13835,16 @@ old writes. `status` lists the file all that time.
   are, although perhaps nobody has saved anything newer. Then the sequencer makes the
   truncate. Joined, the two gave way together, and what the program wrote next was laid
   over the newer version without the truncate. A shell's `>` does just that: it closes a
-  duplicated descriptor after the truncate and before the write.
-- If no copy can be made either, because a chunk cannot be read, a truncate to 0 through a
-  descriptor drops the writes, which is the way to get rid of them, and the log names the
-  file. To another length it fails with `EIO` and cuts nothing. By its path alone the file
+  duplicated descriptor after the truncate and before the write. Writes that came through
+  the descriptor that cuts are still owed their `EIO` then, unless the file is emptied:
+  what they put before the new length is not in the file.
+- The truncate gives up nothing before the sequencer has made it. If it fails, writes that
+  were left to it are still kept, and nobody's `EIO` is cleared. A conflict copy made for
+  it stays. Only the error of writes that gave way for the truncate is cleared by it, never
+  that of writes discarded for a lock.
+- If no copy can be made either, because a chunk cannot be read, a truncate to 0 while a
+  descriptor can write drops the writes, which is the way to get rid of them, and the log
+  names the file. To another length it fails with `EIO` and cuts nothing. By its path alone the file
   is not cut while the writes can neither be published nor give way, as before.
 - A write without a truncate joins them, and they are published or give way together, with
   `EIO`. Settling them at each open for writing would make the open wait for S3.

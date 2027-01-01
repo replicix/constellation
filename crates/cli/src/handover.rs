@@ -160,8 +160,8 @@ use std::time::Duration;
 /// Changes in place since the rule: plan 40 R2 (`MountHandoff::refs`, the
 /// kernel's lookup counts) and R3b (`HandleTableSnapshot::listing`, the
 /// open directory streams and the listing hints they pin), and
-/// `MountHandoff::owner` (which mount is the view's own; it replaced `foreign`). The first
-/// `daemon --upgrade` across each is a remount.
+/// `MountHandoff::owner` (which mount is the view's own; it replaced `foreign`), and
+/// ADR-173's `OpenHandle::gave_way`. The first `daemon --upgrade` across each is a remount.
 pub const HANDOVER_VERSION: u32 = 6;
 
 /// `daemon.lock`'s descriptor (held for the process's life; handed on).
@@ -1986,6 +1986,38 @@ mod tests {
         assert!(format!("{err:#}").contains("listing"), "{err:#}");
         let (exe, body) = unread_rollback(&text).unwrap();
         assert_eq!(exe, 9, "the previous executable");
+        let back: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(back["is_rollback"], true);
+    }
+
+    /// ADR-173: an open file whose writes went into a conflict copy stays one across the
+    /// `exec`. An image written before that does not say it: back to its writer.
+    #[test]
+    fn a_handoff_that_does_not_say_what_gave_way_rolls_back_to_its_writer() {
+        let handle = constellation_engine::view::OpenHandle {
+            ino: 5,
+            seen: 1,
+            write: true,
+            sync: false,
+            gave_way: true,
+        };
+        let mut m = mount(Vec::new());
+        m.view.handles.handles = vec![(3, handle)];
+        let mut sent = handoff();
+        sent.mounts.push(m);
+        let got = read_handoff(write_handoff(&sent).unwrap()).unwrap();
+        assert_eq!(got.mounts[0].view.handles.handles, vec![(3, handle)]);
+
+        let mut old: serde_json::Value = serde_json::to_value(&sent).unwrap();
+        old["mounts"][0]["view"]["handles"]["handles"][0][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("gave_way")
+            .expect("an open file has the field");
+        let text = old.to_string();
+        let err = read_handoff(write_memfd(text.as_bytes()).unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("gave_way"), "{err:#}");
+        let (_, body) = unread_rollback(&text).unwrap();
         let back: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(back["is_rollback"], true);
     }

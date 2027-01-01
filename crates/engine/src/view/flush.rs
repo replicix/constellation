@@ -1205,6 +1205,11 @@ impl View {
         // and `lookup`) so the compose and the commit — a forward — run
         // with no shard held (EC2 finding 1).
         let _op = self.inode_ops.lock(ino);
+        // (These could be neither published nor kept aside a moment ago, and go once the
+        // truncate is made.)
+        if self.truncates.running(ino) && self.writes.has_session(ino) {
+            return Err(Code::Io);
+        }
         let Some(ws) = self.writes.detach(ino) else {
             return Ok(Some(false));
         };
@@ -1455,7 +1460,7 @@ impl View {
                 .and_then(|_| self.publish_inode(ino, false).map(|_drain| ()))
                 .or_else(|error| match error {
                     // Not lost: this node's disk has them, as a conflict copy.
-                    _ if KEPT_ASIDE.take() => Ok(()),
+                    _ if KEPT_ASIDE.take().is_some() => Ok(()),
                     Code::Stale if self.unlinked(ino) => Ok(()),
                     error => Err(error),
                 })
@@ -2549,8 +2554,10 @@ struct RefusedCommit {
 thread_local! {
     static REFUSED_COMMIT: std::cell::RefCell<Option<RefusedCommit>> =
         const { std::cell::RefCell::new(None) };
-    /// A session was ended for a conflict copy because it gave way ([`give_way`]).
-    pub(super) static KEPT_ASIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A session was ended for a conflict copy because it gave way ([`give_way`]): the
+    /// file's error event before that (0: none), and the one of it.
+    pub(super) static KEPT_ASIDE: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl View {
@@ -2587,7 +2594,6 @@ impl View {
         ws.staging.discard();
         self.retire_writes(ino, Retired::Uncommitted);
         if kept {
-            KEPT_ASIDE.set(give_way::gives_way(reason));
             if give_way::gives_way(reason) {
                 self.handles.gave_way(&ws.written_by);
             }
@@ -2608,7 +2614,8 @@ impl View {
                  has ended, and no conflict copy could be queued (EIO)"
             );
         }
-        self.meta.locks().note_discard(ino);
+        let events = self.meta.locks().note_discard_after(ino);
+        KEPT_ASIDE.set((kept && give_way::gives_way(reason)).then_some(events));
         errno
     }
 

@@ -3,7 +3,7 @@
 //! all, and how a user gets rid of them.
 
 use super::chunk_image_tests::{pattern, read_all, shared, view, Shared};
-use super::commit_doubt_tests::serve;
+use super::commit_doubt_tests::{sequencer, serve};
 use super::durable_ack_tests::holder_fs;
 use super::staged_damage_tests::Files;
 use super::*;
@@ -53,7 +53,8 @@ fn left_with_a_sequencer(test: impl FnOnce(&Left) + Send) {
     let session = left.s.meta.session();
     session.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
     let left = &left;
-    serve(&mut core, &left.s, || test(left), || Ok(()));
+    let answer = |op: &_, rid| sequencer(&left.s, op, rid);
+    serve(&mut core, answer, || test(left), || Ok(()));
 }
 
 fn publish_left(fs: &View) -> Vec<String> {
