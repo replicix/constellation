@@ -89767,9 +89767,9 @@ mod await_retry {
 
     /// R6: after the settle, the dependents run as today. Here: this node's
     /// own acknowledged rename of the name the dropped rename was to make
-    /// is refused (the name never came to be) — a conflict copy, the
-    /// lone branch's rule for an acknowledged own op — and its create of
-    /// the name, behind it, succeeds on the state without the dropped row.
+    /// is refused (the name never came to be) and listed — a rename has no
+    /// file to copy — and its create of the name, behind it, succeeds on the
+    /// state without the dropped row.
     #[test]
     fn after_the_settle_the_dependents_run_as_before() {
         let (mut h, broken) = holder_with_a_seed();
@@ -89808,15 +89808,12 @@ mod await_retry {
             out.extend(h.archive_lands());
         }
         assert_eq!(h.core.stats.await_retry_settled, 1);
-        // (The seed's copy is in flight, so this one waits its turn: it is
-        // recorded as refused and queued for its copy.)
-        let refused = h.meta.pending_replays().unwrap();
+        let listed = h.meta.replays_set_aside().unwrap();
         assert!(
-            refused.iter().any(|q| q.rid == d
-                && q.refused
-                    .as_ref()
-                    .is_some_and(|r| r.reason.contains("refused"))),
-            "the refused rename of an acknowledged own op is a conflict copy: {refused:?} {out:?}"
+            listed
+                .iter()
+                .any(|(rid, _, r)| *rid == d && r.reason.contains("refused")),
+            "the refused rename of an acknowledged own op is listed: {listed:?} {out:?}"
         );
         assert_eq!(h.core.stats.replay_conflicts, 1);
         assert!(
