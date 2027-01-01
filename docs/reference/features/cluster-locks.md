@@ -990,7 +990,7 @@ written under it. So the check also happens where the write is recorded
 - **Data names the grant it was written under.** A file's unpublished
   writes remember the grant held on the file when they were written
   (by any write while one is held, locked or not). Whoever publishes them
-  later (a close, `fsync`, `syncfs`, the release's flush), and whatever
+  later (a close, `fsync`, a suspend, the release's flush), and whatever
   locks are left by then, the commit names that grant: if it lapsed while
   the commit was on its way, the commit is refused where it lands. Data
   whose grant is no longer held is discarded (`EIO` at the next close or

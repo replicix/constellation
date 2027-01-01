@@ -3,7 +3,7 @@
 //! commits a write session's manifest (locally, or forwarded with rebase).
 
 use super::commit_doubt::{Commit, Settled};
-use super::shards::Failed;
+use super::shards::{Failed, Place};
 use super::*;
 use crate::recovery::conflict_name_for_path;
 use constellation_control::proto::types::UnpublishedFile;
@@ -669,6 +669,7 @@ impl View {
                 own_cut: None,
                 only_longer: false,
                 base: Some(manifest.clone()),
+                base_is_own: false,
                 sealed: HashMap::new(),
                 sealed_names: HashMap::new(),
                 enrolling: Mutex::default(),
@@ -1233,11 +1234,13 @@ impl View {
             // Reads of it answered `EIO` already: so does this.
             let damaged = ws.staging.is_damaged();
             self.writes.reattach(ino, ws);
-            return if damaged {
-                Err(Code::Io)
-            } else {
-                Ok(Some(false))
-            };
+            if damaged {
+                return Err(Code::Io);
+            }
+            if !self.opens.lock().unwrap().contains_key(&ino) {
+                self.keep_removed(ino)?;
+            }
+            return Ok(Some(false));
         }
         constellation_vfs::watch::stage("flush: compose and commit");
         // ADR-91 (M2 option A, N2): here, whoever publishes (a close, an
@@ -1300,43 +1303,7 @@ impl View {
                 // have written since: they become a conflict copy beside
                 // it (`.constellation-conflict/`, the replay drain's), and
                 // every open description reports `EIO` once.
-                let refused = REFUSED_COMMIT.with(|r| r.borrow_mut().take());
-                let mut ws = *ws;
-                let kept = match refused {
-                    Some(c) if c.ino == ino => self.keep_refused_commit(c),
-                    _ => false,
-                };
-                if !kept {
-                    let enrolled: Vec<u64> = ws.enrolled.iter().copied().collect();
-                    for idx in enrolled {
-                        if let Err(error) = self.unseal(&mut ws, ino, idx) {
-                            tracing::warn!(ino, idx, %error, "withdrawing a discarded chunk's upload claim failed");
-                        }
-                    }
-                }
-                ws.staging.discard();
-                self.retire_writes(ino, Retired::Uncommitted);
-                if kept {
-                    tracing::warn!(
-                        target: "constellation::locks",
-                        ino,
-                        "writes whose commit was refused (the lock grant they were made under has ended), \
-                         whose earlier commit nobody can tell the outcome of any more, or with a truncate that may be \
-                         older or newer than what another node wrote past it, are kept as a \
-                         conflict copy, not published into the file (EIO)"
-                    );
-                } else {
-                    tracing::error!(
-                        target: "constellation::locks",
-                        ino,
-                        "discarded writes whose commit was refused: the lock grant they were made under \
-                         has ended, and no conflict copy could be queued (EIO)"
-                    );
-                }
-                if let Some(l) = self.cluster_locks() {
-                    l.note_discard(ino);
-                }
-                Err(errno)
+                Err(self.end_refused(ino, *ws, errno))
             }
             Err(FlushFail {
                 errno,
@@ -1345,7 +1312,7 @@ impl View {
             }) => {
                 self.writes.note_failed(ino, ws.file_len, errno);
                 self.writes.reattach(ino, *ws);
-                // (A `syncfs`' or a handover's flush: no close will come.)
+                // (A suspend's or a handover's flush: no close will come.)
                 self.drop_damaged_if_closed(ino);
                 if errno == Code::NotFound {
                     // Unlinked by another node between the check above
@@ -1475,6 +1442,7 @@ impl View {
         let mut left = Vec::new();
         let mut progress = Instant::now();
         for ino in self.writes.pending_inos() {
+            KEPT_ASIDE.take();
             let published = if progress.elapsed() >= stall {
                 Err(Code::TimedOut)
             } else {
@@ -1483,14 +1451,25 @@ impl View {
                     constellation_vfs::Fh(0),
                     &mut super::lock_gate::Waiter::cancel(None),
                 )
-                .and_then(|_| self.publish_inode(ino, false))
+                .and_then(|_| self.publish_inode(ino, false).map(|_drain| ()))
+                .or_else(|error| match error {
+                    // Not lost: this node's disk has them, as a conflict copy.
+                    _ if KEPT_ASIDE.take() => Ok(()),
+                    Code::Stale if self.unlinked(ino) => Ok(()),
+                    error => Err(error),
+                })
+                .and_then(|()| match self.unlinked(ino) {
+                    true => self.keep_removed(ino),
+                    false => Ok(()),
+                })
             };
             match published {
                 Ok(_) => progress = Instant::now(),
-                Err(Code::Stale) if self.unlinked(ino) => progress = Instant::now(),
                 Err(error) => {
-                    self.writes.note_left(ino, error);
-                    left.push(format!("{} ({error})", self.path_below_view_root(ino)));
+                    self.note_left(ino, error);
+                    let path = self.place_of(ino).map(|place| place.path);
+                    let path = path.unwrap_or_else(|| self.path_below_view_root(ino));
+                    left.push(format!("{path} ({error})"));
                 }
             }
         }
@@ -1506,7 +1485,8 @@ impl View {
             .collect()
     }
 
-    /// The files with writes that a flush, a close or an `fsync` could not publish.
+    /// The files with writes that a flush, a close or an `fsync` could not publish,
+    /// or that arrived with nobody left to publish them.
     fn failed(&self) -> impl Iterator<Item = (Ino, Failed)> + '_ {
         let files = self.writes.failed().into_iter();
         files.filter(|(ino, _)| !self.unlinked(*ino))
@@ -1524,20 +1504,25 @@ impl View {
                 .unwrap_or_else(|| format!("ino-{ino}")),
             size: failed.len,
             since_unix_s: failed.since_s,
-            error: failed.error.to_string(),
+            error: failed.error.map_or_else(
+                || "the file was closed when they arrived".into(),
+                |error| error.to_string(),
+            ),
         };
         self.failed().take(most).map(file).collect()
     }
 
     /// The last close of `ino` left its writes unpublished: said by its path.
-    /// They stay for the next `syncfs`, close or unmount.
+    /// They stay for the next `fsync`, close or unmount.
     pub(super) fn note_left_unpublished(&self, ino: Ino) {
         if self.writes.has_changes(ino) && !self.unlinked(ino) {
             tracing::error!(
                 ino,
                 path = %self.path_below_view_root(ino),
                 "the last close of a file could not publish its writes; this node keeps them and \
-                 tries again at a syncfs, the file's next close and the unmount"
+                 tries again at the file's next fsync or close, a suspend and the unmount, unless \
+                 another node has saved a newer version by then: that one stays, and these go \
+                 into a conflict copy"
             );
         }
     }
@@ -1581,7 +1566,9 @@ impl View {
         {
             return;
         }
-        self.drop_writes(ino);
+        if self.keep_removed(ino).is_ok() {
+            self.drop_writes(ino);
+        }
     }
 
     /// Drop `ino`'s write session if the disk lost bytes of it and no
@@ -2361,6 +2348,7 @@ impl View {
         // length it found would bring the cut part back as zeros.
         let mut file_len = ws.file_len;
         let mut cut_meanwhile = false;
+        let mut given_up = None;
         for attempt in 1..=MANIFEST_COMMIT_ATTEMPTS {
             let done = attempt_commit(&base, &manifest_bytes, file_len, &dirty_hashes);
             let commit = Commit {
@@ -2394,6 +2382,13 @@ impl View {
                 // The content is newer than the truncate, whatever its
                 // length: nothing of this session is left to publish.
                 return Ok(commit);
+            }
+            // ADR-173. (Asked at the first conflict: `commit` has the session over
+            // its own base then.)
+            if *given_up.get_or_insert_with(|| self.writes.is_given_up(ino)) {
+                crate::locks::note_lapsed();
+                self.refuse_commit(ino, &commit, give_way::NEWER_VERSION);
+                return Err(Code::Io);
             }
             // `None` means whichever node executed the mutation was us,
             // so our own replica already holds the authoritative image.
@@ -2550,9 +2545,66 @@ struct RefusedCommit {
 thread_local! {
     static REFUSED_COMMIT: std::cell::RefCell<Option<RefusedCommit>> =
         const { std::cell::RefCell::new(None) };
+    /// A session was ended for a conflict copy because it gave way ([`give_way`]).
+    static KEPT_ASIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl View {
+    /// `ws` is not to be published ([`Self::refuse_commit`] has why): its content goes
+    /// into a conflict copy, and every open description reports `EIO` once. The
+    /// session ends with that. One that only gives way stays if no copy can be
+    /// queued; one that may not be published at all is discarded then.
+    pub(super) fn end_refused(&self, ino: Ino, mut ws: WriteState, errno: Code) -> Code {
+        let refused = REFUSED_COMMIT.with(|r| r.borrow_mut().take());
+        let refused = refused.filter(|c| c.ino == ino);
+        let reason = refused.as_ref().map_or("", |c| c.reason);
+        let path = self.place_of(ino).map(|place| place.path);
+        let path = path.unwrap_or_else(|| format!("ino-{ino}"));
+        let kept = refused.is_some_and(|c| self.keep_refused_commit(c));
+        if !kept && give_way::gives_way(reason) {
+            tracing::error!(
+                ino,
+                path,
+                reason,
+                "writes that are not published into the file could not be kept as a conflict \
+                 copy yet; this node keeps them and tries again"
+            );
+            self.writes.reattach(ino, ws);
+            return errno;
+        }
+        if !kept {
+            let enrolled: Vec<u64> = ws.enrolled.iter().copied().collect();
+            for idx in enrolled {
+                if let Err(error) = self.unseal(&mut ws, ino, idx) {
+                    tracing::warn!(ino, idx, %error, "withdrawing a discarded chunk's upload claim failed");
+                }
+            }
+        }
+        ws.staging.discard();
+        self.retire_writes(ino, Retired::Uncommitted);
+        if kept {
+            KEPT_ASIDE.set(give_way::gives_way(reason));
+            tracing::warn!(
+                target: "constellation::locks",
+                ino,
+                path,
+                reason,
+                "writes are kept as a conflict copy, not published into the file (EIO)"
+            );
+        } else {
+            tracing::error!(
+                target: "constellation::locks",
+                ino,
+                path,
+                reason,
+                "discarded writes whose commit was refused: the lock grant they were made under \
+                 has ended, and no conflict copy could be queued (EIO)"
+            );
+        }
+        self.meta.locks().note_discard(ino);
+        errno
+    }
+
     /// `commit` is not to be published: `publish_inode` keeps it.
     pub(super) fn refuse_commit(&self, ino: Ino, commit: &Commit, reason: &'static str) {
         REFUSED_COMMIT.with(|r| {
@@ -2610,20 +2662,20 @@ impl View {
         // with the owner's permission bits only (`recovery::copy_op`):
         // the file's ancestors no longer guard it. Only the copy is made
         // of this op (it is queued refused, never executed).
-        let (uid, gid, mode) = self
-            .meta
-            .getattr(c.ino)
-            .ok()
-            .flatten()
-            .map(|a| (a.uid, a.gid, a.mode & 0o700))
-            .unwrap_or((0, 0, 0o600));
+        // (Gone by now: as it was when its save failed.)
+        let place = self.place_of(c.ino).unwrap_or_else(|| Place {
+            path: self.path_below_view_root(c.ino),
+            uid: 0,
+            gid: 0,
+            mode: 0o600,
+        });
         let op = constellation_meta::MutateOp::Publish {
             ino: c.ino,
             parent: self.view_root,
-            name: conflict_name_for_path(&self.path_below_view_root(c.ino)),
-            mode,
-            uid,
-            gid,
+            name: conflict_name_for_path(&place.path),
+            mode: place.mode & 0o700,
+            uid: place.uid,
+            gid: place.gid,
             mtime_ns: 0,
             manifest: c.manifest,
             size: c.size,
@@ -2650,7 +2702,7 @@ impl View {
 impl View {
     /// `ino`'s path below this view's root (`ino-<ino>` if it is not
     /// below it, or its path cannot be read).
-    fn path_below_view_root(&self, ino: Ino) -> String {
+    pub(super) fn path_below_view_root(&self, ino: Ino) -> String {
         let fallback = || format!("ino-{ino}");
         let Ok(path) = self.meta.path_of(ino) else {
             return fallback();

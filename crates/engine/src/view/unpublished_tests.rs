@@ -3,9 +3,12 @@
 //! all, and how a user gets rid of them.
 
 use super::chunk_image_tests::{pattern, read_all, shared, view, Shared};
+use super::commit_doubt_tests::serve;
+use super::durable_ack_tests::holder_fs;
 use super::staged_damage_tests::Files;
 use super::*;
 use constellation_fs_core::types::ROOT_INO;
+use constellation_meta::RowCommit;
 use constellation_vfs::{Blocking, Caller, Fh, Name, OpCtx, OpKind, RenameFlags, SetAttr, Vfs};
 
 const CHUNK: usize = 4096;
@@ -39,6 +42,18 @@ fn left() -> Left {
     assert!(fs.writes.has_session(ino), "the close lost the writes");
     let chunk = (hash, bytes);
     Left { s, fs, ino, chunk }
+}
+
+/// `test` with a [`left`] on a node that has a sequencer, as every mount has: what is
+/// not published can become a conflict copy there.
+fn left_with_a_sequencer(test: impl FnOnce(&Left) + Send) {
+    let mut left = left();
+    let (mut holder, _dir, mut core) = holder_fs(left.s.meta.clone(), false);
+    left.fs.sync = holder.sync.take();
+    let session = left.s.meta.session();
+    session.set_durable(false, u64::MAX, false, RowCommit::LONE, true);
+    let left = &left;
+    serve(&mut core, &left.s, || test(left), || Ok(()));
 }
 
 fn publish_left(fs: &View) -> Vec<String> {
@@ -149,35 +164,36 @@ fn deleting_one_of_its_names_does_not() {
 #[test]
 fn a_file_deleted_elsewhere_does_not_keep_syncfs_from_the_others() {
     for open in [false, true] {
-        let left = left();
-        let files = Files::new(&left.fs);
-        let fh = open.then(|| files.open(left.ino));
-        left.chunk_is_back();
-        left.s.meta.unlink(ROOT_INO, "f").unwrap();
-        left.s.meta.reap_orphan(left.ino).unwrap();
-        let others: Vec<Ino> = (0..4)
-            .map(|n| {
-                let name = format!("other{n}");
-                let ino = left
-                    .s
-                    .meta
-                    .create(ROOT_INO, &name, 0o644, 0, 0)
-                    .unwrap()
-                    .ino;
-                left.fs.do_write(ino, 0, b"written").unwrap();
-                ino
-            })
-            .collect();
-        assert_eq!(files.sync_view(), Err(Code::Stale));
-        for ino in others {
-            assert!(!left.fs.writes.has_session(ino), "not published");
-        }
-        // (A descriptor still reads what it wrote; its close says it is gone.)
-        assert_eq!(left.fs.writes.has_session(left.ino), open);
-        if let Some(fh) = fh {
-            assert_eq!(files.close(left.ino, fh), Err(Code::Stale));
-        }
-        left.assert_nothing_left();
+        left_with_a_sequencer(|left| {
+            let files = Files::new(&left.fs);
+            let fh = open.then(|| files.open(left.ino));
+            left.chunk_is_back();
+            left.s.meta.unlink(ROOT_INO, "f").unwrap();
+            left.s.meta.reap_orphan(left.ino).unwrap();
+            let others: Vec<Ino> = (0..4)
+                .map(|n| {
+                    let name = format!("other{n}");
+                    let ino = left
+                        .s
+                        .meta
+                        .create(ROOT_INO, &name, 0o644, 0, 0)
+                        .unwrap()
+                        .ino;
+                    left.fs.do_write(ino, 0, b"written").unwrap();
+                    ino
+                })
+                .collect();
+            assert_eq!(files.sync_view(), Err(Code::Stale));
+            for ino in others {
+                assert!(!left.fs.writes.has_session(ino), "not published");
+            }
+            // (A descriptor still reads what it wrote; its close says it is gone.)
+            assert_eq!(left.fs.writes.has_session(left.ino), open);
+            if let Some(fh) = fh {
+                assert_eq!(files.close(left.ino, fh), Err(Code::Stale));
+            }
+            left.assert_nothing_left();
+        });
     }
 }
 
@@ -251,11 +267,12 @@ fn a_file_that_cannot_be_published_does_not_cost_the_others() {
 /// chunk the sequencer is not asked, and it is named.)
 #[test]
 fn a_file_that_is_gone_is_not_named() {
-    let left = left();
-    left.s.meta.unlink(ROOT_INO, "f").unwrap();
-    left.s.meta.reap_orphan(left.ino).unwrap();
-    assert!(left.fs.writes.has_session(left.ino), "setup");
-    assert_eq!(publish_left(&left.fs).len(), 1);
-    left.chunk_is_back();
-    assert_eq!(publish_left(&left.fs), Vec::<String>::new());
+    left_with_a_sequencer(|left| {
+        left.s.meta.unlink(ROOT_INO, "f").unwrap();
+        left.s.meta.reap_orphan(left.ino).unwrap();
+        assert!(left.fs.writes.has_session(left.ino), "setup");
+        assert_eq!(publish_left(&left.fs).len(), 1);
+        left.chunk_is_back();
+        assert_eq!(publish_left(&left.fs), Vec::<String>::new());
+    });
 }

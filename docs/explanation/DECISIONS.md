@@ -13778,3 +13778,90 @@ lease over on the strength of a listing. It may also have every confirmed change
 starting it is then the way out when the old holder is gone for good. It cannot tell the two
 cases apart, so the guard would block that too. New false confirmations no longer arise, so
 it would serve only leases that listed the replaced node before the update.
+
+## ADR-173: A save that failed gives way to a newer version
+
+**Status**: decided on 2027-01-01.
+
+**Context**: when a close or an `fsync` cannot publish what was written, the node keeps
+it and tries again at the next close or `fsync` of the file, a suspend, `umount --check`
+and the unmount. Without that, the unmount would lose the writes. And when a commit finds
+that the file has changed, it lays the bytes that its session wrote over the version that
+is current. Without that, two programs on two nodes that write different parts of a file
+at the same time would lose all but the last close.
+
+Together the two destroyed newer versions. Node 2 could not save a file, and its program
+got the error. Later node 1 saved the file again and was told so. Then somebody opened and
+closed the file on node 2, or the machine went to sleep: the old bytes were laid over the
+new version, and every node read a mixture. There was no error and no conflict copy. It
+took no outage: a full cache disk on node 2 was enough. Writes of a killed program did the
+same without anybody touching the file, as soon as their node was connected again. And
+what a failed save had left of a file that another node deleted vanished without a trace.
+
+**Decision**: the rebase is for writes whose program can still be told. Writes are *given
+up* once
+
+- a call that was to publish them has ended without doing it: it answered an error, a
+  signal interrupted it, or its program died while it waited. This includes calls that no
+  program hears of, such as a suspend, `umount --check` or a lock's release; or
+- no descriptor here can write the file any more: pages of a mapping that arrive then, and
+  what is still unpublished when the last such descriptor is released. No program waits
+  for a release, and the close of a killed one may never come to the daemon.
+
+Writes that are given up are published only if the file's content is still the one they
+were made on. The sequencer checks that in the transaction of the commit, as for every
+manifest commit, so nothing can get in between.
+
+If the content is another one, or another node has deleted or replaced the file, they go
+into a conflict copy: the whole file as the program saw it, which is its writes over the
+version they were made on. The copy is queued on this node's disk. That needs no S3, and
+it survives a restart. Then the kept writes end. The call that tried answers `EIO`, and so
+does every other description that had the file open, once. The log names the file and the
+reason. If the copy cannot be queued, the writes stay, the call fails, and the next one
+tries again.
+
+This also happens without a call, when the node applies another node's change of the file.
+Otherwise this node would go on reading the old writes over the newer version, and an
+append would be put at the wrong end.
+
+| The file meanwhile | Kept writes |
+|---|---|
+| unchanged, or only renamed | published |
+| saved or cut by another node | conflict copy |
+| deleted or replaced by another node | conflict copy, once no descriptor here has it open |
+| deleted on this node, where the kept writes could be read | they go with the file |
+
+`status` lists given-up writes as unpublished, now also pages that arrived after the close.
+
+A commit in doubt is still asked for first ([ADR-110](#adr-110-a-manifest-commit-in-doubt-is-asked-for-before-anything-else-is-committed)).
+If it landed, only what was written since is left, and that counts as given up only if a
+call failed after it was written.
+
+**What is merged as before**:
+
+- Different parts of a file that is open on two nodes, written and not closed yet.
+- A call that **still waits**, for example for S3, while another node saves a newer
+  version, and then succeeds. The two saves overlap, and the bytes of the one that ends
+  later are laid over the other. The wait can be long: a node that was cut off for minutes
+  closes its files once it is connected again. If both programs wrote the whole file, the
+  result is then a mixture (the later one's bytes, then the rest of the longer other one),
+  both were told that their save succeeded, and there is no conflict copy. This decision
+  leaves that open. Comparing the two versions at the places where the waiting call wrote,
+  once a try of it has failed, would find it. Two programs that save the same file on two
+  nodes at the same time need a lock also without an outage.
+
+**Limits**:
+
+- The base check compares content. If another node saves the same bytes again that the
+  kept writes were made on, the sequencer sees no change. The node that has the kept
+  writes notices it when that record arrives, by its time. If it tries again before that,
+  or if the other node's clock is behind, the kept writes are published over it.
+- A file that another node only makes longer, without writing, counts as unchanged.
+- Kept writes are in the node's process only, until they are published or queued as a copy.
+
+**Rejected**: giving up writes at the first try that fails inside a waiting call (two
+programs that write different parts of a file would get conflict copies after each short
+fault of S3); dropping kept writes when the file is deleted elsewhere (many editors save by
+replacing the file, so that is a newer version too).
+
+See: `crates/engine/src/view/give_way.rs` and its tests `kept_save_tests`.

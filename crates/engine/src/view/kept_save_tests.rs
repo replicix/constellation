@@ -1,0 +1,914 @@
+//! A save that failed stays on its node and is tried again later. Another node may
+//! have saved a newer version by then, and was told so: that one stays as it is, and
+//! what the failed save held is kept beside it.
+
+use super::chunk_image_tests::{read_all, shared};
+use super::commit_doubt_tests::{conflict_copy, old, sequencer, with, Nodes};
+use super::staged_damage_tests::Files;
+use super::*;
+use constellation_authority::ClientReply;
+use constellation_meta::MutateOutcome;
+use constellation_vfs::{
+    Blocking, Caller, CancelToken, Durability, Fh, OpCtx, OpKind, Vfs, WriteData,
+};
+
+/// Inside chunk 1: what it builds on is read when it is published.
+const AT: usize = 18;
+const FAILED: &[u8] = b"FAILED, kept";
+
+/// The whole file saved again on node 2: another length, and other bytes wherever
+/// the failed save has some.
+fn newer() -> Vec<u8> {
+    b"NEWER ".repeat(13)
+}
+
+fn save_there(nodes: &Nodes, content: &[u8]) {
+    nodes.there.truncate(nodes.ino, 0).unwrap();
+    nodes
+        .there
+        .do_write(nodes.ino, 0, content)
+        .and_then(|_| nodes.there.flush_inode(nodes.ino, false))
+        .unwrap();
+}
+
+/// How the writes came to node 1.
+#[derive(Clone, Copy, Debug)]
+enum Session {
+    Write,
+    /// The kernel writes a page of a mapping back.
+    Mapping,
+    /// Cut through the descriptor, then written.
+    CutAndWrite,
+}
+
+impl Session {
+    fn run(self, nodes: &Nodes, files: &Files, fh: Fh) {
+        let ino = nodes.ino;
+        match self {
+            Session::Write => files.write(ino, fh, AT as u64, FAILED),
+            Session::CutAndWrite => {
+                nodes.here.truncate(ino, 40).unwrap();
+                files.write(ino, fh, AT as u64, FAILED);
+            }
+            Session::Mapping => {
+                let caller = Caller::new(0, 0, None);
+                let cx = OpCtx::new(OpKind::Write, &caller).with_page_writeback(true);
+                let data = WriteData::Borrowed(FAILED);
+                Blocking::run(|r| {
+                    (nodes.here).write(&cx, ino, Fh(4242), AT as u64, data, OpenFlags::WRITE, r)
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    /// The file as the failed save wanted it.
+    fn wanted(self) -> Vec<u8> {
+        let mut file = with(old(), AT, FAILED);
+        if let Session::CutAndWrite = self {
+            file.truncate(40);
+        }
+        file
+    }
+
+    const ALL: [Session; 3] = [Session::Write, Session::Mapping, Session::CutAndWrite];
+}
+
+/// What tries it again on node 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trigger {
+    /// Opened for writing and closed, nothing written.
+    Close,
+    /// `sync FILE`.
+    Fsync,
+    /// The view's own sync, before the machine sleeps or the mount goes to another
+    /// process. (No program reaches it: Linux keeps `syncfs` from a FUSE server.)
+    SyncView,
+    Append,
+    TruncateByPath,
+    /// An unmount, or `umount --check`.
+    Unmount,
+}
+
+impl Trigger {
+    fn run(self, nodes: &Nodes) -> bool {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        match self {
+            Trigger::Close => files.close(ino, files.open(ino)).is_ok(),
+            Trigger::Fsync => {
+                let fh = files.open(ino);
+                let synced = files.fsync(ino, fh);
+                files.close(ino, fh).and(synced).is_ok()
+            }
+            Trigger::SyncView => files.sync_view().is_ok(),
+            Trigger::Append => {
+                let fh = files.open(ino);
+                let end = read_all(&nodes.here, ino).len() as u64;
+                files.write(ino, fh, end, b"one more");
+                files.close(ino, fh).is_ok()
+            }
+            Trigger::TruncateByPath => files.truncate(ino, 40).is_ok(),
+            Trigger::Unmount => (nodes.here)
+                .publish_left(Duration::from_secs(60))
+                .is_empty(),
+        }
+    }
+
+    const ALL: [Trigger; 6] = [
+        Trigger::Close,
+        Trigger::Fsync,
+        Trigger::SyncView,
+        Trigger::Append,
+        Trigger::TruncateByPath,
+        Trigger::Unmount,
+    ];
+}
+
+/// The chunk that the failed save is laid over.
+fn built_on(nodes: &Nodes) -> (ChunkHash, Vec<u8>) {
+    let manifest = nodes.here.load_manifest(nodes.ino).unwrap();
+    let hash = nodes.here.chunk_list(&manifest).unwrap()[&1];
+    (hash, nodes.s.cache.get(&hash).unwrap().expect("cached"))
+}
+
+/// Node 1's program saves the file, and its `fsync` and close fail: a chunk that the
+/// save builds on cannot be read. S3 is there all the time. Then it can be read again.
+fn failed_save(nodes: &mut Nodes, session: Session) {
+    let (hash, bytes) = built_on(nodes);
+    let before = nodes.s.meta.manifest(nodes.ino).unwrap();
+    nodes.served(|nodes| {
+        let files = Files::new(&nodes.here);
+        let fh = files.open(nodes.ino);
+        session.run(nodes, &files, fh);
+        nodes.s.cache.remove(&hash).unwrap();
+        assert_eq!(files.fsync(nodes.ino, fh), Err(Code::Io));
+        assert_eq!(files.close(nodes.ino, fh), Err(Code::Io));
+    });
+    let cache = &nodes.s.cache;
+    cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+    assert!(nodes.here.writes.has_session(nodes.ino), "setup: not kept");
+    let now = nodes.s.meta.manifest(nodes.ino).unwrap();
+    assert!(now == before, "setup: published");
+    assert!(listed(nodes), "setup: not in the status");
+}
+
+/// `status` names the file among those that could not be published.
+fn listed(nodes: &Nodes) -> bool {
+    let files = nodes.here.failed_files(10);
+    nodes.here.failed_count() == 1 && files.len() == 1 && files[0].path.ends_with('f')
+}
+
+/// The newer version stays byte for byte, whatever tries the failed save again.
+#[test]
+fn a_kept_save_leaves_a_newer_version_alone() {
+    let mut wrong = Vec::new();
+    for session in Session::ALL {
+        for trigger in Trigger::ALL {
+            let mut nodes = Nodes::new();
+            failed_save(&mut nodes, session);
+            save_there(&nodes, &newer());
+            let ok = nodes.served(|nodes| trigger.run(nodes));
+            let (file, newer) = (nodes.file(), newer());
+            // (A program's own append or cut may follow the newer version.)
+            let kept = match trigger {
+                Trigger::Append => file.starts_with(&newer),
+                Trigger::TruncateByPath => file == newer || file == newer[..40],
+                _ => file == newer,
+            };
+            let copies = nodes.here.meta.pending_replays().unwrap().len();
+            if !kept || copies != 1 {
+                let file = String::from_utf8_lossy(&file).into_owned();
+                wrong.push(format!(
+                    "{session:?}, {trigger:?}: ok {ok}, {copies} copies, {file:?}"
+                ));
+                continue;
+            }
+            assert!(
+                conflict_copy(&nodes.here).starts_with(&session.wanted()),
+                "{session:?}, {trigger:?}: the copy has other bytes"
+            );
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Nobody has changed the file: the next try publishes the save, and no copy is made.
+#[test]
+fn a_kept_save_of_an_unchanged_file_is_published() {
+    for session in Session::ALL {
+        for trigger in Trigger::ALL {
+            let mut nodes = Nodes::new();
+            failed_save(&mut nodes, session);
+            assert!(nodes.served(|nodes| trigger.run(nodes)));
+            let (file, mut wanted) = (nodes.file(), session.wanted());
+            match trigger {
+                Trigger::Append => wanted.extend(b"one more"),
+                Trigger::TruncateByPath => wanted.resize(40, 0),
+                _ => {}
+            }
+            assert!(file == wanted, "{session:?}, {trigger:?}");
+            assert!(nodes.here.meta.pending_replays().unwrap().is_empty());
+        }
+    }
+}
+
+/// The program still has the file open: it hears that its save is not in the file.
+#[test]
+fn the_program_whose_save_gave_way_gets_an_error() {
+    let mut nodes = Nodes::new();
+    let (hash, bytes) = built_on(&nodes);
+    let again = nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let fh = files.open(ino);
+        files.write(ino, fh, AT as u64, FAILED);
+        nodes.s.cache.remove(&hash).unwrap();
+        assert_eq!(files.fsync(ino, fh), Err(Code::Io));
+        let cache = &nodes.s.cache;
+        cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+        assert!(listed(nodes), "setup: not in the status");
+        save_there(nodes, &newer());
+        let again = files.fsync(ino, fh);
+        let _ = files.close(ino, fh);
+        again
+    });
+    assert_eq!(nodes.file(), newer());
+    assert_eq!(again, Err(Code::Io));
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// The save was forwarded: the sequencer could not write it (its disk is full), or
+/// it never ran.
+#[test]
+fn a_forwarded_save_that_failed_leaves_a_newer_version_alone() {
+    let mut wrong = Vec::new();
+    for in_doubt in [false, true] {
+        let mut nodes = Nodes::new();
+        let h = nodes.here.sync.as_mut().unwrap();
+        h.lease = Arc::new(crate::lease::LeaseView::default());
+        let (here, ino) = (&nodes.here, nodes.ino);
+        here.do_write(ino, AT as u64, FAILED).unwrap();
+        let first = Mutex::new(None);
+        let closed = nodes.close(
+            false,
+            |_| {},
+            |_, _, rid| {
+                *first.lock().unwrap() = Some(rid);
+                match in_doubt {
+                    true => ClientReply::InDoubt,
+                    false => ClientReply::Outcome(MutateOutcome::Errno(Code::Io)),
+                }
+            },
+        );
+        assert_eq!(closed, Err(Code::Io));
+        assert_eq!(nodes.file(), old(), "setup: published");
+        assert!(listed(&nodes), "setup: not in the status");
+        // (As every call does that answers the error.)
+        nodes.here.note_left(ino, Code::Io);
+        save_there(&nodes, &newer());
+        let first = first.into_inner().unwrap();
+        let closed = nodes.close(
+            false,
+            |_| {},
+            |n, op, rid| match Some(rid) == first {
+                true => ClientReply::Outcome(MutateOutcome::Abandoned),
+                false => sequencer(&n.s, op, rid),
+            },
+        );
+        let file = nodes.file();
+        if file != newer() {
+            let file = String::from_utf8_lossy(&file).into_owned();
+            wrong.push(format!("in doubt: {in_doubt}, {closed:?}: {file:?}"));
+            continue;
+        }
+        assert_eq!(closed, Err(Code::Io));
+        assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The newer version has the bytes that the failed save was made on: saved all the
+/// same, and after it. Its record has arrived here before the next try. This test does
+/// not cover a try before that: the save is published over the newer version then
+/// (ADR-173, limits).
+#[test]
+fn a_kept_save_leaves_the_old_content_saved_again_alone() {
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    save_there(&nodes, &newer());
+    save_there(&nodes, &old());
+    arrives(&nodes, record_of(&nodes));
+    nodes.served(|nodes| Trigger::Close.run(nodes));
+    assert!(nodes.file() == old(), "the failed save replaced it");
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// Another node deletes the file, or puts another one in its place, as an editor
+/// does when it saves: the kept writes do not go without a trace.
+#[test]
+fn a_kept_save_of_a_file_replaced_elsewhere_is_kept_aside() {
+    let mut wrong = Vec::new();
+    use constellation_fs_core::types::ROOT_INO;
+    for replaced in [false, true] {
+        for trigger in [Trigger::SyncView, Trigger::Unmount] {
+            let mut nodes = Nodes::new();
+            failed_save(&mut nodes, Session::Write);
+            let meta = &nodes.s.meta;
+            if replaced {
+                meta.create(ROOT_INO, "f.tmp", 0o644, 0, 0).unwrap();
+                meta.rename(ROOT_INO, "f.tmp", ROOT_INO, "f").unwrap();
+            } else {
+                meta.unlink(ROOT_INO, "f").unwrap();
+            }
+            nodes.served(|nodes| trigger.run(nodes));
+            let copies = nodes.here.meta.pending_replays().unwrap().len();
+            let left = nodes.here.writes.has_session(nodes.ino);
+            if copies != 1 {
+                wrong.push(format!(
+                    "replaced: {replaced}, {trigger:?}: {copies} copies, session left: {left}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn s3_is_away() -> Result<(), crate::sync::SyncFailure> {
+    Err(crate::sync::SyncFailure {
+        class: crate::sync::ErrorClass::Transient,
+        message: "S3 is away".into(),
+    })
+}
+
+/// Node 1 is not the holder: its `fsync` uploads before it commits.
+fn not_the_holder(nodes: &mut Nodes) {
+    let h = nodes.here.sync.as_mut().unwrap();
+    h.lease = Arc::new(crate::lease::LeaseView::default());
+}
+
+fn fsync(nodes: &Nodes, fh: Fh, cancel: &CancelToken) -> Result<(), Code> {
+    let caller = Caller::new(0, 0, None);
+    let cx = OpCtx::new(OpKind::Fsync, &caller).with_cancel(cancel);
+    Blocking::run(|r| (nodes.here).fsync(&cx, nodes.ino, fh, Durability::Local, r))
+        .map_err(|e| e.code())
+}
+
+/// The program is killed while its `fsync` waits for S3, so it hears no answer. Its
+/// save has failed all the same.
+#[test]
+fn a_save_whose_program_died_waiting_leaves_a_newer_version_alone() {
+    let mut nodes = Nodes::new();
+    not_the_holder(&mut nodes);
+    let mode = &nodes.here.sync.as_ref().unwrap().write_mode;
+    mode.set(crate::writeback::WriteMode::Through);
+    let killed = CancelToken::new();
+    nodes.served_with(
+        |nodes| {
+            let fh = Files::new(&nodes.here).open(nodes.ino);
+            Session::Write.run(nodes, &Files::new(&nodes.here), fh);
+            assert!(fsync(nodes, fh, &killed).is_err());
+            let caller = Caller::new(0, 0, None);
+            let cx = OpCtx::new(OpKind::Release, &caller).with_cancel(&killed);
+            let flags = OpenFlags::WRITE | OpenFlags::READ;
+            let _ = Blocking::run(|r| nodes.here.release(&cx, nodes.ino, fh, flags, None, r));
+        },
+        |_| {
+            killed.cancel();
+            s3_is_away()
+        },
+    );
+    assert!(nodes.here.writes.has_session(nodes.ino), "setup: not kept");
+    assert_eq!(nodes.file(), old(), "setup: published");
+    assert!(listed(&nodes), "setup: not in the status");
+    save_there(&nodes, &newer());
+    nodes.served(|nodes| Trigger::Close.run(nodes));
+    assert!(nodes.file() == newer(), "the failed save is over it");
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// The `fsync` still waits for S3 when node 2 saves the file, and succeeds after it:
+/// the two saves overlap, and the later one's bytes are laid over the other.
+#[test]
+fn a_save_that_still_waits_is_merged_with_one_made_meanwhile() {
+    let mut nodes = Nodes::new();
+    not_the_holder(&mut nodes);
+    let mut tries = 0;
+    let synced = nodes.served_with(
+        |nodes| {
+            let files = Files::new(&nodes.here);
+            let fh = files.open(nodes.ino);
+            Session::Write.run(nodes, &files, fh);
+            let synced = fsync(nodes, fh, &CancelToken::new());
+            assert_eq!(files.close(nodes.ino, fh), Ok(()));
+            synced
+        },
+        |nodes| {
+            tries += 1;
+            if tries > 1 {
+                return Ok(());
+            }
+            save_there(nodes, &newer());
+            s3_is_away()
+        },
+    );
+    assert!(tries > 1, "setup: it did not wait");
+    assert_eq!(synced, Ok(()));
+    assert_eq!(nodes.file(), with(newer(), AT, FAILED));
+    assert!(nodes.here.meta.pending_replays().unwrap().is_empty());
+}
+
+/// A page written back with no descriptor left: no call waits for its publication.
+#[test]
+fn a_page_that_no_call_waits_for_leaves_a_newer_version_alone() {
+    let mut wrong = Vec::new();
+    for trigger in [Trigger::Close, Trigger::SyncView, Trigger::Unmount] {
+        let mut nodes = Nodes::new();
+        nodes.served(|nodes| Session::Mapping.run(nodes, &Files::new(&nodes.here), Fh(0)));
+        assert!(nodes.here.writes.has_session(nodes.ino), "setup: not kept");
+        assert_eq!(nodes.file(), old(), "setup: published");
+        save_there(&nodes, &newer());
+        nodes.served(|nodes| trigger.run(nodes));
+        if nodes.file() != newer() {
+            wrong.push(trigger);
+            continue;
+        }
+        assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+    }
+    assert!(wrong.is_empty(), "the page is over it: {wrong:?}");
+}
+
+/// Two programs on two nodes have the file open and write different parts of it: both
+/// are in the file, whoever closes last.
+#[test]
+fn writes_to_different_parts_of_an_open_file_are_merged() {
+    let mut nodes = Nodes::new();
+    nodes.served(|nodes| {
+        let files = Files::new(&nodes.here);
+        let fh = files.open(nodes.ino);
+        Session::Write.run(nodes, &files, fh);
+        nodes.write_there(40, b"there");
+        assert_eq!(files.close(nodes.ino, fh), Ok(()));
+    });
+    assert_eq!(nodes.file(), with(with(old(), 40, b"there"), AT, FAILED));
+    assert!(nodes.here.meta.pending_replays().unwrap().is_empty());
+}
+
+/// A try to publish on node 1, and whether it did.
+type Try = fn(&Nodes, Fh) -> bool;
+
+/// Everything that publishes an open file's writes, besides its program's `fsync` and
+/// close.
+const TRIES: [(&str, Try); 4] = [
+    ("a suspend", |nodes, _| Trigger::SyncView.run(nodes)),
+    ("an unmount check", |nodes, _| Trigger::Unmount.run(nodes)),
+    ("a lock's release", |nodes, _| {
+        use crate::locks::LockFlush;
+        let grant = constellation_meta::locks::GrantId { node: 2, seq: 1 };
+        nodes.here.flush_for_lock(nodes.ino, grant).ok
+    }),
+    ("an O_SYNC write", |nodes, fh| {
+        let caller = Caller::new(0, 0, None);
+        let cx = OpCtx::new(OpKind::Write, &caller);
+        let (flags, at) = (OpenFlags::WRITE | OpenFlags::SYNC, AT as u64);
+        let data = WriteData::Borrowed(FAILED);
+        Blocking::run(|r| nodes.here.write(&cx, nodes.ino, fh, at, data, flags, r)).is_ok()
+    }),
+];
+
+/// The file is still open, and it was not its program's `fsync` or close that failed.
+#[test]
+fn a_save_that_failed_in_the_background_leaves_a_newer_version_alone() {
+    let mut wrong = Vec::new();
+    for (what, publish) in TRIES {
+        let mut nodes = Nodes::new();
+        let (hash, bytes) = built_on(&nodes);
+        let closed = nodes.served(|nodes| {
+            let files = Files::new(&nodes.here);
+            let fh = files.open(nodes.ino);
+            Session::Write.run(nodes, &files, fh);
+            nodes.s.cache.remove(&hash).unwrap();
+            assert!(!publish(nodes, fh), "setup: {what} published");
+            let cache = &nodes.s.cache;
+            cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+            assert!(listed(nodes), "setup: {what}: not in the status");
+            save_there(nodes, &newer());
+            files.close(nodes.ino, fh)
+        });
+        if nodes.file() != newer() {
+            wrong.push(format!("{what}: {closed:?}"));
+            continue;
+        }
+        assert_eq!(closed, Err(Code::Io), "{what}");
+        assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+    }
+    assert!(wrong.is_empty(), "the save is over it: {wrong:?}");
+}
+
+/// The last change of the file's content, as its record arrives on node 1.
+fn record_of(nodes: &Nodes) -> constellation_meta::LogRecord {
+    let attr = nodes.s.meta.getattr(nodes.ino).unwrap().unwrap();
+    constellation_meta::LogRecord::WriteManifest {
+        ino: nodes.ino,
+        base_manifest: None,
+        manifest: nodes.s.meta.manifest(nodes.ino).unwrap().unwrap(),
+        size: attr.size,
+        time_ns: attr.ctime_ns,
+        mtime_ns: attr.mtime_ns,
+    }
+}
+
+fn arrives(nodes: &Nodes, record: constellation_meta::LogRecord) {
+    if let Some(changes) = nodes.here.changes_to_kept(&[record]) {
+        nodes.here.give_way(&changes);
+    }
+}
+
+/// The newer version arrives on node 1, and nothing tries the failed save again: reads
+/// there see the newer one all the same. Also one with the bytes that the failed save
+/// was made on.
+#[test]
+fn a_kept_save_gives_way_when_a_newer_version_arrives() {
+    for content in [newer(), old()] {
+        let mut nodes = Nodes::new();
+        failed_save(&mut nodes, Session::Write);
+        save_there(&nodes, &newer());
+        save_there(&nodes, &content);
+        assert!(read_all(&nodes.here, nodes.ino) != content, "setup");
+        arrives(&nodes, record_of(&nodes));
+        assert!(read_all(&nodes.here, nodes.ino) == content);
+        assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+        assert!(!listed(&nodes), "still in the status");
+    }
+}
+
+/// The record of the version that the failed save was made on arrives late: nothing
+/// is newer, and the save is published by the next try.
+#[test]
+fn a_kept_save_does_not_give_way_to_what_it_was_made_on() {
+    let mut nodes = Nodes::new();
+    let record = record_of(&nodes);
+    failed_save(&mut nodes, Session::Write);
+    arrives(&nodes, record);
+    assert!(listed(&nodes));
+    assert!(nodes.served(|nodes| Trigger::Close.run(nodes)));
+    assert_eq!(nodes.file(), with(old(), AT, FAILED));
+    assert!(nodes.here.meta.pending_replays().unwrap().is_empty());
+}
+
+/// Writes that no call has failed for do not give way to a newer version that arrives:
+/// their close merges them with it.
+#[test]
+fn writes_of_an_open_file_do_not_give_way_when_a_newer_version_arrives() {
+    let mut nodes = Nodes::new();
+    nodes.served(|nodes| {
+        let files = Files::new(&nodes.here);
+        let fh = files.open(nodes.ino);
+        Session::Write.run(nodes, &files, fh);
+        nodes.write_there(40, b"there");
+        arrives(nodes, record_of(nodes));
+        assert_eq!(files.close(nodes.ino, fh), Ok(()));
+    });
+    assert_eq!(nodes.file(), with(with(old(), 40, b"there"), AT, FAILED));
+}
+
+/// The name of the copy that node 1 has queued, and whose it will be.
+fn copy_of(nodes: &Nodes) -> Vec<(String, u32)> {
+    let queued = nodes.here.meta.pending_replays().unwrap();
+    let copies = queued.into_iter().map(|copy| match copy.op {
+        constellation_meta::MutateOp::Publish { name, uid, .. } => (name, uid),
+        op => panic!("{op:?}"),
+    });
+    copies.collect()
+}
+
+/// The file is deleted elsewhere, and its deletion arrives: the copy has the file's
+/// name and owner. Deleted on the node that has the kept writes, where they could be
+/// read, they go with it.
+#[test]
+fn a_kept_save_is_kept_aside_only_if_another_node_deleted_the_file() {
+    use constellation_fs_core::types::ROOT_INO;
+    use constellation_vfs::Name;
+    let mut nodes = Nodes::new();
+    let owner = constellation_vfs::SetAttr {
+        uid: Some(7),
+        ..Default::default()
+    };
+    let caller = Caller::new(0, 0, None);
+    let cx = OpCtx::new(OpKind::Setattr, &caller);
+    Blocking::run(|r| nodes.there.setattr(&cx, nodes.ino, None, &owner, r)).unwrap();
+    failed_save(&mut nodes, Session::Write);
+    nodes.s.meta.unlink(ROOT_INO, "f").unwrap();
+    let _ = nodes.s.meta.reap_orphan(nodes.ino);
+    arrives(
+        &nodes,
+        constellation_meta::LogRecord::Unlink {
+            parent: ROOT_INO,
+            name: "f".into(),
+            time_ns: 0,
+        },
+    );
+    assert_eq!(copy_of(&nodes), [("f".to_string(), 7)]);
+    assert!(!nodes.here.writes.has_session(nodes.ino));
+
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    nodes.served(|nodes| {
+        let files = Files::new(&nodes.here);
+        let fh = files.open(nodes.ino);
+        let cx = OpCtx::new(OpKind::Unlink, &caller);
+        Blocking::run(|r| nodes.here.unlink(&cx, ROOT_INO, Name::new("f"), r)).unwrap();
+        let _ = files.close(nodes.ino, fh);
+    });
+    assert_eq!(copy_of(&nodes), []);
+    assert!(!nodes.here.writes.has_session(nodes.ino));
+}
+
+/// No copy can be queued: the writes stay, and the call says that it failed.
+#[test]
+fn a_kept_save_stays_while_it_cannot_be_kept_aside() {
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    save_there(&nodes, &newer());
+    // (Without a core nothing can be queued.)
+    let sync = nodes.here.sync.take();
+    assert!(!Trigger::Close.run(&nodes));
+    assert!(listed(&nodes), "given up without a copy");
+    assert_eq!(nodes.file(), newer());
+    nodes.here.sync = sync;
+    assert!(!nodes.served(|nodes| Trigger::Close.run(nodes)));
+    assert_eq!(nodes.file(), newer());
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// The log says which file, and why there is a copy.
+#[test]
+fn the_log_names_a_kept_save_that_gave_way() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    save_there(&nodes, &newer());
+    let log = crate::log_buffer::LogBuffer::default();
+    let lines = tracing_subscriber::fmt::layer().with_writer(log.clone());
+    let lines = tracing_subscriber::registry().with(lines.with_ansi(false));
+    nodes.served(|nodes| tracing::subscriber::with_default(lines, || Trigger::SyncView.run(nodes)));
+    let log = log.tail(100);
+    let line = log.iter().find(|line| line.contains("conflict copy"));
+    let line = line.unwrap_or_else(|| panic!("{log:#?}"));
+    assert!(
+        line.contains("path=\"/f\"") && line.contains(super::give_way::NEWER_VERSION),
+        "{line}"
+    );
+}
+
+/// The newer version is an empty file (`: > file` on node 2), which comes as a cut.
+#[test]
+fn a_kept_save_gives_way_to_a_cut() {
+    for arrives_first in [false, true] {
+        let mut nodes = Nodes::new();
+        failed_save(&mut nodes, Session::Write);
+        nodes
+            .s
+            .meta
+            .setattr(nodes.ino, None, None, None, Some(0), None, None)
+            .unwrap();
+        if arrives_first {
+            let record = constellation_meta::LogRecord::Setattr {
+                ino: nodes.ino,
+                mode: None,
+                uid: None,
+                gid: None,
+                size: Some(0),
+                atime_ns: None,
+                mtime_ns: None,
+                time_ns: constellation_meta::hlc::now_ns(),
+            };
+            arrives(&nodes, record);
+            assert!(!listed(&nodes), "nothing has given way");
+        }
+        nodes.served(|nodes| Trigger::Close.run(nodes));
+        assert_eq!(nodes.file(), b"", "arrives first: {arrives_first}");
+        assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+    }
+}
+
+/// Node 1's close ends in doubt, and its commit landed. What is written there
+/// afterwards gives way to a newer version only if a call failed since.
+#[test]
+fn what_was_written_since_a_landed_save_gives_way_if_a_call_failed_since() {
+    for failed_since in [false, true] {
+        let mut nodes = Nodes::new();
+        let ino = nodes.ino;
+        nodes.here.do_write(ino, AT as u64, FAILED).unwrap();
+        let closed = nodes.close(
+            true,
+            |_| {},
+            |n, op, rid| {
+                sequencer(&n.s, op, rid);
+                ClientReply::InDoubt
+            },
+        );
+        assert_eq!(closed, Err(Code::Io));
+        nodes.here.note_left(ino, Code::Io);
+        let landed = with(old(), AT, FAILED);
+        assert_eq!(nodes.file(), landed, "setup: it landed");
+        // (Its own commit arrives: nobody here knows yet that it is that one.)
+        arrives(&nodes, record_of(&nodes));
+        assert!(nodes.here.writes.has_session(ino), "not asked for first");
+
+        nodes.here.do_write(ino, 40, b"since").unwrap();
+        if failed_since {
+            nodes.here.note_left(ino, Code::Io);
+        }
+        nodes.write_there(0, b"there");
+        let newer = with(landed.clone(), 0, b"there");
+        let closed = nodes.close_until_known();
+        if failed_since {
+            assert_eq!((closed, nodes.file()), (Err(Code::Io), newer));
+            assert_eq!(conflict_copy(&nodes.here), with(landed, 40, b"since"));
+        } else {
+            let merged = with(newer, 40, b"since");
+            assert_eq!((closed, nodes.file()), (Ok(()), merged));
+        }
+    }
+}
+
+/// A commit of the kept writes themselves runs late, and its record arrives after that:
+/// it is no newer version, and the rest is published by the next close.
+#[test]
+fn a_kept_save_does_not_give_way_to_its_own_commit() {
+    let mut nodes = Nodes::new();
+    let ino = nodes.ino;
+    not_the_holder(&mut nodes);
+    nodes.here.do_write(ino, AT as u64, FAILED).unwrap();
+    let first = Mutex::new(None);
+    let closed = nodes.close(
+        false,
+        |_| {},
+        |_, _, rid| {
+            *first.lock().unwrap() = Some(rid);
+            ClientReply::InDoubt
+        },
+    );
+    assert_eq!(closed, Err(Code::Io));
+    nodes.here.do_write(ino, 40, b"since").unwrap();
+    let first = first.into_inner().unwrap();
+    let closed = nodes.close(
+        false,
+        |_| {},
+        |n, op, rid| match Some(rid) == first {
+            true => sequencer(&n.s, op, rid),
+            false => ClientReply::Outcome(MutateOutcome::Errno(Code::Io)),
+        },
+    );
+    assert_eq!(closed, Err(Code::Io));
+    nodes.here.note_left(ino, Code::Io);
+    let landed = with(old(), AT, FAILED);
+    assert_eq!(nodes.file(), landed, "setup: it landed");
+    arrives(&nodes, record_of(&nodes));
+    assert!(listed(&nodes), "gave way to itself");
+    assert_eq!(nodes.close_until_known(), Ok(()));
+    assert_eq!(nodes.file(), with(landed, 40, b"since"));
+}
+
+/// The kept writes went into a conflict copy while a program had the file open: its
+/// next call says so, whichever it is.
+#[test]
+fn a_program_hears_of_a_save_that_gave_way_in_the_background() {
+    for call in ["fsync", "close", "an O_SYNC write"] {
+        let mut nodes = Nodes::new();
+        failed_save(&mut nodes, Session::Write);
+        let answer = nodes.served(|nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let fh = files.open(ino);
+            save_there(nodes, &newer());
+            arrives(nodes, record_of(nodes));
+            let answer = match call {
+                "fsync" => files.fsync(ino, fh),
+                "close" => return files.close(ino, fh),
+                _ => match TRIES[3].1(nodes, fh) {
+                    true => Ok(()),
+                    false => Err(Code::Io),
+                },
+            };
+            assert_eq!(files.close(ino, fh), Ok(()), "{call}: said twice");
+            answer
+        });
+        assert_eq!(answer, Err(Code::Io), "{call}");
+    }
+}
+
+/// A page of a mapping is written back while a program has the file open for writing:
+/// its close publishes the page, merged with what node 2 wrote meanwhile.
+#[test]
+fn a_page_of_an_open_file_is_merged() {
+    let mut nodes = Nodes::new();
+    nodes.served(|nodes| {
+        let files = Files::new(&nodes.here);
+        let fh = files.open(nodes.ino);
+        Session::Mapping.run(nodes, &files, fh);
+        nodes.write_there(40, b"there");
+        assert_eq!(files.close(nodes.ino, fh), Ok(()));
+    });
+    assert_eq!(nodes.file(), with(with(old(), 40, b"there"), AT, FAILED));
+}
+
+/// A descriptor's release, which no program waits for.
+fn release(nodes: &Nodes, fh: Fh) {
+    let caller = Caller::new(0, 0, None);
+    let cx = OpCtx::new(OpKind::Release, &caller);
+    let flags = OpenFlags::WRITE | OpenFlags::READ;
+    let _ = Blocking::run(|r| nodes.here.release(&cx, nodes.ino, fh, flags, None, r));
+}
+
+/// Node 1 is cut off, and its program is killed: while its `fsync` waits, or so that
+/// no call of it comes here at all. The descriptor's release waits for S3 then. Node 2
+/// saves the file, node 1 is connected again, and nothing touches the file there.
+#[test]
+fn a_dead_programs_save_leaves_a_newer_version_alone_without_a_trigger() {
+    let mut wrong = Vec::new();
+    for waited in [true, false] {
+        let mut nodes = Nodes::new();
+        not_the_holder(&mut nodes);
+        // (The release waits for its upload.)
+        let mode = &nodes.here.sync.as_ref().unwrap().write_mode;
+        mode.set(crate::writeback::WriteMode::Through);
+        let killed = CancelToken::new();
+        let mut released = !waited;
+        let mut saved_there = false;
+        nodes.served_with(
+            |nodes| {
+                let files = Files::new(&nodes.here);
+                let fh = files.open(nodes.ino);
+                Session::Write.run(nodes, &files, fh);
+                if waited {
+                    assert!(fsync(nodes, fh, &killed).is_err());
+                }
+                release(nodes, fh);
+            },
+            |nodes| {
+                if !std::mem::replace(&mut released, true) {
+                    killed.cancel();
+                    return s3_is_away();
+                }
+                if !std::mem::replace(&mut saved_there, true) {
+                    assert_eq!(nodes.file(), old(), "setup: published");
+                    save_there(nodes, &newer());
+                }
+                Ok(())
+            },
+        );
+        assert!(saved_there, "setup: the release did not wait");
+        if nodes.file() != newer() {
+            let file = String::from_utf8_lossy(&nodes.file()).into_owned();
+            wrong.push(format!("waited: {waited}: {file:?}"));
+            continue;
+        }
+        assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+        assert!(!nodes.here.writes.has_session(nodes.ino));
+    }
+    assert!(wrong.is_empty(), "the save is over it: {wrong:?}");
+}
+
+/// Node 1's cache disk is full of chunks still to be uploaded, and S3 and the other
+/// node are there all the time. Then there is room again.
+#[test]
+fn a_save_that_met_a_full_disk_leaves_a_newer_version_alone() {
+    const ROOM: usize = 4096;
+    let mut wrong = Vec::new();
+    for trigger in [
+        Trigger::Close,
+        Trigger::Fsync,
+        Trigger::Append,
+        Trigger::Unmount,
+    ] {
+        let mut s = shared();
+        s.cache = Arc::new(DiskCache::open(s.dir.path().join("small"), ROOM as u64).unwrap());
+        let mut nodes = Nodes::on(s);
+        let others = vec![9; ROOM - old().len()];
+        let hash = nodes.s.store.hash(&others);
+        nodes.served(|nodes| {
+            let files = Files::new(&nodes.here);
+            let fh = files.open(nodes.ino);
+            Session::Write.run(nodes, &files, fh);
+            let cache = &nodes.s.cache;
+            cache.insert(&hash, &others, ChunkState::Dirty).unwrap();
+            assert_eq!(files.fsync(nodes.ino, fh), Err(Code::NoSpace));
+            assert_eq!(files.close(nodes.ino, fh), Err(Code::NoSpace));
+        });
+        nodes.s.cache.remove(&hash).unwrap();
+        assert!(listed(&nodes), "setup: not in the status");
+        save_there(&nodes, &newer());
+        nodes.served(|nodes| trigger.run(nodes));
+        let file = nodes.file();
+        if !file.starts_with(&newer()) || (trigger != Trigger::Append && file != newer()) {
+            wrong.push(trigger);
+            continue;
+        }
+        assert!(conflict_copy(&nodes.here).starts_with(&with(old(), AT, FAILED)));
+    }
+    assert!(wrong.is_empty(), "the save is over it: {wrong:?}");
+}

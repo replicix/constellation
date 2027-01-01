@@ -248,6 +248,11 @@ extensions reach as far as they do, and what it found beyond them is the
 manifest's, also when another node has cut the file meanwhile. So a close
 brings in what its session wrote, and nothing else
 ([ADR-108](DECISIONS.md#adr-108-a-truncate-is-decided-before-it-cuts-and-a-close-publishes-only-its-own-bytes)).
+This is for writes whose program can still be told. Once a call has ended without
+publishing them, or no call is left that would, they are published only if the file's
+content is still the one they were made on. If another node has changed or deleted it
+since, they become a conflict copy
+([ADR-173](DECISIONS.md#adr-173-a-save-that-failed-gives-way-to-a-newer-version)).
 The staging file holds the written
 bytes, not a copy of the committed chunk: that copy, which a chunk's
 first partial write used to make, staged ~40 MiB per `fsync` for the
@@ -1991,6 +1996,11 @@ restart
 ([ADR-57](DECISIONS.md#adr-57-a-node-never-answers-a-read-from-a-state-that-lacks-an-acknowledged-row-it-rolled-back)).
 
 ### Close-to-open: bounded and strict
+
+Neither mode orders two saves that overlap. If two nodes save the same file whole
+(`O_TRUNC` and write) at overlapping times, each close lays its bytes over what is there,
+and the file can be a mixture of both, without an error or a conflict copy. Programs that
+can do that save by rename, which leaves one whole version, or take a lock.
 
 - **`bounded`** (default): an open reads the local replica, which follows
   the log within the visibility bound: the log stream's delivery on a

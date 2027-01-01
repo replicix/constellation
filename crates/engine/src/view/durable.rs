@@ -398,7 +398,12 @@ impl View {
         if r == Err(Code::Io) {
             self.lock_errors_reported(ino, fh);
         }
-        r
+        // (Or its writes went into a conflict copy while it waited.)
+        let r = match r {
+            Ok(()) if self.takes_error(ino, fh) => Err(Code::Io),
+            r => r,
+        };
+        r.inspect_err(|code| self.note_left(ino, *code))
     }
 }
 

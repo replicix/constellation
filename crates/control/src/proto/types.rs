@@ -1056,6 +1056,8 @@ pub struct StatusReport {
     pub reintegration: ReintegrationStatus,
     /// Plan 30 §M3a speculation log and stranded-op recovery.
     pub speculation: SpeculationStatus,
+    #[serde(default)]
+    pub conflict_copies: ConflictCopiesStatus,
     /// Plan 46 M1.2 step 5 (c3-spec §4.2): the takeover's re-ship of the
     /// predecessor's sealed tail.
     pub reship: ReshipStatus,
@@ -2160,6 +2162,22 @@ pub struct ReshipStatus {
     pub duration_ms_max: u64,
     /// The sync after a re-ship's commit failed (the re-ship stood).
     pub sync_failed: u64,
+}
+
+/// Files under `.constellation-conflict/` that hold what this node could not publish
+/// into the file it was written to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ConflictCopiesStatus {
+    /// Made since start.
+    pub made: u64,
+    /// The last 20 of them, the newest at the end.
+    pub last: Vec<ConflictCopy>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ConflictCopy {
+    /// Its path in the file system.
+    pub path: String,
 }
 
 /// Plan 30 §M3a: this node's speculation log (`constellation_meta::

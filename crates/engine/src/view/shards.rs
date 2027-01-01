@@ -50,6 +50,9 @@ pub(super) struct WriteState {
     /// commit gives way to any other content the file got meanwhile.
     pub(super) only_longer: bool,
     pub(super) base: Option<Manifest>,
+    /// `base` is what a commit of this same session published: its record can still
+    /// arrive here.
+    pub(super) base_is_own: bool,
     pub(super) sealed: HashMap<u64, ChunkHash>,
     /// The cache's hold on each sealed chunk: nothing else names it until a
     /// flush commits ([`crate::chunk_claims`]).
@@ -455,14 +458,50 @@ pub(super) struct WriteShards {
     failed: Mutex<std::collections::BTreeMap<Ino, Failed>>,
 }
 
-/// Publishing a session has failed.
-#[derive(Clone, Copy, Debug)]
+/// Publishing a session has failed, or nobody is left to publish it.
+#[derive(Clone, Debug)]
 pub(super) struct Failed {
     /// Since when (Unix time).
     pub(super) since_s: i64,
-    /// The file's length with the writes, and why it failed, the last time.
+    /// The file's length with the writes, the last time.
     pub(super) len: u64,
-    pub(super) error: Code,
+    /// Why it failed, the last time. `None`: no try has failed.
+    pub(super) error: Option<Code>,
+    /// What the session held when a call ended without publishing it, or when no call
+    /// was left to wait for, is never laid over a newer version of the file
+    /// ([`View::give_way`]). Not set while the first call that publishes it still waits
+    /// and tries: then it is merged with what another node publishes meanwhile.
+    given_up: bool,
+    /// The same for what was written since a commit that is in doubt.
+    given_up_since: bool,
+    /// The file's last name was removed through this view, where the writes could be
+    /// read: they go with it.
+    removed_here: bool,
+    /// Where the file was, for a conflict copy made once it is gone.
+    place: Option<Place>,
+}
+
+/// A file's path below the view's root, and whose it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Place {
+    pub(super) path: String,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+    pub(super) mode: u32,
+}
+
+impl Failed {
+    fn now() -> Self {
+        Self {
+            since_s: constellation_fs_core::types::now_ns() / 1_000_000_000,
+            len: 0,
+            error: None,
+            given_up: false,
+            given_up_since: false,
+            removed_here: false,
+            place: None,
+        }
+    }
 }
 
 /// What `getattr` overlays from a write session on the committed row.
@@ -711,17 +750,47 @@ impl WriteShards {
 
     pub(super) fn note_failed(&self, ino: Ino, len: u64, error: Code) {
         let mut failed = self.failed.lock().unwrap();
-        let since_s = failed.get(&ino).map(|f| f.since_s);
-        let since_s =
-            since_s.unwrap_or_else(|| constellation_fs_core::types::now_ns() / 1_000_000_000);
-        failed.insert(
-            ino,
-            Failed {
-                since_s,
-                len,
-                error,
-            },
-        );
+        let failed = failed.entry(ino).or_insert_with(Failed::now);
+        failed.len = len;
+        failed.error = Some(error);
+    }
+
+    /// Whether `ino`'s session is one that gives way to a newer version of the file
+    /// ([`Failed::given_up`]).
+    pub(super) fn is_given_up(&self, ino: Ino) -> bool {
+        let failed = self.failed.lock().unwrap();
+        failed.get(&ino).is_some_and(|f| f.given_up)
+    }
+
+    /// The files with such a session.
+    pub(super) fn given_up(&self) -> Vec<Ino> {
+        let failed = self.failed.lock().unwrap();
+        let given_up = failed.iter().filter(|(_, f)| f.given_up);
+        given_up.map(|(ino, _)| *ino).collect()
+    }
+
+    /// The commit in doubt of `ino`'s session landed: what was done since is left.
+    pub(super) fn landed(&self, ino: Ino) {
+        if let Some(f) = self.failed.lock().unwrap().get_mut(&ino) {
+            f.given_up = std::mem::take(&mut f.given_up_since);
+        }
+    }
+
+    /// `ino`'s last name was removed through this view.
+    pub(super) fn removed_here(&self, ino: Ino) {
+        if let Some(f) = self.failed.lock().unwrap().get_mut(&ino) {
+            f.removed_here = true;
+        }
+    }
+
+    pub(super) fn is_removed_here(&self, ino: Ino) -> bool {
+        let failed = self.failed.lock().unwrap();
+        failed.get(&ino).is_some_and(|f| f.removed_here)
+    }
+
+    /// Where `ino` was when its session was given up.
+    pub(super) fn place(&self, ino: Ino) -> Option<Place> {
+        self.failed.lock().unwrap().get(&ino)?.place.clone()
     }
 
     /// Whether `ino` has writes to publish. A read or a flush under way may have them
@@ -731,14 +800,23 @@ impl WriteShards {
         self.pending(&shard, ino).is_some_and(|p| p.changed)
     }
 
-    /// A close or an `fsync` of `ino` failed: note its writes, if there are any.
+    /// [`View::note_left`] and, without an error, [`View::note_unattended`].
     /// (Under the shard lock: whoever ends the session after this forgets it. So does a
     /// flush under way that succeeds.)
-    pub(super) fn note_left(&self, ino: Ino, error: Code) {
+    pub(super) fn give_up(&self, ino: Ino, error: Option<Code>, place: Option<Place>) {
         let shard = self.lock(ino);
-        if let Some(pending) = self.pending(&shard, ino).filter(|p| p.changed) {
-            self.note_failed(ino, pending.len, error);
-        }
+        let Some(pending) = self.pending(&shard, ino).filter(|p| p.changed) else {
+            return;
+        };
+        // (Detached: it is not known here, and then it counts as changed.)
+        let since = shard.get(&ino).is_none_or(WriteState::changed_since_open);
+        let mut failed = self.failed.lock().unwrap();
+        let failed = failed.entry(ino).or_insert_with(Failed::now);
+        failed.len = pending.len;
+        failed.error = error.or(failed.error);
+        failed.place = place.or(failed.place.take());
+        failed.given_up = true;
+        failed.given_up_since |= since;
     }
 
     /// `ino`'s session is gone.

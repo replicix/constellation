@@ -582,7 +582,7 @@ impl View {
                     .locks()
                     .with_stats(|s| s.lapse_park_refused_ring += 1);
                 if let Some(ino) = publish {
-                    self.writes.note_left(ino, Code::Io);
+                    self.note_left(ino, Code::Io);
                 }
                 r.done(Err(Code::Io.into()));
                 return Ok(());
@@ -611,7 +611,7 @@ impl View {
                 crate::locks::ParkEnd::NoThread => Code::Io,
             };
             if let Some(ino) = publish {
-                view.writes.note_left(ino, code);
+                view.note_left(ino, code);
             }
             r.done(Err(VfsError::from(code)));
         };
@@ -928,6 +928,7 @@ impl crate::locks::LockFlush for View {
             .and_then(|()| self.drain_inode(ino))
             .and_then(|()| self.sync_barrier(ino));
         if let Err(code) = r {
+            self.note_left(ino, code);
             tracing::warn!(target: "constellation::locks", ino, %code, "flush before a lock release failed");
         }
         crate::locks::LockFlushOutcome {

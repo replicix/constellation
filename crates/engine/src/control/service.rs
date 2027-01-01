@@ -842,6 +842,15 @@ impl EngineControl {
                 duration_ms_max: stats.reship_duration_ms_max,
                 sync_failed: stats.reship_sync_failed,
             },
+            conflict_copies: {
+                let copies = self.forward.copies();
+                api::ConflictCopiesStatus {
+                    made: copies.made,
+                    last: (copies.last.into_iter())
+                        .map(|path| api::ConflictCopy { path })
+                        .collect(),
+                }
+            },
             speculation: {
                 api::SpeculationStatus {
                     outstanding: counts.map(|c| c.outstanding),

@@ -74,9 +74,43 @@ pub(super) fn sequencer(s: &Shared, op: &MutateOp, rid: Rid) -> ClientReply {
     )
 }
 
+/// What `program` answers, with the other end of its view's `SyncHandle` served:
+/// `upload` says whether the chunks are in S3, and `s` is the sequencer's.
+pub(super) fn serve<T: Send>(
+    core: &mut tokio::sync::mpsc::UnboundedReceiver<SyncRequest>,
+    s: &Shared,
+    program: impl FnOnce() -> T + Send,
+    mut upload: impl FnMut() -> Result<(), crate::sync::SyncFailure>,
+) -> T {
+    std::thread::scope(|scope| {
+        let program = scope.spawn(program);
+        let started = std::time::Instant::now();
+        loop {
+            match core.try_recv() {
+                Ok(SyncRequest::DrainInode { reply, .. }) => {
+                    let _ = reply.send(upload());
+                }
+                Ok(SyncRequest::Submit { op, rid, reply, .. }) => {
+                    let _ = reply.send(sequencer(s, &op, rid));
+                }
+                Ok(_) => {}
+                Err(_) if program.is_finished() => break,
+                Err(_) => {
+                    assert!(started.elapsed() < Duration::from_secs(60), "stuck");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        program.join().unwrap()
+    })
+}
+
 impl Nodes {
     pub(super) fn new() -> Self {
-        let s = shared();
+        Self::on(shared())
+    }
+
+    pub(super) fn on(s: Shared) -> Self {
         let mut here = view(&s, "staging-here", CHUNK as u32, 1 << 30);
         let there = view(&s, "staging-there", CHUNK as u32, 1 << 30);
         let ino = s.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
@@ -193,6 +227,25 @@ impl Nodes {
         });
         self.core = core;
         closed
+    }
+
+    /// What `op` answers, run as a program's calls on node 1 are: the core says
+    /// that every chunk is in S3, and is the sequencer of whatever it is given.
+    pub(super) fn served<T: Send>(&mut self, op: impl FnOnce(&Self) -> T + Send) -> T {
+        self.served_with(op, |_| Ok(()))
+    }
+
+    /// [`Self::served`]; `upload` says whether the chunks are in S3, each time.
+    pub(super) fn served_with<T: Send>(
+        &mut self,
+        op: impl FnOnce(&Self) -> T + Send,
+        mut upload: impl FnMut(&Self) -> Result<(), crate::sync::SyncFailure>,
+    ) -> T {
+        let mut core = std::mem::replace(&mut self.core, tokio::sync::mpsc::unbounded_channel().1);
+        let nodes = &*self;
+        let answered = serve(&mut core, &nodes.s, move || op(nodes), || upload(nodes));
+        self.core = core;
+        answered
     }
 
     pub(super) fn close_until_known(&mut self) -> Result<(), Code> {

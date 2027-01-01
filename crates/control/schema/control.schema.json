@@ -1242,6 +1242,41 @@
       ],
       "type": "object"
     },
+    "ConflictCopiesStatus": {
+      "description": "Files under `.constellation-conflict/` that hold what this node could not publish\ninto the file it was written to.",
+      "properties": {
+        "last": {
+          "description": "The last 20 of them, the newest at the end.",
+          "items": {
+            "$ref": "#/$defs/ConflictCopy"
+          },
+          "type": "array"
+        },
+        "made": {
+          "description": "Made since start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "made",
+        "last"
+      ],
+      "type": "object"
+    },
+    "ConflictCopy": {
+      "properties": {
+        "path": {
+          "description": "Its path in the file system.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
     "ControlError": {
       "description": "A failed control call. See the [module docs](self).",
       "properties": {
@@ -11607,6 +11642,13 @@
         "clock": {
           "$ref": "#/$defs/ClockStatus",
           "description": "Plan 30 §M12: the hybrid logical clock inode times come from, and\nthe stamps of other nodes' clocks it refused to follow."
+        },
+        "conflict_copies": {
+          "$ref": "#/$defs/ConflictCopiesStatus",
+          "default": {
+            "last": [],
+            "made": 0
+          }
         },
         "coop": {
           "$ref": "#/$defs/CoopStatus",

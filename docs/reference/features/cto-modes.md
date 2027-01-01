@@ -63,6 +63,12 @@ The mode is per mount (`--cto bounded|strict`), with
 stored in the registry. A sequencer serves strict readers whatever its
 own mount's mode is.
 
+**Neither mode orders two saves that overlap.** If two nodes save the same file whole at
+overlapping times (each opens it with `O_TRUNC`, writes and closes), the file can be a
+mixture of both afterwards, without an error and without a conflict copy. Save by rename
+(write another file, then rename it over the old one), which leaves one whole version, or
+take a [lock](cluster-locks.md) around the save.
+
 ### Choosing a mode
 
 The default is `bounded`

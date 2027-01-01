@@ -450,7 +450,7 @@ fn what_fails_before_the_publish_is_listed() {
             let writes = &node.b.writes;
             writes.forget_failed(ino);
             let ws = writes.detach(ino).unwrap();
-            writes.note_left(ino, Code::Io);
+            node.b.note_left(ino, Code::Io);
             writes.reattach(ino, ws);
             assert_eq!(node.b.failed_files(9).len(), 1, "{what}: a read runs");
         });

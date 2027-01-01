@@ -5,6 +5,7 @@
 //! core's (`constellation_authority::core::client` and `::holder`); the
 //! wire round trip is `crate::authority_driver`'s.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,12 +37,23 @@ pub fn forwarding_enabled() -> bool {
 
 pub use constellation_meta::SYSTEM_RID_FLAG;
 
+/// The conflict copies made since start, for `status`.
+#[derive(Clone, Default)]
+pub struct ConflictCopies {
+    pub made: u64,
+    /// The paths of the last [`COPIES_NAMED`], the newest at the end.
+    pub last: VecDeque<String>,
+}
+
+const COPIES_NAMED: usize = 20;
+
 /// Forward round-trip counters for `status`, and the system-rid allocator.
 pub struct ForwardState {
     pub ok: AtomicU64,
     pub err: AtomicU64,
     /// Conflict copy attempts that failed on an error (`recovery`).
     pub copy_errors: AtomicU64,
+    copies: Mutex<ConflictCopies>,
     pub latencies_us: Mutex<Vec<u64>>,
     /// This mount's incarnation (`Meta::adopt_mount`), folded into every
     /// [`ForwardState::next_system_rid`] so system rids never repeat across
@@ -61,10 +73,25 @@ impl ForwardState {
             ok: AtomicU64::new(0),
             err: AtomicU64::new(0),
             copy_errors: AtomicU64::new(0),
+            copies: Mutex::default(),
             latencies_us: Mutex::new(Vec::new()),
             mount_incarnation,
             system_rid_seq: AtomicU64::new(0),
         })
+    }
+
+    /// A conflict copy is there, at `path`.
+    pub fn note_copy(&self, path: String) {
+        let mut copies = self.copies.lock().unwrap();
+        copies.made += 1;
+        if copies.last.len() == COPIES_NAMED {
+            copies.last.pop_front();
+        }
+        copies.last.push_back(path);
+    }
+
+    pub fn copies(&self) -> ConflictCopies {
+        self.copies.lock().unwrap().clone()
     }
 
     /// A rid for a mutation not issued through the FUSE write path's own

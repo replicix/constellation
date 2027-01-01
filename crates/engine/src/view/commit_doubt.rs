@@ -117,6 +117,12 @@ impl WriteState {
         }));
     }
 
+    /// Whether the session was changed after the commit that is in doubt.
+    pub(super) fn changed_since_open(&self) -> bool {
+        let now = (self.mtime_ns, self.commit_ctime());
+        (self.open.as_ref()).is_some_and(|open| (open.mtime_ns, open.ctime_ns) != now)
+    }
+
     /// `open` never ran: all of the session is still to be published.
     fn never_ran(&mut self, open: OpenCommit) {
         let cut_since = self.own_cut.as_ref().map_or(u64::MAX, |cut| cut.to);
@@ -149,6 +155,7 @@ impl WriteState {
             }
         }
         self.base = Some(base);
+        self.base_is_own = true;
         self.floor = self.own_cut.as_ref().map(|cut| cut.to);
         let wrote_into = |written: &Written, idx: u64| {
             let start = idx * chunk_size;
@@ -239,11 +246,17 @@ impl View {
         }
         let more = (open.mtime_ns, open.ctime_ns) != (ws.mtime_ns, ws.commit_ctime());
         ws.landed(*open, base, u64::from(self.chunk_size));
+        self.writes.landed(ino);
         Ok(Some(Settled::Landed { more }))
     }
 
     /// The session as it is now, for `publish_inode` to keep as a conflict copy.
-    fn refuse_session(&self, ino: Ino, ws: &WriteState, why: &'static str) -> Result<(), Code> {
+    pub(super) fn refuse_session(
+        &self,
+        ino: Ino,
+        ws: &WriteState,
+        why: &'static str,
+    ) -> Result<(), Code> {
         let base = match &ws.base {
             Some(base) => base.clone(),
             None => self.load_manifest(ino)?,

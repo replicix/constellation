@@ -106,6 +106,7 @@ mod durable;
 pub use durable::Handle as OpenHandle;
 mod flush;
 mod frozen_manifests;
+mod give_way;
 mod handoff;
 mod io;
 mod kernel_cache;
@@ -164,6 +165,8 @@ pub(crate) mod fsync_drain_tests;
 mod grant_ready_tests;
 #[cfg(test)]
 mod kbuf_tests;
+#[cfg(test)]
+mod kept_save_tests;
 #[cfg(test)]
 mod kernel_cache_tests;
 #[cfg(test)]
@@ -955,6 +958,9 @@ impl View {
     /// wake for it) — the common case, the unlink's own lookup let go of
     /// as the unlink returns, costs no hold write.
     pub(crate) fn reap_after_unlink(&self, ino: Ino) -> bool {
+        if self.unlinked(ino) {
+            self.writes.removed_here(ino);
+        }
         // An orphan, or a last name whose unlink this replica has yet to
         // apply ([`View::unlinking`]): it becomes one there.
         // (An unreadable record counts as one: its data stays until the
@@ -995,7 +1001,8 @@ impl View {
                 self.remember_dead(attr);
             }
         }
-        // What a failed last close left of it: nobody can publish that now. (A
+        // What a failed last close left of it: it goes with the file, which was
+        // removed here, where those writes could be read. (A
         // file that has another name keeps it.)
         if self.orphaned(ino) {
             self.drop_writes(ino);

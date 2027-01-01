@@ -1169,11 +1169,17 @@ async fn export(
         }
     };
     meta.note_copy_made(queue_seq, made_ino)?;
+    let path = match meta.path_of(dir) {
+        Ok(dir) => format!("{}/{dest}", dir.trim_end_matches('/')),
+        // (Only its name is less: the copy is there.)
+        Err(_) => format!("{dir_name}/{dest}"),
+    };
     tracing::error!(
-        path = %format!("{dir_name}/{dest}"),
+        %path,
         reason = %refusal.reason,
         "stranded op materialized as a conflict copy"
     );
+    forward.note_copy(path);
     Ok(true)
 }
 
@@ -2305,6 +2311,18 @@ mod tests {
                 assert!(fired > 0, "{kind} {read:?} never read");
             }
         }
+    }
+
+    /// `status` names a copy once it is there, by its path in the file system.
+    #[tokio::test]
+    async fn a_finished_export_is_named() {
+        let x = local_file("setattr");
+        assert_eq!(x.forward.copies().made, 0);
+        assert!(run_locked(&x).await.unwrap());
+        let copies = x.forward.copies();
+        assert_eq!((copies.made, copies.last.len()), (1, 1));
+        let ino = x.meta.resolve_path(&copies.last[0]).unwrap();
+        assert!(ino.is_some(), "{:?} is no path", copies.last);
     }
 
     #[tokio::test]

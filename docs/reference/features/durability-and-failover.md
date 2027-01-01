@@ -1213,8 +1213,16 @@ These are older, per-mount knobs that combine with the policies above:
   **Until they are published they exist only in the node's process: a crash, a
   kill or a power cut loses them, and nothing names them afterwards.** The log
   names the file, and `status` lists it in `unpublished` (path, size, since
-  when, the last error) and counts it as pending. An `fsync()`, a `syncfs()`,
-  the close of a descriptor that can write, and the unmount try again. If they
+  when, the last error) and counts it as pending. An `fsync()`,
+  the close of a descriptor that can write, a suspend, `umount --check` and the unmount
+  try again. **If another node has saved a newer version or deleted the file by then,
+  that stays.** The kept writes, over the version they were made on, go into a file under
+  `.constellation-conflict/`. The call that tried fails with `EIO`, as does the next
+  `fsync()` or `close()` of every other descriptor that had the file open, once. The log
+  names the file, and `status` lists the copies made since the start (`conflict_copies`).
+  The same goes for pages of a mapping that arrive after the file was closed, and for a
+  program killed while it waited ([ADR-173](../../explanation/DECISIONS.md#adr-173-a-save-that-failed-gives-way-to-a-newer-version)).
+  If they
   still cannot be published (a chunk they build on cannot be read), `umount`
   and `leave` are refused, unless forced, and name the first few files. An
   unmount that is forced, or that cannot be refused (`fusermount`, a signal),

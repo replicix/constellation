@@ -1797,7 +1797,12 @@ impl Vfs for View {
         }
         let n = match done {
             Ok(n) if flags.contains(OpenFlags::SYNC) => n,
-            Ok(n) => return r.done(Ok(n)),
+            Ok(n) => {
+                if cx.page_writeback {
+                    self.note_unattended(ino);
+                }
+                return r.done(Ok(n));
+            }
             Err(e) => return r.done(self.ino_err(ino, e)),
         };
         // `O_SYNC`/`O_DSYNC` (plan 39 §3.3): the publication waits like
@@ -1905,13 +1910,14 @@ impl Vfs for View {
         let finish = move |view: &View, work: Result<(), Code>| -> Result<(), Code> {
             let result = gate.and_then(|owed| {
                 work?;
-                if owed {
+                // (Or its writes went into a conflict copy while it waited.)
+                if owed || (publishes && view.takes_error(ino, fh)) {
                     return Err(Code::Io);
                 }
                 Ok(())
             });
             if let (true, Err(code)) = (publishes, result) {
-                view.writes.note_left(ino, code);
+                view.note_left(ino, code);
             }
             if result == Err(Code::Io) {
                 view.lock_errors_reported(ino, fh);
@@ -2044,6 +2050,7 @@ impl Vfs for View {
                     .any(|held| owners.contains(&held.owner))
             });
         let publishing = crate::locks::begin_close(ino, ends_turn);
+        self.note_released(ino, flags);
         let gate = self.lock_publish_gate(ino, fh, &mut waiter!(cx, r));
         drop(_closed);
         // The open file description's own (OFD) locks end with it too. A
@@ -2102,10 +2109,12 @@ impl Vfs for View {
         #[cfg(test)]
         BEFORE_WRITER_GONE.with(run_hook);
         self.note_writer_release(ino, flags);
+        // (Pages written back since.)
+        self.note_unattended(ino);
         if publishes {
             flush_result = self.after_a_writers_close(ino, flush_result);
             if let Err(code) = flush_result {
-                self.writes.note_left(ino, code);
+                self.note_left(ino, code);
             }
         }
         // ADR-92: a write handle of the predecessor process, or the last
@@ -2149,7 +2158,8 @@ impl Vfs for View {
         let reap = last && !self.unlinked_referenced(ino);
         let orphan = reap && self.orphaned(ino);
         if orphan || (reap && self.unlinked(ino) && flush_result == Err(Code::Stale)) {
-            if self.drop_writes(ino) && !orphan {
+            let dropped = self.keep_removed(ino).is_ok() && self.drop_writes(ino);
+            if dropped && !orphan {
                 tracing::warn!(
                     ino,
                     "the last close dropped writes to a file the sequencer does not have; \
@@ -2206,13 +2216,13 @@ impl Vfs for View {
         let _w = self.watch.enter("fsync", ino);
         admit!(self, cx, r, _admitted, owner_fence_checked_later, |code| {
             if let Ok(ino) = self.enter_ino(ino) {
-                self.writes.note_left(ino, code);
+                self.note_left(ino, code);
             }
         });
         let ino = enter!(self, ino, r);
         let owner_gate = self.lock_owner_gate(cx, &mut waiter!(cx, r));
         if let Err(code) = owner_gate {
-            self.writes.note_left(ino, code);
+            self.note_left(ino, code);
             // This `EIO` also reports a discard this description has not
             // reported yet (plan 39 §3.7: once, not again after the fence
             // lifts).
@@ -2229,7 +2239,7 @@ impl Vfs for View {
         let owed = match publish_gate {
             Ok(owed) => owed,
             Err(e) => {
-                self.writes.note_left(ino, e);
+                self.note_left(ino, e);
                 // As the owner fence's `EIO` above: the report of every
                 // discard this description has not reported yet.
                 if e == Code::Io {
@@ -2256,7 +2266,7 @@ impl Vfs for View {
             result => result,
         };
         let finish =
-            move |view: &View| durable(view).inspect_err(|code| view.writes.note_left(ino, *code));
+            move |view: &View| durable(view).inspect_err(|code| view.note_left(ino, *code));
         // Plan 39 §3.3: the wait may last an S3 outage, so it runs on the
         // `fsync` pool, never on a frontend worker (the workers must stay
         // free to deliver the interrupt that ends it).
@@ -3167,7 +3177,7 @@ impl Vfs for View {
         for ino in self.writes.pending_inos() {
             let gate = self.lock_publish_gate(ino, Fh(0), &mut waiter!(cx, r));
             if let Err(code) = gate {
-                self.writes.note_left(ino, code);
+                self.note_left(ino, code);
             }
             match gate {
                 Ok(_) => {}
@@ -3182,7 +3192,7 @@ impl Vfs for View {
             }
             let flushed = self.flush_inode(ino, true);
             if let Err(code) = flushed {
-                self.writes.note_left(ino, code);
+                self.note_left(ino, code);
             }
             match flushed {
                 Ok(()) => {}

@@ -2056,17 +2056,27 @@ impl Engine {
         }
 
         let kernel_inval = kernel_inval::enabled().then(kernel_inval::KernelInvalidator::start);
+        let lifecycle_of_hook = Arc::new(std::sync::OnceLock::<
+            std::sync::Weak<crate::lifecycle::Lifecycle>,
+        >::new());
         {
             // Every foreign apply feeds the kernel invalidations and the
             // cooperative cache's fresh-chunk hints (who wrote the chunks
             // a new manifest names, `coop::fresh`).
             let inval = kernel_inval.as_ref().map(|k| k.hook());
             let coop = coop.clone();
+            let lifecycle = lifecycle_of_hook.clone();
             meta.set_foreign_apply_hook(Box::new(move |records| {
                 if let Some(inval) = &inval {
                     inval(records);
                 }
                 coop.note_foreign_records(records);
+                // (None yet: no view is open.)
+                if let Some(lifecycle) = lifecycle.get().and_then(std::sync::Weak::upgrade) {
+                    for view in lifecycle.open_views() {
+                        view.foreign_applied(records);
+                    }
+                }
             }));
             // Plan 42 §5.1.5: so does every row a stranding pass restores.
             if let Some(k) = &kernel_inval {
@@ -2094,6 +2104,7 @@ impl Engine {
                 sticky_release_wait: Duration::from_millis(sticky_release_wait_ms),
             },
         );
+        let _ = lifecycle_of_hook.set(Arc::downgrade(&lifecycle));
         if profile.leases == crate::LeaseMode::ForwardOnly
             || profile.p2p == crate::P2pMode::DialOnly
             || profile.uploads == crate::UploadMode::UnmeteredOnly
@@ -5300,6 +5311,144 @@ mod tests {
         // Nothing is left: a check says so, and still only looks.
         let looked = unmount(true, false).expect("nothing to lose");
         assert_ne!(looked, unmounted, "a check unmounts");
+    }
+
+    /// What goes through every kept write of a view.
+    #[derive(Clone, Copy, Debug)]
+    enum Sweep {
+        /// `umount --check`.
+        Check,
+        Unmount,
+        /// The machine goes to sleep.
+        Suspend,
+    }
+
+    /// The writes that a failed close left can be published again by now (`/f`), and a
+    /// page of a mapping was written back with no call to wait for it (`/g`). Both
+    /// files have a newer version: that one stays, and the kept writes go beside it.
+    #[test]
+    fn a_check_before_an_unmount_or_a_suspend_leaves_a_newer_version_alone() {
+        use constellation_fs_core::manifest::{ChunkInfo, Manifest};
+        use constellation_meta::{MetaStore, CONFLICT_DIR};
+        let mut wrong = Vec::new();
+        for sweep in [Sweep::Check, Sweep::Unmount, Sweep::Suspend] {
+            let root = tempfile::tempdir().unwrap();
+            let (_rt, engine, view) = with_a_file_left(root.path());
+            let caps = FrontendCaps::linux_fuse(false);
+            let other = engine
+                .open_view(ViewSpec::new("/"), caps, DeferredEvents::new())
+                .unwrap();
+            let caller = Caller::root();
+            let cx = |kind| OpCtx::new(kind, &caller);
+            let (fh, flags) = (constellation_vfs::Fh(0), OpenFlags::WRITE);
+            let save = |ino, data: &[u8]| {
+                let (write, data) = (cx(OpKind::Write), WriteData::Borrowed(data));
+                Blocking::run(|r| other.write(&write, ino, fh, 0, data, flags, r)).unwrap();
+                Blocking::run(|r| other.flush(&cx(OpKind::Flush), ino, fh, LockOwner(0), r))
+                    .unwrap();
+            };
+            let f = engine.meta().lookup(ROOT_INO, "f").unwrap().unwrap().ino;
+            let g = engine.meta.create(ROOT_INO, "g", 0o644, 0, 0).unwrap().ino;
+            save(g, &[3; 5000]);
+
+            let chunk = [1; 5000];
+            let hash = engine.store.hash(&chunk);
+            let old = Manifest::decode(&engine.meta.manifest(f).unwrap().unwrap()).unwrap();
+            let ChunkInfo::Inline(chunks) = &old.chunks else {
+                panic!("a spilled manifest");
+            };
+            assert_eq!(chunks[&0], hash, "setup: another chunk is missing");
+            let dirty = constellation_fs_core::cache::ChunkState::Dirty;
+            engine.cache.insert(&hash, &chunk, dirty).unwrap();
+            assert_eq!(engine.failed_count(), 1, "setup: nothing is left");
+            let page = cx(OpKind::Write).with_page_writeback(true);
+            let data = WriteData::Borrowed(b"a page");
+            Blocking::run(|r| view.write(&page, g, fh, 100, data, flags, r)).unwrap();
+            assert_eq!(view.unpublished_files().len(), 2, "setup: not kept");
+
+            save(f, &[2; 6000]);
+            save(g, &[4; 6000]);
+            let now = || [f, g].map(|ino| engine.meta.manifest(ino).unwrap());
+            let newer = now();
+
+            if let Sweep::Suspend = sweep {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let lifecycle = engine.lifecycle();
+                lifecycle.apply(constellation_platform::LifecycleEvent::Suspending { deadline });
+                let report = lifecycle.status().last_suspend.expect("a suspend report");
+                // (A file that gave way does not keep the machine awake.)
+                assert!(report.within_deadline && report.flushed, "{report:?}");
+            } else {
+                let host = OneView(engine.clone(), view.clone(), Mutex::new(Going::No));
+                let control = crate::control::EngineControl::new(
+                    engine.clone(),
+                    Arc::new(host),
+                    crate::log_buffer::LogBuffer::default(),
+                    view.prefetch_stats(),
+                    "test",
+                );
+                let _ = control.unmount_view(&api::ViewUnmountParams {
+                    mountpoint: "/mnt".into(),
+                    check: matches!(sweep, Sweep::Check),
+                    ..Default::default()
+                });
+            }
+            let now = now();
+            // A copy is queued, or made by now.
+            let queued = engine.meta.pending_replays().unwrap();
+            let dir = engine.meta.lookup(ROOT_INO, CONFLICT_DIR).unwrap();
+            let made = dir.map_or(Vec::new(), |dir| engine.meta.readdir(dir.ino).unwrap());
+            for (i, name) in ["f", "g"].into_iter().enumerate() {
+                if now[i] != newer[i] {
+                    wrong.push(format!("{sweep:?}: the kept writes are over /{name}"));
+                }
+                let is_queued = queued.iter().any(|q| {
+                    matches!(&q.op, constellation_meta::MutateOp::Publish { name: n, .. } if n == name)
+                });
+                if !is_queued && !made.iter().any(|entry| entry.name.starts_with(name)) {
+                    wrong.push(format!("{sweep:?}: no conflict copy of /{name}"));
+                }
+            }
+            let _ = engine.shutdown();
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Another node's save is applied here: what a failed close left of the file goes
+    /// beside it, though nothing tries it again.
+    #[test]
+    fn a_kept_write_gives_way_when_another_nodes_save_is_applied() {
+        use constellation_meta::{LogRecord, MetaStore};
+        let root = tempfile::tempdir().unwrap();
+        let (_rt, engine, _view) = with_a_file_left(root.path());
+        assert_eq!(engine.failed_count(), 1, "setup: nothing is left");
+        let f = engine.meta.lookup(ROOT_INO, "f").unwrap().unwrap();
+        // (The copy needs the chunk that the close could not read.)
+        let chunk = [1; 5000];
+        let dirty = constellation_fs_core::cache::ChunkState::Dirty;
+        (engine.cache)
+            .insert(&engine.store.hash(&chunk), &chunk, dirty)
+            .unwrap();
+        let newer = constellation_fs_core::manifest::Manifest::empty(4096).encode();
+        engine.meta.set_manifest(f.ino, &newer, 0).unwrap();
+        let now = constellation_meta::hlc::now_ns();
+        // (As the replica says it once it has applied the other node's record.)
+        engine
+            .meta
+            .note_foreign_applied(&[LogRecord::WriteManifest {
+                ino: f.ino,
+                base_manifest: None,
+                manifest: newer,
+                size: 0,
+                time_ns: now,
+                mtime_ns: now,
+            }]);
+        let started = Instant::now();
+        while engine.failed_count() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "still kept");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = engine.shutdown();
     }
 
     /// What a closed view has lost is past: no `leave` is refused for it.
