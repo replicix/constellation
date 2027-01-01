@@ -13851,16 +13851,19 @@ old writes. `status` lists the file all that time.
 - A program whose writes gave way, and that goes on writing through the same descriptor in
   spite of the `EIO`, writes to the newer version. This decision leaves that open, but for
   an append (`O_APPEND`). The kernel puts it at the length that it remembers, which is the
-  failed save's until something asks for the file's attributes. A shell's `>>` closes a
-  duplicated descriptor before it writes; that close makes the old save give way, and the
-  line went over the newer version. Nothing can tell the kernel the new length, and a close
-  may not wait for a notification to it. So until the file's last close on this node, an
-  append fails with `EIO` if it is not at the file's end as this node knows it, or if the
-  newer version has not arrived here yet. The next open asks for the length; a program that
-  keeps its descriptor and never asks gets `EIO` for every further append. If the newer
-  version is changed back to the old one, appends fail until that close too. Without a
-  failed save, appends of two nodes to one file still overwrite each other: as on NFS,
-  appending is not atomic across nodes.
+  failed save's until it has been notified. A shell's `>>` closes a duplicated descriptor
+  before it writes; that close makes the old save give way, and the line went over the newer
+  version. The close can't wait for the notification, which can be held up by the call
+  itself. So an append fails with `EIO` if it is not at the file's end as this node knows
+  it, or if the newer version has not arrived here yet. That holds until the file's last
+  close here, longer if the kernel has not been notified by then, and after an upgrade in
+  place. Open the file again, then append; right after the first error that can fail once
+  more. A program that keeps its descriptor and never asks for the length gets `EIO` for
+  every further append. If the newer version came as a refusal and is then changed back to
+  an older one, appends fail until that close too. The same holds for writes that went
+  because their lock ended, or whose cut is unclear. An append that is asked for write by
+  write (`RWF_APPEND`) is not recognised. Without a failed save, appends of two nodes to one
+  file still overwrite each other: as on NFS, appending is not atomic across nodes.
 - Duplicated descriptors and child processes share one open file description, and the
   closes of some have a result that nobody reads. So if the writes that gave way came
   through it, each of its closes answers `EIO`, until an `fsync` through it has. Other

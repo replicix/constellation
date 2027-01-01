@@ -2,10 +2,11 @@
 //! have saved a newer version by then, and was told so: that one stays as it is, and
 //! what the failed save held is kept beside it.
 
-use super::chunk_image_tests::{read_all, shared};
+use super::chunk_image_tests::{read_all, shared, view};
 use super::commit_doubt_tests::{conflict_copy, old, sequencer, with, Nodes};
 use super::staged_damage_tests::Files;
 use super::*;
+use crate::kernel_inval::KernelInvalidator;
 use constellation_authority::ClientReply;
 use constellation_meta::MutateOutcome;
 use constellation_vfs::{
@@ -325,6 +326,8 @@ fn a_kept_save_of_a_file_replaced_elsewhere_is_kept_aside() {
                 meta.unlink(ROOT_INO, "f").unwrap();
             }
             nodes.served(|nodes| trigger.run(nodes));
+            let marked = nodes.here.writes.gave_way(nodes.ino);
+            assert_eq!(marked, None, "no close is left to forget it");
             let copies = nodes.here.meta.pending_replays().unwrap().len();
             let left = nodes.here.writes.has_session(nodes.ino);
             if copies != 1 {
@@ -1481,6 +1484,17 @@ fn write_with(
         .map_err(|e| e.code())
 }
 
+/// Node 1's kernel is told of changes, once nothing on the file is in flight.
+fn with_a_kernel(nodes: &mut Nodes) -> KernelInvalidator {
+    let kernel = KernelInvalidator::start_with(Duration::from_secs(60));
+    nodes.here.inflight = kernel.inflight();
+    kernel
+}
+
+fn is_told(kernel: &KernelInvalidator) {
+    assert!(kernel.wait_idle(Duration::from_secs(20)), "not told");
+}
+
 /// A shell appends a line to a file with a failed save: it opens the file, closes a
 /// duplicated descriptor, which makes the save give way to node 2's version, and writes
 /// where the kernel remembers the end. That is refused, whether the newer version is
@@ -1496,6 +1510,7 @@ fn an_append_does_not_go_to_the_end_of_a_save_that_gave_way() {
     ] {
         let what = format!("{} bytes, by another {by_other}", newest.len());
         let mut nodes = Nodes::new();
+        let kernel = with_a_kernel(&mut nodes);
         failed_save(&mut nodes, Session::Write);
         save_there(&nodes, &newest);
         nodes.served(|nodes| {
@@ -1525,16 +1540,21 @@ fn an_append_does_not_go_to_the_end_of_a_save_that_gave_way() {
                 Ok(()),
                 "{what}"
             );
+            let caller = Caller::new(0, 0, None);
+            let page = OpCtx::new(OpKind::Write, &caller).with_page_writeback(true);
+            let data = WriteData::Borrowed(b"z");
+            Blocking::run(|r| (nodes.here).write(&page, ino, fh, 3, data, append, r)).unwrap();
             files.fsync(ino, fh).unwrap();
             let _ = files.close(ino, other);
             assert!(
                 nodes.here.writes.gave_way(ino).is_some(),
                 "{what}: still open"
             );
+            is_told(&kernel);
             files.close(ino, fh).unwrap();
             assert!(nodes.here.writes.gave_way(ino).is_none(), "{what}: closed");
         });
-        let appended = with([&newest[..], b"line"].concat(), 1, b"xy");
+        let appended = with([&newest[..], b"line"].concat(), 1, b"xyz");
         assert_eq!(nodes.file(), appended, "{what}");
         assert_eq!(
             conflict_copy(&nodes.here),
@@ -1583,6 +1603,197 @@ fn an_append_waits_for_the_version_that_a_save_gave_way_to() {
         let files = Files::new(&nodes.here);
         assert_eq!(files.fsync(nodes.ino, fh), Err(Code::Io), "owed");
         assert_eq!(files.fsync(nodes.ino, fh), Ok(()));
+    });
+    assert_eq!(nodes.file(), [&newer()[..], b"line"].concat());
+}
+
+/// Two shells append right after each other, or a program's only close makes the save give
+/// way and a shell appends then. The file is opened anew, but the kernel has not been told
+/// yet and has the old length still: refused, until it has been.
+#[test]
+fn an_append_right_after_the_last_close_is_refused_too() {
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    for two_appends in [true, false] {
+        let mut nodes = Nodes::new();
+        let kernel = with_a_kernel(&mut nodes);
+        failed_save(&mut nodes, Session::Write);
+        save_there(&nodes, &newer());
+        nodes.served(|nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let (remembered, end) = (old().len(), newer().len());
+            let first = files.open(ino);
+            let in_flight = nodes.here.inflight.enter(&[ino]);
+            if two_appends {
+                assert_eq!(close_one(nodes, first), Err(Code::Io), "setup");
+                let line = write_with(nodes, first, remembered, b"1", append);
+                assert_eq!(line, Err(Code::Io));
+            }
+            // (It has been told already, or its close is what makes the save give way.)
+            let told = if two_appends { Ok(()) } else { Err(Code::Io) };
+            assert_eq!(files.close(ino, first), told, "{two_appends}");
+            let second = files.open(ino);
+            let line = write_with(nodes, second, remembered, b"2", append);
+            assert_eq!(line, Err(Code::Io), "{two_appends}");
+            files.close(ino, second).unwrap();
+            drop(in_flight);
+            is_told(&kernel);
+            let third = files.open(ino);
+            assert_eq!(write_with(nodes, third, end, b"3", append), Ok(()));
+            files.fsync(ino, third).unwrap();
+            files.close(ino, third).unwrap();
+            assert!(nodes.here.writes.gave_way(ino).is_none(), "{two_appends}");
+        });
+        assert_eq!(nodes.file(), [&newer()[..], b"3"].concat());
+    }
+}
+
+/// A save ends in doubt, and it landed. What was written since gives way to node 2's
+/// version, which is known here only as a refusal. Neither the content from before the
+/// save nor the save itself, which arrives here then, is that version.
+#[test]
+fn an_append_waits_for_the_newer_version_after_a_save_in_doubt_too() {
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    let mut nodes = Nodes::new();
+    let ino = nodes.ino;
+    not_the_holder(&mut nodes);
+    let fh = Files::new(&nodes.here).open(ino);
+    nodes.here.do_write(ino, AT as u64, FAILED).unwrap();
+    let first = Mutex::new(None);
+    let closed = nodes.close(
+        false,
+        |_| {},
+        |_, op, rid| {
+            *first.lock().unwrap() = Some((op.clone(), rid));
+            ClientReply::InDoubt
+        },
+    );
+    assert_eq!(closed, Err(Code::Io));
+    let (op, landed) = first.into_inner().unwrap().unwrap();
+    nodes.here.do_write(ino, 40, b"since").unwrap();
+    nodes.here.note_left(ino, Code::Io);
+    let mut theirs = nodes.here.load_manifest(ino).unwrap();
+    theirs.file_len -= 1;
+    let closed = nodes.close(
+        false,
+        |_| {},
+        |_, _, rid| {
+            ClientReply::Outcome(match rid == landed {
+                true => MutateOutcome::Accepted {
+                    epoch: 1,
+                    records: Vec::new(),
+                },
+                false => MutateOutcome::Conflict {
+                    manifest: Some(theirs.encode()),
+                },
+            })
+        },
+    );
+    assert_eq!(closed, Err(Code::Io));
+    assert!(!nodes.here.writes.has_session(ino), "setup: still kept");
+    nodes.served(|nodes| {
+        let end = old().len();
+        let line = write_with(nodes, fh, end, b"line", append);
+        assert_eq!(line, Err(Code::Io), "the content from before");
+        sequencer(&nodes.s, &op, landed);
+        assert_eq!(nodes.file(), with(old(), AT, FAILED), "setup: it arrives");
+        let line = write_with(nodes, fh, end, b"line", append);
+        assert_eq!(line, Err(Code::Io), "the save itself");
+        save_there(nodes, &newer());
+        let end = newer().len();
+        assert_eq!(write_with(nodes, fh, end, b"line", append), Ok(()));
+    });
+}
+
+/// Node 2 has saved the old content again, and that arrives here: the save gives way, and
+/// an append at the end of it is right.
+#[test]
+fn an_append_to_the_old_content_saved_again_is_not_refused() {
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    save_there(&nodes, &newer());
+    save_there(&nodes, &old());
+    nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let fh = files.open(ino);
+        arrives(nodes, record_of(nodes));
+        assert!(!nodes.here.writes.has_session(ino), "setup: still kept");
+        assert_eq!(write_with(nodes, fh, old().len(), b"line", append), Ok(()));
+        let _ = files.fsync(ino, fh);
+    });
+    assert_eq!(nodes.file(), [&old()[..], b"line"].concat());
+}
+
+/// Writes that made the file longer go because their lock ended, or because their cut is
+/// unclear: the kernel has their length, as after a save that gave way.
+#[test]
+fn an_append_does_not_go_to_the_end_of_writes_that_a_lock_took() {
+    use super::flush::{CUT_UNCLEAR, GRANT_ENDED};
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    for way in [GRANT_ENDED, CUT_UNCLEAR, "recalled", "at the flush"] {
+        let mut nodes = Nodes::new();
+        nodes.served(|nodes| {
+            let (files, ino, here) = (Files::new(&nodes.here), nodes.ino, &nodes.here);
+            let fh = files.open(ino);
+            files.write(ino, fh, 70, b"later");
+            match way {
+                "recalled" => assert!(here.discard_lock_writes(ino)),
+                "at the flush" => {
+                    let gone = Some(Default::default());
+                    here.writes.lock(ino).get_mut(&ino).unwrap().under = gone;
+                    assert_eq!(here.flush_inode(ino, false), Err(Code::Io), "setup");
+                }
+                reason => {
+                    let ws = here.writes.detach(ino).unwrap();
+                    here.refuse_session(ino, &ws, reason).unwrap();
+                    crate::locks::take_lapsed();
+                    here.end_refused(ino, ws, Code::Io);
+                }
+            }
+            assert!(!here.writes.has_session(ino), "{way}: setup");
+            let line = write_with(nodes, fh, 75, b"line", append);
+            assert_eq!(line, Err(Code::Io), "{way}");
+            let end = old().len();
+            assert_eq!(write_with(nodes, fh, end, b"line", append), Ok(()), "{way}");
+            let _ = files.fsync(ino, fh);
+        });
+        assert_eq!(nodes.file(), [&old()[..], b"line"].concat(), "{way}");
+    }
+}
+
+/// The same through a descriptor that an upgrade in place hands over: the kernel keeps its
+/// length of the file across that.
+#[test]
+fn a_handed_over_descriptor_does_not_append_to_a_save_that_gave_way() {
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    save_there(&nodes, &newer());
+    let fh = nodes.served(|nodes| {
+        let fh = Files::new(&nodes.here).open(nodes.ino);
+        assert_eq!(close_one(nodes, fh), Err(Code::Io), "setup");
+        fh
+    });
+    let snapshot = nodes.here.export_handles();
+    let wire = serde_json::to_vec(&snapshot).unwrap();
+    let snapshot: HandleTableSnapshot = serde_json::from_slice(&wire).unwrap();
+    let mut next = view(&nodes.s, "staging-next", nodes.here.chunk_size, 1 << 30);
+    next.sync = nodes.here.sync.take();
+    next.import_handles(&snapshot);
+    nodes.here = next;
+    let kernel = with_a_kernel(&mut nodes);
+    nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let line = write_with(nodes, fh, old().len(), b"line", append);
+        assert_eq!(line, Err(Code::Io));
+        assert_eq!(
+            write_with(nodes, fh, newer().len(), b"line", append),
+            Ok(())
+        );
+        let _ = files.fsync(ino, fh);
+        is_told(&kernel);
+        files.close(ino, fh).unwrap();
+        assert!(nodes.here.writes.gave_way(ino).is_none(), "closed");
     });
     assert_eq!(nodes.file(), [&newer()[..], b"line"].concat());
 }

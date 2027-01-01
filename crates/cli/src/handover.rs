@@ -161,7 +161,8 @@ use std::time::Duration;
 /// kernel's lookup counts) and R3b (`HandleTableSnapshot::listing`, the
 /// open directory streams and the listing hints they pin), and
 /// `MountHandoff::owner` (which mount is the view's own; it replaced `foreign`), and
-/// ADR-173's `OpenHandle::gave_way`. The first `daemon --upgrade` across each is a remount.
+/// ADR-173's `OpenHandle::gave_way` and `HandleTableSnapshot::gave_way`. The first
+/// `daemon --upgrade` across each is a remount.
 pub const HANDOVER_VERSION: u32 = 6;
 
 /// `daemon.lock`'s descriptor (held for the process's life; handed on).

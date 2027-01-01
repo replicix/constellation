@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The reason of a conflict copy of kept writes.
 pub(super) const NEWER_VERSION: &str =
     "it could not be saved in time, and another node has saved a newer version of the file since";
-const REMOVED: &str =
+pub(super) const REMOVED: &str =
     "it could not be saved in time, and another node has deleted or replaced the file since";
 const CUT_SINCE: &str = "it could not be saved in time, and the file was cut here since";
 
@@ -331,16 +331,36 @@ impl View {
         }
     }
 
+    /// The versions of `ino` that can be seen here before `newer` is, which another node
+    /// told of: the one shown now, and `base` (a commit of this node, perhaps, that has
+    /// not arrived either).
+    pub(super) fn older_than(
+        &self,
+        ino: Ino,
+        newer: Option<Vec<u8>>,
+        base: Option<&Manifest>,
+    ) -> Vec<Vec<u8>> {
+        let shown = self.load_manifest(ino).ok().map(|m| m.encode());
+        if newer.is_none() || newer == shown {
+            return Vec::new();
+        }
+        shown
+            .into_iter()
+            .chain(base.map(Manifest::encode))
+            .collect()
+    }
+
     /// A program appends to `ino` (`O_APPEND`), and the kernel has chosen `off` by the
-    /// length that it remembers. Nothing tells it the new one when writes give way: it
-    /// asks with the next `stat` or open. Until then the append would go over the newer
-    /// version, or leave a hole behind it, so it fails. So it does while the newer version
-    /// has not arrived here: its end is not known then. The caller holds the operation lock.
+    /// length that it remembers. When writes give way it is notified, but nobody can wait
+    /// for that, and until then it has the old length, also in a new open. The append
+    /// would go over the newer version, or leave a hole behind it, so it fails. So it does
+    /// while the newer version has not arrived here: its end is not known then. The caller
+    /// holds the operation lock.
     pub(super) fn check_append(&self, ino: Ino, off: u64) -> Result<(), Code> {
-        let Some(superseded) = self.writes.gave_way(ino) else {
+        let Some(older) = self.writes.gave_way(ino) else {
             return Ok(());
         };
-        let arrived = superseded.is_none_or(|old| self.load_manifest(ino).is_ok_and(|m| m != old));
+        let arrived = (self.load_manifest(ino)).is_ok_and(|now| !older.contains(&now.encode()));
         let size = self.current_attr(ino)?.map_or(off, |attr| attr.size);
         if arrived && size == off {
             return Ok(());
@@ -350,8 +370,8 @@ impl View {
             path = self.path_below_view_root(ino),
             off,
             size,
-            "refused an append (EIO): this file's older writes went into a conflict copy, and \
-             the append was not at the end of the newer version; open the file again, then append"
+            "refused an append (EIO): this file's older writes did not go into it, and \
+             the append was not at the end of the file; open the file again, then append"
         );
         Err(Code::Io)
     }

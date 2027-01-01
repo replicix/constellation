@@ -780,6 +780,7 @@ impl View {
         }
         ws.staging.discard();
         self.retire_writes(ino, Retired::Uncommitted);
+        self.writes.note_gave_way(ino, Vec::new());
         self.meta.locks().note_discard(ino);
         tracing::warn!(
             target: "constellation::locks",
@@ -2397,6 +2398,11 @@ impl View {
             if *given_up.get_or_insert_with(|| self.writes.is_given_up(ino)) {
                 crate::locks::note_lapsed();
                 self.refuse_commit(ino, &commit, give_way::NEWER_VERSION);
+                REFUSED_COMMIT.with(|r| {
+                    if let Some(refused) = &mut *r.borrow_mut() {
+                        refused.newer = current;
+                    }
+                });
                 return Err(Code::Io);
             }
             // `None` means whichever node executed the mutation was us,
@@ -2536,7 +2542,7 @@ pub(super) const GRANT_ENDED: &str =
 
 /// [`RefusedCommit::reason`] of a session with a truncate that may be older or
 /// newer than what another node has published past it.
-const CUT_UNCLEAR: &str =
+pub(super) const CUT_UNCLEAR: &str =
     "it cuts the file, and another node has changed the part that was to be cut";
 
 /// Plan 30 §M14 phase 2: the manifest commit the sequencer refused for a
@@ -2549,6 +2555,8 @@ struct RefusedCommit {
     dirty: Vec<ChunkHash>,
     /// Why it is not published, for whoever finds the copy.
     reason: &'static str,
+    /// The newer version, if another node answered with it.
+    newer: Option<Vec<u8>>,
 }
 
 thread_local! {
@@ -2571,6 +2579,7 @@ impl View {
         let reason = refused.as_ref().map_or("", |c| c.reason);
         let path = self.place_of(ino).map(|place| place.path);
         let path = path.unwrap_or_else(|| format!("ino-{ino}"));
+        let newer = refused.as_ref().and_then(|c| c.newer.clone());
         let kept = refused.is_some_and(|c| self.keep_refused_commit(c));
         if !kept && give_way::gives_way(reason) {
             tracing::error!(
@@ -2593,11 +2602,14 @@ impl View {
         }
         ws.staging.discard();
         self.retire_writes(ino, Retired::Uncommitted);
+        // (Of a deleted file that is closed, no close would forget it.)
+        if reason != give_way::REMOVED {
+            let older = self.older_than(ino, newer, ws.base.as_ref());
+            self.writes.note_gave_way(ino, older);
+        }
         if kept {
             if give_way::gives_way(reason) {
                 self.handles.gave_way(&ws.written_by);
-                let superseded = ws.base.filter(|_| reason == give_way::NEWER_VERSION);
-                self.writes.note_gave_way(ino, superseded);
             }
             tracing::warn!(
                 target: "constellation::locks",
@@ -2630,6 +2642,7 @@ impl View {
                 size: commit.file_len,
                 dirty: commit.dirty.clone(),
                 reason,
+                newer: None,
             })
         });
     }

@@ -403,8 +403,8 @@ What changes for applications:
 - The first `daemon --upgrade` to a binary that identifies a view's own
   mount (it unmounts nothing else) doesn't happen: the old binary goes on
   serving the views. Unmount and remount instead.
-- The same goes, while a file is open, for the first `daemon --upgrade` to a binary that
-  remembers for each open file whether its writes went into a conflict copy
+- The same goes, whether or not a file is open, for the first `daemon --upgrade` to a
+  binary that hands over which files' writes went into a conflict copy
   ([ADR-173](../explanation/DECISIONS.md#adr-173-a-save-that-failed-gives-way-to-a-newer-version)).
 
 ### Per-filesystem settings

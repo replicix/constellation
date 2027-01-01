@@ -99,6 +99,9 @@ pub struct HandleTableSnapshot {
     /// The open directory streams and the listing hints they pin (plan 40
     /// §4.9): a listing in progress stays exact across the handover.
     pub listing: ListingSnapshot,
+    /// ADR-173: the files whose writes gave way, and their older versions
+    /// ([`View::check_append`]): the kernel's lengths of them cross too.
+    gave_way: Vec<(Ino, Vec<Vec<u8>>)>,
     /// ADR-92: the inodes a lock was ever taken on, or a grant or
     /// quarantine was in force on, in the old process
     /// (`LockTables::export_handover_locked`): only they can hold pages
@@ -225,6 +228,14 @@ impl View {
             passthrough: self.export_passthrough(),
             unlinked_refs,
             listing: self.export_listing(),
+            gave_way: self
+                .writes
+                .gave_way
+                .lock()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -253,6 +264,11 @@ impl View {
         self.import_pre_handover_writers(&snapshot.handles, snapshot.locked.as_deref());
         self.import_passthrough(&snapshot.passthrough);
         self.import_listing(&snapshot.listing);
+        self.writes
+            .gave_way
+            .lock()
+            .unwrap()
+            .extend(snapshot.gave_way.iter().cloned());
         // Referenced since before this process, maybe claimed by its hold
         // already: claimed at once, so the first pass here never
         // withdraws a claim the old one published.

@@ -462,10 +462,11 @@ pub(super) struct WriteShards {
     /// The files whose last name is being removed through this view, and those of
     /// `failed` for which it was: their writes could be read here, and go with the file.
     removed_here: Mutex<HashSet<Ino>>,
-    /// The files whose writes gave way, until their last close: the kernel may still
-    /// have the length that they gave it ([`View::check_append`]). With the version they
-    /// were written over, if another node's newer one was the reason.
-    gave_way: Mutex<HashMap<Ino, Option<Manifest>>>,
+    /// The files whose writes gave way, or went for a lock that ended, while the kernel
+    /// may have the length that they gave it ([`View::check_append`]): until a last close
+    /// with no notification pending. With the older versions (encoded) that can be seen
+    /// here until the newer one is.
+    pub(super) gave_way: Mutex<HashMap<Ino, Vec<Vec<u8>>>>,
 }
 
 /// Publishing a session has failed, or nobody is left to publish it.
@@ -804,11 +805,11 @@ impl WriteShards {
         }
     }
 
-    pub(super) fn note_gave_way(&self, ino: Ino, superseded: Option<Manifest>) {
-        self.gave_way.lock().unwrap().insert(ino, superseded);
+    pub(super) fn note_gave_way(&self, ino: Ino, older: Vec<Vec<u8>>) {
+        self.gave_way.lock().unwrap().insert(ino, older);
     }
 
-    pub(super) fn gave_way(&self, ino: Ino) -> Option<Option<Manifest>> {
+    pub(super) fn gave_way(&self, ino: Ino) -> Option<Vec<Vec<u8>>> {
         self.gave_way.lock().unwrap().get(&ino).cloned()
     }
 

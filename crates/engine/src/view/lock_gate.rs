@@ -842,6 +842,7 @@ impl View {
         if !self.drop_writes(ino) {
             return false;
         }
+        self.writes.note_gave_way(ino, Vec::new());
         tracing::warn!(
             target: "constellation::locks",
             ino,
