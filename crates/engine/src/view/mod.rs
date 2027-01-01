@@ -492,6 +492,9 @@ pub struct View {
     /// reads the chunk file and would never see what such a handle writes
     /// (`passthrough.rs`'s module doc).
     writers: Mutex<HashMap<Ino, u32>>,
+    /// Other nodes' changes that a task is giving way to ([`View::give_way_to_arrived`]),
+    /// as far as it has not taken them yet. `None`: no task runs.
+    arrived: Mutex<Option<give_way::Changes>>,
     /// ADR-92: write handles a predecessor process opened (a handover's
     /// handle table), by handle: their inode's quarantine lasts until every
     /// one is released (their mappings may still be dirtied by processes
@@ -656,6 +659,7 @@ impl View {
             handles: durable::Handles::default(),
             passthrough: Mutex::new(HashMap::new()),
             writers: Mutex::new(HashMap::new()),
+            arrived: Mutex::default(),
             pre_handover_writers: Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(test)]
             writeback_window: Mutex::new(None),
@@ -958,9 +962,8 @@ impl View {
     /// wake for it) — the common case, the unlink's own lookup let go of
     /// as the unlink returns, costs no hold write.
     pub(crate) fn reap_after_unlink(&self, ino: Ino) -> bool {
-        if self.unlinked(ino) {
-            self.writes.removed_here(ino);
-        }
+        // (If it has another name, a later removal may be another node's.)
+        self.writes.removal_over(ino, self.unlinked(ino));
         // An orphan, or a last name whose unlink this replica has yet to
         // apply ([`View::unlinking`]): it becomes one there.
         // (An unreadable record counts as one: its data stays until the
@@ -1028,7 +1031,11 @@ impl View {
     /// [`View::unlink_failed`] does if the name stays).
     pub(crate) fn unlinking(&self, attr: &FileAttr) {
         // A directory has one name (its `nlink` counts its `..`s).
-        if self.keeps_referenced() && (attr.kind == InodeKind::Dir || attr.nlink <= 1) {
+        if attr.kind != InodeKind::Dir && attr.nlink > 1 {
+            return;
+        }
+        self.writes.removing_here(attr.ino);
+        if self.keeps_referenced() {
             self.unlinked_refs
                 .lock()
                 .unwrap()
@@ -1041,6 +1048,9 @@ impl View {
     /// unless `ino` is an orphan after all (a concurrent unlink won).
     /// Unless that cannot be read, too: the `forget` settles it.
     pub(crate) fn unlink_failed(&self, ino: Ino) {
+        // Another node's removal may have arrived meanwhile, and was taken for this one.
+        self.writes.removal_over(ino, false);
+        self.keep_if_removed(ino);
         if matches!(self.try_orphaned(ino), Ok(false)) {
             self.unlinked_refs.lock().unwrap().remove(&ino);
         }
@@ -1109,6 +1119,9 @@ impl View {
             return;
         }
         // Nothing in this view reaches it any more.
+        if self.keep_removed(ino).is_err() {
+            return;
+        }
         self.drop_writes(ino);
         let Some(holds) = &self.holds else {
             let _ = self.meta.reap_orphan(ino);
@@ -1416,6 +1429,8 @@ impl crate::holds::OpenHandles for View {
         create::run_hook(&create::BETWEEN_READS);
         inos.extend(self.opens.lock().unwrap().keys());
         inos.extend(self.unlinked_refs.lock().unwrap().keys());
+        // A conflict copy of kept writes needs the chunks they were made on.
+        inos.extend(self.kept_writes());
         inos
     }
 

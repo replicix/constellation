@@ -2158,7 +2158,8 @@ impl Vfs for View {
         let reap = last && !self.unlinked_referenced(ino);
         let orphan = reap && self.orphaned(ino);
         if orphan || (reap && self.unlinked(ino) && flush_result == Err(Code::Stale)) {
-            let dropped = self.keep_removed(ino).is_ok() && self.drop_writes(ino);
+            let kept = self.keep_removed(ino).is_err();
+            let dropped = !kept && self.drop_writes(ino);
             if dropped && !orphan {
                 tracing::warn!(
                     ino,
@@ -2171,7 +2172,7 @@ impl Vfs for View {
                 .as_ref()
                 .is_some_and(|h| h.sources().is_open(ino));
             if let Ok(Some(attr)) = self.meta.getattr(ino) {
-                if attr.nlink == 0 && !elsewhere {
+                if attr.nlink == 0 && !kept && !elsewhere {
                     // Under a frontend that reports `forget`s, this view's
                     // own unlinks wait for theirs (above), so one reaped
                     // here was unlinked elsewhere — another node or view —

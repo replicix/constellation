@@ -11,6 +11,7 @@
 use super::shards::Place;
 use super::*;
 use constellation_meta::LogRecord;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The reason of a conflict copy of kept writes.
 pub(super) const NEWER_VERSION: &str =
@@ -32,10 +33,31 @@ struct Saved {
 }
 
 /// Changes of other nodes that this view's kept writes may have to give way to.
+#[derive(Default)]
 pub(super) struct Changes {
-    saved: Vec<Saved>,
+    saved: BTreeMap<Ino, Saved>,
     /// A name was removed or replaced, maybe one of these files'.
-    maybe_removed: Vec<Ino>,
+    maybe_removed: BTreeSet<Ino>,
+}
+
+impl Changes {
+    fn is_empty(&self) -> bool {
+        self.saved.is_empty() && self.maybe_removed.is_empty()
+    }
+
+    fn add(&mut self, later: Changes) {
+        for saved in later.saved.into_values() {
+            self.add_saved(saved);
+        }
+        self.maybe_removed.extend(later.maybe_removed);
+    }
+
+    /// The last whole content is kept: what the file is now is read when it is asked.
+    fn add_saved(&mut self, saved: Saved) {
+        if saved.manifest.is_some() || !self.saved.contains_key(&saved.ino) {
+            self.saved.insert(saved.ino, saved);
+        }
+    }
 }
 
 impl View {
@@ -92,9 +114,43 @@ impl View {
     /// delete go into a conflict copy now, not only at the next try: reads here see the
     /// newer version then. In the background, as it can wait for a flush of the file.
     pub(crate) fn foreign_applied(self: &Arc<Self>, records: &[LogRecord]) {
-        if let Some(changes) = self.changes_to_kept(records) {
+        if self.collect_arrived(records) {
             let view = self.clone();
-            crate::fsync_wait::pool().submit(move || view.give_way(&changes));
+            crate::fsync_wait::pool().submit(move || view.give_way_to_arrived());
+        }
+    }
+
+    /// Whether a task is to be started for `records`. (One at a time: it can wait for S3,
+    /// in the pool that `fsync`s wait in. What arrives meanwhile is added to its work.)
+    pub(super) fn collect_arrived(&self, records: &[LogRecord]) -> bool {
+        let Some(changes) = self.changes_to_kept(records) else {
+            return false;
+        };
+        match &mut *self.arrived.lock().unwrap() {
+            Some(arrived) => {
+                arrived.add(changes);
+                false
+            }
+            none => {
+                *none = Some(changes);
+                true
+            }
+        }
+    }
+
+    pub(super) fn give_way_to_arrived(&self) {
+        loop {
+            let changes = {
+                let mut arrived = self.arrived.lock().unwrap();
+                match arrived.as_mut().map(std::mem::take) {
+                    Some(changes) if !changes.is_empty() => changes,
+                    _ => {
+                        *arrived = None;
+                        return;
+                    }
+                }
+            };
+            self.give_way(&changes);
         }
     }
 
@@ -127,29 +183,43 @@ impl View {
             }),
             _ => None,
         });
-        let saved: Vec<Saved> = saved.collect();
+        let mut changes = Changes::default();
+        saved.for_each(|saved| changes.add_saved(saved));
         let removes =
             |r: &LogRecord| matches!(r, LogRecord::Unlink { .. } | LogRecord::Rename { .. });
-        let maybe_removed = match records.iter().any(removes) {
-            true => given_up,
-            false => Vec::new(),
-        };
-        (!saved.is_empty() || !maybe_removed.is_empty()).then_some(Changes {
-            saved,
-            maybe_removed,
-        })
+        if records.iter().any(removes) {
+            changes.maybe_removed.extend(given_up);
+        }
+        (!changes.is_empty()).then_some(changes)
     }
 
     pub(super) fn give_way(&self, changes: &Changes) {
-        for saved in &changes.saved {
+        for saved in changes.saved.values() {
             self.give_way_to(saved);
         }
         for ino in &changes.maybe_removed {
-            if self.unlinked(*ino) && !self.opens.lock().unwrap().contains_key(ino) {
-                // (A failure is logged, and the next try finds the writes again.)
-                let _ = self.keep_removed(*ino);
-            }
+            self.keep_if_removed(*ino);
         }
+    }
+
+    /// [`Self::keep_removed`], if `ino` has no name and no descriptor here.
+    pub(super) fn keep_if_removed(&self, ino: Ino) {
+        if self.writes.is_given_up(ino)
+            && self.unlinked(ino)
+            && !self.opens.lock().unwrap().contains_key(&ino)
+        {
+            // (A failure is logged, and the next try finds the writes again.)
+            let _ = self.keep_removed(ino);
+        }
+    }
+
+    /// The files of the namespace with kept writes, except those removed through this
+    /// view. (A private file's chunks are held by its name.)
+    pub(super) fn kept_writes(&self) -> impl Iterator<Item = Ino> + '_ {
+        self.writes.given_up().into_iter().filter(|ino| {
+            !self.writes.is_removed_here(*ino)
+                && !matches!(self.meta.scratch_getattr(*ino), Ok(Some(_)))
+        })
     }
 
     /// Kept writes of the file that another node has saved give way to that.
@@ -204,6 +274,17 @@ impl View {
             return Ok(());
         };
         if let Err(error) = self.refuse_session(ino, &ws, REMOVED) {
+            if self.writes.first_told(ino) {
+                let path = self.place_of(ino).map(|place| place.path);
+                tracing::error!(
+                    ino,
+                    path = path.unwrap_or_else(|| format!("ino-{ino}")),
+                    %error,
+                    "writes to a file that another node has deleted could not be kept as a \
+                     conflict copy yet; this node keeps them and tries again at a suspend and \
+                     the unmount"
+                );
+            }
             self.writes.reattach(ino, ws);
             return Err(error);
         }

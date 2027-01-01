@@ -1489,7 +1489,9 @@ impl View {
     /// or that arrived with nobody left to publish them.
     fn failed(&self) -> impl Iterator<Item = (Ino, Failed)> + '_ {
         let files = self.writes.failed().into_iter();
-        files.filter(|(ino, _)| !self.unlinked(*ino))
+        files.filter(|(ino, failed)| {
+            !self.unlinked(*ino) || (failed.given_up && !self.writes.is_removed_here(*ino))
+        })
     }
 
     pub(crate) fn failed_count(&self) -> u64 {
@@ -1500,7 +1502,8 @@ impl View {
     pub(crate) fn failed_files(&self, most: usize) -> Vec<UnpublishedFile> {
         let file = |(ino, failed): (Ino, Failed)| UnpublishedFile {
             path: (self.meta.file_path(ino).ok())
-                .filter(|path| !path.is_empty())
+                .filter(|path| !path.is_empty() && !self.unlinked(ino))
+                .or_else(|| failed.place.map(|place| place.path))
                 .unwrap_or_else(|| format!("ino-{ino}")),
             size: failed.len,
             since_unix_s: failed.since_s,

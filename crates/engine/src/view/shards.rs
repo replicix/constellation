@@ -456,6 +456,9 @@ pub(super) struct WriteShards {
     /// The sessions that a flush could not publish. (Apart from the maps: a write
     /// can hold those while it reads from S3, and `status` must not wait for it.)
     failed: Mutex<std::collections::BTreeMap<Ino, Failed>>,
+    /// The files whose last name is being removed through this view, and those of
+    /// `failed` for which it was: their writes could be read here, and go with the file.
+    removed_here: Mutex<HashSet<Ino>>,
 }
 
 /// Publishing a session has failed, or nobody is left to publish it.
@@ -471,14 +474,13 @@ pub(super) struct Failed {
     /// was left to wait for, is never laid over a newer version of the file
     /// ([`View::give_way`]). Not set while the first call that publishes it still waits
     /// and tries: then it is merged with what another node publishes meanwhile.
-    given_up: bool,
+    pub(super) given_up: bool,
     /// The same for what was written since a commit that is in doubt.
     given_up_since: bool,
-    /// The file's last name was removed through this view, where the writes could be
-    /// read: they go with it.
-    removed_here: bool,
+    /// The log has said that they cannot be kept aside yet, though the file is deleted.
+    told: bool,
     /// Where the file was, for a conflict copy made once it is gone.
-    place: Option<Place>,
+    pub(super) place: Option<Place>,
 }
 
 /// A file's path below the view's root, and whose it is.
@@ -498,7 +500,7 @@ impl Failed {
             error: None,
             given_up: false,
             given_up_since: false,
-            removed_here: false,
+            told: false,
             place: None,
         }
     }
@@ -604,6 +606,7 @@ impl WriteShards {
             maps: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             detached: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             failed: Mutex::default(),
+            removed_here: Mutex::default(),
         }
     }
 
@@ -776,16 +779,31 @@ impl WriteShards {
         }
     }
 
-    /// `ino`'s last name was removed through this view.
-    pub(super) fn removed_here(&self, ino: Ino) {
-        if let Some(f) = self.failed.lock().unwrap().get_mut(&ino) {
-            f.removed_here = true;
+    /// `ino`'s last name is about to be removed through this view. (Said before it is:
+    /// the log's record of it can arrive before the answer.)
+    pub(super) fn removing_here(&self, ino: Ino) {
+        self.removed_here.lock().unwrap().insert(ino);
+    }
+
+    /// That is over: whether it was `removed`.
+    pub(super) fn removal_over(&self, ino: Ino, removed: bool) {
+        let failed = self.failed.lock().unwrap();
+        let mut removed_here = self.removed_here.lock().unwrap();
+        if removed && failed.contains_key(&ino) {
+            removed_here.insert(ino);
+        } else {
+            removed_here.remove(&ino);
         }
     }
 
     pub(super) fn is_removed_here(&self, ino: Ino) -> bool {
-        let failed = self.failed.lock().unwrap();
-        failed.get(&ino).is_some_and(|f| f.removed_here)
+        self.removed_here.lock().unwrap().contains(&ino)
+    }
+
+    /// Whether this is the first time that `ino`'s kept writes could not be kept aside.
+    pub(super) fn first_told(&self, ino: Ino) -> bool {
+        let mut failed = self.failed.lock().unwrap();
+        (failed.get_mut(&ino)).is_some_and(|f| !std::mem::replace(&mut f.told, true))
     }
 
     /// Where `ino` was when its session was given up.
@@ -821,7 +839,9 @@ impl WriteShards {
 
     /// `ino`'s session is gone.
     pub(super) fn forget_failed(&self, ino: Ino) {
-        self.failed.lock().unwrap().remove(&ino);
+        let mut failed = self.failed.lock().unwrap();
+        failed.remove(&ino);
+        self.removed_here.lock().unwrap().remove(&ino);
     }
 
     /// A detached session is gone for good: published (its committed row

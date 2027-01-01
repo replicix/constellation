@@ -912,3 +912,214 @@ fn a_save_that_met_a_full_disk_leaves_a_newer_version_alone() {
     }
     assert!(wrong.is_empty(), "the save is over it: {wrong:?}");
 }
+
+fn deletion() -> constellation_meta::LogRecord {
+    constellation_meta::LogRecord::Unlink {
+        parent: constellation_fs_core::types::ROOT_INO,
+        name: "f".into(),
+        time_ns: 0,
+    }
+}
+
+/// How node 1's program removes the file's name.
+#[derive(Clone, Copy, Debug)]
+enum Removal {
+    Unlink,
+    /// Another file is renamed over it, as an editor saves.
+    RenameOver,
+}
+
+impl Removal {
+    fn run(self, nodes: &Nodes) -> Result<(), Code> {
+        use constellation_fs_core::types::ROOT_INO;
+        use constellation_vfs::{Name, RenameFlags, Unit};
+        let caller = Caller::new(0, 0, None);
+        let (f, other) = (Name::new("f"), Name::new("other"));
+        let answer = match self {
+            Removal::Unlink => {
+                let cx = OpCtx::new(OpKind::Unlink, &caller);
+                Blocking::run(|r| nodes.here.unlink(&cx, ROOT_INO, f, r))
+            }
+            Removal::RenameOver => {
+                let cx = OpCtx::new(OpKind::Rename, &caller);
+                let flags = RenameFlags::empty();
+                Blocking::run(|r| {
+                    (nodes.here).rename(&cx, ROOT_INO, other, ROOT_INO, f, flags, Unit(r))
+                })
+            }
+        };
+        answer.map_err(|e| e.code())
+    }
+}
+
+/// The log's record of a removal made here arrives before the answer: it is this
+/// node's own all the same, and the kept writes go with the file.
+#[test]
+fn a_removal_made_here_is_known_before_its_answer() {
+    use constellation_fs_core::types::ROOT_INO;
+    for removal in [Removal::Unlink, Removal::RenameOver] {
+        let mut nodes = Nodes::new();
+        nodes.s.meta.create(ROOT_INO, "other", 0o644, 0, 0).unwrap();
+        failed_save(&mut nodes, Session::Write);
+        let (removed, is_removed) = std::sync::mpsc::channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel();
+        nodes.served(|nodes| {
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    is_removed.recv().unwrap();
+                    assert!(nodes.here.unlinked(nodes.ino), "setup");
+                    arrives(nodes, deletion());
+                    go_on.send(()).unwrap();
+                });
+                constellation_meta::set_after_write_hook_for_tests(Some(Box::new(move || {
+                    removed.send(()).unwrap();
+                    goes_on.recv().unwrap();
+                })));
+                let answer = removal.run(nodes);
+                constellation_meta::set_after_write_hook_for_tests(None);
+                assert_eq!(answer, Ok(()), "{removal:?}");
+            });
+        });
+        assert_eq!(copy_of(&nodes), [], "{removal:?}");
+        assert!(!nodes.here.writes.has_session(nodes.ino), "{removal:?}");
+        let marked = nodes.here.writes.is_removed_here(nodes.ino);
+        assert!(!marked, "{removal:?}: marked for good");
+    }
+}
+
+/// The removal here fails, as another node has deleted the file meanwhile: that was not
+/// this node's, and the kept writes are kept aside.
+#[test]
+fn a_removal_that_failed_here_does_not_take_the_kept_writes_with_it() {
+    use constellation_fs_core::types::ROOT_INO;
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    let attr = nodes.s.meta.getattr(nodes.ino).unwrap().unwrap();
+    nodes.here.unlinking(&attr);
+    nodes.s.meta.unlink(ROOT_INO, "f").unwrap();
+    arrives(&nodes, deletion());
+    assert_eq!(copy_of(&nodes).len(), 0, "setup: taken for this node's");
+    nodes.here.unlink_failed(nodes.ino);
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+    assert!(!nodes.here.writes.has_session(nodes.ino));
+}
+
+/// The file had another name after all when it was removed here: a later deletion by
+/// another node is not this node's.
+#[test]
+fn a_file_that_kept_a_name_was_not_removed_here() {
+    use constellation_fs_core::types::ROOT_INO;
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    let attr = nodes.s.meta.getattr(nodes.ino).unwrap().unwrap();
+    nodes.here.unlinking(&attr);
+    nodes.s.meta.link(nodes.ino, ROOT_INO, "second").unwrap();
+    nodes.s.meta.unlink(ROOT_INO, "f").unwrap();
+    nodes.here.reap_after_unlink(nodes.ino);
+    nodes.s.meta.unlink(ROOT_INO, "second").unwrap();
+    arrives(&nodes, deletion());
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// Another node deletes the file while the chunk that the kept writes build on cannot be
+/// read: no copy can be made. The writes stay, `status` and the log name them, and the
+/// deleted file stays for its chunks. Once the chunk can be read there is a copy.
+#[test]
+fn kept_writes_of_a_deleted_file_are_named_until_they_are_kept_aside() {
+    use crate::holds::OpenHandles;
+    use constellation_fs_core::types::ROOT_INO;
+    use tracing_subscriber::layer::SubscriberExt;
+    for open in [false, true] {
+        let mut nodes = Nodes::new();
+        let (hash, bytes) = built_on(&nodes);
+        failed_save(&mut nodes, Session::Write);
+        nodes.s.cache.remove(&hash).unwrap();
+        let log = crate::log_buffer::LogBuffer::default();
+        let lines = tracing_subscriber::fmt::layer().with_writer(log.clone());
+        let lines = tracing_subscriber::registry().with(lines.with_ansi(false));
+        nodes.served(|nodes| {
+            let files = Files::new(&nodes.here);
+            let fh = open.then(|| files.open(nodes.ino));
+            nodes.s.meta.unlink(ROOT_INO, "f").unwrap();
+            tracing::subscriber::with_default(lines, || {
+                arrives(nodes, deletion());
+                if let Some(fh) = fh {
+                    release(nodes, fh);
+                }
+                arrives(nodes, deletion());
+            });
+        });
+        let what = format!("open: {open}");
+        assert!(nodes.here.writes.has_session(nodes.ino), "{what}: dropped");
+        assert!(listed(&nodes), "{what}: not in the status");
+        let orphan = nodes.s.meta.getattr(nodes.ino).unwrap();
+        assert!(orphan.is_some(), "{what}: reaped");
+        assert!(
+            nodes.here.open_inos().contains(&nodes.ino),
+            "{what}: not held"
+        );
+        let log = log.tail(100);
+        let named = log.iter().filter(|line| line.contains("path=\"/f\""));
+        assert_eq!(named.count(), 1, "{what}: {log:#?}");
+
+        let cache = &nodes.s.cache;
+        cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+        nodes.served(|nodes| Trigger::Unmount.run(nodes));
+        assert_eq!(
+            conflict_copy(&nodes.here),
+            with(old(), AT, FAILED),
+            "{what}"
+        );
+        assert_eq!(nodes.here.failed_count(), 0, "{what}");
+        assert!(nodes.here.open_inos().is_empty(), "{what}: still held");
+    }
+}
+
+/// One task at a time gives way, whatever arrives while it runs; it does that too.
+#[test]
+fn changes_that_arrive_meanwhile_are_left_to_the_running_task() {
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    save_there(&nodes, &newer());
+    let record = [record_of(&nodes)];
+    assert!(nodes.here.collect_arrived(&record));
+    for _ in 0..50 {
+        assert!(!nodes.here.collect_arrived(&record), "a second task");
+    }
+    nodes.here.give_way_to_arrived();
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    save_there(&nodes, &newer());
+    // (A name was removed, but not this file's.)
+    assert!(nodes.here.collect_arrived(&[deletion()]));
+    nodes.here.give_way_to_arrived();
+    assert!(nodes.here.collect_arrived(&[deletion()]), "no task is left");
+    assert!(!nodes.here.collect_arrived(&[record_of(&nodes)]));
+    nodes.here.give_way_to_arrived();
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// The same, and the kernel lets go of the deleted file: a removal here was tried, and
+/// failed.
+#[test]
+fn a_forget_leaves_kept_writes_that_are_not_kept_aside_yet() {
+    use constellation_fs_core::types::ROOT_INO;
+    let mut nodes = Nodes::new();
+    let (hash, bytes) = built_on(&nodes);
+    failed_save(&mut nodes, Session::Write);
+    nodes.s.cache.remove(&hash).unwrap();
+    nodes.s.meta.unlink(ROOT_INO, "f").unwrap();
+    let refs = &nodes.here.unlinked_refs;
+    refs.lock().unwrap().insert(nodes.ino, None);
+    nodes.here.unlink_failed(nodes.ino);
+    assert!(nodes.here.unlinked_referenced(nodes.ino), "setup");
+    nodes.here.forget_unlinked(nodes.ino);
+    assert!(listed(&nodes), "dropped");
+    assert!(nodes.s.meta.getattr(nodes.ino).unwrap().is_some(), "reaped");
+    let cache = &nodes.s.cache;
+    cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+    nodes.served(|nodes| Trigger::Unmount.run(nodes));
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}

@@ -461,6 +461,19 @@ fn what_fails_before_the_publish_is_listed() {
     }
 }
 
+/// Writes that were not published do not hold a private file as a descriptor does: it
+/// would not go when its name does.
+#[test]
+fn a_private_file_is_not_held_for_its_unpublished_writes() {
+    use crate::holds::OpenHandles;
+    let node = Node::in_memory();
+    let ino = node.file(b"first");
+    write(&node.b, ino, b"SECOND").unwrap();
+    node.b.note_left(ino, Code::Io);
+    assert_eq!(node.b.failed_files(9).len(), 1, "setup");
+    assert!(!node.b.open_inos().contains(&ino));
+}
+
 /// Whatever a publish that ends in doubt needs is there before it is sent, or
 /// it is not sent and the file is as before. Before: the number was fetched
 /// after the doubt, and without one both files kept the old one.

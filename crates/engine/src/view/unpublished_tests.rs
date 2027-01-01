@@ -193,6 +193,7 @@ fn a_file_deleted_elsewhere_does_not_keep_syncfs_from_the_others() {
                 assert_eq!(files.close(left.ino, fh), Err(Code::Stale));
             }
             left.assert_nothing_left();
+            assert_eq!(left.s.meta.pending_replays().unwrap().len(), 1, "copies");
         });
     }
 }
@@ -274,5 +275,6 @@ fn a_file_that_is_gone_is_not_named() {
         assert_eq!(publish_left(&left.fs).len(), 1);
         left.chunk_is_back();
         assert_eq!(publish_left(&left.fs), Vec::<String>::new());
+        assert_eq!(left.s.meta.pending_replays().unwrap().len(), 1, "copies");
     });
 }
