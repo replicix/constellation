@@ -2434,6 +2434,11 @@ reads the bucket and the node's cache. It changes nothing in `DIR` (it may
 create `daemon.lock` there, which it holds while it runs) and nothing in the
 bucket. It ships, registers, retires and deletes nothing.
 
+With a million files and 100,000 changes that had not been sent it took about
+six and a half minutes and up to about 2 GB of memory, measured without real S3,
+where it takes longer. While it runs, the disk of `--to` also holds a copy of the
+node's store and a replay of the log, which it deletes before it finishes.
+
 The result is the folder that `--to` names, readable by you alone. It gets that
 name only when everything is written and read back; until then it is
 `keep.unfinished`, which is no result and which you delete yourself after a run
