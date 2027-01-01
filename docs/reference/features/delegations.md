@@ -133,6 +133,17 @@ enrolled, and a write into a delegation made to it in that second was
 recalled (`startup-link-lag`). `p2p.peers[].core_connected` in
 `constellation status` shows the core's view of each link.
 
+A network can work in one direction only. The holder's messages then arrive
+while this node's requests to it fail, and operations can end with `EIO`.
+Once requests have failed for longer than `CONSTELLATION_INBOX_P2P_GRACE_MS`
+although the node is heard, the log warns once and `status` has a line for as
+long as it lasts (`p2p.peers[].heard_unanswering`): "node N hears from node H
+but gets no answer to its requests". A slow answer or trouble with S3 doesn't
+cause it. Check the network between the two nodes first. If `p2p.dial_stalled`
+is true, this node's own endpoint is the likelier cause. Only a request that fails
+shows the fault: on a node that sends none, a `status` without the line doesn't
+say that the network works in both directions.
+
 ### How a delegate executes
 
 A delegate validates each op against its own replica. That replica is

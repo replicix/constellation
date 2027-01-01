@@ -1294,6 +1294,259 @@ fn a_dead_holders_lease_is_claimed_when_due_not_after_asks_and_forwards() {
     );
 }
 
+/// What a run of [`requests_to_node_1`] does to the requests to node 1.
+#[derive(Clone, Copy)]
+struct Network {
+    /// How a request fails: in transport, or by its timeout on a connection
+    /// that is open.
+    outage: bool,
+    /// Messages of node 1's arrive twice a second.
+    heard: bool,
+    /// S3 answers; otherwise it is stalled.
+    s3: bool,
+}
+
+/// What [`requests_to_node_1`] saw.
+struct Seen {
+    /// A request that is on its way at the end, if any is sent by then: once
+    /// node 1 is neither reached nor heard, ops go to its S3 inbox.
+    open: Option<OpId>,
+    /// After how long the last request failed.
+    failed_last: i64,
+    /// After how long `status` first had the message.
+    told: Option<i64>,
+}
+
+/// A client op twice a second for `ms`; each request to node 1, the holder,
+/// fails after 100 ms.
+fn requests_to_node_1(h: &mut Harness, ms: i64, network: Network) -> Seen {
+    let body = Lease {
+        ttl_ms: 600_000,
+        ..lease_of(1, 1, h.now.0 + 600_000)
+    };
+    h.core.lease.cached_holder = Some(1);
+    h.step(Event::Peers {
+        registry_complete: true,
+        links: vec![node_1_link(false, None)],
+        lapses: 0,
+    });
+    if !network.s3 {
+        h.step(Event::OwnS3 {
+            stalled: true,
+            peers_reach_s3: Some(true),
+        });
+    }
+    let start = h.clk().wait;
+    let (mut due, mut won): (Vec<(WaitMs, TimerId)>, _) = (Vec::new(), None);
+    let mut failing: Vec<(WaitMs, OpId)> = Vec::new();
+    let (mut told, mut failed_last, mut next_at, mut seq) = (None, 0, start, 0);
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        let now = h.clk().wait;
+        if told.is_none() && !h.core.heard_unanswering(h.clk()).is_empty() {
+            told = Some(now.since(start));
+        }
+        let open = failing.last().map(|(_, req)| *req);
+        if now.since(start) >= ms && (open.is_some() || now.since(start) >= ms + 1_000) {
+            return Seen {
+                open,
+                failed_last,
+                told,
+            };
+        }
+        if now >= next_at {
+            next_at = now.plus(500);
+            seq += 1;
+            pending.push_back(Event::Submit {
+                policy: Policy::Client,
+                rid: h.rid(1_000 + seq),
+                op: h.create(&format!("f{seq}")),
+                tag: Default::default(),
+            });
+            if network.heard {
+                pending.push_back(Event::Peer {
+                    from: 1,
+                    msg: answer_to(OpId(9_999_999)),
+                });
+            }
+        }
+        let (fail, wait) = failing.into_iter().partition(|(at, _)| *at <= now);
+        failing = wait;
+        let fail: Vec<(WaitMs, OpId)> = fail;
+        if !fail.is_empty() {
+            failed_last = now.since(start);
+        }
+        pending.extend(fail.into_iter().map(|(_, req)| Event::PeerFailed {
+            req,
+            to: 1,
+            outage: network.outage,
+        }));
+        let (fire, wait) = due.into_iter().partition(|(at, _)| *at <= now);
+        due = wait;
+        let fire: Vec<(WaitMs, TimerId)> = fire;
+        pending.extend(fire.into_iter().map(|(_, id)| Event::Timer { id }));
+        while let Some(event) = pending.pop_front() {
+            for action in h.step(event) {
+                match action {
+                    Action::SetTimer { id, after_ms, .. } => due.push((now.plus(after_ms), id)),
+                    Action::CancelTimer { id } => due.retain(|(_, t)| *t != id),
+                    Action::S3 { op, req } if network.s3 => {
+                        let result = answer_from_bucket(&req, &body, &mut won);
+                        pending.push_back(Event::S3 { op, result });
+                    }
+                    Action::Send {
+                        to: 1,
+                        msg: PeerMsg::MutateRequest { req, .. },
+                    } => failing.push((now.plus(100), req)),
+                    _ => {}
+                }
+            }
+        }
+        h.advance(50);
+    }
+}
+
+fn node_1_link(connected: bool, last_seen: Option<WaitMs>) -> crate::event::PeerLink {
+    crate::event::PeerLink {
+        node: 1,
+        connected,
+        last_seen,
+        rtt_ms: None,
+        since: None,
+    }
+}
+
+fn answer_to(req: OpId) -> PeerMsg {
+    PeerMsg::MutateReply {
+        req,
+        outcome: MutateOutcome::NotHolder { holder: 0 },
+        base: None,
+        position: constellation_meta::Position::ZERO,
+        gen: 0,
+        own_chunks: OwnChunks::None,
+        own_rows: None,
+        committed: false,
+        non_stealable: false,
+        stamp: None,
+    }
+}
+
+const ONE_WAY: Network = Network {
+    outage: true,
+    heard: true,
+    s3: true,
+};
+
+/// What `run` logs at level INFO and above.
+fn logged(run: impl FnOnce()) -> String {
+    let file = tempfile::NamedTempFile::new().expect("a file for the log");
+    let to = std::sync::Arc::new(file.reopen().expect("the file again"));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(to)
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    std::fs::read_to_string(file.path()).expect("the log")
+}
+
+/// Only the way to the holder is broken: the log says so once, `status` for
+/// as long as it lasts, and the log once more when a request is answered.
+#[test]
+fn a_node_that_is_heard_and_does_not_answer_is_told_once() {
+    const TOLD: &str = "node 2 hears from node 1 but gets no answer to its requests; the network \
+                        between them may work in one direction only, and operations may fail \
+                        until requests get through again";
+    let mut h = Harness::new(2);
+    let grace = h.core.cfg.inbox_p2p_grace_ms as i64;
+    let mut run = None;
+    let log = logged(|| run = Some(requests_to_node_1(&mut h, 10 * grace, ONE_WAY)));
+    let Seen { open, told, .. } = run.expect("it ran");
+    assert_eq!(log.matches(TOLD).count(), 1, "{log}");
+    assert!(told.is_some_and(|ms| ms > grace), "told after {told:?} ms");
+    assert_eq!(h.core.heard_unanswering(h.clk()), [1]);
+    let msg = answer_to(open.expect("a request is on its way"));
+    let log = logged(|| {
+        h.step(Event::Peer { from: 1, msg });
+    });
+    let over = "node 2 reaches node 1 again";
+    assert_eq!(log.matches(over).count(), 1, "{log}");
+    assert!(h.core.heard_unanswering(h.clk()).is_empty());
+}
+
+/// A request that times out on an open connection shows that the node is
+/// reached, and no more: the log doesn't claim an answer.
+#[test]
+fn a_timeout_on_an_open_connection_ends_the_one_way_message_without_claiming_an_answer() {
+    let mut h = Harness::new(2);
+    let seen = requests_to_node_1(&mut h, 30_000, ONE_WAY);
+    assert_eq!(h.core.heard_unanswering(h.clk()), [1]);
+    let req = seen.open.expect("a request is on its way");
+    let log = logged(|| {
+        h.step(Event::PeerFailed {
+            req,
+            to: 1,
+            outage: false,
+        });
+    });
+    assert!(log.contains("node 2 reaches node 1 again"), "{log}");
+    assert!(!log.contains("answer"), "{log}");
+    assert!(h.core.heard_unanswering(h.clk()).is_empty());
+}
+
+/// No such message for a holder that is only slow or busy, for S3 trouble, or
+/// for a node that is not heard either.
+#[test]
+fn a_slow_holder_or_s3_trouble_is_not_told_as_a_one_way_network() {
+    let others = [
+        ("slow", false, true, true),
+        ("slow, S3 stalled", false, true, false),
+        ("not heard", true, false, true),
+    ];
+    for (name, outage, heard, s3) in others {
+        let mut h = Harness::new(2);
+        let log = logged(|| {
+            let seen = requests_to_node_1(&mut h, 30_000, Network { outage, heard, s3 });
+            let grace = h.core.cfg.inbox_p2p_grace_ms as i64;
+            assert!(seen.failed_last >= grace, "{name}: failed too briefly");
+            assert_eq!(seen.told, None, "{name}");
+        });
+        assert!(!log.contains("gets no answer"), "{name}: {log}");
+        assert!(h.core.heard_unanswering(h.clk()).is_empty(), "{name}");
+    }
+}
+
+/// With no op under way a ping's answer ends it, which the link table shows; a
+/// link last used before the outage doesn't. A node that leaves the directory
+/// is dropped, and one that falls silent isn't said to be heard.
+#[test]
+fn a_used_link_ends_the_one_way_message() {
+    let told = || {
+        let mut h = Harness::new(2);
+        let before = h.clk().wait;
+        h.advance(10);
+        requests_to_node_1(&mut h, 30_000, ONE_WAY);
+        assert_eq!(h.core.heard_unanswering(h.clk()), [1]);
+        (h, before)
+    };
+    let links = |links| Event::Peers {
+        registry_complete: true,
+        links,
+        lapses: 0,
+    };
+    let (mut h, before) = told();
+    h.step(links(vec![node_1_link(true, Some(before))]));
+    assert_eq!(h.core.heard_unanswering(h.clk()), [1], "used before it");
+    let now = h.clk().wait;
+    h.step(links(vec![node_1_link(true, Some(now))]));
+    assert!(h.core.heard_unanswering(h.clk()).is_empty(), "used since");
+    let (mut h, _) = told();
+    h.step(links(Vec::new()));
+    assert!(h.core.heard_unanswering(h.clk()).is_empty(), "gone");
+    let (mut h, _) = told();
+    h.advance(h.core.cfg.inbox_p2p_grace_ms + 1_000);
+    assert!(h.core.heard_unanswering(h.clk()).is_empty(), "silent");
+}
+
 #[test]
 fn the_lease_path_resolves_an_in_doubt_rid_from_the_log() {
     let mut h = Harness::new(1);

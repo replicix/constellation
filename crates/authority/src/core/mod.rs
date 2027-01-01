@@ -4970,6 +4970,7 @@ impl Core {
                 }
                 self.note_rtt_samples(now.wait, &links);
                 self.roster.install_links(links, registry_complete, lapses);
+                self.end_unanswered_by_links();
                 self.roster.note_links_at(now.wait);
                 self.roster.note_linked(self.cfg.node_id, now.wait);
                 self.stream_on_peers(now);

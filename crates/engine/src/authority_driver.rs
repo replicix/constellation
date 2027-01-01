@@ -323,6 +323,9 @@ pub struct CoreStatus {
     pub own_s3: constellation_authority::core::OwnS3,
     /// The peers whose link the core sees connected (`startup-link-lag`).
     pub connected_links: Vec<u64>,
+    /// The nodes this one hears but gets no answer from
+    /// (`Core::heard_unanswering`).
+    pub heard_unanswering: Vec<u64>,
     /// Plan 31 C8: forward-only and suspended, as the core applies them.
     pub authority: constellation_authority::core::AuthorityMode,
     /// The longest core step since the driver started, and its event's
@@ -3912,6 +3915,7 @@ impl Driver {
         status.lock_recalls_in_flight = lv.recalls_in_flight;
         status.own_s3 = self.core.own_s3();
         status.connected_links = self.core.connected_links();
+        status.heard_unanswering = self.core.heard_unanswering(now);
         status.authority = self.core.authority_mode();
         drop(status);
         self.deps

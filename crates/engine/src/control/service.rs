@@ -728,6 +728,7 @@ impl EngineControl {
                 path,
                 paths: paths::status(self.peers.path_summary(p.node_id)),
                 core_connected: core.connected_links.contains(&p.node_id),
+                heard_unanswering: core.heard_unanswering.contains(&p.node_id),
             }
         }));
         let p2p = api::P2pStatus {

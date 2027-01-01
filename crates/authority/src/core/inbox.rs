@@ -252,6 +252,10 @@ pub(crate) struct InboxState {
     // ---- reachability (round 3a) ----
     /// Per holder, when its P2P path first failed since it last answered.
     down_since: BTreeMap<NodeId, WaitMs>,
+    /// Per node, its outage as the log and `status` tell it ([`Unanswered`]).
+    /// Unlike `down_since`, a message from the node does not end it. Nothing
+    /// is decided by it.
+    unanswered: BTreeMap<NodeId, Unanswered>,
     /// The attempt the next batch PUT counts as: a failed PUT's retry
     /// carries `attempt + 1` here (`inbox_retry`), since the batch it
     /// retried is no longer `submitting` then (its result took it);
@@ -568,6 +572,17 @@ fn rid_of(op: &InboxOp) -> Rid {
     }
 }
 
+/// Requests to a node fail in transport, and it was not reached since.
+#[derive(Debug, Clone, Copy)]
+struct Unanswered {
+    /// When the first of them failed.
+    since: WaitMs,
+    /// The first that failed although the node was heard after `since`.
+    though_heard: Option<WaitMs>,
+    /// The log said so.
+    told: bool,
+}
+
 impl Core {
     // ---------------------------------------------------- reachability
 
@@ -746,9 +761,79 @@ impl Core {
     pub(crate) fn note_p2p_result(&mut self, now: Now, holder: NodeId, heard: bool) {
         if heard {
             self.inbox.down_since.remove(&holder);
+            self.note_reached(holder);
         } else {
             self.inbox.down_since.entry(holder).or_insert(now.wait);
+            self.note_unanswered(now, holder);
         }
+    }
+
+    /// A request to `node` failed in transport. Warns, once per outage, when
+    /// they have failed for longer than the grace although `node` is heard:
+    /// its messages end the outage for [`Self::reaches`] each time, so ops go
+    /// on being sent to it and can fail at their deadline.
+    fn note_unanswered(&mut self, now: Now, node: NodeId) {
+        let heard = self.heard_lately(now, node);
+        let u = self.inbox.unanswered.entry(node).or_insert(Unanswered {
+            since: now.wait,
+            though_heard: None,
+            told: false,
+        });
+        if !heard.is_some_and(|at| at > u.since) {
+            u.though_heard = None;
+            return;
+        }
+        let first = *u.though_heard.get_or_insert(now.wait);
+        if !u.told && now.wait.since(first) >= self.cfg.inbox_p2p_grace_ms as i64 {
+            u.told = true;
+            tracing::warn!(
+                "node {} hears from node {node} but gets no answer to its requests; the network \
+                 between them may work in one direction only, and operations may fail until \
+                 requests get through again",
+                self.cfg.node_id
+            );
+        }
+    }
+
+    /// `node` is reached: it answered, or a request to it no longer fails in
+    /// transport (one that times out on an open connection, a used link, the
+    /// thaw of an epoch it is a member of).
+    fn note_reached(&mut self, node: NodeId) {
+        if self.inbox.unanswered.remove(&node).is_some_and(|u| u.told) {
+            tracing::info!("node {} reaches node {node} again", self.cfg.node_id);
+        }
+    }
+
+    /// When `node` was last heard, unless that is longer ago than the grace.
+    fn heard_lately(&self, now: Now, node: NodeId) -> Option<WaitMs> {
+        let at = *self.peer_heard.get(&node)?;
+        (now.wait.since(at) <= self.cfg.inbox_p2p_grace_ms as i64).then_some(at)
+    }
+
+    /// The peer directory as installed: a link that carried an exchange since
+    /// the outage began ends it (no op may be under way that would), and a
+    /// node that is gone from the directory has none.
+    pub(crate) fn end_unanswered_by_links(&mut self) {
+        let links = self.roster.links();
+        self.inbox.unanswered.retain(|n, _| links.contains_key(n));
+        let reached: Vec<NodeId> = (self.inbox.unanswered.iter())
+            .filter(|(n, u)| {
+                (links.get(n))
+                    .is_some_and(|l| l.connected && l.last_seen.is_some_and(|at| at > u.since))
+            })
+            .map(|(n, _)| *n)
+            .collect();
+        for node in reached {
+            self.note_reached(node);
+        }
+    }
+
+    /// The nodes this one hears but gets no answer from, for `status`.
+    pub fn heard_unanswering(&self, now: Now) -> Vec<NodeId> {
+        (self.inbox.unanswered.iter())
+            .filter(|(n, u)| u.told && self.heard_lately(now, **n).is_some())
+            .map(|(n, _)| *n)
+            .collect()
     }
 
     // ------------------------------------------------------ requester

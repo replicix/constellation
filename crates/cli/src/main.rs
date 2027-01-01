@@ -2263,6 +2263,9 @@ fn run() -> Result<()> {
             if let Some(line) = render_waiting_for_group(&s.lease) {
                 eprintln!("{line}");
             }
+            for line in render_heard_unanswering(s.node_id, &s.p2p) {
+                eprintln!("{line}");
+            }
             if let Some(line) = render_removal_wait(&s.ack) {
                 eprintln!("{line}");
             }
@@ -4767,6 +4770,20 @@ fn render_old_contents(old: Option<&api::OldContentsStatus>) -> Option<String> {
     })
 }
 
+/// A `status` line for each node this one hears but gets no answer from.
+fn render_heard_unanswering(me: u64, p2p: &api::P2pStatus) -> Vec<String> {
+    (p2p.peers.iter().filter(|p| p.heard_unanswering))
+        .map(|p| {
+            format!(
+                "WARNING: node {me} hears from node {} but gets no answer to its requests; the \
+                 network between them may work in one direction only, and operations may fail \
+                 until requests get through again",
+                p.node_id
+            )
+        })
+        .collect()
+}
+
 /// The `status` line for a backup that cannot be removed yet.
 fn render_removal_wait(ack: &api::AckStatus) -> Option<String> {
     let w = ack.removal_waits.as_ref()?;
@@ -6283,6 +6300,27 @@ mod parse_byte_size_tests {
                 "No older program can read the file system after a drop: update all nodes first.",
                 "Now: S3 is away.",
                 "Not known here: the weather."
+            ]
+        );
+    }
+
+    #[test]
+    fn status_names_a_node_that_is_heard_and_does_not_answer() {
+        let peer = |node_id, heard_unanswering| api::PeerStatus {
+            node_id,
+            heard_unanswering,
+            ..Default::default()
+        };
+        let p2p = api::P2pStatus {
+            peers: vec![peer(1, true), peer(3, false)],
+            ..Default::default()
+        };
+        assert_eq!(
+            render_heard_unanswering(2, &p2p),
+            [
+                "WARNING: node 2 hears from node 1 but gets no answer to its requests; the \
+                 network between them may work in one direction only, and operations may fail \
+                 until requests get through again"
             ]
         );
     }

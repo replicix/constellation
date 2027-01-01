@@ -7944,6 +7944,11 @@
           "description": "Whether this peer is a member of the active continuation epoch.",
           "type": "boolean"
         },
+        "heard_unanswering": {
+          "default": false,
+          "description": "Whether this node hears the peer but gets no answer to its requests:\nthe network between them may work in one direction only, and\noperations may fail.",
+          "type": "boolean"
+        },
         "hostname": {
           "type": [
             "string",

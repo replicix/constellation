@@ -2391,6 +2391,11 @@ pub struct PeerStatus {
     /// routes forwards and redirects on. It follows `connected` within
     /// one step of the driver (`startup-link-lag`).
     pub core_connected: bool,
+    /// Whether this node hears the peer but gets no answer to its requests:
+    /// the network between them may work in one direction only, and
+    /// operations may fail.
+    #[serde(default)]
+    pub heard_unanswering: bool,
 }
 
 /// Plan 30 §M4: the open network paths of the pooled connection to one
