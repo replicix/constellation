@@ -251,6 +251,33 @@ impl MutateOp {
         }
     }
 
+    /// Refused when it runs again, the change is nowhere: no conflict copy is made of it,
+    /// for it has no file of its own.
+    pub fn leaves_no_copy(&self) -> bool {
+        match self {
+            MutateOp::Unlink { .. }
+            | MutateOp::Rmdir { .. }
+            | MutateOp::Rename { .. }
+            | MutateOp::Exchange { .. }
+            | MutateOp::SetXattr { .. }
+            | MutateOp::RemoveXattr { .. }
+            | MutateOp::Records { .. } => true,
+            MutateOp::Mknod { kind, .. } => {
+                InodeKind::from_u8(*kind).is_some_and(|kind| kind != InodeKind::File)
+            }
+            // (Setattr: of a file. A copy is made of it.)
+            MutateOp::Setattr { .. }
+            | MutateOp::Mkdir { .. }
+            | MutateOp::Create { .. }
+            | MutateOp::Symlink { .. }
+            | MutateOp::Link { .. }
+            | MutateOp::Publish { .. }
+            | MutateOp::SetManifest { .. }
+            // (No program is told of these.)
+            | MutateOp::AtimeBatch { .. } => false,
+        }
+    }
+
     /// The refusal this op's replay forgets as satisfied: removing a name
     /// that is already gone is what the op wanted, so no divergence is
     /// noted for it. The one rule the replay and the `--fsync-mode s3`

@@ -1388,6 +1388,15 @@ impl Core {
         if self.was_answered(queued) && !self.note_fwd_diverged(queued, replica) {
             return;
         }
+        // (No copy will say that it was there. The entry leaves the queue with the write that
+        // lists it, so one or the other is on disk at any time.)
+        if self.was_answered(queued) && queued.op.leaves_no_copy() {
+            let text = replica.not_carried_out_text(queued, &format!("refused: {reason}"));
+            if self.keep_aside(queued, text, replica) {
+                self.stats.replay_conflicts += 1;
+            }
+            return;
+        }
         if let Err(error) = replica.mark_replay_refused(queued.queue_seq, reason.clone(), dropped) {
             tracing::warn!(node = self.cfg.node_id, rid = ?queued.rid, %error, "a refusal could not be written: its entry waits");
             return;
@@ -1617,15 +1626,26 @@ impl Core {
         if !self.note_fwd_diverged(queued, replica) {
             return;
         }
-        // (That node asked for it and may have died, or given it up with an error.)
+        if self.keep_aside(queued, replica.late_replay_text(queued), replica) {
+            self.stats.late_replays_set_aside += 1;
+            let keys = super::holder::keys_of_op_in(&queued.op, replica);
+            let own = self.my_generation_for(&keys, replica).is_some();
+            self.stats.late_replays_own_generation += u64::from(own);
+            self.stats.late_replays_of_others += u64::from(queued.rid.node != self.cfg.node_id);
+        }
+    }
+
+    /// Moves `queued`, whose client was answered, from the queue to the kept changes, named.
+    /// `false`: that could not be written, and the entry stays queued for the next tick.
+    fn keep_aside(
+        &mut self,
+        queued: &StrandedOp,
+        text: Result<String, MetaError>,
+        replica: &dyn Replica,
+    ) -> bool {
         let of_another = queued.rid.node != self.cfg.node_id;
-        let kept = replica.late_replay_text(queued).and_then(|mut text| {
-            if of_another {
-                text += &format!(
-                    ". (The program ran on node {} and may have got an error instead)",
-                    queued.rid.node
-                );
-            }
+        let kept = text.and_then(|mut text| {
+            text += &queued.asked_elsewhere(self.cfg.node_id);
             replica.set_replay_aside(queued.queue_seq, text.clone())?;
             Ok(text)
         });
@@ -1640,20 +1660,19 @@ impl Core {
                      aside (`constellation kept-aside`, `status`)",
                     if of_another { "may have been told" } else { "was told" }
                 );
-                self.stats.late_replays_of_others += u64::from(of_another);
                 self.stats.replays_set_aside += 1;
-                self.stats.late_replays_set_aside += 1;
-                let keys = super::holder::keys_of_op_in(&queued.op, replica);
-                let own = self.my_generation_for(&keys, replica).is_some();
-                self.stats.late_replays_own_generation += u64::from(own);
                 replica.note_error_on_open_files(&inodes_of(queued, replica));
+                true
             }
-            Err(error) => tracing::warn!(
-                node = self.cfg.node_id,
-                rid = ?queued.rid,
-                %error,
-                "could not keep a late change aside; retried at the next tick"
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    rid = ?queued.rid,
+                    %error,
+                    "could not keep a change aside; retried at the next tick"
+                );
+                false
+            }
         }
     }
 

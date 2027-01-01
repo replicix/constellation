@@ -1021,6 +1021,7 @@ pub(crate) fn keep_tx(
 mod tests {
     use super::*;
     use crate::store::facts::tests::{from_hex, load, publish};
+    use crate::Refusal;
 
     fn rid(seq: u64) -> Rid {
         Rid {
@@ -1310,6 +1311,166 @@ mod tests {
         assert!(meta.aside_rids_for_tests().unwrap().contains(&rid(7)));
         segment(&meta, 3, 2, &row("a", Some(7)));
         assert_eq!(along(&meta), (0, 0));
+    }
+
+    /// A drop took a change out of which this node has a copy, and the change is in its replay
+    /// queue too, and is refused there. It has one line, whichever comes first. The entry of one
+    /// that nobody was told of leaves the queue without a line: then the copy has it. Fails
+    /// before: two lines.
+    ///
+    /// A request's number alone does not make two changes one (a node that lost its state folder
+    /// gives it out again): each has its line. So has a copy that holds another request too.
+    #[test]
+    fn a_refused_change_that_a_drop_took_along_has_one_line() {
+        let rename = |name: &str| MutateOp::Rename {
+            parent: 1,
+            name: name.into(),
+            new_parent: 1,
+            new_name: "b".into(),
+            noreplace: true,
+        };
+        let renamed = |time_ns| LogRecord::Rename {
+            parent: 1,
+            name: "a".into(),
+            new_parent: 1,
+            new_name: "b".into(),
+            time_ns,
+        };
+        let create = MutateOp::Create {
+            parent: 1,
+            name: "a".into(),
+            ino: 100,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let batch = |records| MutateOp::Records { records };
+        let done = |seq| LogRecord::Completed { rid: rid(seq) };
+        let kept = vec![renamed(1), done(7)];
+        let why = || Refusal {
+            reason: "refused".into(),
+            ts_unix: 1,
+        };
+        // (The queue's op and the copy; whether its program was told; whether the log names the
+        // refusal; the lines in the two lists.)
+        for (op, kept, told, refused, want) in [
+            (rename("a"), kept.clone(), true, true, (0, 1)),
+            (rename("a"), kept.clone(), true, false, (0, 1)),
+            (batch(kept.clone()), kept.clone(), true, true, (0, 1)),
+            (rename("a"), kept.clone(), false, true, (1, 0)),
+            // (Another change under the number.)
+            (rename("c"), kept.clone(), true, true, (1, 1)),
+            (rename("c"), kept.clone(), true, false, (1, 1)),
+            (batch(vec![renamed(2)]), kept.clone(), true, true, (1, 1)),
+            (create.clone(), kept.clone(), true, true, (1, 1)),
+            // (Another request beside it.)
+            (
+                rename("a"),
+                [&kept[..], &[done(6)]].concat(),
+                true,
+                true,
+                (1, 1),
+            ),
+            // (Its rows have what it wrote.)
+            (create, row("a", Some(7)), true, true, (1, 1)),
+        ] {
+            for queue_first in [true, false] {
+                // (The log names no refusal: nothing is kept while the queue has the change.)
+                if !refused && !queue_first {
+                    continue;
+                }
+                let case = format!("{op:?}, {kept:?}, {told}, {refused}, {queue_first}");
+                let meta = Meta::open_in_memory().unwrap();
+                // (A line that can't be read stops nothing.)
+                meta.kv_set("set_aside:ff", "x").unwrap();
+                let sent = BackupTx {
+                    first: 1,
+                    last: kept.len() as u64,
+                    records: kept.clone(),
+                    origin: (0, 0),
+                };
+                meta.backup_append(1, &[sent]).unwrap();
+                segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+                assert_eq!(along(&meta), (1, 0), "{case}");
+                meta.queue_replay(rid(7), &op, &Default::default()).unwrap();
+                let at = meta.pending_replays().unwrap()[0].queue_seq;
+                let leaves = || match told {
+                    true => meta.set_replay_aside(at, why()).unwrap(),
+                    false => {
+                        meta.mark_replay_unacked(at).unwrap();
+                        meta.forget_replay(at).unwrap();
+                    }
+                };
+                let says = match refused {
+                    true => vec![LogRecord::Refused {
+                        rid: rid(7),
+                        code: constellation_types::Code::NotFound,
+                    }],
+                    false => row("other", Some(8)),
+                };
+                if queue_first {
+                    leaves();
+                }
+                segment(&meta, 2, 2, &says);
+                if !queue_first {
+                    assert_eq!(along(&meta), (0, 1), "{case}");
+                    leaves();
+                }
+                let lines = || (along(&meta).1, meta.set_aside_count().unwrap() - 1);
+                assert_eq!(lines(), want, "{case}");
+                // (Nor does a later segment bring a second one.)
+                segment(&meta, 3, 3, &row("more", Some(9)));
+                assert_eq!(lines(), want, "{case}, later");
+            }
+        }
+    }
+
+    /// A drop names a change of which this node has no row, and the change is set aside as an
+    /// operation, before the log is past it or after. It has one line: what it did, not its
+    /// request alone. Fails before: two lines.
+    #[test]
+    fn a_change_set_aside_is_not_listed_again_by_its_request_alone() {
+        let unlink = MutateOp::Unlink {
+            parent: 1,
+            name: "a".into(),
+        };
+        // (One that is not compared with a row.)
+        let create = MutateOp::Create {
+            parent: 1,
+            name: "a".into(),
+            ino: 100,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        for op in [unlink, create] {
+            for set_aside_first in [true, false] {
+                let case = format!("{op:?}, {set_aside_first}");
+                let meta = Meta::open_in_memory().unwrap();
+                segment(&meta, 1, 1, &[drop_of_number((1, 1))]);
+                let set_aside = || {
+                    meta.queue_replay(rid(7), &op, &Default::default()).unwrap();
+                    let at = meta.pending_replays().unwrap()[0].queue_seq;
+                    let why = Refusal {
+                        reason: "refused".into(),
+                        ts_unix: 1,
+                    };
+                    meta.set_replay_aside(at, why).unwrap();
+                };
+                if set_aside_first {
+                    set_aside();
+                }
+                segment(&meta, 2, 2, &row("other", Some(8)));
+                if !set_aside_first {
+                    assert_eq!(along(&meta), (0, 1), "{case}: its request alone");
+                    set_aside();
+                }
+                assert_eq!(along(&meta).1, 0, "{case}");
+                assert_eq!(meta.set_aside_count().unwrap(), 1, "{case}");
+                segment(&meta, 3, 3, &row("more", Some(9)));
+                assert_eq!(along(&meta).1, 0, "{case}, later");
+            }
+        }
     }
 
     /// (The numbers of its rows are above all those that a test names.)

@@ -4,9 +4,12 @@ use super::ops::tests::{fixture, Fixture};
 use super::*;
 use crate::savefile::NewFile;
 use constellation_control::dispatch_in_process;
+use constellation_control::methods::BrowseRead;
+use constellation_control::proto::types::BrowseReadParams;
 use constellation_control::transport::UnixSocketListener;
 use constellation_control::Client;
-use constellation_meta::{Meta, MutateOp, Refusal, Rid};
+use constellation_meta::{Meta, MetaStore, MutateOp, Refusal, Rid};
+use futures::StreamExt as _;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -429,4 +432,107 @@ fn the_archive_has_the_size_of_a_large_file() {
             "{size}: {said}"
         );
     }
+}
+
+fn read(f: &Fixture, path: String) -> Vec<u8> {
+    over_socket(f, router(&f.svc), |client| async move {
+        let params = BrowseReadParams {
+            path,
+            offset: 0,
+            length: None,
+        };
+        let mut chunks = client.call_chunks::<BrowseRead>(params).await.unwrap();
+        let mut bytes = Vec::new();
+        while let Some(piece) = chunks.next().await {
+            bytes.extend_from_slice(&piece.unwrap());
+        }
+        bytes
+    })
+}
+
+/// A running engine takes two files and a rename out of its queue again, all refused. The
+/// files, one of them empty, are there as conflict copies before their entries go; the
+/// rename is listed, counted, and can be removed with the command.
+#[test]
+fn a_refused_file_is_copied_and_a_refused_rename_is_listed() {
+    let f = fixture(&[&[]]);
+    let meta = &f.svc.meta;
+    let MutateOp::SetManifest { manifest, size, .. } = write(&f, "what was written") else {
+        unreachable!()
+    };
+    let taken = |name: &str| {
+        call(
+            &f,
+            "browse.write",
+            json!({"path": format!("/{name}"), "create": true, "data": ""}),
+        );
+        meta.allocate_ino(1).unwrap()
+    };
+    let (empty, full) = (taken("empty"), taken("full"));
+    let name = |ino, name: &str| MutateOp::Create {
+        parent: 1,
+        name: name.into(),
+        ino,
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+    };
+    let content = MutateOp::Publish {
+        ino: full,
+        parent: 1,
+        name: "full".into(),
+        manifest,
+        size,
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+        mtime_ns: 1,
+        xattrs: Vec::new(),
+        noreplace: true,
+    };
+    let moved = MutateOp::Rename {
+        parent: 1,
+        name: "old".into(),
+        new_parent: 1,
+        new_name: "new".into(),
+        noreplace: false,
+    };
+    let copy_of = |file: &str| -> Option<String> {
+        let dir = constellation_meta::reintegrate::CONFLICT_DIR;
+        let at = meta.lookup(1, dir).unwrap()?;
+        let copies = meta.readdir(at.ino).unwrap();
+        let mut copies = copies.iter().filter(|c| c.name.starts_with(file));
+        copies.next().map(|c| format!("/{dir}/{}", c.name))
+    };
+    for (seq, op) in [(1, &name(empty, "empty")), (2, &content), (3, &moved)] {
+        meta.queue_replay(rid(seq), op, &Default::default())
+            .unwrap();
+    }
+    for i in 0.. {
+        // (The queue first: what is gone from it then must be there now.)
+        let queue = meta.pending_replays().unwrap();
+        let waits = |seq| queue.iter().any(|q| q.rid == rid(seq));
+        assert!(waits(1) || copy_of("empty").is_some());
+        assert!(waits(2) || copy_of("full").is_some());
+        assert!(waits(3) || ids(&f) == ["9.3.3"]);
+        if queue.is_empty() {
+            break;
+        }
+        assert!(i < 6_000, "still queued: {queue:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(read(&f, copy_of("empty").unwrap()), b"");
+    assert_eq!(read(&f, copy_of("full").unwrap()), b"what was written");
+    let status = call(&f, "node.status", json!({}));
+    assert_eq!(status["kept_aside"]["count"], 1, "{status}");
+    let line = status["kept_aside"]["changes"][0].as_str().unwrap();
+    assert!(
+        line.contains("refused: ") && line.contains("/old to /new"),
+        "{line}"
+    );
+    let out = tempfile::tempdir().unwrap();
+    settle(&f, &["9.3.3"], false, &out.path().join("a.tar"), |_| Ok(())).unwrap();
+    assert!(ids(&f).is_empty());
+    let status = call(&f, "node.status", json!({}));
+    assert_eq!(status["kept_aside"], Value::Null, "{status}");
 }

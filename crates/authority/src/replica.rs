@@ -530,6 +530,12 @@ pub trait Replica {
         &self,
         queued: &constellation_meta::StrandedOp,
     ) -> Result<String, MetaError>;
+    /// The same of one refused when it ran again (`Meta::not_carried_out_text`).
+    fn not_carried_out_text(
+        &self,
+        queued: &constellation_meta::StrandedOp,
+        why: &str,
+    ) -> Result<String, MetaError>;
     /// `Meta::replay_stream`.
     fn replay_stream(&self, queued: &constellation_meta::StrandedOp) -> Result<u64, MetaError>;
     /// `Meta::replay_may_run_here`.
@@ -2037,6 +2043,14 @@ impl Replica for Meta {
         queued: &constellation_meta::StrandedOp,
     ) -> Result<String, MetaError> {
         Meta::late_replay_text(self, queued)
+    }
+
+    fn not_carried_out_text(
+        &self,
+        queued: &constellation_meta::StrandedOp,
+        why: &str,
+    ) -> Result<String, MetaError> {
+        Meta::not_carried_out_text(self, queued, why)
     }
 
     fn replay_may_run_here(

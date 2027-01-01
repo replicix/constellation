@@ -25,6 +25,7 @@ use super::member::{
 };
 use super::Meta;
 use crate::error::MetaError;
+use crate::mutate::MutateOp;
 use crate::record::LogRecord;
 use crate::Rid;
 use constellation_fs_core::types::Ino;
@@ -601,13 +602,17 @@ const REQUEST_PREFIX: &[u8] = b"aside_request/";
 /// One change is listed once, however it came here: from a copy that has its
 /// place (`first`), and from the replay queue, which has none. The one with the
 /// place stays, and a request alone ([`keep_request_tx`]) gives way to every copy of
-/// its change. `false`: the change to be kept is listed already.
+/// its change. The same change that the replay queue set aside is listed there
+/// (`Meta::set_replay_aside`). `false`: the change to be kept is listed already.
 fn one_entry_per_request_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
     rid: Rid,
     row: &MemberTx,
 ) -> Result<bool, MetaError> {
+    if meta.is_set_aside_tx(&*tx, rid, row)? {
+        return Ok(false);
+    }
     let Some(at) = tx.get(&meta.local, request_key(rid))? else {
         return Ok(true);
     };
@@ -648,6 +653,110 @@ fn changes_of(records: &[LogRecord], rid: Rid) -> Option<Vec<&LogRecord>> {
 /// has its line, which loses nothing.
 fn is_same_change(one: &[LogRecord], other: &[LogRecord], rid: Rid) -> bool {
     changes_of(one, rid).is_some_and(|changes| Some(changes) == changes_of(other, rid))
+}
+
+/// Whether `row` is the change that `op` made for the request `rid`, and nothing else. The
+/// number alone does not say so: a node that lost its state folder gives it out again. Only of
+/// an op that [`MutateOp::leaves_no_copy`]: the rows of another have what it wrote, and stay
+/// (a batch has all its rows itself). A request alone has only its number to go by, whatever
+/// the op.
+pub(super) fn is_change_of(row: &MemberTx, rid: Rid, op: &MutateOp) -> bool {
+    use LogRecord as R;
+    if is_request_only(row) {
+        return rids(row).next() == Some(rid);
+    }
+    if let MutateOp::Records { records } = op {
+        return is_same_change(&row.tx.records, records, rid);
+    }
+    let changes = changes_of(&row.tx.records, rid);
+    let Some([change]) = changes.as_deref() else {
+        return false;
+    };
+    match (op, *change) {
+        (
+            MutateOp::Unlink { parent, name },
+            R::Unlink {
+                parent: p, name: n, ..
+            },
+        )
+        | (
+            MutateOp::Rmdir { parent, name },
+            R::Rmdir {
+                parent: p, name: n, ..
+            },
+        ) => (parent, name) == (p, n),
+        (
+            MutateOp::Rename {
+                parent,
+                name,
+                new_parent,
+                new_name,
+                // (The record does not have it.)
+                noreplace: _,
+            },
+            R::Rename {
+                parent: p,
+                name: n,
+                new_parent: np,
+                new_name: nn,
+                time_ns: _,
+            },
+        )
+        | (
+            MutateOp::Exchange {
+                parent,
+                name,
+                new_parent,
+                new_name,
+            },
+            R::Exchange {
+                parent: p,
+                name: n,
+                new_parent: np,
+                new_name: nn,
+                ..
+            },
+        ) => (parent, name, new_parent, new_name) == (p, n, np, nn),
+        (
+            MutateOp::SetXattr {
+                ino, name, value, ..
+            },
+            R::SetXattr {
+                ino: i,
+                name: n,
+                value: v,
+                ..
+            },
+        ) => (ino, name, value) == (i, n, v),
+        (
+            MutateOp::RemoveXattr { ino, name },
+            R::RemoveXattr {
+                ino: i, name: n, ..
+            },
+        ) => (ino, name) == (i, n),
+        // (Anything else has two lines, which loses nothing.)
+        _ => false,
+    }
+}
+
+/// Remove the entry of `rid` if it is the change `op`: the caller lists it elsewhere.
+pub(super) fn remove_request_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    rid: Rid,
+    op: &MutateOp,
+) -> Result<(), MetaError> {
+    let Some(at) = tx.get(&meta.local, request_key(rid))? else {
+        return Ok(());
+    };
+    let Some(there) = tx.get(&meta.kept_aside, &at)? else {
+        return Ok(());
+    };
+    let entry: Entry = crate::record::from_bytes_exact(&there)?;
+    if !is_change_of(&entry.row, rid, op) {
+        return Ok(());
+    }
+    remove_entry_tx(tx, meta, &at, &entry, there.len() as u64)
 }
 
 /// Remove the entry at `key`, its request's key with it.
@@ -1791,6 +1900,166 @@ mod tests {
         assert!(!held.is_empty());
         assert!(held.to_string().contains("do not delete"), "{held}");
         assert!(held.only_releases(), "an unmount does not wait for it");
+    }
+
+    /// An op and a row are one change if all that both say is the same.
+    #[test]
+    fn a_change_is_known_by_what_it_did() {
+        let s = String::from;
+        let made = |records: Vec<LogRecord>| {
+            MemberTx::from_backup(BackupTx {
+                first: 1,
+                last: records.len() as u64,
+                records,
+                origin: (0, 0),
+            })
+        };
+        let time_ns = 5;
+        // (Each op and its record for the numbers and names given.)
+        type Made = (MutateOp, LogRecord);
+        type Making = fn(u64, u64, String, String) -> Made;
+        let kinds: [Making; 6] = [
+            |a, b, n, m| {
+                let (parent, name, _, _) = (a, n, b, m);
+                let op = MutateOp::Unlink {
+                    parent,
+                    name: name.clone(),
+                };
+                let time_ns = 5;
+                (
+                    op,
+                    LogRecord::Unlink {
+                        parent,
+                        name,
+                        time_ns,
+                    },
+                )
+            },
+            |a, b, n, m| {
+                let (parent, name, _, _) = (a, n, b, m);
+                let op = MutateOp::Rmdir {
+                    parent,
+                    name: name.clone(),
+                };
+                let time_ns = 5;
+                (
+                    op,
+                    LogRecord::Rmdir {
+                        parent,
+                        name,
+                        time_ns,
+                    },
+                )
+            },
+            |a, b, n, m| {
+                let op = MutateOp::Rename {
+                    parent: a,
+                    name: n.clone(),
+                    new_parent: b,
+                    new_name: m.clone(),
+                    noreplace: false,
+                };
+                let record = LogRecord::Rename {
+                    parent: a,
+                    name: n,
+                    new_parent: b,
+                    new_name: m,
+                    time_ns: 5,
+                };
+                (op, record)
+            },
+            |a, b, n, m| {
+                let op = MutateOp::Exchange {
+                    parent: a,
+                    name: n.clone(),
+                    new_parent: b,
+                    new_name: m.clone(),
+                };
+                let record = LogRecord::Exchange {
+                    parent: a,
+                    name: n,
+                    new_parent: b,
+                    new_name: m,
+                    time_ns: 5,
+                    ino: 8,
+                    new_ino: 9,
+                };
+                (op, record)
+            },
+            |a, _, n, m| {
+                let op = MutateOp::SetXattr {
+                    ino: a,
+                    name: n.clone(),
+                    value: m.clone().into(),
+                    mode: 1,
+                };
+                let record = LogRecord::SetXattr {
+                    ino: a,
+                    name: n,
+                    value: m.into(),
+                    time_ns: 5,
+                };
+                (op, record)
+            },
+            |a, _, n, _| {
+                let op = MutateOp::RemoveXattr {
+                    ino: a,
+                    name: n.clone(),
+                };
+                let record = LogRecord::RemoveXattr {
+                    ino: a,
+                    name: n,
+                    time_ns: 5,
+                };
+                (op, record)
+            },
+        ];
+        let all: Vec<Vec<Made>> = kinds
+            .iter()
+            .map(|kind| {
+                let mut made = vec![
+                    kind(1, 2, s("n"), s("m")),
+                    kind(3, 2, s("n"), s("m")),
+                    kind(1, 3, s("n"), s("m")),
+                    kind(1, 2, s("o"), s("m")),
+                    kind(1, 2, s("n"), s("o")),
+                ];
+                // (A kind that has no second number or name makes the first one again.)
+                let first = made[0].clone();
+                let mut at = 0;
+                made.retain(|m| {
+                    at += 1;
+                    at == 1 || *m != first
+                });
+                made
+            })
+            .collect();
+        assert_eq!(
+            all.iter().map(Vec::len).collect::<Vec<_>>(),
+            [3, 3, 5, 5, 4, 3]
+        );
+        let all: Vec<Made> = all.into_iter().flatten().collect();
+        let done = LogRecord::Completed { rid: rid(1) };
+        for (i, (op, _)) in all.iter().enumerate() {
+            for (j, (_, record)) in all.iter().enumerate() {
+                let one = made(vec![record.clone(), done.clone()]);
+                assert_eq!(is_change_of(&one, rid(1), op), i == j, "{op:?}, {record:?}");
+                // (Two changes are not one, and a batch is all that is in it.)
+                let two = vec![record.clone(), record.clone()];
+                assert!(!is_change_of(&made(two.clone()), rid(1), op));
+                let batch = MutateOp::Records { records: two };
+                assert!(!is_change_of(&one, rid(1), &batch));
+            }
+        }
+        let atime = LogRecord::Atime {
+            ino: 1,
+            atime_ns: 1,
+            time_ns,
+        };
+        let empty = MutateOp::Records {
+            records: vec![atime.clone()],
+        };
+        assert!(!is_change_of(&made(vec![atime, done]), rid(1), &empty));
     }
 
     /// Every removal of a stored row goes through [`discard_tx`], so that a

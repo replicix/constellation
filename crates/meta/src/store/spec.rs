@@ -865,6 +865,15 @@ pub struct StrandedOp {
 }
 
 impl StrandedOp {
+    /// What to add to a line of a kept change if its program ran on another node than `here`:
+    /// that node asked for it and may have died, or given it up with an error.
+    pub fn asked_elsewhere(&self, here: crate::delegation::NodeId) -> String {
+        match self.rid.node {
+            node if node == here => String::new(),
+            node => format!(". (The program ran on node {node} and may have got an error instead)"),
+        }
+    }
+
     /// Whether this entry is a placeholder ([`AwaitRetry`]): it holds a
     /// place in the queue, and has no op to execute.
     pub fn is_await_retry(&self) -> bool {
@@ -11689,12 +11698,34 @@ impl Meta {
         };
         let mut row: QueuedReplay = crate::record::from_bytes_exact(&v)?;
         row.refused = Some(refusal);
+        // (One line for a person.)
+        super::aside::remove_request_tx(&mut tx, self, row.rid, &row.op)?;
         let key = format!("{SET_ASIDE_PREFIX}{queue_seq:016x}");
         tx.insert(&self.local, key, postcard::to_allocvec(&row)?);
         remove_queued_tx(&mut tx, self, queue_seq)?;
         tx.commit()?;
         self.session.notify();
         Ok(())
+    }
+
+    /// Whether [`Self::set_replay_aside`] lists the change `kept` of the request `rid`.
+    pub(super) fn is_set_aside_tx(
+        &self,
+        r: &impl Readable,
+        rid: Rid,
+        kept: &super::member::MemberTx,
+    ) -> Result<bool, MetaError> {
+        for guard in r.prefix(&self.local, SET_ASIDE_PREFIX.as_bytes()) {
+            let (_, v) = guard.into_inner()?;
+            // (One that can't be read says nothing of this change.)
+            let Ok(row) = crate::record::from_bytes_exact::<QueuedReplay>(&v) else {
+                continue;
+            };
+            if row.rid == rid && super::aside::is_change_of(kept, rid, &row.op) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// One operation set aside and nothing else, for the tests of what a store
@@ -11722,6 +11753,16 @@ impl Meta {
     /// What a person has to know to carry out `queued` by hand, which another node's
     /// newer changes keep from running (`Meta::set_replay_aside`).
     pub fn late_replay_text(&self, queued: &StrandedOp) -> Result<String, MetaError> {
+        let why = "another node took over after this change was made (or may have), and it could hit something newer";
+        self.not_carried_out_text(queued, why)
+    }
+
+    /// The same of one that was refused when it ran again, with the reason `why`.
+    pub fn not_carried_out_text(
+        &self,
+        queued: &StrandedOp,
+        why: &str,
+    ) -> Result<String, MetaError> {
         let at = |parent: &u64, name: &str| {
             let dir = self
                 .path_of(*parent)
@@ -11792,9 +11833,7 @@ impl Meta {
                 self.paths_of_op(op).join(", ")
             ),
         };
-        Ok(format!(
-            "not carried out: another node took over after this change was made (or may have), and it could hit something newer; {by_hand}"
-        ))
+        Ok(format!("not carried out: {why}; {by_hand}"))
     }
 
     /// What a queued record did to a snapshot, in words; `None` for any other record.

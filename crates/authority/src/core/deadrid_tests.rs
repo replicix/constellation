@@ -504,6 +504,86 @@ fn an_own_trimmed_replay_becomes_a_copy_or_is_kept_aside() {
     assert!(h.meta.get_xattr(ROOT_INO, "user.v").unwrap().is_none());
 }
 
+/// Changes whose programs were told they are done run again and are refused. One without a
+/// file of its own is listed; a file, an empty one too, is copied. Nothing is said of a delete
+/// of what is gone already, or of a change that nobody was told of.
+#[test]
+fn a_change_refused_as_it_runs_again_is_copied_or_listed() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let taken = MutateOp::Create {
+        parent: ROOT_INO,
+        name: "taken".into(),
+        ino: h.meta.allocate_ino(ROOT_INO).unwrap(),
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+    };
+    h.meta.create(ROOT_INO, "taken", 0o644, 0, 0).unwrap();
+    let moved = |name: &str| MutateOp::Rename {
+        parent: ROOT_INO,
+        name: name.into(),
+        new_parent: ROOT_INO,
+        new_name: "new".into(),
+        noreplace: false,
+    };
+    let gone = MutateOp::Unlink {
+        parent: ROOT_INO,
+        name: "gone".into(),
+    };
+    let ops = [taken, moved("old"), gone, moved("untold")];
+    let tag = Default::default();
+    for (seq, op) in (3..).zip(&ops) {
+        h.meta.queue_replay(h.rid(seq), op, &tag).unwrap();
+    }
+    let untold = h.rid(6);
+    let queue = h.meta.pending_replays().unwrap();
+    let untold = queue.iter().find(|q| q.rid == untold).unwrap();
+    h.meta.mark_replay_unacked(untold.queue_seq).unwrap();
+    // (Such a one is never run. The log may have refused it.)
+    let (rid, asker) = (untold.rid, h.core.asker_of(1));
+    let lapsed = super::super::client::LAPSED_CODE;
+    assert!((h.core).record_refusal(rid, lapsed, None, asker, &h.meta));
+    let mut copied = Vec::new();
+    for _ in 0..40 {
+        h.advance(250);
+        h.hold(1, None);
+        // (A refusal counts once the log has it.)
+        ship(&mut h);
+        let clk = h.clk();
+        let due: Vec<_> = (h.core.timers.iter())
+            .filter(|(_, (_, at))| match at {
+                TimerAt::Wait(at) => at.since(clk.wait) <= 0,
+                TimerAt::Honour(at) => at.since(clk.honour) <= 0,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            for action in h.step(Event::Timer { id }) {
+                if let Action::ConflictCopy { rid, queue_seq, .. } = action {
+                    // (Its entry says that it was there until the copy does.)
+                    let queue = h.meta.pending_replays().unwrap();
+                    assert!(queue.iter().any(|q| q.rid == rid && q.refused.is_some()));
+                    copied.push(rid);
+                    h.step(Event::ConflictCopyDone {
+                        queue_seq,
+                        ok: true,
+                    });
+                }
+            }
+        }
+    }
+    let left = h.meta.pending_replays().unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(copied.contains(&h.rid(3)) && !copied.contains(&h.rid(4)));
+    let aside = h.meta.replays_set_aside().unwrap();
+    let rids: Vec<_> = aside.iter().map(|(rid, ..)| *rid).collect();
+    assert_eq!(rids, [h.rid(4)], "{aside:?}");
+    let says = &aside[0].2.reason;
+    assert!(says.starts_with("not carried out: refused: "), "{says}");
+    assert!(says.contains("renamed /old to /new"), "{says}");
+}
+
 /// A node that takes over runs its queue itself. The refused op stays in it
 /// for the drain, and a later one on its keys waits behind it.
 #[test]

@@ -28,7 +28,7 @@ use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::{ChunkInfo, FileAttr, Ino, InodeKind, Manifest, INLINE_CHUNKS_MAX};
 use constellation_meta::reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 use constellation_meta::{
-    Meta, MetaStore, MutateOp, MutateOutcome, Refusal, ReplayDestination, Rid,
+    Meta, MetaStore, MutateOp, MutateOutcome, Refusal, ReplayDestination, Rid, StrandedOp,
 };
 use constellation_store_s3::ChunkStore;
 use constellation_types::Code;
@@ -139,6 +139,25 @@ fn uncopied(op: &MutateOp) -> Option<(Ino, &'static str)> {
         MutateOp::Mknod { ino, .. } => Some((*ino, "mknod")),
         _ => None,
     }
+}
+
+/// Moves a refused entry that has no conflict copy from the queue to the kept changes, if its
+/// program was told that it is done.
+fn list_refused(
+    meta: &Meta,
+    node_id: u64,
+    queue_seq: u64,
+    refusal: &Refusal,
+) -> anyhow::Result<()> {
+    let queue = meta.pending_replays()?;
+    let told = |q: &&StrandedOp| q.queue_seq == queue_seq && (q.acked || !q.foreign);
+    if let Some(queued) = queue.iter().find(told) {
+        let why = format!("refused: {}", refusal.reason);
+        let reason = meta.not_carried_out_text(queued, &why)? + &queued.asked_elsewhere(node_id);
+        let ts_unix = refusal.ts_unix;
+        meta.set_replay_aside(queue_seq, Refusal { reason, ts_unix })?;
+    }
+    Ok(())
 }
 
 fn destination_of(copy: &ConflictCopy) -> ReplayDestination {
@@ -986,6 +1005,10 @@ async fn export(
                 ?rid,
                 "no conflict copy: not a file or a symlink, or gone"
             );
+            // (Of a directory or a special file that is still there: listed instead.)
+            if meta.getattr(ino)?.is_some() {
+                list_refused(meta, node_id, queue_seq, refusal)?;
+            }
         }
         return Ok(true);
     };
@@ -1346,6 +1369,36 @@ mod tests {
             "idempotent"
         );
         assert_eq!(meta.readdir(dir.ino).unwrap().len(), 1);
+        // Another mode for a directory: no copy is made, and it is listed.
+        let docs = meta.mkdir(ROOT_INO, "docs", 0o755, 0, 0).unwrap().ino;
+        let mode = MutateOp::Setattr {
+            ino: docs,
+            mode: Some(0o700),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+        };
+        let rid = Rid {
+            seq: forward_rid().seq + 1,
+            ..forward_rid()
+        };
+        queue_refused(&meta, rid, &mode, &refusal);
+        let at = seq_of(&meta, rid);
+        assert!(
+            materialize_remote(&meta, &sync_tx, &forward, 2, at, rid, &mode, &refusal, &[])
+                .await
+                .unwrap()
+        );
+        let listed = meta.replays_set_aside().unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].0, rid);
+        let says = &listed[0].2.reason;
+        assert!(says.contains("refused: the name now exists"), "{says}");
+        assert!(says.contains("/docs"), "{says}");
+        let elsewhere = format!("ran on node {}", rid.node);
+        assert_eq!(says.contains(&elsewhere), rid.node != 2, "{says}");
         // An op with nothing to copy (a rename) is done at once.
         let rename = MutateOp::Rename {
             parent: ROOT_INO,
@@ -1374,7 +1427,15 @@ mod tests {
     /// entry stays queued with the change and its refusal.
     #[tokio::test]
     async fn a_conflict_copy_that_cannot_be_written_leaves_the_entry() {
-        for answered in [true, false] {
+        // (A failed disk, a full one, no answer in time as with S3 away, none at all.)
+        let failed = |code| Some(ClientReply::Outcome(MutateOutcome::Errno(code)));
+        for answer in [
+            failed(Code::Io),
+            failed(Code::NoSpace),
+            Some(ClientReply::InDoubt),
+            None,
+        ] {
+            let answered = format!("{answer:?}");
             let meta = Meta::open_in_memory().unwrap();
             meta.set_node_prefix(2).unwrap();
             let forward = ForwardState::new(1);
@@ -1382,9 +1443,8 @@ mod tests {
             tokio::spawn(async move {
                 while let Some(req) = sync_rx.recv().await {
                     if let SyncRequest::Submit { reply, .. } = req {
-                        if answered {
-                            let failed = MutateOutcome::Errno(Code::Io);
-                            let _ = reply.send(ClientReply::Outcome(failed));
+                        if let Some(answer) = &answer {
+                            let _ = reply.send(answer.clone());
                         }
                     }
                 }

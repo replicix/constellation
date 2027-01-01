@@ -13949,5 +13949,15 @@ request against the log, so it never runs twice, and a late delete or rename is 
 ([ADR-152](#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)). The node logs each
 one. What lies past the cut of an ordinary end is dropped as before.
 
+Such a change runs again late, and what it needs may be gone or its name taken: then it is
+refused for good. A file, an empty one too, becomes a conflict copy. A change without a file
+of its own (a rename, a delete, an extended attribute, the mode of a directory) left only a
+line in the log of the node. It is now listed as a kept change with the reason, if its
+program may have been told that it is done. The entry leaves the replay queue in the same
+write that lists it, so at any time one of the two is on disk, and the change has one line
+also if a copy of its row was kept before. This holds for every refused replay, not only for
+those of an ended delegation, with one exception: another mode for something that is gone by
+then has only the line in the log.
+
 **Rejected**: a note at each answer (one more write per change of a delegate); running every
 change again (one that nobody was told of would run beside its program's own retry).
