@@ -2549,7 +2549,7 @@ thread_local! {
     static REFUSED_COMMIT: std::cell::RefCell<Option<RefusedCommit>> =
         const { std::cell::RefCell::new(None) };
     /// A session was ended for a conflict copy because it gave way ([`give_way`]).
-    static KEPT_ASIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static KEPT_ASIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl View {

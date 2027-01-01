@@ -611,8 +611,12 @@ impl Vfs for View {
                 r.done(self.ino_err(ino, code));
                 return;
             }
+            let told = self.meta.locks().error_seq(ino);
             let begun =
                 self.lock_and_begin_truncate(file, new_size, cx.deadline, &mut waiter!(cx, r));
+            if let (Some(fh), Ok(_)) = (fh_of_setattr, &begun) {
+                self.caught_up(fh, ino, told);
+            }
             match begun {
                 // The sequencer cuts it, with no lock held meanwhile.
                 Ok((_, Some(begun), of_scratch)) => {

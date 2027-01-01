@@ -8,6 +8,7 @@
 //! ([`View::commit_manifest_with_rebase`]), also while one of them waits out a
 //! failure of S3.
 
+use super::flush::KEPT_ASIDE;
 use super::shards::Place;
 use super::*;
 use constellation_meta::LogRecord;
@@ -18,10 +19,11 @@ pub(super) const NEWER_VERSION: &str =
     "it could not be saved in time, and another node has saved a newer version of the file since";
 const REMOVED: &str =
     "it could not be saved in time, and another node has deleted or replaced the file since";
+const CUT_SINCE: &str = "it could not be saved in time, and the file was cut here since";
 
 /// Whether a session refused for `reason` is kept if no conflict copy can be made now.
 pub(super) fn gives_way(reason: &str) -> bool {
-    reason == NEWER_VERSION || reason == REMOVED
+    [NEWER_VERSION, REMOVED, CUT_SINCE].contains(&reason)
 }
 
 /// Another node's change of a file's content.
@@ -270,10 +272,8 @@ impl View {
         if !self.writes.is_given_up(ino) || self.writes.is_removed_here(ino) {
             return Ok(());
         }
-        let Some(ws) = self.writes.detach(ino) else {
-            return Ok(());
-        };
-        if let Err(error) = self.refuse_session(ino, &ws, REMOVED) {
+        let kept = self.keep_aside(ino, REMOVED);
+        if let Err(error) = kept {
             if self.writes.first_told(ino) {
                 let path = self.place_of(ino).map(|place| place.path);
                 tracing::error!(
@@ -285,6 +285,52 @@ impl View {
                      the unmount"
                 );
             }
+        }
+        kept
+    }
+
+    /// The file is to be cut to `size`. Writes that are given up are settled first: they
+    /// may have to give way, and the cut would go with them, while what the program
+    /// writes after it would be laid over the newer version. One try to publish them, or
+    /// they are kept aside as they are. `Err`: neither, and nothing may be cut.
+    pub(super) fn settle_before_cut(&self, ino: Ino, size: u64) -> Result<(), Code> {
+        KEPT_ASIDE.take();
+        let Err(error) = self.flush_inode(ino, false) else {
+            return Ok(());
+        };
+        if KEPT_ASIDE.take() {
+            return Ok(());
+        }
+        // (By its path alone the file is not cut then, as with any unpublished writes.)
+        if !self.writers.lock().unwrap().contains_key(&ino) {
+            return Err(error);
+        }
+        if self.keep_aside(ino, CUT_SINCE).is_ok() {
+            return Ok(());
+        }
+        if size > 0 {
+            return Err(error);
+        }
+        // Emptying the file is how a program gets rid of writes that nothing can read.
+        tracing::warn!(
+            ino,
+            path = self.path_below_view_root(ino),
+            %error,
+            "dropped the unpublished writes of a file that was emptied: they could neither be \
+             published nor be kept as a conflict copy"
+        );
+        self.drop_writes(ino);
+        Ok(())
+    }
+
+    /// `ino`'s session goes into a conflict copy. `Err`: there is none, and the session
+    /// is still here.
+    fn keep_aside(&self, ino: Ino, reason: &'static str) -> Result<(), Code> {
+        let _op = self.inode_ops.lock(ino);
+        let Some(ws) = self.writes.detach(ino) else {
+            return Ok(());
+        };
+        if let Err(error) = self.refuse_session(ino, &ws, reason) {
             self.writes.reattach(ino, ws);
             return Err(error);
         }

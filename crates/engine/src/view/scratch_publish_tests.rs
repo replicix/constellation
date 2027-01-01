@@ -474,6 +474,30 @@ fn a_private_file_is_not_held_for_its_unpublished_writes() {
     assert!(!node.b.open_inos().contains(&ino));
 }
 
+/// A cut of a private file joins its unpublished writes, also if they can't be published:
+/// no other node has a newer version of it.
+#[test]
+fn a_cut_of_a_private_file_joins_its_unpublished_writes() {
+    let mut node = Node::in_memory();
+    let ino = node.file(&[1; 20_000]);
+    write(&node.b, ino, b"SE").unwrap();
+    node.b.note_left(ino, Code::Io);
+    // (Nothing that the file had can be read.)
+    let empty = Node::in_memory();
+    (node.b.cache, node.b.store) = (empty.b.cache.clone(), empty.b.store.clone());
+    assert_eq!(node.b.flush_inode(ino, false), Err(Code::Io), "setup");
+    let fh = Files::new(&node.b).open(ino);
+    let set = constellation_vfs::SetAttr {
+        size: Some(1),
+        ..Default::default()
+    };
+    let who = Caller::root();
+    let cx = OpCtx::new(OpKind::Setattr, &who);
+    let cut = Blocking::run(|r| node.b.setattr(&cx, ino, Some(fh), &set, r));
+    assert_eq!(cut.map(drop).map_err(|e| e.code()), Ok(()));
+    assert!(node.b.writes.has_session(ino));
+}
+
 /// Whatever a publish that ends in doubt needs is there before it is sent, or
 /// it is not sent and the file is as before. Before: the number was fetched
 /// after the doubt, and without one both files kept the old one.

@@ -1220,6 +1220,12 @@ These are older, per-mount knobs that combine with the policies above:
   `.constellation-conflict/`. The call that tried fails with `EIO`, as does the next
   `fsync()` or `close()` of every other descriptor that had the file open, once. The log
   names the file, and `status` lists the copies made since the start (`conflict_copies`).
+  A program that ignores that `EIO` and writes on through the same descriptor writes to
+  the newer version: it must open the file again. Duplicated descriptors and child
+  processes get the `EIO` once together, at the first `close()` or `fsync()` of any of them.
+  Until the next of these tries this node can go on reading its own old writes, if the
+  connection to the other node broke while it was saving them; `status` lists the file
+  all that time.
   The same goes for pages of a mapping that arrive after the file was closed, and for a
   program killed while it waited ([ADR-173](../../explanation/DECISIONS.md#adr-173-a-save-that-failed-gives-way-to-a-newer-version)).
   If they
@@ -1230,7 +1236,8 @@ These are older, per-mount knobs that combine with the policies above:
   a view still in use, `umount --no-wait` cannot say it.) Deleting the file,
   emptying it through a descriptor (`: > file`) or writing its damaged chunk
   whole ends it. A `truncate()` by its path is refused with `EIO`, and cuts
-  nothing.
+  nothing. While S3 is away, a program that empties or cuts a file whose last save
+  failed leaves that save in a conflict copy, also if no other node has a newer version.
 - **While it waits** (plan 39), `fsync()` behaves like an NFS `hard`
   mount in every mode: see [fsync during an S3 outage](#fsync-during-an-s3-outage).
 - `--write-mode through` (default): `close()` waits for the file's chunk

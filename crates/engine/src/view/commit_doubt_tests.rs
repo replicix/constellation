@@ -53,9 +53,6 @@ fn done(s: &Shared, rid: Rid) -> bool {
 
 /// The sequencer's answer: an op it knows is not run again.
 pub(super) fn sequencer(s: &Shared, op: &MutateOp, rid: Rid) -> ClientReply {
-    let MutateOp::SetManifest { ino, .. } = op else {
-        panic!("{op:?}");
-    };
     let accepted = MutateOutcome::Accepted {
         epoch: 1,
         records: Vec::new(),
@@ -66,8 +63,11 @@ pub(super) fn sequencer(s: &Shared, op: &MutateOp, rid: Rid) -> ClientReply {
     ClientReply::Outcome(
         match constellation_meta::execute_mutate(&s.meta, op, Some(rid)) {
             Ok(_) => accepted,
-            Err(MetaError::Conflict) => MutateOutcome::Conflict {
-                manifest: s.meta.manifest(*ino).unwrap(),
+            Err(MetaError::Conflict) => match op {
+                MutateOp::SetManifest { ino, .. } => MutateOutcome::Conflict {
+                    manifest: s.meta.manifest(*ino).unwrap(),
+                },
+                op => panic!("{op:?}"),
             },
             Err(error) => MutateOutcome::Errno(error.code()),
         },

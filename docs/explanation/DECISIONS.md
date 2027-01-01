@@ -13822,7 +13822,30 @@ tries again.
 
 This also happens without a call, when the node applies another node's change of the file.
 Otherwise this node would go on reading the old writes over the newer version, and an
-append would be put at the wrong end.
+append would be put at the wrong end. Not if the failed commit is in doubt, as it is when
+the connection to the sequencer broke while it was under way, or if the writes were made
+under a cluster lock: that is settled by the next call, and until then this node reads its
+old writes. `status` lists the file all that time.
+
+**A later change on the same node**:
+
+- A truncate never joins given-up writes. They are settled first, with one try to publish
+  them: they are published, or there is a newer version and they go into a conflict copy.
+  If the try fails for another reason (S3 is away), they go into a conflict copy as they
+  are, although perhaps nobody has saved anything newer. Then the sequencer makes the
+  truncate. Joined, the two gave way together, and what the program wrote next was laid
+  over the newer version without the truncate. A shell's `>` does just that: it closes a
+  duplicated descriptor after the truncate and before the write.
+- If no copy can be made either, because a chunk cannot be read, a truncate to 0 through a
+  descriptor drops the writes, which is the way to get rid of them, and the log names the
+  file. To another length it fails with `EIO` and cuts nothing. By its path alone the file
+  is not cut while the writes can neither be published nor give way, as before.
+- A write without a truncate joins them, and they are published or give way together, with
+  `EIO`. Settling them at each open for writing would make the open wait for S3.
+- A program whose writes gave way, and that goes on writing through the same descriptor in
+  spite of the `EIO`, writes to the newer version. This decision leaves that open. The
+  `EIO` comes once for each open file description, which duplicated descriptors and child
+  processes share: a close whose result nobody reads can use it up.
 
 | The file meanwhile | Kept writes |
 |---|---|

@@ -668,6 +668,16 @@ impl View {
         current != 0 && self.handles.take_error(fh, ino, current)
     }
 
+    /// Writes that had failed before were kept aside for a cut through `fh`, which
+    /// succeeds: it does not owe its program an error for that. One it owed by `told` it
+    /// still owes.
+    pub(super) fn caught_up(&self, fh: constellation_vfs::Fh, ino: Ino, told: u64) {
+        let current = self.meta.locks().error_seq(ino);
+        if current != told && self.handles.has_seen(fh, told) {
+            self.handles.mark_seen(fh, current);
+        }
+    }
+
     /// `fh` reports an `EIO` for another reason (the owner fence, or its
     /// own `fsync` or close failing — a commit refused for an ended grant
     /// raises a discard event as it fails): it counts as the report of

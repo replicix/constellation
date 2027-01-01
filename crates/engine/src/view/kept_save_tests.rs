@@ -9,7 +9,7 @@ use super::*;
 use constellation_authority::ClientReply;
 use constellation_meta::MutateOutcome;
 use constellation_vfs::{
-    Blocking, Caller, CancelToken, Durability, Fh, OpCtx, OpKind, Vfs, WriteData,
+    Blocking, Caller, CancelToken, Durability, Fh, LockOwner, OpCtx, OpKind, Vfs, WriteData,
 };
 
 /// Inside chunk 1: what it builds on is read when it is published.
@@ -348,6 +348,13 @@ fn s3_is_away() -> Result<(), crate::sync::SyncFailure> {
 fn not_the_holder(nodes: &mut Nodes) {
     let h = nodes.here.sync.as_mut().unwrap();
     h.lease = Arc::new(crate::lease::LeaseView::default());
+}
+
+/// The same, and its `close` does too.
+fn uploads_first(nodes: &mut Nodes) {
+    not_the_holder(nodes);
+    let mode = &nodes.here.sync.as_ref().unwrap().write_mode;
+    mode.set(crate::writeback::WriteMode::Through);
 }
 
 fn fsync(nodes: &Nodes, fh: Fh, cancel: &CancelToken) -> Result<(), Code> {
@@ -1122,4 +1129,341 @@ fn a_forget_leaves_kept_writes_that_are_not_kept_aside_yet() {
     cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
     nodes.served(|nodes| Trigger::Unmount.run(nodes));
     assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// What node 1's program saves later.
+const AGAIN: &[u8] = b"saved AGAIN";
+
+/// How a program changes a file that has kept writes, through a descriptor it opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Later {
+    /// `echo > f`: the shell duplicates the descriptor and closes the first one once the
+    /// file is cut, and before anything is written.
+    Shell,
+    /// Cut to nothing, then written.
+    Save,
+    /// Cut to some length, then written.
+    CutShorter,
+    Write,
+    Append,
+    /// A page of a mapping.
+    Page,
+}
+
+impl Later {
+    const ALL: [Later; 6] = [
+        Later::Shell,
+        Later::Save,
+        Later::CutShorter,
+        Later::Write,
+        Later::Append,
+        Later::Page,
+    ];
+
+    fn cut(self) -> Option<usize> {
+        match self {
+            Later::Shell | Later::Save => Some(0),
+            Later::CutShorter => Some(20),
+            Later::Write | Later::Append | Later::Page => None,
+        }
+    }
+
+    /// `file` once it is changed so.
+    fn over(self, mut file: Vec<u8>) -> Vec<u8> {
+        file.truncate(self.cut().unwrap_or(file.len()));
+        let at = match self {
+            Later::Append => file.len(),
+            Later::Write | Later::Page => AT,
+            Later::Shell | Later::Save | Later::CutShorter => 0,
+        };
+        with(file, at, AGAIN)
+    }
+
+    /// `between` runs when the file is cut (or opened) and not yet written.
+    fn run(self, nodes: &Nodes, fh: Fh, between: impl FnOnce()) -> Result<(), Code> {
+        let (files, ino, caller) = (Files::new(&nodes.here), nodes.ino, Caller::new(0, 0, None));
+        if let Some(size) = self.cut() {
+            let set = constellation_vfs::SetAttr {
+                size: Some(size as u64),
+                ..Default::default()
+            };
+            let cx = OpCtx::new(OpKind::Setattr, &caller);
+            Blocking::run(|r| nodes.here.setattr(&cx, ino, Some(fh), &set, r))
+                .map_err(|e| e.code())?;
+        }
+        if self == Later::Shell {
+            let cx = OpCtx::new(OpKind::Flush, &caller);
+            // (The shell does not look at its answer.)
+            let _ = Blocking::run(|r| nodes.here.flush(&cx, ino, fh, LockOwner(0), r));
+        }
+        between();
+        match self {
+            Later::Page => {
+                let cx = OpCtx::new(OpKind::Write, &caller).with_page_writeback(true);
+                let data = WriteData::Borrowed(AGAIN);
+                let (at, flags) = (AT as u64, OpenFlags::WRITE);
+                Blocking::run(|r| nodes.here.write(&cx, ino, fh, at, data, flags, r))
+                    .map_err(|e| e.code())?;
+            }
+            Later::Append => {
+                let end = read_all(&nodes.here, ino).len() as u64;
+                files.write(ino, fh, end, AGAIN);
+            }
+            Later::Write => files.write(ino, fh, AT as u64, AGAIN),
+            Later::Shell | Later::Save | Later::CutShorter => files.write(ino, fh, 0, AGAIN),
+        }
+        files.close(ino, fh)
+    }
+}
+
+/// What became of a [`Later`] change.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    done: Result<(), Code>,
+    file: String,
+    copies: Vec<String>,
+}
+
+fn outcome(done: Result<(), Code>, file: &[u8], copies: &[Vec<u8>]) -> Outcome {
+    let text = |bytes: &[u8]| bytes.escape_ascii().to_string();
+    Outcome {
+        done,
+        file: text(file),
+        copies: copies.iter().map(|copy| text(copy)).collect(),
+    }
+}
+
+fn outcome_of(nodes: &Nodes, done: Result<(), Code>) -> Outcome {
+    let none = nodes.here.meta.pending_replays().unwrap().is_empty();
+    let copies = (!none).then(|| conflict_copy(&nodes.here));
+    outcome(done, &nodes.file(), copies.as_slice())
+}
+
+/// When node 2 saves its newer version.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Newer {
+    Never,
+    Before,
+    /// Once the file is cut (or only opened) here, and not written yet.
+    Between,
+    AfterTheClose,
+}
+
+/// A program on node 1 changes the file while its failed save is kept there. A cut makes
+/// no mixture: the failed save is published or kept aside first, and what is written then
+/// is laid over the cut file. What is written without a cut joins the kept save, and the
+/// two are published or kept aside together.
+#[test]
+fn a_later_change_is_not_mixed_with_a_kept_save() {
+    let mut wrong = Vec::new();
+    for later in Later::ALL {
+        for when in [
+            Newer::Never,
+            Newer::Before,
+            Newer::Between,
+            Newer::AfterTheClose,
+        ] {
+            let mut nodes = Nodes::new();
+            failed_save(&mut nodes, Session::Write);
+            if when == Newer::Before {
+                save_there(&nodes, &newer());
+            }
+            let done = nodes.served(|nodes| {
+                let fh = Files::new(&nodes.here).open(nodes.ino);
+                later.run(nodes, fh, || {
+                    if when == Newer::Between {
+                        save_there(nodes, &newer());
+                    }
+                })
+            });
+            if when == Newer::AfterTheClose {
+                save_there(&nodes, &newer());
+            }
+            let failed = with(old(), AT, FAILED);
+            let wanted = match (when, later.cut()) {
+                (Newer::Never, _) => outcome(Ok(()), &later.over(failed), &[]),
+                (Newer::AfterTheClose, _) => outcome(Ok(()), &newer(), &[]),
+                (Newer::Before, Some(_)) => outcome(Ok(()), &later.over(newer()), &[failed]),
+                // (Two saves that overlap, and neither has failed: merged as ever.)
+                (Newer::Between, Some(_)) => outcome(Ok(()), &with(newer(), 0, AGAIN), &[]),
+                (Newer::Before | Newer::Between, None) => {
+                    outcome(Err(Code::Io), &newer(), &[later.over(failed)])
+                }
+            };
+            let got = outcome_of(&nodes, done);
+            if got != wanted {
+                wrong.push(format!("{later:?}, {when:?}: {got:#?}, not {wanted:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The ways to cut a file: through a descriptor (above), by its path, and by an open that
+/// asks for it.
+#[test]
+fn a_cut_by_path_or_open_is_not_mixed_with_a_kept_save() {
+    use constellation_fs_core::types::ROOT_INO;
+    use constellation_vfs::{Name, OpenOwner};
+    for by_open in [false, true] {
+        let mut nodes = Nodes::new();
+        failed_save(&mut nodes, Session::Write);
+        save_there(&nodes, &newer());
+        let done = nodes.served(|nodes| {
+            let (files, ino, caller) =
+                (Files::new(&nodes.here), nodes.ino, Caller::new(0, 0, None));
+            let fh = if by_open {
+                let cx = OpCtx::new(OpKind::Create, &caller);
+                let flags = OpenFlags::WRITE | OpenFlags::READ | OpenFlags::TRUNC;
+                let (f, owner) = (Name::new("f"), OpenOwner::NONE);
+                let opened =
+                    Blocking::run(|r| nodes.here.create(&cx, ROOT_INO, f, 0o644, flags, owner, r));
+                opened.map_err(|e| e.code())?.1.fh
+            } else {
+                files.truncate(ino, 0)?;
+                files.open(ino)
+            };
+            files.write(ino, fh, 0, AGAIN);
+            files.close(ino, fh)
+        });
+        let wanted = outcome(Ok(()), AGAIN, &[with(old(), AT, FAILED)]);
+        assert_eq!(outcome_of(&nodes, done), wanted, "by open: {by_open}");
+    }
+}
+
+/// The same while the kept save can't be uploaded, so nobody can tell whether there is a
+/// newer version: a cut finds the failed save set aside, whatever node 2 has done.
+#[test]
+fn a_cut_without_s3_keeps_the_failed_save_aside_first() {
+    for later in [Later::Shell, Later::Save, Later::CutShorter] {
+        for saved_there in [false, true] {
+            let mut nodes = Nodes::new();
+            failed_save(&mut nodes, Session::Write);
+            uploads_first(&mut nodes);
+            let mut before = old();
+            if saved_there {
+                save_there(&nodes, &newer());
+                before = newer();
+            }
+            let mut tries = 0;
+            let done = nodes.served_with(
+                |nodes| {
+                    let fh = Files::new(&nodes.here).open(nodes.ino);
+                    later.run(nodes, fh, || {})
+                },
+                |_| {
+                    tries += 1;
+                    if tries == 1 {
+                        return s3_is_away();
+                    }
+                    Ok(())
+                },
+            );
+            assert!(tries > 1, "setup");
+            let wanted = outcome(Ok(()), &later.over(before), &[with(old(), AT, FAILED)]);
+            let what = format!("{later:?}, saved there: {saved_there}");
+            assert_eq!(outcome_of(&nodes, done), wanted, "{what}");
+        }
+    }
+}
+
+/// The shell's `>` while S3 is away, with no failed save and no newer version: the close
+/// between the cut and the write does not part the two. Also if the program had written
+/// to the file before, and that close fails for it.
+#[test]
+fn a_close_between_a_cut_and_a_write_does_not_part_them() {
+    for written in [false, true] {
+        let mut nodes = Nodes::new();
+        uploads_first(&mut nodes);
+        let mut tries = 0;
+        let done = nodes.served_with(
+            |nodes| {
+                let files = Files::new(&nodes.here);
+                let fh = files.open(nodes.ino);
+                if written {
+                    files.write(nodes.ino, fh, AT as u64, FAILED);
+                }
+                Later::Shell.run(nodes, fh, || {})
+            },
+            |_| {
+                tries += 1;
+                if tries == 1 {
+                    // (Not waited out: the close between the two fails.)
+                    return s3_is_away().map_err(|failure| crate::sync::SyncFailure {
+                        class: match written {
+                            true => crate::sync::ErrorClass::Permanent,
+                            false => failure.class,
+                        },
+                        ..failure
+                    });
+                }
+                Ok(())
+            },
+        );
+        assert!(tries > 1, "setup");
+        // (Nothing here can wait for S3 in a close: the last one fails, and the release
+        // after it publishes the file.)
+        let answer = if written { Ok(()) } else { Err(Code::Io) };
+        let wanted = outcome(answer, AGAIN, &[]);
+        assert_eq!(outcome_of(&nodes, done), wanted, "written: {written}");
+    }
+}
+
+/// The same while nothing can read what the failed save builds on: it can't be set aside
+/// either. Emptying the file is the way out of that, and the log says so. A cut to
+/// another length fails and cuts nothing.
+#[test]
+fn a_cut_of_what_cannot_be_read_empties_the_file_or_fails() {
+    use tracing_subscriber::layer::SubscriberExt;
+    for later in [Later::Shell, Later::Save, Later::CutShorter] {
+        let mut nodes = Nodes::new();
+        let (hash, _) = built_on(&nodes);
+        failed_save(&mut nodes, Session::Write);
+        save_there(&nodes, &newer());
+        nodes.s.cache.remove(&hash).unwrap();
+        let log = crate::log_buffer::LogBuffer::default();
+        let lines = tracing_subscriber::fmt::layer().with_writer(log.clone());
+        let lines = tracing_subscriber::registry().with(lines.with_ansi(false));
+        let done = nodes.served(|nodes| {
+            tracing::subscriber::with_default(lines, || {
+                let fh = Files::new(&nodes.here).open(nodes.ino);
+                later.run(nodes, fh, || {})
+            })
+        });
+        let log = log.tail(100);
+        let mut dropped = log.iter().filter(|line| line.contains("was emptied"));
+        let (wanted, named) = match later {
+            Later::CutShorter => (outcome(Err(Code::Io), &newer(), &[]), false),
+            _ => (outcome(Ok(()), AGAIN, &[]), true),
+        };
+        assert_eq!(outcome_of(&nodes, done), wanted, "{later:?}");
+        assert_eq!(listed(&nodes), later == Later::CutShorter, "{later:?}");
+        let said = dropped.any(|line| line.contains("path=\"/f\""));
+        assert_eq!(said, named, "{later:?}: {log:#?}");
+    }
+}
+
+/// The failed save is kept aside for a cut: a program that had the file open before hears
+/// of it, and the one that cuts the file does not, as its own save succeeds, unless it was
+/// still to hear of something else.
+#[test]
+fn a_cut_that_sets_a_failed_save_aside_succeeds() {
+    for owed in [false, true] {
+        let mut nodes = Nodes::new();
+        failed_save(&mut nodes, Session::Write);
+        save_there(&nodes, &newer());
+        let (other, done) = nodes.served(|nodes| {
+            let files = Files::new(&nodes.here);
+            let (other, fh) = (files.open(nodes.ino), files.open(nodes.ino));
+            if owed {
+                nodes.here.meta.locks().note_discard(nodes.ino);
+            }
+            let done = Later::Save.run(nodes, fh, || {});
+            (files.close(nodes.ino, other), done)
+        });
+        assert_eq!(other, Err(Code::Io), "owed: {owed}");
+        let wanted = if owed { Err(Code::Io) } else { Ok(()) };
+        assert_eq!(done, wanted, "owed: {owed}");
+        assert_eq!(nodes.file(), AGAIN);
+    }
 }

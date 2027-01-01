@@ -125,6 +125,12 @@ impl Handles {
         }
     }
 
+    /// Whether `fh` owes its program no error up to `seq`.
+    pub(super) fn has_seen(&self, fh: Fh, seq: u64) -> bool {
+        let open = self.open.lock().unwrap();
+        open.get(&fh.0).is_some_and(|h| h.seen >= seq)
+    }
+
     /// `fh` has just been told about `seq` (it reported the discard itself).
     pub(super) fn mark_seen(&self, fh: Fh, seq: u64) {
         if let Some(h) = self.open.lock().unwrap().get_mut(&fh.0) {

@@ -983,7 +983,10 @@ impl View {
             let writes = self.writes.lock(ino);
             writes.get(&ino).is_some_and(|ws| !ws.changed_nothing())
         };
-        if unpublished(ino) && !self.writers.lock().unwrap().contains_key(&ino) {
+        let private = matches!(self.meta.scratch_getattr(ino), Ok(Some(_)));
+        if unpublished(ino) && self.writes.is_given_up(ino) && !private {
+            self.settle_before_cut(ino, size)?;
+        } else if unpublished(ino) && !self.writers.lock().unwrap().contains_key(&ino) {
             // No close will come that publishes the cut (one that could only
             // read publishes nothing).
             self.flush_inode(ino, false)?;
