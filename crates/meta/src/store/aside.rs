@@ -617,6 +617,12 @@ fn one_entry_per_request_tx(
     meta.aside_entry_reads.fetch_add(1, Ordering::Relaxed);
     let entry: Entry = crate::record::from_bytes_exact(&there)?;
     let gives_way = is_request_only(&entry.row) && !is_request_only(row);
+    // (A request alone has nothing to compare: the number is all it says. Of two changes under
+    // one number, its notice can be missing.)
+    let alone = is_request_only(&entry.row) || is_request_only(row);
+    if !alone && !is_same_change(&entry.row.tx.records, &row.tx.records, rid) {
+        return Ok(true);
+    }
     if row.tx.first == 0 && !gives_way {
         return Ok(false);
     }
@@ -624,6 +630,24 @@ fn one_entry_per_request_tx(
         remove_entry_tx(tx, meta, &at, &entry, there.len() as u64)?;
     }
     Ok(true)
+}
+
+/// The changes in `records`, a row of the request `rid`: `None` if it has none, or another
+/// request's too.
+fn changes_of(records: &[LogRecord], rid: Rid) -> Option<Vec<&LogRecord>> {
+    let another = |r: &LogRecord| matches!(r, LogRecord::Completed { rid: of } if *of != rid);
+    if records.iter().any(another) {
+        return None;
+    }
+    let changes: Vec<&LogRecord> = records.iter().filter(|r| users_change(r)).collect();
+    (!changes.is_empty()).then_some(changes)
+}
+
+/// Whether both are the change of the request `rid`, and nothing else. The number alone does not
+/// say so: a node that lost its state folder gives it out again. In doubt they are two, and each
+/// has its line, which loses nothing.
+fn is_same_change(one: &[LogRecord], other: &[LogRecord], rid: Rid) -> bool {
+    changes_of(one, rid).is_some_and(|changes| Some(changes) == changes_of(other, rid))
 }
 
 /// Remove the entry at `key`, its request's key with it.
@@ -2139,6 +2163,36 @@ mod request_key_tests {
             let read = meta.aside_entry_reads.load(Ordering::Relaxed) - before;
             assert_eq!(read, 1, "{listed} entries");
             assert_eq!(meta.kept_aside_count().unwrap(), listed + 1);
+        }
+    }
+
+    /// A change from the replay queue has no place, and is listed once with its copy that has
+    /// one, whichever comes first. Another change under the same number (a node that lost its
+    /// state folder gives it out again) has its own line, and so has one in a row with another
+    /// request. Fails before: the number alone decided, and a change went without a line.
+    #[test]
+    fn another_change_under_the_same_request_has_its_own_line() {
+        let with = |first, change: u64, others: &[u64]| {
+            let mut row = row(first, change);
+            row.tx.records[1] = LogRecord::Completed { rid: rid(1) };
+            let done = |seq: &u64| LogRecord::Completed { rid: rid(*seq) };
+            row.tx.records.extend(others.iter().map(done));
+            row
+        };
+        for (one, other, want) in [
+            (with(0, 1, &[]), with(0, 1, &[]), 1),
+            (with(5, 1, &[]), with(0, 1, &[]), 1),
+            (with(0, 1, &[]), with(0, 2, &[]), 2),
+            (with(5, 1, &[]), with(0, 2, &[]), 2),
+            (with(5, 1, &[8]), with(0, 1, &[]), 2),
+            (with(5, 1, &[]), with(0, 1, &[8]), 2),
+        ] {
+            for rows in [[&one, &other], [&other, &one]] {
+                let meta = Meta::open_in_memory().unwrap();
+                keep(&meta, rows.into_iter().cloned());
+                let listed = meta.kept_aside_count().unwrap();
+                assert_eq!(listed, want, "{rows:?}");
+            }
         }
     }
 
