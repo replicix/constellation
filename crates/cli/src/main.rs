@@ -5409,17 +5409,14 @@ fn print_quota(q: api::QuotaStatus) -> Result<()> {
 /// over (`handover`), then wait until the new image answers `status`
 /// with a higher generation.
 ///
-/// A new image that cannot read the handoff the running one wrote (its
-/// shape changes in place, `handover::HANDOVER_VERSION`) hands it back,
-/// and the previous binary resumes the views as a rollback, at a higher
-/// generation too. That is told apart by version: still the version that
-/// ran before, where the target's is another. With `--binary` the target's
-/// version is the binary's own (`--handover-abi`), and a rollback fails the
-/// command (non-zero: the requested upgrade did not happen; the views are
-/// intact and a remount moves them to the new build). Without it the
-/// daemon re-executes the path it was started from, whose version only the
-/// daemon knows; this binary's version stands in for it, and a mismatch is
-/// only warned about.
+/// A new image that cannot take the views over (it cannot read the handoff,
+/// whose shape changes in place, `handover::HANDOVER_VERSION`, or cannot
+/// resume) hands them back, and the previous binary resumes them as a
+/// rollback, at a higher generation too. The daemon's process then still runs
+/// the file that it ran before ([`file_of`]), where another one was wanted.
+/// That fails the command: the views are intact, and a remount moves them to
+/// the new build. (The versions don't tell: two builds can carry the same.
+/// Nor would a word in `status`: it is the old build that answers then.)
 ///
 /// The daemon answers the request before it hands over, and the `exec`
 /// can close the call's connection before that answer is out (with
@@ -5443,12 +5440,11 @@ async fn cmd_daemon_upgrade(
     let binary = binary
         .map(|b| std::fs::canonicalize(&b).with_context(|| format!("{}", b.display())))
         .transpose()?;
+    let programs = programs(before.handover.pid, binary.as_deref());
     match control::try_call::<cm::NodeHandoff>(
         state_dir,
         api::HandoffParams {
-            target: api::HandoffTarget::Exec {
-                binary: binary.clone(),
-            },
+            target: api::HandoffTarget::Exec { binary },
             ..Default::default()
         },
         Some(within),
@@ -5468,17 +5464,7 @@ async fn cmd_daemon_upgrade(
         ),
         Err(e) => bail!("upgrade refused: {}", e.message),
     }
-    // The daemon's preflight has just run `--handover-abi` on it: it answers.
-    let target = match &binary {
-        Some(binary) => {
-            let binary = binary.clone();
-            tokio::task::spawn_blocking(move || binary_version(&binary))
-                .await
-                .ok()
-                .flatten()
-        }
-        None => None,
-    };
+    let (old, wanted) = programs.context("the daemon was asked to upgrade, but not checked")?;
     let started = std::time::Instant::now();
     let mut gone = 0;
     loop {
@@ -5514,28 +5500,17 @@ async fn cmd_daemon_upgrade(
         }
         if let Ok(now) = now {
             if now.handover.generation > before.handover.generation && !now.handover.upgrading {
-                let expected = target
-                    .clone()
-                    .unwrap_or_else(|| env!("CONSTELLATION_VERSION").to_string());
-                if now.version == before.version && expected != before.version {
-                    let what = format!(
-                        "the daemon still serves version {} (pid {} generation {}, {} view(s) \
-                         intact): the new image ({expected}) could not take the views over and \
-                         rolled back to the previous binary (its log says why: a handoff it \
-                         cannot read, the first upgrade across a handoff change). Unmount and \
-                         mount again to move to the new build",
-                        now.version,
+                if wanted != old && file_of(&running_program(now.handover.pid))? == old {
+                    bail!(
+                        "the running program could not be replaced: it goes on serving unchanged \
+                         (pid {} generation {} version {}, {} view(s) intact). The new one could \
+                         not take the views over and rolled back; the daemon's log says why. \
+                         Unmount and mount again to move to the new build",
                         now.handover.pid,
                         now.handover.generation,
+                        now.version,
                         now.mounts.len()
                     );
-                    if target.is_some() {
-                        bail!("the upgrade was rolled back: {what}");
-                    }
-                    eprintln!(
-                        "warning: {what} (or the daemon's binary on disk is still the old one)"
-                    );
-                    return Ok(());
                 }
                 println!(
                     "upgraded: pid {} generation {} version {} serving {} view(s)",
@@ -5556,16 +5531,32 @@ async fn cmd_daemon_upgrade(
     }
 }
 
-/// The version `binary daemon --handover-abi` reports, if it answers.
-fn binary_version(binary: &Path) -> Option<String> {
-    let out = std::process::Command::new(binary)
-        .args(["daemon", "--handover-abi"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let abi: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    abi.get("version")?.as_str().map(str::to_string)
+/// The file that process `pid` runs, also when its path has another one since.
+fn running_program(pid: u32) -> PathBuf {
+    format!("/proc/{pid}/exe").into()
+}
+
+/// Which file `path` leads to (device and inode).
+fn file_of(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).with_context(|| format!("{}", path.display()))?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// The program that the daemon `pid` runs, and the one that it is to run: `binary`, or
+/// what is now at the path that it was started from.
+fn programs(pid: u32, binary: Option<&Path>) -> Result<((u64, u64), (u64, u64))> {
+    let running = running_program(pid);
+    let old = file_of(&running)?;
+    let wanted = match binary {
+        Some(binary) => file_of(binary)?,
+        None => {
+            let started_from = std::fs::read_link(&running)?;
+            let started_from = started_from.to_string_lossy();
+            file_of(Path::new(started_from.trim_end_matches(" (deleted)")))?
+        }
+    };
+    Ok((old, wanted))
 }
 
 /// `<data dir>/<uuid>` (`constellation_engine::default_state_dir`, for
@@ -6672,13 +6663,13 @@ mod upgrade_tests {
         assert!(line.ends_with("(boom)"), "{line}");
     }
 
-    fn status(generation: u32, last_error: Option<String>) -> api::StatusReport {
+    fn status(generation: u32, pid: u32) -> api::StatusReport {
         api::StatusReport {
             handover: api::HandoverStatus {
                 generation,
-                pid: std::process::id(),
+                pid,
                 upgrading: false,
-                last_error,
+                last_error: None,
             },
             version: env!("CONSTELLATION_VERSION").to_string(),
             ..Default::default()
@@ -6724,7 +6715,53 @@ mod upgrade_tests {
         );
     }
 
+    /// The new program hands the views back, and the old one serves on, at the next
+    /// generation: the command fails, although both carry the same version.
+    #[test]
+    fn an_upgrade_that_was_rolled_back_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new");
+        let abi = format!(
+            "#!/bin/sh\necho '{{\"version\": \"{}\"}}'\n",
+            env!("CONSTELLATION_VERSION")
+        );
+        std::fs::write(&new, abi).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&new, mode).unwrap();
+        let error = upgrade_to(Some(new), std::process::id()).expect_err("the old one serves");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("could not be replaced: it goes on serving unchanged"),
+            "{error}"
+        );
+    }
+
+    /// Another program serves afterwards, or the same one was asked for.
+    #[test]
+    fn an_upgrade_that_took_place_succeeds() {
+        let mut next = std::process::Command::new("sleep")
+            .arg("120")
+            .spawn()
+            .unwrap();
+        let sleep = std::fs::canonicalize(running_program(next.id())).unwrap();
+        let upgraded = upgrade_to(Some(sleep), next.id());
+        next.kill().unwrap();
+        next.wait().unwrap();
+        upgraded.expect("another program");
+        let same = std::env::current_exe().unwrap();
+        upgrade_to(Some(same), std::process::id()).expect("the same program");
+    }
+
     fn upgrade_of_a_stand_in(old: OldImage) -> Result<()> {
+        upgrade(old, None, std::process::id())
+    }
+
+    /// Process `next_pid` serves after it.
+    fn upgrade_to(binary: Option<PathBuf>, next_pid: u32) -> Result<()> {
+        upgrade(OldImage::ExecsBeforeAnswering, binary, next_pid)
+    }
+
+    fn upgrade(old: OldImage, binary: Option<PathBuf>, next_pid: u32) -> Result<()> {
         let root = tempfile::tempdir().unwrap();
         let state_dir = root.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
@@ -6740,7 +6777,7 @@ mod upgrade_tests {
         let (events, stand_in_events) = std::sync::mpsc::channel::<bool>();
         let exec_tx = events.clone();
         let mut router = constellation_control::Router::new();
-        router.register::<cm::NodeStatus, _, _>(|_, _| async { Ok(status(0, None)) });
+        router.register::<cm::NodeStatus, _, _>(|_, _| async { Ok(status(0, std::process::id())) });
         router.register::<cm::NodeHandoff, _, _>(move |_, _| {
             let exec_tx = exec_tx.clone();
             async move {
@@ -6790,7 +6827,9 @@ mod upgrade_tests {
                 .build()
                 .unwrap();
             let mut router = constellation_control::Router::new();
-            router.register::<cm::NodeStatus, _, _>(|_, _| async { Ok(status(1, None)) });
+            router.register::<cm::NodeStatus, _, _>(
+                move |_, _| async move { Ok(status(1, next_pid)) },
+            );
             let server = {
                 let _guard = new_rt.enter();
                 let listener = UnixSocketListener::from_std(inherited, &sock).unwrap();
@@ -6808,7 +6847,7 @@ mod upgrade_tests {
             .block_on(async {
                 tokio::time::timeout(
                     std::time::Duration::from_secs(60),
-                    cmd_daemon_upgrade(&state_dir, None, std::time::Duration::from_secs(30)),
+                    cmd_daemon_upgrade(&state_dir, binary, std::time::Duration::from_secs(30)),
                 )
                 .await
             })

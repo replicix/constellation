@@ -402,7 +402,10 @@ What changes for applications:
   remount instead.
 - The first `daemon --upgrade` to a binary that identifies a view's own
   mount (it unmounts nothing else) doesn't happen: the old binary goes on
-  serving the views. Unmount and remount instead.
+  serving the views. Unmount and remount instead. The command fails then, and
+  says that the running program could not be replaced. A command from before
+  this check can say `upgraded` all the same: look for `rolling back` in the
+  daemon's log.
 - The same goes, whether or not a file is open, for the first `daemon --upgrade` to a
   binary that hands over which files' writes went into a conflict copy
   ([ADR-173](../explanation/DECISIONS.md#adr-173-a-save-that-failed-gives-way-to-a-newer-version)).
