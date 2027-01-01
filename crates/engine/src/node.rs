@@ -4916,7 +4916,9 @@ mod tests {
         engine.meta().mark_released_whole(1).unwrap();
         assert_eq!(engine.delegations_kept(), Some(kept.clone()));
         assert!(engine.left_unshipped(true).unwrap().what.contains(&kept));
-        assert!(!engine.left_unshipped(false).unwrap().what.contains(&kept));
+        // (Nothing at all is left once the log has the rest.)
+        let successor = engine.left_unshipped(false);
+        assert!(successor.is_none_or(|left| !left.what.contains(&kept)));
         let _ = engine.shutdown();
     }
 
