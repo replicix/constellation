@@ -2,7 +2,7 @@
 //! have saved a newer version by then, and was told so: that one stays as it is, and
 //! what the failed save held is kept beside it.
 
-use super::chunk_image_tests::{read_all, shared, view};
+use super::chunk_image_tests::{pattern, read_all, shared, view};
 use super::commit_doubt_tests::{conflict_copy, old, sequencer, with, Nodes, CHUNK};
 use super::flush::{CUT_UNCLEAR, GRANT_ENDED};
 use super::staged_damage_tests::Files;
@@ -14,6 +14,7 @@ use constellation_vfs::{
     Blocking, Caller, CancelToken, Durability, FallocateMode, Fh, LockOwner, OpCtx, OpKind, Vfs,
     WriteData,
 };
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Inside chunk 1: what it builds on is read when it is published.
 const AT: usize = 18;
@@ -498,24 +499,157 @@ fn a_waiting_save_that_failed_once_gives_way_where_both_wrote() {
     }
 }
 
-/// If the two can't be compared, the call fails and its save is kept, and from then on it
-/// gives way to any newer version: the close does that.
+/// If the two can't be compared, the call fails after that one try, and its save is kept
+/// and listed. From then on it gives way to any newer version: the close does that.
 #[test]
 fn a_waiting_save_that_cannot_be_compared_is_kept() {
     const WHOLE: &[u8] = b"all of a chunk!!";
     let mut nodes = Nodes::new();
-    // (Of a chunk written whole, nothing else has to be read.)
-    let write = |nodes: &Nodes, files: &Files, fh| {
-        files.write(nodes.ino, fh, CHUNK as u64, WHOLE);
-    };
-    let synced = waiting(&mut nodes, true, write, |nodes| {
-        let (hash, _) = built_on(nodes);
-        nodes.write_there(CHUNK, b"!");
-        nodes.s.cache.remove(&hash).unwrap();
-    });
-    assert_eq!(synced, [Err(Code::Io); 2]);
+    not_the_holder(&mut nodes);
+    let tries = AtomicU32::new(0);
+    nodes.served_with(
+        |nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let fh = files.open(ino);
+            // (Of a chunk written whole, nothing else has to be read.)
+            files.write(ino, fh, CHUNK as u64, WHOLE);
+            assert_eq!(fsync(nodes, fh, &CancelToken::new()), Err(Code::Io));
+            assert_eq!(tries.load(Ordering::Relaxed), 2, "tried on");
+            assert!(listed(nodes));
+            assert!(nodes.here.meta.pending_replays().unwrap().is_empty());
+            assert_eq!(files.close(ino, fh), Err(Code::Io));
+        },
+        |nodes| {
+            if tries.fetch_add(1, Ordering::Relaxed) > 0 {
+                return Ok(());
+            }
+            let (hash, _) = built_on(nodes);
+            nodes.write_there(CHUNK, b"!");
+            nodes.s.cache.remove(&hash).unwrap();
+            s3_is_away()
+        },
+    );
     assert_eq!(nodes.file(), with(old(), CHUNK, b"!"));
     assert_eq!(nodes.here.meta.pending_replays().unwrap().len(), 1);
+}
+
+/// A flush that no program waits for: as long as a chunk can't be read, each try fails,
+/// and the save stays listed. The first one that can read it compares.
+#[test]
+fn a_flush_that_could_not_compare_does_it_at_the_next_try() {
+    for (at, both_wrote) in [(AT, true), (AT + FAILED.len(), false)] {
+        let mut nodes = Nodes::new();
+        nodes.served(|nodes| {
+            let (here, ino) = (&nodes.here, nodes.ino);
+            here.do_write(ino, AT as u64, FAILED).unwrap();
+            let fails = |tries| {
+                let (hash, bytes) = built_on(nodes);
+                nodes.s.cache.remove(&hash).unwrap();
+                for _ in 0..tries {
+                    assert_eq!(here.flush_inode(ino, false), Err(Code::Io));
+                    assert!(listed(nodes));
+                    assert!(here.meta.pending_replays().unwrap().is_empty());
+                }
+                let cache = &nodes.s.cache;
+                cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+            };
+            fails(1);
+            nodes.write_there(at, b"!");
+            fails(3);
+            let wanted = if both_wrote { Err(Code::Io) } else { Ok(()) };
+            assert_eq!(here.flush_inode(ino, false), wanted);
+            assert!(!here.writes.has_session(ino));
+        });
+        let there = with(old(), at, b"!");
+        if both_wrote {
+            assert_eq!(nodes.file(), there);
+            assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+        } else {
+            assert_eq!(nodes.file(), with(there, AT, FAILED));
+            assert!(nodes.here.meta.pending_replays().unwrap().is_empty());
+        }
+    }
+}
+
+/// `sealed_chunk_tests` has the same two closes with a newer version that leaves the
+/// places alone where this node wrote, and there they are merged. Here it has other bytes
+/// there: the second close gives way. The file is opened before or across a cut.
+#[test]
+fn a_close_after_a_failed_one_gives_way_where_both_wrote() {
+    const OWN: &[u8] = b"written here";
+    let own_at = 24;
+    for (across_a_cut, chunks) in [(false, 4), (true, 5)] {
+        let mut nodes = Nodes::new();
+        let new = pattern(chunks * CHUNK, 77);
+        nodes.served(|nodes| {
+            let (here, ino, cache) = (&nodes.here, nodes.ino, &nodes.s.cache);
+            if across_a_cut {
+                let before = here.load_manifest(ino).unwrap();
+                nodes.there.truncate(ino, 8).unwrap();
+                nodes.there.flush_inode(ino, false).unwrap();
+                here.write_state(&mut here.writes.lock(ino), ino, &before)
+                    .unwrap();
+            }
+            here.do_write(ino, own_at as u64, OWN).unwrap();
+            nodes.write_there(0, &new);
+            let (hash, bytes) = built_on(nodes);
+            cache.remove(&hash).unwrap();
+            assert_eq!(here.flush_inode(ino, false), Err(Code::Io));
+            assert!(here.writes.has_session(ino), "cut: {across_a_cut}");
+            cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+            assert_eq!(here.flush_inode(ino, false), Err(Code::Io));
+            assert!(!here.writes.has_session(ino), "cut: {across_a_cut}");
+        });
+        assert_eq!(nodes.file(), new, "cut: {across_a_cut}");
+        let opened = match across_a_cut {
+            true => old()[..8].to_vec(),
+            false => old(),
+        };
+        let copy = conflict_copy(&nodes.here);
+        assert_eq!(copy, with(opened, own_at, OWN), "cut: {across_a_cut}");
+    }
+}
+
+/// No conflict copy can be queued: the save stays here until there can be one.
+#[test]
+fn a_save_that_both_wrote_stays_while_it_cannot_be_kept_aside() {
+    let mut nodes = Nodes::new();
+    // (Without a core nothing can be queued.)
+    let sync = nodes.here.sync.take();
+    let (here, ino, cache) = (&nodes.here, nodes.ino, &nodes.s.cache);
+    here.do_write(ino, AT as u64, FAILED).unwrap();
+    let (hash, bytes) = built_on(&nodes);
+    cache.remove(&hash).unwrap();
+    assert_eq!(here.flush_inode(ino, false), Err(Code::Io));
+    cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+    nodes.write_there(AT, b"!");
+    assert_eq!(here.flush_inode(ino, false), Err(Code::Io));
+    assert!(listed(&nodes), "given up without a copy");
+    assert_eq!(nodes.file(), with(old(), AT, b"!"));
+    nodes.here.sync = sync;
+    let flushed = nodes.served(|nodes| nodes.here.flush_inode(ino, false));
+    assert_eq!(flushed, Err(Code::Io));
+    assert_eq!(nodes.file(), with(old(), AT, b"!"));
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// A file that was cut can keep its last chunk as it was. What that has behind the
+/// file's end is not content: node 2, which only makes the file longer, changes nothing.
+#[test]
+fn what_a_chunk_has_behind_the_end_of_the_file_is_not_compared() {
+    let mut nodes = Nodes::new();
+    nodes.served(|nodes| cut(nodes, None, 40)).unwrap();
+    let manifest = nodes.there.load_manifest(nodes.ino).unwrap();
+    let last = nodes.there.chunk_list(&manifest).unwrap()[&2];
+    let stored = nodes.s.cache.get(&last).unwrap().expect("cached");
+    assert_eq!(stored.len(), CHUNK, "setup: the chunk was cut");
+    let append = |nodes: &Nodes, files: &Files, fh| files.write(nodes.ino, fh, 40, b"one more");
+    let synced = waiting(&mut nodes, true, append, |nodes| {
+        nodes.there.truncate(nodes.ino, 48).unwrap();
+        nodes.there.flush_inode(nodes.ino, false).unwrap();
+    });
+    assert_eq!(synced, [Ok(()); 2]);
+    assert_eq!(nodes.file(), with(old()[..40].to_vec(), 40, b"one more"));
 }
 
 /// And what only one of them wrote is merged, also in one chunk.
