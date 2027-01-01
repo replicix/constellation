@@ -2394,7 +2394,6 @@ pub struct PeerStatus {
     /// Whether this node hears the peer but gets no answer to its requests:
     /// the network between them may work in one direction only, and
     /// operations may fail.
-    #[serde(default)]
     pub heard_unanswering: bool,
 }
 
@@ -5815,6 +5814,17 @@ mod tests {
             .unwrap();
         let read: StatusReport = serde_json::from_value(said).unwrap();
         assert!(!read.leave_waits_for_held);
+    }
+
+    /// An answer without the field is refused, not read as "no fault".
+    #[test]
+    fn a_peer_status_must_say_whether_the_peer_is_unanswering() {
+        let mut said = serde_json::to_value(PeerStatus::default()).unwrap();
+        said.as_object_mut()
+            .unwrap()
+            .remove("heard_unanswering")
+            .unwrap();
+        assert!(serde_json::from_value::<PeerStatus>(said).is_err());
     }
 
     #[test]
