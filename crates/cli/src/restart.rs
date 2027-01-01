@@ -575,8 +575,9 @@ pub fn last_word(state_dir: &Path) -> Option<String> {
 /// What the log says last of starting the daemon, and when, unless that has ended.
 fn unfinished(state_dir: &Path) -> Option<(Duration, String)> {
     let log = std::fs::read_to_string(state_dir.join(daemon_lock::REAPER_LOG)).ok()?;
+    // (Another daemon's reaper can write between these lines, and after the last one.)
     let of_starts = log.lines().rev().filter(|l| !l.contains(NOT_BACK));
-    let mut said = of_starts.map_while(|l| l.split_once(MARK));
+    let mut said = of_starts.filter_map(|l| l.split_once(MARK));
     let (head, last) = said.next()?;
     let at = head.split(' ').next()?;
     let since = Duration::from_secs(at.parse().ok()?);
@@ -861,5 +862,33 @@ mod tests {
         assert_eq!(last_word(dir.path()), None);
         log(dir.path(), "view \"/\" is mounted again at /mnt");
         assert_eq!(last_word(dir.path()), None);
+    }
+
+    /// A start that stopped on a store fault has a reaper, which writes at the same time.
+    #[test]
+    fn a_plan_ends_with_its_start_and_not_with_another_reapers_line() {
+        let ends: [fn(&Path); 4] = [
+            |state| log(state, "start 2: the daemon serves again"),
+            |state| log(state, &format!("{OVER}its mounts were unmounted")),
+            |state| over(state, false),
+            |state| over(state, true),
+        ];
+        for (n, end) in ends.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path();
+            std::fs::write(state.join(daemon_lock::LOCK_NAME), "").unwrap();
+            let gone =
+                || daemon_lock::append_reaper_log(state, "1 daemon 8 is gone; /mnt: it stays\n");
+            log(state, "start 1 failed: no space");
+            gone();
+            log(state, "start 2 of the daemon follows in 60 s");
+            gone();
+            let said = last_word(state).unwrap();
+            assert!(said.contains("no space") && said.contains("60 s"), "{said}");
+            end(state);
+            assert_eq!(last_word(state), None, "{n}");
+            gone();
+            assert_eq!(last_word(state), None, "{n}");
+        }
     }
 }
