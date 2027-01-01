@@ -4148,8 +4148,9 @@ pub struct Core {
     /// W2 C3: the failure of a lane re-read, carried into the `RoundDone` of
     /// the round that ends next (the driver reads it as S3 away).
     renew_lane_failure: Option<String>,
-    /// The last sync round failed: a gap in the log stream waits for the next poll.
-    last_round_failed: bool,
+    /// Set while the last sync round failed: what of that has been logged. A gap in the log
+    /// stream then waits for the next poll.
+    failing: Option<jobs::FailingRounds>,
     /// W2 C3: the renewal's re-read out beside the job slot
     /// (`S3For::RenewReread`), or the retry swap its answer asked for.
     renew_lane: Option<jobs::RenewLane>,
@@ -4370,7 +4371,7 @@ impl Core {
             renew_lane: None,
             owed_settles: BTreeMap::new(),
             renew_lane_failure: None,
-            last_round_failed: false,
+            failing: None,
             idle_rounds: 0,
             epoch_probes: 0,
             epoch_s3_down: false,

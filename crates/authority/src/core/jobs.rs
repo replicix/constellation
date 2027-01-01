@@ -187,6 +187,46 @@ fn barrier_fwd_lost(rid: Rid, what: &str) -> String {
     )
 }
 
+/// A failed round whose error is, byte for byte, that of the last line logged gets no line
+/// until this long after it.
+pub(crate) const REPEATED_FAILURE_LOG_MS: u64 = 60_000;
+
+/// The sync rounds that have failed since the last one that succeeded.
+#[derive(Debug)]
+pub(crate) struct FailingRounds {
+    /// All of them.
+    rounds: u64,
+    /// The error of the last line logged.
+    logged: String,
+    /// Those since that line that got none.
+    unlogged: u64,
+    /// From then on the same error is logged again.
+    again: WaitMs,
+}
+
+impl FailingRounds {
+    pub(crate) fn new(now: WaitMs) -> Self {
+        Self {
+            rounds: 0,
+            logged: String::new(),
+            unlogged: 0,
+            again: now,
+        }
+    }
+
+    /// Counts a failed round. `Some`: log it, and say that so many before it were not.
+    pub(crate) fn note(&mut self, now: WaitMs, error: &str) -> Option<u64> {
+        self.rounds += 1;
+        if error == self.logged && now < self.again {
+            self.unlogged += 1;
+            return None;
+        }
+        error.clone_into(&mut self.logged);
+        self.again = now.plus(REPEATED_FAILURE_LOG_MS);
+        Some(std::mem::take(&mut self.unlogged))
+    }
+}
+
 /// A request for the slot.
 #[derive(Debug, Clone)]
 pub(crate) enum JobReq {
@@ -382,6 +422,8 @@ pub(crate) enum TestTail {
     Marker,
     Ship,
     CatchUp,
+    /// The probe of an open continuation epoch.
+    EpochProbe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -812,7 +854,7 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn start_tail_for_test(&mut self, then: TestTail, out: &mut Vec<Action>) {
         let (what, then) = match then {
-            TestTail::Marker | TestTail::Ship => (
+            TestTail::Marker | TestTail::Ship | TestTail::EpochProbe => (
                 What::Round {
                     poll_triggered: false,
                     head_before: 0,
@@ -822,10 +864,10 @@ impl Core {
                     recover_rolled: 0,
                     epoch_probed: false,
                 },
-                if matches!(then, TestTail::Marker) {
-                    TailThen::Marker
-                } else {
-                    TailThen::Ship
+                match then {
+                    TestTail::Marker => TailThen::Marker,
+                    TestTail::EpochProbe => TailThen::EpochProbe,
+                    TestTail::Ship | TestTail::CatchUp => TailThen::Ship,
                 },
             ),
             TestTail::CatchUp => (
@@ -4585,10 +4627,26 @@ impl Core {
         // kept: the jobs it held back start, and the next round renews as
         // `renew_due` says.
         self.drop_unissued_retry();
-        self.last_round_failed = failed.is_some();
         if let Some(error) = &failed {
-            tracing::warn!(node = self.cfg.node_id, %error, "sync round failed; will retry");
+            let failing = self
+                .failing
+                .get_or_insert_with(|| FailingRounds::new(now.wait));
+            if let Some(unlogged) = failing.note(now.wait, error) {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    %error,
+                    unlogged,
+                    "sync round failed; will retry"
+                );
+            }
             self.ship.last_error = Some(error.clone());
+        } else if let Some(failing) = self.failing.take_if(|_| !self.epoch.open) {
+            // A round of an open epoch ends without an error while S3 is still away.
+            tracing::info!(
+                node = self.cfg.node_id,
+                failed = failing.rounds,
+                "sync rounds succeed again"
+            );
         }
         let backlog_left = !replica.journal_is_empty().unwrap_or(true);
         let productive = self.nudged

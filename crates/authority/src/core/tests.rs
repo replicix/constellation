@@ -13397,9 +13397,12 @@ fn stream_ahead_gives_a_pending_manifest_only_to_its_forwarder() {
 
 /// One round's tail on `h`, answered with `result`.
 fn tail_round(h: &mut Harness, result: S3Result) -> Vec<Action> {
+    tail_of(h, super::jobs::TestTail::Ship, result)
+}
+
+fn tail_of(h: &mut Harness, then: super::jobs::TestTail, result: S3Result) -> Vec<Action> {
     let mut out = Vec::new();
-    h.core
-        .start_tail_for_test(super::jobs::TestTail::Ship, &mut out);
+    h.core.start_tail_for_test(then, &mut out);
     let (tail, req) = only_s3(&out);
     assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
     h.step(Event::S3 { op: tail, result })
@@ -13407,6 +13410,35 @@ fn tail_round(h: &mut Harness, result: S3Result) -> Vec<Action> {
 
 fn s3_away() -> S3Result {
     S3Result::SegmentRun(Err(crate::event::S3Failure("away".into()).into()))
+}
+
+/// A repeated failure gets one line and then one a minute with the count; another error gets
+/// its line at once, also one that differs in a number only.
+#[test]
+fn a_repeated_round_failure_is_logged_once_a_minute() {
+    use super::jobs::{FailingRounds, REPEATED_FAILURE_LOG_MS as MINUTE};
+    let start = WaitMs(5);
+    let mut failing = FailingRounds::new(start);
+    assert_eq!(failing.note(start, "segment 2 stuck"), Some(0));
+    assert_eq!(failing.note(start.plus(1), "segment 2 stuck"), None);
+    assert_eq!(
+        failing.note(start.plus(MINUTE - 1), "segment 2 stuck"),
+        None
+    );
+    assert_eq!(failing.note(start.plus(MINUTE), "segment 2 stuck"), Some(2));
+    assert_eq!(
+        failing.note(start.plus(MINUTE + 1), "segment 3 stuck"),
+        Some(0)
+    );
+    assert_eq!(
+        failing.note(start.plus(MINUTE + 2), "segment 2 stuck"),
+        Some(0)
+    );
+    assert_eq!(
+        failing.note(start.plus(MINUTE + 3), "segment 2 stuck"),
+        None
+    );
+    assert_eq!(failing.note(start.plus(MINUTE + 4), "away"), Some(1));
 }
 
 /// Whether `out` arms a poll that fires at once.
@@ -13451,6 +13483,23 @@ fn a_gap_after_a_failed_round_waits_for_the_poll() {
 
     let out = tail_round(&mut sub, S3Result::SegmentRun(Ok(Vec::new())));
     assert!(polls_at_once(&out), "the gap is still there: {out:?}");
+}
+
+/// A probe of an open epoch that finds S3 away ends its round without an error, and so does
+/// not end the failure: no line may say that rounds succeed again.
+#[test]
+fn a_probe_of_an_open_epoch_does_not_end_the_failure() {
+    let (_holder, mut sub, _req) = stream_pair();
+    tail_round(&mut sub, s3_away());
+    assert!(sub.core.failing.is_some());
+
+    sub.core.epoch.open = true;
+    tail_of(&mut sub, super::jobs::TestTail::EpochProbe, s3_away());
+    assert!(sub.core.failing.is_some());
+
+    sub.core.epoch.open = false;
+    tail_round(&mut sub, S3Result::SegmentRun(Ok(Vec::new())));
+    assert!(sub.core.failing.is_none());
 }
 
 /// A lost frame (the numbering jumps) breaks the stream: the subscriber

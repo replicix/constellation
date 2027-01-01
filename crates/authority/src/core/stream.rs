@@ -851,7 +851,7 @@ impl Core {
         // node that cannot follow the log hundreds of times a second. The
         // next poll reads S3 anyway.)
         let next = self.ship.next_seq;
-        if self.epoch.open || self.last_round_failed {
+        if self.epoch.open || self.failing.is_some() {
             return;
         }
         if let Some(sub) = self.stream.sub.as_ref() {
