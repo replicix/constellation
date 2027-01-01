@@ -452,10 +452,11 @@ succeeds.
 tail (`status.lease.waiting_for_group`; a warning once a minute; the
 writes behind it wait for the lease). Start the group's nodes
 ([A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail)).
-(`repair abandon --epoch E` makes the claim go on without the tail, with
-`GroupAbandoned` in its marker; the rows that group acknowledged are then lost.
-Report the wait before you use it, and never start a node whose changes were
-given up with its data folder afterwards: it could bring them back over newer
+If they do not come back, change nothing, keep every data folder, don't restart or unmount anything until you have saved the logs, and follow
+[When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). (`repair abandon --epoch E` would make the claim go on without
+the tail, with `GroupAbandoned` in its marker; the rows that group acknowledged would then be
+lost, and a node whose changes were given up must never be started with its data folder again:
+it could bring them back over newer
 contents.) A
 generation of a delegation whose delegate and recorded backup are both gone
 waits the same way, and ends only by a member's tail or by
@@ -1073,8 +1074,8 @@ ends one of these ways:
   where the holder stops executing and the root answers settles
   ([ADR-64](../../explanation/DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there));
 - the operator ends it: `undelegate`, `online` for a designation, or
-  `repair abandon` for a holder that is gone, which loses the rows only that
-  holder had ([Delegations](delegations.md#failures));
+  for a holder that does not come back, see
+  [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md) ([Delegations](delegations.md#failures));
 - a continuation epoch opens: the root recalls every live stream.
 
 While the holder is down or out of reach, other nodes' writes under the
@@ -1344,7 +1345,7 @@ at `constellation status` and the daemon's log.
 |---|---|
 | `staging_damaged_files_total` | The local disk lost bytes of files staged for upload, so it is probably failing: write the files `status` names (`cache.staging_damaged_latest`) again and replace the disk. Nothing damaged was uploaded. |
 | `gc_unpublished_chunks_lost` | Neither the chunk cache nor S3 has some chunks of files still open for writing or in scratch: check the disk under the state directory and write those files again. |
-| `held_transactions` | Changes wait behind chunks that were lost before their upload: find the files in `status` (`held.inodes`), and bring back the node or disk that has the chunks before you consider [`repair drop-held`](write-path-hygiene.md#constellation-repair-drop-held). |
+| `held_transactions` | Changes wait behind chunks that were lost before their upload: find the files in `status` (`held.inodes`), and bring back the node or disk that has the chunks. Otherwise follow [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). |
 | `held_acked_lost_total` | `repair drop-held` undid operations for good that may have been confirmed to a program: repeat the operations its output listed (`acked_lost`). This one survives a restart, so alert on an increase. |
 | `held_set_aside` | Acknowledged operations did not run, or may not have, and will not run again: compare each in `status` (`held.set_aside`) with the file system and do what its `reason` says. |
 | `ack_read_holds_refused_total` | Reads got `EIO` because an acknowledged change they need has not come back: bring back the nodes that are down, one of them has it (`ack.read_holds` in `status` falls to 0 when it is back). |
@@ -1391,9 +1392,8 @@ What `back` gives up, and what it keeps:
   uploads on the next mount. Losing the node's disk for good before the
   drain loses those files' content: their manifests stay held on the
   sequencer (`status.writeback.remote_chunks_awaited`, the file reads
-  `EIO` there after `CONSTELLATION_REMOTE_CHUNK_WAIT_S`), and `constellation
-  repair drop-held` turns them into conflict copies with holes. Read there
-  [when it is not safe](write-path-hygiene.md#constellation-repair-drop-held).
+  `EIO` there after `CONSTELLATION_REMOTE_CHUNK_WAIT_S`). Keep every
+  data folder, don't restart or unmount anything until you have saved the logs, and follow [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md).
 - **Visibility.** Other nodes see the new content once the chunks are
   up and the manifest ships (bounded close-to-open: that much later than
   under `through`). The writing node sees it at once. On the sequencer
@@ -1675,8 +1675,9 @@ Operational rules:
   the epoch rows name (`status.lease.waiting_for_group`). A member that is
   down holds the claim: start it. (`repair abandon --epoch` is accepted after
   partial answers; what the member kept above the recorded cut replays by rid when
-  it returns. Report the wait before you use it, or retire the member: both can
-  lose the rows only it kept.)
+  it returns. Do neither that nor retire the member to end the wait: both can lose the
+  rows only it kept. Follow
+  [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md).)
 - An epoch carries a lease only if the holder's claim was usable
   (outside the lease margin) when it acked. With the default half-TTL
   renewal, an outage that starts just before a renewal leaves the holder
@@ -1983,9 +1984,9 @@ promises cannot gate it. Epochs are kept away from such leases instead:
   named (a forwarded close; nothing reaches S3 during an epoch): other
   members reading that file get `EIO` (never other bytes), and the hold
   owner defers that write's manifest (and what depends on it) until the
-  chunk is in S3 — the member returns and uploads it, or the operator
-  gives the member up with `constellation repair drop-held <ino>
-  --remote` ([Write-path hygiene](write-path-hygiene.md#a-chunk-only-a-departed-node-had)).
+  chunk is in S3 — the member returns and uploads it. If it does not, follow
+  [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md)
+  ([Write-path hygiene](write-path-hygiene.md#a-chunk-only-a-departed-node-had)).
   Everything else keeps shipping.
 - A member whose own S3 path stays broken after the outage cannot read
   the lease object, so it cannot tell the epoch is over: it stays frozen
@@ -2238,8 +2239,8 @@ answered, and first the one that held the lease. Start each with its own data fo
 delete no data folder, and report it before you give anything up. If they never come
 back, the changes only they had are lost.
 
-`constellation repair abandon myfs --epoch E` (admin) lets the claim go on
-without the tail. Do not use it to end this wait without a report: it can also
+Follow [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). `constellation repair abandon myfs --epoch E`
+(admin) would let the claim go on without the tail. Do not use it to end this wait: it can also
 give up acknowledged rows of a node that is back by then, or of one that refused,
 and nothing says so beforehand. Rows that group acknowledged and no
 other copy holds are lost; the command refuses unless a claim waits for
@@ -2254,12 +2255,10 @@ The command prints this before it acts, and refuses nothing because of it.
 
 The same wait exists for a delegation: a root that cannot end the
 generation of a silent delegate without the tail of its recorded backup
-shows `status.delegation.gens[].waiting_for_group`, and
-`constellation repair abandon myfs --gen G` (on the root) ends it at the
-root's cursor, with `GroupAbandoned` in the log and the same cost: rows only
-that group held are lost. While the root has heard from the delegate or a
-member within the delegation's ttl, it is refused without `--force`: confirm
-from another node that they are down first. See
+shows `status.delegation.gens[].waiting_for_group`. Follow
+[When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). `constellation repair abandon myfs --gen G`
+(on the root) would end it at the root's cursor, with `GroupAbandoned` in the log and the same
+cost: rows only that group held are lost. See
 [Delegations](delegations.md#failures).
 
 ### A tail answer is not contiguous
@@ -2536,7 +2535,7 @@ that P2P is on, then go on with step 1.
    set on a new node, the lease names nodes that hold acknowledged changes, and
    the claim waits for one of them: see
    [A claim waits for a lost group's tail](#a-claim-waits-for-a-lost-groups-tail),
-   which has `repair abandon --epoch` and what it costs.
+   which says what to do and what giving up would cost.
 
 Lowering `f` does not help: a taker honours the largest `f` that any registered
 node advertised, and the missing nodes' last heartbeats still name the old one.

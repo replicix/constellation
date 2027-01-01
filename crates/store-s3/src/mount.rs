@@ -1515,6 +1515,7 @@ mod tests {
                 "{err:?}"
             );
             assert!(!text.contains("abandon"), "{text}");
+            assert!(!text.contains("stuck-changes"), "{text}");
             assert!(text.contains("repair mount-record"), "{text}");
             let rec = dir.reassert(&store, 3).await.unwrap();
             assert_eq!(rec, record(&store).await);

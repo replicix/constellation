@@ -725,6 +725,9 @@ enum RepairCommand {
     ///
     /// There is NO WAY BACK to an older program after it: one that does not know the record
     /// that a drop writes stops there and cannot read on. Update all nodes first.
+    ///
+    /// Known limit: tests found that after a drop, later changes can stay on one node's disk and
+    /// never reach the others, so report the held content before you use it.
     DropHeld {
         target: WholeFs,
         /// The inode `status` lists under `held.inodes` (or, with
@@ -770,6 +773,9 @@ enum RepairCommand {
     /// log records the decision. A sticky or designated stream is ended
     /// after the read delegations its holder granted are recalled, or
     /// waited out (read_delegation_ttl_ms + the expiry margin).
+    ///
+    /// Known limit: what it gives up cannot be brought back, and it cannot tell a node that is
+    /// gone from one that is only cut off, so report the wait before you use it.
     #[command(group(clap::ArgGroup::new("what").required(true).multiple(true).args(["epoch", "gen", "node"])))]
     Abandon {
         target: WholeFs,
@@ -4701,7 +4707,10 @@ fn xattr_remove(path: &std::path::Path, name: &str) -> Result<()> {
 const UNDELEGATE_STICKY_HINT: &str =
     "undelegate recalls the grant and waits for the holder's release; \
      a sticky grant is not outwaited, so if its holder is unreachable the wait does not end \
-     until it returns: `constellation repair abandon` ends the stream instead";
+     until it returns: start it with its data folder. If it does not come back, change nothing, \
+     keep every node's data folder, don't restart or unmount \
+     anything until you have saved the logs, and follow \
+     docs/how-to-guides/operations/stuck-changes.md";
 
 fn ctl<M: constellation_control::Method>(
     rt: &tokio::runtime::Runtime,
@@ -4858,10 +4867,9 @@ fn render_waiting_ends(held: &api::HeldStatus) -> Vec<String> {
             } else {
                 format!(
                     "{source} still has it and uploads it by itself: if it is down, start it; if \
-                     it holds uploads back on a metered network, run `sync <file>` there. Only if \
-                     it is gone for good: `constellation repair drop-held <fs> <inode>{}`: {}",
-                    if end.uploaders.is_empty() { "" } else { " --remote" },
-                    constellation_fs_core::DROP_HELD_FIRST
+                     it holds uploads back on a metered network, run `sync <file>` there. If it \
+                     does not come back: {}",
+                    constellation_fs_core::KEEP_AND_REPORT
                 )
             };
             format!(
@@ -4927,12 +4935,8 @@ fn render_waiting_generations(delegation: &api::DelegationReport) -> Vec<String>
                     t.from, t.cursor, t.end
                 ),
                 None => format!(
-                    "{head}. If every member is gone for good, `constellation repair abandon --gen {}` (on this node) \
-                     ends it at the root's cursor; rows only that group held, acknowledged to their clients, are lost. \
-                     A node that is reachable or was heard from lately is not gone: confirm from another node that the \
-                     delegate and the members are down (it is refused, without --force, while one of them was heard from \
-                     within the delegation's ttl)",
-                    w.gen
+                    "{head}. Start the members that are off. If they do not come back: {}",
+                    constellation_fs_core::KEEP_AND_REPORT
                 ),
             }
         })
@@ -6152,7 +6156,11 @@ mod parse_byte_size_tests {
         });
         let lines = render_waiting_generations(&d);
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains("abandon --gen 10"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("delegation generation 10 "),
+            "{}",
+            lines[0]
+        );
         assert!(lines[0].contains("answered never"), "{}", lines[0]);
         assert!(lines[0].contains("unreachable 2 s ago"), "{}", lines[0]);
         assert!(
@@ -6162,12 +6170,13 @@ mod parse_byte_size_tests {
         );
         assert!(lines[0].contains("heard never"), "{}", lines[0]);
         assert!(
-            lines[0].contains("confirm from another node"),
+            lines[0].contains("If they do not come back"),
             "{}",
             lines[0]
         );
         // A tail in hand is no lost group: no command offered.
         assert!(!lines[1].contains("repair abandon"), "{}", lines[1]);
+        assert!(!lines[1].contains("stuck-changes"), "{}", lines[1]);
         assert!(lines[1].contains("appended through 3 of 9"), "{}", lines[1]);
     }
 
@@ -6201,20 +6210,23 @@ mod parse_byte_size_tests {
         }
         // The node to start comes first, what loses changes last.
         let start = lines[0].find("normally node 3").unwrap();
-        assert!(start < lines[0].find("gone for good").unwrap());
-        assert!(lines[0].find("gone for good") < lines[0].find("repair drop-held"));
+        assert!(start < lines[0].find("does not come back").unwrap());
+        assert!(lines[0].find("does not come back") < lines[0].find("change nothing"));
         // Another node said that it has the chunk.
         held.waiting_ends[0].uploaders = vec![5];
         let lines = render_waiting_ends(&held);
         assert!(lines[0].contains("Node 5 still has it"), "{}", lines[0]);
-        assert!(lines[0].contains("<inode> --remote`"), "{}", lines[0]);
+        assert!(!lines[0].contains("repair drop-held"), "{}", lines[0]);
+        assert!(lines[0].contains("stuck-changes"), "{}", lines[0]);
         // Who has it could not be read: no node is named, and nothing is to be discarded.
         held.waiting_ends[0].uploaders = vec![];
         held.waiting_ends[0].uploaders_error = Some("damaged".into());
         let line = render_waiting_ends(&held).remove(0);
         assert!(line.contains("not known now (could not be read: damaged)"));
         assert!(
-            !line.contains("normally") && !line.contains("drop-held"),
+            !line.contains("normally")
+                && !line.contains("drop-held")
+                && !line.contains("stuck-changes"),
             "{line}"
         );
     }

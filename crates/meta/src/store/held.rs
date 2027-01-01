@@ -2303,9 +2303,8 @@ impl Meta {
                 "pending upload chunk(s) are neither in the local cache nor in S3: the records \
                  that need them are held back (see `status`'s `held`); everything else keeps \
                  shipping. A node that wrote them and is away may still have them: start it again \
-                 with its state directory, and it uploads them. Only if that is impossible, \
-                 `constellation repair drop-held <fs> <ino>`: {}",
-                constellation_fs_core::DROP_HELD_FIRST
+                 with its state directory, and it uploads them. If that is impossible: {}",
+                constellation_fs_core::KEEP_AND_REPORT
             );
         }
         Ok(())
@@ -2717,8 +2716,8 @@ impl Meta {
         // changes nothing.
         if !sequencer {
             return Err(MetaError::Invalid(format!(
-                "this node is not the sequencer in force: nothing was dropped; run `repair \
-                 drop-held {ino}` on the holder (or `--remote` there) once the takeover is through"
+                "this node is not the sequencer in force: nothing was dropped; {}",
+                constellation_fs_core::KEEP_AND_REPORT
             )));
         }
         self.drop_held_decide(
@@ -2848,9 +2847,9 @@ impl Meta {
             {
                 return Err(MetaError::Invalid(format!(
                     "inode {ino}'s deferred rows are rows of the live delegation stream {}, \
-                     which this node appended: nothing was dropped; run `repair drop-held \
-                     {ino} --remote` on that stream's holder",
-                    crate::delegation::GenLabel::of(row.gen)
+                     which this node appended: nothing was dropped; {}",
+                    crate::delegation::GenLabel::of(row.gen),
+                    constellation_fs_core::KEEP_AND_REPORT
                 )));
             }
         }
@@ -4577,9 +4576,9 @@ fn stream_of_drop(
 ) -> Result<(u64, u64), MetaError> {
     let not_here = |why: &str| {
         MetaError::Invalid(format!(
-            "this node is not the sequencer in force and {why}: nothing was dropped; run \
-             `repair drop-held {ino}` (with `--remote` for a deferred row) on the holder once \
-             the takeover is through"
+            "this node is not the sequencer in force and {why}: nothing was dropped \
+             (inode {ino}); {}",
+            constellation_fs_core::KEEP_AND_REPORT
         ))
     };
     let gens: BTreeSet<u64> = walked.rows.iter().map(|row| row.gen).collect();

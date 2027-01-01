@@ -1425,7 +1425,7 @@ pub fn sticky_leave(_seed: u64) -> Result<()> {
                     Ok(()) => anyhow::bail!("the leave of b went through with its sticky grant"),
                     Err(e) => {
                         let e = format!("{e:#}");
-                        if e.contains("repair abandon --node") {
+                        if e.contains("holds a sticky grant on") {
                             break e;
                         }
                         // (Within the root's heard-lately window it recalls b

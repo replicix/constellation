@@ -3237,7 +3237,8 @@ pub(crate) mod pending_upload_tests {
         };
 
         let silent = refused(&[], &[]).expect("nobody knows whether it runs");
-        assert!(silent.contains(&format!("--writer-gone {writer}")));
+        assert!(silent.contains(&format!("node {writer} ")), "{silent}");
+        assert!(silent.contains("change nothing"), "{silent}");
         assert!(refused(&[], &[writer + 7]).is_some(), "another one is gone");
         assert_eq!(refused(&[], &[writer]), None);
         assert!(refused(&[writer], &[writer]).is_some_and(|why| why.contains("is running")));

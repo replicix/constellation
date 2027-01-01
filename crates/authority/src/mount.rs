@@ -287,7 +287,7 @@ mod tests {
             "this directory: incarnation 1",
             "--state-dir",
             "leave <target> --node-id 1",
-            "repair abandon <target> --node 1 --force",
+            "operations/stuck-changes.md",
         ] {
             assert!(text.contains(part), "`{part}` is not in: {text}");
         }
@@ -316,6 +316,7 @@ mod tests {
         let text = err.unwrap_err().to_string();
         assert!(text.contains("never mounted"), "{text}");
         assert!(!text.contains("abandon"), "{text}");
+        assert!(!text.contains("stuck-changes"), "{text}");
         mount(&store, &live).await.unwrap();
     }
 

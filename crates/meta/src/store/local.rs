@@ -2147,8 +2147,8 @@ impl Meta {
                             gen = %crate::delegation::GenLabel::of(gen),
                             idx,
                             "a delegate's stream runs an op the log refused: nothing from this \
-                             row on is appended; end the generation with `constellation repair \
-                             abandon --gen` (`--force` for a sticky stream; its rows from here on are discarded)"
+                             row on is appended. Change nothing, keep every node's data folder, don't \
+                             restart or unmount anything until you have saved the logs, and follow docs/how-to-guides/operations/stuck-changes.md"
                         );
                     }
                     return Err(MetaError::Invalid(

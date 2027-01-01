@@ -2048,9 +2048,9 @@ impl ClusterLocks {
                 "the lock waits for changes that node {holder} made in these directories: this \
                  node has not got them yet. If node {holder} runs, wait, or check that both nodes \
                  reach the object store. If it is off, start it again with its data directory. \
-                 Only if it is gone for good: `constellation repair abandon --node {holder}` ends \
-                 the wait (see its --help), and what node {holder} had not uploaded is lost for good. `status` \
-                 (`locks.awaited_holders`) says whether this node is connected to it"
+                 If it does not come back: {}. `status` \
+                 (`locks.awaited_holders`) says whether this node is connected to it",
+                constellation_fs_core::KEEP_AND_REPORT
             );
         }
     }

@@ -11142,7 +11142,7 @@ impl Core {
                         node = self.cfg.node_id,
                         gen = %constellation_meta::delegation::GenLabel::of(gen),
                         "a delegation's recorded backup cannot be reached for its seal: the generation is not ended without its tail \
-                         (`constellation repair abandon --gen {gen}` ends it at the root's cursor; rows only the group holds are lost)"
+                         (start the nodes that are off; if they do not come back, change nothing, keep every data folder, don't restart or unmount anything until you have saved the logs, and follow docs/how-to-guides/operations/stuck-changes.md)"
                     );
                 }
                 self.answer_waiting_controls(gen, out);
@@ -13953,8 +13953,9 @@ impl Core {
         Some(format!(
             "node {node} is still the backup of node {delegate}'s stream {}: rows acknowledged \
              with its copy are not in the log yet; run the leave again once they are (if node \
-             {delegate} is gone for good too, run repair abandon --node {delegate} first)",
-            constellation_meta::delegation::GenLabel::of(gen)
+             {delegate} does not come back either: {})",
+            constellation_meta::delegation::GenLabel::of(gen),
+            constellation_fs_core::KEEP_AND_REPORT
         ))
     }
 
@@ -15937,7 +15938,7 @@ impl Core {
                     node = self.me(),
                     gen = %constellation_meta::delegation::GenLabel::of(gen),
                     "a delegate released its stream below rows its recorded backup may hold: the generation is not ended without the backup's tail \
-                     (`constellation repair abandon --gen {gen}` ends it at the root's cursor; rows only the group holds are lost)"
+                     (start the nodes that are off; if they do not come back, change nothing, keep every data folder, don't restart or unmount anything until you have saved the logs, and follow docs/how-to-guides/operations/stuck-changes.md)"
                 );
             }
         }
@@ -16674,7 +16675,7 @@ impl Core {
                         node = self.me(),
                         gen = %constellation_meta::delegation::GenLabel::of(gen),
                         "a delegation's recorded backup has not answered its seal: the generation is not ended without its tail \
-                         (`constellation repair abandon --gen {gen}` ends it at the root's cursor; rows only the group holds are lost)"
+                         (start the nodes that are off; if they do not come back, change nothing, keep every data folder, don't restart or unmount anything until you have saved the logs, and follow docs/how-to-guides/operations/stuck-changes.md)"
                     );
                 }
                 self.answer_waiting_controls(gen, out);
@@ -17818,7 +17819,7 @@ impl Core {
                 node = self.me(),
                 gen = %constellation_meta::delegation::GenLabel::of(gen),
                 "a delegation's previous root has not answered its seal: the generation is not ended without its tail \
-                 (`constellation repair abandon --gen {gen}` ends it at the root's cursor; rows only it held are lost)"
+                 (start the nodes that are off; if they do not come back, change nothing, keep every data folder, don't restart or unmount anything until you have saved the logs, and follow docs/how-to-guides/operations/stuck-changes.md)"
             );
         }
         self.answer_waiting_controls(gen, out);
@@ -19686,8 +19687,8 @@ impl Core {
                 result: Err(format!(
                     "generation {gen} cannot end yet: {waits_for} may hold changes that this \
                      node lacks, and has not answered. It ends by itself once the node answers. \
-                     If it never comes back: `constellation repair abandon --gen {gen}`, which \
-                     loses the changes only it holds"
+                     If it never comes back: {}",
+                    constellation_fs_core::KEEP_AND_REPORT
                 )),
             });
         }
@@ -21424,10 +21425,9 @@ impl Core {
         format!(
             "node {node} holds a sticky grant on {}: start it, with its own data folder, and \
              delete no data folder; if it never comes back, the changes only it had, answered \
-             ones too, are lost: only then run repair abandon --node {node} first (add --force, \
-             the operator's word that node {node} is down, if it refuses because node {node} was \
-             heard from lately)",
-            dirs.join(", ")
+             ones too, are lost. Do not give them up yourself: {}",
+            dirs.join(", "),
+            constellation_fs_core::KEEP_AND_REPORT
         )
     }
 

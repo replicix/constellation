@@ -281,9 +281,8 @@ node that uploads it; a warning goes out after a minute. Without a backup of the
 stream, what a non-stealable holder told its own programs was done since then is
 on its disk alone
 ([ADR-87](../../explanation/DECISIONS.md#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group)).
-If another node uploads the file, start that node. If it is gone for good,
-`constellation repair drop-held <fs> <ino> --remote` on the holder gives that
-write up. A root that holds a subtree itself takes its own changes at once: they
+If another node uploads the file, start that node. If it does not come back,
+follow [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). A root that holds a subtree itself takes its own changes at once: they
 are not listed here while they wait in its journal for S3.
 
 A delegate
@@ -885,8 +884,7 @@ and node, and evaluates it every tenth of the window:
   `CONSTELLATION_DELEGATION_ROOT_STICKY=off` keeps the archive wait. A root
   that is deposed but alive keeps the grant and streams it to the next root; one
   that dies for good blocks its own sticky subtrees (`EROFS`, `EXDEV`) until it
-  returns or the operator runs `constellation repair abandon --node N --force`
-  (see Troubleshooting). A writer that reaches the root only through the
+  returns (see Troubleshooting). A writer that reaches the root only through the
   inbox, during a partition, gets `EROFS` in the root's stream where fence rule
   C9 applies (`holder_inbox_refusals`, apart for the root's own stream as
   `root_own.inbox_refusals`). The stream is honoured, and so
@@ -1142,8 +1140,8 @@ every grant it holds
   unreachable backup. It then has left, or it is a member again and a late arrival of
   the old retirement is refused. A restart in between settles this first, and
   does not mount without S3.
-  `--force` skips none of this. A chunk that is lost for good is settled
-  with `repair drop-held` first;
+  `--force` skips none of this. For a chunk that is lost, follow
+  [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md);
 - its own leave waits, too, for what it holds for other nodes: as the root's
   backup, a delegate's backup, a member of an earlier group or a member of a
   continuation epoch it acknowledged rows on which their owners answered
@@ -1193,8 +1191,8 @@ every grant it holds
   within `abandon_heard_window` (the window of `repair abandon` below) is
   refused at once with `node N holds a sticky grant on <dirs>: start it, with
   its own data folder, ...`. If N never comes back, the changes only it had,
-  answered ones too, are lost: only then run `repair abandon --node N`, as the
-  refusal says, and the leave again after it. A sticky or designated stream always needs `--force` (see
+  answered ones too, are at stake: follow
+  [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md), and run the leave again once N is back. A sticky or designated stream always needs `--force` (see
   below). Without `--force` the abandon of a placed generation refuses only
   while the root heard from the delegate or a member lately; `--force` is the operator's word that
   the node is down. A holder heard lately is asked to release, as a live node
@@ -1383,13 +1381,10 @@ it by rid (its own retry; nothing is replayed by a server).
   generation never renews it, see "Delegate restarts" below). A root that has just taken the lease learns the
   generations from the delegation table, so the wait starts with the first
   write after the claim (the simulation's end-of-run write does that). If
-  the members are gone for good, the operator ends the generation:
-
-  ```
-  constellation repair abandon TARGET --gen G
-  ```
-
-  Run it on the **root** (the node whose `status` lists the generation under
+  the members do not come back, change nothing, keep every data folder, don't restart or unmount anything until you have saved the logs, and follow
+  [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). About the command that ends a generation
+  (`repair abandon TARGET --gen G`), which gives data up:
+  It runs on the **root** (the node whose `status` lists the generation under
   `delegation.gens`; elsewhere it is refused), and only for a generation
   that waits. It is refused while a member's tail is in hand and not yet
   appended (the group answered: it is not lost, and ending the generation
@@ -1400,18 +1395,11 @@ it by rid (its own retry; nothing is replayed by a server).
   that took the generation over counts the delegate and the strict members as
   heard at the takeover (it has not heard from them yet, which says nothing
   of whether they are alive). The root
-  alone cannot tell a dead node from a partitioned one, so **confirm from
-  elsewhere** (another node, the hosts themselves, your orchestration) that
-  the delegate and every member are down, then pass `--force`. A forced
+  alone cannot tell a dead node from a partitioned one; `--force` overrides
+  that refusal. A forced
   abandon is logged at WARN with the node that was heard from and when, and
   counted (`groups_abandoned_forced`):
-
-  ```
-  constellation repair abandon TARGET --gen G --force
-  ```
-
-  Weigh it by `delegation.waiting` in any case: a member heard from lately,
-  or one whose transport is not failing, is not gone. It ends the generation at the root's cursor and journals
+  `delegation.waiting` shows which members were heard from lately. It ends the generation at the root's cursor and journals
   `GroupAbandoned { epoch: 0, gen, through_known }` in the same transaction
   as the `DelegateNodeEnded` (`through_known`: the highest index of the
   group the root knew of): the log records that the decision was an
@@ -1420,18 +1408,16 @@ it by rid (its own retry; nothing is replayed by a server).
   clients were told it was committed. They are not replayed, and a delegate
   that comes back drops them (its recall strand). An op still in a dead
   requester's inbox runs after the abandon, by rid, as a new row of the root.
-  Use it only when no member can ever come back; wait for one if it can.
+  Don't use it: wait, and report it.
   Afterwards, never start a node whose changes were given up with its data
   folder: it could bring them back over newer contents. Keep the folder, and
   mount that node with a new one.
 - **A sticky or designated holder that is gone**: its grant is never taken
   back by a TTL, so its subtree stays `EROFS` (at the root) and `EXDEV`
   (across it) until the holder returns or the operator ends the stream on
-  the root:
-
-  ```
-  constellation repair abandon TARGET --node N [--gen G] [--force]
-  ```
+  the root. Don't end it yourself: change nothing, keep every data folder, don't restart or unmount anything until you have saved the logs, and follow
+  [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). About the command (`repair abandon TARGET --node N
+  [--gen G] [--force]`), which gives data up:
 
   (`--gen G` alone names one stream; `--node N` every live stream the root
   lists for node N, and a placed one that is not waiting for its group is
@@ -1440,8 +1426,7 @@ it by rid (its own retry; nothing is replayed by a server).
   and cut off, still answering its own clients from rows the log does not
   have, and the abandon gives up every write the holder acknowledged to its
   own clients past the root's cursor. Writes it acknowledged to other nodes
-  are in the bucket or on the epoch's group, and are kept. Run it with `--force` only after
-  confirming from elsewhere that the node is down for good. For a placed
+  are in the bucket or on the epoch's group, and are kept. `--force` overrides that refusal. For a placed
   generation the refusals and `--force` are those of a generation waiting
   for its group, and it is refused for the
   node it runs on (`constellation release` is that). Before it ends the
@@ -1835,9 +1820,9 @@ The root held a sticky grant on the subtree ([ADR-55](../../explanation/DECISION
 (or stays unreachable): the other nodes get `EROFS` in it, and `EXDEV` for an
 op across its boundary, as for any sticky holder that is gone. Its rows are
 final on its disk and are not rolled back; wait for it to return (it streams
-them to the next root), or, once you are sure it will not, run
-`constellation repair abandon --node N --force` on the root (`--force` is
-required for a sticky stream; confirm the node is down first): the root's own
+them to the next root). If it does not, follow
+[When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). A forced `repair abandon` of that node would
+give up its rows: the root's own
 clients' rows past the stream's cut are replayed by rid or become conflict
 copies, the operator's accepted cost. What the root answered to other nodes
 is in the bucket and is kept.
@@ -1852,11 +1837,11 @@ The exception is a node that was replaced by a newer one: never start it again w
 old state directory, and keep that directory. See
 [Do not start a replaced node again](durability-and-failover.md#do-not-start-a-replaced-node-again).
 
-Only if the node is gone for good (its disk with it), end its grant on the root with
-`constellation repair abandon TARGET --node N --force`. This **gives up every change that
-only that node had**, those it confirmed to its own programs included, `fsync` or not. Do
-not run it for a node that may only be away, and do not start the node with its old state
-directory afterwards. The details are under [Failures](#failures).
+If it does not come back (also with its disk broken or gone), change nothing, keep every
+data folder that exists, don't restart or unmount anything until you have saved the logs, and follow [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). Do not end its grant
+yourself: that gives up every change that only that node had, those it confirmed to its
+own programs included, `fsync` or not. The details of the command are under
+[Failures](#failures).
 
 ### A generation is `waiting_for_group`
 
@@ -1872,11 +1857,8 @@ with none reachable only the operator's `abandon-group` (below) ends it. Writes
 under the subtree wait. Bring the delegate or its backup back (their disks
 hold the tail). The delegate comes first if the backup was replaced: do not start
 [a replaced node](durability-and-failover.md#do-not-start-a-replaced-node-again) again.
-The advice in the log and in `status` does not look at that. Or, if they are gone for good,
-`constellation repair abandon TARGET --gen G` on the root: rows only
-that group held are lost. It is refused while the root heard from the delegate
-or a member within the delegation's ttl; confirm from another node that they
-are down, then add `--force`.
+The advice in the log and in `status` does not look at that. If they do not come back, follow
+[When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md).
 
 The wait that remains is inherent: a delegate that rebooted since its grant
 acknowledged rows through its group before its journal was synced, so rows

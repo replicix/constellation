@@ -80,18 +80,16 @@ pub fn waiting(
     let lost = read_or_say("inodes", meta.unrecoverable_chunks(), &mut unknown);
     let repair = if let Some(chunk) = remote.iter().find(|c| inos.contains(&c.ino)) {
         format!(
-            "waits for node {} to upload a chunk: start that node with its data folder. Only if it \
-             is gone for good: `constellation repair drop-held <fs> {} --remote`: {}",
+            "waits for node {} to upload a chunk: start that node with its data folder. If it does \
+             not come back: {}",
             chunk.node,
-            chunk.ino,
-            constellation_fs_core::DROP_HELD_FIRST
+            constellation_fs_core::KEEP_AND_REPORT
         )
-    } else if let Some((_, ino)) = lost.iter().find(|(_, ino)| inos.contains(ino)) {
+    } else if lost.iter().any(|(_, ino)| inos.contains(ino)) {
         format!(
-            "a chunk is lost. If the node that wrote it is away, start it with its data folder. \
-             Only if it is gone for good, or has not got it: `constellation repair drop-held <fs> \
-             {ino}`: {}",
-            constellation_fs_core::DROP_HELD_FIRST
+            "a chunk is lost. If the node that wrote it is away, start it with its data folder. If \
+             it does not come back, or has not got it: {}",
+            constellation_fs_core::KEEP_AND_REPORT
         )
     } else if unknown.is_empty() {
         "none: it goes on when the change is in S3".to_string()
@@ -242,9 +240,8 @@ pub(crate) fn may_drop(p: &DropHeldParams, preview: &DropHeldPreview) -> Result<
     let file = constellation_control::shell_word(&preview.file);
     if p.confirm.as_ref() != Some(&preview.file) {
         return Err(format!(
-            "nothing was dropped: content of {file} would be lost. `constellation repair \
-             drop-held <fs> {} --confirm {file} --may-lose-other-changes` drops it",
-            p.ino,
+            "nothing was dropped: content of {file} would be lost: {}",
+            constellation_fs_core::KEEP_AND_REPORT
         ));
     }
     if p.may_lose_other_changes {
@@ -259,7 +256,10 @@ pub(crate) fn may_drop(p: &DropHeldParams, preview: &DropHeldPreview) -> Result<
     for unknown in &preview.not_known {
         why += &format!(". Not known: {unknown}");
     }
-    Err(why + ". To drop it all the same: --may-lose-other-changes")
+    Err(format!(
+        "{why}. Without --may-lose-other-changes nothing is dropped. Instead: {}",
+        constellation_fs_core::KEEP_AND_REPORT
+    ))
 }
 
 impl DropLook<'_> {
@@ -388,7 +388,8 @@ fn writer_speaks_against(writer: &DropHeldWriter, gone: &[u64]) -> Option<String
     Some(format!(
         "node {node} wrote the content and may still have it. It is registered, and whether it runs \
          is not known here. Start it again with its data folder, and it uploads the \
-         content by itself. Only if it is gone for good: --writer-gone {node}"
+         content by itself. If it does not come back: {}",
+        constellation_fs_core::KEEP_AND_REPORT
     ))
 }
 
@@ -756,9 +757,7 @@ mod tests {
         meta.enroll_remote_chunks(ino, &[hash], 2).unwrap();
         let status = waiting(&meta, 2, 40, &mut Vec::new()).unwrap();
         assert!(status.repair.contains("node 2"), "{status:?}");
-        assert!(
-            status.repair.contains(&format!("{ino} --remote")),
-            "{status:?}"
-        );
+        assert!(!status.repair.contains("drop-held"), "{status:?}");
+        assert!(status.repair.contains("stuck-changes"), "{status:?}");
     }
 }

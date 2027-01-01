@@ -3160,11 +3160,10 @@ impl Engine {
             left.push(format!(
                 "{} transaction(s) held back behind unrecoverable chunks of inode(s) {:?} \
                  (`constellation status` lists them. If the node that wrote them is away, start it \
-                 with its data folder. Only if it is gone for good, or has not got them: \
-                 `constellation repair drop-held <fs> <inode>`: {})",
+                 with its data folder. If it does not come back, or has not got them: {})",
                 lost.transactions,
                 lost.inodes.keys().collect::<Vec<_>>(),
-                constellation_fs_core::DROP_HELD_FIRST
+                constellation_fs_core::KEEP_AND_REPORT
             ));
         }
         let data = !left.is_empty();

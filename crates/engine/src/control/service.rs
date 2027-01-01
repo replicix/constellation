@@ -3238,6 +3238,7 @@ mod sticky_status_tests {
             blocked.todo
         );
         assert!(!blocked.todo.contains("abandon"), "{}", blocked.todo);
+        assert!(!blocked.todo.contains("stuck-changes"), "{}", blocked.todo);
         assert_eq!(
             (s.node, s.gen, s.kind.as_str(), s.age_ms),
             (2, 7, "sticky", 12_000)

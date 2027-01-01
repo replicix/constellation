@@ -821,12 +821,11 @@ pub fn refuse_lost_chunks(
     Err(format!(
         "this node still has what would be lost with it: {} chunks not uploaded that are gone \
          from its cache, of {} files; it stays a member. `constellation status` lists them as \
-         held. If the node that wrote them is away, start it with its data folder. Only if it is \
-         gone for good, or has not got them: `constellation repair drop-held <fs> <inode>`: {}. \
-         Then run the leave again",
+         held. If the node that wrote them is away, start it with its data folder. If it does not \
+         come back, or has not got them: {}. Then run the leave again",
         lost.len(),
         files.len(),
-        constellation_fs_core::DROP_HELD_FIRST
+        constellation_fs_core::KEEP_AND_REPORT
     ))
 }
 
@@ -2484,6 +2483,7 @@ mod tests {
             assert!(matches!(e, LeaveError::InGroup { epoch: 3, .. }), "{e}");
             assert!(e.to_string().contains("group of epoch 3"), "{e}");
             assert!(!e.to_string().contains("abandon"), "{e}");
+            assert!(!e.to_string().contains("stuck-changes"), "{e}");
             assert!(
                 !get_node(store.clone(), node)
                     .await

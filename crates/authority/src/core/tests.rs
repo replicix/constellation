@@ -76330,6 +76330,8 @@ mod c1_tail_fetch {
             assert_eq!(wait.sources, [1, 2], "as asked");
             assert!(advice.contains("data folder"), "{advice}");
             assert!(!advice.contains("abandon"), "{advice}");
+            assert!(!advice.contains("repair abandon"), "{advice}");
+            assert!(!advice.contains("stuck-changes"), "{advice}");
             assert!(advice.contains("no answer from node(s) 1"), "{advice}");
             leave_of_node_2_waits(&mut h);
         }
@@ -76487,6 +76489,8 @@ mod c1_tail_fetch {
             "{advice}"
         );
         assert!(!advice.contains("abandon"), "{advice}");
+        assert!(!advice.contains("repair abandon"), "{advice}");
+        assert!(!advice.contains("stuck-changes"), "{advice}");
         // (Between attempts the wait is reported while an op of this node
         // waits for the lease; none does here.)
         // The acquisition retries (the ops behind it), and asks again, and
@@ -94416,6 +94420,8 @@ mod kept_fetch {
             assert!(advice.contains(part), "{advice}");
         }
         assert!(!advice.contains("abandon"), "{advice}");
+        assert!(!advice.contains("repair abandon"), "{advice}");
+        assert!(!advice.contains("stuck-changes"), "{advice}");
     }
 
     /// ADR-59 part B (D2), review F1: two sources serve the same retired
@@ -94735,12 +94741,14 @@ mod kept_fetch {
             let w = view.last_group_wait.expect("still shown");
             assert!(!w.asking && w.asked_ms_ago >= 60_000, "{w:?}");
             assert!(!w.advice.contains("abandon"), "{}", w.advice);
+            assert!(!w.advice.contains("stuck-changes"), "{}", w.advice);
             assert_eq!(w.advice.contains("start node(s) 2, 4"), !refused);
             assert_eq!(w.advice.contains("node(s) 2 refused"), refused);
             for (back, start) in [(4, "start node(s) 2, each"), (2, "start node(s)")] {
                 h.core.note_peer_heard(back, h.clk().wait);
                 let w = h.core.waiting_for_group(h.clk()).expect("no holder");
                 assert!(!w.advice.contains("abandon"), "{}", w.advice);
+                assert!(!w.advice.contains("stuck-changes"), "{}", w.advice);
                 assert!(w.advice.contains("may hold it again"), "{}", w.advice);
                 let says = !refused && back == 4;
                 assert_eq!(w.advice.contains(start), says, "{}", w.advice);
@@ -94827,6 +94835,7 @@ mod kept_fetch {
                 let silent = format!("(no answer from node(s) {silent})");
                 assert!(w.advice.contains(&silent), "{}", w.advice);
                 assert!(!w.advice.contains("abandon"), "{}", w.advice);
+                assert!(!w.advice.contains("stuck-changes"), "{}", w.advice);
             };
             refused(&wait_after(&mut h, &out, Some(Some(why))), "4");
             // It is down by the next attempt, and by one after a long pause.
@@ -94841,6 +94850,7 @@ mod kept_fetch {
             let w = wait_after(&mut h, &out, Some(None));
             assert!(w.refused_by.is_empty(), "{:?}", w.refused_by);
             assert!(!w.advice.contains("abandon"), "{}", w.advice);
+            assert!(!w.advice.contains("stuck-changes"), "{}", w.advice);
             assert!(w.advice.contains("report it"), "{}", w.advice);
         }
         for (answer, silent) in [(Some(None), "4"), (None, "2, 4")] {
@@ -94850,6 +94860,7 @@ mod kept_fetch {
             let says = format!("no answer from node(s) {silent} for the rows of epoch 2");
             assert!(w.advice.starts_with(&says), "{}", w.advice);
             assert!(!w.advice.contains("abandon"), "{}", w.advice);
+            assert!(!w.advice.contains("stuck-changes"), "{}", w.advice);
             assert!(w.advice.contains("report it"), "{}", w.advice);
         }
     }
@@ -106093,14 +106104,11 @@ mod step4_sticky {
             Some(Err(e)) => e,
             other => panic!("not refused at once: {other:?} {out:?}"),
         };
-        assert!(
-            refused.contains("node 3") && refused.contains("repair abandon --node 3"),
-            "{refused}"
-        );
+        assert!(refused.contains("node 3 holds a sticky grant"), "{refused}");
         let (keep, cost) = ("delete no data folder", "answered ones too, are lost");
         assert!(refused.contains(keep), "{refused}");
         assert!(
-            refused.find(cost) < refused.find("repair abandon"),
+            refused.find(cost) < refused.find("change nothing"),
             "{refused}"
         );
         assert!(refused.contains(cost), "{refused}");
@@ -106178,7 +106186,7 @@ mod step4_sticky {
             Some(Err(e)) => e,
             other => panic!("the retirement went on: {other:?}"),
         };
-        assert!(refused.contains("repair abandon --node 1"), "{refused}");
+        assert!(refused.contains("node 1 holds a sticky grant"), "{refused}");
     }
 
     /// The heard window's edge: a sticky holder the root heard from `window - 1`
@@ -106199,7 +106207,9 @@ mod step4_sticky {
             h.advance(window - 1 + after);
             let out = end_grants_of(&mut h, 910, 3);
             match answer_of(&out, 910) {
-                Some(Err(e)) if refused => assert!(e.contains("repair abandon --node 3"), "{e}"),
+                Some(Err(e)) if refused => {
+                    assert!(e.contains("node 3 holds a sticky grant"), "{e}")
+                }
                 None if !refused => {}
                 other => panic!("after {after}: {other:?} {out:?}"),
             }
@@ -106226,7 +106236,7 @@ mod step4_sticky {
             Some(Err(e)) => e,
             other => panic!("{other:?} {out:?}"),
         };
-        assert!(e.contains("repair abandon --node 3"), "{e}");
+        assert!(e.contains("node 3 holds a sticky grant"), "{e}");
     }
 
     /// A designated grant has no expiry either: its gone holder's leave is
@@ -106256,7 +106266,7 @@ mod step4_sticky {
             Some(Err(e)) => e,
             other => panic!("{other:?} {out:?}"),
         };
-        assert!(e.contains("repair abandon --node 3"), "{e}");
+        assert!(e.contains("node 3 holds a sticky grant"), "{e}");
     }
 
     /// One designation object is damaged: the root ends another one that is
@@ -110052,7 +110062,7 @@ mod step5_sticky_release {
                 req: Control::Undelegate { dir: a },
             });
             assert!(
-                matches!(answer(&out, 900), Some(Err(e)) if e.contains("abandon")),
+                matches!(answer(&out, 900), Some(Err(e)) if e.contains("cannot end yet")),
                 "{out:?}"
             );
             let (&req, _) = r.core.dl.gens[&7].seal_reqs.iter().next().expect("asked");
@@ -138679,6 +138689,7 @@ mod readopt_after_deposition {
             "{advice}"
         );
         assert!(!advice.contains("repair abandon"), "{advice}");
+        assert!(!advice.contains("stuck-changes"), "{advice}");
 
         end.h.advance(end.h.core.cfg.backup_takeover_ms + 1);
         let out = end.h.step(Event::Control {
@@ -138799,6 +138810,7 @@ mod readopt_after_deposition {
             "{advice}"
         );
         assert!(!advice.contains("repair abandon"), "{advice}");
+        assert!(!advice.contains("stuck-changes"), "{advice}");
     }
 
     /// Node 2 has taken epoch 1's tail over, and its own copy of epoch 2, the only one, is

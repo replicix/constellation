@@ -78,14 +78,9 @@ an image: let each machine create its own.)
    the newer directory turn up later, its mount is refused. Always do this
    step; `repair abandon` alone does not fence the old node.
 4. If that says the old node holds a sticky grant, the directories under the
-   grant are still reserved for it. On the node that holds the lease, run
-   `constellation repair abandon <target> --node <old> --force`, then step 3
-   again. The abandon **gives up every write the old node acknowledged to its
-   own clients under those directories that never reached the lease holder**; do
-   not run it while the newer directory may still turn up, and never mount that
-   directory afterwards: it could bring those writes back over newer contents.
-   Designated
-   directories are ended the same way.
+   grant are still reserved for it. Don't end the grant yourself: follow
+   [When changes or contents are stuck](stuck-changes.md), and never mount the
+   old directory.
 5. If the refusal named unshipped work, the writes the aside copy held are not
    applied by anyone, and no tool reads or replays its journal. Recover them by hand if
    they matter: check against the current tree what the node already did before

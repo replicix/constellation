@@ -5536,7 +5536,10 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                             cluster.retire(node, target, true).await;
                             return;
                         }
-                        Ok(Ok(Err(e))) if e.contains("repair abandon") => {
+                        Ok(Ok(Err(e)))
+                            if e.contains("holds a sticky grant on")
+                                || e.contains("is still the backup of node") =>
+                        {
                             cluster.leave_driver.lock().unwrap().refused += 1;
                             note(format!(
                                 "t={} leave --node-id {node} on {target} refused: {e}",

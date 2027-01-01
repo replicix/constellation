@@ -3209,7 +3209,7 @@ fn the_roots_remote_drop_of_a_live_streams_appended_row_is_refused() {
     )
     .unwrap();
     let err = meta.drop_held_remote(file, 1).unwrap_err().to_string();
-    assert!(err.contains("stream's holder"), "{err}");
+    assert!(err.contains("live delegation stream"), "{err}");
     assert_eq!(
         meta.remote_chunks().unwrap().len(),
         1,

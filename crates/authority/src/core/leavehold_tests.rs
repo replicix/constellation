@@ -435,6 +435,7 @@ fn the_leave_of_a_root_whose_group_is_gone_names_whom_to_start() {
             };
             assert!(why.contains(what), "{why}");
             assert!(!why.contains("abandon"), "{why}");
+            assert!(!why.contains("stuck-changes"), "{why}");
             let cost = "if they never come back, the changes only they had are lost";
             assert_eq!(why.contains(cost), !refused, "{why}");
         };
@@ -1310,7 +1311,7 @@ fn an_operators_leave_waits_for_the_groups_that_name_the_node() {
             let out = leave_tick(&mut h, 500);
             let why = control_answer(&out, 9).expect("answered").unwrap_err();
             assert!(why.contains("the backup of node 3's stream"), "{why}");
-            assert!(why.contains("repair abandon --node 3"), "{why}");
+            assert!(why.contains("node 3 does not come back either"), "{why}");
         }
     }
 }

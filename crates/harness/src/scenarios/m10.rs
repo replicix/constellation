@@ -529,7 +529,10 @@ pub fn epoch_holder_retired(_seed: u64) -> Result<()> {
             Ok(()) => break,
             Err(e) => {
                 let e = format!("{e:#}");
-                if e.contains("repair abandon") && !abandoned {
+                if (e.contains("holds a sticky grant on")
+                    || e.contains("is still the backup of node"))
+                    && !abandoned
+                {
                     root_node
                         .control(
                             "repair.abandon",

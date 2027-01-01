@@ -298,7 +298,8 @@ pub async fn repair(
 const ENDS: &str = "its node no longer has the path offline (nor, with --ro, the promise that it \
      stays readable there). The root takes the path back as after `constellation online`: until \
      that node has answered, other nodes cannot write there, and nothing it wrote is given up. If \
-     it is gone for good, `constellation repair abandon` ends the wait. To have the path offline \
+     it does not come back, change nothing, keep every node's data folder, don't restart \
+     or unmount anything until you have saved the logs, and follow docs/how-to-guides/operations/stuck-changes.md. To have the path offline \
      again, run `constellation offline` on that node";
 
 /// `path` as `Meta::path_of` gives it: the key of its designation is made of it.

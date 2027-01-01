@@ -131,7 +131,7 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `control_rows_again` | rows without a request (a grant, its end, a leave) that the log has had a second time since the daemon started: one that was over may be in force again; more than 0 is a fault, so report it with the logs of all nodes |
 | `deferred` | transactions waiting (not held) for a chunk still uploading — this node's, or one another node forwarded as pending |
 | `behind_inbox[]` | per requesting node (`node`), the `transactions` that wait only because an earlier inbox operation of it is held or deferred |
-| `waiting_ends[]` | each delegation whose end, or whose release of a directory, waits to reach the log, because a change made under it needs a chunk that is still uploading or lost: `gen`, `node` (who held it), `dirs[]` and `files[]` (`ino`, `path`), `uploaders[]` (the nodes that said they still have to upload it; empty: none known, normally `node`), `uploaders_error` (why they could not be read; then it is not known which node has it, and nothing should be dropped), `age_s`. Until then the root orders those directories itself, what it does there waits for the end to reach the log, and nothing new is delegated; a release of another directory waits with it. The node that made the change has the chunk and uploads it by itself: start that node if it is down. Only if it is gone for good, `repair drop-held` of the file; the end then ships by itself |
+| `waiting_ends[]` | each delegation whose end, or whose release of a directory, waits to reach the log, because a change made under it needs a chunk that is still uploading or lost: `gen`, `node` (who held it), `dirs[]` and `files[]` (`ino`, `path`), `uploaders[]` (the nodes that said they still have to upload it; empty: none known, normally `node`), `uploaders_error` (why they could not be read; then it is not known which node has it, and nothing should be dropped), `age_s`. Until then the root orders those directories itself, what it does there waits for the end to reach the log, and nothing new is delegated; a release of another directory waits with it. The node that made the change has the chunk and uploads it by itself: start that node if it is down. If it does not come back, follow [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md) |
 | `remote[]` | each chunk another node is expected to upload: `ino`, `path`, `node`, `chunk` (hex), `age_s` |
 | `set_aside[]` | each acknowledged operation of this node that is not run any more: `rid`, `op`, `reason`, `age_s`. Either it is late (another node may have had the lease after it was made, and it could take away or replace something newer: [ADR-152](../../explanation/DECISIONS.md#adr-152-a-late-delete-or-rename-is-kept-aside-not-run)); `reason` names the paths and what is left to do by hand. Or it may have run before and its outcome is no longer kept (only after an upgrade from a version whose requesters did not pin such operations): compare it with the file system and repeat it if it is missing. It holds nothing back. It counts as pending in `status`. While there is one, `constellation export` without `--force` is refused before the node leaves, and the Kubernetes plugin keeps the engine pod and the state directory; [`kept-aside --settled`](durability-and-failover.md#kept-changes) removes the ones that are dealt with. Once the node has left, only the daemon's log still names it |
 | `set_aside_error` | why `set_aside[]` could not be read (it is empty then) |
@@ -154,6 +154,10 @@ The web UI shows a red "held" line with the paths, and
 `constellation_held_set_aside`, `constellation_held_not_read`, `constellation_waiting_ops`) are exported as metrics.
 
 ### `constellation repair drop-held`
+
+**Don't run it to end a wait**: follow [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md).
+It gives content up for good, and tests found that after a drop later changes can stay on
+one node's disk and never reach the others. The rest of this section says what it does.
 
 ```bash
 constellation repair drop-held myfs <ino>                    # says what would be lost
@@ -362,8 +366,8 @@ done. The entries go by themselves once it is. Two kinds stay until you remove t
 **One case can bring back an older state without saying so.** The root loses its power, gives
 journal numbers again, runs `drop-held`, and is then gone for good. A backup can still have
 an older copy of a change that the drop took along, and put it in the log in place of the
-one that was run again. Until this is cured, run `drop-held` only if every node that is not
-gone for good is up and stays up, and copy the folders of the affected files first.
+one that was run again. Until this is cured, don't run `drop-held`: follow
+[When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md).
 
 All nodes must run a version that knows `DropHeldSpans` before `drop-held` is used: an
 older one stops at the segment, and there is no way back to it after that.
@@ -541,16 +545,10 @@ folder afterwards. The procedure:
    growing past any plausible return, with the node absent from the
    registry, is the signal; a node that merely rebooted uploads its
    chunks when it is back, and nothing needs doing.
-2. Decide per inode. Without `--confirm` the command lists every change that goes with the
-   lost one; copy the folders of these files first. `constellation repair drop-held myfs <ino> --remote`
-   declares that inode's remote chunks unrecoverable (after the same checks as
-   without `--remote`: `--confirm`, and `--writer-gone` for that node) and then does what
-   `drop-held` does: the manifest becomes a conflict copy with the
-   missing chunks as holes, its dependents are rolled back and replayed,
-   the pending rows go, and the refusal ships. Run it on the node that
-   lists the inode; a node that took the lease over after a deposition
-   may list the same write again (the deposed node's replay forwarded
-   it on) and drops it the same way.
+2. If the node does not come back, follow [When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md).
+   (`repair drop-held <ino> --remote` would give its write up: the manifest becomes a
+   conflict copy with the missing chunks as holes, its dependents are rolled back and
+   replayed, and the refusal ships.)
 3. If the node comes back after all, its chunks are still content
    addressed: a new write of the file uses them, but the dropped write
    stays a refusal. The dropper's conflict copy has what survived, and
@@ -580,10 +578,8 @@ fields and for how a direct path fails over to a relay.
 
 The file's latest content was lost before it reached S3 (its cache file
 disappeared while its upload was pending). Other files are unaffected.
-If the application can rewrite the file, do so and then run
-`constellation repair drop-held` for the inode (read first when that is not safe, and copy
-the folders of the files it lists); otherwise run it to keep
-what is left (the conflict copy has the surviving chunks). The node
+If the application can rewrite the file, do so. Then follow
+[When changes or contents are stuck](../../how-to-guides/operations/stuck-changes.md). The node
 cannot release its lease while anything is held.
 
 ### `doctor` warns about unknown semantics

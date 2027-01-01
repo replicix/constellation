@@ -74,10 +74,8 @@ pub enum StoreError {
          acknowledged writes that are nowhere else: mount node {node} with that one. If it is gone \
          for good, keep this directory aside, mount with a fresh --state-dir (it gets a new node \
          id), and retire the old id from there: `constellation leave <target> --node-id {node}`. \
-         If that says node {node} holds a sticky grant, first run `constellation repair abandon \
-         <target> --node {node} --force` on the node that holds the lease: it gives up every write \
-         node {node} acknowledged to its own clients that never reached the lease holder. See the \
-         how-to guide on restoring a state directory"
+         If that says node {node} holds a sticky grant: change nothing, keep every node's data \
+         folder, don't restart or unmount anything until you have saved the logs, and follow docs/how-to-guides/operations/stuck-changes.md"
     )]
     StateDirBehind {
         node: u64,
