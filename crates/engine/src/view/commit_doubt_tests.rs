@@ -20,6 +20,9 @@ const OWN: &[u8] = b"written here, C1";
 /// What node 2 writes over it.
 const NEWER: &[u8] = b"node 2 was later";
 
+/// [`Nodes::at_a_cut`].
+type AtACut = fn(&Nodes) -> Option<ClientReply>;
+
 /// Node 1 (`here`, the lease holder at first) and node 2 (`there`) with one
 /// file of four chunks.
 pub(super) struct Nodes {
@@ -34,7 +37,7 @@ pub(super) struct Nodes {
     asked: Mutex<HashSet<Rid>>,
     /// Called for each truncate that the sequencer is asked for: its answer, if it does not
     /// make it.
-    pub(super) at_a_cut: Mutex<Option<fn(&Self) -> Option<ClientReply>>>,
+    pub(super) at_a_cut: Mutex<Option<AtACut>>,
     /// Node 1 loses its lease while it waits for its answer to be durable.
     deposed_at_the_answer: bool,
 }
