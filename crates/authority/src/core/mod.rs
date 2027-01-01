@@ -4148,6 +4148,8 @@ pub struct Core {
     /// W2 C3: the failure of a lane re-read, carried into the `RoundDone` of
     /// the round that ends next (the driver reads it as S3 away).
     renew_lane_failure: Option<String>,
+    /// The last sync round failed: a gap in the log stream waits for the next poll.
+    last_round_failed: bool,
     /// W2 C3: the renewal's re-read out beside the job slot
     /// (`S3For::RenewReread`), or the retry swap its answer asked for.
     renew_lane: Option<jobs::RenewLane>,
@@ -4368,6 +4370,7 @@ impl Core {
             renew_lane: None,
             owed_settles: BTreeMap::new(),
             renew_lane_failure: None,
+            last_round_failed: false,
             idle_rounds: 0,
             epoch_probes: 0,
             epoch_s3_down: false,
@@ -6848,9 +6851,15 @@ impl Core {
     /// holder's I/O).
     pub(crate) fn next_poll_ms(&self, now: Now) -> u64 {
         let base = self.cfg.sync_interval_ms.max(1);
-        let mut next = base
-            .saturating_mul(1u64 << self.idle_rounds.min(20))
-            .min(self.cfg.idle_max_ms.max(base));
+        let slowest = self.cfg.idle_max_ms.max(base);
+        // A node that cannot follow the log gets nothing from asking again
+        // (each round reads the same segments): the slowest poll.
+        let mut next = if self.cannot_follow().is_some() {
+            slowest
+        } else {
+            base.saturating_mul(1u64 << self.idle_rounds.min(20))
+                .min(slowest)
+        };
         if self.lease.ship_epoch(now, &self.cfg).is_some() {
             next = next.min((self.cfg.ttl_ms / 4).max(1));
         }

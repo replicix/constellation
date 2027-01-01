@@ -13395,6 +13395,64 @@ fn stream_ahead_gives_a_pending_manifest_only_to_its_forwarder() {
     assert_eq!(manifest_to(&out), vec![3], "{out:?}");
 }
 
+/// One round's tail on `h`, answered with `result`.
+fn tail_round(h: &mut Harness, result: S3Result) -> Vec<Action> {
+    let mut out = Vec::new();
+    h.core
+        .start_tail_for_test(super::jobs::TestTail::Ship, &mut out);
+    let (tail, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+    h.step(Event::S3 { op: tail, result })
+}
+
+fn s3_away() -> S3Result {
+    S3Result::SegmentRun(Err(crate::event::S3Failure("away".into()).into()))
+}
+
+/// Whether `out` arms a poll that fires at once.
+fn polls_at_once(out: &[Action]) -> bool {
+    out.iter().any(|a| {
+        matches!(
+            a,
+            Action::SetTimer {
+                kind: TimerKind::Poll,
+                after_ms: 0,
+                ..
+            }
+        )
+    })
+}
+
+/// After a failed round a gap in the stream waits for the next poll: a round at once would fail
+/// the same way, without end where the log itself cannot be applied. The first round that
+/// succeeds ends that. Fail before: the failed round's own end armed a poll at once.
+#[test]
+fn a_gap_after_a_failed_round_waits_for_the_poll() {
+    let (mut holder, mut sub, req) = stream_pair();
+    holder_segment(&mut holder, "a", 1);
+    let ahead = |n, seq| Event::Peer {
+        from: 1,
+        msg: PeerMsg::LogStream {
+            req,
+            n,
+            epoch: 1,
+            head: seq,
+            segment: Some((seq, vec![0])),
+            stamp: None,
+            relayed: Vec::new(),
+        },
+    };
+    assert!(polls_at_once(&sub.step(ahead(1, 2))), "a gap nudges");
+
+    let out = tail_round(&mut sub, s3_away());
+    assert!(!polls_at_once(&out), "{out:?}");
+    let out = sub.step(ahead(2, 3));
+    assert!(!polls_at_once(&out), "{out:?}");
+
+    let out = tail_round(&mut sub, S3Result::SegmentRun(Ok(Vec::new())));
+    assert!(polls_at_once(&out), "the gap is still there: {out:?}");
+}
+
 /// A lost frame (the numbering jumps) breaks the stream: the subscriber
 /// unsubscribes, counts the gap, and a round runs at once to read the log
 /// from S3.
@@ -137799,6 +137857,40 @@ mod tail_prefix {
 
         h.core.ship.next_seq = 2;
         assert_eq!(h.core.cannot_follow(), None, "the node got past it");
+    }
+
+    /// A node that cannot follow the log polls at the slowest pace, a renewal that falls due
+    /// sooner excepted, and leaves that pace with the first round that succeeds.
+    #[test]
+    fn a_node_that_cannot_follow_polls_slowly() {
+        let mut h = Harness::new(1);
+        let base = h.core.cfg.sync_interval_ms;
+        let slowest = h.core.cfg.idle_max_ms;
+        round(&mut h, cut(Vec::new()));
+        assert_eq!(
+            h.core.next_poll_ms(h.clk()),
+            base,
+            "S3 away keeps today's pace"
+        );
+
+        h.core.ship.own_mismatch = Some(h.core.ship.next_seq);
+        assert_eq!(h.core.next_poll_ms(h.clk()), slowest);
+
+        h.core.ship.next_seq += 1;
+        round(&mut h, S3Result::SegmentRun(Ok(Vec::new())));
+        assert_eq!(h.core.next_poll_ms(h.clk()), base);
+
+        let mut h = Harness::new(1);
+        h.core.cfg.idle_max_ms = h.core.cfg.ttl_ms * 2;
+        h.hold(1, None);
+        h.core.ship.own_mismatch = Some(h.core.ship.next_seq);
+        let due = h
+            .core
+            .renew_due_in_ms(h.clk())
+            .expect("a held lease renews");
+        assert!(due > 100);
+        h.advance(due - 100);
+        assert_eq!(h.core.next_poll_ms(h.clk()), 100);
     }
 
     #[test]

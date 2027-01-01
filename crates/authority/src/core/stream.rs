@@ -846,9 +846,12 @@ impl Core {
         // during an epoch: S3 is what the epoch is without, and its probe
         // rounds keep their own cadence. Flex-crash seed 1072: a frozen
         // member, whose round ends at once, was nudged again by every
-        // round's drain — a zero-delay poll loop.)
+        // round's drain — a zero-delay poll loop. Nor after a failed round:
+        // the next one would follow at once and fail the same way, on a
+        // node that cannot follow the log hundreds of times a second. The
+        // next poll reads S3 anyway.)
         let next = self.ship.next_seq;
-        if self.epoch.open {
+        if self.epoch.open || self.last_round_failed {
             return;
         }
         if let Some(sub) = self.stream.sub.as_ref() {

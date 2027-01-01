@@ -4585,6 +4585,7 @@ impl Core {
         // kept: the jobs it held back start, and the next round renews as
         // `renew_due` says.
         self.drop_unissued_retry();
+        self.last_round_failed = failed.is_some();
         if let Some(error) = &failed {
             tracing::warn!(node = self.cfg.node_id, %error, "sync round failed; will retry");
             self.ship.last_error = Some(error.clone());
