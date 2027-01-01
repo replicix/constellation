@@ -65,6 +65,7 @@ fn every_path_that_takes_staged_bytes_refuses_damaged_ones() {
         }),
         ("copy_file_range", |fs, ino, other| {
             let caller = super::copy::CopyCaller {
+                fh_out: Fh(0),
                 pid: None,
                 lock_owner: None,
             };

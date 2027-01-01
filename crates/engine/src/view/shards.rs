@@ -35,6 +35,9 @@ impl OwnCut {
 /// read for a read ([`View::chunk_image`]).
 pub(super) struct WriteState {
     pub(super) staging: Staging,
+    /// The descriptions whose calls changed the file in this session. (Not those that the
+    /// kernel names for a page of a mapping: any that can write will do for it.)
+    pub(super) written_by: std::collections::BTreeSet<u64>,
     pub(super) file_len: u64,
     /// How far this session itself makes the file reach: the end of its
     /// writes and extensions, lowered by its truncates. The rest of
@@ -809,6 +812,14 @@ impl WriteShards {
     /// Where `ino` was when its session was given up.
     pub(super) fn place(&self, ino: Ino) -> Option<Place> {
         self.failed.lock().unwrap().get(&ino)?.place.clone()
+    }
+
+    /// A call through `fh` has changed `ino`. (Said before it lets go of the operation
+    /// lock, under which the session may be taken for a conflict copy.)
+    pub(super) fn note_written_by(&self, ino: Ino, fh: constellation_vfs::Fh) {
+        if let Some(ws) = self.lock(ino).get_mut(&ino) {
+            ws.written_by.insert(fh.0);
+        }
     }
 
     /// Whether `ino` has writes to publish. A read or a flush under way may have them

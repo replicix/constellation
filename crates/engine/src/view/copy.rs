@@ -122,9 +122,11 @@ pub(super) fn never_a_fallback(code: Code) -> Code {
     }
 }
 
-/// Who asked, for the owner fence a copy re-checks at every step.
+/// Who asked, for the owner fence a copy re-checks at every step, and through which
+/// description of the destination.
 #[derive(Clone, Copy)]
 pub(super) struct CopyCaller {
+    pub(super) fh_out: constellation_vfs::Fh,
     pub(super) pid: Option<u32>,
     pub(super) lock_owner: Option<u64>,
 }
@@ -273,10 +275,9 @@ impl View {
         let _op = self
             .lock_for_change(dst, deadline, &mut w)
             .map_err(|code| (dst, code))?;
-        let n = self
-            .do_write(dst, pos_out, bytes)
-            .map_err(|code| (dst, code))?;
-        Ok(u64::from(n))
+        let n = self.do_write(dst, pos_out, bytes);
+        self.writes.note_written_by(dst, caller.fh_out);
+        Ok(u64::from(n.map_err(|code| (dst, code))?))
     }
 
     /// The source's length as a read of it sees it (its write session's,

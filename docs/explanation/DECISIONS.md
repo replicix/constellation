@@ -13843,9 +13843,16 @@ old writes. `status` lists the file all that time.
 - A write without a truncate joins them, and they are published or give way together, with
   `EIO`. Settling them at each open for writing would make the open wait for S3.
 - A program whose writes gave way, and that goes on writing through the same descriptor in
-  spite of the `EIO`, writes to the newer version. This decision leaves that open. The
-  `EIO` comes once for each open file description, which duplicated descriptors and child
-  processes share: a close whose result nobody reads can use it up.
+  spite of the `EIO`, writes to the newer version. This decision leaves that open.
+- Duplicated descriptors and child processes share one open file description, and the
+  closes of some have a result that nobody reads. So if the writes that gave way came
+  through it, each of its closes answers `EIO`, until an `fsync` through it has. Other
+  descriptions that are open then hear of it once, as of writes lost to a lock. That can be
+  one that saves the whole file afterwards: it gets an `EIO` for the older save, though its
+  own is in the file.
+- A queued conflict copy counts as a change of the file it is of. So calls on the file wait
+  until the copy is made, and the copies are made one after another. They need not wait,
+  as nothing of the copy was ever in the file; that is left for later.
 
 | The file meanwhile | Kept writes |
 |---|---|

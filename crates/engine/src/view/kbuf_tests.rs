@@ -1326,6 +1326,7 @@ fn k10_a_resumed_views_write_handles_hold_a_quarantine_until_released() {
                 seen: 0,
                 write: true,
                 sync: false,
+                gave_way: false,
             },
         )
     };
@@ -1354,6 +1355,7 @@ fn narrow_snapshot(file: Ino, locked: Option<Vec<Ino>>) -> crate::view::HandleTa
             seen: 0,
             write: true,
             sync: false,
+            gave_way: false,
         },
     )];
     snapshot.handles_next = 8;

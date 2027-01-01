@@ -107,6 +107,7 @@ fn a_copy_that_a_commit_overtakes_writes_no_zeros() {
             }));
         });
         let caller = super::copy::CopyCaller {
+            fh_out: constellation_vfs::Fh(0),
             pid: None,
             lock_owner: None,
         };

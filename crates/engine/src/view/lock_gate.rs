@@ -675,6 +675,7 @@ impl View {
         let current = self.meta.locks().error_seq(ino);
         if current != told && self.handles.has_seen(fh, told) {
             self.handles.mark_seen(fh, current);
+            self.handles.take_given_way(fh);
         }
     }
 

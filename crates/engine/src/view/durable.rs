@@ -53,6 +53,9 @@ pub struct Handle {
     /// before it fails to decode — accepted, no compatibility is kept for
     /// handover formats.
     pub sync: bool,
+    /// What it wrote is in a conflict copy and not in the file (ADR-173), and no `fsync`
+    /// through it has said so.
+    pub gave_way: bool,
 }
 
 fn writable() -> bool {
@@ -71,6 +74,7 @@ impl Handles {
                 seen,
                 write,
                 sync,
+                gave_way: false,
             },
         );
         Fh(fh)
@@ -123,6 +127,29 @@ impl Handles {
             }
             _ => false,
         }
+    }
+
+    /// What `written_by` wrote gave way. Each of their closes reports it, as it is not
+    /// known whether anybody reads its result: the descriptors of a description, which a
+    /// shell and its children share, are closed one by one. An `fsync` ends that.
+    pub(super) fn gave_way(&self, written_by: &std::collections::BTreeSet<u64>) {
+        let mut open = self.open.lock().unwrap();
+        for fh in written_by {
+            if let Some(h) = open.get_mut(fh) {
+                h.gave_way = true;
+            }
+        }
+    }
+
+    pub(super) fn has_given_way(&self, fh: Fh) -> bool {
+        let open = self.open.lock().unwrap();
+        open.get(&fh.0).is_some_and(|h| h.gave_way)
+    }
+
+    /// [`Self::has_given_way`], until now.
+    pub(super) fn take_given_way(&self, fh: Fh) -> bool {
+        let mut open = self.open.lock().unwrap();
+        (open.get_mut(&fh.0)).is_some_and(|h| std::mem::take(&mut h.gave_way))
     }
 
     /// Whether `fh` owes its program no error up to `seq`.

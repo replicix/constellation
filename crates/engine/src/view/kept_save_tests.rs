@@ -1467,3 +1467,229 @@ fn a_cut_that_sets_a_failed_save_aside_succeeds() {
         assert_eq!(nodes.file(), AGAIN);
     }
 }
+
+/// A close of one of several descriptors that a shell and its children share: the kernel
+/// sends a flush for each, and nobody reads the answer of a child's that exits.
+fn close_one(nodes: &Nodes, fh: Fh) -> Result<(), Code> {
+    let caller = Caller::new(0, 0, None);
+    let cx = OpCtx::new(OpKind::Flush, &caller);
+    Blocking::run(|r| (nodes.here).flush(&cx, nodes.ino, fh, LockOwner(0), r)).map_err(|e| e.code())
+}
+
+/// How a program changes the file through the descriptor that it shares.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Write,
+    Allocate,
+    /// Among writes that are not published yet.
+    Cut,
+    Copy,
+}
+
+impl Change {
+    fn run(self, nodes: &Nodes, fh: Fh) {
+        let (files, ino, caller) = (Files::new(&nodes.here), nodes.ino, Caller::new(0, 0, None));
+        match self {
+            Change::Write => files.write(ino, fh, AT as u64, FAILED),
+            Change::Allocate => {
+                let cx = OpCtx::new(OpKind::Fallocate, &caller);
+                let mode = constellation_vfs::FallocateMode::ZERO_RANGE;
+                let (at, len) = (AT as u64, 7);
+                Blocking::run(|r| nodes.here.fallocate(&cx, ino, fh, at, len, mode, r)).unwrap();
+            }
+            Change::Cut => {
+                let other = files.open(ino);
+                files.write(ino, other, AT as u64, FAILED);
+                let set = constellation_vfs::SetAttr {
+                    size: Some(40),
+                    ..Default::default()
+                };
+                let cx = OpCtx::new(OpKind::Setattr, &caller);
+                Blocking::run(|r| nodes.here.setattr(&cx, ino, Some(fh), &set, r)).unwrap();
+            }
+            Change::Copy => {
+                let root = constellation_fs_core::types::ROOT_INO;
+                let from = nodes.s.meta.create(root, "from", 0o644, 0, 0).unwrap().ino;
+                nodes.here.do_write(from, 0, FAILED).unwrap();
+                nodes.here.flush_inode(from, false).unwrap();
+                let source = files.open(from);
+                let cx = OpCtx::new(OpKind::CopyFileRange, &caller);
+                let (at, len) = (AT as u64, FAILED.len() as u64);
+                let no_flags = constellation_vfs::CopyFlags::empty();
+                let copied = Blocking::run(|r| {
+                    (nodes.here)
+                        .copy_file_range(&cx, from, source, 0, ino, fh, at, len, no_flags, r)
+                });
+                assert_eq!(copied.unwrap(), len);
+            }
+        }
+    }
+}
+
+/// `{ cmd1; cmd2; } > f`: what cmd1 wrote can't be published when it exits, and gives way
+/// to a newer version when cmd2 does. Nobody reads the answers of those two closes, so
+/// the shell's own close fails too: an `fsync` says it for good.
+#[test]
+fn every_close_tells_of_writes_that_gave_way_until_an_fsync_does() {
+    for change in [Change::Write, Change::Allocate, Change::Cut, Change::Copy] {
+        let mut nodes = Nodes::new();
+        let (hash, bytes) = built_on(&nodes);
+        nodes.served(|nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let fh = files.open(ino);
+            change.run(nodes, fh);
+            nodes.s.cache.remove(&hash).unwrap();
+            assert_eq!(close_one(nodes, fh), Err(Code::Io), "{change:?}: setup");
+            let cache = &nodes.s.cache;
+            cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+            save_there(nodes, &newer());
+            assert_eq!(close_one(nodes, fh), Err(Code::Io), "{change:?}: cmd2");
+            assert_eq!(nodes.here.meta.pending_replays().unwrap().len(), 1, "setup");
+            assert_eq!(close_one(nodes, fh), Err(Code::Io), "{change:?}: the shell");
+            assert_eq!(files.fsync(ino, fh), Err(Code::Io), "{change:?}: fsync");
+            assert_eq!(files.fsync(ino, fh), Ok(()), "{change:?}: fsync again");
+            assert_eq!(files.close(ino, fh), Ok(()), "{change:?}: after the fsync");
+        });
+        assert_eq!(nodes.file(), newer(), "{change:?}");
+    }
+}
+
+/// This node makes the conflict copy by itself, while another program writes into the kept
+/// writes or after that. The program's `fsync`, or else its close, says that its bytes are
+/// not in the file, also if a child has closed the file first: one that runs another
+/// program closes all that it inherited.
+#[test]
+fn bytes_in_a_conflict_copy_are_told_of_whoever_makes_it() {
+    for case in 0..24 {
+        let change = [Change::Write, Change::Allocate, Change::Copy][case / 8];
+        let (meanwhile, child, sync) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let what = format!("{change:?}, meanwhile {meanwhile}, child {child}, fsync {sync}");
+        let mut nodes = Nodes::new();
+        failed_save(&mut nodes, Session::Write);
+        save_there(&nodes, &newer());
+        assert!(nodes.here.collect_arrived(&[record_of(&nodes)]), "{what}");
+        nodes.served(|nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let fh = files.open(ino);
+            let give_way = || nodes.here.give_way_to_arrived();
+            match change {
+                _ if !meanwhile => {
+                    change.run(nodes, fh);
+                    give_way();
+                }
+                // (A copy lets go of the operation lock after each step.)
+                Change::Copy => std::thread::scope(|scope| {
+                    let (stepped, step) = std::sync::mpsc::channel();
+                    let (gave_way, given) = std::sync::mpsc::channel();
+                    scope.spawn(move || {
+                        step.recv().unwrap();
+                        give_way();
+                        gave_way.send(()).unwrap();
+                    });
+                    let hook: super::copy::StepHook = Box::new(move |_| {
+                        stepped.send(()).unwrap();
+                        given.recv().unwrap();
+                    });
+                    super::copy::AFTER_STEP.with(|h| *h.borrow_mut() = Some(hook));
+                    change.run(nodes, fh);
+                    super::copy::AFTER_STEP.with(|h| *h.borrow_mut() = None);
+                }),
+                _ => std::thread::scope(|scope| {
+                    let op = nodes.here.inode_ops.lock(ino);
+                    scope.spawn(give_way);
+                    change.run(nodes, fh);
+                    drop(op);
+                }),
+            }
+            assert_eq!(
+                nodes.here.meta.pending_replays().unwrap().len(),
+                1,
+                "{what}"
+            );
+            if child {
+                assert_eq!(close_one(nodes, fh), Err(Code::Io), "{what}: the child");
+            }
+            if sync {
+                assert_eq!(files.fsync(ino, fh), Err(Code::Io), "{what}");
+            } else {
+                assert_eq!(files.close(ino, fh), Err(Code::Io), "{what}");
+            }
+        });
+        assert_eq!(nodes.file(), newer(), "{what}");
+    }
+}
+
+/// The save gives way in the `fsync` itself: its answer is the report.
+#[test]
+fn an_fsync_that_gives_way_has_told() {
+    let mut nodes = Nodes::new();
+    let (hash, bytes) = built_on(&nodes);
+    nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let fh = files.open(ino);
+        files.write(ino, fh, AT as u64, FAILED);
+        nodes.s.cache.remove(&hash).unwrap();
+        assert_eq!(close_one(nodes, fh), Err(Code::Io), "setup");
+        let cache = &nodes.s.cache;
+        cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+        save_there(nodes, &newer());
+        assert_eq!(files.fsync(ino, fh), Err(Code::Io));
+        assert_eq!(files.close(ino, fh), Ok(()));
+    });
+}
+
+/// Another program that wrote hears of it itself, each of its closes too. One that only had
+/// the file open hears of it once, as of any writes that are discarded, and its closes
+/// after that are about its own writes.
+#[test]
+fn who_had_the_file_open_hears_of_writes_that_gave_way() {
+    let mut nodes = Nodes::new();
+    let (hash, bytes) = built_on(&nodes);
+    nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let (fh, other, idle) = (files.open(ino), files.open(ino), files.open(ino));
+        let caller = Caller::new(0, 0, None);
+        let cx = OpCtx::new(OpKind::Open, &caller);
+        let none = constellation_vfs::OpenOwner::NONE;
+        let reader = Blocking::run(|r| nodes.here.open(&cx, ino, OpenFlags::READ, none, r));
+        let reader = reader.unwrap().fh;
+        files.write(ino, fh, AT as u64, FAILED);
+        files.write(ino, other, 0, b"other");
+        nodes.s.cache.remove(&hash).unwrap();
+        assert_eq!(close_one(nodes, fh), Err(Code::Io), "setup");
+        let cache = &nodes.s.cache;
+        cache.insert(&hash, &bytes, ChunkState::Dirty).unwrap();
+        save_there(nodes, &newer());
+        for _ in 0..2 {
+            assert_eq!(close_one(nodes, fh), Err(Code::Io));
+        }
+        assert_eq!(files.fsync(ino, fh), Err(Code::Io));
+        for _ in 0..2 {
+            assert_eq!(close_one(nodes, other), Err(Code::Io), "the other writer");
+        }
+        assert_eq!(close_one(nodes, idle), Err(Code::Io), "idle");
+        files.write(ino, idle, 0, b"its own");
+        assert_eq!(close_one(nodes, idle), Ok(()), "idle, its own write");
+        assert_eq!(close_one(nodes, reader), Err(Code::Io), "the reader");
+        assert_eq!(close_one(nodes, reader), Ok(()), "the reader, again");
+    });
+    assert_eq!(nodes.file(), with(newer(), 0, b"its own"));
+}
+
+/// Writes that are discarded as a cluster lock has ended are told of once, as ever.
+#[test]
+fn writes_discarded_for_a_lock_are_told_of_once() {
+    let mut nodes = Nodes::new();
+    nodes.served(|nodes| {
+        let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+        let fh = files.open(ino);
+        files.write(ino, fh, AT as u64, FAILED);
+        let ws = nodes.here.writes.detach(ino).unwrap();
+        let why = super::flush::GRANT_ENDED;
+        nodes.here.refuse_session(ino, &ws, why).unwrap();
+        crate::locks::take_lapsed();
+        nodes.here.end_refused(ino, ws, Code::Io);
+        assert_eq!(close_one(nodes, fh), Err(Code::Io));
+        assert_eq!(close_one(nodes, fh), Ok(()));
+    });
+}

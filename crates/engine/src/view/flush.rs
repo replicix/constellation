@@ -664,6 +664,7 @@ impl View {
             staging.set_len_sparse(size).map_err(|e| staging_code(&e))?;
             e.insert(WriteState {
                 staging,
+                written_by: Default::default(),
                 file_len: size,
                 own_end: 0,
                 own_cut: None,
@@ -2587,6 +2588,9 @@ impl View {
         self.retire_writes(ino, Retired::Uncommitted);
         if kept {
             KEPT_ASIDE.set(give_way::gives_way(reason));
+            if give_way::gives_way(reason) {
+                self.handles.gave_way(&ws.written_by);
+            }
             tracing::warn!(
                 target: "constellation::locks",
                 ino,

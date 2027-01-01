@@ -1222,7 +1222,10 @@ These are older, per-mount knobs that combine with the policies above:
   names the file, and `status` lists the copies made since the start (`conflict_copies`).
   A program that ignores that `EIO` and writes on through the same descriptor writes to
   the newer version: it must open the file again. Duplicated descriptors and child
-  processes get the `EIO` once together, at the first `close()` or `fsync()` of any of them.
+  processes count as the descriptor that wrote: each of their `close()` calls fails, until
+  an `fsync()` of any of them has.
+  The copies are made one after another, a few in a second, and calls on a file wait for
+  its copy: after many failed saves at once that can take minutes.
   Until the next of these tries this node can go on reading its own old writes, if the
   connection to the other node broke while it was saving them; `status` lists the file
   all that time.

@@ -702,7 +702,12 @@ impl Vfs for View {
                     self.end_orphan_truncate(truncating, ino, size)?
                 }
                 (Some(size), Some(truncating)) => self.end_truncate(truncating, ino, size)?,
-                (Some(size), None) => self.cut(file, size)?,
+                (Some(size), None) => {
+                    self.cut(file, size)?;
+                    if let Some(fh) = fh_of_setattr {
+                        self.writes.note_written_by(ino, fh);
+                    }
+                }
                 (None, _) => {}
             }
             // An mtime set goes into the session too: its flush commits the
@@ -1782,6 +1787,9 @@ impl Vfs for View {
             .lock_for_change(ino, cx.deadline, &mut waiter!(cx, r))
             .and_then(|_op| {
                 let n = self.do_write_by(ino, off, data.as_slice(), by);
+                if by == flush::WrittenBy::Program {
+                    self.writes.note_written_by(ino, fh);
+                }
                 // ADR-92 (b): the quarantine changed while the bytes were staged.
                 // Looked at before the operation lock is free: staged after the
                 // grant's end they carry none, and a publication that waits for
@@ -1915,7 +1923,8 @@ impl Vfs for View {
             let result = gate.and_then(|owed| {
                 work?;
                 // (Or its writes went into a conflict copy while it waited.)
-                if owed || (publishes && view.takes_error(ino, fh)) {
+                let gave_way = view.handles.has_given_way(fh);
+                if owed || gave_way || (publishes && view.takes_error(ino, fh)) {
                     return Err(Code::Io);
                 }
                 Ok(())
@@ -2255,20 +2264,23 @@ impl Vfs for View {
             }
         };
         let cancel = cx.cancel.cloned();
-        let durable = move |view: &View| match view.fsync_durable(ino, level, cancel) {
+        let durable = move |view: &View| match (
+            view.fsync_durable(ino, level, cancel),
+            view.handles.take_given_way(fh),
+        ) {
             // This `EIO` is the report of every discard on the file this
             // description has not reported yet — the one its own
             // publication just raised (a commit refused for an ended
             // grant, `View::publish_inode`) among them: the next `fsync`
             // must not report it again, for data that then did land.
-            Err(Code::Io) => {
+            (Err(Code::Io), _) => {
                 view.lock_errors_reported(ino, fh);
                 Err(Code::Io)
             }
             // (Looked at again: what the call waited for may have been refused
             // meanwhile. The barrier reports that to one description only.)
-            _ if owed || view.takes_error(ino, fh) => Err(Code::Io),
-            result => result,
+            (_, gave_way) if owed || gave_way || view.takes_error(ino, fh) => Err(Code::Io),
+            (result, _) => result,
         };
         let finish =
             move |view: &View| durable(view).inspect_err(|code| view.note_left(ino, *code));
@@ -2471,7 +2483,11 @@ impl Vfs for View {
         }
         let done = self
             .lock_for_change(ino, cx.deadline, &mut waiter!(cx, r))
-            .and_then(|_op| self.do_fallocate(ino, off, len, mode));
+            .and_then(|_op| {
+                let done = self.do_fallocate(ino, off, len, mode);
+                self.writes.note_written_by(ino, fh_of_fallocate);
+                done
+            });
         match done {
             Ok(()) => r.done(Ok(())),
             Err(error) => r.done(self.ino_err(ino, error)),
@@ -2575,6 +2591,7 @@ impl Vfs for View {
         let cancel = cx.cancel.cloned();
         let deadline = cx.deadline;
         let caller = super::copy::CopyCaller {
+            fh_out,
             pid: cx.caller.pid,
             lock_owner: cx.lock_owner,
         };
