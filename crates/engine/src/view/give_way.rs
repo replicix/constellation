@@ -83,6 +83,24 @@ impl Changes {
     }
 }
 
+/// A task that panics is not there any more for what arrives later. (What it had taken is
+/// left to the next try.)
+struct EndsIfItPanics<'a>(&'a Mutex<Option<Changes>>);
+
+impl Drop for EndsIfItPanics<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_GIVING_WAY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl View {
     /// A call that was to publish `ino` ended with `error`, or its caller did not wait
     /// for the end: its writes, if there are any, give way from now on, and `status`
@@ -162,6 +180,7 @@ impl View {
     }
 
     pub(super) fn give_way_to_arrived(&self) {
+        let _ends = EndsIfItPanics(&self.arrived);
         loop {
             let changes = {
                 let mut arrived = self.arrived.lock().unwrap();
@@ -173,6 +192,8 @@ impl View {
                     }
                 }
             };
+            #[cfg(test)]
+            BEFORE_GIVING_WAY.with(super::ops::run_hook);
             self.give_way(&changes);
         }
     }
@@ -339,7 +360,9 @@ impl View {
     /// over `base` was refused: the one shown now, and `base`, which is a commit of this
     /// node that may not have arrived either if `base_is_own`. The refusal came with
     /// `newer`. Without it, either this node ran the commit, and the newer version is
-    /// here, or it is the repeated answer of another one.
+    /// here, or it is the repeated answer of another one. (Over a commit of this node's
+    /// own that can't be told: then the version shown counts as older although it may be
+    /// the newest, and appends fail until the last close or the next version.)
     pub(super) fn older_than(
         &self,
         ino: Ino,

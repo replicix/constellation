@@ -1226,6 +1226,10 @@ These are older, per-mount knobs that combine with the policies above:
   there even if its next `fsync()` fails with `EIO`, which may be about the older save.
   Duplicated descriptors and child processes count as the descriptor that wrote: each of
   their `close()` calls fails, until an `fsync()` of any of them has.
+  If a file leaves the list in `unpublished` and nobody has published it here, another
+  node has saved (or deleted) it since. This node's version is then in
+  `.constellation-conflict/`, and a later `sync FILE` succeeds, because the file is the
+  newer version by then.
   The copies are made one after another, a few in a second, and calls on a file wait for
   its copy: after many failed saves at once that can take minutes.
   Until the next of these tries this node can go on reading its own old writes, if the

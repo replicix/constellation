@@ -1445,8 +1445,10 @@ impl View {
     /// why, except a deleted file (once the sequencer has said so). Through the
     /// lock fence, as `sync_view`: writes made under a grant that has ended are
     /// discarded, and their file is named too. Every file is tried, whatever the
-    /// one before met, until none could be published for `stall`.
-    pub(crate) fn publish_left(&self, stall: Duration) -> Vec<String> {
+    /// one before met, until none could be published for `stall`. Kept writes of a file
+    /// that is deleted but still open go into a conflict copy only if this is the `last`
+    /// try: until then its program reads them.
+    pub(crate) fn publish_left(&self, stall: Duration, last: bool) -> Vec<String> {
         let mut left = Vec::new();
         let mut progress = Instant::now();
         for ino in self.writes.pending_inos() {
@@ -1466,9 +1468,12 @@ impl View {
                     Code::Stale if self.unlinked(ino) => Ok(()),
                     error => Err(error),
                 })
-                .and_then(|()| match self.unlinked(ino) {
-                    true => self.keep_removed(ino),
-                    false => Ok(()),
+                .and_then(|()| {
+                    let open = || self.opens.lock().unwrap().contains_key(&ino);
+                    match self.unlinked(ino) && (last || !open()) {
+                        true => self.keep_removed(ino),
+                        false => Ok(()),
+                    }
                 })
             };
             match published {
@@ -1531,9 +1536,9 @@ impl View {
                 ino,
                 path = %self.path_below_view_root(ino),
                 "the last close of a file could not publish its writes; this node keeps them and \
-                 tries again at the file's next fsync or close, a suspend and the unmount, unless \
-                 another node has saved a newer version by then: that one stays, and these go \
-                 into a conflict copy"
+                 tries again at the file's next fsync, the next close after an open for writing, a \
+                 suspend and the unmount, unless another node has saved a newer version by then: \
+                 that one stays, and these go into a conflict copy"
             );
         }
     }

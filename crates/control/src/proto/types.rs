@@ -1059,7 +1059,7 @@ pub struct StatusReport {
     pub reintegration: ReintegrationStatus,
     /// Plan 30 §M3a speculation log and stranded-op recovery.
     pub speculation: SpeculationStatus,
-    #[serde(default)]
+    /// ADR-173: files that hold what could not be published here.
     pub conflict_copies: ConflictCopiesStatus,
     /// Plan 46 M1.2 step 5 (c3-spec §4.2): the takeover's re-ship of the
     /// predecessor's sealed tail.

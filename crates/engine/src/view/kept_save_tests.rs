@@ -112,7 +112,7 @@ impl Trigger {
             }
             Trigger::TruncateByPath => files.truncate(ino, 40).is_ok(),
             Trigger::Unmount => (nodes.here)
-                .publish_left(Duration::from_secs(60))
+                .publish_left(Duration::from_secs(60), true)
                 .is_empty(),
         }
     }
@@ -1278,6 +1278,58 @@ fn changes_that_arrive_meanwhile_are_left_to_the_running_task() {
     assert!(!nodes.here.collect_arrived(&[record_of(&nodes)]));
     nodes.here.give_way_to_arrived();
     assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// The task dies: the next change gets a new one.
+#[test]
+fn changes_get_a_new_task_after_one_that_panicked() {
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    save_there(&nodes, &newer());
+    let record = [record_of(&nodes)];
+    assert!(nodes.here.collect_arrived(&record));
+    super::give_way::BEFORE_GIVING_WAY.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| panic!("a test's")));
+    });
+    let task = std::panic::AssertUnwindSafe(|| nodes.here.give_way_to_arrived());
+    assert!(std::panic::catch_unwind(task).is_err());
+    assert!(nodes.here.collect_arrived(&record), "no task comes");
+    nodes.here.give_way_to_arrived();
+    assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
+}
+
+/// `umount --check` while a program still has the file open that another node deleted: it
+/// goes on reading what it wrote. The unmount itself makes the conflict copy.
+#[test]
+fn a_check_leaves_kept_writes_of_a_deleted_file_to_who_has_it_open() {
+    use constellation_fs_core::types::ROOT_INO;
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    nodes.served(|nodes| {
+        let files = Files::new(&nodes.here);
+        let fh = files.open(nodes.ino);
+        nodes.s.meta.unlink(ROOT_INO, "f").unwrap();
+        let limit = Duration::from_secs(60);
+        assert!(nodes.here.publish_left(limit, false).is_empty());
+        assert_eq!(nodes.here.meta.pending_replays().unwrap().len(), 0);
+        let read = read_all(&nodes.here, nodes.ino);
+        assert_eq!(read, with(old(), AT, FAILED));
+        assert!(nodes.here.publish_left(limit, true).is_empty());
+        assert_eq!(nodes.here.meta.pending_replays().unwrap().len(), 1);
+        let _ = files.close(nodes.ino, fh);
+    });
+}
+
+/// A program keeps the file open while its saves give way again and again: each older
+/// version is noted once.
+#[test]
+fn an_older_version_is_noted_once() {
+    let nodes = Nodes::new();
+    let writes = &nodes.here.writes;
+    for _ in 0..3 {
+        writes.note_gave_way(nodes.ino, vec![b"one".to_vec(), b"two".to_vec()]);
+    }
+    assert_eq!(writes.gave_way(nodes.ino).unwrap().len(), 2);
 }
 
 /// The same, and the kernel lets go of the deleted file: a removal here was tried, and

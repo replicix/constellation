@@ -2479,7 +2479,7 @@ impl Engine {
     pub fn close_view(&self, view: &View) -> bool {
         let id = view.id();
         // What a failed last close left goes with the view.
-        let lost = self.publish_left(Some(id), shutdown_stall_limit());
+        let lost = self.publish_left(Some(id), shutdown_stall_limit(), true);
         if !lost.is_empty() {
             tracing::error!(
                 view = id,
@@ -2549,12 +2549,12 @@ impl Engine {
     /// view `view`, or in every open view (`None`): what a shutdown, a `leave`
     /// and an unmount ask first. The files that still have unpublished writes,
     /// each by its path and why. After `stall` without a file published, the
-    /// rest is named untried ([`View::publish_left`]).
-    pub fn publish_left(&self, view: Option<u64>, stall: Duration) -> Vec<String> {
+    /// rest is named untried. `last`: nothing is tried after this ([`View::publish_left`]).
+    pub fn publish_left(&self, view: Option<u64>, stall: Duration, last: bool) -> Vec<String> {
         self.publishing_views()
             .iter()
             .filter(|v| view.is_none_or(|id| id == v.id()))
-            .flat_map(|v| v.publish_left(stall))
+            .flat_map(|v| v.publish_left(stall, last))
             .collect()
     }
 
@@ -2928,7 +2928,7 @@ impl Engine {
         }
         // Staged writes do not outlive the process: before the drain, which
         // ships what this still publishes.
-        let mut lost = self.publish_left(None, shutdown_stall_limit());
+        let mut lost = self.publish_left(None, shutdown_stall_limit(), true);
         lost.extend(self.unpublished.lock().unwrap().values().flatten().cloned());
         // The store says what is left, whatever the drain answered.
         let drained = self.drain_for_shutdown(withdraw_holds);
@@ -5177,7 +5177,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (_rt, engine, view) = with_a_file_left(root.path());
         for which in [None, Some(view.id())] {
-            let left = engine.publish_left(which, shutdown_stall_limit());
+            let left = engine.publish_left(which, shutdown_stall_limit(), false);
             assert!(
                 matches!(&left[..], [f] if f.starts_with("/f (")),
                 "{left:?}"
@@ -5487,7 +5487,7 @@ mod tests {
             .unwrap()
             .ephemeral_clone = clone;
         assert_eq!(
-            engine.publish_left(None, shutdown_stall_limit()),
+            engine.publish_left(None, shutdown_stall_limit(), false),
             Vec::<String>::new()
         );
         let control = control(&engine, &view);

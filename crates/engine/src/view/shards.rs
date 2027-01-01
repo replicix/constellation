@@ -821,7 +821,12 @@ impl WriteShards {
     pub(super) fn note_gave_way(&self, ino: Ino, older: Vec<Vec<u8>>) {
         let mut gave_way = self.gave_way.lock().unwrap();
         // (What was waited for before may still not be here.)
-        gave_way.entry(ino).or_default().extend(older);
+        let noted = gave_way.entry(ino).or_default();
+        for version in older {
+            if !noted.contains(&version) {
+                noted.push(version);
+            }
+        }
     }
 
     pub(super) fn gave_way(&self, ino: Ino) -> Option<Vec<Vec<u8>>> {

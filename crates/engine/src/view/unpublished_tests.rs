@@ -58,7 +58,7 @@ fn left_with_a_sequencer(test: impl FnOnce(&Left) + Send) {
 }
 
 fn publish_left(fs: &View) -> Vec<String> {
-    fs.publish_left(Duration::from_secs(60))
+    fs.publish_left(Duration::from_secs(60), true)
 }
 
 fn old() -> Vec<u8> {
@@ -125,7 +125,7 @@ fn what_a_failed_last_close_left_is_named_and_published_later() {
         assert_eq!(publish_left(&left.fs), [format!("/f ({})", Code::Io)]);
         assert_eq!(files.sync_view(), Err(Code::Io));
     }
-    let late = left.fs.publish_left(Duration::ZERO);
+    let late = left.fs.publish_left(Duration::ZERO, true);
     assert_eq!(late, [format!("/f ({})", Code::TimedOut)]);
     left.chunk_is_back();
     left.assert_published();

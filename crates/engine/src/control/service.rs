@@ -229,7 +229,7 @@ impl EngineControl {
                 None => Vec::new(),
                 Some(id) if p.check => {
                     let engine = self.engine.clone();
-                    let publish = move || engine.publish_left(Some(id), stall);
+                    let publish = move || engine.publish_left(Some(id), stall, false);
                     let left = self.looks.look(id, LOOK_ANSWER, publish);
                     left.ok_or_else(|| {
                         let view = views.iter().find(|v| v.id == id);
@@ -241,7 +241,7 @@ impl EngineControl {
                         ))
                     })?
                 }
-                Some(id) => self.engine.publish_left(Some(id), stall),
+                Some(id) => self.engine.publish_left(Some(id), stall, false),
             };
             if !left.is_empty() {
                 return Err(ControlError::new(
@@ -2003,7 +2003,7 @@ impl EngineControl {
                 // nothing then.
                 let left = tokio::task::block_in_place(|| {
                     self.engine
-                        .publish_left(None, crate::shutdown_stall_limit())
+                        .publish_left(None, crate::shutdown_stall_limit(), true)
                 });
                 if !left.is_empty() && !force {
                     return Err(format!(

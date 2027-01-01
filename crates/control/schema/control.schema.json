@@ -11653,10 +11653,7 @@
         },
         "conflict_copies": {
           "$ref": "#/$defs/ConflictCopiesStatus",
-          "default": {
-            "last": [],
-            "made": 0
-          }
+          "description": "ADR-173: files that hold what could not be published here."
         },
         "coop": {
           "$ref": "#/$defs/CoopStatus",
@@ -12012,6 +12009,7 @@
         "epoch",
         "reintegration",
         "speculation",
+        "conflict_copies",
         "reship",
         "held",
         "session",
