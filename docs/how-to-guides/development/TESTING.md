@@ -2101,6 +2101,12 @@ its stream when the next writer asks for the directory. The one find of the old
 labels, a restarted holder that left the free lease alone, is
 the test `a_restarted_holder_takes_the_free_lease_for_its_row`.
 
+In every run that destroys chunks the nodes check at a ship that S3 has the chunks, as
+the daemon always does, and a row whose chunk is not there stays back. The
+simulator's check knows exactly what S3 has; the daemon goes by proofs that run
+out, which the engine's tests cover. `a_lost_chunk_is_named_by_no_segment`
+switches the check off and must find a segment that names a lost chunk.
+
 A sweep of 500 seeds or more of a `+lost-chunk*` label in which no seed loses a
 chunk prints `SWEEP-FLOOR-MISSED … chunk_lost_seeds`: the label tested nothing.
 For `+lost-chunk-held` the floor is on the seeds in which a request for a handover

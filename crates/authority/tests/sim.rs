@@ -26659,6 +26659,42 @@ fn c0_the_oracles_do_not_deadlock_with_held_writes() {
     }
 }
 
+/// A node sends a write through the S3 inbox although one of its chunks is lost. The root that
+/// runs it checks at the ship that S3 has the chunks and holds the write back, so no segment
+/// names the lost one. Without that check each of these seeds puts it into the log.
+/// (`far-root-writes-paused+lost-chunk-often`, slow lease reads, the holder crashes at 12 s.)
+#[test]
+fn a_lost_chunk_is_named_by_no_segment() {
+    let run = |seed, plant_no_ship_gate| {
+        let mut cfg = config_variant(far_root_writes_paused_config(), "lost-chunk-often");
+        cfg.faults.push(ScheduledFault {
+            at_ms: 12_000,
+            kind: FaultKind::CrashHolder {
+                restart_ms: Some(8_000),
+                keep_journal: true,
+            },
+        });
+        run_seed(
+            seed,
+            SimConfig {
+                lease_reads: SLOW_LEASE_READS,
+                plant_no_ship_gate,
+                ..cfg
+            },
+        )
+    };
+    for seed in [10, 38, 50, 61] {
+        if let Err(e) = run(seed, false) {
+            panic!("seed {seed}: {e}");
+        }
+        let e = run(seed, true).expect_err("the planted run must fail");
+        assert!(
+            e.contains("a segment named a chunk S3 does not hold"),
+            "seed {seed}: {e}"
+        );
+    }
+}
+
 /// Plan 43 C0 §10.5, checker strength: the sim's fast path with
 /// `Core::ack_gated` ignored answers a holder's own op from its local disk
 /// while a backup is committed. The I1 oracle must see it (a `root-group`

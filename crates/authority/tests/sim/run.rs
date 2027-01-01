@@ -283,6 +283,7 @@ pub enum FaultKind {
     /// manifests naming them are held back by the next upload pass, and the
     /// operator (`SimConfig::drop_held_after_ms`) drops them with whatever
     /// depends on them.
+    /// The nodes of such a run check at a ship that S3 has the chunks, as the daemon's do.
     LoseDirtyChunks { node: NodeId },
     /// For `for_ms`, no node but the `uploader`, which put them there,
     /// can tell whether S3 still has the chunks that its unshipped rows name;
@@ -1330,6 +1331,9 @@ pub struct SimConfig {
     /// fast path ignores `Core::ack_gated`, so a holder answers its own op
     /// from its local disk while a backup is committed.
     pub plant_ungated_fast_path: bool,
+    /// Test-only (`a_lost_chunk_is_named_by_no_segment`): no node checks at a ship that
+    /// S3 has the chunks.
+    pub plant_no_ship_gate: bool,
     /// Check every change of a node's refusal set against a read of the
     /// whole journal (costs that read per change; on in debug builds).
     pub refusal_crosscheck: bool,
@@ -1837,6 +1841,7 @@ impl Default for SimConfig {
             rebuild_stub: false,
             join_from_commit: None,
             plant_ungated_fast_path: false,
+            plant_no_ship_gate: false,
             plant_release_admits: false,
             skip_deleg_dep_wait: false,
             ignore_unshipped_appends: false,
@@ -8324,9 +8329,15 @@ async fn run_inner(
         .look_ms
         .store(cfg.look_ms, std::sync::atomic::Ordering::Relaxed);
     env.world.gated.store(
-        cfg.faults
-            .iter()
-            .any(|f| matches!(f.kind, FaultKind::ChunksUnproven { .. })),
+        // (The daemon's driver always has it, `Driver::new`. Here only where it can find a
+        // chunk missing: the log is checked for it after every ship, anywhere.)
+        !cfg.plant_no_ship_gate
+            && cfg.faults.iter().any(|f| {
+                matches!(
+                    f.kind,
+                    FaultKind::ChunksUnproven { .. } | FaultKind::LoseDirtyChunks { .. }
+                )
+            }),
         std::sync::atomic::Ordering::Relaxed,
     );
     let history = Arc::new(History::default());
