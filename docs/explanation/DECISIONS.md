@@ -13849,7 +13849,18 @@ old writes. `status` lists the file all that time.
 - A write without a truncate joins them, and they are published or give way together, with
   `EIO`. Settling them at each open for writing would make the open wait for S3.
 - A program whose writes gave way, and that goes on writing through the same descriptor in
-  spite of the `EIO`, writes to the newer version. This decision leaves that open.
+  spite of the `EIO`, writes to the newer version. This decision leaves that open, but for
+  an append (`O_APPEND`). The kernel puts it at the length that it remembers, which is the
+  failed save's until something asks for the file's attributes. A shell's `>>` closes a
+  duplicated descriptor before it writes; that close makes the old save give way, and the
+  line went over the newer version. Nothing can tell the kernel the new length, and a close
+  may not wait for a notification to it. So until the file's last close on this node, an
+  append fails with `EIO` if it is not at the file's end as this node knows it, or if the
+  newer version has not arrived here yet. The next open asks for the length; a program that
+  keeps its descriptor and never asks gets `EIO` for every further append. If the newer
+  version is changed back to the old one, appends fail until that close too. Without a
+  failed save, appends of two nodes to one file still overwrite each other: as on NFS,
+  appending is not atomic across nodes.
 - Duplicated descriptors and child processes share one open file description, and the
   closes of some have a result that nobody reads. So if the writes that gave way came
   through it, each of its closes answers `EIO`, until an `fsync` through it has. Other

@@ -331,6 +331,31 @@ impl View {
         }
     }
 
+    /// A program appends to `ino` (`O_APPEND`), and the kernel has chosen `off` by the
+    /// length that it remembers. Nothing tells it the new one when writes give way: it
+    /// asks with the next `stat` or open. Until then the append would go over the newer
+    /// version, or leave a hole behind it, so it fails. So it does while the newer version
+    /// has not arrived here: its end is not known then. The caller holds the operation lock.
+    pub(super) fn check_append(&self, ino: Ino, off: u64) -> Result<(), Code> {
+        let Some(superseded) = self.writes.gave_way(ino) else {
+            return Ok(());
+        };
+        let arrived = superseded.is_none_or(|old| self.load_manifest(ino).is_ok_and(|m| m != old));
+        let size = self.current_attr(ino)?.map_or(off, |attr| attr.size);
+        if arrived && size == off {
+            return Ok(());
+        }
+        tracing::warn!(
+            ino,
+            path = self.path_below_view_root(ino),
+            off,
+            size,
+            "refused an append (EIO): this file's older writes went into a conflict copy, and \
+             the append was not at the end of the newer version; open the file again, then append"
+        );
+        Err(Code::Io)
+    }
+
     /// `ino`'s session goes into a conflict copy. `Err`: there is none, and the session
     /// is still here.
     fn keep_aside(&self, ino: Ino, reason: &'static str) -> Result<(), Code> {

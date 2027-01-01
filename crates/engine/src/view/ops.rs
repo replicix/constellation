@@ -1791,6 +1791,9 @@ impl Vfs for View {
         let done = self
             .lock_for_change(ino, cx.deadline, &mut waiter!(cx, r))
             .and_then(|_op| {
+                if flags.contains(OpenFlags::APPEND) {
+                    self.check_append(ino, off)?;
+                }
                 let n = self.do_write_by(ino, off, data.as_slice(), by);
                 if by == flush::WrittenBy::Program {
                     self.writes.note_written_by(ino, fh);
@@ -2113,6 +2116,7 @@ impl Vfs for View {
                     if last {
                         opens.remove(&ino);
                         self.lost_writes.lock().unwrap().remove(&ino);
+                        self.writes.forget_gave_way(ino);
                         self.prefetch.forget(ino);
                     }
                     (last, still_open)

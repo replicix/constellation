@@ -2596,6 +2596,8 @@ impl View {
         if kept {
             if give_way::gives_way(reason) {
                 self.handles.gave_way(&ws.written_by);
+                let superseded = ws.base.filter(|_| reason == give_way::NEWER_VERSION);
+                self.writes.note_gave_way(ino, superseded);
             }
             tracing::warn!(
                 target: "constellation::locks",

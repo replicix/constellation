@@ -1465,6 +1465,175 @@ fn kept_writes_do_not_come_back_over_a_cut_whose_answer_was_lost() {
     assert_eq!(conflict_copy(&nodes.here), with(old(), AT, FAILED));
 }
 
+/// Writes at `off` through a descriptor opened with `flags`.
+fn write_with(
+    nodes: &Nodes,
+    fh: Fh,
+    off: usize,
+    data: &[u8],
+    flags: OpenFlags,
+) -> Result<(), Code> {
+    let caller = Caller::new(0, 0, None);
+    let cx = OpCtx::new(OpKind::Write, &caller);
+    let data = WriteData::Borrowed(data);
+    Blocking::run(|r| (nodes.here).write(&cx, nodes.ino, fh, off as u64, data, flags, r))
+        .map(drop)
+        .map_err(|e| e.code())
+}
+
+/// A shell appends a line to a file with a failed save: it opens the file, closes a
+/// duplicated descriptor, which makes the save give way to node 2's version, and writes
+/// where the kernel remembers the end. That is refused, whether the newer version is
+/// longer or shorter. At the real end it can append, also in two pieces, and a write that
+/// is no append goes where the program says.
+#[test]
+fn an_append_does_not_go_to_the_end_of_a_save_that_gave_way() {
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    for (newest, by_other) in [
+        (newer(), false),
+        (newer(), true),
+        (b"SHORT".to_vec(), false),
+    ] {
+        let what = format!("{} bytes, by another {by_other}", newest.len());
+        let mut nodes = Nodes::new();
+        failed_save(&mut nodes, Session::Write);
+        save_there(&nodes, &newest);
+        nodes.served(|nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let (fh, other) = (files.open(ino), files.open(ino));
+            let remembered = old().len();
+            assert_ne!(remembered, newest.len());
+            let gives_way = if by_other {
+                files.fsync(ino, other)
+            } else {
+                close_one(nodes, fh)
+            };
+            assert_eq!(gives_way, Err(Code::Io), "{what}: setup");
+            let line = write_with(nodes, fh, remembered, b"line", append);
+            assert_eq!(line, Err(Code::Io), "{what}");
+            let _ = files.fsync(ino, fh);
+            assert_eq!(nodes.file(), newest, "{what}");
+            let end = newest.len();
+            assert_eq!(write_with(nodes, fh, end, b"li", append), Ok(()), "{what}");
+            assert_eq!(
+                write_with(nodes, fh, end + 2, b"ne", append),
+                Ok(()),
+                "{what}"
+            );
+            assert_eq!(
+                write_with(nodes, fh, 1, b"xy", OpenFlags::WRITE),
+                Ok(()),
+                "{what}"
+            );
+            files.fsync(ino, fh).unwrap();
+            let _ = files.close(ino, other);
+            assert!(
+                nodes.here.writes.gave_way(ino).is_some(),
+                "{what}: still open"
+            );
+            files.close(ino, fh).unwrap();
+            assert!(nodes.here.writes.gave_way(ino).is_none(), "{what}: closed");
+        });
+        let appended = with([&newest[..], b"line"].concat(), 1, b"xy");
+        assert_eq!(nodes.file(), appended, "{what}");
+        assert_eq!(
+            conflict_copy(&nodes.here),
+            with(old(), AT, FAILED),
+            "{what}"
+        );
+    }
+}
+
+/// The same while node 2's version is known here only as the sequencer's refusal. The old
+/// version, which is still shown, is as long as the failed save, so the place looks right.
+#[test]
+fn an_append_waits_for_the_version_that_a_save_gave_way_to() {
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    let mut nodes = Nodes::new();
+    failed_save(&mut nodes, Session::Write);
+    nodes.ask_another();
+    let mut theirs = nodes.here.load_manifest(nodes.ino).unwrap();
+    theirs.file_len -= 1;
+    let refusal = ClientReply::Outcome(MutateOutcome::Conflict {
+        manifest: Some(theirs.encode()),
+    });
+    let (fh, flags) = (Files::new(&nodes.here).open(nodes.ino), OpenFlags::WRITE);
+    let closed = nodes.close(false, |_| {}, |_, _, _| refusal.clone());
+    assert_eq!(closed, Err(Code::Io), "setup");
+    assert!(
+        !nodes.here.writes.has_session(nodes.ino),
+        "setup: still kept"
+    );
+    nodes.served(|nodes| {
+        let end = old().len();
+        assert_eq!(
+            nodes.here.current_attr(nodes.ino).unwrap().unwrap().size,
+            end as u64
+        );
+        assert_eq!(write_with(nodes, fh, end, b"line", append), Err(Code::Io));
+        assert_eq!(
+            write_with(nodes, fh, end, b"line", flags),
+            Ok(()),
+            "no append"
+        );
+        nodes.here.drop_writes(nodes.ino);
+        save_there(nodes, &newer());
+        let end = newer().len();
+        assert_eq!(write_with(nodes, fh, end, b"line", append), Ok(()));
+        let files = Files::new(&nodes.here);
+        assert_eq!(files.fsync(nodes.ino, fh), Err(Code::Io), "owed");
+        assert_eq!(files.fsync(nodes.ino, fh), Ok(()));
+    });
+    assert_eq!(nodes.file(), [&newer()[..], b"line"].concat());
+}
+
+/// Appends are as before where no save gave way: two programs of a node in turns, also
+/// while the file is not published, and at a place that is not the end any more, as node 2
+/// has saved a newer version. Two programs in turns are never refused after one either.
+#[test]
+fn appends_to_a_file_without_a_failed_save_are_not_refused() {
+    let append = OpenFlags::WRITE | OpenFlags::APPEND;
+    for gave_way in [false, true] {
+        let mut nodes = Nodes::new();
+        if gave_way {
+            failed_save(&mut nodes, Session::Write);
+            save_there(&nodes, &newer());
+        }
+        let mut wanted = if gave_way { newer() } else { old() };
+        nodes.served(|nodes| {
+            let (files, ino) = (Files::new(&nodes.here), nodes.ino);
+            let programs = [files.open(ino), files.open(ino)];
+            if gave_way {
+                for fh in programs {
+                    assert_eq!(files.fsync(ino, fh), Err(Code::Io), "setup");
+                }
+            }
+            for n in 0..12 {
+                let fh = programs[n % 2];
+                let line = format!("line {n}\n");
+                let done = write_with(nodes, fh, wanted.len(), line.as_bytes(), append);
+                assert_eq!(done, Ok(()), "{gave_way}, {n}");
+                wanted.extend_from_slice(line.as_bytes());
+                if n % 3 == 0 {
+                    files.fsync(ino, fh).unwrap();
+                }
+            }
+            for fh in programs {
+                files.fsync(ino, fh).unwrap();
+            }
+            assert_eq!(nodes.file(), wanted, "{gave_way}");
+            if !gave_way {
+                save_there(nodes, &newer());
+                let done = write_with(nodes, programs[0], wanted.len(), b"late", append);
+                assert_eq!(done, Ok(()), "as before");
+            }
+            for fh in programs {
+                files.close(ino, fh).unwrap();
+            }
+        });
+    }
+}
+
 /// Fills `cache` with chunks that are not in S3: nothing can be published then, nor kept
 /// as a conflict copy.
 fn fill(cache: &DiskCache) -> Vec<ChunkHash> {
