@@ -1220,10 +1220,12 @@ These are older, per-mount knobs that combine with the policies above:
   `.constellation-conflict/`. The call that tried fails with `EIO`, as does the next
   `fsync()` or `close()` of every other descriptor that had the file open, once. The log
   names the file, and `status` lists the copies made since the start (`conflict_copies`).
-  A program that ignores that `EIO` and writes on through the same descriptor writes to
-  the newer version: it must open the file again. Duplicated descriptors and child
-  processes count as the descriptor that wrote: each of their `close()` calls fails, until
-  an `fsync()` of any of them has.
+  A program that writes on through the same descriptor after an error must open the file
+  again. What it writes before the save gave way goes into the conflict copy with it.
+  What it writes afterwards goes into the newer version, at its old place, and can be
+  there even if its next `fsync()` fails with `EIO`, which may be about the older save.
+  Duplicated descriptors and child processes count as the descriptor that wrote: each of
+  their `close()` calls fails, until an `fsync()` of any of them has.
   The copies are made one after another, a few in a second, and calls on a file wait for
   its copy: after many failed saves at once that can take minutes.
   Until the next of these tries this node can go on reading its own old writes, if the

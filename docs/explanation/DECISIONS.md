@@ -13848,25 +13848,29 @@ old writes. `status` lists the file all that time.
   is not cut while the writes can neither be published nor give way, as before.
 - A write without a truncate joins them, and they are published or give way together, with
   `EIO`. Settling them at each open for writing would make the open wait for S3.
-- A program whose writes gave way, and that goes on writing through the same descriptor in
-  spite of the `EIO`, writes to the newer version. This decision leaves that open, but for
-  an append (`O_APPEND`). The kernel puts it at the length that it remembers, which is the
-  failed save's until it has been notified. A shell's `>>` closes a duplicated descriptor
-  before it writes; that close makes the old save give way, and the line went over the newer
-  version. The close can't wait for the notification, which can be held up by the call
-  itself. So an append fails with `EIO` if it is not at the file's end as this node knows
-  it, or if the newer version has not arrived here yet. That holds until the file's last
-  close here, longer if the kernel has not been notified by then, and after an upgrade in
-  place. Open the file again, then append; right after the first error that can fail once
-  more. A program that keeps its descriptor and never asks for the length gets `EIO` for
-  every further append. If the newer version came as a refusal and is then changed back to
-  an older one, appends fail until that close too. The same holds for writes that went
-  because their lock ended, or whose cut is unclear. An append that is asked for write by
-  write (`RWF_APPEND`) is not recognised. Without a failed save, appends of two nodes to one
-  file still overwrite each other: as on NFS, appending is not atomic across nodes.
-  One gap of microseconds is left: if another program's last close of the file, and the
-  notification, come between the two steps of an open (the kernel checks the permission,
-  then asks this node), that open can still append at the old length.
+- A program that got an error for a save (`EIO`, or the one that the save met, such as no
+  space left on the device), and that goes on writing through the same descriptor after
+  the save gave way, writes to the newer version, at its old place. That part can be in
+  the file although the next `fsync` answers `EIO`: that may be about the save before, and
+  the error doesn't tell which. What it wrote before the save gave way went into the
+  conflict copy with it. This decision doesn't prevent such writes to the newer version,
+  except an append (`O_APPEND`). The kernel puts it at the length that it remembers, which
+  is the failed save's until it has been notified. A shell's `>>` closes a duplicated
+  descriptor before it writes; that close makes the old save give way, and the line went
+  over the newer version. The close can't wait for the notification, which can be held up
+  by the call itself. So an append fails with `EIO` if it is not at the file's end as this
+  node knows it, or if the newer version has not arrived here yet. That holds until the
+  file's last close here, longer if the kernel has not been notified by then, and after an
+  upgrade in place. Open the file again, then append; right after the first error that can
+  fail once more. A program that keeps its descriptor and never asks for the length gets
+  `EIO` for every further append. If the newer version came as a refusal and is then
+  changed back to an older one, appends fail until that close too. The same holds for
+  writes that went because their lock ended, or whose cut is unclear. An append that is
+  asked for write by write (`RWF_APPEND`) is not recognised. Without a failed save,
+  appends of two nodes to one file still overwrite each other: as on NFS, appending is not
+  atomic across nodes. One gap of microseconds is left: if another program's last close of
+  the file, and the notification, come between the two steps of an open (the kernel checks
+  the permission, then asks this node), that open can still append at the old length.
 - Duplicated descriptors and child processes share one open file description, and the
   closes of some have a result that nobody reads. So if the writes that gave way came
   through it, each of its closes answers `EIO`, until an `fsync` through it has. Other
