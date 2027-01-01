@@ -1221,11 +1221,22 @@ impl Core {
                 Ok(None)
             }
             None if replica.own_drop_segment(seg.epoch, &rows, &seg.rows)? => Ok(None),
-            None => anyhow::bail!(
-                "segment {seq} claims our node id {} but does not match the journal: \
-                 state dir reuse or id collision",
-                self.cfg.node_id
-            ),
+            None => {
+                // Every round meets it again: warn once for each segment.
+                if self.ship.own_mismatch.replace(seq) != Some(seq) {
+                    tracing::warn!(
+                        node = self.cfg.node_id,
+                        seq,
+                        "{}",
+                        super::CANNOT_FOLLOW_WARNING
+                    );
+                }
+                anyhow::bail!(
+                    "segment {seq} claims our node id {} but does not match the journal: \
+                     state dir reuse or id collision",
+                    self.cfg.node_id
+                )
+            }
         }
     }
 

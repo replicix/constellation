@@ -381,7 +381,9 @@ The steps have not been tested as a whole:
 2. Wait until every engine of every pool says `nothing pending` (the command is
    under "Before `helm uninstall`" in the troubleshooting section). If an engine does
    not answer, or its pod is not ready, stop here and do not upgrade: its folder may
-   hold changes that are nowhere else.
+   hold changes that are nowhere else. If its `status` begins with "this node cannot
+   follow the log", stop too: keep its folder and report it
+   ([what it means](../reference/features/durability-and-failover.md#a-node-that-cannot-follow-the-log)).
 3. Wait until the engine pods of the nodes have ended. A node plugin ends one that
    has served no volume for `engineProfile.idleTtl` (10 minutes): its engine leaves
    the pool first. With `idleTtl: 0` they stay: cordon the nodes, then the plugins end
@@ -546,7 +548,9 @@ kubectl -n constellation-csi exec <controller-engine-pod> -c engine -- \
 The object store must be reachable, and every engine of the pool must say
 `nothing pending`. (`spool` is not enough: it does not show the changes that
 another node answered, nor the copies held for other nodes.) The chart has no
-hook that does this for you.
+hook that does this for you. If the `status` of an engine begins with "this node
+cannot follow the log", stop: do not uninstall, keep its folder and report it
+([what it means](../reference/features/durability-and-failover.md#a-node-that-cannot-follow-the-log)).
 
 **Upgrading over engines whose leave does not wait** for the copies they hold for
 other nodes: their pool's controller pod is kept, and its event says so. Stop the

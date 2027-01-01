@@ -2251,13 +2251,9 @@ fn run() -> Result<()> {
             print_json(&s)?;
             // The human blocks go to stderr: stdout stays the JSON that
             // scripts and the harness parse.
-            if let Some(line) = render_old_contents(s.old_contents.as_ref()) {
+            for line in render_status_head(&s) {
                 eprintln!("{line}");
             }
-            eprintln!(
-                "{}",
-                api::pending_line(s.unshipped.as_ref(), &s.held.not_read)
-            );
             if let Some(error) = &s.spool.last_ship_error {
                 eprintln!("the last sync failed: {error}");
             }
@@ -4745,6 +4741,19 @@ fn render_waiting_for_group(lease: &api::LeaseStatus) -> Option<String> {
     })
 }
 
+/// The first `status` lines: what to know before anything else, then what is pending.
+fn render_status_head(s: &api::StatusReport) -> Vec<String> {
+    let stuck = s
+        .cannot_follow_log
+        .as_ref()
+        .map(|w| format!("WARNING: {w}"));
+    stuck
+        .into_iter()
+        .chain(render_old_contents(s.old_contents.as_ref()))
+        .chain([s.pending.clone()])
+        .collect()
+}
+
 /// The `status` line of a node that may show old file contents.
 fn render_old_contents(old: Option<&api::OldContentsStatus>) -> Option<String> {
     let old = old?;
@@ -6649,6 +6658,23 @@ mod upgrade_tests {
         Refuses,
         /// It exits before answering, and no image serves after it.
         ExitsBeforeAnswering,
+    }
+
+    #[test]
+    fn a_node_that_cannot_follow_the_log_says_so_first() {
+        let mut s = status(1, 0);
+        s.pending = api::NOTHING_PENDING.into();
+        assert_eq!(render_status_head(&s), [api::NOTHING_PENDING]);
+
+        s.cannot_follow_log = Some("this node cannot follow the log".into());
+        s.pending = "3 journal row(s)".into();
+        assert_eq!(
+            render_status_head(&s),
+            [
+                "WARNING: this node cannot follow the log",
+                "3 journal row(s)"
+            ]
+        );
     }
 
     #[test]

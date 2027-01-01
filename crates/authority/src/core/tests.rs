@@ -137507,6 +137507,47 @@ mod tail_prefix {
         );
     }
 
+    /// One sync round whose tail answers `result`.
+    fn round(h: &mut Harness, result: S3Result) {
+        let mut out = Vec::new();
+        h.core
+            .start_tail_for_test(super::super::jobs::TestTail::Ship, &mut out);
+        let (tail, req) = only_s3(&out);
+        assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+        h.step(Event::S3 { op: tail, result });
+    }
+
+    /// A node whose journal lost a segment that it had shipped stops at it for good, and
+    /// `status` has to say so, also in the rounds that fail for another reason. A short S3
+    /// failure alone is not that state.
+    #[test]
+    fn a_segment_of_its_own_that_the_journal_lacks_shows_as_cannot_follow() {
+        let mut h = Harness::new(1);
+        round(&mut h, cut(Vec::new()));
+        assert!(h.core.ship.last_error.is_some(), "the round failed");
+        assert_eq!(h.core.cannot_follow(), None, "S3 away is no such state");
+
+        let create = LogRecord::Create {
+            parent: ROOT_INO,
+            name: "lost".into(),
+            ino: (1 << 40) | 50,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 10,
+        };
+        let own = crate::segment::encode(1, 1, 1, &[1], &[], &[create]).expect("encode");
+        round(&mut h, cut(vec![(1, own)]));
+        assert_eq!(h.core.ship.next_seq, 1, "not applied");
+        assert_eq!(h.core.cannot_follow(), Some(1));
+
+        round(&mut h, cut(Vec::new()));
+        assert_eq!(h.core.cannot_follow(), Some(1), "S3 away changes nothing");
+
+        h.core.ship.next_seq = 2;
+        assert_eq!(h.core.cannot_follow(), None, "the node got past it");
+    }
+
     #[test]
     fn a_cut_tail_with_no_prefix_is_todays_error() {
         let mut h = Harness::new(1);

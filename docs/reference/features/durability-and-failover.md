@@ -2123,6 +2123,18 @@ tell the two apart.
   no proof of anything.** A node can show old contents without it, see
   [after a power cut](#after-a-power-cut-which-node-to-start-first).
 
+### A node that cannot follow the log
+
+`status.cannot_follow_log` is set, and `constellation status` begins with "this node cannot
+follow the log". The log has a segment with this node's id that its journal does not
+match, for example because the journal lost its end in a power cut. The node applies
+nothing after that segment, so its files may be old or missing.
+
+- Do not change or save files on this node; read and write on another node.
+- Keep its state directory and report the fault.
+- Right after a restart the line can be missing, and `status` can say `nothing pending`,
+  until the node has read that segment in its first sync round.
+
 ### Kept changes
 
 The log says "a change is not in the shared log and is kept on this node", or

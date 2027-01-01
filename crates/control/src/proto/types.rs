@@ -869,6 +869,9 @@ impl UnshippedReport {
     }
 }
 
+/// [`pending_line`] of a node with nothing left to send.
+pub const NOTHING_PENDING: &str = "nothing pending";
+
 /// [`StatusReport::pending`]. `None`: the counts could not be read, which is
 /// never "nothing". Nor is a list that could not be read (`not_read`:
 /// [`HeldStatus::not_read`]).
@@ -905,7 +908,7 @@ pub fn pending_line(unshipped: Option<&UnshippedReport>, not_read: &[String]) ->
     }
     lines.extend(unread);
     if lines.is_empty() {
-        return "nothing pending".into();
+        return NOTHING_PENDING.into();
     }
     lines.join("; ")
 }
@@ -1167,6 +1170,10 @@ pub struct StatusReport {
     /// Set once this node may show old file contents. No restart clears it.
     #[serde(default)]
     pub old_contents: Option<OldContentsStatus>,
+    /// Set while this node cannot get past a segment of its own that its journal does not
+    /// match: what to tell the user.
+    #[serde(default)]
+    pub cannot_follow_log: Option<String>,
 }
 
 /// What the node's kernel cache invalidator did since start.

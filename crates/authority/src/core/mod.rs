@@ -3624,6 +3624,9 @@ pub struct ShipState {
     /// Why the takeover gate stays shut: its last pass met a tail that does not
     /// apply (`Core::reship_failed`). Says nothing once the gate is gone.
     pub gate_shut: Option<String>,
+    /// The last segment of this node's own in the log that its journal did not match.
+    /// Only `Core::cannot_follow` reads it.
+    pub own_mismatch: Option<Seq>,
     /// Plan 30 §M9: the next round must read this holder's own stream
     /// (a strict read was refused for stale S3 liveness).
     pub probe_now: bool,
@@ -3649,10 +3652,16 @@ impl Default for ShipState {
             last_ship_epoch: 0,
             last_error: None,
             gate_shut: None,
+            own_mismatch: None,
             probe_now: false,
         }
     }
 }
+
+/// What `status` and the log say of a node with a [`Core::cannot_follow`].
+pub const CANNOT_FOLLOW_WARNING: &str = "this node cannot follow the log: its files may be old or \
+     missing. Do not change or save files on this node; read and write on another node. Keep this \
+     node's state directory and report this.";
 
 /// EC2 campaign 8 A-1: this node's own S3 path as the driver last
 /// reported it (`Event::OwnS3`).
@@ -4502,6 +4511,12 @@ impl Core {
 
     pub fn ship(&self) -> &ShipState {
         &self.ship
+    }
+
+    /// The segment this node cannot get past: one of its own that its journal does not
+    /// match. Nothing after it is applied here. An S3 failure does not count.
+    pub fn cannot_follow(&self) -> Option<Seq> {
+        self.ship.own_mismatch.filter(|s| *s == self.ship.next_seq)
     }
 
     /// The peers whose link this core sees connected, for `status`.

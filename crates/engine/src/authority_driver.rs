@@ -273,6 +273,8 @@ pub struct CoreStatus {
     pub last_error: Option<String>,
     /// `ShipState::gate_shut`, while the gate is pending.
     pub gate_shut: Option<String>,
+    /// `Core::cannot_follow`.
+    pub cannot_follow: Option<u64>,
     pub epoch: EpochState,
     /// Plan 30 §M7.
     pub stream: constellation_authority::core::StreamView,
@@ -3844,6 +3846,7 @@ impl Driver {
         status.rounds_completed = self.core.stats.rounds_completed;
         status.last_error = self.core.ship().last_error.clone();
         status.gate_shut = (self.core.ship().gate_shut.clone()).filter(|_| status.gate_pending);
+        status.cannot_follow = self.core.cannot_follow();
         status.epoch = self.core.epoch_state();
         status.stream = self.core.stream_view();
         status.stream_enabled = cfg.log_streams && cfg.p2p;

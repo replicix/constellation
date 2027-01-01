@@ -11639,6 +11639,14 @@
         "cache": {
           "$ref": "#/$defs/CacheStatus"
         },
+        "cannot_follow_log": {
+          "default": null,
+          "description": "Set while this node cannot get past a segment of its own that its journal does not\nmatch: what to tell the user.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "clock": {
           "$ref": "#/$defs/ClockStatus",
           "description": "Plan 30 §M12: the hybrid logical clock inode times come from, and\nthe stamps of other nodes' clocks it refused to follow."

@@ -244,3 +244,30 @@ fn numbers_given_again_show_in_the_status() {
     assert_eq!(old["kept_changes"], 1, "{status}");
     assert_eq!(old["error"], Value::Null, "{status}");
 }
+
+/// A node that cannot follow the log says so in `status`, and does not call itself settled.
+#[test]
+fn a_node_that_cannot_follow_the_log_is_not_settled_in_the_status() {
+    let f = fixture(&[&[]]);
+    // Nothing left to send.
+    constellation_meta::MetaStore::ack_journal(&*f.svc.meta, u64::MAX).unwrap();
+    let status = call(&f, "node.status", json!({}));
+    assert_eq!(status["cannot_follow_log"], Value::Null, "{status}");
+    assert_eq!(status["pending"], api::NOTHING_PENDING, "{status}");
+
+    // The running core overwrites what is set here at its next event: ask again then.
+    let status = (0..100)
+        .map(|_| {
+            f.svc.core.lock().unwrap().cannot_follow = Some(7);
+            call(&f, "node.status", json!({}))
+        })
+        .find(|status| !status["cannot_follow_log"].is_null())
+        .expect("the state shows");
+    let said = status["cannot_follow_log"].as_str().unwrap_or_default();
+    assert!(
+        said.starts_with(constellation_authority::core::CANNOT_FOLLOW_WARNING)
+            && said.ends_with("(log segment 7)"),
+        "{status}"
+    );
+    assert_ne!(status["pending"], api::NOTHING_PENDING, "{status}");
+}

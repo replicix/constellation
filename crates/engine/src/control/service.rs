@@ -603,8 +603,13 @@ impl EngineControl {
             .ok();
         let held = self.meta.held_for_others();
         let status = self.status();
+        let mut pending = api::pending_line(unshipped.as_ref(), &status.held.not_read);
+        // A node that cannot follow the log must not read as settled.
+        if status.cannot_follow_log.is_some() && pending == api::NOTHING_PENDING {
+            pending = "what is pending: unknown while this node cannot follow the log".into();
+        }
         api::StatusReport {
-            pending: api::pending_line(unshipped.as_ref(), &status.held.not_read),
+            pending,
             unshipped,
             unpublished: self.engine.failed_files(100),
             held_epochs: held.ok().map(|held| held.epochs),
@@ -758,6 +763,12 @@ impl EngineControl {
         api::StatusReport {
             kept_aside: self.kept_aside_status(stats.numbers_given_again),
             old_contents: self.old_contents_status(),
+            cannot_follow_log: core.cannot_follow.map(|seq| {
+                format!(
+                    "{} (log segment {seq})",
+                    constellation_authority::core::CANNOT_FOLLOW_WARNING
+                )
+            }),
             gc: self.gc_status(),
             handover: self.host.handover_status(),
             fs_uuid: self.fs_uuid.clone(),
